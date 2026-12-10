@@ -2,8 +2,9 @@ defmodule Web.Internal.PerformanceTimeline do
   @moduledoc false
 
   # The performance timeline of one global object, and the steps of the
-  # Performance Timeline Standard for its observers. The specification is
-  # `tla/PerformanceObserver.tla`.
+  # Performance Timeline Standard for its observers, and of the Resource
+  # Timing Standard for its resource timing buffer. The specifications are
+  # `tla/PerformanceObserver.tla` and `tla/ResourceTiming.tla`.
   #
   # ## The global object
   #
@@ -63,7 +64,9 @@ defmodule Web.Internal.PerformanceTimeline do
   #
   # The global object has one flag "performance observer task queued", and
   # one callback process. The callback process runs one task at a time: it
-  # is a `Web.Internal.EventTarget.Runner`. The server sends a task when the
+  # is a `Web.Internal.EventTarget.Runner`. It starts with the first
+  # observer or the first task: a global object that only fetches has no
+  # callback process. The server sends a task when the
   # flag goes up and the callback process has no task. The task sets the
   # flag down when it starts (step 1 of the task), then takes the observer
   # buffer of each registered observer, one after the other, and invokes
@@ -72,6 +75,28 @@ defmodule Web.Internal.PerformanceTimeline do
   # callback process has no task while a callback runs: a process that
   # examines the processes at rest, as the runner of WPT does, sees the
   # callback process at rest while a callback waits.
+  #
+  # ## Resource Timing
+  #
+  # A fetch starts in a process of the global object, but its entry comes
+  # from the process of the request, at the end of the body. Thus a fetch
+  # starts the server of the global object (`share/0`), and the process of
+  # the request gives the entry to the server in a call. The server does
+  # the steps "queue a PerformanceEntry" and "add a PerformanceResourceTiming
+  # entry": the observers get the entry, and the entry goes to the table, or
+  # to the secondary buffer when the resource timing buffer is full. The
+  # call returns after the write to the table: the process of the request
+  # then gives the end of the body to its reader, and a later read of the
+  # global object sees the entry.
+  #
+  # The server keeps the size limit, the current size, the flag "resource
+  # timing buffer full event pending", the secondary buffer, and the dropped
+  # entries count of the type "resource". The task "fire a buffer full
+  # event" runs in the callback process, as the tasks of the observers do,
+  # in the sequence of the tasks: the performance timeline task source. Its
+  # listeners thus run with the global object. The listeners of the
+  # `Performance` object are in a store of the server, which starts at the
+  # first listener (see `Web.Internal.EventTarget.Store`).
   #
   # ## The lifetime
   #
@@ -86,13 +111,18 @@ defmodule Web.Internal.PerformanceTimeline do
   require Logger
 
   alias Web.AsyncContext.Snapshot
+  alias Web.Internal.EventTarget.Dispatch
   alias Web.Internal.EventTarget.Runner
+  alias Web.Internal.EventTarget.Store
   alias Web.PerformanceObserver
   alias Web.PerformanceObserverEntryList
 
   # The frozen array of supported entry types: the types of the entries
   # that the library makes, in alphabetical order.
-  @supported_entry_types ["mark", "measure"]
+  @supported_entry_types ["mark", "measure", "resource"]
+
+  # The recommended minimum of the resource timing buffer size limit.
+  @resource_limit 250
 
   # The timeline of the global object for which the process acts, and the
   # role of the process: `:own` for the process of the global object,
@@ -122,9 +152,9 @@ defmodule Web.Internal.PerformanceTimeline do
 
   @doc """
   The steps "queue a PerformanceEntry", and "add entry to the performance
-  entry buffer". The registry gives "mark" and "measure" no buffer limit:
-  each entry goes to the buffer. A global object with no server has no
-  observer.
+  entry buffer", for a mark and a measure. The registry gives "mark" and
+  "measure" no buffer limit: each entry goes to the buffer. A global object
+  with no server has no observer.
   """
   @spec put(entry()) :: :ok
   def put(entry) do
@@ -182,6 +212,61 @@ defmodule Web.Internal.PerformanceTimeline do
       nil -> find_mark(Process.get(@entries_key, []), name)
       {timeline, :own} -> timeline |> own_copy() |> find_mark(name)
       {{_server, table, _counter}, :other} -> last_mark_in(table, name)
+    end
+  end
+
+  @doc """
+  The steps "mark resource timing", in the process of the request, for the
+  global object of `timeline`: the server queues the entry for the
+  observers, and adds it to the resource timing buffer. Returns after the
+  write to the table. A global object that stopped gets no entry.
+  """
+  @spec add_resource(timeline(), Web.PerformanceResourceTiming.t()) :: :ok
+  def add_resource({server, _table, _counter}, entry) do
+    call(server, {:resource, entry}, :ok)
+  end
+
+  @doc """
+  The steps of `clearResourceTimings()`: the resource timing buffer has no
+  entry, and its current size is 0. A global object with no server has no
+  resource entry.
+  """
+  @spec clear_resources() :: :ok
+  def clear_resources do
+    case Process.get(@server_key) do
+      nil -> :ok
+      {{server, _table, _counter}, _role} -> call(server, :clear_resources, :ok)
+    end
+  end
+
+  @doc """
+  The steps of `setResourceTimingBufferSize(maxSize)`: the new size limit.
+  No entry goes away. The limit stays for the later fetches, thus the
+  global object gets its server.
+  """
+  @spec resource_limit(non_neg_integer()) :: :ok
+  def resource_limit(max_size) do
+    {server, _table, _counter} = share()
+    call(server, {:resource_limit, max_size}, :ok)
+  end
+
+  @doc """
+  The store of the listeners of the `Performance` object of the global
+  object. With `start: false`, a global object with no server or no store
+  gives `nil`.
+  """
+  @spec store(keyword()) :: pid() | nil
+  def store(options \\ []) do
+    case {Process.get(@server_key), Keyword.get(options, :start, true)} do
+      {nil, false} ->
+        nil
+
+      {nil, true} ->
+        {server, _table, _counter} = share()
+        call(server, {:store, true}, nil)
+
+      {{{server, _table, _counter}, _role}, start} ->
+        call(server, {:store, start}, nil)
     end
   end
 
@@ -284,8 +369,15 @@ defmodule Web.Internal.PerformanceTimeline do
       nil ->
         # The buffer of the process stays as its copy.
         entries = Process.get(@entries_key, [])
-        {:ok, server} = GenServer.start(__MODULE__, {self(), Enum.reverse(entries)})
-        timeline = GenServer.call(server, :timeline)
+        ref = make_ref()
+        {:ok, server} = GenServer.start(__MODULE__, {self(), ref, Enum.reverse(entries)})
+
+        # The server sends the timeline before the end of its start.
+        timeline =
+          receive do
+            {^ref, {^server, _table, _counter} = timeline} -> timeline
+          end
+
         _previous = Process.put(@version_key, 0)
         _previous = Process.put(@server_key, {timeline, :own})
         timeline
@@ -377,15 +469,51 @@ defmodule Web.Internal.PerformanceTimeline do
       )
   end
 
+  @doc false
+  # The task "fire a buffer full event" of the Resource Timing Standard, in
+  # the callback process. The task gives no event to the runner: it fires
+  # its events itself, at the `Performance` object.
+  def run_buffer_full({server, _table, _counter} = timeline) do
+    :ok = enter(timeline)
+    buffer_full(server)
+    nil
+  after
+    _reply = call(server, :task_done, :ok)
+  end
+
+  # One round of the loop "while resource timing secondary buffer is not
+  # empty". The server takes "number of excess entries before" and "can
+  # add resource timing entry", and then copies the secondary buffer and
+  # compares the sizes. An empty secondary buffer ends the task: the server
+  # sets the flag down in the same step, thus no entry stays in the
+  # secondary buffer with the flag down.
+  defp buffer_full(server) do
+    case call(server, :begin_buffer_full, :done) do
+      :done ->
+        :ok
+
+      {before, can_add?, store} ->
+        # The steps "fire an event": the event is trusted.
+        if not can_add? do
+          event = Web.Event.__create__("resourcetimingbufferfull")
+          Dispatch.dispatch(Web.Performance.__target__(), event, store, trusted: true)
+        end
+
+        case call(server, {:copy_secondary, before}, :done) do
+          :again -> buffer_full(server)
+          :done -> :ok
+        end
+    end
+  end
+
   # ---------------------------------------------------------------------------
   # The server
   # ---------------------------------------------------------------------------
 
   @impl true
-  def init({global, entries}) do
+  def init({global, ref, entries}) do
     Process.flag(:message_queue_data, :off_heap)
     gate = :atomics.new(1, signed: false)
-    {:ok, runner} = Runner.start_link(gate)
 
     # The performance entry buffer. The earlier entries of the process had
     # their steps "queue a PerformanceEntry": they have no writer.
@@ -394,12 +522,15 @@ defmodule Web.Internal.PerformanceTimeline do
     for entry <- entries,
         do: :ets.insert(table, {:erlang.unique_integer([:monotonic]), entry, nil})
 
+    counter = :atomics.new(1, signed: false)
+    send(global, {ref, {self(), table, counter}})
+
     {:ok,
      %{
        global: global,
        monitor: Process.monitor(global),
        table: table,
-       counter: :atomics.new(1, signed: false),
+       counter: counter,
        # The key of the last entry that the server got from each process.
        queued: %{},
        # The state of each observer, by its token.
@@ -409,10 +540,28 @@ defmodule Web.Internal.PerformanceTimeline do
        registered: [],
        # The flag "performance observer task queued" of the global object.
        task_queued: false,
+       # The tasks of the performance timeline task source that wait for the
+       # callback process, in their sequence: `:observer` or `:buffer_full`.
+       tasks: :queue.new(),
        # The callback process has a task.
        task_running: false,
-       runner: runner,
-       gate: gate
+       # The callback process, or `nil` before the first observer or task.
+       runner: nil,
+       gate: gate,
+       # The resource timing buffer: its size limit, its current size, the
+       # flag "resource timing buffer full event pending", the secondary
+       # buffer and its current size, and the dropped entries count of the
+       # tuple of "resource".
+       resource: %{
+         limit: @resource_limit,
+         size: 0,
+         pending: false,
+         secondary: :queue.new(),
+         secondary_size: 0,
+         dropped: 0
+       },
+       # The store of the listeners of the `Performance` object.
+       store: nil
      }}
   end
 
@@ -423,8 +572,6 @@ defmodule Web.Internal.PerformanceTimeline do
   end
 
   @impl true
-  def handle_call(:timeline, _from, state), do: {:reply, timeline(state), state}
-
   def handle_call({:new_observer, token, callback}, _from, state) do
     observer = %{
       callback: callback,
@@ -434,6 +581,7 @@ defmodule Web.Internal.PerformanceTimeline do
       requires_dropped_entries: false
     }
 
+    state = start_runner(state)
     {:reply, :ok, %{state | observers: Map.put(state.observers, token, observer)}}
   end
 
@@ -448,6 +596,53 @@ defmodule Web.Internal.PerformanceTimeline do
 
   def handle_call(:task_done, _from, state) do
     {:reply, :ok, send_task(%{state | task_running: false})}
+  end
+
+  def handle_call({:resource, entry}, _from, state) do
+    {:reply, :ok, state |> queue_entry(entry) |> add_resource_entry(entry)}
+  end
+
+  def handle_call(:clear_resources, _from, state) do
+    :ok = delete(state.table, "resource", nil)
+    :atomics.add(state.counter, 1, 1)
+    {:reply, :ok, put_resource(state, size: 0)}
+  end
+
+  def handle_call({:resource_limit, max_size}, _from, state) do
+    {:reply, :ok, put_resource(state, limit: max_size)}
+  end
+
+  def handle_call({:store, start}, _from, state) do
+    case state do
+      %{store: nil} when start ->
+        store = Store.start(state.global, :with_owner)
+        {:reply, store, %{state | store: store}}
+
+      %{store: store} ->
+        {:reply, store, state}
+    end
+  end
+
+  def handle_call(:begin_buffer_full, _from, %{resource: resource} = state) do
+    if resource.secondary_size == 0 do
+      {:reply, :done, put_resource(state, pending: false)}
+    else
+      can_add? = resource.size < resource.limit
+      {:reply, {resource.secondary_size, can_add?, state.store}, state}
+    end
+  end
+
+  def handle_call({:copy_secondary, before}, _from, state) do
+    state = copy_secondary(state)
+
+    # "If number of excess entries before is lower than or equals number of
+    # excess entries after": the secondary buffer is dropped.
+    if before <= state.resource.secondary_size do
+      state = put_resource(state, secondary: :queue.new(), secondary_size: 0, pending: false)
+      {:reply, :done, state}
+    else
+      {:reply, :again, state}
+    end
   end
 
   def handle_call({token, request}, _from, state) when is_reference(token) do
@@ -469,7 +664,7 @@ defmodule Web.Internal.PerformanceTimeline do
   @impl true
   def terminate(_reason, state) do
     :atomics.put(state.gate, 1, 1)
-    Runner.stop(state.runner)
+    if state.runner, do: Runner.stop(state.runner)
   end
 
   # ---------------------------------------------------------------------------
@@ -477,10 +672,11 @@ defmodule Web.Internal.PerformanceTimeline do
   # ---------------------------------------------------------------------------
 
   # The steps "queue a PerformanceEntry" for the observers: each registered
-  # observer whose options list has the type of the entry gets it. The
-  # entry is in the table already. The steps "should add entry" return true
-  # for a mark and a measure. A task with no entry in a buffer does
-  # nothing, thus only an interested observer queues the task.
+  # observer whose options list has the type of the entry gets it. A mark
+  # or a measure is in the table already, and a resource entry goes to the
+  # resource timing buffer after this step. The steps "should add entry"
+  # return true for each type of the library. A task with no entry in a
+  # buffer does nothing, thus only an interested observer queues the task.
   defp queue_entry(state, entry) do
     interested =
       for {token, options} <- state.registered,
@@ -501,33 +697,123 @@ defmodule Web.Internal.PerformanceTimeline do
 
   # The steps "queue the PerformanceObserver task".
   defp queue_task(%{task_queued: true} = state), do: state
-  defp queue_task(state), do: send_task(%{state | task_queued: true})
 
-  # The task goes to the callback process when it has no task. It runs in
-  # the empty context, as the AsyncContext proposal specifies for the
+  defp queue_task(state) do
+    send_task(%{state | task_queued: true, tasks: :queue.in(:observer, state.tasks)})
+  end
+
+  # The step "queue a task on the performance timeline task source to run
+  # fire a buffer full event".
+  defp queue_buffer_full(state) do
+    send_task(%{state | tasks: :queue.in(:buffer_full, state.tasks)})
+  end
+
+  # The callback process of the global object.
+  defp start_runner(%{runner: nil} = state) do
+    {:ok, runner} = Runner.start_link(state.gate)
+    %{state | runner: runner}
+  end
+
+  defp start_runner(state), do: state
+
+  # The next task goes to the callback process when it has no task. It runs
+  # in the empty context, as the AsyncContext proposal specifies for the
   # callbacks of an observer.
-  defp send_task(%{task_queued: true, task_running: false} = state) do
-    Runner.run_task(state.runner, %{
-      build: {__MODULE__, :run_task, [timeline(state)]},
-      snapshot: %Snapshot{},
-      target: nil,
-      store: nil
-    })
+  defp send_task(%{task_running: false} = state) do
+    case :queue.out(state.tasks) do
+      {{:value, task}, tasks} ->
+        function = if task == :observer, do: :run_task, else: :run_buffer_full
 
-    %{state | task_running: true}
+        state = start_runner(state)
+
+        Runner.run_task(state.runner, %{
+          build: {__MODULE__, function, [timeline(state)]},
+          snapshot: %Snapshot{},
+          target: nil,
+          store: nil
+        })
+
+        %{state | tasks: tasks, task_running: true}
+
+      {:empty, _tasks} ->
+        state
+    end
   end
 
   defp send_task(state), do: state
 
+  # The steps "add a PerformanceResourceTiming entry". An entry that does
+  # not go to the buffer adds one to the dropped entries count, as the steps
+  # "determine if a performance entry buffer is full" do for the tuple of
+  # "resource": its observers see the count before the task drops the
+  # entry. The browsers count the same way.
+  #
+  # With no listener and no task of the callback process, the server does
+  # the buffer full task at once, in the same step: the event has no
+  # listener, the buffer stays full, and the entry goes away. No task can
+  # run before that task, and the calls of the other processes can come
+  # before or after it. Thus a process that fetches many times, and has no
+  # listener, starts no task for each entry.
+  defp add_resource_entry(%{resource: resource} = state, entry) do
+    cond do
+      resource.size < resource.limit and not resource.pending ->
+        insert(state, [entry])
+        put_resource(state, size: resource.size + 1)
+
+      state.store == nil and not state.task_running and :queue.is_empty(state.tasks) ->
+        put_resource(state, dropped: resource.dropped + 1)
+
+      true ->
+        state =
+          put_resource(state,
+            dropped: resource.dropped + 1,
+            secondary: :queue.in(entry, resource.secondary),
+            secondary_size: resource.secondary_size + 1,
+            pending: true
+          )
+
+        if resource.pending, do: state, else: queue_buffer_full(state)
+    end
+  end
+
+  # The steps "copy secondary buffer": the oldest entries go to the buffer
+  # while it can take them.
+  defp copy_secondary(%{resource: resource} = state) do
+    count = min(resource.secondary_size, max(resource.limit - resource.size, 0))
+    {copied, rest} = :queue.split(count, resource.secondary)
+    insert(state, :queue.to_list(copied))
+
+    put_resource(state,
+      size: resource.size + count,
+      secondary: rest,
+      secondary_size: resource.secondary_size - count
+    )
+  end
+
+  # The entries go to the end of the table, and the process of the global
+  # object reads the table again.
+  defp insert(_state, []), do: :ok
+
+  defp insert(state, entries) do
+    for entry <- entries,
+        do: :ets.insert(state.table, {:erlang.unique_integer([:monotonic]), entry, nil})
+
+    :atomics.add(state.counter, 1, 1)
+  end
+
+  defp put_resource(state, changes),
+    do: %{state | resource: Map.merge(state.resource, Map.new(changes))}
+
   # Step 3 of the task, for one observer: a copy of its observer buffer,
   # and the options of the callback. The registry gives "mark" and
-  # "measure" an infinite maxBufferSize: no entry is dropped, thus the
-  # dropped entries count is 0.
+  # "measure" an infinite maxBufferSize: their dropped entries count is 0.
   defp take_buffer(state, token) do
     case state.observers do
       %{^token => %{buffer: [_ | _] = buffer} = observer} ->
         options =
-          if observer.requires_dropped_entries, do: %{dropped_entries_count: 0}, else: %{}
+          if observer.requires_dropped_entries,
+            do: %{dropped_entries_count: dropped_count(state, token)},
+            else: %{}
 
         observer = %{observer | buffer: [], requires_dropped_entries: false}
         state = %{state | observers: Map.put(state.observers, token, observer)}
@@ -536,6 +822,18 @@ defmodule Web.Internal.PerformanceTimeline do
       _empty ->
         {:reply, :empty, state}
     end
+  end
+
+  # Step 3.6 of the task: the sum of the dropped entries counts of the
+  # types of the options list of the observer.
+  defp dropped_count(state, token) do
+    types =
+      for {^token, options} <- state.registered,
+          option <- options,
+          type <- Map.get(option, :entry_types) || [option.type],
+          do: type
+
+    if "resource" in types, do: state.resource.dropped, else: 0
   end
 
   # The steps 4 to 7 of `observe(options)`.
@@ -612,9 +910,10 @@ defmodule Web.Internal.PerformanceTimeline do
 
   # Step 7.4: the entries of the type in the performance entry buffer go
   # to the observer buffer, in their sequence, and the task is queued. The
-  # steps "should add entry" return true for a mark and a measure. An entry
-  # that the server did not get yet gets to the observer from its queue
-  # step.
+  # steps "should add entry" return true for each type of the library. An
+  # entry that the server did not get yet gets to the observer from its
+  # queue step. The buffer of "resource" is the resource timing buffer: an
+  # entry of the secondary buffer is not in the table.
   defp add_buffered(state, token, type) do
     buffered =
       for {key, entry, writer} <- :ets.tab2list(state.table),

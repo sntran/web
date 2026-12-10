@@ -490,6 +490,66 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
     end
   end
 
+  describe "a response whose body ends before the promise settles" do
+    # The server answers when the test releases it, with the full response
+    # in one write. Then it keeps the connection open.
+    defp held_server do
+      test = self()
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, port} = :inet.port(listener)
+
+      spawn_link(fn ->
+        {:ok, socket} = :gen_tcp.accept(listener)
+        {:ok, _request} = :gen_tcp.recv(socket, 0)
+        send(test, {:held, self()})
+        receive do: (:release -> :ok)
+        :ok = :gen_tcp.send(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        read_until_closed(socket)
+      end)
+
+      "http://localhost:#{port}/"
+    end
+
+    # The messages that the traced process sent, in their sequence.
+    defp sent_messages(pid) do
+      receive do
+        {:trace, ^pid, :send, message, _to} -> [message | sent_messages(pid)]
+        {:trace, ^pid, _event, _message} -> sent_messages(pid)
+      after
+        0 -> []
+      end
+    end
+
+    test "gives its connection back to the pool before the promise settles" do
+      promise = fetch(held_server())
+      assert_receive {:held, server}
+
+      # The process of the request gets the subscription of the waiter
+      # before the response: the promise settles when the body ends.
+      pid = promise.pid
+      :erlang.trace(pid, true, [:send, :receive])
+      waiter = Task.async(fn -> await(promise) end)
+      assert_receive {:trace, ^pid, :receive, {:subscribe, _ref}}
+      send(server, :release)
+      assert Task.await(waiter).status == 200
+
+      trace = :erlang.trace_delivered(pid)
+      assert_receive {:trace_delivered, ^pid, ^trace}
+
+      steps =
+        for message <- sent_messages(pid),
+            step = step(message),
+            step != nil,
+            do: step
+
+      assert steps == [:checkin, :settle]
+    end
+
+    defp step({:checkin, _slot, _conn}), do: :checkin
+    defp step({:web_promise, _ref, _outcome}), do: :settle
+    defp step(_message), do: nil
+  end
+
   # The window of HTTP/2 is 65_535 bytes at the start of a connection.
   describe "the HTTP/2 connection of a TLS origin with the two versions" do
     setup do

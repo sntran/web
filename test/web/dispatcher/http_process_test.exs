@@ -48,8 +48,19 @@ defmodule Web.Dispatcher.HTTPProcessTest do
 
     :erlang.trace(pid, true, [:procs])
     send(pid, :go)
-    assert_receive {:trace, ^pid, :spawn, request, _mfa}, 1_000
-    {%{pid: pid}, request}
+    {%{pid: pid}, request_spawn(pid)}
+  end
+
+  # The fetch can also start the server of the timeline of the global object
+  # (a process of `:proc_lib`). The process of the request starts from a
+  # function.
+  defp request_spawn(pid) do
+    assert_receive {:trace, ^pid, :spawn, child, mfa}, 1_000
+
+    case mfa do
+      {:erlang, :apply, _} -> child
+      _ -> request_spawn(pid)
+    end
   end
 
   defp await_fetch(%{pid: pid}) do

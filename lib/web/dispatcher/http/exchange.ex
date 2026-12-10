@@ -31,15 +31,41 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # that no reader took: `credit/1` gives the bytes that left its buffer.
   # This is the backpressure. A connection of HTTP/2 that the requests share
   # does not stop: the other requests use it also.
+  #
+  # ## The times of Resource Timing
+  #
+  # The steps of the Fetch Standard record times for the entry of the fetch
+  # (see `Web.Internal.ResourceTiming`), and `timing/0` gives them:
+  #
+  #   * a new connection has its connection timing info in the private
+  #     data of the HTTP client (`Mint.HTTP.put_private/3`): the look-up of
+  #     the name, the connect, and the ALPN protocol. It stays with the
+  #     connection in the pool. See `mint_connect/4`.
+  #   * the final network-request start time is the time before the request
+  #     goes to the HTTP client.
+  #   * the final network-response start time of a response is the time of
+  #     the first message of the socket that has bytes of it. On a shared
+  #     connection, its process gives the time of each message with the
+  #     events (`{:received, time}`), and the connection and the request
+  #     times with the first events (`{:sent, connection, time}`).
+  #   * the encoded size is the size of the data of the body, and the
+  #     decoded size is the size of the pieces after the content decoding.
 
   alias Web.Dispatcher.HTTP.Multiplex
   alias Web.Dispatcher.HTTP.Pool
   alias Web.Internal.Address
   alias Web.Internal.Bytes
   alias Web.Internal.ContentDecoder
+  alias Web.Internal.ResourceTiming
 
   @state {__MODULE__, :state}
   @events {__MODULE__, :events}
+  # The decoded size of the body: the bytes of the pieces that the process
+  # gave.
+  @decoded {__MODULE__, :decoded}
+  # The key of the connection timing info in the private data of a
+  # connection of the HTTP client.
+  @timing :web_connection_timing
   # The bytes of the body that the process gave and that did not leave its
   # buffer. The content decoder gives its pieces to a function with no
   # other argument, thus the count is not in the state.
@@ -101,11 +127,24 @@ defmodule Web.Dispatcher.HTTP.Exchange do
       pump: nil,
       pending: "",
       body_end: :sent,
-      ack?: false
+      ack?: false,
+      # The times and the sizes of Resource Timing: see `timing/0`. The
+      # time of the current message of the network, and of the first
+      # message of the current response.
+      connection: nil,
+      request_start: 0.0,
+      received_at: 0.0,
+      byte_at: nil,
+      first_interim_start: 0.0,
+      final_response_start: 0.0,
+      encoded_size: 0,
+      coding: "",
+      content_encoding: ""
     }
 
     Process.put(@events, :queue.new())
     Process.put(@inflight, 0)
+    Process.put(@decoded, 0)
 
     case state.protocols do
       [:http2] -> start_multiplex(state)
@@ -114,6 +153,29 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   rescue
     error -> {:error, error}
   end
+
+  @doc """
+  The parts of the fetch timing info and of the response body info that the
+  request on the network gave: see `Web.Internal.ResourceTiming`.
+  """
+  @spec timing() :: ResourceTiming.network()
+  def timing do
+    state = Process.get(@state)
+
+    %{
+      connection: state.connection,
+      request_start: state.request_start,
+      first_interim_start: state.first_interim_start,
+      final_response_start: state.final_response_start,
+      encoded_size: state.encoded_size,
+      decoded_size: Process.get(@decoded),
+      content_encoding: state.content_encoding
+    }
+  end
+
+  @doc "The connection timing info of a connection of the HTTP client."
+  @spec connection_timing(Mint.HTTP.t()) :: ResourceTiming.connection() | nil
+  def connection_timing(conn), do: Mint.HTTP.get_private(conn, @timing)
 
   @doc "The next event of the response, or `:none` when no event is ready."
   @spec next() :: {:ok, term()} | :none
@@ -182,8 +244,9 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   @doc """
   The process used the end of the response: the connection goes back to
-  the pool. The process calls this after it settled the promise, thus the
-  return of the socket does not delay the response.
+  the pool. The process calls this before a reader gets the end of the
+  body, thus a fetch that starts after the end can use the same
+  connection.
   """
   @spec finish() :: :ok
   def finish do
@@ -232,12 +295,117 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   end
 
   @doc false
-  # Opens a connection of the HTTP client. An IP address goes as a tuple:
-  # see `Web.Internal.Address`.
+  # Opens a connection of the HTTP client, and records its connection
+  # timing info (the steps "obtain a connection" and "create a connection"
+  # of the Fetch Standard) in its private data. An IP address goes as a
+  # tuple: see `Web.Internal.Address`.
+  #
+  # The process looks up a name itself, then the HTTP client connects to
+  # each address in sequence, as `:gen_tcp.connect/4` does with a name: the
+  # same addresses (the family of `:gen_tcp`, see `lookup?/1`), and the
+  # same errors. The connect timeout is for the look-up and the connects,
+  # as in `:gen_tcp`. The option `:hostname` keeps the header `Host`, the
+  # server name of TLS, and the check of the certificate.
+  #
+  # The HTTP client connects and does the TLS handshake in one step, and
+  # the library uses no internal module of it: the secure connection start
+  # time is the connection start time.
   @spec mint_connect(:http | :https, String.t(), :inet.port_number(), keyword()) ::
           {:ok, Mint.HTTP.t()} | {:error, term()}
   def mint_connect(scheme, host, port, options) do
-    Mint.HTTP.connect(scheme, Address.mint(host), port, Address.mint_options(host, options))
+    options = Address.mint_options(host, options)
+
+    # An IP address has no look-up. With no look-up of the process, the
+    # times of the look-up are the connection start time.
+    case Address.ip(host) do
+      {:ok, address} ->
+        connect_each([address], scheme, port, options, :infinity, nil)
+
+      :error ->
+        if lookup?(options),
+          do: lookup_connect(scheme, host, port, options),
+          else: connect_each([host], scheme, port, options, :infinity, nil)
+    end
+  end
+
+  # The look-up of the process gives the addresses of `:gen_tcp` when the
+  # system and the options select the defaults: the back end `inet` of
+  # `:gen_tcp`, and the module `inet_tcp` (IPv4 addresses). An option of
+  # the family, of the module, or of the local address can change them:
+  # then the HTTP client looks up the name itself.
+  defp lookup?(options) do
+    transport = Keyword.get(options, :transport_opts, [])
+
+    # The HTTP client takes the transport options as a keyword list: the
+    # atoms `:inet6` and `:local` are not possible.
+    Application.get_env(:kernel, :inet_backend, :inet) == :inet and
+      Keyword.get(:inet.get_rc(), :tcp, :inet_tcp) == :inet_tcp and
+      not Enum.any?(transport, fn {key, _value} ->
+        key in [:tcp_module, :ip, :ifaddr, :inet_backend]
+      end)
+  end
+
+  defp lookup_connect(scheme, host, port, options) do
+    timeout = Keyword.get(Keyword.get(options, :transport_opts, []), :timeout, :infinity)
+    deadline = if timeout == :infinity, do: :infinity, else: now() + timeout
+    lookup_start = ResourceTiming.now()
+
+    case :inet.getaddrs(String.to_charlist(host), :inet, timeout) do
+      {:ok, addresses} ->
+        times = {lookup_start, ResourceTiming.now()}
+        connect_each(addresses, scheme, port, options, deadline, times)
+
+      # `:gen_tcp.connect/4` exits for a name that is not valid.
+      {:error, :einval} ->
+        exit(:badarg)
+
+      {:error, reason} ->
+        {:error, %Mint.TransportError{reason: reason}}
+    end
+  end
+
+  # The connects to the addresses, in sequence. A connect that fails with
+  # an error of the system goes to the next address, as `:gen_tcp` does;
+  # the time limit, and a failure of the TLS handshake (`:closed` or a
+  # tuple) stop. The connection start time is the time of the last try.
+  defp connect_each([address | rest], scheme, port, options, deadline, lookup) do
+    connect_start = ResourceTiming.now()
+    options = put_timeout(options, deadline)
+
+    case Mint.HTTP.connect(scheme, address, port, options) do
+      {:ok, conn} ->
+        connect_end = ResourceTiming.now()
+        {lookup_start, lookup_end} = lookup || {connect_start, connect_start}
+        secure_start = if scheme == :https, do: connect_start, else: 0.0
+        alpn = ResourceTiming.alpn(scheme, Mint.HTTP.protocol(conn))
+
+        timing =
+          ResourceTiming.connection(
+            lookup_start,
+            lookup_end,
+            connect_start,
+            connect_end,
+            secure_start,
+            alpn
+          )
+
+        {:ok, Mint.HTTP.put_private(conn, @timing, timing)}
+
+      {:error, %Mint.TransportError{reason: reason}}
+      when rest != [] and is_atom(reason) and reason not in [:timeout, :closed] ->
+        connect_each(rest, scheme, port, options, deadline, lookup)
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp put_timeout(options, :infinity), do: options
+
+  defp put_timeout(options, deadline) do
+    transport = Keyword.get(options, :transport_opts, [])
+    timeout = max(deadline - now(), 0)
+    Keyword.put(options, :transport_opts, Keyword.put(transport, :timeout, timeout))
   end
 
   @doc false
@@ -428,16 +596,26 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # server closes it.
   defp handle(message, %{phase: phase, conn: conn} = state)
        when phase in [:open, :finished] and conn != nil do
+    time = ResourceTiming.now()
+
     case Mint.HTTP.stream(conn, message) do
       :unknown ->
         :unknown
 
       {:ok, conn, responses} ->
-        %{state | conn: conn, armed?: false} |> responses(responses) |> after_batch(nil)
+        %{state | conn: conn, armed?: false}
+        |> received(time)
+        |> responses(responses)
+        |> after_batch(nil)
+
         :handled
 
       {:error, conn, reason, responses} ->
-        %{state | conn: conn, armed?: false} |> responses(responses) |> after_batch(reason)
+        %{state | conn: conn, armed?: false}
+        |> received(time)
+        |> responses(responses)
+        |> after_batch(reason)
+
         :handled
     end
   end
@@ -467,7 +645,17 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   defp send_request(conn, reused?, state) do
     {argument, pending, body_end} = body_argument(conn, state.body)
-    state = %{state | conn: conn, reused?: reused?}
+
+    # The final connection timing info, and the final network-request start
+    # time.
+    state = %{
+      state
+      | conn: conn,
+        reused?: reused?,
+        connection: connection_timing(conn),
+        request_start: ResourceTiming.now(),
+        byte_at: nil
+    }
 
     case Mint.HTTP.request(conn, state.method, state.path, state.headers, argument) do
       {:ok, conn, ref} ->
@@ -816,13 +1004,40 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # The events of the response
   # ---------------------------------------------------------------------------
 
-  defp response_event({:status, status}, state), do: %{state | status: status, started?: true}
+  # The time of a message of the network. Before the status of a response,
+  # the message has the first byte of the response.
+  defp response_event({:received, time}, state), do: received(state, time)
+
+  # The connection and the request of a shared connection.
+  defp response_event({:sent, connection, request_start}, state),
+    do: %{state | connection: connection, request_start: request_start}
+
+  # The final network-response start time is the time of the first byte of
+  # the response, and the first interim network-response start time is the
+  # time of the first interim response.
+  defp response_event({:status, status}, state) do
+    start = state.byte_at || state.received_at
+
+    first_interim =
+      if status in 100..199 and state.first_interim_start == 0.0,
+        do: start,
+        else: state.first_interim_start
+
+    %{
+      state
+      | status: status,
+        started?: true,
+        final_response_start: start,
+        first_interim_start: first_interim
+    }
+  end
 
   # An informational response (a status from 100 to 199, but not 101) comes
-  # before the response. The Fetch Standard ignores it.
+  # before the response. The Fetch Standard ignores it. The next message
+  # has the first byte of the next response.
   defp response_event({:headers, _headers}, %{kind: :head, status: status} = state)
        when status in 100..199 and status != 101 do
-    %{state | status: nil}
+    %{state | status: nil, byte_at: nil}
   end
 
   defp response_event({:headers, headers}, %{kind: :head} = state) do
@@ -836,14 +1051,28 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     emit({:head, kind, state.status, headers, location, state.protocol})
 
     case kind do
-      :body -> %{state | kind: :body, decoder: ContentDecoder.new(headers)}
-      :redirect_error -> stop(state)
-      kind -> %{state | kind: kind}
+      :body ->
+        coding = ResourceTiming.content_encoding(headers)
+        %{state | kind: :body, decoder: ContentDecoder.new(headers), coding: coding}
+
+      :redirect_error ->
+        stop(state)
+
+      kind ->
+        %{state | kind: kind}
     end
   end
 
-  # The decoder keeps the data: `drain/1` takes its output.
+  # The decoder keeps the data: `drain/1` takes its output. The steps of
+  # "HTTP-network fetch" for the transmitted bytes: the content encoding of
+  # the response body info, and its encoded size.
   defp response_event({:data, data}, %{kind: :body} = state) do
+    state = %{
+      state
+      | content_encoding: state.coding,
+        encoded_size: state.encoded_size + byte_size(data)
+    }
+
     case state.decoder do
       nil ->
         emit_piece(data)
@@ -908,10 +1137,22 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     %{state | phase: :failed, kind: :closed}
   end
 
-  # A piece of the body counts in the bytes that the process has.
+  # A piece of the body counts in the bytes that the process has, and in
+  # the decoded size.
   defp emit_piece(piece) do
     emit({:data, piece})
     Process.put(@inflight, Process.get(@inflight) + byte_size(piece))
+    Process.put(@decoded, Process.get(@decoded) + byte_size(piece))
+  end
+
+  defp received(state, time) do
+    first? = state.kind == :head and state.status == nil
+
+    %{
+      state
+      | received_at: time,
+        byte_at: if(first?, do: state.byte_at || time, else: state.byte_at)
+    }
   end
 
   # The decoder gives its pieces while the process has less than the limit

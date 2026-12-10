@@ -765,6 +765,54 @@ defmodule Web.TLA.ModelCheckTest do
     end
   end
 
+  describe "ResourceTiming" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("ResourceTiming"))
+    end
+
+    test "a process of a request that does not wait for the server is found" do
+      assert_violates(SpecModel.check("ResourceTiming", bug("cast_add")), "ReadAfterEnd")
+    end
+
+    test "a call of a server that stopped that waits is found" do
+      assert_violates(SpecModel.check("ResourceTiming", bug("call_waits_dead")), "RequestsEnd")
+    end
+
+    test "an entry that goes to the buffer while the event is pending is found" do
+      assert_violates(SpecModel.check("ResourceTiming", bug("no_pending_check")), "Ordered")
+    end
+
+    test "an observer that does not get the entries of the secondary buffer is found" do
+      assert_violates(
+        SpecModel.check("ResourceTiming", bug("observe_only_buffered")),
+        "ObserverGetsEach"
+      )
+    end
+
+    test "a buffer full task for each entry of the secondary buffer is found" do
+      assert_violates(SpecModel.check("ResourceTiming", bug("fire_each_entry")), "OneFullTask")
+    end
+
+    test "a dropped entry that is not in the dropped entries count is found" do
+      assert_violates(SpecModel.check("ResourceTiming", bug("no_count")), "CountCoversDrops")
+    end
+
+    test "an event while the buffer has space is found" do
+      assert_violates(
+        SpecModel.check("ResourceTiming", bug("event_with_space")),
+        "EventOnlyWhenFull"
+      )
+    end
+
+    test "a task that ends with the secondary buffer and the flag, as the text says, is found" do
+      assert_violates(SpecModel.check("ResourceTiming", bug("keep_secondary")), "Settles")
+    end
+
+    test "a task that ends after one round is found" do
+      assert_violates(SpecModel.check("ResourceTiming", bug("no_loop")), "SecondaryHasFlag")
+    end
+  end
+
   describe "ResponseBody" do
     test "the design has all its properties" do
       assert_holds(SpecModel.check("ResponseBody"))

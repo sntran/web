@@ -515,8 +515,9 @@ defmodule Web.Dispatcher.HTTPTest do
     try do
       send(task_pid, :go)
 
-      # The process of the request, which is also the promise.
-      assert_receive {:trace, ^task_pid, :spawn, request_pid, _mfa}, 1000
+      # The process of the request, which is also the promise. The fetch
+      # also starts the server of the timeline (a process of `:proc_lib`).
+      assert_receive {:trace, ^task_pid, :spawn, request_pid, {:erlang, :apply, _}}, 1000
       Process.exit(request_pid, :kill)
 
       # The process is the promise: the await gets the error of a promise

@@ -522,6 +522,17 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- The HTTP client of `Web.fetch/2` has its own HTTP/1.1 connection (RFC
+  9112): a request encoder and a response parser. Mint stays for HTTP/2.
+  The library also opens the socket itself (`:gen_tcp` and `:ssl`), with
+  the same TLS options and checks as before, and selects the protocol with
+  ALPN. The speed of a small `fetch` does not change. A caller sees the
+  same errors, with these changes: the field `module` of a
+  `Mint.HTTPError` of HTTP/1.1 is an internal module of the library; a head
+  of a response above 256 KiB gives `{:response_line_too_long, 262144}` or
+  `{:max_header_list_size_exceeded, 262144}`; and two `content-length`
+  values that are not the same give `{:invalid_content_length_header,
+  value}` (the same values are one value, as RFC 9112 permits).
 - **Breaking:** `Web.fetch/2` blocks the bad ports of the Fetch Standard
   ("port blocking", step 7 of "main fetch"): a request to an `http:` or
   `https:` URL with a bad port, for example 25 or 6667, rejects with
@@ -1582,6 +1593,10 @@ All notable changes to this project are documented in this file.
 
 ### Security
 
+- The HTTP/1.1 response parser refuses the responses of request smuggling
+  and response splitting (RFC 9112, section 11): `transfer-encoding` with
+  `content-length`, `content-length` values that are not the same, a bare
+  CR, a NUL, and a chunk line that is not valid.
 - **Breaking:** a TLS socket from `Web.connect/2` or
   `Web.Socket.start_tls/1` verifies the certificate of the server and its
   host name. Before, the default was `verify: :verify_none`: the socket
@@ -1593,6 +1608,17 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- `Web.fetch/2` sends each byte of a header value that the Fetch Standard
+  permits (each byte except 0x00, 0x0A, and 0x0D) over HTTP/1.1, also a
+  control character and a byte above 0x7E. Mint refused these values.
+- A response header value keeps its control characters (except 0x00, 0x0A,
+  and 0x0D) and its bytes above 0x7E. An obs-fold becomes a space, as RFC
+  9112 specifies for a user agent.
+- An HTTP/1.1 response with the status 101 closes its connection: the
+  connection does not go back to the pool. A failed ALPN closes the socket.
+- The option `partial_chain` of a TLS connection finds a trusted CA in the
+  CA certificates of the system. A UTCTime year from 50 to 99 of a
+  certificate is 1950 to 1999, as RFC 5280 specifies.
 - `Web.fetch/2` with a signal that is aborted before the fetch cancels a
   stream body of the request with the abort reason, as the steps "abort
   the fetch() call" specify.

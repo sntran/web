@@ -302,8 +302,9 @@ defmodule Web do
       - `:headers` (Map.t | List.t | Web.Headers.t) - Request headers.
       - `:body` (any) - Request payload.
       - `:redirect` (`"follow" | "error" | "manual"`) - Redirect handling mode.
-      - `:signal` (`Web.AbortSignal.t()`) - Optional abort signal. Each other
-        value except `nil` gives a rejection with `Web.TypeError`.
+      - `:signal` (`Web.AbortSignal.t()`) - Optional abort signal. `nil` is
+        `null`: the fetch does not follow the signal of an input request.
+        Each other value gives a rejection with `Web.TypeError`.
 
   ## The schemes
 

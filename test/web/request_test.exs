@@ -99,15 +99,33 @@ defmodule Web.RequestTest do
       refute Web.ReadableStream.disturbed?(input.body)
     end
 
-    # A `nil` signal is a member that is not given: the new signal depends
-    # on the signal of the input request.
+    # The option `signal: nil` is the member `signal: null`: "If
+    # init["signal"] exists, then set signal to it". The new signal depends
+    # on no signal. An option that is not given keeps the signal of the
+    # input request.
     controller = Web.AbortController.new()
     request = Request.new("http://example.com", signal: controller.signal)
-    copy = Request.new(request, signal: nil)
-    assert copy.signal.lazy == {elem(copy.signal.lazy, 0), controller.signal}
+    removed = Request.new(request, signal: nil)
+    kept = Request.new(request, method: "POST")
+    assert removed.signal.lazy == {0, nil}
     assert Request.new("http://example.com", signal: nil).signal.lazy == {0, nil}
     Web.AbortController.abort(controller, :stop)
-    assert Web.AbortSignal.reason(copy.signal) == :stop
+    refute Web.AbortSignal.aborted?(removed.signal)
+    assert Web.AbortSignal.reason(kept.signal) == :stop
+  end
+
+  test "new/2 with signal: nil does not follow the ambient signal" do
+    controller = Web.AbortController.new()
+    source = Web.AbortSignal.__source__(controller.signal)
+
+    {removed, kept} =
+      Web.AsyncContext.with_signal(source, fn ->
+        {Request.new("http://example.com", signal: nil), Request.new("http://example.com")}
+      end)
+
+    Web.AbortController.abort(controller, :stop)
+    refute Web.AbortSignal.aborted?(removed.signal)
+    assert Web.AbortSignal.reason(kept.signal) == :stop
   end
 
   test "new/2 normalizes tuple-list headers into Web.Headers" do

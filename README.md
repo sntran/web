@@ -1015,13 +1015,13 @@ when the server also has no request in progress. For a file that loads
 | `URLPattern` | 373 | 373 | 0 | 0 | 0 | 0 |
 | The streams, the readers, the writers, and the strategies | 1157 | 1030 | 109 | 1 | 0 | 17 |
 | `CompressionStream` and `DecompressionStream` | 318 | 309 | 1 | 0 | 0 | 8 |
-| `Request`, `Response`, the body, and `data:` URLs | 930 | 836 | 8 | 7 | 3 | 76 |
+| `Request`, `Response`, the body, and `data:` URLs | 930 | 837 | 8 | 6 | 3 | 76 |
 | `Blob`, `File`, and `FormData` | 647 | 501 | 5 | 3 | 0 | 138 |
 | `AbortController`, `AbortSignal`, `Event`, and `EventTarget` | 76 | 71 | 5 | 0 | 0 | 0 |
 | `performance`, its marks and measures, and `PerformanceObserver` | 218 | 202 | 16 | 0 | 0 | 0 |
 | The "resource" entries of Resource Timing | 89 | 86 | 0 | 0 | 0 | 3 |
 
-20285 of 21065 tests pass. The tests that are not in the scope of the library
+20286 of 21065 tests pass. The tests that are not in the scope of the library
 use `XMLHttpRequest` or `FileReader`, the guard of the forbidden headers of a
 browser, an HTTP cache, the `FileList` of HTML, the shared memory of
 JavaScript, or the conversion of JavaScript of a value to a string. The
@@ -1069,9 +1069,6 @@ between two calls. The differences of the library are:
 * The HTTP client of the library (Mint) refuses a request header value
   with a control character or a byte over 0x7E. The Fetch Standard allows
   each byte except 0x00, 0x0A, and 0x0D (28 tests).
-* `signal: nil` of `Web.Request.new/2` is an option that is not given: the
-  new request keeps the signal of the input request. The member
-  `signal: null` of `RequestInit` removes it (1 test).
 * With TLS, the `ssl` application of Erlang/OTP ends the connection when the
   peer closes it. Thus `allow_half_open: true` of `Web.connect/2` keeps the
   writable side open only for a TCP socket, not for a TLS socket.

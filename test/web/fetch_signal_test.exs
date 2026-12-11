@@ -163,6 +163,22 @@ defmodule Web.FetchSignalTest do
     refute_received :dispatcher_called
   end
 
+  # "If init["signal"] exists, then set signal to it": the option
+  # `signal: nil` (`null`) removes the aborted signal of the input request.
+  test "fetch with signal: nil does not follow the aborted signal of the input request" do
+    request = %{
+      Web.Request.new("mock://never", signal: Web.AbortSignal.abort(:manual_cancel))
+      | dispatcher: NeverDispatcher
+    }
+
+    assert :manual_cancel = catch_exit(await(Web.fetch(request)))
+    refute_received :dispatcher_called
+
+    # The dispatcher runs in the process of the promise: its response
+    # shows that the fetch did not reject.
+    assert %Web.Response{status: 200} = await(Web.fetch(request, signal: nil))
+  end
+
   test "fetch with an aborted signal does not cancel a body that is not a stream" do
     promise =
       Web.fetch(

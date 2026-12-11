@@ -842,7 +842,9 @@ All notable changes to this project are documented in this file.
 - **Breaking:** each `Web.Request` has its own `Web.AbortSignal`, as the
   Fetch Standard specifies: a new signal that depends on the option
   `:signal` or on the signal of the input request, and a new dependent
-  signal for `Web.Request.clone/1`. Thus `request.signal` is never `nil`,
+  signal for `Web.Request.clone/1`. The option `signal: nil` is the member
+  `signal: null`: the new request does not follow the signal of the input
+  request, or the ambient signal. Thus `request.signal` is never `nil`,
   and it is not the signal of the option: use `aborted?/1`, `reason/1`, or
   a listener, not `==`. `Web.Request.new(request)` gives a new request. The
   signal is lazy: it has no process until a listener or `onabort/2` needs

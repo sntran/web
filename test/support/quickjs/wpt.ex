@@ -272,11 +272,6 @@ defmodule Web.Test.QuickJS.WPT do
       {:test, "fetch/api/abort/general.any.js",
        "Aborting rejects with abort reason when aborted after fetch() called",
        "runner: the fetch is complete when its call returns"},
-      # `signal: nil` is an option that is not given: the new request
-      # follows the signal of the input request. The member `signal: null`
-      # of `RequestInit` removes that signal.
-      {:test, "fetch/api/abort/general.any.js", "Signal removed by setting to null",
-       "library: the option signal: nil does not remove the signal of the input request"},
       # The abort errors the body. The first read disturbs the stream:
       # "consume body" then rejects a second read with `TypeError`, as the
       # body is unusable. The test expects the abort reason two times.

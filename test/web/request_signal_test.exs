@@ -122,7 +122,9 @@ defmodule Web.RequestSignalTest do
       for body <- [nil, "body"],
           {init, source} <- [
             {[], first.signal},
-            {[signal: nil], first.signal},
+            # `signal: nil` is the member `signal: null`: it removes the
+            # signal of the input request.
+            {[signal: nil], nil},
             {[method: "PUT"], first.signal},
             {[signal: second.signal], second.signal}
           ] do

@@ -32,6 +32,10 @@ defmodule Web.Request do
   that signal aborts the signal of the request. A request with no such
   signal gets a signal that no abort can reach.
 
+  The option `signal: nil` is the member `signal: null` of `RequestInit`:
+  the new request does not follow the signal of the input request. An
+  option `:signal` that is not given keeps that signal.
+
   The signal of a request has no process until an operation needs one,
   such as a listener: see "The signal of a request" in `Web.AbortSignal`.
   Thus a request and `Web.fetch/2` start no process for it.
@@ -162,7 +166,8 @@ defmodule Web.Request do
 
   The new request gets a new signal that depends on the signal of the
   option `:signal`, or else on the signal of the input request: see "The
-  signal". A `nil` signal is a member that is not given.
+  signal". The option `signal: nil` removes the signal of the input
+  request, as `signal: null` does.
 
   ## Examples
       iex> req = Web.Request.new("http://example.com")
@@ -353,7 +358,7 @@ defmodule Web.Request do
 
   # The member `signal` of `RequestInit` has the type `AbortSignal?`: the
   # conversion of Web IDL raises `TypeError` for each other value. `nil` is
-  # a member that is not given.
+  # the value `null`.
   defp validate_signal!(init) do
     case Keyword.get(init, :signal) do
       nil ->
@@ -605,11 +610,19 @@ defmodule Web.Request do
 
   # The steps of the signal: "If init["signal"] exists, then set signal to
   # it", and "Set this's signal to the result of creating a dependent abort
-  # signal from signals". The signal of a URL input is the ambient signal,
-  # for example the signal of the `fetch` that makes the request.
+  # signal from signals". A member `signal` that exists replaces the signal
+  # of the input request, also when it is `nil` (`null`): the new signal
+  # then depends on no signal. The signal of a URL input is the ambient
+  # signal, for example the signal of the `fetch` that makes the request.
   defp finish(request, headers, init) do
     snapshot = request.snapshot || AsyncContext.Snapshot.new()
-    followed = Keyword.get(init, :signal) || request.signal || snapshot.ambient_signal
+
+    followed =
+      case Keyword.fetch(init, :signal) do
+        {:ok, signal} -> signal
+        :error -> request.signal || snapshot.ambient_signal
+      end
+
     signal = Web.AbortSignal.__dependent__(followed)
 
     options =

@@ -37,14 +37,22 @@ All notable changes to this project are documented in this file.
   clear, a read after the end of a body, the entries that the server
   queues one time each, and the rows that go away with the global
   object), with a conformance test.
-- The WPT files `resource-timing/buffered-flag.any.js`,
-  `resource-timing/sizes-cache.any.js`,
-  `resource-timing/sizes-redirect.any.js`, and
-  `resource-timing/supported_resource_type.any.js` run in the runner. A
-  server of the run gives the static files of WPT to the `fetch` of the
-  library.
-  `performance-timeline/droppedentriescount.any.js` passes 4 of its 5
-  tests.
+- The WPT files of `resource-timing/` that run in each global run in the
+  runner: `buffered-flag.any.js`, `cors-preflight.any.js`,
+  `delivery-type.tentative.any.js`, `idlharness.any.js`,
+  `sizes-cache.any.js`, `sizes-redirect.any.js`, and
+  `supported_resource_type.any.js`.
+  `performance-timeline/droppedentriescount.any.js` passes its 5 tests.
+- The QuickJS runner of WPT has a server of WPT, as `wptserve`, in the test
+  support: the host names of WPT, two HTTP ports, the files of WPT with
+  their `.headers` files, the substitutions of a `.sub.` file, the pipes of
+  the query, the stash, and the Python handlers of the tests written again
+  in Elixir. A file of the suites of Fetch, the File API, Resource Timing,
+  and the Performance Timeline starts a server for its run only when it
+  needs one, and its `fetch` goes to `Web.fetch/2` over HTTP. The runner
+  also runs the `idlharness.any.js` files of the File API, Resource Timing,
+  the Performance Timeline, and User Timing. 20285 of 21065 WPT tests
+  pass.
 - `Web.Iterator`, the Iterator helpers of ES2025: `from/1`, `next/1`,
   `return/1`, the lazy helpers `map/2`, `filter/2`, `take/2`, `drop/2`, and
   `flat_map/2`, and `reduce/2,3`, `to_array/1`, `for_each/2`, `some/2`,
@@ -514,6 +522,21 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- **Breaking:** `Web.fetch/2` blocks the bad ports of the Fetch Standard
+  ("port blocking", step 7 of "main fetch"): a request to an `http:` or
+  `https:` URL with a bad port, for example 25 or 6667, rejects with
+  `Web.TypeError` (cause `:bad_port`) and makes no connection. Before, the
+  library connected to each port. The check is also for the URL of each
+  redirect. Node.js does the same. To speak to a service on such a port,
+  use `Web.connect/2`: `tcp:` URLs and a custom dispatcher do not get the
+  check.
+- `Web.fetch/2` sends the headers of the cache mode, as the steps
+  "HTTP-network-or-cache fetch" of the Fetch Standard specify before the
+  step for no HTTP cache: `"no-store"` and `"reload"` add
+  `Pragma: no-cache` and `Cache-Control: no-cache`, `"no-cache"` adds
+  `Cache-Control: max-age=0`, and `"default"` with a conditional header,
+  such as `If-None-Match`, acts as `"no-store"`. A header that the caller
+  gives stays.
 - The HTTP client looks up the addresses of a host itself
   (`:inet.getaddrs/3`) and connects to each address in turn, as
   `:gen_tcp` does, thus the entry has the time of the look-up. The errors
@@ -1568,6 +1591,9 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- `Web.fetch/2` with a signal that is aborted before the fetch cancels a
+  stream body of the request with the abort reason, as the steps "abort
+  the fetch() call" specify.
 - After `error/2` of the controller of a writable stream, a write does not
   call the size function of the strategy, also while the stream is
   erroring, for example before the end of `start`. The stream removes the

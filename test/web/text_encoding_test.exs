@@ -194,7 +194,9 @@ defmodule Web.TextEncodingTest do
       end)
 
       WritableStreamDefaultWriter.close(writer)
-      assert Enum.join(stream.readable, "") == text
+      # The decoder removes a BOM at the start of the stream: the text can
+      # start with U+FEFF.
+      assert Enum.join(stream.readable, "") == String.replace_prefix(text, @bom, "")
     end
   end
 
@@ -235,7 +237,9 @@ defmodule Web.TextEncodingTest do
       first = TextDecoder.decode(decoder, prefix, %{stream: true})
       second = TextDecoder.decode(decoder, @bom <> suffix, %{stream: false})
 
-      assert first <> second == prefix <> @bom <> suffix
+      # Only a BOM at the start of the stream goes away: the prefix can
+      # start with U+FEFF.
+      assert first <> second == String.replace_prefix(prefix, @bom, "") <> @bom <> suffix
     end
   end
 

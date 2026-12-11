@@ -6,6 +6,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
   use ExUnit.Case, async: false
   use Web
 
+  alias Web.Dispatcher.HTTP.Conn
   alias Web.Dispatcher.HTTP.Exchange
   alias Web.Dispatcher.HTTP.Multiplex
   alias Web.Dispatcher.HTTP.Pool
@@ -39,6 +40,9 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
 
     defp route("/echo-path" <> _rest, conn, _body, _test),
       do: send_resp(conn, 200, conn.request_path)
+
+    defp route("/echo-header", conn, _body, _test),
+      do: send_resp(conn, 200, conn |> get_req_header("x-test") |> Enum.join(", "))
 
     defp route("/big", conn, _body, _test), do: send_resp(conn, 200, :binary.copy("x", 5_000_000))
 
@@ -242,7 +246,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       eventually(fn -> length(idle(pool)) == 1 end)
 
       [conn] = idle(pool)
-      :erlang.port_close(Mint.HTTP.get_socket(conn))
+      :erlang.port_close(Conn.get_socket(conn))
 
       assert await(Response.text(await(fetch(context.base <> "/")))) == "ok"
       eventually(fn -> length(idle(pool)) == 1 and idle(pool) != [conn] end)
@@ -421,10 +425,9 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       assert %TypeError{message: "fetch failed"} = catch_exit(await(promise))
     end
 
-    test "rejects a header value that the HTTP client refuses", context do
-      # The HTTP client takes the visible ASCII characters only.
-      error = catch_exit(await(fetch(context.base <> "/", headers: [{"x-test", "é"}])))
-      assert %TypeError{cause: %Mint.HTTPError{reason: {:invalid_header_value, _, _}}} = error
+    test "sends a header value with bytes over 0x7E with no change", context do
+      response = await(fetch(context.base <> "/echo-header", headers: [{"x-test", "é"}]))
+      assert await(Response.text(response)) == "é"
     end
 
     test "sends the path of the URL with no change", context do

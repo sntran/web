@@ -25,6 +25,8 @@ defmodule Web.Dispatcher.HTTP.Pool do
 
   use GenServer
 
+  alias Web.Dispatcher.HTTP.Conn
+
   # The connections of one origin.
   @size 25
 
@@ -110,12 +112,12 @@ defmodule Web.Dispatcher.HTTP.Pool do
   defp idle_message([], _message, checked), do: :lists.reverse(checked)
 
   defp idle_message([conn | rest], message, checked) do
-    case Mint.HTTP.stream(conn, message) do
+    case Conn.stream(conn, message) do
       :unknown ->
         idle_message(rest, message, [conn | checked])
 
       {:ok, conn, _responses} ->
-        if Mint.HTTP.open?(conn),
+        if Conn.open?(conn),
           do: :lists.reverse(checked, [conn | rest]),
           else: close_and_join(conn, checked, rest)
 
@@ -125,7 +127,7 @@ defmodule Web.Dispatcher.HTTP.Pool do
   end
 
   defp close_and_join(conn, checked, rest) do
-    Mint.HTTP.close(conn)
+    Conn.close(conn)
     :lists.reverse(checked, rest)
   end
 
@@ -161,13 +163,13 @@ defmodule Web.Dispatcher.HTTP.Pool do
   defp take_idle([], _pid), do: {:none, []}
 
   defp take_idle([conn | rest], pid) do
-    with true <- Mint.HTTP.open?(conn),
-         {:ok, conn} <- Mint.HTTP.set_mode(conn, :passive),
-         {:ok, conn} <- Mint.HTTP.controlling_process(conn, pid) do
+    with true <- Conn.open?(conn),
+         {:ok, conn} <- Conn.set_mode(conn, :passive),
+         {:ok, conn} <- Conn.controlling_process(conn, pid) do
       {:ok, conn, rest}
     else
       _closed ->
-        Mint.HTTP.close(conn)
+        Conn.close(conn)
         take_idle(rest, pid)
     end
   end
@@ -175,12 +177,12 @@ defmodule Web.Dispatcher.HTTP.Pool do
   defp keep(state, :closed), do: state
 
   defp keep(state, conn) do
-    case Mint.HTTP.set_mode(conn, :active) do
+    case Conn.set_mode(conn, :active) do
       {:ok, conn} ->
         %{state | idle: [conn | state.idle]}
 
       {:error, _reason} ->
-        Mint.HTTP.close(conn)
+        Conn.close(conn)
         state
     end
   end

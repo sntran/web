@@ -38,9 +38,9 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # (see `Web.Internal.ResourceTiming`), and `timing/0` gives them:
   #
   #   * a new connection has its connection timing info in the private
-  #     data of the HTTP client (`Mint.HTTP.put_private/3`): the look-up of
-  #     the name, the connect, and the ALPN protocol. It stays with the
-  #     connection in the pool. See `mint_connect/4`.
+  #     data of the connection (`Web.Dispatcher.HTTP.Conn.put_private/3`):
+  #     the look-up of the name, the connect, and the ALPN protocol. It
+  #     stays with the connection in the pool. See `open_connection/4`.
   #   * the final network-request start time is the time before the request
   #     goes to the HTTP client.
   #   * the final network-response start time of a response is the time of
@@ -51,6 +51,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   #   * the encoded size is the size of the data of the body, and the
   #     decoded size is the size of the pieces after the content decoding.
 
+  alias Web.Dispatcher.HTTP.Conn
   alias Web.Dispatcher.HTTP.Multiplex
   alias Web.Dispatcher.HTTP.Pool
   alias Web.Internal.Address
@@ -187,8 +188,8 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   end
 
   @doc "The connection timing info of a connection of the HTTP client."
-  @spec connection_timing(Mint.HTTP.t()) :: ResourceTiming.connection() | nil
-  def connection_timing(conn), do: Mint.HTTP.get_private(conn, @timing)
+  @spec connection_timing(Conn.t()) :: ResourceTiming.connection() | nil
+  def connection_timing(conn), do: Conn.get_private(conn, @timing)
 
   @doc "The next event of the response, or `:none` when no event is ready."
   @spec next() :: {:ok, term()} | :none
@@ -319,12 +320,12 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # as in `:gen_tcp`. The option `:hostname` keeps the header `Host`, the
   # server name of TLS, and the check of the certificate.
   #
-  # The HTTP client connects and does the TLS handshake in one step, and
-  # the library uses no internal module of it: the secure connection start
-  # time is the connection start time.
-  @spec mint_connect(:http | :https, String.t(), :inet.port_number(), keyword()) ::
-          {:ok, Mint.HTTP.t()} | {:error, term()}
-  def mint_connect(scheme, host, port, options) do
+  # The HTTP client connects and does the TLS handshake in one call (see
+  # `Web.Dispatcher.HTTP.Transport`): the secure connection start time is
+  # the connection start time.
+  @spec open_connection(:http | :https, String.t(), :inet.port_number(), keyword()) ::
+          {:ok, Conn.t()} | {:error, term()}
+  def open_connection(scheme, host, port, options) do
     options = Address.mint_options(host, options)
 
     # An IP address has no look-up. With no look-up of the process, the
@@ -384,12 +385,12 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     connect_start = ResourceTiming.now()
     options = put_timeout(options, deadline)
 
-    case Mint.HTTP.connect(scheme, address, port, options) do
+    case Conn.connect(scheme, address, port, options) do
       {:ok, conn} ->
         connect_end = ResourceTiming.now()
         {lookup_start, lookup_end} = lookup || {connect_start, connect_start}
         secure_start = if scheme == :https, do: connect_start, else: 0.0
-        alpn = ResourceTiming.alpn(scheme, Mint.HTTP.protocol(conn))
+        alpn = ResourceTiming.alpn(scheme, Conn.protocol(conn))
 
         timing =
           ResourceTiming.connection(
@@ -401,7 +402,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
             alpn
           )
 
-        {:ok, Mint.HTTP.put_private(conn, @timing, timing)}
+        {:ok, Conn.put_private(conn, @timing, timing)}
 
       {:error, %Mint.TransportError{reason: reason}}
       when rest != [] and is_atom(reason) and reason not in [:timeout, :closed] ->
@@ -424,14 +425,14 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # The body argument of the request of the HTTP client, the bytes to send
   # after it, and the state of the end of the body. HTTP/2 sends a body
   # only in its window: a body that is larger goes in parts.
-  @spec body_argument(Mint.HTTP.t(), nil | {:data, iodata()} | :stream | {:stream, term()}) ::
+  @spec body_argument(Conn.t(), nil | {:data, iodata()} | :stream | {:stream, term()}) ::
           {nil | iodata() | :stream, binary(), :sent | :ready | :waiting}
   def body_argument(_conn, nil), do: {nil, "", :sent}
   def body_argument(_conn, :stream), do: {:stream, "", :waiting}
   def body_argument(_conn, {:stream, _enumerable}), do: {:stream, "", :waiting}
 
   def body_argument(conn, {:data, data}) do
-    case Mint.HTTP.protocol(conn) do
+    case Conn.protocol(conn) do
       :http1 ->
         {data, "", :sent}
 
@@ -452,11 +453,11 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   @doc false
   # Sends the bytes of the request body that the window of HTTP/2 allows,
   # and the end of the body when it is ready. Returns the bytes that wait.
-  @spec write_body(Mint.HTTP.t(), reference(), binary(), :sent | :ready | :waiting) ::
-          {:ok, Mint.HTTP.t(), binary(), :sent | :ready | :waiting}
-          | {:error, Mint.HTTP.t(), term()}
+  @spec write_body(Conn.t(), reference(), binary(), :sent | :ready | :waiting) ::
+          {:ok, Conn.t(), binary(), :sent | :ready | :waiting}
+          | {:error, Conn.t(), term()}
   def write_body(conn, ref, "", :ready) do
-    with {:ok, conn} <- Mint.HTTP.stream_request_body(conn, ref, :eof),
+    with {:ok, conn} <- Conn.stream_request_body(conn, ref, :eof),
          do: {:ok, conn, "", :sent}
   end
 
@@ -471,13 +472,13 @@ defmodule Web.Dispatcher.HTTP.Exchange do
         now = binary_part(data, 0, size)
         rest = binary_part(data, size, byte_size(data) - size)
 
-        with {:ok, conn} <- Mint.HTTP.stream_request_body(conn, ref, now),
+        with {:ok, conn} <- Conn.stream_request_body(conn, ref, now),
              do: write_body(conn, ref, rest, body_end)
     end
   end
 
   defp window(conn, ref, size) do
-    case Mint.HTTP.protocol(conn) do
+    case Conn.protocol(conn) do
       :http1 ->
         size
 
@@ -610,7 +611,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
        when phase in [:open, :finished] and conn != nil do
     time = ResourceTiming.now()
 
-    case Mint.HTTP.stream(conn, message) do
+    case Conn.stream(conn, message) do
       :unknown ->
         :unknown
 
@@ -646,8 +647,8 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     pid =
       spawn_link(fn ->
         result =
-          with {:ok, conn} <- mint_connect(scheme, host, port, options),
-               do: Mint.HTTP.controlling_process(conn, owner)
+          with {:ok, conn} <- open_connection(scheme, host, port, options),
+               do: Conn.controlling_process(conn, owner)
 
         send(owner, {ref, result})
       end)
@@ -666,14 +667,14 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     {received_at, _byte_at} = Process.get(@received)
     Process.put(@received, {received_at, nil})
 
-    case Mint.HTTP.request(conn, state.method, state.path, state.headers, argument) do
+    case Conn.request(conn, state.method, state.path, state.headers, argument) do
       {:ok, conn, ref} ->
         %{
           state
           | phase: :open,
             conn: conn,
             request_ref: ref,
-            protocol: Mint.HTTP.protocol(conn),
+            protocol: Conn.protocol(conn),
             pending: pending,
             body_end: body_end
         }
@@ -746,7 +747,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   end
 
   defp after_batch(%{phase: :finished} = state, reason) do
-    if reason == nil and Mint.HTTP.open?(state.conn) and state.body_end == :sent,
+    if reason == nil and Conn.open?(state.conn) and state.body_end == :sent,
       do: put(%{state | deadline: :infinity}),
       else: state |> close_conn() |> release(:closed) |> kill_pump() |> done()
   end
@@ -776,12 +777,12 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     conn = state.conn
 
     message =
-      case Mint.HTTP.controlling_process(conn, state.pool) do
+      case Conn.controlling_process(conn, state.pool) do
         {:ok, conn} ->
           {:checkin, state.slot, conn}
 
         {:error, _reason} ->
-          Mint.HTTP.close(conn)
+          Conn.close(conn)
           {:checkin, state.slot, :closed}
       end
 
@@ -799,7 +800,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   defp close_conn(%{conn: nil} = state), do: state
 
   defp close_conn(state) do
-    Mint.HTTP.close(state.conn)
+    Conn.close(state.conn)
     %{state | conn: nil}
   end
 
@@ -825,7 +826,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     armed = %{state | armed?: true, paused?: false}
     put(armed)
 
-    case setopts(Mint.HTTP.get_socket(state.conn), active: :once) do
+    case setopts(Conn.get_socket(state.conn), active: :once) do
       :ok ->
         armed
 
@@ -969,7 +970,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     # just before the stop.
     receive do
       # coveralls-ignore-next-line
-      {^ref, {:ok, conn}} -> Mint.HTTP.close(conn)
+      {^ref, {:ok, conn}} -> Conn.close(conn)
     after
       0 -> :ok
     end

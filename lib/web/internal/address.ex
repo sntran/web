@@ -1,7 +1,7 @@
 defmodule Web.Internal.Address do
   @moduledoc false
 
-  # The address of a host for `:gen_tcp`, `:ssl`, and Mint.
+  # The address of a host for `:gen_tcp`, `:ssl`, and the HTTP client.
   #
   # `:gen_tcp.connect/4` looks up a host that is a charlist as a name, also
   # when the charlist is an IP address: `~c"127.0.0.1"` takes approximately
@@ -48,8 +48,8 @@ defmodule Web.Internal.Address do
   end
 
   @doc """
-  The address for `Mint.HTTP.connect/4`. Mint needs the option `:hostname`
-  with a tuple: see `mint_options/2`.
+  The address for `Web.Dispatcher.HTTP.Conn.connect/4`. The connection
+  needs the option `:hostname` with a tuple: see `mint_options/2`.
   """
   @spec mint(String.t()) :: :inet.ip_address() | String.t()
   def mint(host) when is_binary(host) do
@@ -60,8 +60,9 @@ defmodule Web.Internal.Address do
   end
 
   @doc """
-  The options of `Mint.HTTP.connect/4` for the host. Mint makes the header
-  `Host` from the option `:hostname`, with the brackets of an IPv6 address.
+  The options of `Web.Dispatcher.HTTP.Conn.connect/4` for the host. The
+  connection makes the header `Host` from the option `:hostname`, with the
+  brackets of an IPv6 address.
   """
   @spec mint_options(String.t(), keyword()) :: keyword()
   def mint_options(host, options), do: Keyword.put(options, :hostname, hostname(host))

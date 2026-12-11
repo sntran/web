@@ -10,6 +10,7 @@ defmodule Web.TLA.ConnectionPoolConformanceTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  alias Web.Dispatcher.HTTP.Conn
   alias Web.Dispatcher.HTTP.Pool
   alias Web.Test.SpecModel
 
@@ -143,14 +144,14 @@ defmodule Web.TLA.ConnectionPoolConformanceTest do
   end
 
   defp client_command("Return", pool, _port, state) do
-    {:ok, conn} = Mint.HTTP.controlling_process(state.conn, pool)
+    {:ok, conn} = Conn.controlling_process(state.conn, pool)
     send(pool, {:checkin, state.slot, conn})
     _sync = :sys.get_state(pool)
     %{holder: "none", slot: nil}
   end
 
   defp client_command("Release", pool, _port, state) do
-    Mint.HTTP.close(state.conn)
+    Conn.close(state.conn)
     send(pool, {:checkin, state.slot, :closed})
     _sync = :sys.get_state(pool)
     %{holder: "none", slot: nil}
@@ -173,7 +174,8 @@ defmodule Web.TLA.ConnectionPoolConformanceTest do
         Map.merge(state, %{holder: "conn", conn: conn})
 
       {^slot, :connect} ->
-        {:ok, conn} = Mint.HTTP.connect(:http, "localhost", port, mode: :passive)
+        options = [hostname: "localhost", protocols: [:http1], mode: :passive]
+        {:ok, conn} = Conn.connect(:http, "localhost", port, options)
         Map.merge(state, %{holder: "slot", conn: conn})
     after
       0 -> state
@@ -200,7 +202,7 @@ defmodule Web.TLA.ConnectionPoolConformanceTest do
   defp run("ServerClose", model, system) do
     if SpecModel.enabled?(model, "ServerClose") do
       [conn | _rest] = idle = :sys.get_state(system.pool).idle
-      {:ok, {_address, port}} = :inet.sockname(Mint.HTTP.get_socket(conn))
+      {:ok, {_address, port}} = :inet.sockname(Conn.get_socket(conn))
       send(system.server, {:close, port, self()})
       assert_receive :closed, 2_000
 

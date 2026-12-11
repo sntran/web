@@ -10,6 +10,7 @@ defmodule Web.TLA.SocketFlowPropertyTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  alias Web.Dispatcher.HTTP.Conn
   alias Web.Dispatcher.HTTP.Exchange
   alias Web.Dispatcher.TCP.Connection
   alias Web.ReadableStream
@@ -196,7 +197,7 @@ defmodule Web.TLA.SocketFlowPropertyTest do
   end
 
   defp socket(Exchange, %{conn: nil}), do: nil
-  defp socket(Exchange, %{conn: conn}), do: Mint.HTTP.get_socket(conn)
+  defp socket(Exchange, %{conn: conn}), do: Conn.get_socket(conn)
   defp socket(Connection, %{socket: socket}), do: socket
 
   defp active(nil), do: false

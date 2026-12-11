@@ -1,7 +1,8 @@
 defmodule Web.Dispatcher.HTTP do
   @moduledoc false
 
-  # HTTP dispatcher on Mint, with its own connection pools and zero-buffer streaming.
+  # HTTP dispatcher with its own HTTP/1.1 connection, Mint for HTTP/2, its
+  # own connection pools, and zero-buffer streaming.
   @behaviour Web.Dispatcher
 
   # ## The process of a request

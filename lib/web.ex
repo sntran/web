@@ -369,9 +369,6 @@ defmodule Web do
     # Input that the `Request` constructor refuses gives a rejection, as the
     # Fetch Standard specifies. The function makes no connection.
     error in [TypeError] -> Web.Promise.reject(error)
-  catch
-    :throw, {:abort, reason} ->
-      Web.Promise.reject(reason)
   end
 
   # The steps "abort the fetch() call" for a signal that is aborted before

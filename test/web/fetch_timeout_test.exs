@@ -242,9 +242,15 @@ defmodule Web.FetchTimeoutTest do
     end
 
     test "rejects a fetch with the cause of the transport" do
-      # Port 1 of the local host refuses the connection immediately.
+      # A port that the system gave, and that is closed again, refuses the
+      # connection immediately. Port 1 is a bad port of the Fetch Standard:
+      # the fetch makes no connection to it.
+      {:ok, listener} = :gen_tcp.listen(0, [])
+      {:ok, port} = :inet.port(listener)
+      :ok = :gen_tcp.close(listener)
+
       assert {:rejected, %Web.TypeError{message: "fetch failed", cause: %{reason: :econnrefused}}} =
-               Promise.wait(fetch("http://localhost:1/"))
+               Promise.wait(fetch("http://localhost:#{port}/"))
     end
   end
 

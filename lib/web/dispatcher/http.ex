@@ -159,6 +159,8 @@ defmodule Web.Dispatcher.HTTP do
   # has an HTTP(S) scheme, and its port is in the list of bad ports. A URL
   # with the default port of its scheme has no port.
   defp bad_port?(%Web.URL{port: port}), do: port in @bad_ports
+  # A request that is not correct fails in `Exchange.start/1`.
+  defp bad_port?(_url), do: false
 
   # A network error: the entry of the fetch has the opaque timing info.
   defp reject(context, reason) do

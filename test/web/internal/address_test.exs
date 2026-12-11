@@ -88,8 +88,10 @@ defmodule Web.Internal.AddressTest do
           spawn_link(fn -> serve(listener) end)
           %{port: port, ipv6?: true}
 
+        # A port that is not a bad port of the Fetch Standard: the fetch
+        # tries the connection.
         {:error, _reason} ->
-          %{port: 9, ipv6?: false}
+          %{port: 1023, ipv6?: false}
       end
     end
 

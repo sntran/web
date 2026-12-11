@@ -177,11 +177,15 @@ globalThis.GLOBAL = {
   isWorker: () => false,
   isShadowRealm: () => false,
 };
+// The URL of the page is on the server of WPT of the run, or, with no
+// server, on the first HTTP port of WPT.
 const page = start.page;
+const pageOrigin = page.match(/^[a-z]+:\/\/[^/]+/)[0];
+const pageHost = pageOrigin.slice("http://".length);
 globalThis.location = {
-  href: page, origin: "http://web-platform.test:8000", protocol: "http:",
-  host: "web-platform.test:8000", hostname: "web-platform.test", port: "8000",
-  pathname: page.replace("http://web-platform.test:8000", ""), search: "", hash: "",
+  href: page, origin: pageOrigin, protocol: "http:",
+  host: pageHost, hostname: pageHost.split(":")[0], port: pageHost.split(":")[1] || "",
+  pathname: page.slice(pageOrigin.length), search: "", hash: "",
   toString() { return this.href; },
 };
 
@@ -214,13 +218,21 @@ function utf8Bytes(text) {
   return bytes;
 }
 
-// A test loads its data files with `fetch`. This `fetch` is part of the
-// runner, not of the library: it reads a file of WPT next to the test.
+// The `fetch` of a test of the suites of Fetch, the File API, Resource
+// Timing, and the Performance Timeline is the `fetch` of the library: the
+// library fetches from the server of WPT of the run (`start.server`).
+//
+// The other tests load their data files with a `fetch` of the runner: it
+// reads a file of WPT next to the test, and gives a plain object. Their
+// data can have text that a JSON parser of Elixir refuses, such as a lone
+// surrogate. A blob URL, a data URL, and an about URL need no server: the
+// `fetch` of the library reads them, as the steps "scheme fetch" specify.
+
 // The path of a file of WPT for a URL of the page, or null for a URL that
 // needs a server.
 function localPath(input) {
   const text = String(input).split(/[?#]/)[0];
-  const host = "http://web-platform.test:8000/";
+  const host = pageOrigin + "/";
   let path;
   if (text.startsWith(host)) path = text.slice(host.length);
   else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(text)) return null;
@@ -234,38 +246,25 @@ function localPath(input) {
   return segments.join("/");
 }
 
-// For a test of the Fetch Standard, the response is a `Response` of the
-// library. The other tests get a plain object: their data can have text
-// that a JSON parser of Elixir refuses, such as a lone surrogate.
-// A blob URL, a data URL, and an about URL need no server: the `fetch` of
-// the library reads them, as the steps "scheme fetch" specify.
 let libraryFetch = null;
 
 globalThis.fetch = (input, init) => {
   const url = typeof input === "object" && input !== null && "url" in input ? input.url : input;
-  if (/^\s*(blob|data|about):/i.test(String(url))) {
+  if (start.server || /^\s*(blob|data|about):/i.test(String(url))) {
     libraryFetch = libraryFetch || globalThis.__webidl.globalOperation("WindowOrWorkerGlobalScope", "fetch");
     return libraryFetch(input, init);
   }
   const path = localPath(url);
   // A file that a server program makes, such as `inspect-headers.py`, and
-  // each other host, need the server of WPT, which the runner does not
-  // have.
+  // each other host, need the server of WPT. The files of these tests do
+  // not use them.
   if (path === null || /\.py$/.test(path)) {
     return Promise.reject(new TypeError("The runner has no server of WPT for " + String(input) + "."));
-  }
-  // A test of Resource Timing: the library fetches the file from the
-  // server of the run, with the query of the URL, and makes the entry.
-  if (start.server !== null) {
-    libraryFetch = libraryFetch || globalThis.__webidl.globalOperation("WindowOrWorkerGlobalScope", "fetch");
-    const query = String(url).split("#")[0].match(/\?.*$/);
-    return libraryFetch(start.server + path + (query === null ? "" : query[0]), init);
   }
   const reply = request({ t: "resource", p: path });
   if ("error" in reply) return Promise.reject(new TypeError(reply.error.$err.message));
   // A file that is not UTF-8 comes as its bytes.
   const body = typeof reply.ok === "string" ? reply.ok : new Uint8Array(reply.ok.$b);
-  if (start.libraryResponse) return Promise.resolve(new globalThis.Response(body));
   const bytes = typeof body === "string" ? null : body;
   return Promise.resolve({
     ok: true,
@@ -303,14 +302,31 @@ let finished = false;
 
 add_test_state_callback((test) => { startedTests.add(test); });
 
+// With a server, the bridge also tells if the server has a request in
+// progress: a handler that waits, such as `trickle.py`, gives no line, but
+// its response is not complete. A request can be on its way between two
+// processes of the system: thus the tests time out only when two checks,
+// 250 ms apart, see no work.
+function idle() {
+  return start.server ? request({ t: "idle" }).ok : quiesce();
+}
+
+let idleChecks = 0;
+
 function watchdog() {
   const seen = activity;
   os.setTimeout(() => {
     if (finished) return;
-    if (activity === seen && timers.size === 0 && quiesce() && activity === seen) {
-      for (const test of startedTests) {
-        if (test.phase === test.phases.STARTED) test.force_timeout();
+    if (activity === seen && timers.size === 0 && idle() && activity === seen) {
+      idleChecks++;
+      if (!start.server || idleChecks >= 2) {
+        idleChecks = 0;
+        for (const test of startedTests) {
+          if (test.phase === test.phases.STARTED) test.force_timeout();
+        }
       }
+    } else {
+      idleChecks = 0;
     }
     watchdog();
   }, 250);
@@ -335,7 +351,26 @@ dispatcher = globalThis.__webidl.install(
   start.exposed,
 );
 
-for (const script of start.scripts) std.loadScript(script);
+// `idlharness.js` finds the kind of the global object from its class. For
+// a file that loads `idlharness.js`, the global object of the runner is a
+// dedicated worker: the harness then tests the interfaces that a worker
+// has. The harness of the tests made its environment before this change.
+if (start.idlGlobal) {
+  function DedicatedWorkerGlobalScope() {
+    throw new TypeError("Illegal constructor");
+  }
+  Object.setPrototypeOf(globalThis, DedicatedWorkerGlobalScope.prototype);
+  Object.defineProperty(globalThis, "DedicatedWorkerGlobalScope", {
+    value: DedicatedWorkerGlobalScope, writable: true, configurable: true,
+  });
+}
+
+// A helper script that the server of WPT changes (`.sub.` in its name)
+// comes as its text.
+for (const script of start.scripts) {
+  if (typeof script === "string") std.loadScript(script);
+  else std.evalScript(script.source);
+}
 // An exception at the top level of the file stops the file. In a browser,
 // the harness then has the status ERROR, and the tests that the file made
 // before the exception run.

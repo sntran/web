@@ -1295,6 +1295,8 @@
       return object;
     };
     Object.defineProperty(cls, "name", { value: name });
+    // The prototype of an interface object is not writable.
+    Object.defineProperty(cls, "prototype", { writable: false });
     Object.defineProperty(cls, "length", {
       value: constructors.length ? longest(constructors).arguments.filter((a) => !a.optional).length : 0,
     });
@@ -1374,6 +1376,9 @@
             call({ i: name, k: "setter", m: m.name, self, a: [convert(m.idlType, value, m.extAttrs || [])] });
           };
         }
+        // The names of the accessor functions, as WebIDL specifies.
+        Object.defineProperty(descriptor.get, "name", { value: "get " + m.name });
+        if (descriptor.set) Object.defineProperty(descriptor.set, "name", { value: "set " + m.name });
         if ((m.extAttrs || []).some((a) => a.name === "LegacyUnforgeable")) {
           // An attribute with [LegacyUnforgeable] is a property of each
           // object, with the same getter, as WebIDL specifies: see

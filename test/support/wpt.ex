@@ -108,31 +108,75 @@ defmodule Web.Platform.Test do
   pinned commit does not change, thus a file in the cache is correct.
   """
   def tree_file!(path) when is_binary(path) do
-    target = Path.join([@cache_dir, "tree", @wpt_revision, path])
-
-    if Elixir.File.exists?(target) do
-      target
-    else
-      url = "https://raw.githubusercontent.com/web-platform-tests/wpt/#{@wpt_revision}/#{path}"
-      started_at = System.monotonic_time(:millisecond)
-      bytes = governed_fetch(url, fn -> fetch_tree_file(url, started_at) end)
-
-      # A write to a temporary file, then a rename: a different test that
-      # reads the file at the same time sees all of it, or nothing.
-      Elixir.File.mkdir_p!(Path.dirname(target))
-      part = target <> ".#{System.unique_integer([:positive])}.part"
-      Elixir.File.write!(part, bytes)
-      Elixir.File.rename!(part, target)
-      target
+    case tree_file(path) do
+      nil -> raise "The WPT file #{tree_url(path)} gave the status 404."
+      target -> target
     end
+  end
+
+  @doc """
+  The local path of a file of WPT at the pinned commit, as `tree_file!/1`
+  gives it, or `nil` when WPT has no such file (the status 404). A marker
+  in the cache keeps the answer 404: the next call does not download.
+  Each other status is an error.
+  """
+  def tree_file(path) when is_binary(path) do
+    target = Path.join([@cache_dir, "tree", @wpt_revision, path])
+    missing = Path.join([@cache_dir, "missing", @wpt_revision, path]) <> ".missing"
+
+    cond do
+      Elixir.File.regular?(target) ->
+        target
+
+      Elixir.File.regular?(missing) ->
+        nil
+
+      true ->
+        download_tree_file(path, target, missing)
+    end
+  end
+
+  # A file that WPT does not have gets the marker of the status 404.
+  defp download_tree_file(path, target, missing) do
+    url = tree_url(path)
+    started_at = System.monotonic_time(:millisecond)
+
+    case governed_fetch(url, fn -> fetch_tree_file(url, started_at) end) do
+      {:ok, bytes} ->
+        write_atomic(target, bytes)
+        target
+
+      :missing ->
+        write_atomic(missing, "")
+        nil
+    end
+  end
+
+  defp tree_url(path),
+    do: "https://raw.githubusercontent.com/web-platform-tests/wpt/#{@wpt_revision}/#{path}"
+
+  # A write to a temporary file, then a rename: a different test that reads
+  # the file at the same time sees all of it, or nothing.
+  defp write_atomic(target, bytes) do
+    Elixir.File.mkdir_p!(Path.dirname(target))
+    part = target <> ".#{System.unique_integer([:positive])}.part"
+    Elixir.File.write!(part, bytes)
+    Elixir.File.rename!(part, target)
   end
 
   defp fetch_tree_file(url, started_at) do
     response = fetch_with_retry([], url, started_at)
 
     case response.status do
-      200 -> Web.await(Web.Response.bytes(response)) |> Web.Uint8Array.to_binary()
-      status -> raise "The WPT file #{url} gave the status #{status}."
+      200 ->
+        {:ok, Web.await(Web.Response.bytes(response)) |> Web.Uint8Array.to_binary()}
+
+      404 ->
+        discard_response_body(response)
+        :missing
+
+      status ->
+        raise "The WPT file #{url} gave the status #{status}."
     end
   end
 

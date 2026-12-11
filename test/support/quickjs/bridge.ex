@@ -79,6 +79,7 @@ defmodule Web.Test.QuickJS.Bridge do
   alias Web.Platform.Test, as: WPT
   alias Web.Test.QuickJS
   alias Web.Test.QuickJS.Server
+  alias Web.Test.QuickJS.Server.Substitution
 
   @runner Path.expand("../wpt/quickjs/runner.js", __DIR__)
   @layer Path.expand("../wpt/quickjs/webidl_layer.js", __DIR__)
@@ -186,16 +187,13 @@ defmodule Web.Test.QuickJS.Bridge do
     "PerformanceServerTiming" => @performance_paths
   }
 
-  # The files whose `fetch` goes to the library, which makes a "resource"
-  # entry for it, and the files of WPT that the server of the run gives to
-  # each one, in addition to the file of the test: see `server/2`.
-  @served_paths ["performance-timeline/droppedentriescount.any.js", "resource-timing/"]
-  @served %{
-    "performance-timeline/droppedentriescount.any.js" => [
-      "performance-timeline/resources/square.png"
-    ],
-    "resource-timing/buffered-flag.any.js" => ["resource-timing/resources/empty.js"]
-  }
+  # The suites whose `fetch` goes to the library: the library fetches from
+  # the server of WPT of the run. See `server/4`.
+  @served ["fetch/", "FileAPI/", "resource-timing/", "performance-timeline/"]
+
+  # The suites whose page loads its scripts with a fetch of the library,
+  # which makes their "resource" entries. See `load_page/3`.
+  @resource_pages ["resource-timing/", "performance-timeline/"]
 
   @classes Map.new(Map.merge(@interfaces, @iterators), fn {name, module} -> {module, name} end)
 
@@ -269,7 +267,9 @@ defmodule Web.Test.QuickJS.Bridge do
   defp run(path) do
     source = File.read!(WPT.tree_file!(path))
     group = spawn_group_leader(Process.group_leader())
-    {server, origin} = server(path, group)
+    scripts = meta_scripts(source, Path.dirname(path))
+    server = server(path, source, scripts, group)
+    page = page(path, server)
 
     start = %{
       harness: WPT.tree_file!("resources/testharness.js"),
@@ -277,12 +277,12 @@ defmodule Web.Test.QuickJS.Bridge do
       layer: @layer,
       idls: Enum.map(@idls, &WPT.tree_file!/1) ++ @local_idls,
       exposed: exposed(path),
-      scripts: Enum.map(meta_scripts(source, Path.dirname(path)), &WPT.tree_file!/1),
+      scripts: Enum.map(scripts, &script(&1, server)),
       test: WPT.tree_file!(path),
       dir: Path.dirname(path),
-      page: page(path),
-      libraryResponse: String.starts_with?(path, "fetch/api/"),
-      server: origin
+      page: page,
+      server: server != nil,
+      idlGlobal: "resources/idlharness.js" in scripts
     }
 
     port =
@@ -302,7 +302,8 @@ defmodule Web.Test.QuickJS.Bridge do
     Process.flag(:trap_exit, true)
 
     Process.put(@state, %{
-      page: page(path),
+      page: page,
+      server: server,
       port: port,
       group: group,
       handles: %{},
@@ -328,6 +329,7 @@ defmodule Web.Test.QuickJS.Bridge do
 
     init_buffers()
     put(:timeline, page_timeline(start.exposed))
+    if server, do: load_page(path, scripts, page)
 
     send_line(start)
 
@@ -350,30 +352,86 @@ defmodule Web.Test.QuickJS.Bridge do
     end
   end
 
-  # The server of a file whose `fetch` goes to the library, and its URL, or
-  # `{nil, nil}`. The `fetch` of the runner then sends the URL of a file of
-  # the page to this URL: the entry has the name of the URL of the server,
-  # not of the page. The bridge gets each file before the run: a download
-  # while a test waits can take more than the 250 ms of the watchdog of
-  # the runner.
+  # The server of WPT of a file whose `fetch` goes to the library, or
+  # `nil`: a file of the suites of `@served` that calls `fetch`, or loads a
+  # helper script that the server changes (`.sub.`), or that has a page with
+  # "resource" entries (`@resource_pages`). The other files start no
+  # server: their `fetch` reads a file of WPT next to the test.
   #
-  # The processes of the server are processes of the run: the rest check
-  # sees the server while it answers. Thus the watchdog of the runner does
-  # not stop a test that waits for a busy server.
-  defp server(path, group) do
-    if Enum.any?(@served_paths, &String.starts_with?(path, &1)) do
-      files = Map.new([path | Map.get(@served, path, [])], &{&1, WPT.tree_file!(&1)})
+  # One server for each run: its processes are processes of the run, thus
+  # the rest check sees the server while it answers, and the bridge stops
+  # them at the end of the run. The stash of a run does not go to the next
+  # run, and two files that run at the same time do not share a server.
+  defp server(path, source, scripts, group) do
+    texts = [source | Enum.map(scripts, &File.read!(WPT.tree_file!(&1)))]
+
+    serve? =
+      Enum.any?(@served, &String.starts_with?(path, &1)) and
+        (Enum.any?(@resource_pages, &String.starts_with?(path, &1)) or
+           Enum.any?(texts, &Regex.match?(~r/\bfetch\b|\.sub\./, &1)))
+
+    if serve? do
       leader = Process.group_leader()
       Process.group_leader(self(), group)
 
       try do
-        Server.start(files)
+        Server.start()
       after
         Process.group_leader(self(), leader)
       end
-    else
-      {nil, nil}
     end
+  end
+
+  # A helper script of the test: its file, or, for a script that the server
+  # changes (`.sub.` in its name), its text after the substitution, with
+  # the URL of the script on the server.
+  defp script(path, nil), do: WPT.tree_file!(path)
+
+  defp script(path, server) do
+    if String.contains?(path, ".sub.") do
+      {:ok, bytes} = server.read.(path)
+
+      context = %{
+        config: server.config,
+        url: Server.origin(server) <> "/" <> path,
+        headers: [],
+        file: server.read
+      }
+
+      %{name: path, source: Substitution.template(bytes, context, "none")}
+    else
+      WPT.tree_file!(path)
+    end
+  end
+
+  # The page of a file of `@resource_pages` loads its scripts from the
+  # server, as the page that WPT makes for an `.any.js` file does: thus the
+  # timeline of the page has a "resource" entry for each script. A process
+  # of the run that acts for the page fetches them, one after the other.
+  # The initiator type of these entries is "fetch", not "script".
+  defp load_page(path, scripts, page) do
+    timeline = get(:timeline)
+
+    if timeline && Enum.any?(@resource_pages, &String.starts_with?(path, &1)) do
+      bridge = self()
+      ref = make_ref()
+      urls = ["resources/testharness.js", "resources/testharnessreport.js"] ++ scripts ++ [path]
+
+      spawn_in_group(fn ->
+        PerformanceTimeline.enter(timeline)
+        Enum.each(urls, &load_script(page, &1))
+        send(bridge, ref)
+      end)
+
+      receive do
+        ^ref -> :ok
+      end
+    end
+  end
+
+  defp load_script(page, url) do
+    response = Web.await(Web.fetch(absolute_to(page, "/" <> url)))
+    Web.await(Web.Response.bytes(response))
   end
 
   # The global object of a file that uses `performance`: a process of the
@@ -406,9 +464,13 @@ defmodule Web.Test.QuickJS.Bridge do
   end
 
   # The URL of the page that WPT makes for the file. It is the base URL of a
-  # relative URL, as the API base URL of a document is.
-  defp page(path),
-    do: "http://web-platform.test:8000/" <> String.replace_suffix(path, ".js", ".html")
+  # relative URL, as the API base URL of a document is. With a server, the
+  # page is on the server; with no server, the port is the first HTTP port
+  # of WPT.
+  defp page(path, server) do
+    origin = if server, do: Server.origin(server), else: "http://web-platform.test:8000"
+    origin <> "/" <> String.replace_suffix(path, ".js", ".html")
+  end
 
   defp done(%{error: nil}, status, message), do: {status, message}
   defp done(%{error: error}, _status, _message), do: {"ERROR", error}
@@ -422,11 +484,12 @@ defmodule Web.Test.QuickJS.Bridge do
   end
 
   # `// META: script=...` names a helper script: a path from the root of
-  # WPT, or a path from the directory of the test.
+  # WPT, or a path from the directory of the test. The server of WPT
+  # rewrites some paths from the root (`Server.rewrite/1`).
   defp meta_scripts(source, dir) do
     for [_line, script] <- Regex.scan(~r{^// META: script=(\S+)}m, source) do
       if String.starts_with?(script, "/") do
-        String.trim_leading(script, "/")
+        script |> String.trim_leading("/") |> Server.rewrite()
       else
         dir |> Path.join(script) |> Path.expand("/") |> String.trim_leading("/")
       end
@@ -524,6 +587,16 @@ defmodule Web.Test.QuickJS.Bridge do
 
   defp handle_json(%{"t" => "quiesce", "id" => id}, run) do
     wait(id, [], :quiesce)
+    release()
+    run
+  end
+
+  # The watchdog of the runner: the answer comes when the processes of the
+  # run are at rest, as for `quiesce`, and is true when the server of the
+  # run also has no request in progress. A handler that waits, such as
+  # `trickle.py`, is at rest, but its response is not complete.
+  defp handle_json(%{"t" => "idle", "id" => id}, run) do
+    wait(id, [], :idle)
     release()
     run
   end
@@ -650,12 +723,12 @@ defmodule Web.Test.QuickJS.Bridge do
   # signal that the process handles, thus it changes the reductions of the
   # process, and the run never comes to rest. On a busy machine, a load can
   # take more than the 250 ms of the watchdog of the runner, and a test then
-  # times out. Thus each run loads the code of the library, of the server of
-  # the run (see `server/2`), and of their applications first. A module
-  # that is loaded costs one lookup.
+  # times out. Thus each run loads the code of the library and of its
+  # applications first. In the tests, the server of WPT (see `server/4`) is
+  # a part of the application `web`. A module that is loaded costs one
+  # lookup.
   def __load_code__ do
-    for root <- [:web, :bandit],
-        app <- [root | Application.spec(root, :applications)],
+    for app <- [:web | Application.spec(:web, :applications)],
         module <- Application.spec(app, :modules) || [],
         do: Code.ensure_loaded(module)
 
@@ -758,6 +831,12 @@ defmodule Web.Test.QuickJS.Bridge do
   # time: the runner then lets their reactions run first, and asks again.
   defp deliver(%{reply: :quiesce} = entry) do
     reply(entry.id, {:ok, not entry.lines})
+    :sent
+  end
+
+  defp deliver(%{reply: :idle} = entry) do
+    server = get(:server)
+    reply(entry.id, {:ok, not entry.lines and (server == nil or Server.idle?(server))})
     :sent
   end
 
@@ -1068,6 +1147,15 @@ defmodule Web.Test.QuickJS.Bridge do
   defp adapt("WindowOrWorkerGlobalScope", "static", "fetch", _self, [input | init]),
     do: {:ok, Web.fetch(absolute(input), options(init))}
 
+  # The JSON `null` is `nil` in the library, and the bridge gives `nil` to
+  # JavaScript as `undefined`. A JSON value has no `undefined`: thus each
+  # `nil` of the value goes to JavaScript as `null`.
+  defp adapt("Request", "operation", "json", self, []),
+    do: {:ok, Web.Promise.then(Web.Request.json(self), &json_null/1)}
+
+  defp adapt("Response", "operation", "json", self, []),
+    do: {:ok, Web.Promise.then(Web.Response.json(self), &json_null/1)}
+
   # The dictionaries `BlobPropertyBag` and `FilePropertyBag` are keyword
   # lists in the library.
   defp adapt("Blob", "constructor", _member, _self, [parts | rest]),
@@ -1149,20 +1237,29 @@ defmodule Web.Test.QuickJS.Bridge do
   # A relative URL of a test is relative to the page. The library has no
   # page: it takes an absolute URL. A URL that is not valid goes to the
   # library with no change, and the library refuses it.
-  defp absolute(input) when is_binary(input) do
-    case Web.URL.parse(input, Process.get(@page)) do
+  defp absolute(input) when is_binary(input), do: absolute_to(Process.get(@page), input)
+  defp absolute(input), do: input
+
+  defp absolute_to(page, input) do
+    case Web.URL.parse(input, page) do
       %Web.URL{} = url -> Web.URL.href(url)
       nil -> input
     end
   end
-
-  defp absolute(input), do: input
 
   defp options([%{} = init | _rest]), do: Map.to_list(init)
   defp options(_init), do: []
 
   defp nullable(:null), do: nil
   defp nullable(value), do: value
+
+  defp json_null(nil), do: :null
+  defp json_null(values) when is_list(values), do: Enum.map(values, &json_null/1)
+
+  defp json_null(%{} = object) when not is_struct(object),
+    do: Map.new(object, fn {key, value} -> {key, json_null(value)} end)
+
+  defp json_null(value), do: value
 
   defp listener_options([capture | _rest]) when is_boolean(capture), do: %{capture: capture}
   defp listener_options([%{} = options | _rest]), do: options

@@ -7,11 +7,14 @@ defmodule Web.WPT.QuickJS.BridgeRestTest do
 
   test "a run loads the code of the library, of the server, and of their applications first" do
     modules =
-      for root <- [:web, :bandit],
-          app <- [root | Application.spec(root, :applications)],
+      for app <- [:web | Application.spec(:web, :applications)],
           module <- Application.spec(app, :modules) || [],
           do: module
 
+    # The server of WPT is a part of the test support: its modules are
+    # modules of the application `web` in the tests.
+    assert Web.Test.QuickJS.Server in modules
+    assert Web.Test.QuickJS.Handlers in modules
     assert :ok = Bridge.__load_code__()
     assert Enum.reject(modules, &:code.is_loaded/1) == []
   end

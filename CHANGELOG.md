@@ -6,6 +6,45 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- Resource Timing: each `Web.fetch/2` of an `http:` or `https:` URL adds a
+  `Web.PerformanceResourceTiming` entry to the timeline of the global object
+  of the process that calls it, at the end of the body or at the network
+  error. The times come from the HTTP client, for HTTP/1.1 and HTTP/2: the
+  redirects, the look-up of the addresses, the connect, the send of the
+  request, the first interim response, the final response, and the end of
+  the body. The entry also has the sizes of the body, the status, the
+  minimized MIME type, the content coding, and the metrics of the header
+  `Server-Timing` (`Web.PerformanceServerTiming`). A fetch of a different
+  scheme (`data:`, `blob:`, `about:`, `tcp:`, `remote:path`) adds no entry.
+  `Web.PerformanceResourceTiming.to_json/1` and
+  `Web.PerformanceServerTiming.to_json/1` give the JSON objects.
+- `Web.Performance.clear_resource_timings/0`,
+  `set_resource_timing_buffer_size/1`, the resource timing buffer (250
+  entries at the start) with its secondary buffer, and the event
+  `resourcetimingbufferfull`.
+- `Web.Performance` is an event target, as `Performance` inherits
+  `EventTarget`: `add_event_listener/3`, `remove_event_listener/3`,
+  `dispatch_event/1`, and `onresourcetimingbufferfull/0,1` act on the
+  `Performance` object of the global object of the calling process, and
+  the functions of `Web.EventTarget` accept `%Web.Performance{}`.
+- `Web.PerformanceObserver.supported_entry_types/0` gives `"resource"`. An
+  observer of "resource" gets each entry, the buffered entries, and the
+  dropped entries count.
+- `tla/ResourceTiming.tla`: the resource timing buffer, the secondary
+  buffer, the event, and the observer, with a conformance test.
+  `tla/ResourceTimingBuffer.tla`: the ETS table of the buffer (a place
+  that two processes cannot both take, the generation of a row at a
+  clear, a read after the end of a body, the entries that the server
+  queues one time each, and the rows that go away with the global
+  object), with a conformance test.
+- The WPT files `resource-timing/buffered-flag.any.js`,
+  `resource-timing/sizes-cache.any.js`,
+  `resource-timing/sizes-redirect.any.js`, and
+  `resource-timing/supported_resource_type.any.js` run in the runner. A
+  server of the run gives the static files of WPT to the `fetch` of the
+  library.
+  `performance-timeline/droppedentriescount.any.js` passes 4 of its 5
+  tests.
 - `Web.Iterator`, the Iterator helpers of ES2025: `from/1`, `next/1`,
   `return/1`, the lazy helpers `map/2`, `filter/2`, `take/2`, `drop/2`, and
   `flat_map/2`, and `reduce/2,3`, `to_array/1`, `for_each/2`, `some/2`,
@@ -475,6 +514,26 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- The HTTP client looks up the addresses of a host itself
+  (`:inet.getaddrs/3`) and connects to each address in turn, as
+  `:gen_tcp` does, thus the entry has the time of the look-up. The errors
+  are the same as before. With the transport options `:ip`, `:ifaddr`,
+  `:tcp_module`, or `:inet_backend`, or with a different TCP module or
+  backend of `:kernel`, Mint looks up the addresses, as before. The
+  connect timeout is for the look-up and the connect together: the TLS
+  handshake gets the time that is left, not a full timeout.
+- A fetch starts no process for its entry, and the end of a body waits
+  for no message. The resource timing buffer of a global object is an ETS
+  table that the global object owns: it makes it at its first fetch, and
+  the table goes away with it. The process of the request writes the
+  entry to the table before the reader gets the end of the body. The
+  global object starts a server only for an observer, a listener, or the
+  handler `onresourcetimingbufferfull`; the observers get an entry when
+  that server gets it. The callback process of a global object starts
+  with its first observer or its first task. With no server, or with no
+  listener and no task, an entry of a full buffer goes away at once, with
+  no task. The entry adds approximately 5 % to 14 % to the time of a small
+  `fetch` from a server on the same machine.
 - The streams follow more steps of the Streams Standard. In the WPT runner,
   1030 of 1157 stream tests pass, where 737 passed:
   - A byte stream transfers the buffer of a chunk, of a view that a BYOB

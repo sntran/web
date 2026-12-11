@@ -12,6 +12,7 @@ defmodule Web.TLA.SocketFlowConformanceTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  alias Web.Dispatcher.HTTP.Conn
   alias Web.Dispatcher.HTTP.Exchange
   alias Web.Test.SpecModel
 
@@ -196,7 +197,8 @@ defmodule Web.TLA.SocketFlowConformanceTest do
     assert Process.get({Exchange, :inflight}) == SpecModel.get(model, "buffer") * @chunk
 
     if state.conn do
-      {:ok, [active: active]} = :inet.getopts(Mint.HTTP.get_socket(state.conn), [:active])
+      socket = Conn.get_socket(state.conn)
+      {:ok, [active: active]} = :inet.getopts(socket, [:active])
       assert active == :once == SpecModel.get(model, "active")
     end
   end

@@ -7,6 +7,7 @@ defmodule Web.ResourceTimingConnectionTest do
 
   import Web, only: [await: 1]
 
+  alias Web.Dispatcher.HTTP.Conn
   alias Web.Dispatcher.HTTP.Exchange
   alias Web.Performance
 
@@ -114,7 +115,7 @@ defmodule Web.ResourceTimingConnectionTest do
     case {expected, fun.()} do
       {{:ok, first}, {:ok, second}} ->
         Mint.HTTP.close(first)
-        Mint.HTTP.close(second)
+        Conn.close(second)
         true
 
       {expected, actual} ->
@@ -236,36 +237,36 @@ defmodule Web.ResourceTimingConnectionTest do
       for host <- ["no-such-host.invalid", "multi.test"] do
         expected = Mint.HTTP.connect(:http, host, 1, options)
         assert {:error, %Mint.TransportError{} = error} = expected
-        assert Exchange.mint_connect(:http, host, 1, options) == {:error, error}
+        assert Exchange.open_connection(:http, host, 1, options) == {:error, error}
       end
 
       # A name that is not valid: gen_tcp exits.
       assert catch_exit(Mint.HTTP.connect(:http, "a b", 1, options)) == :badarg
-      assert catch_exit(Exchange.mint_connect(:http, "a b", 1, options)) == :badarg
+      assert catch_exit(Exchange.open_connection(:http, "a b", 1, options)) == :badarg
     end
 
     test "uses the connect timeout for the look-up and the connects", %{port: port} do
       set_env(:connect_timeout, :infinity)
       options = Exchange.connect_options(:http, [:http1])
-      assert {:ok, conn} = Exchange.mint_connect(:http, "multi.test", port, options)
+      assert {:ok, conn} = Exchange.open_connection(:http, "multi.test", port, options)
       assert %{domain_lookup_start: _start} = Exchange.connection_timing(conn)
-      Mint.HTTP.close(conn)
+      Conn.close(conn)
 
       set_env(:connect_timeout, 0)
       options = Exchange.connect_options(:http, [:http1])
       expected = Mint.HTTP.connect(:http, "multi.test", port, options)
-      assert Exchange.mint_connect(:http, "multi.test", port, options) == expected
+      assert Exchange.open_connection(:http, "multi.test", port, options) == expected
       assert {:error, %Mint.TransportError{reason: :timeout}} = expected
     end
 
     test "is the look-up of the HTTP client with an option of the family", %{port: port} do
       for transport <- [[ip: {127, 0, 0, 1}], [tcp_module: :inet_tcp], [inet_backend: :inet]] do
         options = [transport_opts: transport, hostname: "localhost"]
-        assert {:ok, conn} = Exchange.mint_connect(:http, "localhost", port, options)
+        assert {:ok, conn} = Exchange.open_connection(:http, "localhost", port, options)
         timing = Exchange.connection_timing(conn)
         start = timing.connection_start
         assert {timing.domain_lookup_start, timing.domain_lookup_end} == {start, start}
-        Mint.HTTP.close(conn)
+        Conn.close(conn)
       end
     end
 
@@ -279,17 +280,17 @@ defmodule Web.ResourceTimingConnectionTest do
       options = Exchange.connect_options(:http, [:http1])
 
       assert same_result?(Mint.HTTP.connect(:http, "localhost", port, options), fn ->
-               Exchange.mint_connect(:http, "localhost", port, options)
+               Exchange.open_connection(:http, "localhost", port, options)
              end)
     end
 
     test "is the look-up of the HTTP client with the back end socket", %{port: port} do
       set_kernel_env(:inet_backend, :socket)
       options = Exchange.connect_options(:http, [:http1])
-      assert {:ok, conn} = Exchange.mint_connect(:http, "localhost", port, options)
+      assert {:ok, conn} = Exchange.open_connection(:http, "localhost", port, options)
       timing = Exchange.connection_timing(conn)
       assert timing.domain_lookup_start == timing.connection_start
-      Mint.HTTP.close(conn)
+      Conn.close(conn)
     end
 
     test "is not done for an IP address", %{port: port} do

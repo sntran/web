@@ -397,8 +397,9 @@ versions. The connection pools read it when the application starts.
 | `config :web, http_protocols: [:http2]`         | HTTP/2 only. The requests of an origin share one connection.      |
 | `config :web, http_protocols: [:http1, :http2]` | The server of a TLS connection selects the version (with ALPN).   |
 
-The HTTP client of `fetch` is in the library, on the connection functions
-of Mint. Each origin (a scheme, a host, and a port) has a pool of 25
+The HTTP client of `fetch` is in the library. It has its own connection
+for HTTP/1.1 (RFC 9112), and it uses the connection functions of Mint for
+HTTP/2. Each origin (a scheme, a host, and a port) has a pool of 25
 connections. A request waits for a free connection with no time limit, as
 in a browser, and its signal stops the wait. The process of the request
 owns the socket while the response comes, thus no other process is
@@ -891,8 +892,8 @@ that the Standard gives for a fetch with no such step:
 | `delivery_type` | `""` | No HTTP cache. |
 | `render_blocking_status` | `"non-blocking"` | No document. |
 | `initiator_type` | `"fetch"` | Only `fetch/2` makes a request. |
-| `secure_connection_start` | `connect_start` with TLS | Mint does the TCP connect and the TLS handshake in one call. |
-| `domain_lookup_start`, `domain_lookup_end` | `connect_start` for an IP address, or when Mint does the look-up | Mint does the look-up for the transport options `:ip`, `:ifaddr`, `:tcp_module`, and `:inet_backend`, and for a different TCP module or backend of `:kernel`. |
+| `secure_connection_start` | `connect_start` with TLS | `:ssl.connect/4` does the TCP connect and the TLS handshake in one call. |
+| `domain_lookup_start`, `domain_lookup_end` | `connect_start` for an IP address, or when the connect does the look-up | The connect does the look-up for the transport options `:ip`, `:ifaddr`, `:tcp_module`, and `:inet_backend`, and for a different TCP module or backend of `:kernel`. |
 | `next_hop_protocol` of HTTP/2 with no TLS | `"h2c"` | No ALPN: the identifier of HTTP/2 over TCP. |
 | The timing allow check | passes | No origin: each response is a "basic" response. |
 
@@ -1009,7 +1010,7 @@ when the server also has no request in progress. For a file that loads
 
 | Suite | WPT tests | Pass | The runner lacks a feature | The library differs | The Standard changed the test | Not in the scope of the library |
 | --- | --- | --- | --- | --- | --- | --- |
-| `Headers` | 287 | 125 | 0 | 28 | 0 | 134 |
+| `Headers` | 287 | 153 | 0 | 0 | 0 | 134 |
 | `TextEncoder`, `TextDecoder`, and their streams | 12101 | 11885 | 16 | 0 | 2 | 198 |
 | `URL` and `URLSearchParams` | 4869 | 4867 | 2 | 0 | 0 | 0 |
 | `URLPattern` | 373 | 373 | 0 | 0 | 0 | 0 |
@@ -1021,7 +1022,7 @@ when the server also has no request in progress. For a file that loads
 | `performance`, its marks and measures, and `PerformanceObserver` | 218 | 202 | 16 | 0 | 0 | 0 |
 | The "resource" entries of Resource Timing | 89 | 86 | 0 | 0 | 0 | 3 |
 
-20286 of 21065 tests pass. The tests that are not in the scope of the library
+20314 of 21065 tests pass. The tests that are not in the scope of the library
 use `XMLHttpRequest` or `FileReader`, the guard of the forbidden headers of a
 browser, an HTTP cache, the `FileList` of HTML, the shared memory of
 JavaScript, or the conversion of JavaScript of a value to a string. The
@@ -1066,9 +1067,6 @@ between two calls. The differences of the library are:
   typed array and no `DataView` (15 tests).
 * `TextEncoderStream` converts a chunk with `String.Chars`, not with the
   rules of JavaScript: `nil` becomes `""`, not `"undefined"`.
-* The HTTP client of the library (Mint) refuses a request header value
-  with a control character or a byte over 0x7E. The Fetch Standard allows
-  each byte except 0x00, 0x0A, and 0x0D (28 tests).
 * With TLS, the `ssl` application of Erlang/OTP ends the connection when the
   peer closes it. Thus `allow_half_open: true` of `Web.connect/2` keeps the
   writable side open only for a TCP socket, not for a TLS socket.

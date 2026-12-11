@@ -101,7 +101,7 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
       |> Exchange.connect_options([:http2])
       |> Keyword.merge(mode: :active, client_settings: [enable_push: false])
 
-    case Exchange.mint_connect(scheme, host, port, options) do
+    case Exchange.open_connection(scheme, host, port, options) do
       {:ok, conn} ->
         {:noreply, %{state | conn: conn}}
 

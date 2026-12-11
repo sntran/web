@@ -1,0 +1,269 @@
+defmodule Web.Dispatcher.HTTP.HTTP1.RequestTest do
+  # The encoder of a request of HTTP/1.1: the bytes, the framing of the
+  # body, the errors, and the bytes of `Mint.HTTP1` for each request that
+  # Mint accepts.
+  use ExUnit.Case, async: true
+  use ExUnitProperties
+
+  alias Web.Dispatcher.HTTP.Conn
+  alias Web.Dispatcher.HTTP.HTTP1.Request
+
+  defp encode(method, target, headers, body) do
+    case Request.encode(method, target, headers, "example.com", "agent", body) do
+      {:ok, bytes, framing} -> {IO.iodata_to_binary(bytes), framing}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  describe "encode/6" do
+    test "gives the request line, the default headers, and the headers in their sequence" do
+      headers = [{"Accept", "*/*"}, {"x-b", "1"}, {"X-A", "2"}, {"x-b", "3"}]
+
+      assert encode("GET", "/a?b", headers, nil) ==
+               {"GET /a?b HTTP/1.1\r\nhost: example.com\r\nuser-agent: agent\r\n" <>
+                  "accept: */*\r\nx-b: 1\r\nx-a: 2\r\nx-b: 3\r\n\r\n", :identity}
+    end
+
+    test "keeps the Host, the User-Agent, and the Content-Length of the header list" do
+      headers = [{"User-Agent", "u"}, {"content-length", "1"}, {"HOST", "h"}]
+
+      assert encode("POST", "/", headers, ["a", ?b]) ==
+               {"POST / HTTP/1.1\r\nuser-agent: u\r\ncontent-length: 1\r\nhost: h\r\n\r\nab",
+                :identity}
+    end
+
+    test "gives the length of a body of known length" do
+      assert encode("PUT", "/", [], ["ab", [?c, "de"]]) ==
+               {"PUT / HTTP/1.1\r\ncontent-length: 5\r\nhost: example.com\r\nuser-agent: agent\r\n\r\nabcde",
+                :identity}
+
+      assert {"PUT / HTTP/1.1\r\ncontent-length: 0\r\n" <> _rest, :identity} =
+               encode("PUT", "/", [], "")
+    end
+
+    test "gives the framing of a body from a stream" do
+      start = "POST / HTTP/1.1\r\n"
+      defaults = "host: example.com\r\nuser-agent: agent\r\n"
+
+      assert encode("POST", "/", [], :stream) ==
+               {start <> "transfer-encoding: chunked\r\n" <> defaults <> "\r\n", :chunked}
+
+      assert encode("POST", "/", [{"content-length", "3"}], :stream) ==
+               {start <> defaults <> "content-length: 3\r\n\r\n", :identity}
+
+      for value <- ["chunked", "gzip, Chunked", "identity"] do
+        assert encode("POST", "/", [{"transfer-encoding", value}], :stream) ==
+                 {start <> defaults <> "transfer-encoding: #{value}\r\n\r\n", :identity}
+      end
+
+      # The first Transfer-Encoding gets the chunked coding last.
+      headers = [{"transfer-encoding", "gzip"}, {"x-a", "b"}, {"transfer-encoding", "br"}]
+
+      assert encode("POST", "/", headers, :stream) ==
+               {start <>
+                  defaults <>
+                  "transfer-encoding: gzip,chunked\r\nx-a: b\r\ntransfer-encoding: br\r\n\r\n",
+                :chunked}
+
+      assert encode("POST", "/", [{"transfer-encoding", ","}], :stream) ==
+               {:error, :empty_token_list}
+
+      assert encode("POST", "/", [{"transfer-encoding", "a b"}], :stream) ==
+               {:error, {:invalid_token_list, "a b"}}
+    end
+
+    test "refuses a method that is not a token" do
+      for method <- ["", "GE T", "GET\r\n", "GÉT"] do
+        assert encode(method, "/", [], nil) == {:error, {:invalid_request_method, method}}
+      end
+    end
+
+    test "refuses a target that is empty or has a byte that is not visible ASCII" do
+      for target <- ["", "/a b", "/a\r\nx", "/\x7F", "/é", "/\t"] do
+        assert encode("GET", target, [], nil) == {:error, {:invalid_request_target, target}}
+      end
+
+      assert {"GET /a|b{}\"<>^`\\ HTTP/1.1\r\n" <> _rest, :identity} =
+               encode("GET", "/a|b{}\"<>^`\\", [], nil)
+    end
+
+    test "refuses a header name that is not a token" do
+      for name <- ["", "a b", "a:", "é", "a\r\nb"] do
+        assert encode("GET", "/", [{name, "v"}], nil) == {:error, {:invalid_header_name, name}}
+      end
+    end
+
+    test "refuses a header value with NUL, CR, or LF" do
+      for value <- ["a\0b", "a\rb", "a\nb", "\r\n"] do
+        assert encode("GET", "/", [{"X-A", value}], nil) ==
+                 {:error, {:invalid_header_value, "x-a", value}}
+      end
+    end
+
+    property "sends each other byte of a header value with no change" do
+      check all(
+              value <- binary(),
+              not String.contains?(value, ["\0", "\r", "\n"])
+            ) do
+        assert {bytes, :identity} = encode("GET", "/", [{"x-v", value}], nil)
+        assert bytes =~ "\r\nx-v: " <> value <> "\r\n\r\n"
+      end
+    end
+
+    property "refuses each value with NUL, CR, or LF" do
+      check all(
+              before <- binary(),
+              byte <- member_of([0, ?\r, ?\n]),
+              rest <- binary()
+            ) do
+        value = before <> <<byte>> <> rest
+
+        assert encode("GET", "/", [{"x-v", value}], nil) ==
+                 {:error, {:invalid_header_value, "x-v", value}}
+      end
+    end
+  end
+
+  describe "chunk/2" do
+    test "gives the bytes of a piece and of the end of the body" do
+      assert Request.chunk(:identity, "abc") == "abc"
+      assert Request.chunk(:identity, :eof) == []
+      assert IO.iodata_to_binary(Request.chunk(:chunked, ["ab", ?c])) == "3\r\nabc\r\n"
+      assert IO.iodata_to_binary(Request.chunk(:chunked, :binary.copy("x", 26))) =~ ~r/^1A\r\n/
+      assert Request.chunk(:chunked, ["", []]) == []
+      assert Request.chunk(:chunked, :eof) == "0\r\n\r\n"
+    end
+  end
+
+  describe "the bytes on the network" do
+    # A request that Mint accepts: a method and names of tokens, values of
+    # visible ASCII, SP, and HTAB, and a target of URL bytes.
+    property "are the bytes of Mint.HTTP1" do
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false])
+      {:ok, port} = :inet.port(listener)
+
+      check all(
+              method <- member_of(["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "X-M"]),
+              target <- target(),
+              headers <- list_of(header(), max_length: 6),
+              body <- body(),
+              hostname <- member_of(["localhost", "example.com"]),
+              max_runs: 60
+            ) do
+        argument = if match?({:stream, _chunks}, body), do: :stream, else: body
+        chunks = if match?({:stream, _chunks}, body), do: elem(body, 1), else: []
+        options = [hostname: hostname, protocols: [:http1], mode: :passive]
+
+        mint =
+          wire(listener, fn ->
+            {:ok, conn} =
+              Mint.HTTP.connect(
+                :http,
+                "127.0.0.1",
+                port,
+                [skip_target_validation: true] ++ options
+              )
+
+            send_all(Mint.HTTP, conn, method, target, headers, argument, chunks)
+          end)
+
+        library =
+          wire(listener, fn ->
+            {:ok, conn} = Conn.connect(:http, "127.0.0.1", port, options)
+            send_all(Conn, conn, method, target, headers, argument, chunks)
+          end)
+
+        assert library == mint
+      end
+
+      :gen_tcp.close(listener)
+    end
+  end
+
+  defp send_all(module, conn, method, target, headers, body, chunks) do
+    case module.request(conn, method, target, headers, body) do
+      {:ok, conn, ref} when body == :stream ->
+        conn =
+          Enum.reduce(chunks ++ [:eof], conn, fn chunk, conn ->
+            {:ok, conn} = module.stream_request_body(conn, ref, chunk)
+            conn
+          end)
+
+        {:sent, conn}
+
+      {:ok, conn, _ref} ->
+        {:sent, conn}
+
+      {:error, conn, %{reason: reason}} ->
+        {{:error, reason}, conn}
+    end
+  end
+
+  # The bytes that the server gets from one connection: the client sends,
+  # then closes.
+  defp wire(listener, fun) do
+    {result, conn} = fun.()
+    {:ok, socket} = :gen_tcp.accept(listener, 1_000)
+    {:ok, _conn} = close(conn)
+    {result, read_all(socket, "")}
+  end
+
+  defp close(%Mint.HTTP1{} = conn), do: Mint.HTTP.close(conn)
+  defp close(conn), do: Conn.close(conn)
+
+  defp read_all(socket, acc) do
+    case :gen_tcp.recv(socket, 0, 1_000) do
+      {:ok, data} -> read_all(socket, acc <> data)
+      {:error, :closed} -> acc
+    end
+  end
+
+  defp target do
+    gen all(
+          segments <-
+            list_of(string(Enum.concat([?a..?z, ?0..?9, ~c"-._~%!$&'()*+,;=:@|"]), max_length: 6),
+              min_length: 1,
+              max_length: 3
+            ),
+          query <-
+            one_of([constant(""), map(string(:alphanumeric, max_length: 5), &("?a=" <> &1))])
+        ) do
+      "/" <> Enum.join(segments, "/") <> query
+    end
+  end
+
+  defp header do
+    name =
+      one_of([
+        member_of([
+          "host",
+          "Host",
+          "user-agent",
+          "content-length",
+          "transfer-encoding",
+          "Accept"
+        ]),
+        string(Enum.concat([?a..?z, ?A..?Z, ?0..?9, ~c"!#$%&'*+-.^_`|~"]),
+          min_length: 1,
+          max_length: 8
+        )
+      ])
+
+    value =
+      one_of([
+        member_of(["chunked", "gzip", "gzip, br", "identity", "5", ""]),
+        string(Enum.concat([0x20..0x7E, [?\t]]), max_length: 12)
+      ])
+
+    tuple({name, value})
+  end
+
+  defp body do
+    one_of([
+      constant(nil),
+      binary(max_length: 20),
+      list_of(binary(max_length: 5), max_length: 3),
+      map(list_of(binary(max_length: 5), max_length: 3), &{:stream, &1})
+    ])
+  end
+end

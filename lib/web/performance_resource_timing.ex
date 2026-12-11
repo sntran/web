@@ -32,14 +32,15 @@ defmodule Web.PerformanceResourceTiming do
     * `fetch_start` - the start of the last request: after the redirects;
     * `domain_lookup_start` and `domain_lookup_end` - the look-up of the
       addresses of the host. A host that is an IP address has no look-up.
-      Mint does the look-up when the transport options of the connection
-      have `:ip`, `:ifaddr`, `:tcp_module`, or `:inet_backend`, or when
-      `:kernel` uses a different TCP module or backend. In these cases, the
-      two times are `connect_start`;
+      The connect does the look-up when the transport options of the
+      connection have `:ip`, `:ifaddr`, `:tcp_module`, or `:inet_backend`,
+      or when `:kernel` uses a different TCP module or backend. In these
+      cases, the two times are `connect_start`;
     * `connect_start` and `connect_end` - the connect, with the TLS
       handshake;
     * `secure_connection_start` - `connect_start` with TLS, or 0 with no
-      TLS: Mint does the TCP connect and the TLS handshake in one call;
+      TLS: `:ssl.connect/4` does the TCP connect and the TLS handshake in
+      one call;
     * `request_start` - the send of the request;
     * `first_interim_response_start` - the first byte of the first
       interim response (1xx), or 0;

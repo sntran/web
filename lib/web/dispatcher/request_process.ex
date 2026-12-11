@@ -292,14 +292,13 @@ defmodule Web.Dispatcher.RequestProcess do
   end
 
   # The body is complete: it goes in the struct, and the process stops.
-  # The connection goes back to the pool before the promise settles: a
-  # fetch that starts when the reader gets the response can use the same
-  # connection.
+  # The entry of Resource Timing goes to the buffer before the promise
+  # settles.
   defp collect_event(:done, body, _until) do
     :ok = report(body.context)
-    body.network.finish()
     lazy = %{body.lazy | source: {:bytes, bytes(body)}}
     resolve(body.context, body.response.(%ReadableStream{lazy: lazy}))
+    body.network.finish()
   end
 
   # A failure, or an abort, gives a response whose body has the error.

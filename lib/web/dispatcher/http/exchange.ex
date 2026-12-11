@@ -257,9 +257,8 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   @doc """
   The process used the end of the response: the connection goes back to
-  the pool. The process calls this before a reader gets the end of the
-  body, thus a fetch that starts after the end can use the same
-  connection.
+  the pool. The process calls this after it settled the promise, thus the
+  return of the socket does not delay the response.
   """
   @spec finish() :: :ok
   def finish do

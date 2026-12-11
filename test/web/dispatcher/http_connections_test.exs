@@ -469,16 +469,33 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       end
     end
 
+    # The first fetch, until its connection is back in the pool: the next
+    # request gets that connection. The process of the request can give the
+    # connection back after the promise settles: the test then waits for
+    # the message of the return.
+    defp fetch_first(url) do
+      promise = fetch(url)
+      pid = promise.pid
+      :erlang.trace(pid, true, [:send])
+      assert await(Response.text(await(promise))) == "first"
+      pool = Pool.get(origin(URI.parse(url).port))
+
+      if idle(pool) == [] do
+        assert_receive {:trace, ^pid, :send, {:checkin, _slot, _conn}, ^pool}, 5_000
+        assert [_conn] = idle(pool)
+      end
+    end
+
     test "gets the request again on a new connection" do
       url = closing_server()
-      assert await(Response.text(await(fetch(url)))) == "first"
+      fetch_first(url)
       assert await(Response.text(await(fetch(url)))) == "second"
       assert_received :answered
     end
 
     test "does not send a body from a stream again" do
       url = closing_server()
-      assert await(Response.text(await(fetch(url)))) == "first"
+      fetch_first(url)
 
       # The reason of the error depends on the time of the close: the client
       # can see it when it sends the body (for example `:einval`), or when it
@@ -520,7 +537,8 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       end
     end
 
-    test "gives its connection back to the pool before the promise settles" do
+    # The return of the socket does not delay the response.
+    test "settles the promise before it gives its connection back to the pool" do
       promise = fetch(held_server())
       assert_receive {:held, server}
 
@@ -542,7 +560,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
             step != nil,
             do: step
 
-      assert steps == [:checkin, :settle]
+      assert steps == [:settle, :checkin]
     end
 
     defp step({:checkin, _slot, _conn}), do: :checkin

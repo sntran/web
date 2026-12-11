@@ -262,12 +262,22 @@ dependencies only in the environment `:dev`.
 
 | Test | Finch | Req | `Web.fetch` |
 | --- | --- | --- | --- |
-| Small JSON response, one request at a time, as a map | — | 116–125 µs | 132–134 µs |
-| Small JSON response, one request at a time, as a binary | 90–93 µs | 108–112 µs | 123–129 µs |
-| Small JSON response, 50 processes, as a map | — | 22073–22392 req/s | 20310–20559 req/s |
-| Small JSON response, 50 processes, as a binary | 26883–27065 req/s | 23363–24118 req/s | 19374–21212 req/s |
-| 256 MiB body, read as a stream | — | 1192–1372 MiB/s | 1538–2240 MiB/s, +10–24 MiB |
-| 256 MiB body, read into memory | — | 764–815 MiB/s | 673–752 MiB/s |
+| Small JSON response, one request at a time, as a map | — | 115–118 µs | 135–156 µs |
+| Small JSON response, one request at a time, as a binary | 91–93 µs | 107–114 µs | 130–152 µs |
+| Small JSON response, 50 processes, as a map | — | 22021–22609 req/s | 17338–18110 req/s |
+| Small JSON response, 50 processes, as a binary | 24721–24932 req/s | 23086–23216 req/s | 17991–18404 req/s |
+| 256 MiB body, read as a stream | — | 1580–2019 MiB/s | 1335–1344 MiB/s, +9–18 MiB |
+| 256 MiB body, read into memory | — | 726–802 MiB/s | 688–724 MiB/s |
+
+Each `fetch` in this table adds an entry of Resource Timing (see "Resource
+Timing" in README.md). A comparison with the build before these entries
+ran the two builds in turns on the same machine, in 3 rounds, and divided
+the time of `fetch` by the time of Req in the same run, because the speed
+of the machine changed between the runs. With the entries, a small request
+one at a time takes 3 % (as a map) to 14 % (as a binary) more time, and 50
+processes do 6 % (as a binary) to 9 % (as a map) fewer requests each
+second. The read of a body of 256 MiB as a stream shows no change that is
+larger than the noise of the machine.
 
 Before version 0.5.0, a small request with `fetch` took 632–678 µs, and 50
 processes did 5209–5252 requests each second. That comparison ran in a

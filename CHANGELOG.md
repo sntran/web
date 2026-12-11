@@ -522,11 +522,18 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- A request of `Web.fetch/2` with no header `User-Agent` gets the default
+  value `web/<version>`, for example `web/0.5.0`, for HTTP/1.1 and HTTP/2.
+  The value was `mint/<version>`.
+- A TLS connection of `Web.fetch/2` offers the default cipher suites of
+  Erlang/OTP, which have only AEAD ciphers. Before, it offered each suite
+  of TLS 1.3 and TLS 1.2 that Erlang/OTP has, also suites with a CBC
+  cipher. For a server that has only such a suite, give the option
+  `:ciphers` in `config :web, tls_options: [...]`.
 - The HTTP client of `Web.fetch/2` has its own HTTP/1.1 connection (RFC
   9112): a request encoder and a response parser. Mint stays for HTTP/2.
   The library also opens the socket itself (`:gen_tcp` and `:ssl`), with
-  the same TLS options and checks as before, and selects the protocol with
-  ALPN. The speed of a small `fetch` does not change. A caller sees the
+  the same TLS checks as before, and selects the protocol with ALPN. The speed of a small `fetch` does not change. A caller sees the
   same errors, with these changes: the field `module` of a
   `Mint.HTTPError` of HTTP/1.1 is an internal module of the library; a head
   of a response above 256 KiB gives `{:response_line_too_long, 262144}` or

@@ -4,7 +4,7 @@ defmodule Web.Dispatcher.HTTP.Transport do
   # Opens the socket of a connection of the HTTP client: `:gen_tcp` for
   # `http`, and `:ssl` for `https`. The options, their defaults, and the
   # errors are the options, the defaults, and the errors of the transports
-  # of Mint 1.x, thus the connects and the checks of TLS do not change:
+  # of Mint 1.x, with one difference (the cipher suites):
   #
   #   * the options `:timeout` (30 s by default), `:inet4` (true by
   #     default), and `:inet6` (false by default; with it, the connect
@@ -18,8 +18,11 @@ defmodule Web.Dispatcher.HTTP.Transport do
   #     change them.
   #   * with `verify_peer`, two more functions: `partial_chain/2` and
   #     `match_fun/2`.
-  #   * the cipher suites of the versions, with the suites that Mint
-  #     removes: see `ciphers/1`.
+  #   * the cipher suites are the default suites of Erlang/OTP for the
+  #     versions: the connect has no option `:ciphers`, unless the setting
+  #     `:tls_options` gives one. Mint gives each suite of the versions,
+  #     also suites with a CBC cipher. The default suites of Erlang/OTP
+  #     have only AEAD ciphers.
   #
   # The connect and the TLS handshake are one call (`:ssl.connect/4`), as
   # in Mint: `:ssl.connect/3` on a socket of `:gen_tcp` does not use the
@@ -106,15 +109,9 @@ defmodule Web.Dispatcher.HTTP.Transport do
 
     # The options of renegotiation and of the reuse of sessions are not for
     # TLS 1.3.
-    options =
-      if Enum.any?(
-           [:tlsv1, :"tlsv1.1", :"tlsv1.2"],
-           &(&1 in Keyword.get(options, :versions, []))
-         ),
-         do: options,
-         else: Keyword.drop(options, [:reuse_sessions, :secure_renegotiate])
-
-    Keyword.put_new_lazy(options, :ciphers, fn -> ciphers(Keyword.get(options, :versions)) end)
+    if Enum.any?([:tlsv1, :"tlsv1.1", :"tlsv1.2"], &(&1 in Keyword.get(options, :versions, []))),
+      do: options,
+      else: Keyword.drop(options, [:reuse_sessions, :secure_renegotiate])
   end
 
   defp versions do
@@ -236,38 +233,4 @@ defmodule Web.Dispatcher.HTTP.Transport do
   defp parent_domain([?. | domain]), do: domain
   defp parent_domain([_char | rest]), do: parent_domain(rest)
   defp parent_domain([]), do: []
-
-  @doc false
-  # The cipher suites of the TLS versions. Mint removes the suites of the
-  # blocklist of HTTP/2 (RFC 9113, appendix A) only when the suite has a
-  # pseudo-random function of TLS 1.2, thus the result is: each suite of
-  # the versions, but not a suite with a pseudo-random function of TLS 1.2
-  # that does not have an ephemeral key exchange and an AEAD cipher.
-  @spec ciphers([atom()]) :: [:ssl.erl_cipher_suite()]
-  def ciphers(versions) do
-    versions
-    |> Enum.flat_map(&:ssl.filter_cipher_suites(:ssl.cipher_suites(:all, &1), []))
-    |> Enum.uniq()
-    |> Enum.reject(fn suite ->
-      suite.prf != :default_prf and
-        not (suite.key_exchange in [
-               :any,
-               :dhe_rsa,
-               :dhe_dss,
-               :ecdhe_rsa,
-               :ecdhe_ecdsa,
-               :dhe_psk,
-               :ecdhe_psk
-             ] and
-               suite.cipher in [
-                 :aes_128_gcm,
-                 :aes_256_gcm,
-                 :chacha20_poly1305,
-                 :aes_128_ccm,
-                 :aes_256_ccm,
-                 :aes_128_ccm_8,
-                 :aes_256_ccm_8
-               ])
-    end)
-  end
 end

@@ -399,7 +399,9 @@ versions. The connection pools read it when the application starts.
 
 The HTTP client of `fetch` is in the library. It has its own connection
 for HTTP/1.1 (RFC 9112), and it uses the connection functions of Mint for
-HTTP/2. Each origin (a scheme, a host, and a port) has a pool of 25
+HTTP/2. A request with no header `User-Agent` gets the value
+`web/<version>`. A TLS connection offers the default cipher suites of
+Erlang/OTP. Each origin (a scheme, a host, and a port) has a pool of 25
 connections. A request waits for a free connection with no time limit, as
 in a browser, and its signal stops the wait. The process of the request
 owns the socket while the response comes, thus no other process is

@@ -51,6 +51,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   #   * the encoded size is the size of the data of the body, and the
   #     decoded size is the size of the pieces after the content decoding.
 
+  alias Web.Dispatcher.HTTP
   alias Web.Dispatcher.HTTP.Conn
   alias Web.Dispatcher.HTTP.Multiplex
   alias Web.Dispatcher.HTTP.Pool
@@ -1276,7 +1277,12 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # The headers that "HTTP-network-or-cache fetch" of the Fetch Standard
   # adds to the request, in the sequence of its steps.
   #
-  # First the headers of the cache mode. These steps come before the step
+  # First the default `User-Agent` value: "If httpRequest's header list
+  # does not contain `User-Agent`, then user agents should append
+  # (`User-Agent`, default `User-Agent` value)". The step is here for
+  # HTTP/1.1 and HTTP/2: thus the two protocols send the same value.
+  #
+  # Then the headers of the cache mode. These steps come before the step
   # "If httpCache is null, then set httpRequest's cache mode to no-store":
   # thus they use the cache mode of the request, also with no HTTP cache.
   #
@@ -1285,7 +1291,10 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # `identity`, as the Fetch Standard specifies: the range is a range of the
   # bytes that the server has.
   defp request_headers(headers, cache) do
-    headers = cache_headers(headers, cache)
+    headers =
+      headers
+      |> put_new_header("user-agent", HTTP.user_agent())
+      |> cache_headers(cache)
 
     headers =
       cond do

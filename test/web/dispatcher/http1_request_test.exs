@@ -173,7 +173,18 @@ defmodule Web.Dispatcher.HTTP.HTTP1.RequestTest do
             send_all(Conn, conn, method, target, headers, argument, chunks)
           end)
 
-        assert library == mint
+        # The default `User-Agent` value is the only difference.
+        {mint_result, mint_bytes} = mint
+
+        mint_bytes =
+          String.replace(
+            mint_bytes,
+            "user-agent: mint/#{Application.spec(:mint, :vsn)}\r\n",
+            "user-agent: #{Web.Dispatcher.HTTP.user_agent()}\r\n",
+            global: false
+          )
+
+        assert library == {mint_result, mint_bytes}
       end
 
       :gen_tcp.close(listener)

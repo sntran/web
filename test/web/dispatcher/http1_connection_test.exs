@@ -4,6 +4,9 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
   # is the server: it reads and writes the bytes of a socket.
   use ExUnit.Case, async: true
 
+  # The handshakes that fail write notices of `:ssl` to the log.
+  @moduletag :capture_log
+
   alias Web.Dispatcher.HTTP.Conn
   alias Web.Dispatcher.HTTP.HTTP1
   alias Web.Dispatcher.HTTP.Transport
@@ -68,7 +71,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
 
       assert head(server) ==
                "GET /a HTTP/1.1\r\nhost: localhost:#{context.port}\r\n" <>
-                 "user-agent: mint/#{Application.spec(:mint, :vsn)}\r\nx-a: \x01é\x7F\r\n\r\n"
+                 "user-agent: #{Web.Dispatcher.HTTP.user_agent()}\r\nx-a: \x01é\x7F\r\n\r\n"
 
       :ok = :gen_tcp.send(server, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
 
@@ -103,7 +106,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
 
       expected =
         "POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\nhost: localhost:#{context.port}\r\n" <>
-          "user-agent: mint/#{Application.spec(:mint, :vsn)}\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+          "user-agent: #{Web.Dispatcher.HTTP.user_agent()}\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
 
       assert bytes(server, byte_size(expected)) == expected
 
@@ -116,7 +119,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
 
       expected =
         "POST / HTTP/1.1\r\nhost: localhost:#{context.port}\r\n" <>
-          "user-agent: mint/#{Application.spec(:mint, :vsn)}\r\ncontent-length: 2\r\n\r\nxy"
+          "user-agent: #{Web.Dispatcher.HTTP.user_agent()}\r\ncontent-length: 2\r\n\r\nxy"
 
       assert bytes(server, byte_size(expected)) == expected
     end
@@ -609,6 +612,12 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
 
       functions = [:partial_chain, :customize_hostname_check]
 
+      # The library gives no cipher suites: the connect uses the default
+      # suites of Erlang/OTP. Mint gives each suite of the versions. A
+      # caller that gives the option `:ciphers` gets it with no change.
+      assert Keyword.get(library, :ciphers) == Keyword.get(transport, :ciphers)
+      mint = if transport[:ciphers], do: mint, else: Keyword.delete(mint, :ciphers)
+
       assert Enum.sort(Keyword.drop(library, functions)) ==
                Enum.sort(Keyword.drop(mint, functions))
 
@@ -763,25 +772,61 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
     end
   end
 
-  test "ciphers/1 removes the suites of TLS 1.2 with no ephemeral key exchange or no AEAD cipher" do
-    aead = [:aes_128_gcm, :aes_256_gcm, :chacha20_poly1305, :aes_128_ccm, :aes_256_ccm]
-    aead = aead ++ [:aes_128_ccm_8, :aes_256_ccm_8]
-    ephemeral = [:any, :dhe_rsa, :dhe_dss, :ecdhe_rsa, :ecdhe_ecdsa, :dhe_psk, :ecdhe_psk]
+  # The connect has no option `:ciphers`: `:ssl` then offers its default
+  # suites, which have only AEAD ciphers. A server that has only the other
+  # suites of TLS 1.2 (for example with a CBC cipher) gets no connection,
+  # unless the caller gives these suites.
+  test "a TLS connection offers only the default cipher suites of Erlang/OTP" do
+    refute Keyword.has_key?(Transport.tls_options("localhost", []), :ciphers)
 
-    for versions <- [[:"tlsv1.3", :"tlsv1.2"], [:"tlsv1.2"], [:"tlsv1.3"]] do
-      all =
-        versions
-        |> Enum.flat_map(&:ssl.filter_cipher_suites(:ssl.cipher_suites(:all, &1), []))
-        |> Enum.uniq()
+    all = :ssl.filter_cipher_suites(:ssl.cipher_suites(:all, :"tlsv1.2"), [])
+    old = all -- :ssl.cipher_suites(:default, :"tlsv1.2")
+    assert Enum.any?(old, &(&1.cipher == :aes_256_cbc))
 
-      suites = Transport.ciphers(versions)
-      assert suites == Enum.filter(all, &(&1 in suites))
-      assert suites != []
+    {:ok, listener} =
+      :ssl.listen(0,
+        certfile: Path.join(@ssl_directory, "test_server_cert.pem"),
+        keyfile: Path.join(@ssl_directory, "test_server_key.pem"),
+        versions: [:"tlsv1.2"],
+        ciphers: old,
+        mode: :binary,
+        active: false
+      )
 
-      for suite <- all do
-        strong? = suite.key_exchange in ephemeral and suite.cipher in aead
-        assert suite in suites == (suite.prf == :default_prf or strong?)
-      end
+    {:ok, {_address, port}} = :ssl.sockname(listener)
+    spawn_link(fn -> handshake_each(listener) end)
+    options = [cacertfile: @cacertfile, versions: [:"tlsv1.2"]]
+
+    assert {:error, %Mint.TransportError{reason: {:tls_alert, {alert, _text}}}} =
+             Transport.connect(:https, {127, 0, 0, 1}, "localhost", port, options)
+
+    assert alert in [:insufficient_security, :handshake_failure]
+
+    assert {:ok, socket} =
+             Transport.connect(
+               :https,
+               {127, 0, 0, 1},
+               "localhost",
+               port,
+               [ciphers: old] ++ options
+             )
+
+    assert {:ok, [selected_cipher_suite: suite]} =
+             :ssl.connection_information(socket, [:selected_cipher_suite])
+
+    assert suite in old
+    :ssl.close(socket)
+    :ssl.close(listener)
+  end
+
+  defp handshake_each(listener) do
+    case :ssl.transport_accept(listener) do
+      {:ok, socket} ->
+        _result = :ssl.handshake(socket)
+        handshake_each(listener)
+
+      {:error, _reason} ->
+        :ok
     end
   end
 

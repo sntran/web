@@ -111,6 +111,14 @@ defmodule Web.Dispatcher.HTTP do
     6666 6667 6668 6669 6679 6697 10080
   )
 
+  @user_agent "web/#{Mix.Project.config()[:version]}"
+
+  @doc false
+  # The default `User-Agent` value of the library: the name and the
+  # version of the package, as `Deno/<version>` of Deno.
+  @spec user_agent() :: String.t()
+  def user_agent, do: @user_agent
+
   @impl true
   @spec fetch(Web.Request.t()) :: {:ok, Web.Response.t()} | {:error, any()}
   def fetch(%Web.Request{} = request) do

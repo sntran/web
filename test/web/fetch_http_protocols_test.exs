@@ -20,6 +20,7 @@ defmodule Web.FetchHTTPProtocolsTest do
 
       conn
       |> put_resp_header("x-http-version", to_string(get_http_protocol(conn)))
+      |> put_resp_header("x-user-agent", Enum.join(get_req_header(conn, "user-agent"), "|"))
       |> send_resp(status, "#{conn.method}:#{body}")
     end
   end
@@ -96,6 +97,24 @@ defmodule Web.FetchHTTPProtocolsTest do
 
       response = await(fetch(base <> "/missing"))
       assert {response.status, response.status_text} == {404, "Not Found"}
+    end
+  end
+
+  # "If httpRequest's header list does not contain `User-Agent`, then user
+  # agents should append (`User-Agent`, default `User-Agent` value)". The
+  # default value is the name and the version of the package.
+  describe "the header User-Agent" do
+    for protocols <- [[:http1], [:http2]] do
+      test "has the default value of the library with #{inspect(protocols)}", %{base: base} do
+        use_protocols(unquote(protocols))
+        version = Mix.Project.config()[:version]
+
+        response = await(fetch(base <> "/"))
+        assert Headers.get(response.headers, "x-user-agent") == "web/#{version}"
+
+        response = await(fetch(base <> "/", headers: [{"User-Agent", "caller/1"}]))
+        assert Headers.get(response.headers, "x-user-agent") == "caller/1"
+      end
     end
   end
 

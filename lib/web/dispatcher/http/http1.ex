@@ -16,13 +16,9 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
   # `%Mint.HTTPError{}` with this module for the protocol: the reasons are
   # the reasons of `Mint.HTTP1` where the cause is the same.
 
+  alias Web.Dispatcher.HTTP
   alias Web.Dispatcher.HTTP.HTTP1.Request
   alias Web.Dispatcher.HTTP.HTTP1.Response
-
-  # The value of the header `User-Agent` of a request that does not have
-  # it: the value that Mint sends, thus a server sees no change.
-  _ = Application.load(:mint)
-  @user_agent "mint/#{Application.spec(:mint, :vsn)}"
 
   @pattern {__MODULE__, :pattern}
 
@@ -92,7 +88,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
     do: {:error, conn, error(:closed)}
 
   def request(%__MODULE__{request: nil} = conn, method, target, headers, body) do
-    case Request.encode(method, target, headers, conn.host, @user_agent, body) do
+    case Request.encode(method, target, headers, conn.host, HTTP.user_agent(), body) do
       {:ok, bytes, framing} -> send_request(conn, bytes, method, body == :stream, framing)
       {:error, reason} -> {:error, conn, error(reason)}
     end

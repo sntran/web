@@ -102,7 +102,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
       origin: {scheme(url), url.hostname, port(url)},
       method: request.method,
       path: url.pathname <> query(url),
-      headers: request_headers(request.headers),
+      headers: request_headers(request.headers, request.cache),
       body: request_body(request),
       redirect: redirect_mode(request),
       protocols: Web.Application.http_protocols(),
@@ -1272,11 +1272,20 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # specifies.
   defp request_chunk(chunk), do: Bytes.to_binary!(chunk, "The request body")
 
-  # The request has no header `accept-encoding`: it gets the codings that
-  # the body decoder knows. A request with the header `range` gets
+  # The headers that "HTTP-network-or-cache fetch" of the Fetch Standard
+  # adds to the request, in the sequence of its steps.
+  #
+  # First the headers of the cache mode. These steps come before the step
+  # "If httpCache is null, then set httpRequest's cache mode to no-store":
+  # thus they use the cache mode of the request, also with no HTTP cache.
+  #
+  # Then the request with no header `accept-encoding`: it gets the codings
+  # that the body decoder knows. A request with the header `range` gets
   # `identity`, as the Fetch Standard specifies: the range is a range of the
   # bytes that the server has.
-  defp request_headers(headers) do
+  defp request_headers(headers, cache) do
+    headers = cache_headers(headers, cache)
+
     headers =
       cond do
         Web.Headers.__has_lower__(headers, "accept-encoding") ->
@@ -1290,5 +1299,41 @@ defmodule Web.Dispatcher.HTTP.Exchange do
       end
 
     Web.Headers.to_list(headers)
+  end
+
+  @conditional_headers ~w(if-modified-since if-none-match if-unmodified-since if-match if-range)
+
+  # "If httpRequest's cache mode is "default" and httpRequest's header list
+  # contains `If-Modified-Since`, `If-None-Match`, `If-Unmodified-Since`,
+  # `If-Match`, or `If-Range`, then set httpRequest's cache mode to
+  # "no-store"."
+  defp cache_headers(headers, "default") do
+    if Enum.any?(@conditional_headers, &Web.Headers.__has_lower__(headers, &1)),
+      do: cache_headers(headers, "no-store"),
+      else: headers
+  end
+
+  # "If httpRequest's cache mode is "no-cache", ..., and httpRequest's
+  # header list does not contain `Cache-Control`, then append
+  # (`Cache-Control`, `max-age=0`)." The flag "prevent no-cache
+  # cache-control header modification" is not set for a request of `fetch`.
+  defp cache_headers(headers, "no-cache"),
+    do: put_new_header(headers, "cache-control", "max-age=0")
+
+  # "If httpRequest's cache mode is "no-store" or "reload"": append
+  # (`Pragma`, `no-cache`) and (`Cache-Control`, `no-cache`), each one only
+  # if the header list does not contain it.
+  defp cache_headers(headers, cache) when cache in ["no-store", "reload"] do
+    headers
+    |> put_new_header("pragma", "no-cache")
+    |> put_new_header("cache-control", "no-cache")
+  end
+
+  defp cache_headers(headers, _cache), do: headers
+
+  defp put_new_header(headers, name, value) do
+    if Web.Headers.__has_lower__(headers, name),
+      do: headers,
+      else: Web.Headers.__set_lower__(headers, name, value)
   end
 end

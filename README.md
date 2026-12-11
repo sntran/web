@@ -833,7 +833,79 @@ callback changed the table. Thus `mark/2`, `measure/3`, `get_entries*`, and
 `clear_*` wait for no message, and a read sees each earlier write of the
 same process. A new entry also goes to the server, which gives it to the
 observers. The registry of the entry types gives "mark" and "measure" no
-buffer limit: no entry is dropped, and `dropped_entries_count` is always 0.
+buffer limit: no mark or measure is dropped. The "resource" entries have a
+limit: see "Resource Timing".
+
+#### Resource Timing
+
+Each `fetch/2` of an `http:` or `https:` URL adds a
+`Web.PerformanceResourceTiming` entry to the timeline of the global object
+of the process that calls `fetch/2`, as the Resource Timing Standard
+specifies. The entry comes at the end of the body, or at the network error,
+and the entries of a process go away with the process. A fetch of a
+different scheme (`data:`, `blob:`, `about:`, `tcp:`, and `remote:path`)
+adds no entry.
+
+```elixir
+use Web
+
+response = await(fetch("https://example.com/report.json"))
+_report = await(Response.json(response))
+
+[entry] = Performance.get_entries_by_type("resource")
+{entry.next_hop_protocol, entry.response_status, entry.content_type}
+# => {"h2", 200, "application/json"}
+entry.response_end - entry.request_start
+# => 41.25
+for metric <- entry.server_timing, do: {metric.name, metric.duration}
+# => [{"db", 12.0}]
+```
+
+The times come from the HTTP client, at the steps of the Fetch Standard: the
+look-up of the addresses, the connect, the send of the request, the first
+byte of the first interim response and of the final response, and the end
+of the body. A connection that an earlier request opened gives the times of
+the start of the fetch. HTTP/1.1 and HTTP/2 give the same fields.
+
+The buffer of "resource" entries keeps 250 entries.
+`Performance.set_resource_timing_buffer_size/1` changes the limit, and
+`clear_resource_timings/0` removes the entries. When the buffer is full, the
+event `resourcetimingbufferfull` fires at the `Performance` object, in the
+callback process of the global object. A listener can make space. Else the
+entries that came after the event go away: an observer of "resource" gets
+the count in `dropped_entries_count`, and gets each entry all the same.
+
+```elixir
+Performance.add_event_listener("resourcetimingbufferfull", fn _event ->
+  Performance.clear_resource_timings()
+end)
+```
+
+A server library has no source for these values. The entry has the value
+that the Standard gives for a fetch with no such step:
+
+| Value | In the entry | The cause |
+| --- | --- | --- |
+| `worker_start`, `worker_router_evaluation_start`, `worker_cache_lookup_start` | 0 | No service worker. |
+| `worker_matched_router_source`, `worker_final_router_source` | `""` | No service worker. |
+| `delivery_type` | `""` | No HTTP cache. |
+| `render_blocking_status` | `"non-blocking"` | No document. |
+| `initiator_type` | `"fetch"` | Only `fetch/2` makes a request. |
+| `secure_connection_start` | `connect_start` with TLS | Mint does the TCP connect and the TLS handshake in one call. |
+| `domain_lookup_start`, `domain_lookup_end` | `connect_start` for an IP address, or when Mint does the look-up | Mint does the look-up for the transport options `:ip`, `:ifaddr`, `:tcp_module`, and `:inet_backend`, and for a different TCP module or backend of `:kernel`. |
+| `next_hop_protocol` of HTTP/2 with no TLS | `"h2c"` | No ALPN: the identifier of HTTP/2 over TCP. |
+| The timing allow check | passes | No origin: each response is a "basic" response. |
+
+The `transfer_size` is `encoded_body_size` plus 300, as the Standard
+specifies for a response that did not come from a cache.
+
+A fetch starts no process for its entry. The resource timing buffer of a
+global object is an ETS table that the global object owns: the process of
+the request writes the entry to it at the end of the body, with no message
+that it waits for, and the table goes away with the global object. The
+global object starts a server only for an observer, a listener, or the
+handler `onresourcetimingbufferfull`. The observers get an entry when that
+server gets it.
 
 Strict WHATWG URL parsing with ordered search params, IDNA host handling, and rclone-style URL support.
 
@@ -916,6 +988,13 @@ QuickJS is a tool of the tests only. The tests download a pinned release of
 its Cosmopolitan build, one file for Linux, macOS, Windows, and the BSD
 systems, and examine its SHA-256 hash.
 
+The runner has no server of WPT: a `fetch` of a test reads a file of WPT
+next to the test. For the tests of Resource Timing, the `fetch` goes to the
+library, which fetches the file from a small server of the run (Bandit) and
+makes the entry. The server gives only static files: the tests that need a
+Python handler of WPT, a second origin, or the substitutions of a `.sub.js`
+file do not run.
+
 | Suite | WPT tests | Pass | The runner lacks a feature | The library differs | The Standard changed the test | Not in the scope of the library |
 | --- | --- | --- | --- | --- | --- | --- |
 | `Headers` | 287 | 121 | 32 | 0 | 0 | 134 |
@@ -927,9 +1006,10 @@ systems, and examine its SHA-256 hash.
 | `Request`, `Response`, the body, and `data:` URLs | 930 | 709 | 163 | 6 | 2 | 50 |
 | `Blob`, `File`, and `FormData` | 527 | 402 | 51 | 3 | 0 | 71 |
 | `AbortController`, `AbortSignal`, `Event`, and `EventTarget` | 76 | 71 | 5 | 0 | 0 | 0 |
-| `performance`, its marks and measures, and `PerformanceObserver` | 124 | 99 | 20 | 5 | 0 | 0 |
+| `performance`, its marks and measures, and `PerformanceObserver` | 124 | 103 | 21 | 0 | 0 | 0 |
+| The "resource" entries of Resource Timing | 5 | 3 | 2 | 0 | 0 | 0 |
 
-19866 of 20762 tests pass. The tests that are not in the scope of the library
+19873 of 20767 tests pass. The tests that are not in the scope of the library
 use `XMLHttpRequest` or `FileReader`, the guard of the forbidden headers of a
 browser, the shared memory of JavaScript, or the conversion of JavaScript of
 a value to a string. The library will not have them: `Web.fetch/2` and the
@@ -969,8 +1049,6 @@ between two calls. The differences of the library are:
   accepts only a `Uint8Array` (5 tests).
 * A `Request` does not keep the blob of a blob URL: a revoke before the
   fetch makes the fetch fail (2 tests).
-* The library has no Resource Timing: a fetch makes no "resource" entry,
-  and `performance` has no `setResourceTimingBufferSize()` (5 tests).
 * A view of a byte stream is a `Web.Uint8Array`: the library has no other
   typed array and no `DataView` (15 tests).
 * `TextEncoderStream` converts a chunk with `String.Chars`, not with the
@@ -1037,6 +1115,8 @@ easy to make and hard to find with an example test:
 | `Console.tla`        | The groups, the timers, and the counters of the console.   |
 | `Performance.tla`    | The marks and the measures of a process.                   |
 | `PerformanceObserver.tla` | The timeline of a global object and its observer: the entries of the callback in the same timeline, a read that sees each earlier write of its process, the copy of the global object, an entry that comes to the observer from a buffered `observe` or from its queue step but not from the two, one task at a time, `take_records`, `disconnect`, and the stop of the global object. |
+| `ResourceTiming.tla` | The "resource" entries of a global object: the buffer and the secondary buffer, no entry in the buffer while an entry waits in the secondary buffer, one event `resourcetimingbufferfull` at a time while its listeners make space, the dropped entries count, and an observer that gets each entry. |
+| `ResourceTimingBuffer.tla` | The ETS table of the resource timing buffer: a place that two processes of requests cannot both take, the generation of a row and a clear, an entry that is in the buffer before the read of the body ends, the entries that the server queues for the observers one time each, and the rows that go away with the global object. |
 | `AsyncIteratorHelper.tla` | A helper such as `map` of an async iterator: the results of concurrent calls of `next` in their sequence, the end and the errors, the close of the source, and the permits of `limit`. |
 | `AsyncIteratorConsumer.tla` | A method that consumes an async iterator, such as `find`, with a concurrency argument: the first result, the reads in their sequence, and one close before the promise settles. |
 | `AsyncFlatMap.tla`   | Concurrent calls of `next` on `flat_map`: the reads of the inner iterator at the same time, the results of a sequential run, and the read of the source only after the end of the inner iterator. |

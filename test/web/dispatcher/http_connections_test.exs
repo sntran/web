@@ -469,16 +469,33 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       end
     end
 
+    # The first fetch, until its connection is back in the pool: the next
+    # request gets that connection. The process of the request can give the
+    # connection back after the promise settles: the test then waits for
+    # the message of the return.
+    defp fetch_first(url) do
+      promise = fetch(url)
+      pid = promise.pid
+      :erlang.trace(pid, true, [:send])
+      assert await(Response.text(await(promise))) == "first"
+      pool = Pool.get(origin(URI.parse(url).port))
+
+      if idle(pool) == [] do
+        assert_receive {:trace, ^pid, :send, {:checkin, _slot, _conn}, ^pool}, 5_000
+        assert [_conn] = idle(pool)
+      end
+    end
+
     test "gets the request again on a new connection" do
       url = closing_server()
-      assert await(Response.text(await(fetch(url)))) == "first"
+      fetch_first(url)
       assert await(Response.text(await(fetch(url)))) == "second"
       assert_received :answered
     end
 
     test "does not send a body from a stream again" do
       url = closing_server()
-      assert await(Response.text(await(fetch(url)))) == "first"
+      fetch_first(url)
 
       # The reason of the error depends on the time of the close: the client
       # can see it when it sends the body (for example `:einval`), or when it
@@ -488,6 +505,67 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       error = catch_exit(await(fetch(url, method: "POST", body: body, duplex: "half")))
       assert %TypeError{cause: %Mint.TransportError{}} = error
     end
+  end
+
+  describe "a response whose body ends before the promise settles" do
+    # The server answers when the test releases it, with the full response
+    # in one write. Then it keeps the connection open.
+    defp held_server do
+      test = self()
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, port} = :inet.port(listener)
+
+      spawn_link(fn ->
+        {:ok, socket} = :gen_tcp.accept(listener)
+        {:ok, _request} = :gen_tcp.recv(socket, 0)
+        send(test, {:held, self()})
+        receive do: (:release -> :ok)
+        :ok = :gen_tcp.send(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        read_until_closed(socket)
+      end)
+
+      "http://localhost:#{port}/"
+    end
+
+    # The messages that the traced process sent, in their sequence.
+    defp sent_messages(pid) do
+      receive do
+        {:trace, ^pid, :send, message, _to} -> [message | sent_messages(pid)]
+        {:trace, ^pid, _event, _message} -> sent_messages(pid)
+      after
+        0 -> []
+      end
+    end
+
+    # The return of the socket does not delay the response.
+    test "settles the promise before it gives its connection back to the pool" do
+      promise = fetch(held_server())
+      assert_receive {:held, server}
+
+      # The process of the request gets the subscription of the waiter
+      # before the response: the promise settles when the body ends.
+      pid = promise.pid
+      :erlang.trace(pid, true, [:send, :receive])
+      waiter = Task.async(fn -> await(promise) end)
+      assert_receive {:trace, ^pid, :receive, {:subscribe, _ref}}
+      send(server, :release)
+      assert Task.await(waiter).status == 200
+
+      trace = :erlang.trace_delivered(pid)
+      assert_receive {:trace_delivered, ^pid, ^trace}
+
+      steps =
+        for message <- sent_messages(pid),
+            step = step(message),
+            step != nil,
+            do: step
+
+      assert steps == [:settle, :checkin]
+    end
+
+    defp step({:checkin, _slot, _conn}), do: :checkin
+    defp step({:web_promise, _ref, _outcome}), do: :settle
+    defp step(_message), do: nil
   end
 
   # The window of HTTP/2 is 65_535 bytes at the start of a connection.

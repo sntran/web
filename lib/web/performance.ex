@@ -1,7 +1,8 @@
 defmodule Web.Performance do
   @moduledoc """
-  Times with a high resolution, and marks and measures, as `performance`
-  of the High Resolution Time and User Timing Standards.
+  Times with a high resolution, marks and measures, and the times of each
+  fetch, as `performance` of the High Resolution Time, User Timing, and
+  Resource Timing Standards.
 
       Web.Performance.mark("query start")
       rows = run_query()
@@ -29,6 +30,54 @@ defmodule Web.Performance do
   The list has no limit, as the registry of the entry types specifies for
   "mark" and "measure": a process that runs for a long time must call
   `clear_marks/1` and `clear_measures/1`.
+
+  ## Resource Timing
+
+  Each `Web.fetch/2` of an `http:` or `https:` URL adds a
+  `Web.PerformanceResourceTiming` entry to the entries of the global object
+  of the process that called it. The entry comes at the end of the body
+  of the response, or at the network error. The entry of a fetch whose body
+  ended is in the entries before the read of the body returns:
+
+      response = Web.await(Web.fetch("https://example.com/"))
+      _text = Web.await(Web.Response.text(response))
+      [entry] = Web.Performance.get_entries_by_name("https://example.com/")
+      {entry.response_status, entry.encoded_body_size}
+      #=> {200, 1256}
+
+  A fetch of a different scheme (`data:`, `blob:`, `about:`, and the
+  extensions `tcp:` and `remote:path`) adds no entry, as the report timing
+  steps of the Fetch Standard specify for a scheme that is not HTTP(S).
+
+  The resource timing buffer has a size limit: 250 entries at the start, as
+  the Standard recommends. `set_resource_timing_buffer_size/1` changes it,
+  and `clear_resource_timings/0` removes the entries. When the buffer is
+  full, a new entry goes to the secondary buffer, and the event
+  `resourcetimingbufferfull` fires at the `Performance` object. A listener
+  can make space: the entries of the secondary buffer then go to the
+  buffer. Else they go away, and the observers get the count in
+  `dropped_entries_count`. A global object with no listener, and with no
+  task of an observer that waits, does these steps at once: the new entry
+  goes away, and the global object starts no process for the event.
+
+  A fetch starts no process for the entries. The global object keeps its
+  resource timing buffer in an ETS table that it owns, and the process of
+  the request writes the entry to it at the end of the body, with no
+  message that it waits for. The global object starts a server only for
+  an observer, a listener, or the handler `onresourcetimingbufferfull/1`.
+  The observers get an entry when that server gets it: an observer that
+  starts just after the end of a body can get that entry.
+
+  ## Events
+
+  `Performance` is an `EventTarget`. `add_event_listener/3`,
+  `remove_event_listener/3`, `dispatch_event/1`, and
+  `onresourcetimingbufferfull/1` act on the `Performance` object of the
+  global object of the calling process. The listeners of the event
+  `resourcetimingbufferfull` run in the callback process of the global
+  object, as the callbacks of an observer do: see "Observers". The
+  `target` of the event is `%Web.Performance{}`, and the functions of
+  `Web.EventTarget` accept it too.
 
   ## The global object
 
@@ -58,8 +107,16 @@ defmodule Web.Performance do
   """
 
   alias Web.DOMException
+  alias Web.Internal.EventTarget.Store
   alias Web.Internal.PerformanceTimeline, as: Timeline
   alias Web.TypeError
+
+  # The `Performance` object of the global object of the calling process:
+  # the target of its events.
+  defstruct []
+
+  @typedoc "The `Performance` object of the global object of the calling process."
+  @type t :: %__MODULE__{}
 
   defmodule Mark do
     @moduledoc """
@@ -127,7 +184,9 @@ defmodule Web.Performance do
 
   @time_origin_key {__MODULE__, :time_origin}
 
-  @type entry :: Mark.t() | Measure.t()
+  @full "resourcetimingbufferfull"
+
+  @type entry :: Mark.t() | Measure.t() | Web.PerformanceResourceTiming.t()
 
   @typedoc "A name. An atom and a number become a string."
   @type name :: String.t() | atom() | number()
@@ -376,7 +435,7 @@ defmodule Web.Performance do
 
   @doc """
   Returns the entries of the global object of the process with the given
-  type: `"mark"` or `"measure"`.
+  type: `"mark"`, `"measure"`, or `"resource"`.
   """
   @spec get_entries_by_type(name()) :: [entry()]
   def get_entries_by_type(type), do: __filter__(Timeline.entries(), nil, text(type))
@@ -423,6 +482,141 @@ defmodule Web.Performance do
   end
 
   defp clear_entries(type, name), do: Timeline.clear(type, name && text(name))
+
+  # ---------------------------------------------------------------------------
+  # Resource Timing
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  Removes the `Web.PerformanceResourceTiming` entries of the global object
+  of the process, as `clearResourceTimings()`. The resource timing buffer
+  then has space for its size limit.
+  """
+  @spec clear_resource_timings() :: :ok
+  def clear_resource_timings, do: Timeline.clear_resources()
+
+  @doc """
+  Sets the size limit of the resource timing buffer of the global object of
+  the process, as `setResourceTimingBufferSize(maxSize)`. A limit below the
+  number of entries removes no entry: the later entries go to the
+  secondary buffer.
+
+  The size is an `unsigned long` of Web IDL: a number becomes its integer
+  part, modulo 2^32.
+
+  Raises `Web.TypeError` for a size that is not a number.
+
+  ## Examples
+
+      iex> Web.Performance.set_resource_timing_buffer_size(500)
+      :ok
+      iex> Web.Performance.set_resource_timing_buffer_size(250)
+      :ok
+  """
+  @spec set_resource_timing_buffer_size(number()) :: :ok
+  def set_resource_timing_buffer_size(max_size) when is_number(max_size) do
+    Timeline.resource_limit(Integer.mod(trunc(max_size), 4_294_967_296))
+  end
+
+  def set_resource_timing_buffer_size(max_size) do
+    raise TypeError, "The size must be a number, got: #{inspect(max_size)}"
+  end
+
+  # ---------------------------------------------------------------------------
+  # Events
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  Adds a listener to the `Performance` object of the global object of the
+  process, as `addEventListener(type, callback, options)`. The options are
+  those of `Web.EventTarget.add_event_listener/4`.
+
+  The listeners of `resourcetimingbufferfull` run in the callback process
+  of the global object, with the global object: see "Events".
+  """
+  @spec add_event_listener(
+          String.t() | atom(),
+          Web.EventTarget.callback() | nil,
+          keyword() | map() | boolean()
+        ) :: :ok
+  def add_event_listener(type, callback, options \\ %{}) do
+    _target = Web.EventTarget.add_event_listener(__target__(), type, callback, options)
+    :ok
+  end
+
+  @doc """
+  Removes a listener from the `Performance` object of the global object of
+  the process, as `removeEventListener(type, callback, options)`.
+  """
+  @spec remove_event_listener(
+          String.t() | atom(),
+          Web.EventTarget.callback() | nil,
+          keyword() | map() | boolean()
+        ) :: :ok
+  def remove_event_listener(type, callback, options \\ %{}) do
+    _target = Web.EventTarget.remove_event_listener(__target__(), type, callback, options)
+    :ok
+  end
+
+  @doc """
+  Dispatches an event to the `Performance` object of the global object of
+  the process, as `dispatchEvent(event)`. The listeners run in the calling
+  process. Returns `false` when a listener canceled the event.
+  """
+  @spec dispatch_event(Web.EventTarget.event()) :: boolean()
+  def dispatch_event(event) do
+    {_target, result} = Web.EventTarget.dispatch_event(__target__(), event)
+    result
+  end
+
+  @doc """
+  Returns the event handler of the event `resourcetimingbufferfull`, as the
+  attribute `onresourcetimingbufferfull`, or `nil`.
+  """
+  @spec onresourcetimingbufferfull() :: Web.EventTarget.callback() | nil
+  def onresourcetimingbufferfull do
+    case Timeline.store(start: false) do
+      nil -> nil
+      store -> Store.request(store, {:get_handler, @full}, nil)
+    end
+  end
+
+  @doc """
+  Sets the event handler of the event `resourcetimingbufferfull`, as the
+  setter of the attribute `onresourcetimingbufferfull`. The value `nil`
+  removes it.
+
+  ## Examples
+
+      iex> Web.Performance.onresourcetimingbufferfull(fn -> Web.Performance.clear_resource_timings() end)
+      :ok
+      iex> is_function(Web.Performance.onresourcetimingbufferfull(), 0)
+      true
+      iex> Web.Performance.onresourcetimingbufferfull(nil)
+      :ok
+  """
+  @spec onresourcetimingbufferfull(Web.EventTarget.callback() | nil) :: :ok
+  def onresourcetimingbufferfull(nil) do
+    case Timeline.store(start: false) do
+      nil -> :ok
+      store -> set_handler(store, nil)
+    end
+  end
+
+  def onresourcetimingbufferfull(callback)
+      when is_function(callback, 0) or is_function(callback, 1) do
+    set_handler(Timeline.store(), callback)
+  end
+
+  defp set_handler(store, callback) do
+    _ok = Store.request(store, {:set_handler, @full, callback}, :ok)
+    :ok
+  end
+
+  @doc false
+  # The `Performance` object of the global object of the calling process.
+  @spec __target__() :: t()
+  def __target__, do: %__MODULE__{}
 
   # ---------------------------------------------------------------------------
   # Arguments
@@ -481,5 +675,29 @@ defmodule Web.Performance do
 
   defp text(value) do
     raise TypeError, "A name must be a string, an atom, or a number, got: #{inspect(value)}"
+  end
+end
+
+defimpl Web.EventTarget.Protocol, for: Web.Performance do
+  # The listeners of the `Performance` object of the global object of the
+  # calling process are in a store of its timeline: see
+  # `Web.Internal.PerformanceTimeline`. A remove and a dispatch start no
+  # store.
+  alias Web.Internal.PerformanceTimeline
+
+  def add_event_listener(target, type, callback, options) do
+    :ok = Web.EventTarget.__add__(PerformanceTimeline.store(), type, callback, options)
+    target
+  end
+
+  def remove_event_listener(target, type, callback, capture) do
+    store = PerformanceTimeline.store(start: false)
+    :ok = Web.EventTarget.__remove__(store, type, callback, capture)
+    target
+  end
+
+  def dispatch_event(target, event) do
+    store = PerformanceTimeline.store(start: false)
+    {target, Web.EventTarget.__dispatch__(target, store, event)}
   end
 end

@@ -78,6 +78,7 @@ defmodule Web.Test.QuickJS.Bridge do
   alias Web.Performance.Mark, as: PerformanceMark
   alias Web.Platform.Test, as: WPT
   alias Web.Test.QuickJS
+  alias Web.Test.QuickJS.Server
 
   @runner Path.expand("../wpt/quickjs/runner.js", __DIR__)
   @layer Path.expand("../wpt/quickjs/webidl_layer.js", __DIR__)
@@ -120,6 +121,8 @@ defmodule Web.Test.QuickJS.Bridge do
     "PerformanceMeasure" => Web.Performance.Measure,
     "PerformanceObserver" => Web.PerformanceObserver,
     "PerformanceObserverEntryList" => Web.PerformanceObserverEntryList,
+    "PerformanceResourceTiming" => Web.PerformanceResourceTiming,
+    "PerformanceServerTiming" => Web.PerformanceServerTiming,
     "ReadableByteStreamController" => Web.ReadableByteStreamController,
     "ReadableStream" => Web.ReadableStream,
     "ReadableStreamBYOBReader" => Web.ReadableStreamBYOBReader,
@@ -151,7 +154,7 @@ defmodule Web.Test.QuickJS.Bridge do
   # name is the class string of its prototype.
   @iterators %{"ReadableStream AsyncIterator" => Web.ReadableStreamAsyncIterator}
 
-  @performance_paths ["performance-timeline/", "user-timing/"]
+  @performance_paths ["performance-timeline/", "resource-timing/", "user-timing/"]
 
   # `testharness.js` makes an `AbortController` for each test when the
   # global has one: two calls of the library for each test. Thus only the
@@ -171,14 +174,27 @@ defmodule Web.Test.QuickJS.Bridge do
       "fetch/api/request",
       "fetch/api/response"
     ],
-    # The tests of the Performance Timeline and of User Timing. Their global
-    # object has `performance`.
+    # The tests of the Performance Timeline, of Resource Timing, and of
+    # User Timing. Their global object has `performance`.
     "Performance" => @performance_paths,
     "PerformanceEntry" => @performance_paths,
     "PerformanceMark" => @performance_paths,
     "PerformanceMeasure" => @performance_paths,
     "PerformanceObserver" => @performance_paths,
-    "PerformanceObserverEntryList" => @performance_paths
+    "PerformanceObserverEntryList" => @performance_paths,
+    "PerformanceResourceTiming" => @performance_paths,
+    "PerformanceServerTiming" => @performance_paths
+  }
+
+  # The files whose `fetch` goes to the library, which makes a "resource"
+  # entry for it, and the files of WPT that the server of the run gives to
+  # each one, in addition to the file of the test: see `server/2`.
+  @served_paths ["performance-timeline/droppedentriescount.any.js", "resource-timing/"]
+  @served %{
+    "performance-timeline/droppedentriescount.any.js" => [
+      "performance-timeline/resources/square.png"
+    ],
+    "resource-timing/buffered-flag.any.js" => ["resource-timing/resources/empty.js"]
   }
 
   @classes Map.new(Map.merge(@interfaces, @iterators), fn {name, module} -> {module, name} end)
@@ -211,6 +227,8 @@ defmodule Web.Test.QuickJS.Bridge do
     # The enumeration `ReferrerPolicy` of the member `referrerPolicy` of
     # `RequestInit`.
     "interfaces/referrer-policy.idl",
+    "interfaces/resource-timing.idl",
+    "interfaces/server-timing.idl",
     "interfaces/streams.idl",
     "interfaces/url.idl",
     "interfaces/urlpattern.idl",
@@ -250,6 +268,8 @@ defmodule Web.Test.QuickJS.Bridge do
 
   defp run(path) do
     source = File.read!(WPT.tree_file!(path))
+    group = spawn_group_leader(Process.group_leader())
+    {server, origin} = server(path, group)
 
     start = %{
       harness: WPT.tree_file!("resources/testharness.js"),
@@ -261,7 +281,8 @@ defmodule Web.Test.QuickJS.Bridge do
       test: WPT.tree_file!(path),
       dir: Path.dirname(path),
       page: page(path),
-      libraryResponse: String.starts_with?(path, "fetch/api/")
+      libraryResponse: String.starts_with?(path, "fetch/api/"),
+      server: origin
     }
 
     port =
@@ -275,8 +296,6 @@ defmodule Web.Test.QuickJS.Bridge do
         # stops by default.
         args: ["--no-unhandled-rejection", @runner]
       ])
-
-    group = spawn_group_leader(Process.group_leader())
 
     # The port is linked to this process. QuickJS can stop before a write
     # of the bridge: the port then stops with `:epipe`.
@@ -324,9 +343,36 @@ defmodule Web.Test.QuickJS.Bridge do
         at: now()
       })
     after
+      if server, do: Server.stop(server)
       stop_group(group)
       Process.delete(@state)
       close(port)
+    end
+  end
+
+  # The server of a file whose `fetch` goes to the library, and its URL, or
+  # `{nil, nil}`. The `fetch` of the runner then sends the URL of a file of
+  # the page to this URL: the entry has the name of the URL of the server,
+  # not of the page. The bridge gets each file before the run: a download
+  # while a test waits can take more than the 250 ms of the watchdog of
+  # the runner.
+  #
+  # The processes of the server are processes of the run: the rest check
+  # sees the server while it answers. Thus the watchdog of the runner does
+  # not stop a test that waits for a busy server.
+  defp server(path, group) do
+    if Enum.any?(@served_paths, &String.starts_with?(path, &1)) do
+      files = Map.new([path | Map.get(@served, path, [])], &{&1, WPT.tree_file!(&1)})
+      leader = Process.group_leader()
+      Process.group_leader(self(), group)
+
+      try do
+        Server.start(files)
+      after
+        Process.group_leader(self(), leader)
+      end
+    else
+      {nil, nil}
     end
   end
 
@@ -604,10 +650,12 @@ defmodule Web.Test.QuickJS.Bridge do
   # signal that the process handles, thus it changes the reductions of the
   # process, and the run never comes to rest. On a busy machine, a load can
   # take more than the 250 ms of the watchdog of the runner, and a test then
-  # times out. Thus each run loads the code of the library and of its
-  # applications first. A module that is loaded costs one lookup.
+  # times out. Thus each run loads the code of the library, of the server of
+  # the run (see `server/2`), and of their applications first. A module
+  # that is loaded costs one lookup.
   def __load_code__ do
-    for app <- [:web | Application.spec(:web, :applications)],
+    for root <- [:web, :bandit],
+        app <- [root | Application.spec(root, :applications)],
         module <- Application.spec(app, :modules) || [],
         do: Code.ensure_loaded(module)
 
@@ -1081,6 +1129,18 @@ defmodule Web.Test.QuickJS.Bridge do
   defp adapt("PerformanceMark", "constructor", _member, _self, [name | options]),
     do: {:ok, PerformanceMark.new(name, options(options))}
 
+  # The third argument of the callback is the dictionary
+  # `PerformanceObserverCallbackOptions`: its members have the names of
+  # WebIDL in JavaScript.
+  defp adapt("PerformanceObserver", "constructor", _member, _self, [callback])
+       when is_function(callback, 3) do
+    callback = fn entries, observer, options ->
+      callback.(entries, observer, Map.new(options, fn {key, value} -> {camel(key), value} end))
+    end
+
+    {:ok, Web.PerformanceObserver.new(callback)}
+  end
+
   defp adapt("PerformanceObserver", "operation", "observe", self, [options]),
     do: {:ok, Web.PerformanceObserver.observe(self, Map.to_list(options))}
 
@@ -1198,6 +1258,13 @@ defmodule Web.Test.QuickJS.Bridge do
   defp update(_message, _module, _value), do: %{"$u" => 1}
 
   defp snake(name), do: Macro.underscore(name)
+
+  # The name of WebIDL of a member of a dictionary of the library, such as
+  # `droppedEntriesCount` for `:dropped_entries_count`.
+  defp camel(key) do
+    {first, rest} = key |> Atom.to_string() |> Macro.camelize() |> String.split_at(1)
+    String.downcase(first) <> rest
+  end
 
   # ---------------------------------------------------------------------------
   # JavaScript functions

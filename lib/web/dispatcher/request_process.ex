@@ -30,6 +30,10 @@ defmodule Web.Dispatcher.RequestProcess do
   # each read: a body that is not complete never looks complete. A cancel or
   # an abort closes the connection. See `tla/ResponseBody.tla`.
   #
+  # The context can have `:report`, a function that the process calls at
+  # the end of the body, before a reader gets the end: the HTTP dispatcher
+  # gives the entry of Resource Timing there.
+  #
   # The network side is a module with the callbacks below. Its functions
   # run in the process of the request, and keep their state in its process
   # dictionary. It gives the events of the response in their sequence:
@@ -288,7 +292,10 @@ defmodule Web.Dispatcher.RequestProcess do
   end
 
   # The body is complete: it goes in the struct, and the process stops.
+  # The entry of Resource Timing goes to the buffer before the promise
+  # settles.
   defp collect_event(:done, body, _until) do
+    :ok = report(body.context)
     lazy = %{body.lazy | source: {:bytes, bytes(body)}}
     resolve(body.context, body.response.(%ReadableStream{lazy: lazy}))
     body.network.finish()
@@ -341,6 +348,7 @@ defmodule Web.Dispatcher.RequestProcess do
     do: body |> add_piece(piece) |> take_piece(piece) |> hold()
 
   defp hold_event(:done, body) do
+    :ok = report(body.context)
     body.network.finish()
     body |> end_body({:ok, :done}) |> hold_or_stop()
   end
@@ -359,6 +367,10 @@ defmodule Web.Dispatcher.RequestProcess do
 
   # A message of the network with no event, or a message of the promise.
   defp hold_event(_other, body), do: hold(body)
+
+  # The end of the body, before a reader gets it.
+  defp report(%{report: report}), do: report.()
+  defp report(_context), do: :ok
 
   defp hold_or_stop(:stop), do: :ok
   defp hold_or_stop(body), do: hold(body)

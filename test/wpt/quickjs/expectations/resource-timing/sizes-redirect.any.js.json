@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "PerformanceResourceTiming sizes Fetch with redirect test": "runner: no server of WPT"
+  }
+}

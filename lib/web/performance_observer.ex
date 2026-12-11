@@ -1,7 +1,7 @@
 defmodule Web.PerformanceObserver do
   @moduledoc ~S"""
-  An observer of the marks and the measures, as `PerformanceObserver` of
-  the Performance Timeline Standard.
+  An observer of the marks, the measures, and the entries of Resource
+  Timing, as `PerformanceObserver` of the Performance Timeline Standard.
 
       observer =
         Web.PerformanceObserver.new(fn list, _observer, _options ->
@@ -41,10 +41,13 @@ defmodule Web.PerformanceObserver do
 
     * the entry list, a `Web.PerformanceObserverEntryList`;
     * the observer;
-    * the options of the callback: `%{dropped_entries_count: 0}` in the
-      first callback after a call to `observe/2`, and `%{}` in the other
-      callbacks. The registry of the entry types gives "mark" and "measure"
-      no buffer limit: no entry is dropped, thus the count is always 0.
+    * the options of the callback: `%{dropped_entries_count: count}` in
+      the first callback after a call to `observe/2`, and `%{}` in the
+      other callbacks. The count is the number of entries that did not go
+      into the buffer of the global object, for the entry types of the
+      observer. The registry of the entry types gives "mark" and "measure"
+      no buffer limit, thus their count is always 0. The buffer of
+      "resource" has a limit: see "Resource Timing" in `Web.Performance`.
 
   The callback runs with the global object of the observer. Thus
   `Web.Performance.mark/2`, `Web.Performance.measure/3`, the functions
@@ -221,7 +224,7 @@ defmodule Web.PerformanceObserver do
   ## Examples
 
       iex> Web.PerformanceObserver.supported_entry_types()
-      ["mark", "measure"]
+      ["mark", "measure", "resource"]
   """
   @spec supported_entry_types() :: [String.t()]
   def supported_entry_types, do: PerformanceTimeline.supported_entry_types()

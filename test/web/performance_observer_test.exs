@@ -126,7 +126,7 @@ defmodule Web.PerformanceObserverTest do
 
     test "supported_entry_types is in alphabetical order, and is the same each time" do
       types = PerformanceObserver.supported_entry_types()
-      assert types == ["mark", "measure"]
+      assert types == ["mark", "measure", "resource"]
       assert types == Enum.sort(Enum.uniq(types))
       assert PerformanceObserver.supported_entry_types() == types
     end
@@ -447,10 +447,10 @@ defmodule Web.PerformanceObserverTest do
 
       log =
         capture_log(fn ->
-          PerformanceObserver.observe(observer, entry_types: ["mark", "resource"])
+          PerformanceObserver.observe(observer, entry_types: ["mark", "paint"])
         end)
 
-      assert log =~ ~s(ignores the entry types ["resource"])
+      assert log =~ ~s(ignores the entry types ["paint"])
 
       log =
         capture_log(fn ->

@@ -26,10 +26,17 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   # for a body from a stream, and `{:cancel, ref}`. The answers:
   # `{ref, :events, events}`, and `{ref, :sent}` when a chunk of the body is
   # on the network. See `Web.Dispatcher.HTTP.Exchange`.
+  #
+  # The times of Resource Timing: the events of each message of the socket
+  # start with `{:received, time}`, the time of the message. The first
+  # events of a request also have `{:sent, connection, time}`: the
+  # connection timing info, and the time before the request went to the
+  # HTTP client.
 
   use GenServer
 
   alias Web.Dispatcher.HTTP.Exchange
+  alias Web.Internal.ResourceTiming
 
   @registry Web.Dispatcher.HTTP.Registry
   @supervisor Web.Dispatcher.HTTP.Connections
@@ -133,7 +140,11 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
       request_ref: nil,
       pending: "",
       body_end: :sent,
-      ack?: false
+      ack?: false,
+      # The final network-request start time, and the first events went to
+      # the process of the request.
+      request_start: 0.0,
+      sent?: false
     }
 
     state = %{
@@ -172,18 +183,23 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   end
 
   def handle_info(message, state) do
+    time = ResourceTiming.now()
+
     case Mint.HTTP.stream(state.conn, message) do
       :unknown ->
         state
 
       {:ok, conn, responses} ->
-        %{state | conn: conn, ready?: true} |> deliver(responses) |> write_all() |> check()
+        %{state | conn: conn, ready?: true}
+        |> deliver(responses, time)
+        |> write_all()
+        |> check()
 
       # The client does not ask the socket for the next message after an
       # error, for example a GOAWAY with an error code: the process asks
       # for it, thus it sees the close of the server.
       {:error, conn, reason, responses} ->
-        state = %{state | conn: conn, ready?: true} |> deliver(responses)
+        state = %{state | conn: conn, ready?: true} |> deliver(responses, time)
 
         with true <- Mint.HTTP.open?(conn, :read),
              {:ok, conn} <- Mint.HTTP.set_mode(conn, :active) do
@@ -223,12 +239,14 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   defp open_stream(state, entry) do
     {method, path, headers} = entry.request
     {argument, pending, body_end} = Exchange.body_argument(state.conn, entry.body)
+    request_start = ResourceTiming.now()
 
     case Mint.HTTP.request(state.conn, method, path, headers, argument) do
       {:ok, conn, request_ref} ->
         entry = %{
           entry
           | request_ref: request_ref,
+            request_start: request_start,
             pending: entry.pending <> pending,
             body_end: merge_end(entry.body_end, body_end)
         }
@@ -291,8 +309,10 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
     |> Enum.reduce(state, &write(&2, Map.fetch!(&2.entries, &1.ref)))
   end
 
-  # The events of each response go to the process of its request.
-  defp deliver(state, responses) do
+  # The events of each response go to the process of its request, after
+  # the time of the message, and the times of the request at its first
+  # events.
+  defp deliver(state, responses, time) do
     grouped =
       for response <- responses,
           {request_ref, event} <- [Exchange.event(response)],
@@ -308,9 +328,18 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
       state ->
         entry = Map.fetch!(state.entries, ref)
         events = :lists.reverse(events)
-        send(entry.pid, {entry.ref, :events, events})
-        if Enum.any?(events, &final?/1), do: remove(state, entry), else: state
+        send(entry.pid, {entry.ref, :events, timed(state, entry, [{:received, time} | events])})
+
+        if Enum.any?(events, &final?/1),
+          do: remove(state, entry),
+          else: put_entry(state, %{entry | sent?: true})
     end
+  end
+
+  defp timed(_state, %{sent?: true}, events), do: events
+
+  defp timed(state, entry, events) do
+    [{:sent, Exchange.connection_timing(state.conn), entry.request_start} | events]
   end
 
   defp final?(:done), do: true

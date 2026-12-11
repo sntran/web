@@ -11,11 +11,20 @@ defmodule Web.Dispatcher.HTTP do
   # response comes, and holds the body. See `Web.Dispatcher.RequestProcess`
   # for the process and the body, and `Web.Dispatcher.HTTP.Exchange` for the
   # network side.
+  #
+  # ## Resource Timing
+  #
+  # The fetch starts in the process that calls `Web.fetch/2`: the start
+  # time, and the timeline of its global object. The process of the request
+  # records the redirects, and gives the entry of the fetch to the timeline
+  # at the end of the body, before the reader gets the end, or at a network
+  # error, before the promise rejects. See `Web.Internal.ResourceTiming`.
 
   alias Web.AsyncContext.Snapshot
   alias Web.Dispatcher.HTTP.Exchange
   alias Web.Dispatcher.RequestProcess
   alias Web.Headers
+  alias Web.Internal.ResourceTiming
 
   @max_redirects 20
   @credential_headers ["authorization", "cookie", "proxy-authorization"]
@@ -106,7 +115,12 @@ defmodule Web.Dispatcher.HTTP do
   # for a failure. `Web.fetch/2` gives its rules of rejection.
   @spec __start__(Web.Request.t(), (term() -> term())) :: Web.Promise.t()
   def __start__(%Web.Request{} = request, rejection) when is_function(rejection, 1) do
-    RequestProcess.start(request, Exchange, rejection, &run_request(&1, 0, &2))
+    timing = ResourceTiming.start(request)
+
+    RequestProcess.start(request, Exchange, rejection, fn request, context ->
+      :ok = ResourceTiming.put(timing)
+      run_request(request, 0, context)
+    end)
   end
 
   # ---------------------------------------------------------------------------
@@ -124,7 +138,12 @@ defmodule Web.Dispatcher.HTTP do
     end
   end
 
-  defp reject(context, reason), do: RequestProcess.reject(context, reason)
+  # A network error: the entry of the fetch has the opaque timing info.
+  defp reject(context, reason) do
+    :ok = ResourceTiming.report_error()
+    RequestProcess.reject(context, reason)
+  end
+
   defp resolve(context, response), do: RequestProcess.resolve(context, response)
   defp next_event(context, timeout), do: RequestProcess.next_event(context, timeout)
 
@@ -142,16 +161,24 @@ defmodule Web.Dispatcher.HTTP do
     end
   end
 
+  # The end of the body gives the entry of the fetch: see `report/2`.
   defp handle_head({:head, :body, status, headers, _location, protocol}, request, count, context) do
     head = {request, count, status, headers, protocol}
+    context = Map.put(context, :report, fn -> report(status, headers) end)
     RequestProcess.hold_body(context, request, &response(head, &1))
   end
 
   defp handle_head({:head, :null, status, headers, _location, protocol}, request, count, context) do
     case await_end(context) do
-      :ok -> resolve(context, response({request, count, status, headers, protocol}, nil))
-      {:error, reason} -> reject(context, RequestProcess.body_error(reason))
-      :aborted -> abort_request(context)
+      :ok ->
+        :ok = report(status, headers)
+        resolve(context, response({request, count, status, headers, protocol}, nil))
+
+      {:error, reason} ->
+        reject(context, RequestProcess.body_error(reason))
+
+      :aborted ->
+        abort_request(context)
     end
   end
 
@@ -164,8 +191,12 @@ defmodule Web.Dispatcher.HTTP do
       # large body: the redirect continues.
       _done_or_error ->
         case follow_redirect(request, status, location, count) do
-          {:ok, next_request} -> run_request(next_request, count + 1, context)
-          {:error, reason} -> reject(context, reason)
+          {:ok, next_request} ->
+            :ok = ResourceTiming.redirect()
+            run_request(next_request, count + 1, context)
+
+          {:error, reason} ->
+            reject(context, reason)
         end
     end
   end
@@ -181,7 +212,16 @@ defmodule Web.Dispatcher.HTTP do
   defp handle_head(:owner_down, _request, _count, context),
     do: RequestProcess.stop_request(context)
 
-  defp abort_request(context), do: RequestProcess.abort_request(context)
+  # An abort before the response: the fetch gives a network error, and its
+  # entry, as the Fetch Standard specifies.
+  defp abort_request(context) do
+    :ok = ResourceTiming.report_error()
+    RequestProcess.abort_request(context)
+  end
+
+  # The steps "processResponseEndOfBody" and the report timing steps, with
+  # the status and the headers of the final response.
+  defp report(status, headers), do: ResourceTiming.report(status, headers, Exchange.timing())
 
   # The end of a body that the process does not give: a response with no
   # body, or the body of a redirect.

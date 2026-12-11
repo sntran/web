@@ -765,6 +765,95 @@ defmodule Web.TLA.ModelCheckTest do
     end
   end
 
+  describe "ResourceTiming" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("ResourceTiming"))
+    end
+
+    test "an entry that goes to the buffer while the event is pending is found" do
+      assert_violates(
+        SpecModel.check("ResourceTiming", bug("no_pending_check")),
+        "SecondaryFirst"
+      )
+    end
+
+    test "an observer that does not get the entries of the secondary buffer is found" do
+      assert_violates(
+        SpecModel.check("ResourceTiming", bug("observe_only_buffered")),
+        "ObserverGetsEach"
+      )
+    end
+
+    test "a buffer full task for each entry of the secondary buffer is found" do
+      assert_violates(SpecModel.check("ResourceTiming", bug("fire_each_entry")), "OneFullTask")
+    end
+
+    test "a dropped entry that is not in the dropped entries count is found" do
+      assert_violates(SpecModel.check("ResourceTiming", bug("no_count")), "CountCoversDrops")
+    end
+
+    test "an event while the buffer has space is found" do
+      assert_violates(
+        SpecModel.check("ResourceTiming", bug("event_with_space")),
+        "EventOnlyWhenFull"
+      )
+    end
+
+    test "a task that ends with the secondary buffer and the flag, as the text says, is found" do
+      assert_violates(SpecModel.check("ResourceTiming", bug("keep_secondary")), "Settles")
+    end
+
+    test "a task that ends after one round is found" do
+      assert_violates(SpecModel.check("ResourceTiming", bug("no_loop")), "SecondaryHasFlag")
+    end
+  end
+
+  describe "ResourceTimingBuffer" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("ResourceTimingBuffer"))
+    end
+
+    test "a place that the process does not take in the step that reads it is found" do
+      assert_violates(
+        SpecModel.check("ResourceTimingBuffer", bug("no_reserve")),
+        "NoOverCommit"
+      )
+    end
+
+    test "a row with the generation of its write, not of its place, is found" do
+      assert_violates(SpecModel.check("ResourceTimingBuffer", bug("no_gen")), "SizeMatches")
+    end
+
+    test "an end of the body before the row is found" do
+      assert_violates(
+        SpecModel.check("ResourceTimingBuffer", bug("end_before_write")),
+        "ReadAfterEnd"
+      )
+    end
+
+    test "rows that stay after the stop of the global object are found" do
+      assert_violates(
+        SpecModel.check("ResourceTimingBuffer", bug("rows_stay")),
+        "NoRowsAfterStop"
+      )
+    end
+
+    test "a read of the server after the place is found" do
+      assert_violates(SpecModel.check("ResourceTimingBuffer", bug("late_server")), "QueuedOnce")
+    end
+
+    test "a drop of an entry of a global object with a server is found" do
+      assert_violates(
+        SpecModel.check("ResourceTimingBuffer", bug("drop_with_server")),
+        "QueuedEach"
+      )
+    end
+
+    test "a buffered observe that gets the entries on their way to the server is found" do
+      assert_violates(SpecModel.check("ResourceTimingBuffer", bug("observe_sent")), "GotOnce")
+    end
+  end
+
   describe "ResponseBody" do
     test "the design has all its properties" do
       assert_holds(SpecModel.check("ResponseBody"))

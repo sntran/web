@@ -254,6 +254,13 @@ globalThis.fetch = (input, init) => {
   if (path === null || /\.py$/.test(path)) {
     return Promise.reject(new TypeError("The runner has no server of WPT for " + String(input) + "."));
   }
+  // A test of Resource Timing: the library fetches the file from the
+  // server of the run, with the query of the URL, and makes the entry.
+  if (start.server !== null) {
+    libraryFetch = libraryFetch || globalThis.__webidl.globalOperation("WindowOrWorkerGlobalScope", "fetch");
+    const query = String(url).split("#")[0].match(/\?.*$/);
+    return libraryFetch(start.server + path + (query === null ? "" : query[0]), init);
+  }
   const reply = request({ t: "resource", p: path });
   if ("error" in reply) return Promise.reject(new TypeError(reply.error.$err.message));
   // A file that is not UTF-8 comes as its bytes.

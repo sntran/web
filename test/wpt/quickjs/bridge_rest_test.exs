@@ -5,9 +5,10 @@ defmodule Web.WPT.QuickJS.BridgeRestTest do
 
   alias Web.Test.QuickJS.Bridge
 
-  test "a run loads the code of the library and of its applications first" do
+  test "a run loads the code of the library, of the server, and of their applications first" do
     modules =
-      for app <- [:web | Application.spec(:web, :applications)],
+      for root <- [:web, :bandit],
+          app <- [root | Application.spec(root, :applications)],
           module <- Application.spec(app, :modules) || [],
           do: module
 

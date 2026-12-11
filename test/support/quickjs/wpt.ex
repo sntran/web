@@ -192,6 +192,9 @@ defmodule Web.Test.QuickJS.WPT do
 
     nil_detail = "runner: nil is undefined in JavaScript, and an entry with no detail has null"
 
+    no_script_entry =
+      "runner: the scripts of a test load with no fetch, thus with no resource entry"
+
     [
       # These tests allow 20 ms between a mark and the call of `now()` after
       # it. Each call waits until the processes of the run are at rest: on a
@@ -236,11 +239,14 @@ defmodule Web.Test.QuickJS.WPT do
       # The runner loads the scripts of a test from their files, with no
       # fetch: the page has no "resource" entry.
       {:test, "performance-timeline/case-sensitivity.any.js",
-       ~r/^getEntriesBy(Type|Name) values are case sensitive$/,
-       "runner: the scripts of a test load with no fetch, thus with no resource entry"},
-      # The library has no Resource Timing: a fetch makes no "resource"
-      # entry, and `performance` has no `setResourceTimingBufferSize()`.
-      {:path, "performance-timeline/droppedentriescount.any.js", "library: no Resource Timing"}
+       ~r/^getEntriesBy(Type|Name) values are case sensitive$/, no_script_entry},
+      # The observer with the buffered flag gets the dropped entries count
+      # in its first callback, and a callback needs an entry. In a browser,
+      # the buffer has the entries of the scripts of the page: the size
+      # limit of 0 of the first test removes no entry.
+      {:test, "performance-timeline/droppedentriescount.any.js",
+       "Dropped entries counted even if observer was not registered at the time.",
+       no_script_entry}
     ]
   end
 

@@ -143,6 +143,40 @@ defmodule Web.FetchSignalTest do
     refute_received :dispatcher_called
   end
 
+  test "fetch with an aborted signal cancels a stream body with the abort reason" do
+    test = self()
+    body = Web.ReadableStream.new(%{cancel: fn reason -> send(test, {:cancel, reason}) end})
+
+    promise =
+      Web.fetch(
+        %{
+          Web.Request.new("mock://never", method: "POST", body: body, duplex: "half")
+          | dispatcher: NeverDispatcher
+        },
+        signal: Web.AbortSignal.abort(:manual_cancel)
+      )
+
+    # The steps "abort the fetch() call": the body gets a cancel with the
+    # abort reason.
+    assert_receive {:cancel, :manual_cancel}
+    assert :manual_cancel = catch_exit(await(promise))
+    refute_received :dispatcher_called
+  end
+
+  test "fetch with an aborted signal does not cancel a body that is not a stream" do
+    promise =
+      Web.fetch(
+        %{
+          Web.Request.new("mock://never", method: "POST", body: "data")
+          | dispatcher: NeverDispatcher
+        },
+        signal: Web.AbortSignal.abort(:manual_cancel)
+      )
+
+    assert :manual_cancel = catch_exit(await(promise))
+    refute_received :dispatcher_called
+  end
+
   test "fetch returns aborted when an abort controller triggers before headers arrive" do
     server = SilentHTTPServer.start_link()
     server_pid = server.pid

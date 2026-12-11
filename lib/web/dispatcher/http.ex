@@ -100,6 +100,16 @@ defmodule Web.Dispatcher.HTTP do
     511 => "Network Authentication Required"
   }
 
+  # The bad ports of the Fetch Standard ("port blocking"), as the URL
+  # parser writes a port.
+  @bad_ports ~w(
+    0 1 7 9 11 13 15 17 19 20 21 22 23 25 37 42 43 53 69 77 79 87 95 101 102
+    103 104 109 110 111 113 115 117 119 123 135 137 139 143 161 179 389 427
+    465 512 513 514 515 526 530 531 532 540 548 554 556 563 587 601 636 989
+    990 993 995 1719 1720 1723 2049 3659 4045 4190 5060 5061 6000 6566 6665
+    6666 6667 6668 6669 6679 6697 10080
+  )
+
   @impl true
   @spec fetch(Web.Request.t()) :: {:ok, Web.Response.t()} | {:error, any()}
   def fetch(%Web.Request{} = request) do
@@ -127,16 +137,28 @@ defmodule Web.Dispatcher.HTTP do
   # The process of the request
   # ---------------------------------------------------------------------------
 
+  # Step 7 of "main fetch" of the Fetch Standard: a request to a bad port is
+  # a network error. The check is for each URL of the request, thus also
+  # for the URL of a redirect.
   defp run_request(request, redirect_count, context) do
-    case Exchange.start(request) do
-      :ok ->
-        head = await_head(context)
-        handle_head(head, request, redirect_count, context)
+    if bad_port?(request.url) do
+      reject(context, :bad_port)
+    else
+      case Exchange.start(request) do
+        :ok ->
+          head = await_head(context)
+          handle_head(head, request, redirect_count, context)
 
-      {:error, reason} ->
-        reject(context, reason)
+        {:error, reason} ->
+          reject(context, reason)
+      end
     end
   end
+
+  # "Should request be blocked due to a bad port": the URL of the request
+  # has an HTTP(S) scheme, and its port is in the list of bad ports. A URL
+  # with the default port of its scheme has no port.
+  defp bad_port?(%Web.URL{port: port}), do: port in @bad_ports
 
   # A network error: the entry of the fetch has the opaque timing info.
   defp reject(context, reason) do

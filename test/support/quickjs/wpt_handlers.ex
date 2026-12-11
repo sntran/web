@@ -1,0 +1,694 @@
+defmodule Web.Test.QuickJS.Handlers do
+  @moduledoc false
+
+  # The Python handlers of WPT that the runner uses, in Elixir. Each clause
+  # of `handle/3` does the work of the `main` function of one file, with the
+  # same steps, and names the file. The server calls a handler with the
+  # request and a new response, as `wptserve` does:
+  #
+  #   * a handler that writes the response itself returns the response;
+  #   * a handler that returns a value (`return headers, content` in Python)
+  #     returns `{response, value}`: the value is `nil`, the content,
+  #     `{headers, content}`, or `{status, headers, content}`. The status is
+  #     a code or `{code, message}`.
+  #
+  # `:not_found` tells the server that the runner has no handler for the
+  # file. The values of the query and of the headers are bytes, as in
+  # `wptserve`.
+
+  alias Web.Test.QuickJS.Server
+  alias Web.Test.QuickJS.Server.Request
+  alias Web.Test.QuickJS.Server.Response
+  alias Web.Test.QuickJS.Server.Substitution
+
+  @doc "Runs the handler of the file `path` (from the root of WPT)."
+  def handle(path, %Request{} = request, %Response{} = response) do
+    case path do
+      "fetch/api/resources/" <> name -> fetch(name, request, response)
+      "fetch/api/request/resources/cache.py" -> cache(request, response)
+      "resource-timing/resources/" <> name -> resource_timing(name, request, response)
+      _other -> :not_found
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # fetch/api/resources/
+  # ---------------------------------------------------------------------------
+
+  # infinite-slow-response.py: a body with no end. The handler writes a byte
+  # each 10 ms until a write fails (the client closed the connection) or
+  # the stash has a value for `abortKey`. The value of `stateKey` in the
+  # stash is "open", then "closed".
+  defp fetch("infinite-slow-response.py", request, response) do
+    state_key = Request.first(request, "stateKey", "")
+    abort_key = Request.first(request, "abortKey", "")
+    dir = Request.dir(request)
+
+    if state_key != "", do: stash_write(request, state_key, "open", dir)
+
+    response =
+      response
+      |> Response.set_header("Content-type", "text/plain")
+      |> Response.write_status_headers()
+
+    {_ok, response} = Response.write_raw(response, String.duplicate(".", 2048))
+    response = slow_loop(request, response, abort_key, dir)
+
+    if state_key != "", do: stash_write(request, state_key, "closed", dir)
+    response
+  end
+
+  # stash-put.py
+  defp fetch("stash-put.py", request, response) do
+    cond do
+      request.method == "OPTIONS" ->
+        response =
+          response
+          |> Response.set_header("Access-Control-Allow-Origin", "*")
+          |> Response.set_header("Access-Control-Allow-Methods", "*")
+          |> Response.set_header("Access-Control-Allow-Headers", "*")
+
+        {response, "done"}
+
+      not Request.has?(request, "disallow_cross_origin") ->
+        response = Response.set_header(response, "Access-Control-Allow-Origin", "*")
+        stash_put(request, response)
+
+      true ->
+        no_cors!(request)
+        stash_put(request, response)
+    end
+  end
+
+  # stash-take.py: a JSON handler.
+  defp fetch("stash-take.py", request, response) do
+    key = Request.first(request, "key")
+    response = Response.set_header(response, "Access-Control-Allow-Origin", "*")
+    json_response(response, Server.stash_take(request, key, Request.dir(request)))
+  end
+
+  # trickle.py: `count` lines, with a delay of `ms` before the headers and
+  # after each line.
+  defp fetch("trickle.py", request, response) do
+    delay = request |> Request.first("ms", "500") |> number() |> round()
+    count = request |> Request.first("count", "50") |> String.to_integer()
+
+    Process.sleep(delay)
+
+    response =
+      if Request.has?(request, "notype"),
+        do: response,
+        else: Response.set_header(response, "Content-type", "text/plain")
+
+    response = Response.write_status_headers(response)
+    Process.sleep(delay)
+
+    Enum.reduce(1..count//1, response, fn _index, acc ->
+      {_ok, acc} = Response.write_content(acc, "TEST_TRICKLE\n")
+      Process.sleep(delay)
+      acc
+    end)
+  end
+
+  # inspect-headers.py: the values of the headers of the query `headers` in
+  # the headers `x-request-<name>`.
+  defp fetch("inspect-headers.py", request, response) do
+    checked =
+      if Request.has?(request, "headers"),
+        do: request |> Request.first("headers") |> String.split("|"),
+        else: []
+
+    headers =
+      for name <- checked,
+          Request.header?(request, name),
+          do: {"x-request-" <> name, Request.header(request, name, "")}
+
+    headers =
+      if Request.has?(request, "cors") do
+        origin =
+          if Request.header?(request, "Origin"),
+            do: Request.header(request, "Origin", ""),
+            else: "*"
+
+        allow_headers =
+          if Request.has?(request, "allow_headers"),
+            do: Request.first(request, "allow_headers"),
+            else:
+              request.headers
+              |> Enum.map(&String.downcase(elem(&1, 0)))
+              |> Enum.uniq()
+              |> Enum.join(", ")
+
+        headers ++
+          [
+            {"Access-Control-Allow-Origin", origin},
+            {"Access-Control-Allow-Credentials", "true"},
+            {"Access-Control-Allow-Methods", "GET, POST, HEAD"},
+            {"Access-Control-Expose-Headers",
+             Enum.map_join(checked, ", ", &("x-request-" <> &1))},
+            {"Access-Control-Allow-Headers", allow_headers}
+          ]
+      else
+        headers
+      end
+
+    {response, {headers ++ [{"content-type", "text/plain"}], ""}}
+  end
+
+  # echo-content.py: the body of the request.
+  defp fetch("echo-content.py", request, response) do
+    headers = [
+      {"X-Request-Method", request.method},
+      {"X-Request-Content-Length", Request.header(request, "Content-Length", "NO")},
+      {"X-Request-Content-Type", Request.header(request, "Content-Type", "NO")},
+      {"Content-Type", "text/plain"}
+    ]
+
+    {response, {headers, request.body}}
+  end
+
+  # echo-header-bytes.py: the bytes of each header of the query `headers`,
+  # in hexadecimal.
+  defp fetch("echo-header-bytes.py", request, response) do
+    body =
+      request
+      |> Request.first("headers")
+      |> String.split("|")
+      |> Enum.map_join("\n", fn name ->
+        name <> ": " <> Base.encode16(Request.header(request, name, ""), case: :lower)
+      end)
+
+    {response, {[{"content-type", "text/plain"}], body}}
+  end
+
+  # status.py: a response with the status `code` and the message `text`.
+  defp fetch("status.py", request, response) do
+    code = request |> Request.first("code", "200") |> String.to_integer()
+    text = Request.first(request, "text", "OMG")
+    content = Request.first(request, "content", "")
+    type = Request.first(request, "type", "")
+    headers = [{"Content-Type", type}, {"X-Request-Method", request.method}]
+    {response, {{code, text}, headers, content}}
+  end
+
+  # redirect.py: a redirect to `location`, with the count of the redirects
+  # in the stash for `token`.
+  defp fetch("redirect.py", request, response), do: redirect(request, response)
+
+  defp fetch(_name, _request, _response), do: :not_found
+
+  defp slow_loop(request, response, abort_key, dir) do
+    case Response.write_raw(response, ".") do
+      {false, response} ->
+        response
+
+      {true, response} ->
+        if abort_key != "" and Server.stash_take(request, abort_key, dir) do
+          response
+        else
+          Process.sleep(10)
+          slow_loop(request, response, abort_key, dir)
+        end
+    end
+  end
+
+  # `stash_write` of infinite-slow-response.py: a put that replaces the
+  # value.
+  defp stash_write(request, key, value, dir) do
+    Server.stash_take(request, key, dir)
+    Server.stash_put(request, key, value, dir)
+  end
+
+  defp stash_put(request, response) do
+    key = Request.first(request, "key")
+    value = request |> Request.first("value") |> latin1()
+    :ok = Server.stash_put(request, key, value, Request.dir(request))
+    {response, "done"}
+  end
+
+  # `should_be_treated_as_same_origin_request` of stash-put.py. Its test
+  # `'frame_origin ' in request.GET` (a text key with a space) is false for
+  # each request, thus the assertion fails when `mode` is not "no-cors". The
+  # function never gives false.
+  defp no_cors!(request) do
+    if Request.first(request, "mode") != "no-cors", do: raise(ArgumentError, "AssertionError")
+  end
+
+  defp redirect(request, response) do
+    data = %{count: 0, preflight: "0"}
+
+    headers = [
+      {"Content-Type", "text/plain"},
+      {"Cache-Control", "no-cache"},
+      {"Pragma", "no-cache"}
+    ]
+
+    headers =
+      if Request.header?(request, "Origin"),
+        do:
+          headers ++
+            [
+              {"Access-Control-Allow-Origin", Request.header(request, "Origin", "")},
+              {"Access-Control-Allow-Credentials", "true"}
+            ],
+        else: headers ++ [{"Access-Control-Allow-Origin", "*"}]
+
+    token = if Request.has?(request, "token"), do: Request.first(request, "token")
+    data = (token && Server.stash_take(request, token)) || data
+
+    if request.method == "OPTIONS" do
+      headers =
+        if Request.has?(request, "allow_headers"),
+          do:
+            headers ++ [{"Access-Control-Allow-Headers", Request.first(request, "allow_headers")}],
+          else: headers
+
+      data = %{data | preflight: "1"}
+
+      if Request.has?(request, "redirect_preflight"),
+        do: redirect_steps(request, response, headers, data, token),
+        else: preflight_answer(request, response, headers, data, token)
+    else
+      redirect_steps(request, response, headers, data, token)
+    end
+  end
+
+  defp preflight_answer(request, response, headers, data, token) do
+    if token, do: Server.stash_put(request, token, data)
+    {response, {200, headers, ""}}
+  end
+
+  defp redirect_steps(request, response, headers, data, token) do
+    status = redirect_status(request)
+    data = %{data | count: data.count + 1}
+
+    headers =
+      headers ++
+        if(Request.has?(request, "location"),
+          do: [{"Location", location(request, data.count)}],
+          else: []
+        ) ++
+        if(Request.has?(request, "redirect_referrerpolicy"),
+          do: [{"Referrer-Policy", Request.first(request, "redirect_referrerpolicy")}],
+          else: []
+        )
+
+    if Request.has?(request, "delay"),
+      do: request |> Request.first("delay") |> number() |> round() |> Process.sleep()
+
+    if token, do: Server.stash_put(request, token, data)
+
+    if token && over_max_count?(request, data.count),
+      do: {response, Integer.to_string(data.count - 1)},
+      else: {response, {status, headers, ""}}
+  end
+
+  defp redirect_status(request) do
+    cond do
+      Request.has?(request, "redirect_status") ->
+        request |> Request.first("redirect_status") |> String.to_integer()
+
+      form = post_value(request, "redirect_status") ->
+        String.to_integer(form)
+
+      true ->
+        302
+    end
+  end
+
+  defp over_max_count?(request, count) do
+    Request.has?(request, "max_count") and
+      count > String.to_integer(Request.first(request, "max_count"))
+  end
+
+  # The location of redirect.py: with no `simple`, the location of an HTTP
+  # URL gets the parameters of the query (one value for each name, as a
+  # dictionary of Python keeps them) and the count.
+  defp location(request, count) do
+    url = request |> Request.first("location") |> latin1()
+
+    if Request.has?(request, "simple") or URI.parse(url).scheme not in [nil, "http", "https"] do
+      utf8_to_latin1!(url)
+    else
+      separator = if String.contains?(url, "?"), do: "&", else: "?"
+
+      parameters =
+        request
+        |> Request.query()
+        |> Enum.uniq_by(fn {name, _value} -> name end)
+        |> Enum.map_join("&", &query_pair/1)
+
+      utf8_to_latin1!(url <> separator <> parameters <> "&count=#{count}")
+    end
+  end
+
+  defp query_pair({name, value}), do: quote_plus(latin1(name)) <> "=" <> quote_plus(latin1(value))
+
+  # `urlencode` of Python: UTF-8, with `+` for a space.
+  defp quote_plus(text) do
+    text
+    |> URI.encode(&(URI.char_unreserved?(&1) or &1 == ?\s))
+    |> String.replace(" ", "+")
+  end
+
+  # The value of a field of a form in the body (`request.POST`).
+  defp post_value(request, name) do
+    type = Request.header(request, "Content-Type", "")
+
+    if String.starts_with?(type, "application/x-www-form-urlencoded") do
+      case List.keyfind(Substitution.parse_query(request.body), name, 0) do
+        {_name, value} -> value
+        nil -> nil
+      end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # fetch/api/request/resources/cache.py
+  # ---------------------------------------------------------------------------
+
+  # The server of request-cache.js: each request adds the validation headers
+  # that it has to the state of its token. With `querystate`, the response
+  # is the state, in JSON.
+  defp cache(request, response) do
+    token = Request.first(request, "token", nil)
+
+    if Request.has?(request, "querystate") do
+      response = Response.set_header(response, "Content-Type", "text/plain")
+      {response, json(Server.stash_take(request, token))}
+    else
+      cache_steps(request, response, token)
+    end
+  end
+
+  defp cache_steps(request, response, token) do
+    # An empty tag or date is not a header, but the check of a validator
+    # uses it, as in Python.
+    tag = quoted_tag(Request.first(request, "tag", nil))
+    date = Request.first(request, "date", nil)
+
+    state =
+      if Request.has?(request, "ignore"),
+        do: [],
+        else:
+          present_headers(request, [
+            "If-None-Match",
+            "If-Modified-Since",
+            "Pragma",
+            "Cache-Control"
+          ])
+
+    server_state = Server.stash_take(request, token) || []
+    Server.stash_put(request, token, server_state ++ [{:object, state}])
+
+    response =
+      cond do
+        tag not in [nil, ""] -> Response.set_header(response, "ETag", tag)
+        date not in [nil, ""] -> Response.set_header(response, "Last-Modified", date)
+        true -> response
+      end
+
+    response =
+      [{"expires", "Expires"}, {"vary", "Vary"}, {"cache_control", "Cache-Control"}]
+      |> Enum.reduce(response, fn {parameter, name}, acc ->
+        set_present(acc, name, present(request, parameter))
+      end)
+      |> Response.set_header("Access-Control-Allow-Origin", "*")
+
+    cache_answer(request, response, tag, date)
+  end
+
+  defp cache_answer(request, response, tag, date) do
+    inm = Request.header(request, "If-None-Match")
+    ims = Request.header(request, "If-Modified-Since")
+
+    cond do
+      redirect = present(request, "redirect") ->
+        response =
+          response
+          |> Response.set_header("Location", redirect)
+          |> Response.status(302, "Redirect")
+
+        {response, ""}
+
+      (inm != nil and inm == tag) or (ims != nil and ims == date) ->
+        {Response.status(response, 304, "Not Modified"), ""}
+
+      true ->
+        response =
+          response
+          |> Response.status(200, "OK")
+          |> Response.set_header("Content-Type", "text/plain")
+
+        {response, Request.first(request, "content", nil)}
+    end
+  end
+
+  defp quoted_tag(tag) when tag in [nil, ""], do: tag
+  defp quoted_tag(tag), do: ~s("#{tag}")
+
+  # The value of a parameter of the query, or `nil` for a parameter that
+  # the query does not have or that is empty.
+  defp present(request, name) do
+    case Request.first(request, name, nil) do
+      value when value in [nil, ""] -> nil
+      value -> value
+    end
+  end
+
+  # The headers of the request that have a value, as Latin-1 text.
+  defp present_headers(request, names) do
+    for name <- names,
+        value = Request.header(request, name),
+        value not in [nil, ""],
+        do: {name, latin1(value)}
+  end
+
+  defp set_present(response, _name, nil), do: response
+  defp set_present(response, name, value), do: Response.set_header(response, name, value)
+
+  # ---------------------------------------------------------------------------
+  # resource-timing/resources/
+  # ---------------------------------------------------------------------------
+
+  # TAOResponse.py: the header `Timing-Allow-Origin` that the query `tao`
+  # names.
+  defp resource_timing("TAOResponse.py", request, response) do
+    origin = Request.header(request, "origin")
+
+    response =
+      response
+      |> set_present("Access-Control-Allow-Origin", origin)
+      |> timing_allow_origin(Request.first(request, "tao"), origin)
+      |> Response.status(200)
+
+    if present(request, "img") do
+      {:ok, bytes} = request.server.read.("resource-timing/resources/blue.png")
+      %{Response.set_header(response, "Content-Type", "image/png") | content: bytes}
+    else
+      %{Response.set_header(response, "Content-Type", "text/plain") | content: "TEST"}
+    end
+  end
+
+  # preflight.py: the answer to a CORS preflight, and a response with no
+  # content.
+  defp resource_timing("preflight.py", request, response) do
+    response =
+      response
+      |> Response.set_header("Access-Control-Allow-Origin", "*")
+      |> Response.set_header("Access-Control-Max-Age", "0")
+      |> Response.set_header("Timing-Allow-Origin", "*")
+
+    if request.method == "OPTIONS",
+      do: Response.set_header(response, "Access-Control-Allow-Headers", "X-Require-Preflight"),
+      else: response
+  end
+
+  # redirect-cors.py: a redirect to `location`, and the answer to a CORS
+  # preflight.
+  defp resource_timing("redirect-cors.py", request, response) do
+    response =
+      response
+      |> set_from_query(request, "allow_origin", "Access-Control-Allow-Origin")
+      |> set_from_query(request, "timing_allow_origin", "Timing-Allow-Origin")
+
+    if request.method == "OPTIONS" do
+      response |> Response.status(204) |> preflight_headers(request)
+    else
+      response
+      |> Response.status(302)
+      |> Response.set_header("Location", Request.first(request, "location"))
+    end
+  end
+
+  # cacheable-and-validated.py: a response that a cache can keep, and the
+  # status 304 for a request with the header `Cache-Control`.
+  defp resource_timing("cacheable-and-validated.py", request, response) do
+    content = Request.first(request, "content")
+
+    response =
+      response
+      |> set_present("Timing-Allow-Origin", present(request, "timing_allow_origin"))
+      |> set_present("Access-Control-Allow-Origin", Request.header(request, "origin"))
+      |> Response.set_header("Cache-Control", "max-age=60")
+      |> Response.set_header("ETag", "assdfsdfe")
+
+    cond do
+      request.method == "OPTIONS" ->
+        response |> Response.status(204) |> preflight_headers(request)
+
+      Request.header?(request, "Cache-Control") ->
+        Response.status(response, 304, "NotModified")
+
+      true ->
+        response = response |> Response.status(200, "OK") |> Response.write_status_headers()
+        response |> Response.write_raw(content) |> elem(1)
+    end
+  end
+
+  defp resource_timing(_name, _request, _response), do: :not_found
+
+  # The header `Timing-Allow-Origin` of TAOResponse.py for the value of
+  # the query `tao`: the first value replaces the header, and each other
+  # value is appended.
+  defp timing_allow_origin(response, tao, origin) do
+    case tao_values(tao, origin) do
+      [] ->
+        response
+
+      [value | more] ->
+        response = Response.set_header(response, "Timing-Allow-Origin", value)
+        Enum.reduce(more, response, &Response.append_header(&2, "Timing-Allow-Origin", &1))
+    end
+  end
+
+  @tao_values %{
+    "wildcard" => ["*"],
+    "null" => ["null"],
+    "Null" => ["Null"],
+    "multi_wildcard" => ["*", "*"],
+    "match_wildcard" => ["fake", "*"]
+  }
+
+  defp tao_values(tao, _origin) when is_map_key(@tao_values, tao),
+    do: Map.fetch!(@tao_values, tao)
+
+  defp tao_values("origin", origin), do: [origin!(origin)]
+  defp tao_values("origin_port" <> _rest = tao, origin), do: [origin_port(origin!(origin), tao)]
+  defp tao_values("space", origin), do: [origin!(origin) <> " *"]
+  defp tao_values("multi", origin), do: [origin!(origin), "*"]
+  defp tao_values("match_origin", origin), do: [origin!(origin), "fake"]
+  defp tao_values("uppercase", origin), do: [String.upcase(origin!(origin))]
+  defp tao_values(_tao, _origin), do: []
+
+  defp set_from_query(response, request, parameter, name) do
+    if Request.has?(request, parameter),
+      do: Response.set_header(response, name, Request.first(request, parameter)),
+      else: response
+  end
+
+  defp preflight_headers(response, request) do
+    response =
+      case Request.header(request, "Access-Control-Request-Method") do
+        value when value in [nil, ""] -> response
+        method -> Response.set_header(response, "Access-Control-Allow-Methods", method)
+      end
+
+    case Request.header(request, "Access-Control-Request-Headers") do
+      value when value in [nil, ""] -> response
+      headers -> Response.set_header(response, "Access-Control-Allow-Headers", headers)
+    end
+  end
+
+  # The handler uses `origin` with no test that the request has it: in
+  # Python, the name is not defined, and the handler fails.
+  defp origin!(nil), do: raise(ArgumentError, "NameError: name 'origin' is not defined")
+  defp origin!(origin), do: origin
+
+  defp origin_port(origin, tao) do
+    [scheme, host | _rest] = String.split(origin, ":")
+    [_before, port | _rest] = String.split(tao, "origin_port_")
+    scheme <> ":" <> host <> ":" <> port
+  end
+
+  # ---------------------------------------------------------------------------
+  # Helpers
+  # ---------------------------------------------------------------------------
+
+  # The response of a JSON handler (`json_handler` of `wptserve`).
+  defp json_response(response, value) do
+    data = json(value)
+
+    response =
+      response
+      |> Response.set_header("Content-Type", "application/json")
+      |> Response.set_header("Content-Length", byte_size(data))
+
+    {response, data}
+  end
+
+  @doc """
+  The JSON text of a value, as `json.dumps` of Python makes it: `", "` and
+  `": "` separate the items, and each character that is not ASCII is a
+  `\\u` escape. `{:object, pairs}` is an object with its keys in sequence.
+  A text is UTF-8.
+  """
+  def json(nil), do: "null"
+  def json(true), do: "true"
+  def json(false), do: "false"
+  def json(value) when is_integer(value), do: Integer.to_string(value)
+  def json(value) when is_binary(value), do: ~s(") <> escape(value) <> ~s(")
+  def json(values) when is_list(values), do: "[" <> Enum.map_join(values, ", ", &json/1) <> "]"
+
+  def json({:object, pairs}),
+    do:
+      "{" <>
+        Enum.map_join(pairs, ", ", fn {key, value} -> json(key) <> ": " <> json(value) end) <> "}"
+
+  @escapes %{
+    ?" => ~S(\"),
+    ?\\ => ~S(\\),
+    ?\n => ~S(\n),
+    ?\r => ~S(\r),
+    ?\t => ~S(\t),
+    ?\b => ~S(\b),
+    ?\f => ~S(\f)
+  }
+
+  defp escape(text), do: for(<<char::utf8 <- text>>, into: "", do: escape_char(char))
+
+  defp escape_char(char) when is_map_key(@escapes, char), do: Map.fetch!(@escapes, char)
+  defp escape_char(char) when char < 0x20 or char > 0x7E, do: unicode_escape(char)
+  defp escape_char(char), do: <<char>>
+
+  defp unicode_escape(char) when char > 0xFFFF do
+    offset = char - 0x10000
+
+    unicode_escape(0xD800 + Bitwise.bsr(offset, 10)) <>
+      unicode_escape(0xDC00 + Bitwise.band(offset, 0x3FF))
+  end
+
+  defp unicode_escape(char),
+    do:
+      "\\u" <> (char |> Integer.to_string(16) |> String.downcase() |> String.pad_leading(4, "0"))
+
+  # `isomorphic_decode` of `wptserve`: each byte is one character. The
+  # result is UTF-8.
+  defp latin1(bytes), do: :unicode.characters_to_binary(bytes, :latin1, :utf8)
+
+  # `isomorphic_encode`: each character is one byte.
+  defp utf8_to_latin1!(text) do
+    case :unicode.characters_to_binary(text, :utf8, :latin1) do
+      bytes when is_binary(bytes) -> bytes
+      _error -> raise ArgumentError, "the text #{inspect(text)} is not ISO-8859-1"
+    end
+  end
+
+  # `float()` of Python for the bytes of a parameter.
+  defp number(text) do
+    case Float.parse(String.trim(text)) do
+      {value, ""} -> value
+      _other -> raise ArgumentError, "could not convert #{inspect(text)} to float"
+    end
+  end
+end

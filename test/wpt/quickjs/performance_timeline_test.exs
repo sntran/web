@@ -8,8 +8,11 @@ defmodule Web.WPT.QuickJS.PerformanceTimelineTest do
   # The executors of a run act for one global object, as the code of one
   # page: see `page_timeline/1` in the bridge.
   #
-  # Not in the list: the files for a window or a worker only, the tentative
-  # tests, and `idlharness.any.js`.
+  # A file that loads `idlharness.js` runs with a global object that is a
+  # dedicated worker (see `runner.js`).
+  #
+  # Not in the list: the files for a window or a worker only, and the
+  # tentative tests.
   use ExUnit.Case, async: true
 
   # A file of WPT can have thousands of tests, and WPT gives some files a
@@ -26,6 +29,7 @@ defmodule Web.WPT.QuickJS.PerformanceTimelineTest do
     "performance-timeline/buffered-flag-observer.any.js",
     "performance-timeline/case-sensitivity.any.js",
     "performance-timeline/droppedentriescount.any.js",
+    "performance-timeline/idlharness.any.js",
     "performance-timeline/multiple-buffered-flag-observers.any.js",
     "performance-timeline/observer-buffered-false.any.js",
     "performance-timeline/performanceentry-tojson.any.js",
@@ -50,6 +54,7 @@ defmodule Web.WPT.QuickJS.PerformanceTimelineTest do
     "user-timing/clear_one_mark.any.js",
     "user-timing/clear_one_measure.any.js",
     "user-timing/entry_type.any.js",
+    "user-timing/idlharness.any.js",
     "user-timing/mark-entry-constructor.any.js",
     "user-timing/mark-errors.any.js",
     "user-timing/mark-l3.any.js",

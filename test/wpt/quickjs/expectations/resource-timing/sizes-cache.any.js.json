@@ -1,6 +1,6 @@
 {
   "harness": "OK",
   "failures": {
-    "PerformanceResourceTiming sizes caching test": "runner: no server of WPT"
+    "PerformanceResourceTiming sizes caching test": "scope: the library has no HTTP cache"
   }
 }

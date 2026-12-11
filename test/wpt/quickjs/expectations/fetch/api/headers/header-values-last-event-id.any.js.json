@@ -1,6 +1,6 @@
 {
   "harness": "OK",
   "failures": {
-    "fetch() sends the bytes of a non-ASCII Last-Event-ID header value unchanged": "runner: no server of WPT"
+    "fetch() sends the bytes of a non-ASCII Last-Event-ID header value unchanged": "library: the HTTP client refuses a header value with a control character or a byte over 0x7E"
   }
 }

@@ -357,16 +357,30 @@ defmodule Web do
   def fetch(input, init \\ []) do
     request = Web.Request.new(input, init)
     :ok = Web.Request.ensure_body_usable!(request)
-    Web.AbortSignal.check!(request.signal)
-    fetch_request(request)
+
+    try do
+      Web.AbortSignal.check!(request.signal)
+    catch
+      :throw, {:abort, reason} -> abort_fetch(request, reason)
+    else
+      :ok -> fetch_request(request)
+    end
   rescue
     # Input that the `Request` constructor refuses gives a rejection, as the
     # Fetch Standard specifies. The function makes no connection.
     error in [TypeError] -> Web.Promise.reject(error)
-  catch
-    :throw, {:abort, reason} ->
-      Web.Promise.reject(reason)
   end
+
+  # The steps "abort the fetch() call" for a signal that is aborted before
+  # the fetch starts: the promise rejects with the abort reason, and a body
+  # of the request that is a stream gets a cancel with the same reason.
+  defp abort_fetch(%Web.Request{body: %Web.ReadableStream{} = body}, reason) do
+    promise = Web.Promise.reject(reason)
+    _cancel = Web.ReadableStream.cancel(body, reason)
+    promise
+  end
+
+  defp abort_fetch(_request, reason), do: Web.Promise.reject(reason)
 
   # The process of an HTTP or TCP request is the promise of `fetch`: see
   # `Web.Dispatcher.RequestProcess`.
@@ -421,6 +435,7 @@ defmodule Web do
   defp fetch_error_detail({:scheme_not_supported, scheme}),
     do: ": the library cannot fetch a URL with the scheme #{inspect(scheme)}"
 
+  defp fetch_error_detail(:bad_port), do: ": the port of the URL is a bad port"
   defp fetch_error_detail(:about_url_not_blank), do: ": the only about: URL is about:blank"
   defp fetch_error_detail(:data_url_not_valid), do: ": the data: URL is not valid"
 

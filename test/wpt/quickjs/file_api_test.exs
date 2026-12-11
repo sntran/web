@@ -3,6 +3,9 @@ defmodule Web.WPT.QuickJS.FileAPITest do
   # of the XMLHttpRequest Standard: `Blob`, `File`, and `FormData`, with no
   # change, in QuickJS against the library. See `Web.Test.QuickJS.Bridge`, and
   # `Web.Test.QuickJS.WPT` for the lists of expected results.
+  #
+  # A file that loads `idlharness.js` runs with a global object that is a
+  # dedicated worker (see `runner.js`).
   use ExUnit.Case, async: true
 
   # A file of WPT can have thousands of tests, and WPT gives some files a
@@ -30,6 +33,7 @@ defmodule Web.WPT.QuickJS.FileAPITest do
     "FileAPI/file/send-file-formdata-utf-8.any.js",
     "FileAPI/file/send-file-formdata.any.js",
     "FileAPI/fileReader.any.js",
+    "FileAPI/idlharness.any.js",
     "FileAPI/reading-data-section/Determining-Encoding.any.js",
     "FileAPI/reading-data-section/FileReader-event-handler-attributes.any.js",
     "FileAPI/reading-data-section/FileReader-multiple-reads.any.js",

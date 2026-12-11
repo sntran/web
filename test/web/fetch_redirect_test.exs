@@ -71,6 +71,10 @@ defmodule Web.FetchRedirectTest do
       send_redirect(socket, 302, url(port, "/loop"))
     end
 
+    defp handle_request_path(socket, _port, _parent, _method, "/redir-bad-port", _body) do
+      send_redirect(socket, 302, "http://localhost:10080/success")
+    end
+
     defp handle_request_path(socket, _port, _parent, _method, "/success", _body) do
       send_response(socket, 200, %{}, "success")
     end
@@ -220,6 +224,22 @@ defmodule Web.FetchRedirectTest do
 
     assert resp.status == 301
     assert Web.Headers.get(resp.headers, "location") == "http://localhost:#{port}/success"
+  end
+
+  # Step 7 of "main fetch": a request to a bad port of the Fetch Standard is
+  # a network error, also after a redirect. The fetch does not connect.
+  test "a fetch to a bad port rejects with TypeError" do
+    for url <- ["http://localhost:1/", "https://localhost:6665/a", "http://localhost:10080"] do
+      assert %Web.TypeError{cause: :bad_port, message: message} =
+               catch_exit(await(Web.fetch(url)))
+
+      assert message == "fetch failed: the port of the URL is a bad port"
+    end
+  end
+
+  test "a redirect to a bad port rejects with TypeError", %{port: port} do
+    assert %Web.TypeError{cause: :bad_port} =
+             catch_exit(await(Web.fetch("http://localhost:#{port}/redir-bad-port")))
   end
 
   test "redirect error returns redirect_error", %{port: port} do

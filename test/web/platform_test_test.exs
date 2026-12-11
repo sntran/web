@@ -394,6 +394,51 @@ defmodule Web.Platform.TestTest do
     end
   end
 
+  # A file of the tree of WPT, and a file that WPT does not have. These
+  # tests use the network when the cache does not have the files.
+  test "tree_file/1 gives the local path of a file of WPT" do
+    path = PlatformTest.tree_file("resources/testharness.js")
+
+    assert Elixir.File.regular?(path)
+    assert path == PlatformTest.tree_file!("resources/testharness.js")
+    assert Elixir.File.read!(path) =~ "function test("
+  end
+
+  test "tree_file/1 gives nil for a file that WPT does not have, and keeps a marker" do
+    path = "fetch/api/resources/no-such-file-of-the-test.txt"
+    markers = fn -> Path.wildcard("tmp/wpt_cache/missing/*/#{path}.missing") end
+    Enum.each(markers.(), &Elixir.File.rm!/1)
+
+    assert PlatformTest.tree_file(path) == nil
+    assert [_marker] = markers.()
+    assert PlatformTest.tree_file(path) == nil
+    assert_raise RuntimeError, ~r/gave the status 404/, fn -> PlatformTest.tree_file!(path) end
+  end
+
+  test "tree_file/1 does not download a file that has a marker" do
+    # The revision is the name of the folder of the tree in the cache.
+    revision =
+      "resources/testharness.js"
+      |> PlatformTest.tree_file()
+      |> Path.dirname()
+      |> Path.dirname()
+      |> Path.basename()
+
+    path = "LICENSE.md"
+    target = Path.expand("tmp/wpt_cache/tree/#{revision}/#{path}")
+    marker = Path.expand("tmp/wpt_cache/missing/#{revision}/#{path}.missing")
+    Elixir.File.rm_rf!(target)
+    Elixir.File.mkdir_p!(Path.dirname(marker))
+    Elixir.File.write!(marker, "")
+
+    try do
+      assert PlatformTest.tree_file(path) == nil
+      refute Elixir.File.exists?(target)
+    after
+      Elixir.File.rm!(marker)
+    end
+  end
+
   defp unique_basename(prefix) do
     "#{prefix}-#{System.unique_integer([:positive])}.json"
   end

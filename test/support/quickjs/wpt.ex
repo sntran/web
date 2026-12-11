@@ -151,6 +151,7 @@ defmodule Web.Test.QuickJS.WPT do
   @no_guard "scope: a server runtime has no guard for forbidden headers"
   @no_microtask "runner: the library reacts before the microtasks of JavaScript"
   @empty_form "standard: RFC 7578 and each browser give the close delimiter for an empty form"
+  @header_bytes "library: the HTTP client refuses a header value with a control character or a byte over 0x7E"
 
   # The rules, in their sequence: the first rule that gives a group wins.
   defp causes do
@@ -182,7 +183,7 @@ defmodule Web.Test.QuickJS.WPT do
        @no_view_type}
     ] ++
       microtask_causes() ++
-      file_api_dom_causes() ++ fetch_abort_causes() ++ performance_causes() ++ base_causes()
+      file_api_dom_causes() ++ server_causes() ++ performance_causes() ++ base_causes()
   end
 
   # The rules of the files of the Performance Timeline and of User Timing.
@@ -191,9 +192,6 @@ defmodule Web.Test.QuickJS.WPT do
       "runner: the library runs the task of an observer before the call that queued it returns"
 
     nil_detail = "runner: nil is undefined in JavaScript, and an entry with no detail has null"
-
-    no_script_entry =
-      "runner: the scripts of a test load with no fetch, thus with no resource entry"
 
     [
       # These tests allow 20 ms between a mark and the call of `now()` after
@@ -235,37 +233,67 @@ defmodule Web.Test.QuickJS.WPT do
       # cannot clone it, and cannot see a `Symbol` in it.
       {:test, "user-timing/structured-serialize-detail.any.js",
        ~r/structured-clone|is cloned|cannot be structured-serialized/,
-       "runner: a JavaScript object goes to the library as a reference, which it cannot clone"},
-      # The runner loads the scripts of a test from their files, with no
-      # fetch: the page has no "resource" entry.
-      {:test, "performance-timeline/case-sensitivity.any.js",
-       ~r/^getEntriesBy(Type|Name) values are case sensitive$/, no_script_entry},
-      # The observer with the buffered flag gets the dropped entries count
-      # in its first callback, and a callback needs an entry. In a browser,
-      # the buffer has the entries of the scripts of the page: the size
-      # limit of 0 of the first test removes no entry.
-      {:test, "performance-timeline/droppedentriescount.any.js",
-       "Dropped entries counted even if observer was not registered at the time.",
-       no_script_entry}
+       "runner: a JavaScript object goes to the library as a reference, which it cannot clone"}
     ]
   end
 
-  # The rules of the files of `fetch/api/abort/`. The `fetch` of the runner
-  # reads a file of WPT next to the test, and makes a response with the
-  # `Response` constructor: it does not use the signal or the body of the
-  # request. Thus the steps of `fetch` for an aborted signal, and the
-  # disturb of the body of the request, are not in these tests. The other
-  # tests of the files examine the signal of a request.
-  defp fetch_abort_causes do
-    runner_fetch =
-      "runner: the fetch of the runner does not use the signal or the body of a request"
+  # The rules of the files whose `fetch` goes to the library and to the
+  # server of WPT of the run: see `server/4` in the bridge.
+  defp server_causes do
+    no_cache = "scope: the library has no HTTP cache"
 
     [
+      # The library has no HTTP cache: each request goes to the server. With
+      # no cache, the steps "HTTP-network-or-cache fetch" set the cache mode
+      # to "no-store" (step 8.24), thus also "only-if-cached" goes to the
+      # network, with no network error.
+      {:path, "fetch/api/request/request-cache-", no_cache},
+      {:test, "resource-timing/sizes-cache.any.js",
+       "PerformanceResourceTiming sizes caching test", no_cache},
+      # The second response of these tests comes from the cache: its
+      # `deliveryType` is "cache". With no cache, it is "".
+      {:test, "resource-timing/delivery-type.tentative.any.js",
+       ~r/^PerformanceResourceTiming deliveryType test, (same origin|cross origin, TAO passes)\.$/,
+       no_cache},
+      # A header value can have each byte except 0x00, 0x0A, and 0x0D. The
+      # HTTP client of the library (Mint) refuses a request header value
+      # with a control character or a byte over 0x7E: the fetch rejects.
+      {:test, "fetch/api/headers/header-values-normalize.any.js", ~r/^fetch\(\) with value %/,
+       @header_bytes},
+      {:test, "fetch/api/headers/header-values.any.js", "fetch() with all valid values",
+       @header_bytes},
+      {:test, "fetch/api/headers/header-values-last-event-id.any.js",
+       "fetch() sends the bytes of a non-ASCII Last-Event-ID header value unchanged",
+       @header_bytes},
+      # The bridge answers the call of `fetch` when the processes of the run
+      # are at rest: the server of the run gave the response, and the
+      # promise of `fetch` is fulfilled before the next statement aborts the
+      # signal. In a browser, the abort comes first.
       {:test, "fetch/api/abort/general.any.js",
-       ~r/^(Aborting rejects with (AbortError|abort reason)( when aborted after fetch\(\) called)?|Signal on request object.*|Signal retained after unrelated properties are overridden by fetch|Already aborted signal rejects immediately|Request is still 'used' if signal is aborted before fetching|response\.\w+\(\) rejects (with abort reason )?if already aborted|Call text\(\) twice on aborted response|Readable stream synchronously cancels with AbortError if aborted before reading)$/,
-       runner_fetch},
-      {:test, "fetch/api/abort/request.any.js", ~r/on an aborted consumed nonempty request$/,
-       runner_fetch}
+       "Aborting rejects with abort reason when aborted after fetch() called",
+       "runner: the fetch is complete when its call returns"},
+      # `signal: nil` is an option that is not given: the new request
+      # follows the signal of the input request. The member `signal: null`
+      # of `RequestInit` removes that signal.
+      {:test, "fetch/api/abort/general.any.js", "Signal removed by setting to null",
+       "library: the option signal: nil does not remove the signal of the input request"},
+      # The abort errors the body. The first read disturbs the stream:
+      # "consume body" then rejects a second read with `TypeError`, as the
+      # body is unusable. The test expects the abort reason two times.
+      {:test, "fetch/api/abort/general.any.js", "Call text() twice on aborted response",
+       "standard: the Standard rejects a second read of an aborted body with TypeError"},
+      # `META: pac` gives the browser a proxy for each request. The library
+      # has no proxy option, thus the host of the test has no address.
+      {:test, "fetch/api/request/request-bad-port.any.js",
+       "Request on a port that is not bad should succeed through the proxy.",
+       "runner: no proxy for META: pac"},
+      # `idlharness.js` tests each interface of the IDL of the File API. The
+      # library has no `FileReader` and no `FileReaderSync`: the promises of
+      # `Blob` replace them. The HTML Standard makes a `FileList` for an
+      # `input` element.
+      {:test, "FileAPI/idlharness.any.js", ~r/FileReader/,
+       "scope: the library has no FileReader"},
+      {:test, "FileAPI/idlharness.any.js", ~r/^FileList /, "scope: the library has no FileList"}
     ]
   end
 
@@ -435,18 +463,6 @@ defmodule Web.Test.QuickJS.WPT do
       # comes to this step.
       {:test, "fetch/api/response/json.any.js", "Ensure the correct JSON parser is used",
        "library: a JSON object is a map, which has no sequence of its keys"},
-      # The JSON `null` is `nil` in the library, and the bridge gives `nil`
-      # to JavaScript as `undefined`.
-      {:test, "fetch/api/request/request-consume.any.js", "Consume JSON from text: '\"null\"'",
-       "runner: the JSON null is nil, which is undefined in JavaScript"},
-      # WPT has no file `hello.txt`: the server of WPT gives a response with
-      # the status 404, and the `fetch` of the runner rejects.
-      {:text, ["hello.txt gave the status 404"], "runner: no server of WPT"},
-      # The `fetch` of the runner makes its response with the `Response`
-      # constructor. A response of `Web.fetch/2` has immutable headers.
-      {:test, "fetch/api/response/response-headers-guard.any.js",
-       "Ensure response headers are immutable",
-       "runner: the fetch of the runner makes a response with the constructor"},
       # The library gives each branch of the clone its own chunk. A buffer of
       # JavaScript that comes back from the library is a new object: thus
       # the first branch cannot give the same object.
@@ -532,7 +548,6 @@ defmodule Web.Test.QuickJS.WPT do
       # and the promises of `Blob` replace them.
       {:text, ["'XMLHttpRequest' is not defined"], "scope: the library has no XMLHttpRequest"},
       {:text, ["'FileReader' is not defined"], "scope: the library has no FileReader"},
-      {:text, ["no server of WPT"], "runner: no server of WPT"},
       {:name, ~r/'(\w+)' is not defined/, "runner: no "},
       {:text, ["structuredClone"], "runner: no structuredClone"},
       {:name, ~r/The library has no ([\w.?]+\/\d)/, "library: no "},

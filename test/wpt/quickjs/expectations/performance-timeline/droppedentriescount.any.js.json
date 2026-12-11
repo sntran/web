@@ -1,6 +1,0 @@
-{
-  "harness": "OK",
-  "failures": {
-    "Dropped entries counted even if observer was not registered at the time.": "runner: the scripts of a test load with no fetch, thus with no resource entry"
-  }
-}

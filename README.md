@@ -988,31 +988,44 @@ QuickJS is a tool of the tests only. The tests download a pinned release of
 its Cosmopolitan build, one file for Linux, macOS, Windows, and the BSD
 systems, and examine its SHA-256 hash.
 
-The runner has no server of WPT: a `fetch` of a test reads a file of WPT
-next to the test. For the tests of Resource Timing, the `fetch` goes to the
-library, which fetches the file from a small server of the run (Bandit) and
-makes the entry. The server gives only static files: the tests that need a
-Python handler of WPT, a second origin, or the substitutions of a `.sub.js`
-file do not run.
+The runner has a server of WPT, as `wptserve`, in the test support. A file
+of the suites of Fetch, the File API, Resource Timing, and the Performance
+Timeline that calls `fetch`, or loads a `.sub.` script, starts a server for
+its run, and the server stops at the end of the run. The `fetch` of that
+file goes to `Web.fetch/2`, which sends each request over HTTP to the
+server. The other files start no server: their `fetch` reads a file of WPT
+next to the test. The host names of WPT (`web-platform.test` and
+`not-web-platform.test`, with the subdomains `www`, `www1`, `www2`, and two
+IDN subdomains) resolve to 127.0.0.1: the test support adds them to the
+host table of `inet_db`, and puts the lookup in that table first. The
+server has two HTTP ports, and an HTTPS port that closes each connection:
+it has no TLS and no HTTP/2. It gives the files of WPT with their
+`.headers` files, does the substitutions of a `.sub.` file and the pipes of
+the query (`sub`, `status`, `header`, `slice`, `trickle`, and `gzip`), and
+has the Python handlers that the tests use, written again in Elixir, with
+the stash of `wptserve`. The watchdog of the runner times out a test only
+when the server also has no request in progress. For a file that loads
+`idlharness.js`, the global object of the runner is a dedicated worker.
 
 | Suite | WPT tests | Pass | The runner lacks a feature | The library differs | The Standard changed the test | Not in the scope of the library |
 | --- | --- | --- | --- | --- | --- | --- |
-| `Headers` | 287 | 121 | 32 | 0 | 0 | 134 |
+| `Headers` | 287 | 125 | 0 | 28 | 0 | 134 |
 | `TextEncoder`, `TextDecoder`, and their streams | 12101 | 11885 | 16 | 0 | 2 | 198 |
 | `URL` and `URLSearchParams` | 4869 | 4867 | 2 | 0 | 0 | 0 |
 | `URLPattern` | 373 | 373 | 0 | 0 | 0 | 0 |
 | The streams, the readers, the writers, and the strategies | 1157 | 1030 | 109 | 1 | 0 | 17 |
 | `CompressionStream` and `DecompressionStream` | 318 | 309 | 1 | 0 | 0 | 8 |
-| `Request`, `Response`, the body, and `data:` URLs | 930 | 709 | 163 | 6 | 2 | 50 |
-| `Blob`, `File`, and `FormData` | 527 | 402 | 51 | 3 | 0 | 71 |
+| `Request`, `Response`, the body, and `data:` URLs | 930 | 836 | 8 | 7 | 3 | 76 |
+| `Blob`, `File`, and `FormData` | 647 | 501 | 5 | 3 | 0 | 138 |
 | `AbortController`, `AbortSignal`, `Event`, and `EventTarget` | 76 | 71 | 5 | 0 | 0 | 0 |
-| `performance`, its marks and measures, and `PerformanceObserver` | 124 | 103 | 21 | 0 | 0 | 0 |
-| The "resource" entries of Resource Timing | 5 | 3 | 2 | 0 | 0 | 0 |
+| `performance`, its marks and measures, and `PerformanceObserver` | 218 | 202 | 16 | 0 | 0 | 0 |
+| The "resource" entries of Resource Timing | 89 | 86 | 0 | 0 | 0 | 3 |
 
-19873 of 20767 tests pass. The tests that are not in the scope of the library
+20285 of 21065 tests pass. The tests that are not in the scope of the library
 use `XMLHttpRequest` or `FileReader`, the guard of the forbidden headers of a
-browser, the shared memory of JavaScript, or the conversion of JavaScript of
-a value to a string. The library will not have them: `Web.fetch/2` and the
+browser, an HTTP cache, the `FileList` of HTML, the shared memory of
+JavaScript, or the conversion of JavaScript of a value to a string. The
+library will not have them: `Web.fetch/2` and the
 functions of `Web.Blob` replace `XMLHttpRequest` and `FileReader`, and a
 server runtime, such as Node.js and Deno, sends each header that the caller
 gives. A library has no document, thus a blob URL has an opaque origin:
@@ -1026,17 +1039,17 @@ is relative to the page of the test: the runner gives the URL of the page,
 as a browser gives the base URL of a document.
 
 A test that the runner cannot run needs a feature that the runner does not
-have yet: the server of WPT, the conversion to an async sequence of
-`ReadableStream.from()`, `MessageChannel`, `crypto`, or `structuredClone`.
-The `fetch` of the runner reads a file of WPT next to the test: it does not
-use the signal or the body of the request (30 tests of `fetch/api/abort/`). A
+have yet: the conversion to an async sequence of `ReadableStream.from()`,
+`MessageChannel`, `crypto`, `structuredClone`, or a proxy for `META: pac`. A
 string of Elixir is UTF-8, thus a lone surrogate of JavaScript cannot come to
 the library. The runner answers a call when the library is at rest. Thus the
 library can do a step before the call returns, where JavaScript does it in a
 later microtask (53 stream tests), and the task of a `PerformanceObserver`
 runs before the call that made the entry returns, where a browser runs it
-after the script (4 tests). The layer calls a callback with no `this` value,
-and makes a new array at each read of a `FrozenArray`. The detail `nil` of an
+after the script (4 tests). A call of `fetch` returns when the server gave
+the response: an abort after the call comes too late (1 test). The layer
+calls a callback with no `this` value, and makes a new array at each read of
+a `FrozenArray`. The detail `nil` of an
 entry is `undefined` in JavaScript, where the Standard gives `null`, and a
 JavaScript object goes to the library as a reference, which the library
 cannot clone. The executors of a run act for one global object, as the code
@@ -1053,6 +1066,12 @@ between two calls. The differences of the library are:
   typed array and no `DataView` (15 tests).
 * `TextEncoderStream` converts a chunk with `String.Chars`, not with the
   rules of JavaScript: `nil` becomes `""`, not `"undefined"`.
+* The HTTP client of the library (Mint) refuses a request header value
+  with a control character or a byte over 0x7E. The Fetch Standard allows
+  each byte except 0x00, 0x0A, and 0x0D (28 tests).
+* `signal: nil` of `Web.Request.new/2` is an option that is not given: the
+  new request keeps the signal of the input request. The member
+  `signal: null` of `RequestInit` removes it (1 test).
 * With TLS, the `ssl` application of Erlang/OTP ends the connection when the
   peer closes it. Thus `allow_half_open: true` of `Web.connect/2` keeps the
   writable side open only for a TCP socket, not for a TLS socket.
@@ -1067,6 +1086,11 @@ error for these schemes.
 The pinned commit of WPT has two tests of the body of an empty `FormData`
 that disagree with a third test of WPT, with RFC 7578, and with each browser:
 the library gives the close delimiter, as browsers do.
+
+One test of `fetch/api/abort/general.any.js` expects the abort reason from
+a second read of an aborted body. The first read disturbs the body, thus
+"consume body" of the Fetch Standard rejects the second read with
+`TypeError`.
 
 The pinned commit of WPT has two tests of `TextDecoder` that the current
 Encoding Standard changed: after a fatal error, `decode()` starts a new

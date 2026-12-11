@@ -1,0 +1,805 @@
+defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
+  # The connection of HTTP/1.1 of the HTTP client, the selection of the
+  # protocol, and the options of the socket and of TLS. The test process
+  # is the server: it reads and writes the bytes of a socket.
+  use ExUnit.Case, async: true
+
+  alias Web.Dispatcher.HTTP.Conn
+  alias Web.Dispatcher.HTTP.HTTP1
+  alias Web.Dispatcher.HTTP.Transport
+
+  @ssl_directory Path.expand("../../support/ssl", __DIR__)
+  @cacertfile Path.join(@ssl_directory, "test_ca.pem")
+
+  setup do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false])
+    {:ok, port} = :inet.port(listener)
+    on_exit(fn -> :gen_tcp.close(listener) end)
+    %{listener: listener, port: port}
+  end
+
+  defp open(context, options \\ []) do
+    options = Keyword.merge([hostname: "localhost", protocols: [:http1], mode: :passive], options)
+    {:ok, conn} = Conn.connect(:http, {127, 0, 0, 1}, context.port, options)
+    {:ok, server} = :gen_tcp.accept(context.listener, 1_000)
+    {conn, server}
+  end
+
+  # The next message of the socket of a connection in the passive mode.
+  defp next(conn) do
+    socket = HTTP1.get_socket(conn)
+    :ok = :inet.setopts(socket, active: :once)
+
+    receive do
+      {tag, ^socket, _data} = message when tag in [:tcp, :tcp_error] ->
+        HTTP1.stream(conn, message)
+
+      {:tcp_closed, ^socket} = message ->
+        HTTP1.stream(conn, message)
+    after
+      1_000 -> flunk("no message of the socket")
+    end
+  end
+
+  # The given number of bytes that the server gets.
+  defp bytes(server, size, acc \\ "") do
+    if byte_size(acc) >= size do
+      acc
+    else
+      {:ok, data} = :gen_tcp.recv(server, 0, 1_000)
+      bytes(server, size, acc <> data)
+    end
+  end
+
+  # The bytes that the server gets, up to the end of a head.
+  defp head(server, acc \\ "") do
+    if String.ends_with?(acc, "\r\n\r\n") do
+      acc
+    else
+      {:ok, data} = :gen_tcp.recv(server, 0, 1_000)
+      head(server, acc <> data)
+    end
+  end
+
+  describe "a request and its response" do
+    test "gives the events, and the connection waits for the next request", context do
+      {conn, server} = open(context)
+      {:ok, conn, ref} = HTTP1.request(conn, "GET", "/a", [{"x-a", "\x01é\x7F"}], nil)
+
+      assert head(server) ==
+               "GET /a HTTP/1.1\r\nhost: localhost:#{context.port}\r\n" <>
+                 "user-agent: mint/#{Application.spec(:mint, :vsn)}\r\nx-a: \x01é\x7F\r\n\r\n"
+
+      :ok = :gen_tcp.send(server, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+
+      assert {:ok, conn, events} = next(conn)
+
+      assert events == [
+               {:status, ref, 200},
+               {:headers, ref, [{"content-length", "2"}]},
+               {:data, ref, "ok"},
+               {:done, ref}
+             ]
+
+      assert HTTP1.open?(conn) and HTTP1.open?(conn, :read)
+
+      {:ok, conn, ref} = HTTP1.request(conn, "HEAD", "/b", [], nil)
+      assert head(server) =~ "HEAD /b HTTP/1.1\r\n"
+      :ok = :gen_tcp.send(server, "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n")
+
+      assert {:ok, conn, [{:status, ^ref, 200}, {:headers, ^ref, _headers}, {:done, ^ref}]} =
+               next(conn)
+
+      assert HTTP1.open?(conn)
+    end
+
+    test "sends a body from a stream, and its end", context do
+      {conn, server} = open(context)
+      {:ok, conn, ref} = HTTP1.request(conn, "POST", "/", [], :stream)
+      {:ok, conn} = HTTP1.stream_request_body(conn, ref, "abc")
+      {:ok, conn} = HTTP1.stream_request_body(conn, ref, "")
+      {:ok, conn} = HTTP1.stream_request_body(conn, ref, :eof)
+      assert conn.streaming == nil
+
+      expected =
+        "POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\nhost: localhost:#{context.port}\r\n" <>
+          "user-agent: mint/#{Application.spec(:mint, :vsn)}\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+
+      assert bytes(server, byte_size(expected)) == expected
+
+      # The length of the header list: the pieces go with no framing.
+      :ok = :gen_tcp.send(server, "HTTP/1.1 204 No Content\r\n\r\n")
+      {:ok, conn, _events} = next(conn)
+      {:ok, conn, ref} = HTTP1.request(conn, "POST", "/", [{"content-length", "2"}], :stream)
+      {:ok, conn} = HTTP1.stream_request_body(conn, ref, "xy")
+      {:ok, _conn} = HTTP1.stream_request_body(conn, ref, :eof)
+
+      expected =
+        "POST / HTTP/1.1\r\nhost: localhost:#{context.port}\r\n" <>
+          "user-agent: mint/#{Application.spec(:mint, :vsn)}\r\ncontent-length: 2\r\n\r\nxy"
+
+      assert bytes(server, byte_size(expected)) == expected
+    end
+
+    test "closes after a response that does not keep the connection", context do
+      {conn, server} = open(context)
+      {:ok, conn, _ref} = HTTP1.request(conn, "GET", "/", [], nil)
+      _head = head(server)
+
+      :ok =
+        :gen_tcp.send(
+          server,
+          "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 0\r\n\r\nx"
+        )
+
+      assert {:ok, conn, [_status, _headers, _done]} = next(conn)
+      refute HTTP1.open?(conn)
+      assert {:error, :closed} = :gen_tcp.recv(server, 0, 1_000)
+    end
+
+    test "ends a body with no length at the close", context do
+      {conn, server} = open(context)
+      {:ok, conn, ref} = HTTP1.request(conn, "GET", "/", [], nil)
+      :ok = :gen_tcp.send(server, "HTTP/1.1 200 OK\r\n\r\nab")
+      assert {:ok, conn, [_status, _headers, {:data, ^ref, "ab"}]} = next(conn)
+      :gen_tcp.close(server)
+      assert {:ok, conn, [{:done, ^ref}]} = next(conn)
+      refute HTTP1.open?(conn)
+    end
+
+    test "a close before the end of the response is an error", context do
+      {conn, server} = open(context)
+      {:ok, conn, _ref} = HTTP1.request(conn, "GET", "/", [], nil)
+      :ok = :gen_tcp.send(server, "HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\na")
+      assert {:ok, conn, [_status, _headers, _data]} = next(conn)
+      :gen_tcp.close(server)
+
+      assert {:error, conn, %Mint.TransportError{reason: :closed}, []} = next(conn)
+      refute HTTP1.open?(conn)
+    end
+
+    test "an invalid response is an error, and the connection closes", context do
+      {conn, server} = open(context)
+      {:ok, conn, ref} = HTTP1.request(conn, "GET", "/", [], nil)
+      _head = head(server)
+      :ok = :gen_tcp.send(server, "HTTP/1.1 200 OK\r\nx-a: b\rc\r\n\r\n")
+
+      assert {:error, conn, error, [{:status, ^ref, 200}]} = next(conn)
+      assert error == %Mint.HTTPError{module: HTTP1, reason: :invalid_header}
+      assert Exception.message(error) == "invalid header"
+      refute HTTP1.open?(conn)
+      assert {:error, :closed} = :gen_tcp.recv(server, 0, 1_000)
+    end
+
+    test "an HTTP/1.0 interim response with a transfer coding closes the connection", context do
+      {conn, server} = open(context)
+      {:ok, conn, _ref} = HTTP1.request(conn, "GET", "/", [], nil)
+      :ok = :gen_tcp.send(server, "HTTP/1.0 100 Continue\r\ntransfer-encoding: chunked\r\n\r\n")
+
+      assert {:error, conn, %Mint.TransportError{reason: :closed}, [_status, _headers]} =
+               next(conn)
+
+      refute HTTP1.open?(conn)
+    end
+
+    test "bytes after the response, or with no request, are an error", context do
+      {conn, server} = open(context)
+      {:ok, conn, ref} = HTTP1.request(conn, "GET", "/", [], nil)
+      :ok = :gen_tcp.send(server, "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\nHTTP")
+
+      assert {:error, conn, error, [_status, _headers, {:done, ^ref}]} = next(conn)
+      assert error.reason == {:unexpected_data, "HTTP"}
+      assert Exception.message(error) == ~s(received unexpected data: "HTTP")
+      refute HTTP1.open?(conn)
+
+      # An idle connection in the active mode.
+      {conn, server} = open(context)
+      {:ok, conn} = HTTP1.set_mode(conn, :active)
+      socket = HTTP1.get_socket(conn)
+      :ok = :gen_tcp.send(server, "x")
+      assert_receive {:tcp, ^socket, "x"} = message, 1_000
+
+      assert {:error, conn, %Mint.HTTPError{reason: {:unexpected_data, "x"}}, []} =
+               HTTP1.stream(conn, message)
+
+      refute HTTP1.open?(conn)
+    end
+
+    test "a close with no request is an error", context do
+      {conn, server} = open(context)
+      :gen_tcp.close(server)
+      assert {:error, conn, %Mint.TransportError{reason: :closed}, []} = next(conn)
+      refute HTTP1.open?(conn)
+    end
+
+    test "gives an error of the socket, and is :unknown for another message", context do
+      {conn, _server} = open(context)
+      socket = HTTP1.get_socket(conn)
+      assert HTTP1.stream(conn, {:tcp, make_ref(), "x"}) == :unknown
+      assert HTTP1.stream(conn, :other) == :unknown
+
+      assert {:error, conn, %Mint.TransportError{reason: :econnreset}, []} =
+               HTTP1.stream(conn, {:tcp_error, socket, :econnreset})
+
+      refute HTTP1.open?(conn)
+    end
+
+    test "in the active mode, the socket gives the next message", context do
+      {conn, server} = open(context, mode: :active)
+      socket = HTTP1.get_socket(conn)
+      {:ok, conn, ref} = HTTP1.request(conn, "GET", "/", [], nil)
+      :ok = :gen_tcp.send(server, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n")
+      assert_receive {:tcp, ^socket, _data} = message, 1_000
+      assert {:ok, conn, [_status, _headers]} = HTTP1.stream(conn, message)
+      :ok = :gen_tcp.send(server, "ok")
+      assert_receive {:tcp, ^socket, "ok"} = message, 1_000
+      assert {:ok, _conn, [{:data, ^ref, "ok"}, {:done, ^ref}]} = HTTP1.stream(conn, message)
+    end
+
+    test "a socket that closed before the next message is an error", context do
+      {conn, server} = open(context, mode: :active)
+      socket = HTTP1.get_socket(conn)
+      {:ok, conn, _ref} = HTTP1.request(conn, "GET", "/", [], nil)
+      :ok = :gen_tcp.send(server, "HTTP/1.1 200 OK\r\n")
+      assert_receive {:tcp, ^socket, _data} = message, 1_000
+      :ok = :gen_tcp.close(socket)
+
+      assert {:error, conn, %Mint.TransportError{reason: :einval}, [_status]} =
+               HTTP1.stream(conn, message)
+
+      refute HTTP1.open?(conn)
+    end
+  end
+
+  describe "the errors of a request" do
+    test "a request that is not valid is not sent, and the connection stays open", context do
+      {conn, server} = open(context)
+
+      assert {:error, conn, error} = HTTP1.request(conn, "GET", "/", [{"x-a", "b\r\nc"}], nil)
+
+      assert error == %Mint.HTTPError{
+               module: HTTP1,
+               reason: {:invalid_header_value, "x-a", "b\r\nc"}
+             }
+
+      assert HTTP1.open?(conn)
+      assert {:error, :timeout} = :gen_tcp.recv(server, 0, 0)
+    end
+
+    test "a closed connection sends nothing", context do
+      {conn, _server} = open(context)
+      {:ok, conn, ref} = HTTP1.request(conn, "POST", "/", [], :stream)
+      {:ok, conn} = HTTP1.close(conn)
+      {:ok, conn} = HTTP1.close(conn)
+
+      assert {:error, ^conn, %Mint.HTTPError{reason: :closed} = error} =
+               HTTP1.request(conn, "GET", "/", [], nil)
+
+      assert Exception.message(error) == "the connection is closed"
+      assert {:error, ^conn, ^error} = HTTP1.stream_request_body(conn, ref, "x")
+    end
+
+    test "an error of the socket closes the connection", context do
+      {conn, _server} = open(context)
+      :ok = :gen_tcp.close(HTTP1.get_socket(conn))
+
+      assert {:error, conn, %Mint.TransportError{reason: :closed}} =
+               HTTP1.request(conn, "GET", "/", [], nil)
+
+      refute HTTP1.open?(conn)
+
+      {conn, _server} = open(context)
+      {:ok, conn, ref} = HTTP1.request(conn, "POST", "/", [], :stream)
+      :ok = :gen_tcp.close(HTTP1.get_socket(conn))
+
+      assert {:error, conn, %Mint.TransportError{reason: :closed}} =
+               HTTP1.stream_request_body(conn, ref, "x")
+
+      refute HTTP1.open?(conn)
+    end
+  end
+
+  describe "the socket" do
+    test "goes to another process with its messages", context do
+      {conn, server} = open(context)
+      parent = self()
+
+      pid =
+        spawn_link(fn ->
+          receive do
+            {:take, conn} -> send(parent, {:next, next(conn)})
+          end
+        end)
+
+      {:ok, conn, ref} = HTTP1.request(conn, "GET", "/", [], nil)
+      assert {:ok, conn} = HTTP1.controlling_process(conn, pid)
+      :ok = :gen_tcp.send(server, "HTTP/1.1 204 No Content\r\n\r\n")
+      send(pid, {:take, conn})
+      assert_receive {:next, {:ok, _conn, [_status, _headers, {:done, ^ref}]}}, 1_000
+
+      :ok = :gen_tcp.close(HTTP1.get_socket(conn))
+
+      assert {:error, %Mint.TransportError{reason: :closed}} =
+               HTTP1.controlling_process(conn, pid)
+
+      assert {:error, %Mint.TransportError{reason: :einval}} = HTTP1.set_mode(conn, :active)
+    end
+
+    test "has the buffer of the system, or closes when it cannot start", context do
+      {conn, _server} = open(context)
+      socket = HTTP1.get_socket(conn)
+      {:ok, [buffer: buffer, recbuf: recbuf]} = :inet.getopts(socket, [:buffer, :recbuf])
+      assert buffer >= recbuf
+
+      :ok = :gen_tcp.close(socket)
+
+      assert HTTP1.initiate(:http, socket, "localhost", 80, []) ==
+               {:error, %Mint.TransportError{reason: :einval}}
+    end
+
+    test "has the private data of the HTTP client", context do
+      {conn, _server} = open(context)
+      assert HTTP1.get_private(conn, :a) == nil
+      assert HTTP1.get_private(conn, :a, 1) == 1
+      conn = HTTP1.put_private(conn, :a, 2)
+      assert Conn.get_private(conn, :a) == 2
+    end
+
+    test "has the header Host of the URL", context do
+      for {hostname, port, host} <- [
+            {"::1", 80, "[::1]"},
+            {"fe80::1%eth0", 8080, "[fe80::1]:8080"},
+            {"example.com", 443, "example.com:443"},
+            {"127.0.0.1", 80, "127.0.0.1"}
+          ] do
+        {:ok, socket} = :gen_tcp.connect(~c"localhost", context.port, [:binary, active: false])
+        {:ok, server} = :gen_tcp.accept(context.listener, 1_000)
+        {:ok, conn} = HTTP1.initiate(:http, socket, hostname, port, mode: :passive)
+        {:ok, _conn, _ref} = HTTP1.request(conn, "GET", "/", [], nil)
+        assert head(server) =~ "\r\nhost: #{host}\r\n"
+      end
+    end
+  end
+
+  test "format_error/1 gives the message of each error" do
+    for {reason, expected} <- [
+          {:closed, "the connection is closed"},
+          {{:unexpected_data, "x"}, ~s(received unexpected data: "x")},
+          {:invalid_status_line, "invalid status line"},
+          {:invalid_header, "invalid header"},
+          {:invalid_trailer_header, "invalid trailer header"},
+          {:invalid_chunk_size, "invalid chunk size"},
+          {:missing_crlf_after_chunk, "missing CRLF after chunk"},
+          {{:response_line_too_long, 9}, "the response line is larger than 9 bytes"},
+          {{:max_header_list_size_exceeded, 9},
+           "the response header or trailer section is larger than 9 bytes"},
+          {:transfer_encoding_and_content_length,
+           "the response has both a Transfer-Encoding header and a Content-Length header"},
+          {{:invalid_content_length_header, "x"}, ~s(invalid Content-Length header: "x")},
+          {:empty_token_list, "header should contain a list of values, but it doesn't"},
+          {{:invalid_token_list, "a b"}, ~s(header contains invalid tokens: "a b")},
+          {{:invalid_request_method, "a b"}, ~s(invalid request method: "a b")},
+          {{:invalid_request_target, "a b"}, ~s(invalid request target: "a b")},
+          {{:invalid_header_name, "a b"}, ~s(invalid header name: "a b")},
+          {{:invalid_header_value, "a", "\0"},
+           ~S[invalid value for header (NUL, CR, and LF are not allowed) "a": <<0>>]}
+        ] do
+      assert Exception.message(%Mint.HTTPError{module: HTTP1, reason: reason}) == expected
+    end
+  end
+
+  describe "the protocol" do
+    setup do
+      start_tls = fn alpn ->
+        options = [
+          certfile: Path.join(@ssl_directory, "test_server_cert.pem"),
+          keyfile: Path.join(@ssl_directory, "test_server_key.pem"),
+          reuseaddr: true
+        ]
+
+        options = if alpn, do: [alpn_preferred_protocols: alpn] ++ options, else: options
+        {:ok, listener} = :ssl.listen(0, options)
+        {:ok, {_address, port}} = :ssl.sockname(listener)
+
+        spawn_link(fn ->
+          {:ok, socket} = :ssl.transport_accept(listener)
+          _result = :ssl.handshake(socket, 2_000)
+
+          # The socket stays open until the end of the test.
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+        port
+      end
+
+      %{start_tls: start_tls}
+    end
+
+    defp tls_connect(port, protocols) do
+      options = [
+        hostname: "localhost",
+        protocols: protocols,
+        mode: :passive,
+        transport_opts: [cacertfile: @cacertfile]
+      ]
+
+      Conn.connect(:https, {127, 0, 0, 1}, port, options)
+    end
+
+    test "is the protocol that ALPN selects", %{start_tls: start_tls} do
+      assert {:ok, %HTTP1{transport: :ssl} = conn} =
+               tls_connect(start_tls.(["http/1.1"]), [:http1, :http2])
+
+      assert Conn.protocol(conn) == :http1
+
+      assert {:ok, %HTTP1{}} = tls_connect(start_tls.(nil), [:http2, :http1])
+      assert {:ok, %HTTP1{}} = tls_connect(start_tls.(["h2"]), [:http1])
+
+      assert {:ok, %Mint.HTTP2{} = conn} =
+               tls_connect(start_tls.(["h2", "http/1.1"]), [:http1, :http2])
+
+      assert Conn.protocol(conn) == :http2
+      assert {:ok, %Mint.HTTP2{}} = tls_connect(start_tls.(["h2"]), [:http2])
+
+      # With [:http2], the client offers only "h2": a server that prefers
+      # HTTP/1.1 selects HTTP/2.
+      assert {:ok, %Mint.HTTP2{}} = tls_connect(start_tls.(["http/1.1", "h2"]), [:http2])
+    end
+
+    test "gives a TLS socket and its messages to another process" do
+      {:ok, listener} =
+        :ssl.listen(0,
+          certfile: Path.join(@ssl_directory, "test_server_cert.pem"),
+          keyfile: Path.join(@ssl_directory, "test_server_key.pem"),
+          active: false,
+          reuseaddr: true
+        )
+
+      {:ok, {_address, port}} = :ssl.sockname(listener)
+      test = self()
+
+      spawn_link(fn ->
+        {:ok, socket} = :ssl.transport_accept(listener)
+        {:ok, socket} = :ssl.handshake(socket, 2_000)
+        {:ok, _head} = :ssl.recv(socket, 0, 1_000)
+        :ok = :ssl.send(socket, "HTTP/1.1 204 No Content\r\n\r\n")
+
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+      options = [
+        hostname: "localhost",
+        protocols: [:http1],
+        transport_opts: [cacertfile: @cacertfile]
+      ]
+
+      {:ok, conn} = Conn.connect(:https, {127, 0, 0, 1}, port, options)
+      socket = HTTP1.get_socket(conn)
+      {:ok, conn, ref} = HTTP1.request(conn, "GET", "/", [], nil)
+
+      # The message of the response is in the mailbox before the change.
+      receive do
+        {:ssl, ^socket, _data} = message -> send(self(), message)
+      after
+        1_000 -> flunk("no message of the socket")
+      end
+
+      pid =
+        spawn_link(fn ->
+          receive do
+            {:take, conn} ->
+              receive do
+                {:ssl, ^socket, _data} = message ->
+                  {:ok, conn, events} = HTTP1.stream(conn, message)
+                  # The socket closes at the exit of its owner.
+                  {:ok, conn} = HTTP1.controlling_process(conn, test)
+                  send(test, {:next, conn, events})
+              end
+          end
+        end)
+
+      assert {:ok, conn} = HTTP1.controlling_process(conn, pid)
+      send(pid, {:take, conn})
+      assert_receive {:next, conn, [_status, _headers, {:done, ^ref}]}, 1_000
+
+      # An error or a close of the socket in the mailbox stops the change.
+      send(self(), {:ssl_error, socket, :econnreset})
+
+      assert HTTP1.controlling_process(conn, self()) ==
+               {:error, %Mint.TransportError{reason: :econnreset}}
+
+      send(self(), {:ssl_closed, socket})
+
+      assert HTTP1.controlling_process(conn, self()) ==
+               {:error, %Mint.TransportError{reason: :closed}}
+
+      :ssl.close(socket)
+      assert {:error, %Mint.TransportError{}} = HTTP1.controlling_process(conn, self())
+    end
+
+    test "is an error when HTTP/2 has no ALPN with TLS", %{start_tls: start_tls} do
+      assert tls_connect(start_tls.(nil), [:http2]) ==
+               {:error, %Mint.TransportError{reason: :protocol_not_negotiated}}
+    end
+
+    test "is HTTP/2 with prior knowledge only for [:http2] with no TLS", context do
+      options = [hostname: "localhost", mode: :passive]
+
+      assert {:ok, %HTTP1{transport: :gen_tcp}} =
+               Conn.connect(
+                 :http,
+                 {127, 0, 0, 1},
+                 context.port,
+                 [protocols: [:http1, :http2]] ++ options
+               )
+
+      assert {:ok, %Mint.HTTP2{}} =
+               Conn.connect(:http, {127, 0, 0, 1}, context.port, [protocols: [:http2]] ++ options)
+    end
+
+    test "gives the error of the socket", context do
+      :gen_tcp.close(context.listener)
+
+      assert Conn.connect(:http, {127, 0, 0, 1}, context.port, hostname: "localhost") ==
+               {:error, %Mint.TransportError{reason: :econnrefused}}
+    end
+  end
+
+  describe "the options of the socket" do
+    test "try IPv6 first with :inet6, and then IPv4 when :inet4 permits it", context do
+      connect = fn options ->
+        Transport.connect(:http, "localhost", "localhost", context.port, options)
+      end
+
+      # The system can have no IPv6: the connect then goes to IPv4.
+      assert {:ok, socket} = connect.(inet6: true)
+      :gen_tcp.close(socket)
+      assert {:error, %Mint.TransportError{}} = connect.(inet6: true, inet4: false)
+    end
+  end
+
+  describe "the options of TLS" do
+    # The options of `:ssl.connect/4`, as a trace of the calls gives them.
+    # A process cannot trace its calls to itself: an other process does
+    # the connect.
+    defp ssl_options(fun) do
+      session = :trace.session_create(:tls_options, self(), [])
+
+      pid =
+        spawn_link(fn ->
+          receive do
+            :go -> fun.()
+          end
+        end)
+
+      1 = :trace.process(session, pid, true, [:call])
+      1 = :trace.function(session, {:ssl, :connect, 4}, true, [:local])
+      send(pid, :go)
+
+      try do
+        receive do
+          {:trace, ^pid, :call, {:ssl, :connect, [_address, _port, options, _timeout]}} ->
+            options
+        after
+          1_000 -> flunk("no call of :ssl.connect/4")
+        end
+      after
+        :trace.session_destroy(session)
+      end
+    end
+
+    defp compare(context, transport) do
+      mint =
+        ssl_options(fn ->
+          Mint.HTTP.connect(:https, "127.0.0.1", context.port,
+            hostname: "localhost",
+            protocols: [:http1],
+            transport_opts: transport
+          )
+        end)
+
+      library =
+        ssl_options(fn ->
+          Transport.connect(:https, {127, 0, 0, 1}, "localhost", context.port, transport)
+        end)
+
+      functions = [:partial_chain, :customize_hostname_check]
+
+      assert Enum.sort(Keyword.drop(library, functions)) ==
+               Enum.sort(Keyword.drop(mint, functions))
+
+      assert Keyword.keys(library) -- functions == Keyword.keys(mint) -- functions
+      {library, mint}
+    end
+
+    test "are the options of Mint", context do
+      # The server closes each connection: the options are the result.
+      spawn_link(fn -> close_each(context.listener) end)
+
+      der = @cacertfile |> File.read!() |> :public_key.pem_decode() |> hd() |> elem(1)
+
+      for transport <- [
+            [],
+            [cacertfile: @cacertfile],
+            [cacerts: [der]],
+            [verify: :verify_none],
+            [versions: [:"tlsv1.3"]],
+            [versions: [:"tlsv1.2"]],
+            [versions: [:"tlsv1.2"], ciphers: :ssl.cipher_suites(:default, :"tlsv1.2")],
+            [alpn_advertised_protocols: ["h2"], depth: 2, timeout: 1_000],
+            [partial_chain: &Function.identity/1, customize_hostname_check: []]
+          ] do
+        {library, mint} = compare(context, transport)
+
+        for key <- [:partial_chain, :customize_hostname_check] do
+          assert Keyword.has_key?(library, key) == Keyword.has_key?(mint, key)
+        end
+
+        if transport[:partial_chain] do
+          assert library[:partial_chain] == transport[:partial_chain]
+        end
+      end
+
+      # The functions give the same results.
+      chain = for {:Certificate, der, _} <- server_chain(), do: der
+
+      for {transport, expected} <- [
+            {[cacertfile: @cacertfile], {:trusted_ca, der}},
+            {[cacerts: [der]], {:trusted_ca, der}},
+            {[], :unknown_ca}
+          ] do
+        {library, mint} = compare(context, transport)
+        assert library[:partial_chain].(chain) == expected
+        assert mint[:partial_chain].(chain) == expected
+      end
+
+      {library, mint} = compare(context, cacertfile: @cacertfile)
+
+      match = library[:customize_hostname_check][:match_fun]
+      mint_match = mint[:customize_hostname_check][:match_fun]
+
+      for {reference, presented} <- [
+            {{:dns_id, ~c"a.example.com"}, {:dNSName, ~c"*.example.com"}},
+            {{:dns_id, ~c"A.EXAMPLE.com"}, {:dNSName, ~c"*.example.COM"}},
+            {{:dns_id, ~c"a.b.example.com"}, {:dNSName, ~c"*.example.com"}},
+            {{:dns_id, ~c"example"}, {:dNSName, ~c"*.example"}},
+            {{:dns_id, ~c"127.0.0.1"}, {:iPAddress, [127, 0, 0, 1]}},
+            {{:dns_id, ~c"127.0.0.1"}, {:iPAddress, [127, 0, 0, 2]}},
+            {{:dns_id, ~c"localhost"}, {:iPAddress, [127, 0, 0, 1]}},
+            {{:dns_id, ~c"localhost"}, {:dNSName, ~c"localhost"}},
+            {{:ip, {127, 0, 0, 1}}, {:iPAddress, [127, 0, 0, 1]}}
+          ] do
+        assert match.(reference, presented) == mint_match.(reference, presented)
+      end
+    end
+
+    test "check the certificate of the server" do
+      {:ok, server} =
+        :ssl.listen(0,
+          certfile: Path.join(@ssl_directory, "test_server_cert.pem"),
+          keyfile: Path.join(@ssl_directory, "test_server_key.pem"),
+          reuseaddr: true
+        )
+
+      {:ok, {_address, port}} = :ssl.sockname(server)
+
+      spawn_link(fn ->
+        for _index <- 1..3 do
+          {:ok, socket} = :ssl.transport_accept(server)
+          _result = :ssl.handshake(socket, 2_000)
+        end
+
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+      connect = fn hostname, options ->
+        Transport.connect(:https, {127, 0, 0, 1}, hostname, port, options)
+      end
+
+      assert {:ok, socket} = connect.("localhost", cacertfile: @cacertfile)
+      :ssl.close(socket)
+
+      # The CA of the test is not a CA of the system.
+      assert {:error, %Mint.TransportError{reason: {:tls_alert, {:unknown_ca, _text}}}} =
+               connect.("localhost", [])
+
+      assert {:error, %Mint.TransportError{reason: {:tls_alert, {:bad_certificate, _text}}}} =
+               connect.("example.com", cacertfile: @cacertfile)
+    end
+  end
+
+  describe "partial_chain/2" do
+    defp root(name, validity) do
+      options = [validity: validity, key: {:namedCurve, :secp256r1}]
+      %{cert: der} = :public_key.pkix_test_root_cert(~c"#{name}", options)
+      der
+    end
+
+    test "starts the chain at the first certificate with the key of a trusted CA" do
+      year = Date.utc_today().year
+      valid = {{year - 1, 1, 1}, {year + 1, 1, 1}}
+      trusted = root("Trusted", valid)
+      other = root("Other", valid)
+      expired = root("Expired", {{2001, 1, 1}, {2002, 1, 1}})
+
+      assert Transport.partial_chain({:cacerts, [trusted]}, [other, trusted]) ==
+               {:trusted_ca, trusted}
+
+      assert Transport.partial_chain({:cacerts, [trusted]}, [other]) == :unknown_ca
+
+      # An expired certificate at the start of the chain does not count.
+      assert Transport.partial_chain({:cacerts, [expired]}, [expired]) == :unknown_ca
+
+      assert Transport.partial_chain({:cacerts, [trusted]}, [expired, trusted]) ==
+               {:trusted_ca, trusted}
+
+      # The entries of the CA certificates of the system.
+      entries = [{:cert, trusted, :public_key.pkix_decode_cert(trusted, :otp)}]
+      assert Transport.partial_chain({:cacerts, entries}, [trusted]) == {:trusted_ca, trusted}
+
+      # A file of CA certificates.
+      [{:Certificate, ca, :not_encrypted}] = :public_key.pem_decode(File.read!(@cacertfile))
+      assert Transport.partial_chain({:file, @cacertfile}, [ca]) == {:trusted_ca, ca}
+    end
+
+    test "reads the years of UTCTime and GeneralizedTime (RFC 5280, section 4.1.2.5)" do
+      # 1990 is a UTCTime "90", and 2049 a GeneralizedTime.
+      old = root("Old", {{1990, 1, 1}, {2049, 1, 1}})
+      assert Transport.partial_chain({:cacerts, [old]}, [old]) == {:trusted_ca, old}
+
+      # 1950 is a UTCTime "50": the first year of the UTCTime.
+      first = root("First", {{1950, 1, 1}, {2049, 1, 1}})
+      assert Transport.partial_chain({:cacerts, [first]}, [first]) == {:trusted_ca, first}
+
+      # 2051 to 2060: the certificate is not valid yet.
+      later = root("Later", {{2051, 1, 1}, {2060, 1, 1}})
+      assert Transport.partial_chain({:cacerts, [later]}, [later]) == :unknown_ca
+    end
+  end
+
+  test "ciphers/1 removes the suites of TLS 1.2 with no ephemeral key exchange or no AEAD cipher" do
+    aead = [:aes_128_gcm, :aes_256_gcm, :chacha20_poly1305, :aes_128_ccm, :aes_256_ccm]
+    aead = aead ++ [:aes_128_ccm_8, :aes_256_ccm_8]
+    ephemeral = [:any, :dhe_rsa, :dhe_dss, :ecdhe_rsa, :ecdhe_ecdsa, :dhe_psk, :ecdhe_psk]
+
+    for versions <- [[:"tlsv1.3", :"tlsv1.2"], [:"tlsv1.2"], [:"tlsv1.3"]] do
+      all =
+        versions
+        |> Enum.flat_map(&:ssl.filter_cipher_suites(:ssl.cipher_suites(:all, &1), []))
+        |> Enum.uniq()
+
+      suites = Transport.ciphers(versions)
+      assert suites == Enum.filter(all, &(&1 in suites))
+      assert suites != []
+
+      for suite <- all do
+        strong? = suite.key_exchange in ephemeral and suite.cipher in aead
+        assert suite in suites == (suite.prf == :default_prf or strong?)
+      end
+    end
+  end
+
+  defp close_each(listener) do
+    case :gen_tcp.accept(listener) do
+      {:ok, socket} ->
+        :gen_tcp.close(socket)
+        close_each(listener)
+
+      {:error, _reason} ->
+        :ok
+    end
+  end
+
+  # The certificate of the server and the certificate of its CA.
+  defp server_chain do
+    Enum.flat_map(["test_server_cert.pem", "test_ca.pem"], fn file ->
+      @ssl_directory |> Path.join(file) |> File.read!() |> :public_key.pem_decode()
+    end)
+  end
+end

@@ -151,7 +151,6 @@ defmodule Web.Test.QuickJS.WPT do
   @no_guard "scope: a server runtime has no guard for forbidden headers"
   @no_microtask "runner: the library reacts before the microtasks of JavaScript"
   @empty_form "standard: RFC 7578 and each browser give the close delimiter for an empty form"
-  @header_bytes "library: the HTTP client refuses a header value with a control character or a byte over 0x7E"
 
   # The rules, in their sequence: the first rule that gives a group wins.
   defp causes do
@@ -255,16 +254,6 @@ defmodule Web.Test.QuickJS.WPT do
       {:test, "resource-timing/delivery-type.tentative.any.js",
        ~r/^PerformanceResourceTiming deliveryType test, (same origin|cross origin, TAO passes)\.$/,
        no_cache},
-      # A header value can have each byte except 0x00, 0x0A, and 0x0D. The
-      # HTTP client of the library (Mint) refuses a request header value
-      # with a control character or a byte over 0x7E: the fetch rejects.
-      {:test, "fetch/api/headers/header-values-normalize.any.js", ~r/^fetch\(\) with value %/,
-       @header_bytes},
-      {:test, "fetch/api/headers/header-values.any.js", "fetch() with all valid values",
-       @header_bytes},
-      {:test, "fetch/api/headers/header-values-last-event-id.any.js",
-       "fetch() sends the bytes of a non-ASCII Last-Event-ID header value unchanged",
-       @header_bytes},
       # The bridge answers the call of `fetch` when the processes of the run
       # are at rest: the server of the run gave the response, and the
       # promise of `fetch` is fulfilled before the next statement aborts the

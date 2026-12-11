@@ -899,6 +899,14 @@ that the Standard gives for a fetch with no such step:
 The `transfer_size` is `encoded_body_size` plus 300, as the Standard
 specifies for a response that did not come from a cache.
 
+A fetch starts no process for its entry. The resource timing buffer of a
+global object is an ETS table that the global object owns: the process of
+the request writes the entry to it at the end of the body, with no message
+that it waits for, and the table goes away with the global object. The
+global object starts a server only for an observer, a listener, or the
+handler `onresourcetimingbufferfull`. The observers get an entry when that
+server gets it.
+
 Strict WHATWG URL parsing with ordered search params, IDNA host handling, and rclone-style URL support.
 
 ```elixir
@@ -1107,7 +1115,8 @@ easy to make and hard to find with an example test:
 | `Console.tla`        | The groups, the timers, and the counters of the console.   |
 | `Performance.tla`    | The marks and the measures of a process.                   |
 | `PerformanceObserver.tla` | The timeline of a global object and its observer: the entries of the callback in the same timeline, a read that sees each earlier write of its process, the copy of the global object, an entry that comes to the observer from a buffered `observe` or from its queue step but not from the two, one task at a time, `take_records`, `disconnect`, and the stop of the global object. |
-| `ResourceTiming.tla` | The "resource" entries of a global object: an entry that a process of a fetch adds is in the entries before the read of the body ends, the buffer and the secondary buffer, one event `resourcetimingbufferfull` at a time while its listeners make space, the dropped entries count, and an observer that gets each entry. |
+| `ResourceTiming.tla` | The "resource" entries of a global object: the buffer and the secondary buffer, no entry in the buffer while an entry waits in the secondary buffer, one event `resourcetimingbufferfull` at a time while its listeners make space, the dropped entries count, and an observer that gets each entry. |
+| `ResourceTimingBuffer.tla` | The ETS table of the resource timing buffer: a place that two processes of requests cannot both take, the generation of a row and a clear, an entry that is in the buffer before the read of the body ends, the entries that the server queues for the observers one time each, and the rows that go away with the global object. |
 | `AsyncIteratorHelper.tla` | A helper such as `map` of an async iterator: the results of concurrent calls of `next` in their sequence, the end and the errors, the close of the source, and the permits of `limit`. |
 | `AsyncIteratorConsumer.tla` | A method that consumes an async iterator, such as `find`, with a concurrency argument: the first result, the reads in their sequence, and one close before the promise settles. |
 | `AsyncFlatMap.tla`   | Concurrent calls of `next` on `flat_map`: the reads of the inner iterator at the same time, the results of a sequential run, and the read of the source only after the end of the inner iterator. |

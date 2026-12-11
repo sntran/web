@@ -9,6 +9,7 @@ defmodule Web.ResourceTimingTest do
 
   alias Web.Internal.PerformanceTimeline
   alias Web.Internal.ResourceTiming
+  alias Web.Internal.ResourceTimingBuffer
   alias Web.Performance
   alias Web.PerformanceObserver
   alias Web.PerformanceObserverEntryList
@@ -16,6 +17,9 @@ defmodule Web.ResourceTimingTest do
   alias Web.PerformanceServerTiming
 
   doctest Web.PerformanceResourceTiming
+
+  # The URL of the entries that `add_entries/1` gives.
+  @test_url "http://test/"
 
   defmodule Server do
     @moduledoc false
@@ -134,11 +138,39 @@ defmodule Web.ResourceTimingTest do
     assert entry.start_time > 0.0
   end
 
-  # The callback process of the global object of the calling process has
-  # no task, and no task waits.
-  defp settle do
-    {server, _table, _counter} = PerformanceTimeline.share()
+  # The timeline server of the global object of the calling process, or
+  # `nil`.
+  defp server do
+    case Process.get({PerformanceTimeline, :server}) do
+      {{server, _table, _counter, _resources}, _role} -> server
+      nil -> nil
+    end
+  end
 
+  # The callback process of the global object of the calling process has
+  # no task, and no task waits. Returns the state of the resource timing
+  # buffer: the size, the size limit, the flag, the dropped entries count,
+  # and the size of the secondary buffer.
+  defp settle do
+    secondary_size =
+      case server() do
+        nil -> 0
+        server -> settle(server).resource.secondary_size
+      end
+
+    [{:state, _generation, free, base, limit, pending, dropped, _attached, _server}] =
+      :ets.lookup(PerformanceTimeline.resources(true), :state)
+
+    %{
+      size: base - max(free, 0),
+      limit: limit,
+      pending: pending,
+      dropped: dropped,
+      secondary_size: secondary_size
+    }
+  end
+
+  defp settle(server) do
     # The callback process starts with the first task.
     case :sys.get_state(server) do
       %{runner: nil} -> :ok
@@ -147,27 +179,39 @@ defmodule Web.ResourceTimingTest do
 
     case :sys.get_state(server) do
       %{task_running: false} = state -> state
-      _running -> settle()
+      _running -> settle(server)
     end
   end
 
   # A process that plays the process of a request: it gives the entries to
-  # the timeline of the calling process.
+  # the resource timing buffer of the calling process. Then the server of
+  # the global object, if there is one, has the messages of the process.
   defp add_entries(names) do
-    timeline = PerformanceTimeline.share()
+    table = PerformanceTimeline.resources(true)
+    server = server()
 
-    task =
-      Task.async(fn ->
-        for name <- names do
-          PerformanceTimeline.add_resource(timeline, %PerformanceResourceTiming{name: name})
-        end
-      end)
+    Task.async(fn ->
+      for name <- names, do: :ok = ResourceTimingBuffer.add(table, record(name))
+      if server, do: :sys.get_state(server)
+    end)
+    |> Task.await()
 
-    Task.await(task)
     :ok
   end
 
-  defp names(entries), do: Enum.map(entries, & &1.name)
+  # The binaries in a term.
+  defp binaries(term) when is_binary(term), do: [term]
+  defp binaries(term) when is_tuple(term), do: term |> Tuple.to_list() |> binaries()
+  defp binaries(term) when is_list(term), do: Enum.flat_map(term, &binaries/1)
+  defp binaries(%{} = term), do: term |> Map.to_list() |> binaries()
+  defp binaries(_term), do: []
+
+  # The record of the entry of a network error for `http://test/<name>`.
+  defp record(name), do: {:error, %{url: Web.URL.new(@test_url <> name), start_time: 0.0}, 0.0}
+
+  # The names of the entries, with no `http://test/` for the entries of
+  # `add_entries/1`.
+  defp names(entries), do: Enum.map(entries, &String.replace_prefix(&1.name, @test_url, ""))
 
   # Runs `fun` while the callback process of the global object runs a task
   # of an observer: the tasks that `fun` queues run after it.
@@ -408,22 +452,36 @@ defmodule Web.ResourceTimingTest do
     end
 
     test "goes away with its global object", %{base: base} do
-      {server, entries} =
+      task =
         Task.async(fn ->
           assert fetch_text(base <> "/text") == "hello"
-          {server, _table, _counter} = PerformanceTimeline.share()
-          {server, length(resources())}
+          {PerformanceTimeline.resources(false), length(resources())}
         end)
-        |> Task.await()
 
+      ref = Process.monitor(task.pid)
+      {table, entries} = Task.await(task)
       assert entries == 1
-      ref = Process.monitor(server)
-      assert_receive {:DOWN, ^ref, :process, ^server, _reason}, 5_000
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}, 5_000
+
+      # The table went away with its owner: the end of a body after the
+      # stop gives no entry, and no error.
+      assert :ets.info(table) == :undefined
+      assert ResourceTimingBuffer.add(table, record("late")) == :ok
+      assert ResourceTimingBuffer.entries(table) == []
+    end
+
+    test "starts no process for the timeline of the global object", %{base: base} do
+      assert fetch_text(base <> "/text") == "hello"
+      assert fetch_text(base <> "/text") == "hello"
+      assert length(resources()) == 2
+      assert server() == nil
+      assert {:dictionary, dictionary} = Process.info(self(), :dictionary)
+      refute Enum.any?(dictionary, &match?({{PerformanceTimeline, _key}, _value}, &1))
     end
 
     test "starts no callback process for a global object with no observer", %{base: base} do
       assert fetch_text(base <> "/text") == "hello"
-      {server, _table, _counter} = PerformanceTimeline.share()
+      {server, _table, _counter, _resources} = PerformanceTimeline.share()
       assert %{runner: nil} = :sys.get_state(server)
 
       _observer = PerformanceObserver.new(fn _list, _observer -> :ok end)
@@ -541,6 +599,31 @@ defmodule Web.ResourceTimingTest do
       assert resources() == []
     end
 
+    test "does not get an entry that came before the start of the server" do
+      test = self()
+      :ok = add_entries(["early"])
+
+      first =
+        PerformanceObserver.new(fn list ->
+          send(test, {:first, names(PerformanceObserverEntryList.get_entries(list))})
+        end)
+
+      PerformanceObserver.observe(first, type: "resource")
+
+      second =
+        PerformanceObserver.new(fn list ->
+          send(test, {:second, names(PerformanceObserverEntryList.get_entries(list))})
+        end)
+
+      # The buffered observer gets the entry from the buffer. The other
+      # observer was registered after the entry came: it does not get it.
+      PerformanceObserver.observe(second, type: "resource", buffered: true)
+      assert_receive {:second, ["early"]}, 5_000
+      settle()
+      refute_received {:first, _names}
+      refute_received {:second, _names}
+    end
+
     test "gets the dropped entries count of the resource timing buffer" do
       test = self()
       Performance.set_resource_timing_buffer_size(1)
@@ -576,15 +659,163 @@ defmodule Web.ResourceTimingTest do
       assert names(resources()) == Enum.take(names, 250)
     end
 
-    test "with no listener and no task, the server drops an entry of a full buffer at once" do
+    test "with no server, the process of the request drops an entry of a full buffer" do
       Performance.set_resource_timing_buffer_size(1)
       :ok = add_entries(["a", "b", "c"])
-      {server, _table, _counter} = PerformanceTimeline.share()
+      assert server() == nil
+      assert %{size: 1, pending: false, dropped: 2} = settle()
+      assert names(resources()) == ["a"]
+    end
+
+    test "with no listener and no task, the server drops an entry of a full buffer at once" do
+      Performance.set_resource_timing_buffer_size(1)
+      {server, _table, _counter, _resources} = PerformanceTimeline.share()
+      :ok = add_entries(["a", "b", "c"])
       state = :sys.get_state(server)
 
       assert state.runner == nil
-      assert %{pending: false, secondary_size: 0, dropped: 2} = state.resource
+      assert %{pending: false, secondary_size: 0} = state.resource
+      assert %{size: 1, dropped: 2} = settle()
       assert names(resources()) == ["a"]
+    end
+
+    test "two processes of requests cannot take the same place" do
+      check all(
+              limit <- StreamData.integer(0..4),
+              writers <- StreamData.integer(1..8),
+              max_runs: 25
+            ) do
+        Task.async(fn ->
+          Performance.set_resource_timing_buffer_size(limit)
+          table = PerformanceTimeline.resources(false)
+          test = self()
+
+          # The processes start, then each adds its entry when the test
+          # releases them.
+          tasks =
+            for writer <- 1..writers do
+              Task.async(fn ->
+                send(test, :ready)
+                receive do: (:go -> :ok)
+                ResourceTimingBuffer.add(table, record("w#{writer}"))
+              end)
+            end
+
+          for _task <- tasks, do: assert_receive(:ready, 5_000)
+          for task <- tasks, do: send(task.pid, :go)
+          Task.await_many(tasks)
+
+          kept = min(limit, writers)
+          assert %{size: ^kept, dropped: dropped} = settle()
+          assert length(resources()) == kept
+          assert dropped == writers - kept
+        end)
+        |> Task.await()
+      end
+    end
+
+    test "the size stays the count of the rows while a process changes the limit" do
+      check all(
+              changes <- StreamData.list_of(StreamData.integer(-1..3), length: 10),
+              writers <- StreamData.integer(1..8),
+              max_runs: 25
+            ) do
+        Task.async(fn ->
+          table = PerformanceTimeline.resources(true)
+          test = self()
+
+          # -1 is a clear, and another number is a size limit.
+          change = fn
+            -1 -> ResourceTimingBuffer.clear(table)
+            limit -> ResourceTimingBuffer.set_limit(table, limit)
+          end
+
+          tasks =
+            [fn -> Enum.each(changes, change) end] ++
+              for writer <- 1..writers,
+                  do: fn -> ResourceTimingBuffer.add(table, record("w#{writer}")) end
+
+          tasks =
+            for fun <- tasks do
+              Task.async(fn ->
+                send(test, :ready)
+                receive do: (:go -> :ok)
+                fun.()
+              end)
+            end
+
+          for _task <- tasks, do: assert_receive(:ready, 5_000)
+          for task <- tasks, do: send(task.pid, :go)
+          Task.await_many(tasks)
+
+          [{:state, _generation, free, _base, limit, false, _dropped, 0, nil}] =
+            :ets.lookup(table, :state)
+
+          %{size: size} = settle()
+          assert size == length(resources())
+          assert max(free, 0) == max(limit - size, 0)
+        end)
+        |> Task.await()
+      end
+    end
+
+    test "an entry that the server gets when the buffer has space again goes to the buffer" do
+      {server, _table, _counter, table} = PerformanceTimeline.share()
+      Performance.set_resource_timing_buffer_size(1)
+      :ok = add_entries(["a"])
+
+      # The process of the request finds no place. A clear comes before the
+      # server gets the entry.
+      assert {:full, 1} = ResourceTimingBuffer.reserve(table)
+      :ok = Performance.clear_resource_timings()
+      :ok = ResourceTimingBuffer.miss(table, 1, record("b"))
+      _state = :sys.get_state(server)
+
+      assert names(resources()) == ["b"]
+      assert %{size: 1, pending: false, dropped: 0, secondary_size: 0} = settle()
+    end
+
+    test "an entry whose place came before a clear is not in the buffer" do
+      table = PerformanceTimeline.resources(true)
+      assert {:ok, generation, 0} = ResourceTimingBuffer.reserve(table)
+      :ok = Performance.clear_resource_timings()
+      :ok = ResourceTimingBuffer.write(table, generation, 0, record("before"))
+      :ok = add_entries(["after"])
+      assert names(resources()) == ["after"]
+      assert %{size: 1} = settle()
+    end
+
+    test "each step on the table of a global object that stopped does nothing" do
+      task = Task.async(fn -> PerformanceTimeline.resources(true) end)
+      ref = Process.monitor(task.pid)
+      table = Task.await(task)
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}, 5_000
+
+      assert ResourceTimingBuffer.add(table, record("a")) == :ok
+      assert ResourceTimingBuffer.entries(table) == []
+      assert ResourceTimingBuffer.clear(table) == :ok
+      assert ResourceTimingBuffer.set_limit(table, 1) == :ok
+      assert ResourceTimingBuffer.attach(table, self()) == :ok
+      assert ResourceTimingBuffer.received(table, 1) == :ok
+      assert ResourceTimingBuffer.observe(table) == []
+      assert ResourceTimingBuffer.add_server(table, record("a")) == true
+      assert ResourceTimingBuffer.copy(table, [record("a")]) == 0
+      assert ResourceTimingBuffer.can_add?(table) == false
+      assert ResourceTimingBuffer.set_pending(table, true) == :ok
+      assert ResourceTimingBuffer.drop(table) == :ok
+      assert ResourceTimingBuffer.dropped(table) == 0
+    end
+
+    test "the end of a body does not wait for the server", %{base: base} do
+      {server, _table, _counter, _resources} = PerformanceTimeline.share()
+      :ok = :sys.suspend(server)
+
+      try do
+        assert fetch_text(base <> "/text") == "hello"
+        assert names(resources()) == [base <> "/text"]
+      after
+        :sys.resume(server)
+      end
     end
 
     test "an entry of a full buffer waits for the task that runs, which can make space" do
@@ -638,7 +869,7 @@ defmodule Web.ResourceTimingTest do
     test "set_resource_timing_buffer_size converts the size as an unsigned long" do
       for {size, limit} <- [{2.9, 2}, {-1, 4_294_967_295}, {4_294_967_297, 1}, {0, 0}] do
         Performance.set_resource_timing_buffer_size(size)
-        assert {size, settle().resource.limit} == {size, limit}
+        assert {size, settle().limit} == {size, limit}
       end
 
       assert_raise Web.TypeError, fn -> Performance.set_resource_timing_buffer_size("2") end
@@ -675,7 +906,7 @@ defmodule Web.ResourceTimingTest do
 
       # No listener made space: the secondary buffer goes away.
       assert names(resources()) == ["a", "b"]
-      assert %{pending: false, secondary_size: 0, dropped: 2} = settle().resource
+      assert %{pending: false, secondary_size: 0, dropped: 2} = settle()
     end
 
     test "gets the entries of the secondary buffer when a listener clears it" do
@@ -845,8 +1076,7 @@ defmodule Web.ResourceTimingTest do
             {["gzip, "], "multiple"},
             {["gzip", "br"], "multiple"}
           ] do
-        headers = for value <- values || [], do: {"content-encoding", value}
-        assert {values, ResourceTiming.content_encoding(headers)} == {values, coding}
+        assert {values, ResourceTiming.content_encoding(values || [])} == {values, coding}
       end
     end
 
@@ -947,6 +1177,45 @@ defmodule Web.ResourceTimingTest do
       assert resources() == []
     end
 
+    test "the record keeps no part of a larger binary of the HTTP client" do
+      # A value of more than 64 bytes can be a part of the larger binary.
+      long = :binary.copy(" ", 70)
+      values = ["application/json" <> long, "db;dur=1" <> long, "gzip" <> long]
+      packet = IO.iodata_to_binary([:binary.copy("x", 10_000) | values])
+
+      [content_type, server_timing, coding] =
+        for {value, start} <- Enum.zip(values, [10_000, 10_086, 10_164]),
+            do: binary_part(packet, start, byte_size(value))
+
+      headers = [
+        {"content-type", content_type},
+        {"server-timing", server_timing},
+        {"content-encoding", coding}
+      ]
+
+      assert :binary.referenced_byte_size(coding) == byte_size(packet)
+
+      network = %{
+        connection: nil,
+        request_start: 1.0,
+        first_interim_start: 0.0,
+        final_response_start: 2.0,
+        encoded_size: 4,
+        decoded_size: 4,
+        codings: ResourceTiming.values(headers, "content-encoding")
+      }
+
+      :ok = ResourceTiming.put(ResourceTiming.start(Web.Request.new("http://example.test/")))
+      :ok = ResourceTiming.report(200, headers, network)
+
+      assert [%PerformanceResourceTiming{content_type: "application/json"} = entry] = resources()
+      assert entry.content_encoding == "gzip"
+      assert [data] = ResourceTimingBuffer.entries(PerformanceTimeline.resources(false))
+
+      for binary <- binaries(data),
+          do: assert(:binary.referenced_byte_size(binary) == byte_size(binary))
+    end
+
     test "responseStart is the first interim response start time, if it is not 0" do
       network = %{
         connection: nil,
@@ -955,7 +1224,7 @@ defmodule Web.ResourceTimingTest do
         final_response_start: 3.0,
         encoded_size: 0,
         decoded_size: 0,
-        content_encoding: ""
+        codings: []
       }
 
       info = ResourceTiming.start(Web.Request.new("http://example.test/"))

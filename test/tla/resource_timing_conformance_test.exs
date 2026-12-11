@@ -8,8 +8,9 @@ defmodule Web.TLA.ResourceTimingConformanceTest do
   # The global object is a helper process of the test. It sets the size
   # limit, makes an observer of the type "resource", and adds a listener of
   # the event `resourcetimingbufferfull`. The process of a request is a task
-  # of the test: it gives an entry to the timeline of the global object, as
-  # the HTTP client does at the end of a body. The listener tells the test
+  # of the test: it gives an entry to the resource timing buffer of the
+  # global object, as the HTTP client does at the end of a body, and then
+  # waits until the server took its message. The listener tells the test
   # that it runs, and then does the functions that the test gives it, until
   # the test tells it to return.
   #
@@ -20,9 +21,10 @@ defmodule Web.TLA.ResourceTimingConformanceTest do
   use ExUnitProperties
 
   alias Web.Internal.PerformanceTimeline, as: Timeline
+  alias Web.Internal.ResourceTiming
+  alias Web.Internal.ResourceTimingBuffer
   alias Web.Performance
   alias Web.PerformanceObserver
-  alias Web.PerformanceResourceTiming
   alias Web.Test.SpecModel
 
   @requests 6
@@ -92,7 +94,7 @@ defmodule Web.TLA.ResourceTimingConformanceTest do
         {observer, Timeline.share()}
       end)
 
-    {server, _table, _counter} = timeline
+    {server, _table, _counter, buffer} = timeline
     %{runner: runner} = :sys.get_state(server)
     :ok = :sys.suspend(runner)
 
@@ -100,6 +102,7 @@ defmodule Web.TLA.ResourceTimingConformanceTest do
       run: run,
       observer: observer,
       timeline: timeline,
+      buffer: buffer,
       server: server,
       server_monitor: Process.monitor(server),
       runner: runner,
@@ -228,15 +231,21 @@ defmodule Web.TLA.ResourceTimingConformanceTest do
     end
   end
 
-  # The process of a request gives its entry, and returns after the reply
-  # of the server: then the reader gets the end of the body.
+  # The process of a request gives its entry, then waits until the server
+  # took its message: the server takes it in the next step.
   defp run(:add, model, system) do
     if SpecModel.enabled?(model, "EndBody") do
       n = SpecModel.get(model, "made") + 1
-      entry = %PerformanceResourceTiming{name: "e#{n}"}
-      task = Task.async(fn -> Timeline.add_resource(system.timeline, entry) end)
-      assert Task.await(task) == :ok
-      model = model |> SpecModel.step!("EndBody") |> SpecModel.step!("ServerCall")
+      record = {:error, %{url: Web.URL.new("http://test/e#{n}"), start_time: 0.0}, 0.0}
+      server = if SpecModel.get(model, "alive"), do: system.server
+      assert Task.await(Task.async(fn -> end_body(system.buffer, record, server) end)) == :ok
+      model = SpecModel.step!(model, "EndBody")
+
+      model =
+        if SpecModel.enabled?(model, "ServerCast"),
+          do: SpecModel.step!(model, "ServerCast"),
+          else: model
+
       {model, system}
     else
       {model, system}
@@ -299,6 +308,14 @@ defmodule Web.TLA.ResourceTimingConformanceTest do
     end
   end
 
+  # The process of the request: the entry, then a wait until the server
+  # took the message of the process.
+  defp end_body(buffer, record, server) do
+    :ok = ResourceTimingBuffer.add(buffer, record)
+    if server, do: :sys.get_state(server)
+    :ok
+  end
+
   defp runs?(model, _system, :global), do: SpecModel.get(model, "alive")
   defp runs?(_model, system, :listener), do: system.listener != nil
 
@@ -316,7 +333,7 @@ defmodule Web.TLA.ResourceTimingConformanceTest do
       else
         run = system.run
         assert_receive {^run, :observed, names, options}, 5_000
-        assert names == Enum.map(expected, &"e#{&1}")
+        assert name_numbers(names) == expected
         assert options == if(requires, do: %{dropped_entries_count: dropped}, else: %{})
         MapSet.union(system.observed, MapSet.new(expected))
       end
@@ -381,17 +398,24 @@ defmodule Web.TLA.ResourceTimingConformanceTest do
       resource = real.resource
       buffer = numbers(state["buffer"])
 
-      assert table(real) == buffer, "#{message}: the buffer"
-      assert resource.size == length(buffer), "#{message}: the size"
+      [{:state, _generation, free, base, limit, pending, dropped, 1, server}] =
+        :ets.lookup(system.buffer, :state)
+
+      assert server == system.server, message
+      assert entry_numbers(ResourceTimingBuffer.entries(system.buffer)) == buffer, message
+      assert base - max(free, 0) == length(buffer), "#{message}: the size"
       assert queue_numbers(resource.secondary) == numbers(state["secondary"]), message
       assert resource.secondary_size == length(numbers(state["secondary"])), message
-      assert resource.limit == state["limit"], "#{message}: the limit"
-      assert resource.pending == state["pending"], "#{message}: the flag"
-      assert resource.dropped == state["dropped"], "#{message}: the dropped entries count"
+      assert limit == state["limit"], "#{message}: the limit"
+      assert {pending, resource.pending} == {state["pending"], state["pending"]}, message
+      assert dropped == state["dropped"], "#{message}: the dropped entries count"
       assert tasks(system.runner) ++ kinds(real.tasks) == sequence(state["tasks"]), message
 
       observer = real.observers[system.observer.token]
-      assert observer.buffer |> Enum.reverse() |> entry_numbers() == numbers(state["obsBuffer"])
+
+      assert observer.buffer |> Enum.reverse() |> names() |> name_numbers() ==
+               numbers(state["obsBuffer"])
+
       assert real.task_queued == state["obsQueued"], message
       assert observer.requires_dropped_entries == state["requires"], message
     end
@@ -399,20 +423,14 @@ defmodule Web.TLA.ResourceTimingConformanceTest do
     assert system.observed == MapSet.new(state["observed"]), "#{message}: the observed entries"
   end
 
-  # The rows of the table of the type "resource", in their sequence.
-  defp table(real) do
-    real.table
-    |> :ets.tab2list()
-    |> Enum.sort()
-    |> Enum.map(&elem(&1, 1))
-    |> Enum.filter(&(&1.entry_type == "resource"))
-    |> entry_numbers()
-  end
-
   defp queue_numbers(queue), do: queue |> :queue.to_list() |> entry_numbers()
 
-  defp entry_numbers(entries),
-    do: Enum.map(entries, fn %{name: "e" <> n} -> String.to_integer(n) end)
+  # The numbers of the records of the entries.
+  defp entry_numbers(records),
+    do: records |> Enum.map(&ResourceTiming.entry/1) |> names() |> name_numbers()
+
+  defp name_numbers(names),
+    do: Enum.map(names, fn "http://test/e" <> n -> String.to_integer(n) end)
 
   defp names(entries), do: Enum.map(entries, & &1.name)
 

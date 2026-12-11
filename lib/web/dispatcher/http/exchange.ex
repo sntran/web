@@ -63,6 +63,15 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # The decoded size of the body: the bytes of the pieces that the process
   # gave.
   @decoded {__MODULE__, :decoded}
+  # The other times and sizes of Resource Timing. They are not in the state:
+  # the state has 32 keys, and a map of more keys is a hash map, whose
+  # changes cost more. `@received` has the time of the current message of
+  # the network, and the time of the first message of the current response.
+  # `@encoded` is the encoded size, or `nil` before the first data of the
+  # body.
+  @times {__MODULE__, :times}
+  @received {__MODULE__, :received}
+  @encoded {__MODULE__, :encoded}
   # The key of the connection timing info in the private data of a
   # connection of the HTTP client.
   @timing :web_connection_timing
@@ -127,24 +136,26 @@ defmodule Web.Dispatcher.HTTP.Exchange do
       pump: nil,
       pending: "",
       body_end: :sent,
-      ack?: false,
-      # The times and the sizes of Resource Timing: see `timing/0`. The
-      # time of the current message of the network, and of the first
-      # message of the current response.
-      connection: nil,
-      request_start: 0.0,
-      received_at: 0.0,
-      byte_at: nil,
-      first_interim_start: 0.0,
-      final_response_start: 0.0,
-      encoded_size: 0,
-      coding: "",
-      content_encoding: ""
+      ack?: false
     }
 
     Process.put(@events, :queue.new())
     Process.put(@inflight, 0)
     Process.put(@decoded, 0)
+
+    # The times and the sizes of Resource Timing: see `timing/0`. The time
+    # of the current message of the network, and of the first message of
+    # the current response.
+    Process.put(@times, %{
+      connection: nil,
+      request_start: 0.0,
+      first_interim_start: 0.0,
+      final_response_start: 0.0,
+      codings: []
+    })
+
+    Process.put(@received, {0.0, nil})
+    Process.put(@encoded, nil)
 
     case state.protocols do
       [:http2] -> start_multiplex(state)
@@ -160,16 +171,18 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   """
   @spec timing() :: ResourceTiming.network()
   def timing do
-    state = Process.get(@state)
+    times = Process.get(@times)
+    encoded = Process.get(@encoded)
 
     %{
-      connection: state.connection,
-      request_start: state.request_start,
-      first_interim_start: state.first_interim_start,
-      final_response_start: state.final_response_start,
-      encoded_size: state.encoded_size,
+      connection: times.connection,
+      request_start: times.request_start,
+      first_interim_start: times.first_interim_start,
+      final_response_start: times.final_response_start,
+      encoded_size: encoded || 0,
       decoded_size: Process.get(@decoded),
-      content_encoding: state.content_encoding
+      # The content encoding is set when the body has data.
+      codings: if(encoded, do: times.codings, else: [])
     }
   end
 
@@ -648,14 +661,11 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
     # The final connection timing info, and the final network-request start
     # time.
-    state = %{
-      state
-      | conn: conn,
-        reused?: reused?,
-        connection: connection_timing(conn),
-        request_start: ResourceTiming.now(),
-        byte_at: nil
-    }
+    state = %{state | conn: conn, reused?: reused?}
+
+    put_times(%{connection: connection_timing(conn), request_start: ResourceTiming.now()})
+    {received_at, _byte_at} = Process.get(@received)
+    Process.put(@received, {received_at, nil})
 
     case Mint.HTTP.request(conn, state.method, state.path, state.headers, argument) do
       {:ok, conn, ref} ->
@@ -1009,27 +1019,26 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   defp response_event({:received, time}, state), do: received(state, time)
 
   # The connection and the request of a shared connection.
-  defp response_event({:sent, connection, request_start}, state),
-    do: %{state | connection: connection, request_start: request_start}
+  defp response_event({:sent, connection, request_start}, state) do
+    put_times(%{connection: connection, request_start: request_start})
+    state
+  end
 
   # The final network-response start time is the time of the first byte of
   # the response, and the first interim network-response start time is the
   # time of the first interim response.
   defp response_event({:status, status}, state) do
-    start = state.byte_at || state.received_at
+    times = Process.get(@times)
+    {received_at, byte_at} = Process.get(@received)
+    start = byte_at || received_at
 
     first_interim =
-      if status in 100..199 and state.first_interim_start == 0.0,
+      if status in 100..199 and times.first_interim_start == 0.0,
         do: start,
-        else: state.first_interim_start
+        else: times.first_interim_start
 
-    %{
-      state
-      | status: status,
-        started?: true,
-        final_response_start: start,
-        first_interim_start: first_interim
-    }
+    put_times(%{final_response_start: start, first_interim_start: first_interim})
+    %{state | status: status, started?: true}
   end
 
   # An informational response (a status from 100 to 199, but not 101) comes
@@ -1037,7 +1046,9 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # has the first byte of the next response.
   defp response_event({:headers, _headers}, %{kind: :head, status: status} = state)
        when status in 100..199 and status != 101 do
-    %{state | status: nil, byte_at: nil}
+    {received_at, _byte_at} = Process.get(@received)
+    Process.put(@received, {received_at, nil})
+    %{state | status: nil}
   end
 
   defp response_event({:headers, headers}, %{kind: :head} = state) do
@@ -1052,8 +1063,8 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
     case kind do
       :body ->
-        coding = ResourceTiming.content_encoding(headers)
-        %{state | kind: :body, decoder: ContentDecoder.new(headers), coding: coding}
+        put_times(%{codings: ResourceTiming.values(headers, "content-encoding")})
+        %{state | kind: :body, decoder: ContentDecoder.new(headers)}
 
       :redirect_error ->
         stop(state)
@@ -1065,13 +1076,9 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   # The decoder keeps the data: `drain/1` takes its output. The steps of
   # "HTTP-network fetch" for the transmitted bytes: the content encoding of
-  # the response body info, and its encoded size.
+  # the response body info (see `timing/0`), and its encoded size.
   defp response_event({:data, data}, %{kind: :body} = state) do
-    state = %{
-      state
-      | content_encoding: state.coding,
-        encoded_size: state.encoded_size + byte_size(data)
-    }
+    Process.put(@encoded, (Process.get(@encoded) || 0) + byte_size(data))
 
     case state.decoder do
       nil ->
@@ -1146,14 +1153,13 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   end
 
   defp received(state, time) do
-    first? = state.kind == :head and state.status == nil
-
-    %{
-      state
-      | received_at: time,
-        byte_at: if(first?, do: state.byte_at || time, else: state.byte_at)
-    }
+    {_received_at, byte_at} = Process.get(@received)
+    first? = byte_at == nil and state.kind == :head and state.status == nil
+    Process.put(@received, {time, if(first?, do: time, else: byte_at)})
+    state
   end
+
+  defp put_times(changes), do: Process.put(@times, Map.merge(Process.get(@times), changes))
 
   # The decoder gives its pieces while the process has less than the limit
   # of bytes that no reader took. Thus a small compressed chunk that expands

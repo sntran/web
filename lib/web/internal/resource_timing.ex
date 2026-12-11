@@ -13,9 +13,20 @@ defmodule Web.Internal.ResourceTiming do
   # not have is 0.
   #
   # The fetch starts in the process that calls `Web.fetch/2`: `start/1`
-  # takes the start time, and the timeline of the global object of that
-  # process. The other steps run in the process of the request: the timing
-  # info is in its process dictionary.
+  # takes the start time, and the global object of that process. The other
+  # steps run in the process of the request: the timing info is in its
+  # process dictionary. The entry goes to the resource timing buffer of the
+  # global object with no message and no wait: see
+  # `Web.Internal.ResourceTimingBuffer`.
+  #
+  # The process of the request does only the steps that need the time of
+  # the end: it keeps the timing info, the status, and the values of the
+  # headers that the entry reads, in a record. `entry/1` does the other
+  # steps when a process reads the entry: the serialization of the URL,
+  # the parse of the headers, the filtered coding, and the attributes. Thus
+  # the end of a body does little work before the reader gets the end. The
+  # record keeps a copy of each value of a header: a value of the HTTP
+  # client can be a part of a larger binary.
   #
   # The library has no page: the response tainting is "basic", thus the
   # TAO check passes and the timing allow passed flag is set. The library
@@ -23,6 +34,7 @@ defmodule Web.Internal.ResourceTiming do
 
   alias Web.Internal.Ascii
   alias Web.Internal.PerformanceTimeline
+  alias Web.Internal.ResourceTimingBuffer
   alias Web.PerformanceResourceTiming
   alias Web.PerformanceServerTiming
 
@@ -78,8 +90,15 @@ defmodule Web.Internal.ResourceTiming do
           final_response_start: float(),
           encoded_size: non_neg_integer(),
           decoded_size: non_neg_integer(),
-          content_encoding: String.t()
+          codings: [String.t()]
         }
+
+  @typedoc """
+  The fetch timing info of a fetch, in the process of its request: the
+  resource timing buffer of the global object, and the times and the URL
+  of the timing info.
+  """
+  @type timing :: {ResourceTimingBuffer.t(), map()}
 
   @doc "The unsafe shared current time, as a time of `Web.Performance.now/0`."
   @spec now() :: float()
@@ -89,36 +108,38 @@ defmodule Web.Internal.ResourceTiming do
   The steps "fetch", in the process that calls `Web.fetch/2`: a new fetch
   timing info whose start time and post-redirect start time are now. The
   global object of the fetch is the global object of the process: its
-  timeline gets the entry.
+  resource timing buffer gets the entry. The global object gets its
+  buffer at its first fetch.
 
   The report timing steps return for a URL whose scheme is not an HTTP(S)
   scheme: a request with such a URL, or with no URL, has no timing info
   (`nil`), thus no entry.
   """
-  @spec start(Web.Request.t()) :: map() | nil
+  @spec start(Web.Request.t()) :: timing() | nil
   def start(%Web.Request{url: %Web.URL{protocol: protocol} = url})
       when protocol in ["http:", "https:"] do
     start = now()
 
-    %{
-      timeline: PerformanceTimeline.share(),
-      # The request's URL: the first URL of the URL list.
-      url: Web.URL.href(url),
-      start_time: start,
-      redirect_start: 0.0,
-      redirect_end: 0.0,
-      post_redirect_start: start
-    }
+    {PerformanceTimeline.resources(true),
+     %{
+       # The request's URL: the first URL of the URL list. The entry
+       # serializes it.
+       url: url,
+       start_time: start,
+       redirect_start: 0.0,
+       redirect_end: 0.0,
+       post_redirect_start: start
+     }}
   end
 
   def start(%Web.Request{}), do: nil
 
   @doc "The timing info goes to the process of the request."
-  @spec put(map() | nil) :: :ok
+  @spec put(timing() | nil) :: :ok
   def put(nil), do: :ok
 
-  def put(info) do
-    _previous = Process.put(@key, info)
+  def put(timing) do
+    _previous = Process.put(@key, timing)
     :ok
   end
 
@@ -133,10 +154,13 @@ defmodule Web.Internal.ResourceTiming do
       nil ->
         :ok
 
-      info ->
+      {buffer, info} ->
         time = now()
         start = if info.redirect_start == 0.0, do: info.start_time, else: info.redirect_start
-        put(%{info | redirect_start: start, redirect_end: time, post_redirect_start: time})
+
+        put(
+          {buffer, %{info | redirect_start: start, redirect_end: time, post_redirect_start: time}}
+        )
     end
   end
 
@@ -151,43 +175,77 @@ defmodule Web.Internal.ResourceTiming do
     end_time = now()
 
     with_info(fn info ->
-      connection = clamp(network.connection, info.post_redirect_start)
-      first_interim = network.first_interim_start
-      final_response = network.final_response_start
-
-      %PerformanceResourceTiming{
-        name: info.url,
-        start_time: info.start_time,
-        duration: end_time - info.start_time,
-        next_hop_protocol: connection.alpn,
-        redirect_start: info.redirect_start,
-        redirect_end: info.redirect_end,
-        fetch_start: info.post_redirect_start,
-        domain_lookup_start: connection.domain_lookup_start,
-        domain_lookup_end: connection.domain_lookup_end,
-        connect_start: connection.connection_start,
-        connect_end: connection.connection_end,
-        secure_connection_start: connection.secure_connection_start,
-        request_start: network.request_start,
-        final_response_headers_start: final_response,
-        first_interim_response_start: first_interim,
-        # The getter of `responseStart`.
-        response_start: if(first_interim != 0.0, do: first_interim, else: final_response),
-        response_end: end_time,
-        # The getter of `transferSize`: the cache mode is the empty string.
-        transfer_size: network.encoded_size + 300,
-        encoded_body_size: network.encoded_size,
-        decoded_body_size: network.decoded_size,
-        response_status: status,
-        content_type: content_type(headers),
-        content_encoding: network.content_encoding,
-        # The server-timing headers of the timing info, and the getter of
-        # `serverTiming`.
-        server_timing:
-          PerformanceServerTiming.__parse__(get_decode_split(headers, "server-timing") || [])
-      }
+      {:response, info, end_time, status, values(headers, "content-type"),
+       values(headers, "server-timing"), network}
     end)
   end
+
+  @typedoc """
+  The data of an entry: the record that the process of the request keeps
+  in the resource timing buffer.
+  """
+  @type entry_data ::
+          {:response, map(), float(), non_neg_integer(), [String.t()], [String.t()], network()}
+          | {:error, map(), float()}
+
+  @doc """
+  The entry of a record: the attributes of the Standard, and the parse of
+  the headers `Content-Type` and `Server-Timing`.
+  """
+  @spec entry(entry_data()) :: PerformanceResourceTiming.t()
+  def entry({:response, info, end_time, status, content_types, server_timings, network}) do
+    connection = clamp(network.connection, info.post_redirect_start)
+    first_interim = network.first_interim_start
+    final_response = network.final_response_start
+
+    %PerformanceResourceTiming{
+      name: Web.URL.href(info.url),
+      start_time: info.start_time,
+      duration: end_time - info.start_time,
+      next_hop_protocol: connection.alpn,
+      redirect_start: info.redirect_start,
+      redirect_end: info.redirect_end,
+      fetch_start: info.post_redirect_start,
+      domain_lookup_start: connection.domain_lookup_start,
+      domain_lookup_end: connection.domain_lookup_end,
+      connect_start: connection.connection_start,
+      connect_end: connection.connection_end,
+      secure_connection_start: connection.secure_connection_start,
+      request_start: network.request_start,
+      final_response_headers_start: final_response,
+      first_interim_response_start: first_interim,
+      # The getter of `responseStart`.
+      response_start: if(first_interim != 0.0, do: first_interim, else: final_response),
+      response_end: end_time,
+      # The getter of `transferSize`: the cache mode is the empty string.
+      transfer_size: network.encoded_size + 300,
+      encoded_body_size: network.encoded_size,
+      decoded_body_size: network.decoded_size,
+      response_status: status,
+      content_type: content_type(content_types),
+      content_encoding: content_encoding(network.codings),
+      # The server-timing headers of the timing info, and the getter of
+      # `serverTiming`.
+      server_timing: PerformanceServerTiming.__parse__(decode_split(server_timings) || [])
+    }
+  end
+
+  def entry({:error, info, end_time}) do
+    %PerformanceResourceTiming{
+      name: Web.URL.href(info.url),
+      start_time: info.start_time,
+      duration: end_time - info.start_time,
+      fetch_start: info.start_time,
+      response_end: end_time
+    }
+  end
+
+  @doc """
+  The values of the header `name` in a header list of names in lowercase,
+  as copies: a value of the HTTP client can be a part of a larger binary.
+  """
+  @spec values([{String.t(), String.t()}], String.t()) :: [String.t()]
+  def values(headers, name), do: for({^name, value} <- headers, do: :binary.copy(value))
 
   @doc """
   A network error: the steps "fetch response handover" with a response
@@ -204,24 +262,16 @@ defmodule Web.Internal.ResourceTiming do
   @spec report_error() :: :ok
   def report_error do
     end_time = now()
-
-    with_info(fn info ->
-      %PerformanceResourceTiming{
-        name: info.url,
-        start_time: info.start_time,
-        duration: end_time - info.start_time,
-        fetch_start: info.start_time,
-        response_end: end_time
-      }
-    end)
+    with_info(fn info -> {:error, info, end_time} end)
   end
 
-  # The steps "mark resource timing": the entry goes to the timeline of the
-  # global object of the fetch. The request's initiator type is "fetch".
-  defp with_info(entry) do
+  # The steps "mark resource timing": the record of the entry goes to the
+  # resource timing buffer of the global object of the fetch. The request's
+  # initiator type is "fetch".
+  defp with_info(record) do
     case Process.get(@key) do
       nil -> :ok
-      info -> PerformanceTimeline.add_resource(info.timeline, entry.(info))
+      {buffer, info} -> ResourceTimingBuffer.add(buffer, record.(info))
     end
   end
 
@@ -290,12 +340,12 @@ defmodule Web.Internal.ResourceTiming do
 
   @doc """
   The filtered coding of the steps "HTTP-network fetch": the content
-  encoding of the response body info. `headers` is the header list of the
-  response.
+  encoding of the response body info. `values` are the values of the
+  header `Content-Encoding` of the response.
   """
-  @spec content_encoding([{String.t(), String.t()}]) :: String.t()
-  def content_encoding(headers) do
-    case get_decode_split(headers, "content-encoding") do
+  @spec content_encoding([String.t()]) :: String.t()
+  def content_encoding(values) do
+    case decode_split(values) do
       nil -> ""
       [coding] -> filter_coding(coding)
       _codings -> "multiple"
@@ -311,8 +361,8 @@ defmodule Web.Internal.ResourceTiming do
   # of the MIME Sniffing Standard. The library has no MIME type that it
   # supports, as a browser supports images and style sheets: each other
   # type gives the empty string.
-  defp content_type(headers) do
-    case extract_mime_type(headers) do
+  defp content_type(values) do
+    case essence(values) do
       nil -> ""
       essence -> minimize(essence)
     end
@@ -324,8 +374,11 @@ defmodule Web.Internal.ResourceTiming do
   type, and that is not `*/*`.
   """
   @spec extract_mime_type([{String.t(), String.t()}]) :: String.t() | nil
-  def extract_mime_type(headers) do
-    for value <- get_decode_split(headers, "content-type") || [],
+  def extract_mime_type(headers), do: headers |> values("content-type") |> essence()
+
+  # The values of the headers `Content-Type`.
+  defp essence(values) do
+    for value <- decode_split(values) || [],
         essence = Web.MIME.essence(value),
         essence not in [nil, "*/*"],
         reduce: nil,
@@ -361,12 +414,10 @@ defmodule Web.Internal.ResourceTiming do
   does not split.
   """
   @spec get_decode_split([{String.t(), String.t()}], String.t()) :: [String.t()] | nil
-  def get_decode_split(headers, name) do
-    case for({^name, value} <- headers, do: value) do
-      [] -> nil
-      values -> values |> Enum.join(", ") |> isomorphic_decode() |> split("", [])
-    end
-  end
+  def get_decode_split(headers, name), do: headers |> values(name) |> decode_split()
+
+  defp decode_split([]), do: nil
+  defp decode_split(values), do: values |> Enum.join(", ") |> isomorphic_decode() |> split("", [])
 
   # The header value is bytes: each byte is one code point.
   defp isomorphic_decode(value), do: :unicode.characters_to_binary(value, :latin1)

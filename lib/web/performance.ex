@@ -60,6 +60,14 @@ defmodule Web.Performance do
   task of an observer that waits, does these steps at once: the new entry
   goes away, and the global object starts no process for the event.
 
+  A fetch starts no process for the entries. The global object keeps its
+  resource timing buffer in an ETS table that it owns, and the process of
+  the request writes the entry to it at the end of the body, with no
+  message that it waits for. The global object starts a server only for
+  an observer, a listener, or the handler `onresourcetimingbufferfull/1`.
+  The observers get an entry when that server gets it: an observer that
+  starts just after the end of a body can get that entry.
+
   ## Events
 
   `Performance` is an `EventTarget`. `add_event_listener/3`,

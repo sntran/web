@@ -509,11 +509,15 @@ defmodule Web.Socket.ProxyTest do
         assert Proxy.connect(route.(proxy), "origin.test", 7, []) == {:error, {:proxy, cause}}
       end
 
-      # One time limit for the connect and the answer.
-      proxy = TestProxy.start(answer: :none, routes: origin)
+      # One time limit for the connect and the answer, also in the header
+      # fields of the answer.
+      for answer <- [:none, "HTTP/1.1 200 OK\r\n"] do
+        routes = %{"origin.test:7" => elem(echo_server(), 0)}
+        proxy = TestProxy.start(answer: answer, routes: routes)
 
-      assert Proxy.connect(route.(proxy), "origin.test", 7, timeout: 50) ==
-               {:error, {:proxy, :timeout}}
+        assert Proxy.connect(route.(proxy), "origin.test", 7, timeout: 50) ==
+                 {:error, {:proxy, :timeout}}
+      end
     end
 
     test "the time limit is also for the TLS handshake", context do
@@ -522,8 +526,12 @@ defmodule Web.Socket.ProxyTest do
       proxy = TestProxy.start(routes: %{"origin.test:443" => origin})
       options = [tls: true, tls_options: context.trust, timeout: 100]
 
-      assert Proxy.connect(Proxy.parse(proxy.url), "origin.test", 443, options) ==
-               {:error, :timeout}
+      {time, result} =
+        :timer.tc(fn -> Proxy.connect(Proxy.parse(proxy.url), "origin.test", 443, options) end)
+
+      assert result == {:error, :timeout}
+      # The default time of a handshake is 5 seconds.
+      assert time < 2_000_000
 
       # No time limit.
       tls = tls_server(context.origin)

@@ -393,8 +393,15 @@ defmodule Web.FetchProxyTest do
       Application.delete_env(:web, :proxy)
       assert Application.get_env(:web, :proxy, :system) == :system
 
-      for kind <- [:http, :https, :tcp], host <- ["localhost", "127.0.0.1", "a.localhost"] do
-        assert Proxy.route(kind, host, port) == nil
+      env = System.get_env()
+
+      for kind <- [:http, :https, :tcp] do
+        for host <- ["localhost", "127.0.0.1", "a.localhost"] do
+          assert Proxy.route(kind, host, port) == nil
+        end
+
+        assert Proxy.route(kind, "example.com", 443) ==
+                 Proxy.route(:system, kind, "example.com", 443, env)
       end
 
       # The variables of the machine can give a proxy for `https:`.

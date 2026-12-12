@@ -26,6 +26,8 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   #     connection is 16 MiB.
   #   * SETTINGS_MAX_HEADER_LIST_SIZE is 256 KiB, as the limit of the
   #     parser of HTTP/1.1.
+  #   * SETTINGS_NO_RFC7540_PRIORITIES is 1 (RFC 9218, section 2.1): see
+  #     "The priority".
   #   * Each other setting has its default value: a dynamic table of
   #     4,096 bytes, and frames of 16,384 bytes at most.
   #
@@ -52,6 +54,24 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   #     HPACK decoder: the two ends keep the same state (section 5.1).
   #     The client does not keep the closed streams, thus it does not
   #     know which side closed a stream.
+  #
+  # ## The priority (section 5.3.2, and RFC 9218)
+  #
+  # Section 5.3.2 deprecates the priority scheme of RFC 7540. The client
+  # sends no signal of that scheme, and it tells the server so with
+  # SETTINGS_NO_RFC7540_PRIORITIES. The priority of a HEADERS frame and a
+  # PRIORITY frame of the server have no effect.
+  #
+  # The priority of a request is its header field `priority` (RFC 9218,
+  # section 4): the caller gives it, see `Web.Dispatcher.HTTP.Exchange`.
+  # The client sends no PRIORITY_UPDATE frame. A PRIORITY_UPDATE frame of
+  # the server is a connection error of type PROTOCOL_ERROR (RFC 9218,
+  # section 7.1).
+  #
+  # `settings` has SETTINGS_NO_RFC7540_PRIORITIES of the first SETTINGS
+  # frame of the server. A server must not change the value (RFC 9218,
+  # section 2.1): a different value in a subsequent frame has no effect.
+  # The value changes nothing that the client sends.
   #
   # ## Flow control (sections 5.2 and 6.9)
   #
@@ -124,6 +144,9 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   # The type of a CONTINUATION frame (section 6.10).
   @continuation 0x9
 
+  # The type of a PRIORITY_UPDATE frame (RFC 9218, section 7.1).
+  @priority_update 0x10
+
   # Section 8.2.2: a message of HTTP/2 does not have these fields.
   @connection_specific ~w(connection keep-alive proxy-connection te transfer-encoding upgrade)
 
@@ -146,7 +169,8 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
               initial_window_size: @default_window,
               max_frame_size: 16_384,
               max_header_list_size: :infinity,
-              enable_connect_protocol: false
+              enable_connect_protocol: false,
+              no_rfc7540_priorities: false
             },
             send_window: @default_window,
             receive_window: @connection_window,
@@ -185,6 +209,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
     mode = Keyword.get(options, :mode, :active)
 
     settings = [
+      no_rfc7540_priorities: true,
       enable_push: false,
       initial_window_size: @stream_window,
       max_header_list_size: @max_header_list_size
@@ -720,9 +745,12 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   defp frame(%{block: nil, state: state} = conn, frame, events) when state != :handshaking,
     do: handle(frame, conn, events)
 
-  # Section 3.4: the first frame of the server is a SETTINGS frame.
-  defp frame(%{state: :handshaking} = conn, {:settings, _parameters} = frame, events),
-    do: handle(frame, %{conn | state: :open}, events)
+  # Section 3.4: the first frame of the server is a SETTINGS frame. The
+  # state changes after the frame: `setting/3` knows the first frame.
+  defp frame(%{state: :handshaking} = conn, {:settings, _parameters} = frame, events) do
+    {conn, events} = handle(frame, conn, events)
+    {%{conn | state: :open}, events}
+  end
 
   # A server that refuses the connection tells why.
   defp frame(%{state: :handshaking} = conn, {:goaway, _last, code, debug}, events) do
@@ -881,6 +909,12 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
     end
   end
 
+  # PRIORITY_UPDATE (RFC 9218, section 7.1): only a client sends this
+  # frame.
+  defp handle({:unknown, @priority_update, _flags, _id, _payload}, conn, events) do
+    connection_error(conn, :protocol_error, "the server sent a PRIORITY_UPDATE frame", events)
+  end
+
   # Section 4.1: a frame of a type that the client does not know has no
   # effect.
   defp handle({:unknown, _type, _flags, _id, _payload}, conn, events), do: {conn, events}
@@ -937,6 +971,12 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
     else
       put_setting(%{conn | streams: streams}, setting)
     end
+  end
+
+  # RFC 9218, section 2.1: the value of the first SETTINGS frame stays. A
+  # server must not change it, and the client can ignore a change.
+  defp setting({:no_rfc7540_priorities, _value} = setting, conn, _events) do
+    if conn.state == :handshaking, do: put_setting(conn, setting), else: conn
   end
 
   # A setting that the client does not know has a number for its name: it

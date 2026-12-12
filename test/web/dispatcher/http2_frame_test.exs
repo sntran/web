@@ -52,7 +52,8 @@ defmodule Web.Dispatcher.HTTP.HTTP2.FrameTest do
       tuple({constant(:max_frame_size), integer(16_384..16_777_215)}),
       tuple({constant(:max_header_list_size), integer(0..0xFFFFFFFF)}),
       tuple({constant(:enable_connect_protocol), boolean()}),
-      tuple({member_of([0, 7, 9, 10, 0xFFFF]), integer(0..0xFFFFFFFF)})
+      tuple({constant(:no_rfc7540_priorities), boolean()}),
+      tuple({member_of([0, 7, 10, 0xFFFF]), integer(0..0xFFFFFFFF)})
     ])
   end
 
@@ -159,12 +160,17 @@ defmodule Web.Dispatcher.HTTP.HTTP2.FrameTest do
                   initial_window_size: 65_535,
                   max_frame_size: 16_384,
                   max_header_list_size: 8_000,
-                  enable_connect_protocol: true
+                  enable_connect_protocol: true,
+                  no_rfc7540_priorities: true
                 ] ++ [{0xFF, 7}]}
              ) ==
-               <<0, 0, 48, 4, 0, 0, 0, 0, 0>> <>
+               <<0, 0, 54, 4, 0, 0, 0, 0, 0>> <>
                  <<1::16, 4_096::32, 2::16, 0::32, 3::16, 100::32, 4::16, 65_535::32>> <>
-                 <<5::16, 16_384::32, 6::16, 8_000::32, 8::16, 1::32, 0xFF::16, 7::32>>
+                 <<5::16, 16_384::32, 6::16, 8_000::32, 8::16, 1::32, 9::16, 1::32>> <>
+                 <<0xFF::16, 7::32>>
+
+      assert bytes({:settings, [no_rfc7540_priorities: false]}) ==
+               <<0, 0, 6, 4, 0, 0, 0, 0, 0, 9::16, 0::32>>
 
       assert bytes({:settings, [enable_push: true]}) ==
                <<0, 0, 6, 4, 0, 0, 0, 0, 0, 2::16, 1::32>>
@@ -357,7 +363,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2.FrameTest do
 
   defp same?({:settings, parameters}, reference) do
     # Mint does not keep a parameter that it does not know.
-    known = Enum.reject(parameters, fn {name, _value} -> is_integer(name) end)
+    known = Enum.reject(parameters, &unknown_to_reference?/1)
     reference == Reference.settings(params: known)
   end
 
@@ -480,9 +486,13 @@ defmodule Web.Dispatcher.HTTP.HTTP2.FrameTest do
   defp reference?({:unknown, _type, _flags, _stream, _payload}), do: false
 
   defp reference?({:settings, parameters}),
-    do: not Enum.any?(parameters, fn {name, _value} -> is_integer(name) end)
+    do: not Enum.any?(parameters, &unknown_to_reference?/1)
 
   defp reference?(_frame), do: true
+
+  # Mint 1.11 does not know SETTINGS_NO_RFC7540_PRIORITIES (RFC 9218).
+  defp unknown_to_reference?({name, _value}),
+    do: is_integer(name) or name == :no_rfc7540_priorities
 
   # ---------------------------------------------------------------------------
   # The flow control size of a DATA frame
@@ -665,6 +675,16 @@ defmodule Web.Dispatcher.HTTP.HTTP2.FrameTest do
       connection_error(raw(4, 0, 0, <<8::16, 2::32>>), :protocol_error)
     end
 
+    test "SETTINGS_NO_RFC7540_PRIORITIES is 0 or 1 (RFC 9218, section 2.1)" do
+      assert Frame.decode(raw(4, 0, 0, <<9::16, 1::32, 9::16, 0::32>>), @max) ==
+               {:ok, {:settings, [no_rfc7540_priorities: true, no_rfc7540_priorities: false]}, ""}
+
+      for value <- [2, 0x7FFFFFFF, 0xFFFFFFFF] do
+        connection_error(raw(4, 0, 0, <<9::16, value::32>>), :protocol_error)
+        connection_error(raw(4, 0, 0, <<3::16, 100::32, 9::16, value::32>>), :protocol_error)
+      end
+    end
+
     test "an error in a later parameter is an error of the frame" do
       connection_error(raw(4, 0, 0, <<3::16, 100::32, 2::16, 7::32>>), :protocol_error)
     end
@@ -767,6 +787,11 @@ defmodule Web.Dispatcher.HTTP.HTTP2.FrameTest do
                {:ok, {:unknown, 10, 0xFF, 0, "x"}, "next"}
 
       assert Frame.decode(raw(255, 0, 9, ""), @max) == {:ok, {:unknown, 255, 0, 9, ""}, ""}
+
+      # PRIORITY_UPDATE (RFC 9218, section 7.1): the connection knows which
+      # end can send it.
+      assert Frame.decode(raw(0x10, 0, 0, <<1::32, "u=1">>), @max) ==
+               {:ok, {:unknown, 0x10, 0, 0, <<1::32, "u=1">>}, ""}
     end
   end
 

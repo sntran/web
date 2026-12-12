@@ -751,7 +751,10 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
       tuple({constant(:max_concurrent_streams), member_of([0, 1, 100])}),
       tuple({constant(:header_table_size), member_of([0, 100, 4_096])}),
       tuple({constant(:max_header_list_size), member_of([50, 100_000])}),
-      tuple({constant(:enable_push), frequency([{19, constant(false)}, {1, constant(true)}])})
+      tuple({constant(:enable_push), frequency([{19, constant(false)}, {1, constant(true)}])}),
+      # Mint does not know this setting (RFC 9218, section 2.1). The values
+      # 0 and 1 change nothing that a caller can see.
+      tuple({constant(:no_rfc7540_priorities), boolean()})
     ])
   end
 
@@ -1259,6 +1262,23 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
       assert [:settings_ack, {:headers, 1, _fields, true}] = frames_of(results)
     end
 
+    test "give the same results for each value of SETTINGS_NO_RFC7540_PRIORITIES", context do
+      for {first, second} <- [{true, false}, {false, true}, {true, true}] do
+        script = [
+          {:frames, [{:settings, [no_rfc7540_priorities: first]}], 0},
+          {:request, "GET", "/", [], nil},
+          {:frames, [{:settings, [no_rfc7540_priorities: second]}, {:priority, 1}], 0},
+          {:frames, [{:headers, 1, [{":status", "200"}], true}], 0}
+        ]
+
+        results = compare(script, context)
+        assert events_of(results) == [{:status, 1, 200}, {:headers, 1, []}, {:done, 1}]
+
+        assert [:settings_ack, {:headers, 1, fields, true}, :settings_ack] = frames_of(results)
+        refute List.keymember?(fields, "priority", 0)
+      end
+    end
+
     test "stop a request for a RST_STREAM frame, and for a cancel", context do
       script = [
         @start,
@@ -1513,6 +1533,33 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
                  {:headers, 1, [{"x-trailer", "1"}]},
                  {:done, 1}
                ]}, _view, []} = reference
+    end
+
+    test "a PRIORITY_UPDATE frame of the server is an error of the connection (RFC 9218, section 7.1)",
+         context do
+      # Mint does not know the frame type 0x10: the frame has no effect.
+      frame = <<7::24, 0x10, 0, 0::32, 1::32, "u=1">>
+      script = [@start, {:request, "GET", "/", [], nil}, {:bytes, frame}]
+      {library, reference} = last_of(script, context)
+
+      assert {{:error, {:http2, :protocol_error}, []}, %{read: false},
+              [{:goaway, :protocol_error}]} = library
+
+      assert {{:ok, []}, %{read: true, requests: 1}, []} = reference
+    end
+
+    test "SETTINGS_NO_RFC7540_PRIORITIES is 0 or 1 (RFC 9218, section 2.1)", context do
+      # Mint does not know the setting 0x9: the value has no effect.
+      frame = <<6::24, 4, 0, 0::32, 9::16, 2::32>>
+
+      for script <- [[{:bytes, frame}], [@start, {:bytes, frame}]] do
+        {library, reference} = last_of(script, context)
+
+        assert {{:error, {:http2, :protocol_error}, []}, %{read: false},
+                [{:goaway, :protocol_error}]} = library
+
+        assert {{:ok, []}, %{read: true}, [:settings_ack]} = reference
+      end
     end
 
     test "a SETTINGS frame with two wrong values gives the error of the window first (section 6.5.2)",

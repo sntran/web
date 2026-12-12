@@ -42,6 +42,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
     assert sent(server, 2) == [
              {:settings,
               [
+                no_rfc7540_priorities: true,
                 enable_push: false,
                 initial_window_size: @stream_window,
                 max_header_list_size: @max_header_list_size
@@ -212,6 +213,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
           {"an acknowledgement of SETTINGS", :settings_ack},
           {"a WINDOW_UPDATE frame", {:window_update, 0, 10}},
           {"a frame of a type that the client does not know", {:unknown, 0xFA, 0, 0, "x"}},
+          {"a PRIORITY_UPDATE frame", {:unknown, 0x10, 0, 0, <<1::32, "u=1">>}},
           {"a PRIORITY frame of a wrong size", <<0, 0, 4, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0>>}
         ] do
       test "is a connection error when the first frame is #{name}", context do
@@ -1204,6 +1206,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
           {"a PING frame", {:ping, false, "12345678"}},
           {"a SETTINGS frame", {:settings, []}},
           {"a frame of a type that the client does not know", {:unknown, 0xFA, 0, 1, ""}},
+          {"a PRIORITY_UPDATE frame", {:unknown, 0x10, 0, 0, <<1::32, "u=1">>}},
           {"a CONTINUATION frame of a different stream", {:continuation, 3, "", true}},
           {"a PRIORITY frame of a wrong size", <<0, 0, 4, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0>>},
           # The type of the frame gives the error: a different error of the
@@ -1601,6 +1604,153 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
       # The answers that waited go before the GOAWAY frame.
       assert [{:ping, true, "12345678"}, {:goaway, 0, :protocol_error, ^text}] = sent(server, 2)
       assert conn.out == []
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # The priority
+  # ---------------------------------------------------------------------------
+
+  describe "the priority (section 5.3.2, and RFC 9218)" do
+    test "the first SETTINGS frame of the client has SETTINGS_NO_RFC7540_PRIORITIES of 1",
+         context do
+      {:ok, socket, _times} = Transport.connect({127, 0, 0, 1}, context.port)
+      {:ok, server} = :gen_tcp.accept(context.listener, 1_000)
+      {:ok, _conn} = HTTP2.initiate(:http, socket, "localhost", context.port, mode: :passive)
+      assert :gen_tcp.recv(server, 24, 1_000) == {:ok, @preface}
+
+      # The bytes of the frame: the type 4, no flag, the stream 0.
+      assert {:ok, <<length::24, 4, 0, 0::32>>} = :gen_tcp.recv(server, 9, 1_000)
+      assert {:ok, payload} = :gen_tcp.recv(server, length, 1_000)
+      parameters = for <<number::16, value::32 <- payload>>, do: {number, value}
+      assert {0x9, 1} in parameters
+      assert Enum.count(parameters, fn {number, _value} -> number == 0x9 end) == 1
+    end
+
+    test "the client keeps the value of the first SETTINGS frame of the server", context do
+      {conn, server} = open(context)
+      assert HTTP2.get_server_setting(conn, :no_rfc7540_priorities) == false
+
+      assert {:ok, conn, []} = push(conn, [{:settings, [no_rfc7540_priorities: true]}])
+      assert sent(server, 1) == [:settings_ack]
+      assert HTTP2.get_server_setting(conn, :no_rfc7540_priorities) == true
+
+      # A server must not change the value: a change has no effect.
+      frames = [{:settings, [no_rfc7540_priorities: false, max_concurrent_streams: 9]}]
+      assert {:ok, conn, []} = push(conn, frames)
+      assert sent(server, 1) == [:settings_ack]
+      assert HTTP2.get_server_setting(conn, :no_rfc7540_priorities) == true
+      assert HTTP2.get_server_setting(conn, :max_concurrent_streams) == 9
+      assert HTTP2.open?(conn)
+    end
+
+    test "a value that comes after the first SETTINGS frame has no effect", context do
+      # The first frame has no value: the value is 0.
+      {conn, server} = ready(context, max_concurrent_streams: 5)
+
+      for value <- [true, false] do
+        assert {:ok, conn, []} = push(conn, [{:settings, [no_rfc7540_priorities: value]}])
+        assert sent(server, 1) == [:settings_ack]
+        assert HTTP2.get_server_setting(conn, :no_rfc7540_priorities) == false
+        assert HTTP2.open?(conn)
+      end
+    end
+
+    test "the last value of the first SETTINGS frame is the value", context do
+      {conn, server} = open(context)
+      frames = [{:settings, [no_rfc7540_priorities: false, no_rfc7540_priorities: true]}]
+      assert {:ok, conn, []} = push(conn, frames)
+      assert sent(server, 1) == [:settings_ack]
+      assert HTTP2.get_server_setting(conn, :no_rfc7540_priorities) == true
+    end
+
+    test "a value that is not 0 or 1 is a connection error", context do
+      frame = <<0, 0, 6, 4, 0, 0, 0, 0, 0, 9::16, 2::32>>
+
+      # In the first SETTINGS frame.
+      {conn, server} = open(context)
+      {_conn, []} = connection_error(conn, server, [frame], :protocol_error)
+
+      # In a subsequent frame, although its value has no effect.
+      {conn, server} = ready(context)
+      {conn, _ref, 1, _fields} = get(conn, server)
+      {_conn, []} = connection_error(conn, server, [frame], :protocol_error)
+    end
+
+    test "a request does not wait for the value of the server, and has no priority signal",
+         context do
+      {conn, server} = open(context)
+      assert {:ok, conn, _ref} = HTTP2.request(conn, "GET", "/", [{"priority", "u=1"}], nil)
+
+      # The HEADERS frame has no priority of RFC 7540. The field `priority`
+      # of the caller goes as each other field.
+      assert [{:headers, 1, block, true, true, nil, nil}] = sent(server, 1)
+      assert {"priority", "u=1"} in fields(block)
+
+      assert {:ok, conn, []} = push(conn, [{:settings, [no_rfc7540_priorities: true]}])
+      assert sent(server, 1) == [:settings_ack]
+      assert {:ok, _conn, _ref} = HTTP2.request(conn, "GET", "/", [], nil)
+      assert [{:headers, 3, block, true, true, nil, nil}] = sent(server, 1)
+      refute List.keymember?(fields(block), "priority", 0)
+    end
+
+    for {name, frame} <- [
+          {"for a stream", {:unknown, 0x10, 0, 0, <<1::32, "u=1">>}},
+          {"for a stream that is not open", {:unknown, 0x10, 0, 0, <<99::32, "u=5, i">>}},
+          {"with no payload", {:unknown, 0x10, 0, 0, ""}},
+          {"with flags", {:unknown, 0x10, 0xFF, 0, <<1::32>>}},
+          {"with a stream identifier", {:unknown, 0x10, 0, 1, <<1::32, "u=1">>}}
+        ] do
+      test "a PRIORITY_UPDATE frame #{name} is a connection error (RFC 9218, section 7.1)",
+           context do
+        {conn, server} = ready(context)
+        {conn, _ref, 1, _fields} = get(conn, server)
+
+        {_conn, []} =
+          connection_error(conn, server, [unquote(Macro.escape(frame))], :protocol_error)
+      end
+    end
+
+    test "a PRIORITY_UPDATE frame tells its cause, and keeps the events before it", context do
+      {conn, server} = ready(context)
+      {conn, ref, 1, _fields} = get(conn, server)
+      frames = [ok(1), {:ping, false, "12345678"}, {:unknown, 0x10, 0, 0, <<1::32, "u=1">>}]
+      assert {:error, conn, {:http2, {:protocol_error, text}}, events} = push(conn, frames)
+      assert text == "the server sent a PRIORITY_UPDATE frame"
+      assert events == [{:status, ref, 200}, {:headers, ref, []}]
+      assert [{:ping, true, "12345678"}, {:goaway, 0, :protocol_error, ^text}] = sent(server, 2)
+      assert conn.state == :closed
+    end
+
+    test "a PRIORITY_UPDATE frame after a GOAWAY frame is a connection error", context do
+      {conn, server} = ready(context)
+      {conn, _ref, 1, _fields} = get(conn, server)
+      assert {:ok, conn, []} = push(conn, [{:goaway, 1, :no_error, ""}])
+      frame = {:unknown, 0x10, 0, 0, <<1::32, "u=1">>}
+      {_conn, []} = connection_error(conn, server, [frame], :protocol_error)
+    end
+
+    test "a PRIORITY_UPDATE frame above the size limit is an error of the frame size",
+         context do
+      # Section 4.2: the size of the frame gives the error, before its
+      # payload comes.
+      {conn, server} = ready(context)
+
+      {_conn, []} =
+        connection_error(conn, server, [<<16_385::24, 0x10, 0, 0::32>>], :frame_size_error)
+    end
+
+    test "the frame types near PRIORITY_UPDATE have no effect", context do
+      {conn, server} = ready(context)
+
+      frames = [
+        {:unknown, 0x0F, 0, 0, <<1::32, "u=1">>},
+        {:unknown, 0x11, 0, 0, <<1::32, "u=1">>}
+      ]
+
+      assert {:ok, same, []} = push(conn, frames)
+      assert same == conn
+      sent_nothing(conn, server)
     end
   end
 

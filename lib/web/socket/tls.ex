@@ -1,0 +1,330 @@
+defmodule Web.Socket.TLS do
+  @moduledoc false
+
+  # The TLS options of each client connection of the library: `Web.connect/2`
+  # with the secure transport "on" or "starttls", and `Web.fetch/2` of an
+  # `https` URL. `options/2` gives the options of `:ssl.connect`, with one
+  # set of defaults and one set of checks of the certificate.
+  #
+  # The precedence, from the lowest:
+  #
+  #   1. the defaults: TLS 1.3 and TLS 1.2, the check of the certificate
+  #      (`verify_peer`, a chain of 4 certificates at most), secure
+  #      renegotiation, the reuse of sessions, and the server name;
+  #   2. the setting `config :web, tls_options: [...]`;
+  #   3. the options of the caller: `:tls_options`, then `:server_name`
+  #      and `:alpn`;
+  #   4. the socket is binary, raw, and passive. No option changes this.
+  #
+  # The cipher suites are the default suites of Erlang/OTP for the
+  # versions: the options have no `:ciphers`, unless the setting gives one.
+  # The default suites have only AEAD ciphers.
+  #
+  # With `verify_peer`, and when no option gives them:
+  #
+  #   * the CA certificates of the system, or of CAStore when the system
+  #     has none;
+  #   * `partial_chain/2`;
+  #   * `match_fun/2`, the check of the host name.
+  #
+  # ## The server name
+  #
+  # The server name is the option `:server_name`, or the host. It is the
+  # name of the Server Name Indication, and the reference identifier of the
+  # check of the certificate (RFC 9110, section 4.3.4, and RFC 9525):
+  #
+  #   * a DNS name goes in the handshake with no dot at its end (RFC 6066,
+  #     section 3), and must match an entry `dNSName` of the certificate;
+  #   * an IP address does not go in the handshake: RFC 6066 permits only
+  #     DNS names. It must match an entry `iPAddress` of the certificate.
+  #     `:ssl` checks the certificate against the address of the peer when
+  #     the options have no server name: see `for_peer/2`.
+
+  alias Web.Internal.Address
+
+  require Record
+
+  Record.defrecordp(
+    :certificate,
+    :Certificate,
+    Record.extract(:Certificate, from_lib: "public_key/include/OTP-PUB-KEY.hrl")
+  )
+
+  Record.defrecordp(
+    :tbs_certificate,
+    :TBSCertificate,
+    Record.extract(:TBSCertificate, from_lib: "public_key/include/OTP-PUB-KEY.hrl")
+  )
+
+  @socket_options [packet: :raw, mode: :binary, active: false]
+  @block_start "-----BEGIN CERTIFICATE-----"
+  @block_end "-----END CERTIFICATE-----"
+
+  @doc """
+  The options of `:ssl.connect` for a connection to `host`. The options of
+  the caller:
+
+    * `:server_name` - the server name, in the place of the host;
+    * `:alpn` - the protocols of the Application-Layer Protocol
+      Negotiation;
+    * `:tls_options` - options of `:ssl`. They come before the setting
+      `:tls_options`.
+  """
+  @spec options(String.t(), keyword()) :: keyword()
+  def options(host, options \\ []) do
+    [
+      server_name_indication: server_name(host),
+      versions: versions(),
+      verify: :verify_peer,
+      depth: 4,
+      secure_renegotiate: true,
+      reuse_sessions: true
+    ]
+    |> Keyword.merge(Web.Application.tls_options())
+    |> Keyword.merge(Keyword.get(options, :tls_options, []))
+    |> put_server_name(Keyword.get(options, :server_name))
+    |> put_alpn(Keyword.get(options, :alpn, []))
+    |> Keyword.merge(@socket_options)
+    |> verify_options()
+    |> version_options()
+  end
+
+  @doc """
+  The options for a connection to the address `peer`. A server name that
+  is the address of the peer goes out of the options: `:ssl` then sends no
+  Server Name Indication, and checks the certificate against the address.
+  """
+  @spec for_peer(keyword(), :inet.ip_address() | charlist() | nil) :: keyword()
+  def for_peer(options, peer) when is_tuple(peer) do
+    with name when is_list(name) <- Keyword.get(options, :server_name_indication),
+         true <- address?(name, peer),
+         {:ok, ^peer} <- :inet.parse_strict_address(name) do
+      Keyword.delete(options, :server_name_indication)
+    else
+      _other -> options
+    end
+  end
+
+  def for_peer(options, _peer), do: options
+
+  # A fast check before the parse, which is slow for a DNS name: the text
+  # of an IPv4 address starts with a digit, and the text of an IPv6
+  # address has a colon.
+  defp address?([first | _rest], {_a, _b, _c, _d}), do: first in ?0..?9
+  defp address?(name, _ipv6), do: ?: in name
+
+  # The host of a URL has brackets around an IPv6 address. A DNS name can
+  # have a dot at its end: the name in the handshake has none.
+  defp server_name(name) do
+    name
+    |> Address.hostname()
+    |> String.replace_suffix(".", "")
+    |> String.to_charlist()
+  end
+
+  defp put_server_name(options, nil), do: options
+
+  defp put_server_name(options, name),
+    do: Keyword.put(options, :server_name_indication, server_name(name))
+
+  defp put_alpn(options, []), do: options
+  defp put_alpn(options, alpn), do: Keyword.put(options, :alpn_advertised_protocols, alpn)
+
+  defp versions do
+    available = Keyword.get(:ssl.versions(), :available)
+    Enum.filter([:"tlsv1.3", :"tlsv1.2"], &(&1 in available))
+  end
+
+  defp verify_options(options) do
+    if Keyword.get(options, :verify) == :verify_peer do
+      options = put_cacerts(options)
+
+      options
+      |> Keyword.put_new_lazy(:partial_chain, fn -> partial_chain(trust(options)) end)
+      |> Keyword.put_new(:customize_hostname_check, match_fun: &__MODULE__.match_fun/2)
+    else
+      options
+    end
+  end
+
+  # The options of renegotiation and of the reuse of sessions are not for
+  # TLS 1.3.
+  defp version_options(options) do
+    if Enum.any?([:tlsv1, :"tlsv1.1", :"tlsv1.2"], &(&1 in Keyword.get(options, :versions, []))),
+      do: options,
+      else: Keyword.drop(options, [:reuse_sessions, :secure_renegotiate])
+  end
+
+  # The CA certificates of the option of the caller or of the setting,
+  # then of the system, then of CAStore when the system has none.
+  defp put_cacerts(options) do
+    if Keyword.has_key?(options, :cacertfile) or Keyword.has_key?(options, :cacerts) do
+      options
+    else
+      try do
+        Keyword.put(options, :cacerts, :public_key.cacerts_get())
+      rescue
+        # Only an operating system with no trust store comes here.
+        # coveralls-ignore-next-line
+        _error -> Keyword.put(options, :cacertfile, CAStore.file_path())
+      end
+    end
+  end
+
+  # The trusted CA certificates: the option `:cacerts` (DER, or the
+  # entries of `:public_key.cacerts_get/0`), or the file of `:cacertfile`.
+  # The function of the option keeps only the DER of each certificate:
+  # `:ssl` copies the function to the process of the connection.
+  defp trust(options) do
+    case Keyword.fetch(options, :cacerts) do
+      {:ok, cacerts} ->
+        {:cacerts,
+         Enum.map(cacerts, fn
+           {:cert, der, _otp} -> der
+           der -> der
+         end)}
+
+      :error ->
+        {:file, Keyword.fetch!(options, :cacertfile)}
+    end
+  end
+
+  defp partial_chain(trust), do: &partial_chain(trust, &1)
+
+  @doc false
+  # The function of the option `:partial_chain`. A chain that does not
+  # end at a trusted CA can start at a certificate that has the public key
+  # of a trusted CA: for example, a root CA that another root CA signed.
+  # The expired certificates at the start of the chain do not count.
+  #
+  # `:ssl` calls the function for each handshake. The usual chain starts
+  # at a trusted certificate: the comparison of the bytes finds it. Only
+  # a chain that does not start there decodes the trusted certificates.
+  @spec partial_chain({:cacerts, [binary()]} | {:file, Path.t()}, [binary()]) ::
+          {:trusted_ca, binary()} | :unknown_ca
+  def partial_chain(trust, chain) do
+    now = :calendar.universal_time()
+
+    case Enum.drop_while(chain, &(not valid_at?(decode(&1), now))) do
+      [first | _rest] = chain ->
+        if trusted?(trust, first), do: {:trusted_ca, first}, else: trusted_key(trust, chain)
+
+      [] ->
+        :unknown_ca
+    end
+  end
+
+  defp trusted?({:cacerts, cacerts}, der), do: der in cacerts
+
+  # The read is raw: it does not wait for the file server.
+  defp trusted?({:file, path}, der) do
+    text = Base.encode64(der)
+    {:ok, data} = :file.read_file(path, [:raw])
+    data |> :binary.split(@block_start, [:global]) |> tl() |> Enum.any?(&block?(&1, text))
+  end
+
+  # The lines of a block of a PEM file are the text of the certificate,
+  # and then the block ends.
+  defp block?(@block_end <> _rest, text), do: text == ""
+
+  defp block?(block, text) do
+    with [line, rest] <- :binary.split(block, "\n"),
+         line = String.trim_trailing(line, "\r"),
+         true <- String.starts_with?(text, line) do
+      size = byte_size(line)
+      block?(rest, binary_part(text, size, byte_size(text) - size))
+    else
+      _other -> false
+    end
+  end
+
+  defp trusted_key(trust, chain) do
+    keys = trust |> trusted_certificates() |> Enum.map(&public_key_info/1)
+
+    Enum.find_value(chain, :unknown_ca, fn der ->
+      if public_key_info(decode(der)) in keys, do: {:trusted_ca, der}
+    end)
+  end
+
+  defp trusted_certificates({:cacerts, cacerts}), do: Enum.map(cacerts, &decode/1)
+
+  defp trusted_certificates({:file, path}) do
+    for {:Certificate, _der, :not_encrypted} = entry <- :public_key.pem_decode(File.read!(path)),
+        do: :public_key.pem_entry_decode(entry)
+  end
+
+  defp decode(der), do: :public_key.pkix_decode_cert(der, :plain)
+
+  defp public_key_info(cert),
+    do: cert |> certificate(:tbsCertificate) |> tbs_certificate(:subjectPublicKeyInfo)
+
+  defp valid_at?(cert, now) do
+    {:Validity, not_before, not_after} =
+      cert |> certificate(:tbsCertificate) |> tbs_certificate(:validity)
+
+    time(not_before) <= now and now <= time(not_after)
+  end
+
+  # A UTCTime has two digits for the year: 50 to 99 are 1950 to 1999, and
+  # 00 to 49 are 2000 to 2049 (RFC 5280, section 4.1.2.5.1).
+  defp time({:utcTime, [y1, y2 | rest]}) do
+    year = (y1 - ?0) * 10 + (y2 - ?0)
+    time(if(year >= 50, do: 1900, else: 2000) + year, rest)
+  end
+
+  defp time({:generalTime, [y1, y2, y3, y4 | rest]}),
+    do: time(List.to_integer([y1, y2, y3, y4]), rest)
+
+  defp time(year, [mo1, mo2, d1, d2, h1, h2, mi1, mi2, s1, s2, ?Z]) do
+    date = {year, List.to_integer([mo1, mo2]), List.to_integer([d1, d2])}
+    {date, {List.to_integer([h1, h2]), List.to_integer([mi1, mi2]), List.to_integer([s1, s2])}}
+  end
+
+  @doc false
+  # The function of the option `:customize_hostname_check`: the comparison
+  # of a reference identifier with a presented identifier of the
+  # certificate, for `:public_key.pkix_verify_hostname/3`.
+  #
+  #   * A DNS name matches only an entry `dNSName`: see `name_match?/2`.
+  #   * An IP address matches only an entry `iPAddress` with the same
+  #     bytes (RFC 9525, section 6.4): `:public_key` compares them.
+  #
+  # `:ssl` gives the reference identifier `{:ip, address}` for a server
+  # name that is an IP address, and `{:dns_id, name}` for each other name.
+  @spec match_fun(term(), term()) :: boolean() | :default
+  def match_fun({:dns_id, reference}, {:dNSName, presented}),
+    do: name_match?(reference, presented)
+
+  def match_fun({:ip, _address}, {:iPAddress, _bytes}), do: :default
+  def match_fun(_reference, _presented), do: false
+
+  @doc false
+  # The comparison of a DNS name with an entry `dNSName` (RFC 9525,
+  # section 6.3):
+  #
+  #   * the labels are compared with no case of the ASCII letters;
+  #   * the wildcard character `*` is permitted only as the complete
+  #     first label, and one time. Each other entry with `*` is not valid;
+  #   * a wildcard matches one label, which is not empty.
+  @spec name_match?(charlist(), charlist()) :: boolean()
+  def name_match?(reference, presented) do
+    reference = lower(reference)
+
+    case lower(presented) do
+      [?*, ?., _char | _rest] = [_star, _dot | parent] ->
+        ?* not in parent and one_label?(reference, parent)
+
+      presented ->
+        ?* not in presented and reference == presented
+    end
+  end
+
+  defp one_label?(reference, parent) do
+    case Enum.split_while(reference, &(&1 != ?.)) do
+      {[_char | _rest], [?. | ^parent]} -> true
+      _other -> false
+    end
+  end
+
+  defp lower(name), do: Enum.map(name, &if(&1 in ?A..?Z, do: &1 + 32, else: &1))
+end

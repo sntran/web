@@ -38,9 +38,9 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # (see `Web.Internal.ResourceTiming`), and `timing/0` gives them:
   #
   #   * a new connection has its connection timing info in the private
-  #     data of the connection (`Web.Dispatcher.HTTP.Conn.put_private/3`):
-  #     the look-up of the name, the connect, and the ALPN protocol. It
-  #     stays with the connection in the pool. See `open_connection/4`.
+  #     data of the connection: the look-up of the name, the connect, and
+  #     the ALPN protocol. It stays with the connection in the pool. See
+  #     `Web.Dispatcher.HTTP.Conn.connect/4`.
   #   * the final network-request start time is the time before the request
   #     goes to the HTTP client.
   #   * the final network-response start time of a response is the time of
@@ -59,6 +59,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   alias Web.Internal.Bytes
   alias Web.Internal.ContentDecoder
   alias Web.Internal.ResourceTiming
+  alias Web.Socket.Transport
 
   @state {__MODULE__, :state}
   @events {__MODULE__, :events}
@@ -74,9 +75,6 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   @times {__MODULE__, :times}
   @received {__MODULE__, :received}
   @encoded {__MODULE__, :encoded}
-  # The key of the connection timing info in the private data of a
-  # connection of the HTTP client.
-  @timing :web_connection_timing
   # The bytes of the body that the process gave and that did not leave its
   # buffer. The content decoder gives its pieces to a function with no
   # other argument, thus the count is not in the state.
@@ -190,7 +188,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   @doc "The connection timing info of a connection of the HTTP client."
   @spec connection_timing(Conn.t()) :: ResourceTiming.connection() | nil
-  def connection_timing(conn), do: Conn.get_private(conn, @timing)
+  def connection_timing(conn), do: Conn.timing(conn)
 
   @doc "The next event of the response, or `:none` when no event is ready."
   @spec next() :: {:ok, term()} | :none
@@ -292,134 +290,31 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   def event(_response), do: nil
 
   @doc false
-  # The options of a new connection: the connect timeout, and for TLS the
-  # setting `:tls_options`.
+  # The options of a new connection, with the connect timeout. The TLS
+  # options come from the setting `:tls_options`: see `Web.Socket.TLS`.
   @spec connect_options(:http | :https, [:http1 | :http2]) :: keyword()
-  def connect_options(scheme, protocols) do
-    tls = if scheme == :https, do: Web.Application.tls_options(), else: []
-
+  def connect_options(_scheme, protocols) do
     # The URL parser makes the request target, as in a browser: the HTTP
     # client does not check it again. For example, a path can have `|`.
     [
       mode: :passive,
       protocols: protocols,
       skip_target_validation: true,
-      transport_opts: [timeout: Web.Application.connect_timeout()] ++ tls
+      transport_opts: [timeout: Web.Application.connect_timeout()]
     ]
   end
 
   @doc false
-  # Opens a connection of the HTTP client, and records its connection
-  # timing info (the steps "obtain a connection" and "create a connection"
-  # of the Fetch Standard) in its private data. An IP address goes as a
-  # tuple: see `Web.Internal.Address`.
-  #
-  # The process looks up a name itself, then the HTTP client connects to
-  # each address in sequence, as `:gen_tcp.connect/4` does with a name: the
-  # same addresses (the family of `:gen_tcp`, see `lookup?/1`), and the
-  # same errors. The connect timeout is for the look-up and the connects,
-  # as in `:gen_tcp`. The option `:hostname` keeps the header `Host`, the
-  # server name of TLS, and the check of the certificate.
-  #
-  # The HTTP client connects and does the TLS handshake in one call (see
-  # `Web.Dispatcher.HTTP.Transport`): the secure connection start time is
-  # the connection start time.
+  # Opens a connection of the HTTP client to the host of a URL: see
+  # `Web.Dispatcher.HTTP.Conn.connect/4`. `Web.Socket.Transport` looks up
+  # the name, connects to each address in sequence, and does the TLS
+  # handshake, in the connect timeout. The option `:hostname` gives the
+  # header `Host`, the server name of TLS, and the check of the
+  # certificate: the host with no brackets of an IPv6 address.
   @spec open_connection(:http | :https, String.t(), :inet.port_number(), keyword()) ::
           {:ok, Conn.t()} | {:error, term()}
   def open_connection(scheme, host, port, options) do
-    options = Address.mint_options(host, options)
-
-    # An IP address has no look-up. With no look-up of the process, the
-    # times of the look-up are the connection start time.
-    case Address.ip(host) do
-      {:ok, address} ->
-        connect_each([address], scheme, port, options, :infinity, nil)
-
-      :error ->
-        if lookup?(options),
-          do: lookup_connect(scheme, host, port, options),
-          else: connect_each([host], scheme, port, options, :infinity, nil)
-    end
-  end
-
-  # The look-up of the process gives the addresses of `:gen_tcp` when the
-  # system and the options select the defaults: the back end `inet` of
-  # `:gen_tcp`, and the module `inet_tcp` (IPv4 addresses). An option of
-  # the family, of the module, or of the local address can change them:
-  # then the HTTP client looks up the name itself.
-  defp lookup?(options) do
-    transport = Keyword.get(options, :transport_opts, [])
-
-    # The HTTP client takes the transport options as a keyword list: the
-    # atoms `:inet6` and `:local` are not possible.
-    Application.get_env(:kernel, :inet_backend, :inet) == :inet and
-      Keyword.get(:inet.get_rc(), :tcp, :inet_tcp) == :inet_tcp and
-      not Enum.any?(transport, fn {key, _value} ->
-        key in [:tcp_module, :ip, :ifaddr, :inet_backend]
-      end)
-  end
-
-  defp lookup_connect(scheme, host, port, options) do
-    timeout = Keyword.get(Keyword.get(options, :transport_opts, []), :timeout, :infinity)
-    deadline = if timeout == :infinity, do: :infinity, else: now() + timeout
-    lookup_start = ResourceTiming.now()
-
-    case :inet.getaddrs(String.to_charlist(host), :inet, timeout) do
-      {:ok, addresses} ->
-        times = {lookup_start, ResourceTiming.now()}
-        connect_each(addresses, scheme, port, options, deadline, times)
-
-      # `:gen_tcp.connect/4` exits for a name that is not valid.
-      {:error, :einval} ->
-        exit(:badarg)
-
-      {:error, reason} ->
-        {:error, %Mint.TransportError{reason: reason}}
-    end
-  end
-
-  # The connects to the addresses, in sequence. A connect that fails with
-  # an error of the system goes to the next address, as `:gen_tcp` does;
-  # the time limit, and a failure of the TLS handshake (`:closed` or a
-  # tuple) stop. The connection start time is the time of the last try.
-  defp connect_each([address | rest], scheme, port, options, deadline, lookup) do
-    connect_start = ResourceTiming.now()
-    options = put_timeout(options, deadline)
-
-    case Conn.connect(scheme, address, port, options) do
-      {:ok, conn} ->
-        connect_end = ResourceTiming.now()
-        {lookup_start, lookup_end} = lookup || {connect_start, connect_start}
-        secure_start = if scheme == :https, do: connect_start, else: 0.0
-        alpn = ResourceTiming.alpn(scheme, Conn.protocol(conn))
-
-        timing =
-          ResourceTiming.connection(
-            lookup_start,
-            lookup_end,
-            connect_start,
-            connect_end,
-            secure_start,
-            alpn
-          )
-
-        {:ok, Conn.put_private(conn, @timing, timing)}
-
-      {:error, %Mint.TransportError{reason: reason}}
-      when rest != [] and is_atom(reason) and reason not in [:timeout, :closed] ->
-        connect_each(rest, scheme, port, options, deadline, lookup)
-
-      {:error, reason} ->
-        {:error, reason}
-    end
-  end
-
-  defp put_timeout(options, :infinity), do: options
-
-  defp put_timeout(options, deadline) do
-    transport = Keyword.get(options, :transport_opts, [])
-    timeout = max(deadline - now(), 0)
-    Keyword.put(options, :transport_opts, Keyword.put(transport, :timeout, timeout))
+    Conn.connect(scheme, host, port, Keyword.put(options, :hostname, Address.hostname(host)))
   end
 
   @doc false
@@ -827,7 +722,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     armed = %{state | armed?: true, paused?: false}
     put(armed)
 
-    case setopts(Conn.get_socket(state.conn), active: :once) do
+    case Transport.setopts(Conn.get_socket(state.conn), active: :once) do
       :ok ->
         armed
 
@@ -837,9 +732,6 @@ defmodule Web.Dispatcher.HTTP.Exchange do
         Process.get(@state)
     end
   end
-
-  defp setopts(socket, options) when is_port(socket), do: :inet.setopts(socket, options)
-  defp setopts(socket, options), do: :ssl.setopts(socket, options)
 
   # ---------------------------------------------------------------------------
   # A shared connection of HTTP/2

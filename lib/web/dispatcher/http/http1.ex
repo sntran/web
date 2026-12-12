@@ -2,7 +2,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
   @moduledoc false
 
   # A connection of HTTP/1.1 (RFC 9112) of the HTTP client, on a socket of
-  # `:gen_tcp` or `:ssl` that `Web.Dispatcher.HTTP.Transport` opened. The
+  # `:gen_tcp` or `:ssl` that `Web.Socket.Transport` opened. The
   # functions are the functions of `Mint.HTTP` that the HTTP client uses,
   # with the same results and the same errors: see
   # `Web.Dispatcher.HTTP.Conn`.
@@ -19,6 +19,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
   alias Web.Dispatcher.HTTP
   alias Web.Dispatcher.HTTP.HTTP1.Request
   alias Web.Dispatcher.HTTP.HTTP1.Response
+  alias Web.Socket.Transport
 
   @pattern {__MODULE__, :pattern}
 
@@ -51,14 +52,14 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
 
     # The buffer of the socket is as large as its buffers of the system, as
     # in Mint: a read then takes the data of the system in one call.
-    with {:ok, sizes} <- getopts(transport, socket, [:sndbuf, :recbuf, :buffer]),
-         :ok <- setopts(transport, socket, buffer: sizes |> Keyword.values() |> Enum.max()),
-         :ok <- if(mode == :active, do: setopts(transport, socket, active: :once), else: :ok) do
+    with {:ok, sizes} <- Transport.getopts(socket, [:sndbuf, :recbuf, :buffer]),
+         :ok <- Transport.setopts(socket, buffer: sizes |> Keyword.values() |> Enum.max()),
+         :ok <- if(mode == :active, do: Transport.setopts(socket, active: :once), else: :ok) do
       conn = %__MODULE__{socket: socket, transport: transport, host: host(scheme, hostname, port)}
       {:ok, %{conn | mode: mode}}
     else
       {:error, reason} ->
-        transport.close(socket)
+        Transport.close(socket)
         {:error, %Mint.TransportError{reason: reason}}
     end
   end
@@ -95,7 +96,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
   end
 
   defp send_request(conn, bytes, method, stream?, framing) do
-    case conn.transport.send(conn.socket, bytes) do
+    case Transport.send(conn.socket, bytes) do
       :ok ->
         ref = make_ref()
         streaming = if stream?, do: {ref, framing}
@@ -114,7 +115,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
     do: {:error, conn, error(:closed)}
 
   def stream_request_body(%__MODULE__{streaming: {ref, framing}} = conn, ref, data) do
-    case conn.transport.send(conn.socket, Request.chunk(framing, data)) do
+    case Transport.send(conn.socket, Request.chunk(framing, data)) do
       :ok when data == :eof -> {:ok, %{conn | streaming: nil}}
       :ok -> {:ok, conn}
       {:error, reason} -> {:error, shut(conn), transport_error(reason)}
@@ -133,7 +134,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
       when tag in [:tcp, :ssl] do
     case receive_data(conn, data) do
       {:ok, %{mode: :active, state: :open} = conn, events} ->
-        case setopts(conn.transport, socket, active: :once) do
+        case Transport.setopts(socket, active: :once) do
           :ok -> {:ok, conn, events}
           {:error, reason} -> {:error, shut(conn), transport_error(reason), events}
         end
@@ -208,47 +209,19 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
   defp shut(%{state: :closed} = conn), do: conn
 
   defp shut(conn) do
-    conn.transport.close(conn.socket)
+    Transport.close(conn.socket)
     %{conn | state: :closed}
   end
 
   @doc """
-  Gives the socket to another process. A TLS socket gives its messages in
-  the mailbox to the process also, as in Mint: `:ssl` does not move them.
+  Gives the socket to another process, with its messages in the mailbox:
+  see `Web.Socket.Transport.controlling_process/2`.
   """
   @spec controlling_process(t(), pid()) :: {:ok, t()} | {:error, Mint.TransportError.t()}
-  def controlling_process(%__MODULE__{transport: :gen_tcp} = conn, pid) do
-    case :gen_tcp.controlling_process(conn.socket, pid) do
+  def controlling_process(%__MODULE__{} = conn, pid) do
+    case Transport.controlling_process(conn.socket, pid) do
       :ok -> {:ok, conn}
       {:error, reason} -> {:error, transport_error(reason)}
-    end
-  end
-
-  def controlling_process(%__MODULE__{socket: socket} = conn, pid) do
-    with {:ok, [active: active]} <- :ssl.getopts(socket, [:active]),
-         :ok <- :ssl.setopts(socket, active: false),
-         :ok <- forward(socket, pid),
-         :ok <- :ssl.controlling_process(socket, pid),
-         :ok <- if(active == :once, do: :ssl.setopts(socket, active: :once), else: :ok) do
-      {:ok, conn}
-    else
-      {:error, reason} -> {:error, transport_error(reason)}
-    end
-  end
-
-  defp forward(socket, pid) do
-    receive do
-      {:ssl, ^socket, _data} = message ->
-        send(pid, message)
-        forward(socket, pid)
-
-      {:ssl_error, ^socket, reason} ->
-        {:error, reason}
-
-      {:ssl_closed, ^socket} ->
-        {:error, :closed}
-    after
-      0 -> :ok
     end
   end
 
@@ -260,7 +233,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
   def set_mode(%__MODULE__{} = conn, mode) do
     active = if mode == :active, do: :once, else: false
 
-    case setopts(conn.transport, conn.socket, active: active) do
+    case Transport.setopts(conn.socket, active: active) do
       :ok -> {:ok, %{conn | mode: mode}}
       {:error, reason} -> {:error, transport_error(reason)}
     end
@@ -341,10 +314,4 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
 
   defp error(reason), do: %Mint.HTTPError{module: __MODULE__, reason: reason}
   defp transport_error(reason), do: %Mint.TransportError{reason: reason}
-
-  defp getopts(:gen_tcp, socket, options), do: :inet.getopts(socket, options)
-  defp getopts(:ssl, socket, options), do: :ssl.getopts(socket, options)
-
-  defp setopts(:gen_tcp, socket, options), do: :inet.setopts(socket, options)
-  defp setopts(:ssl, socket, options), do: :ssl.setopts(socket, options)
 end

@@ -72,9 +72,12 @@ defmodule Web.Socket do
       until `close/2`. The default is `false`. Erlang/OTP closes a TLS
       connection when the peer closes it, thus the option has an effect
       only for a TCP connection;
-    * `:sni` - the Server Name Indication of the TLS handshake. The default
-      is the host name of the address. The socket verifies the certificate
-      of the server with this name;
+    * `:sni` - the server name of the TLS handshake (the Server Name
+      Indication). The default is the host name of the address. The socket
+      verifies the certificate of the server with this name. An IP address
+      is not a server name: for a host that is an IP address, the
+      handshake has no server name, and the certificate must have the
+      address in an entry `iPAddress`;
     * `:alpn` - the list of the protocols of the Application-Layer Protocol
       Negotiation. The `SocketInfo` of `opened` has the protocol that the
       server selected in `:alpn`, or `nil`.
@@ -87,8 +90,14 @@ defmodule Web.Socket do
     * `config :web, tls_options: [...]` - options of the Erlang application
       `:ssl` for each TLS connection. The socket verifies the certificate of
       the server and its host name, unless the options have
-      `verify: :verify_none`;
-    * `config :web, connect_timeout: ms` - the time to open the connection.
+      `verify: :verify_none`. The options `:sni` and `:alpn` come before
+      the setting;
+    * `config :web, connect_timeout: ms` - the time to open the connection:
+      the look-up of the name, the connects, and the TLS handshake of
+      `secure_transport: "on"`.
+
+  The socket connects to each IPv4 address of a name in sequence, and then
+  to each IPv6 address, until one address accepts the connection.
 
   ## Lifetime
 
@@ -107,13 +116,12 @@ defmodule Web.Socket do
   alias Web.Internal.MessageTarget
   alias Web.Promise
   alias Web.ReadableStream
+  alias Web.Socket.Transport
   alias Web.TypeError
   alias Web.WritableStream
 
   defstruct [:address, :token, :flags, :opened, :closed, :readable, :writable]
 
-  # The time for the TLS handshake of `start_tls/1`.
-  @handshake_timeout 5_000
   @readable_hwm 65_536
 
   @secure_transports ["off", "on", "starttls"]
@@ -135,7 +143,8 @@ defmodule Web.Socket do
   #
   #   * `:ssl_options` - options of `:ssl`. They come before the setting
   #     `:tls_options`;
-  #   * `:tcp_options` - options of `:gen_tcp`;
+  #   * `:tcp_options` - options of `:gen_tcp`, for a connection that
+  #     starts with no TLS;
   #   * `:connect_timeout` - the time to open the connection, in
   #     milliseconds. The default is the setting `:connect_timeout`;
   #   * `:readable_high_water_mark` - the bytes that the readable side
@@ -143,7 +152,8 @@ defmodule Web.Socket do
   #   * `:writable_high_water_mark` - the chunks that the writable side
   #     keeps;
   #   * `:connect_fun` and `:ssl_connect_fun` - a function in the place of
-  #     the connect function of Erlang/OTP.
+  #     the connect function of Erlang/OTP: see
+  #     `Web.Socket.Transport.connect/3`.
   @spec start_socket(pid(), String.t() | map() | keyword(), map() | keyword()) :: t()
   def start_socket(holder_pid, address, options \\ %{}) when is_pid(holder_pid) do
     {host, port} = normalize_address!(address)
@@ -392,7 +402,6 @@ defmodule Web.Socket do
       holder_pid: holder_pid,
       holder_monitor: Process.monitor(holder_pid),
       host: host,
-      endpoint: Address.endpoint(host),
       port: port,
       options: options,
       secure_transport: options.secure_transport,
@@ -553,7 +562,7 @@ defmodule Web.Socket do
   # connection is open.
   defp listen(%{pull: {_ref, _stream}, active: false, reading?: true, socket: socket} = state)
        when socket != nil do
-    _ = transport_set_active_safe(state.transport, socket, :once)
+    _ = set_active(socket, :once)
     %{state | active: :once}
   end
 
@@ -579,7 +588,7 @@ defmodule Web.Socket do
         send(server, {__MODULE__, :connected, ref, result})
       end)
 
-    if give, do: :gen_tcp.controlling_process(give, pid)
+    if give, do: Transport.controlling_process(give, pid)
     send(pid, {ref, :go})
     %{state | connecting: {ref, pid, kind}}
   end
@@ -592,9 +601,10 @@ defmodule Web.Socket do
     kind, reason -> {:error, Exception.normalize(kind, reason, __STACKTRACE__)}
   end
 
-  # A socket of a test can be a term that is not a socket of Erlang/OTP.
-  defp hand_over({:ok, socket, transport}, server) do
-    transport_controlling_process(transport, socket, server)
+  # The socket is passive from its connect. A socket of a test can be a
+  # term that is not a socket of Erlang/OTP.
+  defp hand_over({:ok, socket, _transport}, server) do
+    Transport.controlling_process(socket, server, :passive)
   rescue
     _not_a_socket -> :ok
   end
@@ -658,7 +668,7 @@ defmodule Web.Socket do
   end
 
   defp stop_reading(%{active: :once, socket: socket} = state) when socket != nil do
-    _ = transport_set_active_safe(state.transport, socket, false)
+    _ = set_active(socket, false)
     %{state | active: false, reading?: false, pull: nil}
   end
 
@@ -667,7 +677,7 @@ defmodule Web.Socket do
   # The server handles this step only with a connection: a request of the
   # sink waits for the connect. A second shutdown has no effect.
   defp shut_write(state) do
-    _ = transport_shutdown_safe(state.transport, state.socket, :write)
+    _ = shutdown_write(state.socket)
     %{state | writing?: false}
   end
 
@@ -713,7 +723,7 @@ defmodule Web.Socket do
   defp close_transport(%{socket: nil} = state), do: state
 
   defp close_transport(state) do
-    _ = transport_close_safe(state.transport, state.socket)
+    _ = close_socket(state.socket)
     %{state | socket: nil, active: false}
   end
 
@@ -749,7 +759,7 @@ defmodule Web.Socket do
   # reply.
   defp upgrade_generation(state) do
     :atomics.put(state.flags, 1, 1)
-    _ = transport_set_active_safe(:tcp, state.socket, false)
+    _ = set_active(state.socket, false)
 
     # The first stream gets the end of its pull, if it has one: it then
     # closes.
@@ -780,42 +790,51 @@ defmodule Web.Socket do
     |> Map.merge(init_promises(promises))
   end
 
+  # The connect of `Web.Socket.Transport`: the look-up of the name, the
+  # connects to its addresses, and for the secure transport "on" the TLS
+  # handshake, in the time of the setting `:connect_timeout`.
   defp connect_transport(state) do
-    timeout = Map.get_lazy(state.options, :connect_timeout, &Web.Application.connect_timeout/0)
-    transport_connect(transport_mode(state.secure_transport), state, timeout)
+    options = connect_options(state.secure_transport, state.options)
+
+    with {:ok, socket, _times} <- Transport.connect(state.host, state.port, options) do
+      {:ok, socket, transport_mode(state.secure_transport)}
+    end
   end
 
   defp transport_mode("on"), do: :ssl
   defp transport_mode(_off_or_starttls), do: :tcp
 
-  # The options `:connect_fun` and `:ssl_connect_fun` are for the tests of
-  # this library: a test gives a function in the place of the connect
-  # function of Erlang/OTP.
-  defp transport_connect(:tcp, state, timeout) do
-    connect_fun = Map.get(state.options, :connect_fun, &:gen_tcp.connect/4)
-    options = tcp_connect_options(state.options)
+  defp connect_options("on", options),
+    do: [tls: true] ++ tls_options(options, options.ssl_options) ++ test_options(options)
 
-    case connect_fun.(state.endpoint, state.port, options, timeout) do
-      {:ok, socket} -> {:ok, socket, :tcp}
-      {:error, reason} -> {:error, reason}
-    end
+  defp connect_options(_off_or_starttls, options) do
+    tcp_options = tcp_socket_options(options) ++ options.tcp_options
+    [tcp_options: tcp_options] ++ test_options(options)
   end
 
-  defp transport_connect(:ssl, state, timeout) do
-    connect_fun = Map.get(state.options, :ssl_connect_fun, &:ssl.connect/4)
+  # The options `:connect_timeout`, `:connect_fun`, and `:ssl_connect_fun`
+  # are for the tests of this library.
+  defp test_options(options) do
+    timeout =
+      case options do
+        %{connect_timeout: timeout} -> [timeout: timeout]
+        _options -> []
+      end
 
-    options = tls_connect_options(state.options.ssl_options, state)
-
-    case connect_fun.(state.endpoint, state.port, options, timeout) do
-      {:ok, socket} -> {:ok, socket, :ssl}
-      {:error, reason} -> {:error, reason}
-    end
+    timeout ++ (options |> Map.take([:connect_fun, :ssl_connect_fun]) |> Map.to_list())
   end
 
+  # The option `sni` is the name of the handshake and of the verification,
+  # and the option `alpn` gives the protocols. `ssl_options` are options of
+  # `:ssl` of a test.
+  defp tls_options(options, ssl_options),
+    do: [server_name: options.sni, alpn: options.alpn, tls_options: ssl_options]
+
+  # The TLS handshake of `start_tls/1`, in 5 seconds.
   defp upgrade_transport(tcp_socket, options, state) do
-    case :ssl.connect(tcp_socket, tls_connect_options(options, state), @handshake_timeout) do
-      {:ok, ssl_socket} -> {:ok, ssl_socket, :ssl}
-      {:error, reason} -> {:error, reason}
+    with {:ok, ssl_socket} <-
+           Transport.upgrade(tcp_socket, state.host, tls_options(state.options, options)) do
+      {:ok, ssl_socket, :ssl}
     end
   end
 
@@ -851,43 +870,20 @@ defmodule Web.Socket do
   defp socket_info(state) do
     %{
       remote_address: Address.format(state.host, state.port),
-      local_address: local_address(state.transport, state.socket),
-      alpn: negotiated_protocol(state.transport, state.socket)
+      local_address: local_address(state.socket),
+      alpn: Transport.alpn(state.socket)
     }
   end
 
   # The members of `SocketInfo` that the socket cannot get are `nil`, as
   # `null`.
-  defp local_address(transport, socket) do
-    case transport_sockname(transport, socket) do
-      {:ok, {ip, port}} -> Address.format(to_string(:inet.ntoa(ip)), port)
+  defp local_address(socket) do
+    case Transport.sockname(socket) do
+      {:ok, {address, port}} -> Address.format(address, port)
       _other -> nil
     end
   rescue
     _not_a_socket -> nil
-  end
-
-  defp transport_sockname(:tcp, socket), do: :inet.sockname(socket)
-  defp transport_sockname(:ssl, socket), do: :ssl.sockname(socket)
-
-  defp negotiated_protocol(:ssl, socket) do
-    case :ssl.negotiated_protocol(socket) do
-      {:ok, protocol} -> protocol
-      {:error, _not_negotiated} -> nil
-    end
-  rescue
-    _not_a_socket -> nil
-  end
-
-  defp negotiated_protocol(:tcp, _socket), do: nil
-
-  # A message of the socket has 64 KiB at most. The default buffer of
-  # `:gen_tcp` gives messages of approximately 9 KiB, and each message costs
-  # messages between the server and the stream: a read of 64 MiB gave
-  # 426 MiB/s with the default, and 1466 MiB/s with this buffer.
-  defp tcp_connect_options(options) do
-    [:binary, packet: :raw, active: false, buffer: 65_536] ++
-      tcp_socket_options(options) ++ options.tcp_options
   end
 
   # A socket that stays half open writes after the peer closed: the port
@@ -895,93 +891,23 @@ defmodule Web.Socket do
   defp tcp_socket_options(%{allow_half_open: true}), do: [exit_on_close: false]
   defp tcp_socket_options(_options), do: []
 
-  # The options of a TLS connection. The socket verifies the certificate of
-  # the server and its host name, unless the caller gives the option
-  # `verify: :verify_none`. The options of the caller come before the
-  # setting `:tls_options` of the application. The option `sni` is the
-  # name of the handshake and of the verification, and the option `alpn`
-  # gives the protocols.
-  defp tls_connect_options(options, state) do
-    Web.Application.tls_options()
-    |> Keyword.merge(options)
-    |> Keyword.put_new(:active, false)
-    |> Keyword.put_new(:mode, :binary)
-    |> Keyword.put_new(:packet, :raw)
-    |> Keyword.put_new(:verify, :verify_peer)
-    |> Keyword.put_new(:server_name_indication, String.to_charlist(server_name(state)))
-    |> put_alpn(state.options.alpn)
-    |> add_trust_options()
-  end
-
-  defp server_name(%{options: %{sni: sni}}) when is_binary(sni), do: sni
-  defp server_name(state), do: Address.hostname(state.host)
-
-  defp put_alpn(options, []), do: options
-  defp put_alpn(options, alpn), do: Keyword.put_new(options, :alpn_advertised_protocols, alpn)
-
-  defp add_trust_options(options) do
-    if options[:verify] == :verify_peer do
-      options
-      |> add_trust_store()
-      |> Keyword.put_new(:depth, 4)
-      |> Keyword.put_new(:customize_hostname_check,
-        match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
-      )
-    else
-      options
-    end
-  end
-
-  # The trust store: the option of the caller or of the application, then
-  # the store of the operating system, then the store of the package
-  # `castore`.
-  defp add_trust_store(options) do
-    if Keyword.has_key?(options, :cacertfile) or Keyword.has_key?(options, :cacerts) do
-      options
-    else
-      try do
-        Keyword.put(options, :cacerts, :public_key.cacerts_get())
-      rescue
-        # Only an operating system with no trust store comes here.
-        # coveralls-ignore-next-line
-        _error -> Keyword.put(options, :cacertfile, CAStore.file_path())
-      end
-    end
-  end
-
-  defp transport_send(:tcp, socket, payload), do: :gen_tcp.send(socket, payload)
-  defp transport_send(:ssl, socket, payload), do: :ssl.send(socket, payload)
-
-  defp transport_set_active(:tcp, socket, value), do: :inet.setopts(socket, active: value)
-  defp transport_set_active(:ssl, socket, value), do: :ssl.setopts(socket, active: value)
-
-  defp transport_set_active_safe(transport, socket, value) do
-    transport_set_active(transport, socket, value)
+  # A socket of a test can be a term that is not a socket of Erlang/OTP.
+  defp set_active(socket, value) do
+    Transport.setopts(socket, active: value)
   rescue
-    _error -> {:error, :bad_socket}
+    _not_a_socket -> {:error, :bad_socket}
   end
 
-  defp transport_shutdown(:tcp, socket, how), do: :gen_tcp.shutdown(socket, how)
-  defp transport_shutdown(:ssl, socket, how), do: :ssl.shutdown(socket, how)
-
-  defp transport_shutdown_safe(transport, socket, how) do
-    transport_shutdown(transport, socket, how)
+  defp shutdown_write(socket) do
+    Transport.shutdown(socket, :write)
   rescue
-    _error -> {:error, :bad_socket}
+    _not_a_socket -> {:error, :bad_socket}
   end
 
-  defp transport_controlling_process(:tcp, socket, pid),
-    do: :gen_tcp.controlling_process(socket, pid)
-
-  defp transport_controlling_process(:ssl, socket, pid), do: :ssl.controlling_process(socket, pid)
-
-  defp transport_close(:tcp, socket), do: :gen_tcp.close(socket)
-  defp transport_close(:ssl, socket), do: :ssl.close(socket)
-
-  defp transport_close_safe(transport, socket) do
-    transport_close(transport, socket)
+  defp close_socket(socket) do
+    Transport.close(socket)
   rescue
-    _error -> :ok
+    _not_a_socket -> :ok
   end
 
   defp public_socket(state) do
@@ -1014,8 +940,8 @@ defmodule Web.Socket do
   # data from the peer.
   defp sink_write(handle, chunk, closed) do
     with {:ok, payload} <- normalize_payload(chunk),
-         {:ok, transport, socket} <- transport_of(handle, closed),
-         :ok <- transport_send(transport, socket, payload) do
+         {:ok, _transport, socket} <- transport_of(handle, closed),
+         :ok <- Transport.send(socket, payload) do
       :ok
     else
       # A chunk that is not bytes is an error of the caller. The write

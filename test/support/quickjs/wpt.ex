@@ -33,13 +33,25 @@ defmodule Web.Test.QuickJS.WPT do
 
   @doc "Runs the WPT file at `path`, and compares the results with the list."
   def check!(path) do
-    run = Bridge.run!(path)
+    run = path |> Bridge.run!() |> stable_names()
 
     if System.get_env("WPT_UPDATE") in ["1", "true"] do
       write!(path, run)
     else
       compare!(path, run)
     end
+  end
+
+  # The name of a test can have a URL of the server of the run, whose port
+  # changes from run to run: the list has `<port>` in its place.
+  defp stable_names(run) do
+    stable = &Regex.replace(~r/(\.test):\d+/, &1, "\\1:<port>")
+
+    %{
+      run
+      | order: Enum.map(run.order, stable),
+        results: Map.new(run.results, fn {name, result} -> {stable.(name), result} end)
+    }
   end
 
   defp compare!(path, run) do
@@ -182,7 +194,43 @@ defmodule Web.Test.QuickJS.WPT do
        @no_view_type}
     ] ++
       microtask_causes() ++
-      file_api_dom_causes() ++ server_causes() ++ performance_causes() ++ base_causes()
+      file_api_dom_causes() ++
+      server_causes() ++ performance_causes() ++ event_source_causes() ++ base_causes()
+  end
+
+  # The rules of the files of server-sent events (`EventSource`).
+  defp event_source_causes do
+    no_origin = "scope: a library has no document, thus no origin and no header Origin"
+    no_cookies = "scope: the library has no cookie store"
+
+    [
+      # `cors.py` gets the header `Origin` of the request with no default:
+      # with no header, the handler fails (status 500), and the event source
+      # fails the connection.
+      {:path, "eventsource/eventsource-cross-origin-redirect-origin.any.js", no_origin},
+      {:test, "eventsource/request-cache-control.any.js", ~r/cors\.py/, no_origin},
+      {:test, "eventsource/eventsource-cross-origin.window.js", ~r/ use( recon)?$/, no_origin},
+      # A server runtime does no CORS check: the response of another origin
+      # with no `Access-Control-Allow-Origin` is open.
+      {:test, "eventsource/eventsource-cross-origin.window.js",
+       "EventSource: cross-origin No allow-origin should fail",
+       "scope: a server runtime does no CORS check"},
+      # These handlers use cookies: the first response sets a cookie, and
+      # the next request sends it. The runner has no handler for them.
+      {:test, "eventsource/eventsource-close.window.js", "EventSource: close(), test events",
+       no_cookies},
+      {:path, "eventsource/eventsource-reconnect.window.js", no_cookies},
+      {:path, "eventsource/request-credentials.window.js", no_cookies},
+      # The fetch of a URL that is not HTTP(S) fails at once. The library
+      # fires the event `error` before the test adds its listener. In a
+      # browser, the event comes in a later task.
+      {:path, "eventsource/eventsource-constructor-non-same-origin.window.js",
+       "library: the event of a fetch that fails at once comes before the next statement"},
+      # The test starts in the event `load` of the window, and calls
+      # `window.stop()`.
+      {:path, "eventsource/eventsource-request-cancellation.window.js",
+       "runner: no event load, and no window.stop()"}
+    ]
   end
 
   # The rules of the files of the Performance Timeline and of User Timing.

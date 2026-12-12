@@ -67,6 +67,7 @@ defmodule Web do
       alias Web.CustomEvent
       alias Web.DecompressionStream
       alias Web.DOMException
+      alias Web.EventSource
       alias Web.EventTarget
       alias Web.File
       alias Web.FormData

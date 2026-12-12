@@ -1,0 +1,7 @@
+{
+  "harness": "OK",
+  "failures": {
+    "http://www2.web-platform.test:<port>/eventsource/resources/cors.py?run=cache-control1": "scope: a library has no document, thus no origin and no header Origin",
+    "http://www2.web-platform.test:<port>/eventsource/resources/cors.py?run=cache-control2": "scope: a library has no document, thus no origin and no header Origin"
+  }
+}

@@ -572,6 +572,86 @@ defmodule Web.TLA.ModelCheckTest do
     end
   end
 
+  describe "EventSource" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("EventSource"))
+    end
+
+    test "the design has all its properties with three IDs" do
+      assert_holds(
+        SpecModel.check("EventSource", {~s(Ids = {"", "a"}), ~s(Ids = {"", "a", "b"})})
+      )
+    end
+
+    test "an event open after close is found" do
+      assert_violates(
+        SpecModel.check("EventSource", bug("open_after_close")),
+        "NoEventAfterClose"
+      )
+    end
+
+    test "a message after close is found" do
+      assert_violates(
+        SpecModel.check("EventSource", bug("event_after_close")),
+        "NoEventAfterClose"
+      )
+    end
+
+    test "a second fetch while one is active is found" do
+      assert_violates(SpecModel.check("EventSource", bug("keep_fetch")), "OneFetch")
+    end
+
+    test "an error that does not change the ready state is found" do
+      assert_violates(
+        SpecModel.check("EventSource", bug("no_connecting_on_error")),
+        "ReadyState"
+      )
+    end
+
+    test "a reconnection after a failure of the connection is found" do
+      assert_violates(
+        SpecModel.check("EventSource", bug("reconnect_after_fail")),
+        "NoReconnectAfterFail"
+      )
+    end
+
+    test "a reconnection that does not examine the ready state is found" do
+      assert_violates(
+        SpecModel.check("EventSource", bug("no_ready_check")),
+        "NoFetchAfterClose"
+      )
+    end
+
+    test "a request with no Last-Event-ID is found" do
+      assert_violates(
+        SpecModel.check("EventSource", bug("no_last_event_id")),
+        "LastEventIdSent"
+      )
+    end
+
+    test "a last event ID that changes after the check for empty data is found" do
+      assert_violates(
+        SpecModel.check("EventSource", bug("id_after_empty_check")),
+        "IdFollowsStream"
+      )
+    end
+
+    test "an event of a body that ended is found" do
+      assert_violates(SpecModel.check("EventSource", bug("stale_body")), "EventOrder")
+    end
+
+    test "a timer that stays after the close is found" do
+      assert_violates(
+        SpecModel.check("EventSource", bug("timer_after_close")),
+        "StoppedIsClean"
+      )
+    end
+
+    test "a process that does not stop at the close is found" do
+      assert_violates(SpecModel.check("EventSource", bug("close_ignored")), "CloseStops")
+    end
+  end
+
   describe "Disposal" do
     test "the design has all its properties" do
       assert_holds(SpecModel.check("Disposal"))

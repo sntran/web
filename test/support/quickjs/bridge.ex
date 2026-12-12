@@ -110,10 +110,12 @@ defmodule Web.Test.QuickJS.Bridge do
     "CustomEvent" => Web.CustomEvent,
     "DecompressionStream" => Web.DecompressionStream,
     "Event" => Web.Event,
+    "EventSource" => Web.EventSource,
     "EventTarget" => Web.EventTarget,
     "File" => Web.File,
     "FormData" => Web.FormData,
     "Headers" => Web.Headers,
+    "MessageEvent" => Web.MessageEvent,
     # `performance` is the module `Web.Performance`. An entry is a struct:
     # the attributes of `PerformanceEntry` are its fields.
     "Performance" => Web.Performance,
@@ -175,6 +177,10 @@ defmodule Web.Test.QuickJS.Bridge do
       "fetch/api/request",
       "fetch/api/response"
     ],
+    # Server-sent events: the definitions come from `html.idl`, see
+    # `extra_idls/1`.
+    "EventSource" => ["eventsource/"],
+    "MessageEvent" => ["eventsource/"],
     # The tests of the Performance Timeline, of Resource Timing, and of
     # User Timing. Their global object has `performance`.
     "Performance" => @performance_paths,
@@ -187,9 +193,10 @@ defmodule Web.Test.QuickJS.Bridge do
     "PerformanceServerTiming" => @performance_paths
   }
 
-  # The suites whose `fetch` goes to the library: the library fetches from
-  # the server of WPT of the run. See `server/4`.
-  @served ["fetch/", "FileAPI/", "resource-timing/", "performance-timeline/"]
+  # The suites whose `fetch` goes to the library, and the suite of
+  # `EventSource`: the library fetches from the server of WPT of the run.
+  # See `server/4`.
+  @served ["fetch/", "FileAPI/", "resource-timing/", "performance-timeline/", "eventsource/"]
 
   # The suites whose page loads its scripts with a fetch of the library,
   # which makes their "resource" entries. See `load_page/3`.
@@ -237,6 +244,10 @@ defmodule Web.Test.QuickJS.Bridge do
   # Definitions of other Standards that the files above use.
   @local_idls [Path.expand("../wpt/quickjs/event_handler.idl", __DIR__)]
 
+  # An open `EventSource` is work in progress for the watchdog of the
+  # runner, for at most the time limit of a file of WPT: see `deliver/1`.
+  @event_source_limit 10_000
+
   # The operations that write into a buffer argument. The library has
   # immutable buffers: the function gives `{result, new_buffer}`, and the
   # layer copies the bytes of the new buffer into the argument at the index.
@@ -275,12 +286,14 @@ defmodule Web.Test.QuickJS.Bridge do
       harness: WPT.tree_file!("resources/testharness.js"),
       idlParser: WPT.tree_file!("resources/webidl2/lib/webidl2.js"),
       layer: @layer,
-      idls: Enum.map(@idls, &WPT.tree_file!/1) ++ @local_idls,
+      idls: Enum.map(@idls, &WPT.tree_file!/1) ++ @local_idls ++ extra_idls(path),
       exposed: exposed(path),
       scripts: Enum.map(scripts, &script(&1, server)),
       test: WPT.tree_file!(path),
       dir: Path.dirname(path),
       page: page,
+      window: String.ends_with?(path, ".window.js"),
+      title: meta_title(source),
       server: server != nil,
       idlGlobal: "resources/idlharness.js" in scripts
     }
@@ -302,6 +315,7 @@ defmodule Web.Test.QuickJS.Bridge do
     Process.flag(:trap_exit, true)
 
     Process.put(@state, %{
+      started: now(),
       page: page,
       server: server,
       port: port,
@@ -353,10 +367,11 @@ defmodule Web.Test.QuickJS.Bridge do
   end
 
   # The server of WPT of a file whose `fetch` goes to the library, or
-  # `nil`: a file of the suites of `@served` that calls `fetch`, or loads a
-  # helper script that the server changes (`.sub.`), or that has a page with
-  # "resource" entries (`@resource_pages`). The other files start no
-  # server: their `fetch` reads a file of WPT next to the test.
+  # `nil`: a file of the suites of `@served` that calls `fetch`, makes an
+  # `EventSource`, or loads a helper script that the server changes
+  # (`.sub.`), or that has a page with "resource" entries
+  # (`@resource_pages`). The other files start no server: their `fetch`
+  # reads a file of WPT next to the test.
   #
   # One server for each run: its processes are processes of the run, thus
   # the rest check sees the server while it answers, and the bridge stops
@@ -368,7 +383,7 @@ defmodule Web.Test.QuickJS.Bridge do
     serve? =
       Enum.any?(@served, &String.starts_with?(path, &1)) and
         (Enum.any?(@resource_pages, &String.starts_with?(path, &1)) or
-           Enum.any?(texts, &Regex.match?(~r/\bfetch\b|\.sub\./, &1)))
+           Enum.any?(texts, &Regex.match?(~r/\bfetch\b|\bEventSource\b|\.sub\./, &1)))
 
     if serve? do
       leader = Process.group_leader()
@@ -456,6 +471,23 @@ defmodule Web.Test.QuickJS.Bridge do
     end
   end
 
+  # The definitions of server-sent events and of `MessageEvent` in
+  # `html.idl`. The file is large, thus the runner reads only these
+  # definitions, for the files that use them.
+  defp extra_idls("eventsource/" <> _rest) do
+    text = File.read!(WPT.tree_file!("interfaces/html.idl"))
+
+    [definitions] =
+      Regex.run(
+        ~r/\[Exposed=[^\]]*\]\s*interface MessageEvent\b.*?dictionary EventSourceInit \{.*?\};/s,
+        text
+      )
+
+    [%{text: definitions}]
+  end
+
+  defp extra_idls(_path), do: []
+
   defp exposed(path) do
     for {name, _module} <- @interfaces,
         prefixes = Map.get(@scoped, name, [""]),
@@ -481,6 +513,15 @@ defmodule Web.Test.QuickJS.Bridge do
     Port.close(port)
   rescue
     ArgumentError -> :ok
+  end
+
+  # `// META: title=...` is the title of the page that WPT makes for the
+  # file.
+  defp meta_title(source) do
+    case Regex.run(~r{^// META: title=(.*)$}m, source) do
+      [_line, title] -> String.trim(title)
+      nil -> ""
+    end
   end
 
   # `// META: script=...` names a helper script: a path from the root of
@@ -597,6 +638,15 @@ defmodule Web.Test.QuickJS.Bridge do
   # `trickle.py`, is at rest, but its response is not complete.
   defp handle_json(%{"t" => "idle", "id" => id}, run) do
     wait(id, [], :idle)
+    release()
+    run
+  end
+
+  # The task of JavaScript that made an `EventSource` ended: the held
+  # requests continue. See `start_call/2`.
+  defp handle_json(%{"t" => "taskEnd", "id" => id}, run) do
+    if server = get(:server), do: Server.release(server)
+    wait(id, [], {:answer, {:ok, true}})
     release()
     run
   end
@@ -742,11 +792,23 @@ defmodule Web.Test.QuickJS.Bridge do
   @at_rest [:group_leader, :status, :message_queue_len, :reductions]
 
   # The reductions of each process of the run, or `nil` when a process runs
-  # or has a message.
-  defp snapshot(group) do
+  # or has a message. A process that waits for the return of a JavaScript
+  # function (`invoking`) is at rest also with messages: it reads them only
+  # after the return. For example, `close()` of an `EventSource` in its own
+  # listener sends a message to the process of the event source.
+  defp snapshot(group, invoking) do
     Enum.reduce_while(Process.list(), %{}, fn pid, snapshot ->
       case Process.info(pid, @at_rest) do
         [group_leader: ^group, status: :waiting, message_queue_len: 0, reductions: reductions] ->
+          {:cont, Map.put(snapshot, pid, reductions)}
+
+        [
+          group_leader: ^group,
+          status: :waiting,
+          message_queue_len: _count,
+          reductions: reductions
+        ]
+        when is_map_key(invoking, pid) ->
           {:cont, Map.put(snapshot, pid, reductions)}
 
         [{:group_leader, ^group} | _busy] ->
@@ -799,7 +861,8 @@ defmodule Web.Test.QuickJS.Bridge do
 
     at_rest? =
       if check? do
-        snapshot = snapshot(get(:group))
+        invoking = Map.new(Map.values(get(:invokes)), fn {pid, _ref} -> {pid, true} end)
+        snapshot = snapshot(get(:group), invoking)
         previous = get(:snapshot)
         put(:snapshot, snapshot)
         snapshot != nil and snapshot == previous
@@ -834,9 +897,18 @@ defmodule Web.Test.QuickJS.Bridge do
     :sent
   end
 
+  # An `EventSource` that is not closed waits for the server, or for the
+  # time of its reconnection: the tests that wait for its events do not
+  # time out. In a browser, a test that waits longer than the time limit of
+  # its file times out: thus this work ends at `@event_source_limit`.
   defp deliver(%{reply: :idle} = entry) do
     server = get(:server)
-    reply(entry.id, {:ok, not entry.lines and (server == nil or Server.idle?(server))})
+
+    idle? =
+      not entry.lines and (server == nil or Server.idle?(server)) and
+        not open_event_source?()
+
+    reply(entry.id, {:ok, idle?})
     :sent
   end
 
@@ -847,8 +919,20 @@ defmodule Web.Test.QuickJS.Bridge do
 
   defp deliver(%{reply: {:outcome, outcome, kind, message, module}} = entry) do
     answer = outcome(outcome, kind, message, module)
-    reply(entry.id, answer, detached_buffers(Map.get(entry, :buffer_keys, [])))
+    buffers = detached_buffers(Map.get(entry, :buffer_keys, []))
+    reply(entry.id, answer, Map.merge(buffers, Map.get(entry, :answer_extra, %{})))
     :sent
+  end
+
+  defp open_event_source? do
+    now() - get(:started) < @event_source_limit and
+      Enum.any?(Map.values(get(:handles)), fn
+        %Web.EventSource{} = source ->
+          Web.EventSource.ready_state(source) != Web.EventSource.closed()
+
+        _other ->
+          false
+      end)
   end
 
   defp note_line do
@@ -871,6 +955,12 @@ defmodule Web.Test.QuickJS.Bridge do
     count = Map.get(message, "n", length(args))
     member = message["m"]
 
+    # The constructor of `EventSource` starts a fetch. The server holds its
+    # request until the task of JavaScript ends (`held` in the answer): the
+    # listeners that the task adds get the events.
+    held? = interface == "EventSource" and kind == "constructor" and get(:server) != nil
+    if held?, do: Server.hold(get(:server))
+
     executor = free_executor()
     ref = make_ref()
 
@@ -885,7 +975,8 @@ defmodule Web.Test.QuickJS.Bridge do
     wait(id, Map.get(message, "w", []), nil, %{
       ref: ref,
       value?: module in @values,
-      buffer_keys: buffer_keys
+      buffer_keys: buffer_keys,
+      answer_extra: if(held?, do: %{"held" => true}, else: %{})
     })
   rescue
     error -> reply(id, {:error, encode_error(error)})
@@ -1188,6 +1279,18 @@ defmodule Web.Test.QuickJS.Bridge do
   defp adapt("EventTarget", "operation", "dispatchEvent", self, [event]),
     do: {:ok, elem(Web.EventTarget.dispatch_event(self, event), 1)}
 
+  # A relative URL is relative to the page, and the dictionary
+  # `EventSourceInit` is a map of options. The process of the event source
+  # is a process of the run: the rest check sees its work, and the bridge
+  # stops it at the end of the run. The library starts the process under
+  # its supervisor, thus the bridge changes its group leader (a field of the
+  # handle gives the process).
+  defp adapt("EventSource", "constructor", _member, _self, [url | init]) do
+    source = Web.EventSource.new(absolute(url), List.first(init) || [])
+    Process.group_leader(source.address, Process.group_leader())
+    {:ok, source}
+  end
+
   # `throw_if_aborted/1` raises the reason as an error of Erlang, also a
   # reason that is not an exception. JavaScript throws that value.
   defp adapt("AbortSignal", "operation", "throwIfAborted", self, []) do
@@ -1405,8 +1508,16 @@ defmodule Web.Test.QuickJS.Bridge do
     put(:invokes, Map.put(get(:invokes), id, {pid, ref}))
     note_line()
     line = %{"t" => "invoke", "ref" => id, "f" => function, "a" => Enum.map(args, &encode/1)}
-    send_line(Map.merge(line, detached_buffers([])))
+    send_line(line |> Map.merge(current_target(args)) |> Map.merge(detached_buffers([])))
   end
+
+  # The current target of an event, the `this` value of an event listener:
+  # see `callback` in the layer.
+  defp current_target([%{current_target: %module{} = target} | _rest])
+       when is_map_key(@classes, module),
+       do: %{"c" => encode(target)}
+
+  defp current_target(_args), do: %{}
 
   defp js_return(%{"ref" => id} = message) do
     {{pid, ref}, invokes} = Map.pop(get(:invokes), id)
@@ -1742,7 +1853,7 @@ defmodule Web.Test.QuickJS.Bridge do
   # An event has an identity of its own, its flags: the event that a
   # listener gets is the event of the dispatch, with a target.
   defp intern_key(%module{flags: flags})
-       when module in [Web.Event, Web.CustomEvent] and flags != nil,
+       when module in [Web.Event, Web.CustomEvent, Web.MessageEvent] and flags != nil,
        do: {:event, flags}
 
   defp intern_key(value), do: value

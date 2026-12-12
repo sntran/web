@@ -182,6 +182,15 @@ defmodule Web.Promise do
     end
   end
 
+  @doc false
+  # Asks a promise with a process for its outcome, and does not wait. The
+  # calling process gets `{:web_promise, ref, outcome}`, or
+  # `{:DOWN, ref, :process, pid, reason}` when the promise stopped first:
+  # see `wait/1`. A `Web.EventSource` waits so for its fetch, thus it can
+  # answer its other messages.
+  @spec __subscribe__(t()) :: reference()
+  def __subscribe__(%__MODULE__{pid: pid}) when is_pid(pid), do: subscribe(pid)
+
   # ---------------------------------------------------------------------------
   # Chaining
   # ---------------------------------------------------------------------------

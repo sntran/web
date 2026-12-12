@@ -24,6 +24,13 @@ defmodule Web.Internal.EventTarget.Store do
   #     itself, thus the algorithm stays also when the process that added
   #     the listener stops.
   #
+  # A process that fires its events itself, and runs their listeners, keeps
+  # its listeners in its process dictionary with the lifetime
+  # `:with_owner`: a `Web.EventSource`. It is the store of its target: see
+  # `start_local/0`. A request from that process does not go through a
+  # message, thus a listener can add a listener, or read a handler, during
+  # a dispatch of the process.
+  #
   # The specification is `tla/EventTarget.tla`.
 
   use GenServer
@@ -31,6 +38,9 @@ defmodule Web.Internal.EventTarget.Store do
   alias Web.Internal.EventTarget.Listeners
 
   @handoff_linger 5_000
+
+  # The listeners of a process that is the store of its own target.
+  @local {__MODULE__, :local}
 
   @spec start(pid(), :linger | :with_owner) :: pid()
   def start(owner, mode \\ :linger) when mode in [:linger, :with_owner] do
@@ -40,13 +50,45 @@ defmodule Web.Internal.EventTarget.Store do
 
   @doc """
   Does a request of `Web.Internal.EventTarget.Listeners.handle/3`. Returns
-  `default` when the process stopped.
+  `default` when the process stopped. A request to the calling process
+  goes to its local listeners: see `start_local/0`.
   """
   @spec request(pid(), term(), term()) :: term()
+  def request(pid, request, default) when pid == self(), do: local(request, self(), default)
+
   def request(pid, request, default) do
     GenServer.call(pid, {:listeners, request}, :infinity)
   catch
     :exit, _reason -> default
+  end
+
+  @doc """
+  Makes the calling process the store of its own target, with the lifetime
+  `:with_owner`: the listeners stay in its process dictionary. The process
+  gives each request `{:listeners, request}` of a call to `local/3`.
+  """
+  @spec start_local() :: :ok
+  def start_local do
+    _previous = Process.put(@local, Listeners.new())
+    :ok
+  end
+
+  @doc """
+  Does a request of `client` on the local listeners of the calling
+  process. Returns `default` when the process is not a store.
+  """
+  @spec local(term(), pid(), term()) :: term()
+  def local(request, client, default) do
+    case Process.get(@local) do
+      nil ->
+        default
+
+      listeners ->
+        {reply, listeners} = Listeners.handle(listeners, request, client)
+        {reply, listeners} = watch_signal(request, reply, listeners)
+        _previous = Process.put(@local, listeners)
+        reply
+    end
   end
 
   @doc false

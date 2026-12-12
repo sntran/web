@@ -408,18 +408,26 @@
   // A JavaScript function that the library can call. The same function, with
   // the same `this`, gives the same function to the library: for example,
   // `removeEventListener` finds the listener that `addEventListener` added.
+  //
+  // The `this` value of an event listener and of an event handler is the
+  // current target of the event (`event`): the bridge gives it with the
+  // call (`c`).
   const callbackIds = new Map();
 
-  function callback(fn, thisArg, arity) {
+  function callback(fn, thisArg, arity, event = false) {
     const start = callbackMember === "start";
     const known = callbackIds.get(fn) || [];
-    const found = known.find((e) => e.thisArg === thisArg && e.start === start && e.arity === arity);
+    const found = known.find((e) =>
+      e.thisArg === thisArg && e.start === start && e.arity === arity && e.event === event);
     if (found) return { $f: found.id, n: arity };
-    callbacks.push({ fn, thisArg, start });
-    known.push({ thisArg, start, arity, id: callbacks.length - 1 });
+    callbacks.push({ fn, thisArg, start, event });
+    known.push({ thisArg, start, arity, event, id: callbacks.length - 1 });
     callbackIds.set(fn, known);
     return { $f: callbacks.length - 1, n: arity };
   }
+
+  // The callbacks that get the current target of the event as `this`.
+  const eventCallbacks = new Set(["EventHandlerNonNull", "EventListener"]);
 
   // A callback interface, such as `EventListener`: a function, or an object
   // with the operation. WebIDL gets the operation from the object when the
@@ -430,7 +438,7 @@
     if (!isObject(value)) throw new TypeError("The value is not a " + d.name + ".");
     const operation = d.members.find((m) => m.type === "operation");
     const arity = operation.arguments.length;
-    if (typeof value === "function") return callback(value, undefined, arity);
+    if (typeof value === "function") return callback(value, undefined, arity, eventCallbacks.has(d.name));
     if (!userObjects.has(value)) {
       userObjects.set(value, function (...args) {
         const method = value[operation.name];
@@ -585,7 +593,7 @@
     const d = definitions.get(name);
     if (d && d.type === "callback") {
       if (typeof value !== "function") throw new TypeError("The value is not a function: " + name + ".");
-      return callback(value, callbackThis, d.arguments.length);
+      return callback(value, callbackThis, d.arguments.length, eventCallbacks.has(name));
     }
     if (d && d.type === "callback interface") return callbackInterface(d, value);
     if (name === "Function") {
@@ -887,7 +895,8 @@
     let result;
     running.push(message.ref);
     try {
-      result = entry.fn.apply(entry.thisArg, message.a.map(decodeAny));
+      const thisArg = entry.event && "c" in message ? decodeAny(message.c) : entry.thisArg;
+      result = entry.fn.apply(thisArg, message.a.map(decodeAny));
     } catch (error) {
       running.pop();
       io.send(withBufferChanges({ t: "return", ref: message.ref, throw: readBuffers(encodeAny(error)) }));

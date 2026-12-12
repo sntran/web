@@ -27,6 +27,9 @@ defmodule Web.Test.QuickJS.Handlers do
       "fetch/api/resources/" <> name -> fetch(name, request, response)
       "fetch/api/request/resources/cache.py" -> cache(request, response)
       "resource-timing/resources/" <> name -> resource_timing(name, request, response)
+      "eventsource/resources/" <> name -> event_source(name, request, response)
+      "common/redirect.py" -> common_redirect(request, response)
+      "xhr/resources/content-in-chunks.py" -> content_in_chunks(request, response)
       _other -> :not_found
     end
   end
@@ -609,6 +612,180 @@ defmodule Web.Test.QuickJS.Handlers do
     [scheme, host | _rest] = String.split(origin, ":")
     [_before, port | _rest] = String.split(tao, "origin_port_")
     scheme <> ":" <> host <> ":" <> port
+  end
+
+  # ---------------------------------------------------------------------------
+  # eventsource/resources/
+  #
+  # Not here: `status-reconnect.py`, `reconnect-fail.py`, and
+  # `cors-cookie.py` use cookies. The files that use them read `document`
+  # first, and the runner has no document.
+  # ---------------------------------------------------------------------------
+
+  # message.py: the message of the query, with `mime` as its type.
+  defp event_source("message.py", request, response) do
+    mime = Request.first(request, "mime", "text/event-stream")
+    message = Request.first(request, "message", "data: data")
+    newline = if Request.first(request, "newline", nil) == "none", do: "", else: "\n\n"
+    sleep = request |> Request.first("sleep", "0") |> String.to_integer()
+
+    if sleep != 0, do: Process.sleep(sleep)
+    {response, {[{"Content-Type", mime}], message <> newline <> "\n"}}
+  end
+
+  # message2.py: the same lines each 2 seconds, until the client closes the
+  # connection. The handler waits for the close, or for 2 seconds.
+  defp event_source("message2.py", _request, response) do
+    response
+    |> Response.set_header("Content-Type", "text/event-stream")
+    |> Response.set_header("Cache-Control", "no-cache")
+    |> Response.write_status_headers()
+    |> message2_loop()
+  end
+
+  # last-event-id.py: the value of `Last-Event-ID` as data, or an event with
+  # the ID of the query `idvalue`.
+  defp event_source("last-event-id.py", request, response) do
+    response = Response.set_header(response, "Content-Type", "text/event-stream")
+
+    case Request.header(request, "Last-Event-ID", "") do
+      "" ->
+        id = Request.first(request, "idvalue", "…")
+        {response, "id: " <> id <> "\nretry: 200\ndata: hello\n\n"}
+
+      last_event_id ->
+        {response, "data: " <> last_event_id <> "\n\n"}
+    end
+  end
+
+  # last-event-id2.py: the events of the type of the query.
+  defp event_source("last-event-id2.py", request, response) do
+    response = Response.set_header(response, "Content-Type", "text/event-stream")
+
+    test_type =
+      case Integer.parse(Request.first(request, "type", "1")) do
+        {value, ""} -> value
+        _other -> 1
+      end
+
+    content =
+      case test_type do
+        1 -> "id: 1\ndata: 1\n\ndata: 2\n\nid: 2\ndata:3\n\ndata:4\n\n"
+        2 -> "id: 1\ndata: 1\n\nid:\ndata:2\n\ndata:3\n\n"
+        3 -> "id: 1\ndata: 1\n\nid\ndata:2\n\ndata:3\n\n"
+        _other -> "data: invalid_test\n\n"
+      end
+
+    {response, content}
+  end
+
+  # status-error.py: the status of the query, with no body for 204 and 205.
+  defp event_source("status-error.py", request, response) do
+    code = Request.first(request, "status", "404")
+    body = if code in ["204", "205"], do: "", else: "data: data\n\n"
+
+    {response,
+     {{String.to_integer(code), "HAHAHAHA"}, [{"Content-Type", "text/event-stream"}], body}}
+  end
+
+  # cors.py: the headers of CORS, then the handler of the query `run`. The
+  # default of the query `origin` is `request.headers[b"origin"]`: Python
+  # gets it first, thus a request with no `Origin` is an error.
+  defp event_source("cors.py", request, response) do
+    origin_header = Request.header(request, "origin") || raise KeyError, key: "origin"
+    origin = Request.first(request, "origin", origin_header)
+
+    response =
+      response
+      |> Response.set_header("Access-Control-Allow-Origin", origin)
+      |> Response.set_header(
+        "Access-Control-Allow-Credentials",
+        Request.first(request, "credentials", "true")
+      )
+
+    case Request.first(request, "run") do
+      "cache-control" ->
+        {:ok, bytes} = request.server.read.("eventsource/resources/cache-control.event_stream")
+        content = Substitution.template(bytes, Server.context(request), "html")
+        {Response.set_header(response, "Content-Type", "text/event-stream"), content}
+
+      "redirect" ->
+        common_redirect(request, response)
+
+      "message" ->
+        event_source("message.py", request, response)
+
+      "status-reconnect" ->
+        raise ArgumentError, "The runner has no handler for status-reconnect.py."
+
+      _other ->
+        {response, nil}
+    end
+  end
+
+  defp event_source(_name, _request, _response), do: :not_found
+
+  @message2 "data:msg\ndata: msg\n\n:\nfalsefield:msg\n\nfalsefield:msg\nData:data\n\ndata\n\ndata:end\n\n"
+
+  defp message2_loop(response) do
+    with {true, response} <- Response.write_raw(response, @message2),
+         {:error, :timeout} <- :gen_tcp.recv(response.socket, 0, 2000) do
+      message2_loop(response)
+    else
+      _closed -> response
+    end
+  end
+
+  # common/redirect.py: the status of the query (302 by default), and the
+  # header `Location`. With the query `enable-cors`, the headers of CORS for
+  # a request with `Origin`.
+  defp common_redirect(request, response) do
+    status =
+      case Integer.parse(Request.first(request, "status", "")) do
+        {code, ""} -> code
+        _other -> 302
+      end
+
+    response =
+      response
+      |> Response.status(status)
+      |> Response.set_header("Location", Request.first(request, "location"))
+
+    origin = Request.header(request, "Origin")
+
+    if Request.has?(request, "enable-cors") and origin not in [nil, ""] do
+      response
+      |> Response.set_header("Content-Type", "text/plain")
+      |> Response.set_header("Access-Control-Allow-Origin", origin)
+      |> Response.set_header("Access-Control-Allow-Credentials", "true")
+    else
+      response
+    end
+  end
+
+  # xhr/resources/content-in-chunks.py: each `chunk` of the query (in hex) as
+  # one chunk of a chunked body, with `ms` milliseconds (100 by default)
+  # before each chunk.
+  defp content_in_chunks(request, response) do
+    delay = request |> Request.first("ms", "100") |> number() |> round()
+
+    chunks =
+      for {"chunk", hex} <- Request.query(request), do: Base.decode16!(hex, case: :mixed)
+
+    response =
+      response
+      |> Response.set_header("Content-Type", Request.first(request, "type", "text/plain"))
+      |> Response.set_header("Transfer-Encoding", "chunked")
+      |> Response.write_status_headers()
+
+    response =
+      Enum.reduce(chunks, response, fn chunk, acc ->
+        Process.sleep(delay)
+        size = Integer.to_string(byte_size(chunk), 16) |> String.downcase()
+        acc |> Response.write_raw([size, "\r\n", chunk, "\r\n"]) |> elem(1)
+      end)
+
+    response |> Response.write_raw("0\r\n\r\n") |> elem(1)
   end
 
   # ---------------------------------------------------------------------------

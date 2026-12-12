@@ -33,7 +33,8 @@ defmodule Web.Test.QuickJS.Server do
   # One server for each run of a file: its processes are processes of the
   # run, and they stop with the run. The rest check of the bridge sees a
   # request while the server does its work. A handler that waits, such as
-  # `trickle.py`, is a request in progress: see `idle?/1`.
+  # `trickle.py`, is a request in progress: see `idle?/1`. The bridge can
+  # hold the requests for a time: see `hold/1`.
 
   alias Web.Platform.Test, as: WPT
   alias Web.Test.QuickJS.Handlers
@@ -116,6 +117,48 @@ defmodule Web.Test.QuickJS.Server do
   handler waits.
   """
   def idle?(%__MODULE__{busy: busy}), do: :atomics.get(busy, 1) == 0
+
+  @doc """
+  Holds each request that comes after this call, until `release/1`: the
+  server reads the head of the request, then waits before it handles the
+  request. A held request is a request in progress (`idle?/1`).
+
+  The bridge holds the requests of a new `EventSource` until the task of
+  JavaScript that made it ends. In a browser, the events of the response
+  come in later tasks: the listeners that the task adds get them.
+  """
+  def hold(%__MODULE__{stash: stash}) do
+    :ets.insert(stash, {:hold})
+    :ok
+  end
+
+  @doc "Ends the hold of `hold/1`: each held request continues."
+  def release(%__MODULE__{stash: stash}) do
+    :ets.delete(stash, :hold)
+
+    # A request takes its own key when it sees no hold: the request that
+    # this function takes gets the message.
+    for {{:held, pid} = key} <- :ets.match_object(stash, {{:held, :_}}),
+        :ets.take(stash, key) != [],
+        do: send(pid, :release)
+
+    :ok
+  end
+
+  # The request of the calling process waits while the server holds the
+  # requests. The process gets `:release` only if `release/1` took its key.
+  defp await_release(%__MODULE__{stash: stash}) do
+    key = {:held, self()}
+    :ets.insert(stash, {key})
+
+    if :ets.member(stash, :hold) or :ets.take(stash, key) == [] do
+      receive do
+        :release -> :ok
+      end
+    end
+
+    :ok
+  end
 
   @doc """
   The configuration of the substitution (`Substitution.template/3`): the
@@ -261,6 +304,7 @@ defmodule Web.Test.QuickJS.Server do
 
         result =
           try do
+            await_release(server)
             respond(socket, server, head, rest)
           after
             :atomics.sub(server.busy, 1, 1)
@@ -673,6 +717,7 @@ defmodule Web.Test.QuickJS.Server do
     ".png" => "image/png",
     ".svg" => "image/svg+xml",
     ".css" => "text/css",
+    ".event_stream" => "text/event-stream",
     ".htm" => "text/html",
     ".html" => "text/html",
     ".js" => "text/javascript",

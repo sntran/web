@@ -9,8 +9,10 @@ defmodule Web.Internal.EventTarget.Dispatch do
   # keeps the listeners and never runs the code of a user: a listener can
   # thus add a listener, remove a listener, and dispatch other events to
   # the same target. The store is the process of a target of
-  # `Web.EventTarget.new/0`, the process of a signal, or the store of a
-  # message port or a broadcast channel (see `Web.Internal.MessageTarget`).
+  # `Web.EventTarget.new/0`, the process of a signal, the store of a
+  # message port or a broadcast channel (see `Web.Internal.MessageTarget`),
+  # or the process of an event source, which keeps its listeners itself
+  # (see `Web.Internal.EventTarget.Store.start_local/0`).
   #
   # Before the call of each listener, the dispatch asks the store if the
   # listener is still there: a listener that a different listener removed
@@ -23,6 +25,7 @@ defmodule Web.Internal.EventTarget.Dispatch do
 
   alias Web.DOMException
   alias Web.Event
+  alias Web.Internal.EventTarget.Store
 
   @doc """
   Dispatches `event` to `target`, as `dispatchEvent(event)`. `store` is the
@@ -126,14 +129,10 @@ defmodule Web.Internal.EventTarget.Dispatch do
   end
 
   # A request to the process of the target. A target whose process stopped
-  # has no listener.
+  # has no listener. A target whose process dispatches gives the request to
+  # its local listeners: see `Web.Internal.EventTarget.Store.request/3`.
   defp request(nil, _request, default), do: default
-
-  defp request(store, request, default) do
-    GenServer.call(store, {:listeners, request}, :infinity)
-  catch
-    :exit, _reason -> default
-  end
+  defp request(store, request, default), do: Store.request(store, request, default)
 
   defp put(event, key, value) do
     if Map.has_key?(event, key), do: Map.put(event, key, value), else: event

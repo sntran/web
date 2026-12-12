@@ -22,7 +22,8 @@ defmodule Web.PerformanceResourceTiming do
     * `entry_type` - `"resource"`;
     * `start_time` - the start of the fetch;
     * `duration` - `response_end` minus `start_time`;
-    * `initiator_type` - `"fetch"`;
+    * `initiator_type` - `"fetch"`, or `"other"` for a fetch of a
+      `Web.EventSource`;
     * `delivery_type` - `""`: the library has no HTTP cache;
     * `next_hop_protocol` - the ALPN protocol of the connection:
       `"http/1.1"`, `"h2"`, or `"h2c"` (HTTP/2 with no TLS);

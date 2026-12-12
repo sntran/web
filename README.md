@@ -403,7 +403,8 @@ RFC 7541): the library has no dependency for HTTP. Its sockets come from the
 TCP and TLS client of `Web.connect/2`: the library has one client for
 `connect`, for `fetch`, and for a `tcp:` URL. A request with no header
 `User-Agent` gets the value `web/<version>`. A TLS connection offers the
-default cipher suites of Erlang/OTP. Each origin (a scheme, a host, and a
+default cipher suites of Erlang/OTP, without the suites that RFC 9113
+prohibits for HTTP/2. Each origin (a scheme, a host, and a
 port) has a pool of 25 connections. A request waits for a free connection
 with no time limit, as in a browser, and its signal stops the wait. The
 process of the request owns the socket while the response comes, thus no

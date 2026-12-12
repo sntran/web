@@ -262,12 +262,12 @@ dependencies only in the environment `:dev`.
 
 | Test | Finch | Req | `Web.fetch` |
 | --- | --- | --- | --- |
-| Small JSON response, one request at a time, as a map | — | 115–118 µs | 135–156 µs |
-| Small JSON response, one request at a time, as a binary | 91–93 µs | 107–114 µs | 130–152 µs |
-| Small JSON response, 50 processes, as a map | — | 22021–22609 req/s | 17338–18110 req/s |
-| Small JSON response, 50 processes, as a binary | 24721–24932 req/s | 23086–23216 req/s | 17991–18404 req/s |
-| 256 MiB body, read as a stream | — | 1580–2019 MiB/s | 1335–1344 MiB/s, +9–18 MiB |
-| 256 MiB body, read into memory | — | 726–802 MiB/s | 688–724 MiB/s |
+| Small JSON response, one request at a time, as a map | — | 112–115 µs | 134–138 µs |
+| Small JSON response, one request at a time, as a binary | 91–93 µs | 106–109 µs | 130–132 µs |
+| Small JSON response, 50 processes, as a map | — | 22751–24136 req/s | 18672–19820 req/s |
+| Small JSON response, 50 processes, as a binary | 25070–27843 req/s | 23568–23800 req/s | 19279–20188 req/s |
+| 256 MiB body, read as a stream | — | 1472–1918 MiB/s | 2508–2830 MiB/s, +0–9 MiB |
+| 256 MiB body, read into memory | — | 777–778 MiB/s | 916–933 MiB/s |
 
 Each `fetch` in this table adds an entry of Resource Timing (see "Resource
 Timing" in README.md). A comparison with the build before these entries
@@ -298,8 +298,9 @@ The process of the request is necessary: it answers a reader of a body
 that comes slowly, the abort signal, and the time limits, while the
 response comes. Finch has a blocking request function, and its pool has no
 other public function, thus a process that uses Finch cannot answer while
-it waits. The process of the request costs approximately 15–20 µs more
-than Req for a small request, on this machine.
+it waits. A small request with `fetch` takes approximately 20–25 µs more
+than Req, on this machine: the process of the request, the promise, and
+the objects of the response.
 
 For a large body, the process of the request reads the socket and gives
 the chunks to the stream. It reads one message of the socket at a time,

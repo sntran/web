@@ -268,6 +268,14 @@ All notable changes to this project are documented in this file.
   Req and Finch are dependencies only in the environment `:dev`.
 - `bench/operation_cost.exs`, which measures the cost of one element or one
   operation of a stream, of `text/1` of a body in memory, and of a promise.
+- `bench/http_connections.exs`, which compares the connection of the HTTP
+  client with Mint 1.11, with no other layer, on HTTP/1.1 and HTTP/2, with
+  no TLS and with TLS. The connection of the library is faster for a small
+  request, a response body, and concurrent requests, and it is equal for a
+  request body: see `BENCHMARKS.md`. A frame of HTTP/2 that comes in two
+  messages of the socket is made from its two parts, and the message of
+  the socket is not copied: a response body of HTTP/2 with no TLS is 12 to
+  31 % faster than with Mint.
 - The HTTP client of `Web.fetch/2` is in the library, with its own
   connections of HTTP/1.1 and HTTP/2. Finch and Mint are not runtime
   dependencies now: the package has `castore` and `idna` only. Each origin

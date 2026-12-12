@@ -4,6 +4,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
   # of the socket, and it reads the frames of the client from the other end
   # of the socket.
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   import Bitwise
 
@@ -2755,6 +2756,177 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
   # ---------------------------------------------------------------------------
   # The socket
   # ---------------------------------------------------------------------------
+
+  describe "the frames of the server in two or more messages of the socket" do
+    # A frame that is not complete stays in the connection, and the next
+    # message has its other bytes. The events do not depend on the places
+    # where the messages end.
+    defp response(id, sizes) do
+      data =
+        for {size, index} <- Enum.with_index(sizes) do
+          padding = if rem(index, 2) == 1, do: 2
+          {:data, id, :binary.copy(<<index>>, size), false, padding}
+        end
+
+      wire([ok(id)] ++ data ++ [{:data, id, "", true, nil}])
+    end
+
+    defp events(ref, sizes) do
+      data =
+        for {size, index} <- Enum.with_index(sizes),
+            do: {:data, ref, :binary.copy(<<index>>, size)}
+
+      [{:status, ref, 200}, {:headers, ref, []}] ++ data ++ [{:data, ref, ""}, {:done, ref}]
+    end
+
+    # Gives the bytes in messages of the sizes `cuts`, and then the other
+    # bytes in one message. Returns the events of the messages together.
+    defp messages(conn, bytes, cuts) do
+      {conn, events, rest} =
+        Enum.reduce(cuts, {conn, [], bytes}, fn cut, {conn, events, rest} ->
+          size = min(cut, byte_size(rest))
+          <<piece::binary-size(^size), rest::binary>> = rest
+          assert {:ok, conn, new} = HTTP2.stream(conn, {:tcp, conn.socket, piece})
+          {conn, events ++ new, rest}
+        end)
+
+      assert {:ok, conn, new} = HTTP2.stream(conn, {:tcp, conn.socket, rest})
+      {conn, events ++ new}
+    end
+
+    test "give the same events for each place where the first message ends", context do
+      {conn, server} = ready(context)
+      sizes = [3, 40, 0, 1]
+
+      Enum.reduce(1..(byte_size(response(1, sizes)) - 1), conn, fn cut, conn ->
+        {conn, ref, id, _fields} = get(conn, server)
+        {conn, events} = messages(conn, response(id, sizes), [cut])
+        assert events == events(ref, sizes)
+        assert conn.buffer == ""
+        conn
+      end)
+    end
+
+    test "give the same events when each message has one byte", context do
+      {conn, server} = ready(context)
+      {conn, ref, 1, _fields} = get(conn, server)
+      sizes = [3, 40, 0, 1]
+      bytes = response(1, sizes)
+      {conn, events} = messages(conn, bytes, List.duplicate(1, byte_size(bytes)))
+      assert events == events(ref, sizes)
+      assert conn.buffer == ""
+    end
+
+    # The frames of a large body: a message of the socket is smaller or
+    # larger than a frame, and ends at each place of a frame.
+    property "give the same events for messages of each size", context do
+      {conn, server} = ready(context)
+      Process.put(:connection, conn)
+      sizes = [16_384, 5_000, 16_384, 1, 9, 0]
+
+      check all(cuts <- list_of(integer(1..20_000), max_length: 12), max_runs: 60) do
+        {conn, ref, id, _fields} = get(Process.get(:connection), server)
+        {conn, events} = messages(conn, response(id, sizes), cuts)
+        assert events == events(ref, sizes)
+        assert conn.buffer == ""
+        Process.put(:connection, conn)
+      end
+    end
+
+    test "keep the bytes of a frame whose header is not complete", context do
+      {conn, server} = ready(context)
+      {conn, ref, 1, _fields} = get(conn, server)
+      <<first::binary-size(4), second::binary-size(3), rest::binary>> = response(1, [5])
+
+      assert {:ok, conn, []} = HTTP2.stream(conn, {:tcp, conn.socket, first})
+      assert conn.buffer == first
+      # The header is not complete after the second message also.
+      assert {:ok, conn, []} = HTTP2.stream(conn, {:tcp, conn.socket, second})
+      assert conn.buffer == first <> second
+      assert {:ok, conn, events} = HTTP2.stream(conn, {:tcp, conn.socket, rest})
+      assert events == events(ref, [5])
+      assert conn.buffer == ""
+    end
+
+    test "keep the bytes of a frame whose payload is not complete", context do
+      {conn, server} = ready(context)
+      {conn, ref, 1, _fields} = get(conn, server)
+      head = wire([ok(1)])
+
+      <<first::binary-size(12), second::binary-size(2), rest::binary>> =
+        wire([{:data, 1, "0123456789", true, nil}])
+
+      assert {:ok, conn, [{:status, ^ref, 200}, {:headers, ^ref, []}]} =
+               HTTP2.stream(conn, {:tcp, conn.socket, head <> first})
+
+      assert conn.buffer == first
+      assert {:ok, conn, []} = HTTP2.stream(conn, {:tcp, conn.socket, second})
+      assert conn.buffer == first <> second
+      assert {:ok, conn, events} = HTTP2.stream(conn, {:tcp, conn.socket, rest})
+      assert events == [{:data, ref, "0123456789"}, {:done, ref}]
+      assert conn.buffer == ""
+    end
+
+    # The largest frame that the client takes has 16,384 bytes of payload.
+    test "give a frame of the largest size that came in two messages", context do
+      {conn, server} = ready(context)
+      {conn, ref, 1, _fields} = get(conn, server)
+      data = :binary.copy("a", 16_384)
+      bytes = wire([ok(1), {:data, 1, data, true, nil}])
+      size = byte_size(bytes) - 100
+      <<first::binary-size(^size), rest::binary>> = bytes
+
+      assert {:ok, conn, [{:status, ^ref, 200}, {:headers, ^ref, []}]} =
+               HTTP2.stream(conn, {:tcp, conn.socket, first})
+
+      assert byte_size(conn.buffer) == 9 + 16_384 - 100
+      assert {:ok, conn, events} = HTTP2.stream(conn, {:tcp, conn.socket, rest})
+      assert events == [{:data, ref, data}, {:done, ref}]
+      assert conn.buffer == ""
+    end
+
+    test "keep the bytes after a frame that the second message completes", context do
+      {conn, server} = ready(context)
+      {conn, ref, 1, _fields} = get(conn, server)
+      bytes = wire([ok(1), {:data, 1, "0123456789", false, nil}, {:data, 1, "ab", true, nil}])
+      # The second message completes the HEADERS frame, has the first DATA
+      # frame, and has 5 bytes of the last DATA frame.
+      tail = binary_part(bytes, byte_size(bytes) - 11, 5)
+      size = byte_size(bytes) - 9
+      <<first::binary-size(3), second::binary-size(^size), rest::binary>> = bytes
+
+      assert {:ok, conn, []} = HTTP2.stream(conn, {:tcp, conn.socket, first})
+      assert {:ok, conn, events} = HTTP2.stream(conn, {:tcp, conn.socket, second})
+      assert events == [{:status, ref, 200}, {:headers, ref, []}, {:data, ref, "0123456789"}]
+      assert conn.buffer == tail
+      assert {:ok, conn, events} = HTTP2.stream(conn, {:tcp, conn.socket, rest})
+      assert events == [{:data, ref, "ab"}, {:done, ref}]
+      assert conn.buffer == ""
+    end
+
+    # Section 4.2: a frame above SETTINGS_MAX_FRAME_SIZE is a connection
+    # error. The error comes when the header of the frame is complete.
+    for cut <- 1..8 do
+      test "give the error of a frame that is too large, after #{cut} bytes of it", context do
+        {conn, server} = ready(context)
+        <<first::binary-size(unquote(cut)), rest::binary>> = <<16_385::24, 0, 0, 1::32, 0, 0>>
+        assert {:ok, conn, []} = HTTP2.stream(conn, {:tcp, conn.socket, first})
+        assert conn.buffer == first
+        connection_error(conn, server, [rest], :frame_size_error)
+      end
+    end
+
+    test "give the events of the frames before a connection error", context do
+      {conn, server} = ready(context)
+      {conn, ref, 1, _fields} = get(conn, server)
+      # A PING frame of 7 bytes is a connection error (section 6.7).
+      bytes = wire([ok(1), <<7::24, 6, 0, 0::32, "1234567">>])
+      <<first::binary-size(5), rest::binary>> = bytes
+      assert {:ok, conn, []} = HTTP2.stream(conn, {:tcp, conn.socket, first})
+      {_conn, events} = connection_error(conn, server, [rest], :frame_size_error)
+      assert events == [{:status, ref, 200}, {:headers, ref, []}]
+    end
+  end
 
   describe "a message of the socket" do
     test "of a close with no open request closes the connection", context do

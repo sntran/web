@@ -194,6 +194,8 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   # The largest frame that the client takes: the default of
   # SETTINGS_MAX_FRAME_SIZE.
   @max_frame_size 16_384
+  # The bytes of the header of a frame (section 4.1).
+  @frame_header 9
 
   # The type of a CONTINUATION frame (section 6.10).
   @continuation 0x9
@@ -799,13 +801,12 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
       do: {:error, conn, :closed, []}
 
   def stream(%__MODULE__{socket: socket} = conn, {tag, socket, data}) when tag in [:tcp, :ssl] do
-    data =
+    {conn, events} =
       case conn.buffer do
-        "" -> data
-        buffer -> <<buffer::binary, data::binary>>
+        "" -> frames(conn, data, [])
+        buffer -> join(conn, buffer, data)
       end
 
-    {conn, events} = frames(conn, data, [])
     :ok = check_settings_deadline(conn, events)
     finish(conn, :lists.reverse(events))
   catch
@@ -873,6 +874,42 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   end
 
   defp arm(_conn), do: :ok
+
+  # `buffer` has the first bytes of a frame that was not complete, and
+  # `data` is the next message of the socket. Only that frame is made from
+  # its two parts. The other frames of the message stay parts of the binary
+  # of the message: the message is not copied. A body that is large comes in
+  # messages that are much larger than a frame, and each message starts in
+  # a frame.
+  defp join(conn, buffer, data) when byte_size(buffer) < @frame_header do
+    need = @frame_header - byte_size(buffer)
+
+    case data do
+      <<part::binary-size(^need), rest::binary>> ->
+        join(conn, <<buffer::binary, part::binary>>, rest)
+
+      _short ->
+        frames(conn, <<buffer::binary, data::binary>>, [])
+    end
+  end
+
+  defp join(conn, <<length::24, _rest::binary>> = buffer, data)
+       when length <= @max_frame_size do
+    need = @frame_header + length - byte_size(buffer)
+
+    case data do
+      <<part::binary-size(^need), rest::binary>> ->
+        {conn, events} = frames(conn, <<buffer::binary, part::binary>>, [])
+        frames(conn, rest, events)
+
+      _short ->
+        frames(conn, <<buffer::binary, data::binary>>, [])
+    end
+  end
+
+  # The header is complete, and the frame is too large: the decode gives
+  # the connection error from the header.
+  defp join(conn, buffer, _data), do: frames(conn, buffer, [])
 
   defp frames(conn, data, events) do
     case Frame.decode(data, @max_frame_size) do

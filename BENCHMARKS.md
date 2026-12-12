@@ -336,38 +336,49 @@ server the same windows of flow control for HTTP/2 (4 MiB for a stream, 16
 MiB for the connection). The library gives its sockets `nodelay: true`,
 and Mint does not: the script gives Mint that option, and two rows show
 Mint with its default. The clients run in turns, in 9 rounds. Each cell
-has the medians of three runs of the script. Mint is a dependency only in
-the environments `:dev` and `:test`.
+has the smallest and the largest median of five runs of the script. Mint
+is a dependency only in the environments `:dev` and `:test`.
 
-| Test | Mint | Library |
-| --- | --- | --- |
-| HTTP/1.1, small GET | 62–65 µs | 58–60 µs |
-| HTTP/1.1, response body of 64 MiB | 1403–1603 MiB/s | 1936–2281 MiB/s |
-| HTTP/1.1, request body of 64 MiB | 1906–2232 MiB/s | 1925–2043 MiB/s |
-| HTTP/1.1 with TLS, small GET | 41–42 µs | 37 µs |
-| HTTP/1.1 with TLS, response body of 64 MiB | 976–1097 MiB/s | 1084–1204 MiB/s |
-| HTTP/1.1 with TLS, response body, Mint with its default | 613–684 MiB/s | — |
-| HTTP/1.1 with TLS, request body of 64 MiB | 606–717 MiB/s | 615–731 MiB/s |
-| HTTP/2, small GET | 87–92 µs | 79–86 µs |
-| HTTP/2, response body of 64 MiB | 1501–2061 MiB/s | 1442–1707 MiB/s |
-| HTTP/2, request body of 64 MiB | 697–737 MiB/s | 667–763 MiB/s |
-| HTTP/2, 100 requests at a time on one connection | 25803–26845 req/s | 26839–27699 req/s |
-| HTTP/2 with TLS, small GET | 63–64 µs | 56–57 µs |
-| HTTP/2 with TLS, response body of 64 MiB | 1114–1214 MiB/s | 1143–1293 MiB/s |
-| HTTP/2 with TLS, response body, Mint with its default | 555–672 MiB/s | — |
-| HTTP/2 with TLS, request body of 64 MiB | 413–438 MiB/s | 410–451 MiB/s |
-| HTTP/2 with TLS, 100 requests at a time on one connection | 14623–17247 req/s | 14672–18528 req/s |
+| Test | Mint | Library | Library to Mint |
+| --- | --- | --- | --- |
+| HTTP/1.1, small GET | 63–70 µs | 59–75 µs | 0.93–1.07 |
+| HTTP/1.1, response body of 64 MiB | 1234–1770 MiB/s | 1660–2277 MiB/s | 1.12–1.41 |
+| HTTP/1.1, request body of 64 MiB | 1486–2064 MiB/s | 1429–2137 MiB/s | 0.96–1.15 |
+| HTTP/1.1 with TLS, small GET | 42–59 µs | 38–51 µs | 1.10–1.18 |
+| HTTP/1.1 with TLS, response body of 64 MiB | 829–1133 MiB/s | 907–1239 MiB/s | 1.02–1.09 |
+| HTTP/1.1 with TLS, response body, Mint with its default | 526–644 MiB/s | — | 1.67–2.11 |
+| HTTP/1.1 with TLS, request body of 64 MiB | 545–735 MiB/s | 563–733 MiB/s | 0.96–1.04 |
+| HTTP/2, small GET | 89–99 µs | 82–106 µs | 0.93–1.11 |
+| HTTP/2, response body of 64 MiB | 1117–1634 MiB/s | 1452–2003 MiB/s | 1.12–1.31 |
+| HTTP/2, request body of 64 MiB | 524–711 MiB/s | 511–698 MiB/s | 0.94–1.04 |
+| HTTP/2, 100 requests at a time on one connection | 18656–27169 req/s | 20262–27871 req/s | 1.02–1.09 |
+| HTTP/2 with TLS, small GET | 62–76 µs | 56–58 µs | 1.11–1.33 |
+| HTTP/2 with TLS, response body of 64 MiB | 924–1321 MiB/s | 984–1429 MiB/s | 1.02–1.08 |
+| HTTP/2 with TLS, response body, Mint with its default | 536–617 MiB/s | — | 1.72–2.47 |
+| HTTP/2 with TLS, request body of 64 MiB | 416–493 MiB/s | 425–492 MiB/s | 0.93–1.04 |
+| HTTP/2 with TLS, 100 requests at a time on one connection | 14259–17143 req/s | 15060–17422 req/s | 1.02–1.08 |
 
-A small request is 5 to 13 % faster with the connection of the library, in
-each run. A response body of HTTP/1.1 with no TLS is approximately 40 %
-faster. A response body with TLS is 2 to 13 % faster than Mint with
-`nodelay: true`, and 1.6 to 2.3 times faster than Mint with its default:
-that option is the cause of the difference. The concurrent
-requests are 0 to 7 % faster. The request bodies are equal in the noise of
-the machine. One row is slower: the response body of HTTP/2 with no TLS,
-by 3 to 18 % in the medians of the three runs. The ranges of the rounds of
-that row are one in the other (1255–4187 for Mint, 1345–2860 for the
-library).
+The last column is the speed of the library divided by the speed of Mint
+in the same run: a number above 1 shows that the library is faster. The
+machine has other work between the runs, thus the numbers of two runs are
+not as near as the numbers of one run.
+
+A small request is 6 to 33 % faster with the connection of the library in
+18 of the 20 pairs (4 rows, 5 runs). In the 2 other pairs it is 7 % slower:
+the median of the library in those 2 runs (75 µs and 106 µs) is far from
+its medians in the other runs (59–66 µs and 82–86 µs). A response body
+with no TLS is 12 to 41 % faster, on HTTP/1.1 and on HTTP/2. A response
+body with TLS is 2 to 9 % faster than Mint with `nodelay: true`, and 1.7 to
+2.5 times faster than Mint with its default: that option is the cause of
+the difference. The concurrent requests are 2 to 9 % faster. The request
+bodies are equal in the noise of the machine. In no row is the library
+slower in each of the five runs.
+
+A message of the socket usually ends in a frame of HTTP/2. The connection
+of the library makes that one frame from its two parts, and the other
+frames stay parts of the binary of the message: the message is not
+copied. Before this rule, the response body of HTTP/2 with no TLS was 3 to
+18 % slower than with Mint.
 
 ## A shared HTTP/2 connection with a slow reader
 

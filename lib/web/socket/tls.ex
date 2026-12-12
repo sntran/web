@@ -44,7 +44,8 @@ defmodule Web.Socket.TLS do
   #   * an IP address does not go in the handshake: RFC 6066 permits only
   #     DNS names. It must match an entry `iPAddress` of the certificate.
   #     `:ssl` checks the certificate against the address of the peer when
-  #     the options have no server name: see `for_peer/2`.
+  #     the options have no server name: see `for_peer/2` and
+  #     `for_socket/1`.
 
   #
   # ## The cipher suites of HTTP/2
@@ -132,6 +133,40 @@ defmodule Web.Socket.TLS do
   end
 
   def for_peer(options, _peer), do: options
+
+  @doc """
+  The options for a handshake on a socket that is open: `startTls()`, or
+  a tunnel through a proxy. With no server name, `:ssl` checks the
+  certificate against the address of the peer of the socket, and the peer
+  of a tunnel is the proxy. Thus a server name that is an IP address goes
+  out of the options, and the check of an entry `iPAddress` uses that
+  address in the place of the address of the peer.
+  """
+  @spec for_socket(keyword()) :: keyword()
+  def for_socket(options) do
+    with [_first | _rest] = name <- Keyword.get(options, :server_name_indication),
+         true <- address?(name),
+         {:ok, address} <- :inet.parse_strict_address(name) do
+      bytes = address_bytes(address)
+      match = fn _reference, presented -> presented == {:iPAddress, bytes} end
+
+      options
+      |> Keyword.delete(:server_name_indication)
+      |> Keyword.update(:customize_hostname_check, [match_fun: match], fn check ->
+        Keyword.put(check, :match_fun, match)
+      end)
+    else
+      _name -> options
+    end
+  end
+
+  defp address?([first | _rest] = name), do: first in ?0..?9 or ?: in name
+
+  # The bytes of an address, as `:public_key` gives an entry `iPAddress`.
+  defp address_bytes({_a, _b, _c, _d} = address), do: Tuple.to_list(address)
+
+  defp address_bytes(address),
+    do: for(word <- Tuple.to_list(address), byte <- [div(word, 256), rem(word, 256)], do: byte)
 
   # A fast check before the parse, which is slow for a DNS name: the text
   # of an IPv4 address starts with a digit, and the text of an IPv6

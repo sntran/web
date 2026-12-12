@@ -19,6 +19,8 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
   alias Web.Dispatcher.HTTP.Conn
   alias Web.Dispatcher.HTTP.HTTP1.Request
   alias Web.Dispatcher.HTTP.HTTP1.Response
+  alias Web.Internal.Ascii
+  alias Web.Socket.Proxy
   alias Web.Socket.Transport
 
   @pattern {__MODULE__, :pattern}
@@ -34,6 +36,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
     state: :open,
     request: nil,
     streaming: nil,
+    proxy: nil,
     private: %{}
   ]
 
@@ -42,7 +45,9 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
   @doc """
   A connection on an open socket. `hostname` and `port` give the header
   `Host`. The option `:mode` is `:active` (the default) or `:passive`.
-  The socket closes when the connection cannot start.
+  The option `:proxy` is the proxy at the other end of the socket, for a
+  connection with no tunnel: see `request/5`. The socket closes when the
+  connection cannot start.
   """
   @spec initiate(:http | :https, term(), String.t(), :inet.port_number(), keyword()) ::
           {:ok, t()} | {:error, term()}
@@ -56,7 +61,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
          :ok <- Transport.setopts(socket, buffer: sizes |> Keyword.values() |> Enum.max()),
          :ok <- if(mode == :active, do: Transport.setopts(socket, active: :once), else: :ok) do
       conn = %__MODULE__{socket: socket, transport: transport, host: host(scheme, hostname, port)}
-      {:ok, %{conn | mode: mode}}
+      {:ok, %{conn | mode: mode, proxy: Keyword.get(options, :proxy)}}
     else
       {:error, reason} ->
         Transport.close(socket)
@@ -87,6 +92,10 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
   Sends a request. The body is `nil`, iodata, or `:stream`: the pieces of
   a body from a stream go with `stream_request_body/3`. The response
   comes as events of `stream/2`.
+
+  A request to a proxy has the absolute form (RFC 9112, section 3.2.2),
+  and the header `Proxy-Authorization` of the proxy when the header list
+  does not have it.
   """
   @spec request(t(), String.t(), String.t(), [{String.t(), String.t()}], nil | iodata() | :stream) ::
           {:ok, t(), reference()} | {:error, t(), term()}
@@ -94,11 +103,28 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
     do: {:error, conn, error(:closed)}
 
   def request(%__MODULE__{request: nil} = conn, method, target, headers, body) do
+    {target, headers} = forward(conn.proxy, conn.host, target, headers)
+
     case Request.encode(method, target, headers, conn.host, HTTP.user_agent(), body) do
       {:ok, bytes, framing} -> send_request(conn, bytes, method, body == :stream, framing)
       {:error, reason} -> {:error, conn, error(reason)}
     end
   end
+
+  defp forward(nil, _host, target, headers), do: {target, headers}
+
+  defp forward(proxy, host, target, headers) do
+    value = Proxy.authorization(proxy)
+
+    headers =
+      if value == nil or Enum.any?(headers, &authorization?/1),
+        do: headers,
+        else: headers ++ [{"proxy-authorization", value}]
+
+    {"http://" <> host <> target, headers}
+  end
+
+  defp authorization?({name, _value}), do: Ascii.downcase(name) == "proxy-authorization"
 
   defp send_request(conn, bytes, method, stream?, framing) do
     case Transport.send(conn.socket, bytes) do

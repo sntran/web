@@ -344,7 +344,10 @@ defmodule Web do
         network failure. An error of the socket has the reason of
         Erlang/OTP: for example `:econnrefused`, `:timeout`, `:closed`, or
         `{:tls_alert, {alert, text}}`. An error of the HTTP protocol is
-        `{:http1, reason}` or `{:http2, reason}`.
+        `{:http1, reason}` or `{:http2, reason}`. A failure of the proxy
+        of the setting `:proxy` before its tunnel is open is
+        `{:proxy, reason}`: for example `{:proxy, :econnrefused}`, or
+        `{:proxy, {:status, 407}}` for an answer that is not 2xx.
 
   ## Examples
 

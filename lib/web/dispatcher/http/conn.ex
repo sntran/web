@@ -3,8 +3,14 @@ defmodule Web.Dispatcher.HTTP.Conn do
 
   # A connection of the HTTP client: `Web.Dispatcher.HTTP.HTTP1` for
   # HTTP/1.1, and `Web.Dispatcher.HTTP.HTTP2` for HTTP/2. `connect/4` opens
-  # the socket with `Web.Socket.Transport`, and selects the protocol; each
-  # other function goes to the module of the protocol.
+  # the socket with `Web.Socket.Transport`, directly or through the proxy
+  # of the setting `:proxy` (see `Web.Socket.Proxy`), and selects the
+  # protocol; each other function goes to the module of the protocol.
+  #
+  # Through a proxy, an `https` connection and an `http` connection of
+  # HTTP/2 use a tunnel of `CONNECT`. An `http` connection of HTTP/1.1
+  # connects to the proxy, and its requests have the absolute form: see
+  # `Web.Dispatcher.HTTP.HTTP1.request/5`.
   #
   # The cause of an error of the socket is the reason of
   # `Web.Socket.Transport`, for example `:closed` or `:timeout`. The cause
@@ -13,6 +19,7 @@ defmodule Web.Dispatcher.HTTP.Conn do
   alias Web.Dispatcher.HTTP.HTTP1
   alias Web.Dispatcher.HTTP.HTTP2
   alias Web.Internal.ResourceTiming
+  alias Web.Socket.Proxy
   alias Web.Socket.Transport
 
   @type t :: HTTP1.t() | HTTP2.t()
@@ -44,13 +51,23 @@ defmodule Web.Dispatcher.HTTP.Conn do
   def connect(scheme, host, port, options) do
     hostname = Keyword.fetch!(options, :hostname)
     protocols = options |> Keyword.get(:protocols, [:http1, :http2]) |> Enum.sort()
+    route = Proxy.route(scheme, host, port)
+    forward = forward(scheme, protocols, route)
 
-    with {:ok, socket, times} <-
-           Transport.connect(host, port, transport_options(scheme, hostname, protocols, options)),
-         {:ok, conn} <- initiate(scheme, socket, hostname, port, protocols, options) do
+    transport =
+      [forward: forward != nil] ++ transport_options(scheme, hostname, protocols, options)
+
+    with {:ok, socket, times} <- Proxy.connect(route, host, port, transport),
+         {:ok, conn} <-
+           initiate(scheme, socket, hostname, port, protocols, [proxy: forward] ++ options) do
       {:ok, put_private(conn, @timing, timing(scheme, conn, times))}
     end
   end
+
+  # The proxy of an `http` connection of HTTP/1.1 gets the requests: the
+  # connection has no tunnel.
+  defp forward(:http, protocols, %{} = proxy) when protocols != [:http2], do: proxy
+  defp forward(_scheme, _protocols, _route), do: nil
 
   defp transport_options(scheme, hostname, protocols, options) do
     {timeout, transport} = options |> Keyword.get(:transport_opts, []) |> Keyword.pop(:timeout)

@@ -43,7 +43,7 @@ defmodule Web.Application do
   # `:http_protocols`. Each origin gets its pool, or its HTTP/2 connection,
   # at its first request: see `Web.Dispatcher.HTTP.Pool` and
   # `Web.Dispatcher.HTTP.Multiplex`. A new connection reads the settings
-  # `:connect_timeout` and `:tls_options`.
+  # `:connect_timeout`, `:tls_options`, and `:proxy`.
   def start_http do
     protocols = configured_http_protocols()
     :persistent_term.put(@http_protocols_key, protocols)

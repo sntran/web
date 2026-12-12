@@ -288,23 +288,18 @@ defmodule Web.Socket.Transport do
   defp now, do: Web.Performance.now()
 
   @doc """
-  Starts TLS on an open TCP socket, as `startTls()`. `host` is the host of
-  the connection. The options are `:server_name`, `:alpn`, and
-  `:tls_options` (see `Web.Socket.TLS.options/2`), and `:timeout`: the time
-  for the handshake in milliseconds, 5 seconds by default.
+  Starts TLS on an open TCP socket, as `startTls()`, or in a tunnel
+  through a proxy. `host` is the host of the connection. The options are
+  `:server_name`, `:alpn`, and `:tls_options` (see
+  `Web.Socket.TLS.options/2`), and `:timeout`: the time for the handshake
+  in milliseconds, 5 seconds by default. The check of the certificate is
+  against the host, also through a proxy: see `Web.Socket.TLS.for_socket/1`.
   """
   @spec upgrade(:gen_tcp.socket(), String.t(), keyword()) ::
           {:ok, :ssl.sslsocket()} | {:error, term()}
   def upgrade(socket, host, options \\ []) do
     timeout = Keyword.get(options, :timeout, @handshake_timeout)
-    :ssl.connect(socket, host |> TLS.options(options) |> TLS.for_peer(peer(socket)), timeout)
-  end
-
-  defp peer(socket) do
-    case :inet.peername(socket) do
-      {:ok, {address, _port}} -> address
-      {:error, _reason} -> nil
-    end
+    :ssl.connect(socket, host |> TLS.options(options) |> TLS.for_socket(), timeout)
   end
 
   @doc "Tells if the socket is a TLS socket."

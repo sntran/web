@@ -47,6 +47,11 @@ for app <- [:web, :elixir, :logger, :ex_unit] do
   _result = :code.ensure_modules_loaded(Application.spec(app, :modules))
 end
 
+# The default setting `:proxy` reads the proxy of the environment variables
+# of the machine. The tests do not use it: a test that needs a proxy sets
+# one. Thus the result of a test does not depend on the machine.
+Application.put_env(:web, :proxy, nil)
+
 # A machine that is busy can be slow, thus a message has more time to
 # arrive than the default 100 ms. A test that passes does not wait.
 ExUnit.start(exclude: exclude, assert_receive_timeout: 1_000)

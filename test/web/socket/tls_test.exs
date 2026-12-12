@@ -468,6 +468,47 @@ defmodule Web.Socket.TLSTest do
     end
   end
 
+  describe "for_socket/1" do
+    test "removes a server name that is an IP address, and checks an entry iPAddress against it" do
+      for {name, bytes} <- [
+            {"10.9.8.7", [10, 9, 8, 7]},
+            {"[::1]", List.duplicate(0, 15) ++ [1]},
+            {"fd00::102", [0xFD] ++ List.duplicate(0, 13) ++ [1, 2]}
+          ] do
+        options = TLS.for_socket(TLS.options(name))
+        refute Keyword.has_key?(options, :server_name_indication)
+        match = options[:customize_hostname_check][:match_fun]
+
+        # The first argument is the address of the peer: the proxy.
+        assert match.({:ip, {127, 0, 0, 1}}, {:iPAddress, bytes})
+        refute match.({:ip, {127, 0, 0, 1}}, {:iPAddress, [127, 0, 0, 1]})
+        refute match.({:ip, {127, 0, 0, 1}}, {:dNSName, String.to_charlist(name)})
+      end
+    end
+
+    test "keeps the other entries of the check, and adds a check when the options have none" do
+      options = [server_name_indication: ~c"10.9.8.7", customize_hostname_check: [a: 1]]
+      assert [customize_hostname_check: [match_fun: match, a: 1]] = TLS.for_socket(options)
+      assert is_function(match, 2)
+
+      assert [depth: 4, customize_hostname_check: [match_fun: match]] =
+               TLS.for_socket(server_name_indication: ~c"::1", depth: 4)
+
+      assert match.(nil, {:iPAddress, List.duplicate(0, 15) ++ [1]})
+    end
+
+    test "keeps each other server name" do
+      for name <- ["example.com", "127.1", "1example.com", "a:b"] do
+        options = TLS.options(name)
+        assert TLS.for_socket(options) == options
+      end
+
+      for options <- [[], [server_name_indication: :disable], [server_name_indication: []]] do
+        assert TLS.for_socket(options) == options
+      end
+    end
+  end
+
   # The comparison of a host name with an entry `dNSName` of a
   # certificate. The last column is the answer of the function of
   # Erlang/OTP for HTTPS: the library used it for `Web.connect/2`.

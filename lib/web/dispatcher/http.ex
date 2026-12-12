@@ -194,6 +194,14 @@ defmodule Web.Dispatcher.HTTP do
     end
   end
 
+  # "If response's status is 407": a fetch of the library has no
+  # traversable for user prompts, thus the response is a network error, as
+  # the Fetch Standard specifies. The connection of the response closes.
+  defp handle_head({:head, _kind, 407, _headers, _location, _p}, _request, _count, context) do
+    :ok = Exchange.close()
+    reject(context, {:proxy, {:status, 407}})
+  end
+
   # The end of the body gives the entry of the fetch: see `report/2`.
   defp handle_head({:head, :body, status, headers, _location, protocol}, request, count, context) do
     head = {request, count, status, headers, protocol}

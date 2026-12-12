@@ -24,6 +24,12 @@ defmodule Web.FetchProxyTest do
 
     # Gives the method, the target, and the host of the request, and the
     # HTTP version.
+    def call(%{request_path: "/407"} = conn, _options) do
+      conn
+      |> put_resp_header("proxy-authenticate", "Basic realm=\"test\"")
+      |> send_resp(407, "the body of 407")
+    end
+
     def call(conn, _options) do
       {:ok, body, conn} = read_body(conn)
 
@@ -137,9 +143,9 @@ defmodule Web.FetchProxyTest do
       end
 
       # A header `Proxy-Authorization` of the caller replaces the one of the
-      # setting. The answer of the proxy is the response.
-      response = await(fetch(url, headers: [{"Proxy-Authorization", "Basic d3Jvbmc="}]))
-      assert response.status == 407
+      # setting. The proxy answers 407: a network error.
+      promise = fetch(url, headers: [{"Proxy-Authorization", "Basic d3Jvbmc="}])
+      assert {_error, {:proxy, {:status, 407}}} = failure(promise)
       last = List.last(TestProxy.heads(proxy))
       assert last =~ "\r\nproxy-authorization: Basic d3Jvbmc=\r\n"
       refute last =~ credentials
@@ -407,6 +413,61 @@ defmodule Web.FetchProxyTest do
       # The variables of the machine can give a proxy for `https:`.
       assert {"GET /? ", _version, _entry} = fetch_text("http://localhost:#{port}/")
       assert {"GET /? ", _version, _entry} = fetch_text("https://localhost:#{tls_port}/")
+    end
+  end
+
+  describe "a response with the status 407" do
+    test "of the proxy is a network error, with the opaque entry" do
+      proxy = TestProxy.start(credentials: "user:password")
+      set_env(:proxy, "http://user:other@127.0.0.1:#{proxy.port}")
+
+      for method <- ["GET", "HEAD", "POST"] do
+        promise = fetch("http://origin.test/", method: method)
+        assert {_error, {:proxy, {:status, 407}}} = failure(promise)
+      end
+
+      assert [_get, _head, _post] = TestProxy.heads(proxy)
+      assert [_get, _head, _post] = entries = Performance.get_entries_by_type("resource")
+
+      for entry <- entries do
+        assert entry.response_status == 0
+        assert entry.next_hop_protocol == ""
+      end
+    end
+
+    test "closes the connection at once: the process does not read the body" do
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(listener)
+      set_env(:proxy, "127.0.0.1:#{port}")
+      promise = fetch("http://origin.test/")
+      {:ok, server} = :gen_tcp.accept(listener, 1_000)
+      _head = head(server, "")
+
+      :ok =
+        :gen_tcp.send(
+          server,
+          "HTTP/1.1 407 Proxy Authentication Required\r\ncontent-length: 100\r\n\r\nten bytes."
+        )
+
+      assert {_error, {:proxy, {:status, 407}}} = failure(promise)
+      # The process keeps its promise for some time after the response:
+      # the connection does not stay open for that time.
+      assert {:error, :closed} = :gen_tcp.recv(server, 0, 1_000)
+    end
+
+    test "of the server is a network error, and the next request has a connection",
+         %{port: port} do
+      for protocols <- [[:http1], [:http2]] do
+        use_protocols(protocols)
+        url = "http://127.0.0.1:#{port}/407"
+
+        for method <- ["GET", "HEAD"] do
+          assert {_error, {:proxy, {:status, 407}}} = failure(fetch(url, method: method))
+        end
+
+        assert {"GET /? ", _version, entry} = fetch_text("http://127.0.0.1:#{port}/")
+        assert entry.response_status == 200
+      end
     end
   end
 

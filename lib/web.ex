@@ -347,7 +347,10 @@ defmodule Web do
         `{:http1, reason}` or `{:http2, reason}`. A failure of the proxy
         of the setting `:proxy` before its tunnel is open is
         `{:proxy, reason}`: for example `{:proxy, :econnrefused}`, or
-        `{:proxy, {:status, 407}}` for an answer that is not 2xx.
+        `{:proxy, {:status, 407}}` for an answer that is not 2xx. A
+        response with the status 407 is also `{:proxy, {:status, 407}}`:
+        the Fetch Standard makes it a network error when no user can
+        give the credentials of the proxy.
 
   ## Examples
 

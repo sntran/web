@@ -535,6 +535,16 @@ All notable changes to this project are documented in this file.
   of TLS 1.3 and TLS 1.2 that Erlang/OTP has, also suites with a CBC
   cipher. For a server that has only such a suite, give the option
   `:ciphers` in `config :web, tls_options: [...]`.
+- A TLS connection that can use HTTP/2 (the ALPN protocols have `h2`) does
+  not offer the cipher suites that RFC 9113 prohibits for HTTP/2 (section
+  9.2.2 and Appendix A). The default suites of Erlang/OTP have four such
+  suites: the suites with the key exchanges ECDH_ECDSA and ECDH_RSA, which
+  are not ephemeral. A server can refuse an HTTP/2 connection that has
+  one, with the error INADEQUATE_SECURITY. This is for `Web.fetch/2` with
+  the default protocols or with `http_protocols: [:http2]`, and for
+  `Web.connect/2` with `alpn: ["h2"]`. A connection with only HTTP/1.1
+  (`http_protocols: [:http1]`) offers each default suite. An option
+  `:ciphers` of the setting `tls_options` stays as it is.
 - **Breaking:** the field `cause` of the `Web.TypeError` of a
   `Web.fetch/2` that fails on the network has a new form. An error of the
   socket is the reason of Erlang/OTP, as `Web.connect/2` gives it: for

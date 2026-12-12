@@ -23,6 +23,16 @@ defmodule Web.Socket.TLSTest do
     end)
   end
 
+  # The names of Appendix A of RFC 9113.
+  defp prohibited_names do
+    "test/support/ssl/http2_prohibited_cipher_suites.txt"
+    |> File.read!()
+    |> String.split("\n", trim: true)
+    |> Enum.reject(&String.starts_with?(&1, "#"))
+  end
+
+  defp name(suite), do: suite |> :ssl.suite_to_str() |> List.to_string()
+
   describe "options/2" do
     test "gives one set of defaults" do
       options = TLS.options("example.com")
@@ -81,6 +91,90 @@ defmodule Web.Socket.TLSTest do
       assert options[:server_name_indication] == ~c"caller.test"
       assert options[:alpn_advertised_protocols] == ["h2"]
       assert Keyword.keys(options) == Enum.uniq(Keyword.keys(options))
+    end
+
+    test "gives HTTP/2 only the cipher suites that RFC 9113 permits (section 9.2.2)" do
+      default = :ssl.cipher_suites(:default, :"tlsv1.3")
+      permitted = Enum.filter(default, &TLS.http2_cipher?/1)
+      prohibited = prohibited_names()
+
+      # The default suites of Erlang/OTP have suites of Appendix A: only
+      # these go out of the offer, and the sequence stays.
+      assert default -- permitted == Enum.filter(default, &(name(&1) in prohibited))
+      assert default -- permitted != []
+
+      for alpn <- [["h2"], ["http/1.1", "h2"]] do
+        options = TLS.options("example.com", alpn: alpn)
+        assert options[:ciphers] == permitted
+        assert Keyword.keys(options) == Enum.uniq(Keyword.keys(options))
+      end
+
+      # The protocols can come from the options of `:ssl`, and from the
+      # setting.
+      internal = [alpn_advertised_protocols: ["h2"]]
+      assert TLS.options("example.com", tls_options: internal)[:ciphers] == permitted
+      set_env(internal)
+      assert TLS.options("example.com")[:ciphers] == permitted
+      set_env([])
+
+      # A connection for an other protocol has the default of Erlang/OTP.
+      refute Keyword.has_key?(TLS.options("example.com", alpn: ["http/1.1"]), :ciphers)
+      refute Keyword.has_key?(TLS.options("example.com"), :ciphers)
+
+      # The suites are the default suites of the highest version of the
+      # connection.
+      only_1_2 = Enum.filter(:ssl.cipher_suites(:default, :"tlsv1.2"), &TLS.http2_cipher?/1)
+      assert Enum.all?(only_1_2, &(&1.key_exchange != :any))
+      assert only_1_2 != []
+
+      for {versions, ciphers} <- [
+            {[:"tlsv1.2"], only_1_2},
+            {[:"tlsv1.2", :"tlsv1.1"], only_1_2},
+            {[:"tlsv1.2", :"tlsv1.3"], permitted},
+            {[:"tlsv1.3"], permitted}
+          ] do
+        options = TLS.options("example.com", alpn: ["h2"], tls_options: [versions: versions])
+        assert options[:ciphers] == ciphers
+      end
+
+      set_env(versions: [:"tlsv1.2"])
+      assert TLS.options("example.com", alpn: ["h2"])[:ciphers] == only_1_2
+      set_env([])
+
+      # An option `:ciphers` of the caller or of the setting stays as it is.
+      [suite | _rest] = default -- permitted
+      caller = [alpn: ["h2"], tls_options: [ciphers: [suite]]]
+      assert TLS.options("example.com", caller)[:ciphers] == [suite]
+      set_env(ciphers: [suite])
+      assert TLS.options("example.com", alpn: ["h2"])[:ciphers] == [suite]
+    end
+
+    test "http2_cipher?/1 is equal to Appendix A of RFC 9113 for each cipher suite of Erlang/OTP" do
+      prohibited = prohibited_names()
+      assert length(prohibited) == 276
+
+      suites =
+        Enum.uniq(
+          :ssl.cipher_suites(:all, :"tlsv1.3") ++
+            :ssl.cipher_suites(:all, :"tlsv1.2") ++
+            :ssl.cipher_suites(:anonymous, :"tlsv1.2")
+        )
+
+      results =
+        for suite <- suites do
+          permitted? = TLS.http2_cipher?(suite)
+          assert {name(suite), permitted?} == {name(suite), name(suite) not in prohibited}
+          permitted?
+        end
+
+      # The suites of Erlang/OTP have the two kinds, and each kind of key
+      # exchange and cipher that the rule names.
+      assert Enum.count(results, & &1) > 10
+      assert Enum.count(results, &(not &1)) > 50
+      assert Enum.any?(suites, &(&1.key_exchange == :any))
+      assert Enum.any?(suites, &(&1.key_exchange == :dh_anon and &1.mac == :aead))
+      assert Enum.any?(suites, &(&1.key_exchange == :ecdhe_rsa and &1.mac != :aead))
+      assert Enum.any?(suites, &(&1.key_exchange == :rsa and &1.mac == :aead))
     end
 
     test "keeps the socket binary, raw, and passive" do

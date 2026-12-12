@@ -598,6 +598,47 @@ defmodule Web.Socket.TransportTest do
       assert Transport.alpn(socket) == "h2"
     end
 
+    test "does not offer for HTTP/2 a cipher suite that RFC 9113 prohibits", context do
+      # A default suite of Erlang/OTP with a key exchange that is not
+      # ephemeral: it is in Appendix A of RFC 9113. The server has only
+      # this suite.
+      [suite] =
+        :ssl.filter_cipher_suites(:ssl.cipher_suites(:default, :"tlsv1.2"),
+          key_exchange: &(&1 == :ecdh_ecdsa),
+          cipher: &(&1 == :aes_128_gcm)
+        )
+
+      server = [
+        versions: [:"tlsv1.2"],
+        ciphers: [suite],
+        alpn_preferred_protocols: ["h2", "http/1.1"]
+      ]
+
+      port = tls_server(context.certificate, server)
+      options = [tls: true, tls_options: context.trust]
+
+      # A connection for HTTP/1.1 has the default suites of Erlang/OTP.
+      for alpn <- [[], ["http/1.1"]] do
+        assert {:ok, socket, _times} =
+                 Transport.connect("localhost", port, [alpn: alpn] ++ options)
+
+        assert :ssl.connection_information(socket, [:selected_cipher_suite]) ==
+                 {:ok, [selected_cipher_suite: suite]}
+      end
+
+      # An offer with HTTP/2 does not have the suite: the server finds no
+      # suite of the client.
+      for alpn <- [["h2"], ["h2", "http/1.1"]] do
+        assert {:error, {:tls_alert, {:insufficient_security, _text}}} =
+                 Transport.connect("localhost", port, [alpn: alpn] ++ options)
+      end
+
+      # The caller can give the suites.
+      options = [tls: true, alpn: ["h2"], tls_options: [ciphers: [suite]] ++ context.trust]
+      assert {:ok, socket, _times} = Transport.connect("localhost", port, options)
+      assert Transport.alpn(socket) == "h2"
+    end
+
     test "uses TLS 1.3 or TLS 1.2, the default versions of Erlang/OTP", context do
       options = [tls: true, tls_options: context.trust]
 

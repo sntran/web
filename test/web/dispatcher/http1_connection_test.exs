@@ -625,9 +625,19 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
 
       # The library gives no cipher suites: the connect uses the default
       # suites of Erlang/OTP. Mint gives each suite of the versions. A
-      # caller that gives the option `:ciphers` gets it with no change.
-      assert Keyword.get(library, :ciphers) == Keyword.get(transport, :ciphers)
+      # caller that gives the option `:ciphers` gets it with no change. An
+      # offer with HTTP/2 has the default suites that RFC 9113 permits: see
+      # `Web.Socket.TLS`.
+      ciphers =
+        if "h2" in Keyword.get(transport, :alpn_advertised_protocols, []) do
+          Enum.filter(:ssl.cipher_suites(:default, :"tlsv1.3"), &Web.Socket.TLS.http2_cipher?/1)
+        else
+          Keyword.get(transport, :ciphers)
+        end
+
+      assert Keyword.get(library, :ciphers) == ciphers
       mint = if transport[:ciphers], do: mint, else: Keyword.delete(mint, :ciphers)
+      library = if transport[:ciphers], do: library, else: Keyword.delete(library, :ciphers)
 
       # The library gives the buffer and `nodelay: true` to its sockets,
       # unless the caller gives the option: see `Web.Socket.Transport`.

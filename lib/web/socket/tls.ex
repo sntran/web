@@ -21,7 +21,8 @@ defmodule Web.Socket.TLS do
   #   * the versions are TLS 1.3 and TLS 1.2, or the versions of the
   #     setting `:protocol_version` of the application `:ssl`;
   #   * the cipher suites are the default suites for the versions. They
-  #     have only AEAD ciphers;
+  #     have only AEAD ciphers. For HTTP/2, the offer has fewer suites: see
+  #     "The cipher suites of HTTP/2";
   #   * the renegotiation of TLS 1.2 is secure (RFC 5746), and a
   #     connection of TLS 1.2 can use a session again.
   #
@@ -45,6 +46,24 @@ defmodule Web.Socket.TLS do
   #     `:ssl` checks the certificate against the address of the peer when
   #     the options have no server name: see `for_peer/2`.
 
+  #
+  # ## The cipher suites of HTTP/2
+  #
+  # HTTP/2 on TLS 1.2 does not use the cipher suites of Appendix A of RFC
+  # 9113 (section 9.2.2): the suites with a key exchange that is not
+  # ephemeral, and the suites with a cipher that is not an AEAD cipher. A
+  # server can refuse a connection that has one, with the error
+  # INADEQUATE_SECURITY. The default suites of Erlang/OTP have four such
+  # suites, with the key exchanges ECDH_ECDSA and ECDH_RSA.
+  #
+  # Thus, when the ALPN protocols have `h2`, and no option gives
+  # `:ciphers`, the offer is the default suites without the prohibited
+  # ones: see `http2_cipher?/1`. The server selects a suite of the offer,
+  # thus a connection of HTTP/2 does not have a prohibited suite. The
+  # offer is for the handshake, before the server selects the protocol:
+  # a connection that then uses HTTP/1.1 has the same suites. An option
+  # `:ciphers` of the caller or of the setting stays as it is.
+
   alias Web.Internal.Address
 
   require Record
@@ -62,6 +81,11 @@ defmodule Web.Socket.TLS do
   )
 
   @socket_options [packet: :raw, mode: :binary, active: false]
+
+  # The versions of TLS, from the highest, and the key exchanges of TLS
+  # 1.2 that are ephemeral.
+  @versions [:"tlsv1.3", :"tlsv1.2", :"tlsv1.1", :tlsv1]
+  @ephemeral [:ecdhe_ecdsa, :ecdhe_rsa, :dhe_rsa, :dhe_dss, :ecdhe_psk, :dhe_psk]
   @block_start "-----BEGIN CERTIFICATE-----"
   @block_end "-----END CERTIFICATE-----"
 
@@ -86,6 +110,7 @@ defmodule Web.Socket.TLS do
     |> Keyword.merge(Keyword.get(options, :tls_options, []))
     |> put_server_name(Keyword.get(options, :server_name))
     |> put_alpn(Keyword.get(options, :alpn, []))
+    |> put_ciphers()
     |> Keyword.merge(@socket_options)
     |> verify_options()
   end
@@ -130,6 +155,33 @@ defmodule Web.Socket.TLS do
 
   defp put_alpn(options, []), do: options
   defp put_alpn(options, alpn), do: Keyword.put(options, :alpn_advertised_protocols, alpn)
+
+  # See "The cipher suites of HTTP/2".
+  defp put_ciphers(options) do
+    if "h2" in Keyword.get(options, :alpn_advertised_protocols, []),
+      do: Keyword.put_new_lazy(options, :ciphers, fn -> http2_ciphers(options) end),
+      else: options
+  end
+
+  # The default suites of `:ssl` are the default suites of the highest
+  # version of the connection: the suites of TLS 1.3 include the suites of
+  # TLS 1.2.
+  defp http2_ciphers(options) do
+    versions =
+      Keyword.get_lazy(options, :versions, fn -> Keyword.fetch!(:ssl.versions(), :supported) end)
+
+    highest = Enum.find(@versions, &(&1 in versions))
+    :default |> :ssl.cipher_suites(highest) |> Enum.filter(&http2_cipher?/1)
+  end
+
+  @doc false
+  # Tells if HTTP/2 can use a cipher suite (RFC 9113, section 9.2.2): a
+  # suite of TLS 1.3, or a suite of TLS 1.2 with an ephemeral key exchange
+  # and an AEAD cipher. Each other suite is in Appendix A of the RFC.
+  @spec http2_cipher?(:ssl.erl_cipher_suite()) :: boolean()
+  def http2_cipher?(%{key_exchange: :any}), do: true
+  def http2_cipher?(%{key_exchange: exchange, mac: :aead}), do: exchange in @ephemeral
+  def http2_cipher?(_suite), do: false
 
   defp verify_options(options) do
     if Keyword.get(options, :verify) == :verify_peer do

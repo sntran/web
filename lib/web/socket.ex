@@ -94,7 +94,16 @@ defmodule Web.Socket do
       the setting;
     * `config :web, connect_timeout: ms` - the time to open the connection:
       the look-up of the name, the connects, and the TLS handshake of
-      `secure_transport: "on"`.
+      `secure_transport: "on"`;
+    * `config :web, proxy: ...` - the HTTP proxy of the connection, as for
+      a `tcp:` URL of `Web.fetch/2`. The socket asks the proxy for a tunnel
+      to the host and the port (the method `CONNECT`), and the bytes of
+      the socket go through the tunnel. A failure before the tunnel is
+      open has the cause `{:proxy, reason}`. Through a proxy, the
+      `remote_address` of `opened` is the address of `Web.connect/2`, as
+      with no proxy: the proxy connects to the host, and the socket does
+      not know the address of the host. The `local_address` is the local
+      address of the connection to the proxy.
 
   The socket connects to each IPv4 address of a name in sequence, and then
   to each IPv6 address, until one address accepts the connection.
@@ -116,6 +125,7 @@ defmodule Web.Socket do
   alias Web.Internal.MessageTarget
   alias Web.Promise
   alias Web.ReadableStream
+  alias Web.Socket.Proxy
   alias Web.Socket.Transport
   alias Web.TypeError
   alias Web.WritableStream
@@ -792,11 +802,14 @@ defmodule Web.Socket do
 
   # The connect of `Web.Socket.Transport`: the look-up of the name, the
   # connects to its addresses, and for the secure transport "on" the TLS
-  # handshake, in the time of the setting `:connect_timeout`.
+  # handshake, in the time of the setting `:connect_timeout`. With the
+  # setting `:proxy`, the connection is a tunnel through the proxy: see
+  # `Web.Socket.Proxy`.
   defp connect_transport(state) do
     options = connect_options(state.secure_transport, state.options)
+    route = Proxy.route(:tcp, state.host, state.port)
 
-    with {:ok, socket, _times} <- Transport.connect(state.host, state.port, options) do
+    with {:ok, socket, _times} <- Proxy.connect(route, state.host, state.port, options) do
       {:ok, socket, transport_mode(state.secure_transport)}
     end
   end

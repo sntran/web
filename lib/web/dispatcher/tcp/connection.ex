@@ -20,6 +20,7 @@ defmodule Web.Dispatcher.TCP.Connection do
   @behaviour Web.Dispatcher.RequestProcess
 
   alias Web.Internal.Bytes
+  alias Web.Socket.Proxy
   alias Web.Socket.Transport
 
   @state {__MODULE__, :state}
@@ -104,15 +105,18 @@ defmodule Web.Dispatcher.TCP.Connection do
 
   # A short process connects, thus the process of the request answers each
   # message while the connection opens. The connect has the time of the
-  # setting `:connect_timeout`.
+  # setting `:connect_timeout`. With the setting `:proxy`, the connection
+  # is a tunnel through the proxy: see `Web.Socket.Proxy`.
   defp connect(host, port) do
     owner = self()
     ref = make_ref()
 
     pid =
       spawn_link(fn ->
+        route = Proxy.route(:tcp, host, port)
+
         result =
-          with {:ok, socket, _times} <- Transport.connect(host, port),
+          with {:ok, socket, _times} <- Proxy.connect(route, host, port, []),
                :ok <- Transport.controlling_process(socket, owner),
                do: {:ok, socket}
 

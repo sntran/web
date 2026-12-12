@@ -8,6 +8,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
   import Bitwise
 
   alias Web.Dispatcher.HTTP
+  alias Web.Dispatcher.HTTP.Exchange
   alias Web.Dispatcher.HTTP.HPACK
   alias Web.Dispatcher.HTTP.HTTP2
   alias Web.Dispatcher.HTTP.HTTP2.Frame
@@ -834,6 +835,49 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
 
       {:ok, conn} = HTTP2.close(conn)
       assert HTTP2.request(conn, "POST", "/", [], body) == {:error, conn, {:http2, :closed}}
+    end
+
+    # `Exchange.body_argument/2` makes the body argument of a request from
+    # a body in memory.
+    test "in memory goes as one block in the window, and with its length above it", context do
+      {conn, server} = ready(context)
+      window = :binary.copy("w", 65_535)
+
+      # A body of the size of the window goes with the request.
+      assert Exchange.body_argument(conn, {:data, [window]}) == {[window], "", :sent}
+      assert Exchange.body_argument(conn, {:data, ""}) == {"", "", :sent}
+
+      # One byte more: the body goes in pieces, and the argument has the
+      # length.
+      assert Exchange.body_argument(conn, {:data, [window, "x"]}) ==
+               {{:stream, 65_536}, window <> "x", :ready}
+
+      # A request with no body, and a body from a stream.
+      assert Exchange.body_argument(conn, nil) == {nil, "", :sent}
+      assert Exchange.body_argument(conn, :stream) == {:stream, "", :waiting}
+      assert Exchange.body_argument(conn, {:stream, ["a"]}) == {:stream, "", :waiting}
+
+      # The window of the connection is the limit when it is smaller than
+      # the window of a new stream.
+      assert {:ok, conn, _ref} = HTTP2.request(conn, "POST", "/", [], :binary.copy("a", 65_000))
+      assert [{:headers, 1, block, false, true, nil, nil} | data] = sent(server, 5)
+      assert {"content-length", "65000"} in fields(block)
+      assert length(data) == 4
+      assert HTTP2.get_window_size(conn, :connection) == 535
+
+      small = :binary.copy("b", 535)
+      assert Exchange.body_argument(conn, {:data, small}) == {small, "", :sent}
+
+      assert {{:stream, 536} = argument, pending, :ready} =
+               Exchange.body_argument(conn, {:data, [small, "b"]})
+
+      assert pending == small <> "b"
+
+      # The request with that argument has the length of the body.
+      assert {:ok, conn, _ref} = HTTP2.request(conn, "POST", "/", [], argument)
+      assert [{:headers, 3, block, false, true, nil, nil}] = sent(server, 1)
+      assert for({"content-length", value} <- fields(block), do: value) == ["536"]
+      sent_nothing(conn, server)
     end
 
     test "of iodata that is larger than a window is an error", context do

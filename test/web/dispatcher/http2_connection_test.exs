@@ -2104,6 +2104,46 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
       assert conn.state == {:goaway, :no_error, "now"}
     end
 
+    # Section 6.8: a server must not make the last stream identifier
+    # larger. The streams above the first identifier got their error, and
+    # their requests can be on a different connection. They do not come
+    # back.
+    test "a second GOAWAY frame with a larger identifier brings no stream back", context do
+      {conn, server} = ready(context)
+      {conn, first, 1, _fields} = get(conn, server)
+      {conn, second, 3, _fields} = get(conn, server)
+      {conn, third, 5, _fields} = get(conn, server)
+
+      assert {:ok, conn, events} = push(conn, [{:goaway, 1, :no_error, "one"}])
+
+      assert Enum.sort(events) ==
+               Enum.sort([
+                 {:error, second, {:http2, :unprocessed}},
+                 {:error, third, {:http2, :unprocessed}}
+               ])
+
+      for last <- [3, 5, 0x7FFFFFFF], reduce: conn do
+        conn ->
+          assert {:ok, conn, []} = push(conn, [{:goaway, last, :no_error, "two"}])
+          assert conn.state == {:goaway, :no_error, "two"}
+          assert HTTP2.open_request_count(conn) == 1
+          assert HTTP2.get_window_size(conn, {:request, second}) == 0
+          conn
+      end
+
+      # The connection takes no new request.
+      assert {:error, ^conn, {:http2, :closed_for_writing}} =
+               HTTP2.request(conn, "GET", "/", [], nil)
+
+      # A response on a stream that got its error gives no event. The
+      # response of the stream that the server processed comes.
+      frames = [ok(3), {:data, 3, "late", true, nil}, ok(5, [], true), ok(1, [], true)]
+      assert {:ok, conn, events} = push(conn, frames)
+      assert events == [{:status, first, 200}, {:headers, first, []}, {:done, first}]
+      assert HTTP2.open_request_count(conn) == 0
+      sent_nothing(conn, server)
+    end
+
     test "the body of a request that the server processes continues", context do
       {conn, server} = ready(context)
       assert {:ok, conn, ref} = HTTP2.request(conn, "POST", "/", [], :stream)

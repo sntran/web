@@ -143,8 +143,12 @@ defmodule Web.URLPattern.RegExpTest do
     # A class expression as data, with its text in the syntax of the flag v
     # and the set of the characters that it matches.
     defp class_expression do
+      # The characters of a leaf have no repeat. `uniq_list_of/2` is not
+      # applicable: on an alphabet that is small, it stops with an error
+      # after 10 repeats in sequence.
       leaf =
-        gen all(chars <- uniq_list_of(member_of(@alphabet), min_length: 1, max_length: 5)) do
+        gen all(chars <- list_of(member_of(@alphabet), min_length: 1, max_length: 5)) do
+          chars = Enum.uniq(chars)
           {"[" <> List.to_string(chars) <> "]", MapSet.new(chars)}
         end
 

@@ -9,7 +9,8 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
 
   alias Web.Dispatcher.HTTP.Conn
   alias Web.Dispatcher.HTTP.HTTP1
-  alias Web.Dispatcher.HTTP.Transport
+  alias Web.Socket.TLS
+  alias Web.Socket.Transport
 
   @ssl_directory Path.expand("../../support/ssl", __DIR__)
   @cacertfile Path.join(@ssl_directory, "test_ca.pem")
@@ -544,24 +545,26 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
                Conn.connect(:http, {127, 0, 0, 1}, context.port, [protocols: [:http2]] ++ options)
     end
 
+    test "gives a socket that sends each write at once, unless the caller sets nodelay off",
+         context do
+      for protocols <- [[:http1], [:http2]] do
+        options = [hostname: "localhost", mode: :passive, protocols: protocols]
+        assert {:ok, conn} = Conn.connect(:http, {127, 0, 0, 1}, context.port, options)
+        assert Transport.getopts(Conn.get_socket(conn), [:nodelay]) == {:ok, [nodelay: true]}
+        Conn.close(conn)
+
+        options = [transport_opts: [nodelay: false, timeout: 1_000]] ++ options
+        assert {:ok, conn} = Conn.connect(:http, {127, 0, 0, 1}, context.port, options)
+        assert Transport.getopts(Conn.get_socket(conn), [:nodelay]) == {:ok, [nodelay: false]}
+        Conn.close(conn)
+      end
+    end
+
     test "gives the error of the socket", context do
       :gen_tcp.close(context.listener)
 
       assert Conn.connect(:http, {127, 0, 0, 1}, context.port, hostname: "localhost") ==
                {:error, %Mint.TransportError{reason: :econnrefused}}
-    end
-  end
-
-  describe "the options of the socket" do
-    test "try IPv6 first with :inet6, and then IPv4 when :inet4 permits it", context do
-      connect = fn options ->
-        Transport.connect(:http, "localhost", "localhost", context.port, options)
-      end
-
-      # The system can have no IPv6: the connect then goes to IPv4.
-      assert {:ok, socket} = connect.(inet6: true)
-      :gen_tcp.close(socket)
-      assert {:error, %Mint.TransportError{}} = connect.(inet6: true, inet4: false)
     end
   end
 
@@ -607,7 +610,11 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
 
       library =
         ssl_options(fn ->
-          Transport.connect(:https, {127, 0, 0, 1}, "localhost", context.port, transport)
+          Conn.connect(:https, {127, 0, 0, 1}, context.port,
+            hostname: "localhost",
+            protocols: [:http1],
+            transport_opts: transport
+          )
         end)
 
       functions = [:partial_chain, :customize_hostname_check]
@@ -618,14 +625,22 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       assert Keyword.get(library, :ciphers) == Keyword.get(transport, :ciphers)
       mint = if transport[:ciphers], do: mint, else: Keyword.delete(mint, :ciphers)
 
-      assert Enum.sort(Keyword.drop(library, functions)) ==
+      # The library gives the buffer of its sockets: see
+      # `Web.Socket.Transport`. The HTTP client gives `nodelay: true`,
+      # unless the caller gives the option. Each option is one time in the
+      # options.
+      assert Keyword.get(library, :buffer) == 65_536
+      assert Keyword.get(library, :nodelay) == Keyword.get(transport, :nodelay, true)
+      assert Keyword.keys(library) == Enum.uniq(Keyword.keys(library))
+      socket = if Keyword.has_key?(transport, :nodelay), do: [:buffer], else: [:buffer, :nodelay]
+
+      assert Enum.sort(Keyword.drop(library, socket ++ functions)) ==
                Enum.sort(Keyword.drop(mint, functions))
 
-      assert Keyword.keys(library) -- functions == Keyword.keys(mint) -- functions
       {library, mint}
     end
 
-    test "are the options of Mint", context do
+    test "are the options of Mint, with the buffer and nodelay of the library", context do
       # The server closes each connection: the options are the result.
       spawn_link(fn -> close_each(context.listener) end)
 
@@ -640,6 +655,8 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
             [versions: [:"tlsv1.2"]],
             [versions: [:"tlsv1.2"], ciphers: :ssl.cipher_suites(:default, :"tlsv1.2")],
             [alpn_advertised_protocols: ["h2"], depth: 2, timeout: 1_000],
+            [server_name_indication: ~c"example.com"],
+            [nodelay: false],
             [partial_chain: &Function.identity/1, customize_hostname_check: []]
           ] do
         {library, mint} = compare(context, transport)
@@ -671,19 +688,42 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       match = library[:customize_hostname_check][:match_fun]
       mint_match = mint[:customize_hostname_check][:match_fun]
 
+      # The function of the library is `Web.Socket.TLS.match_fun/2`. It
+      # gives the answer of the function of Mint for these identifiers.
+      # `:ssl` gives an IP address as `{:ip, address}`: the library does
+      # not accept the text of an IP address as a DNS name, and Mint
+      # does. See the tests of `Web.Socket.TLS`.
+      #
+      # `:default` asks for the answer of `:public_key`: for a DNS name,
+      # the same name in an entry `dNSName`, with no case of the ASCII
+      # letters.
+      final = fn
+        :default, {:dns_id, name}, {:dNSName, presented} ->
+          :string.lowercase(name) == :string.lowercase(presented)
+
+        :default, {:dns_id, _name}, {:iPAddress, _bytes} ->
+          false
+
+        answer, _reference, _presented ->
+          answer
+      end
+
       for {reference, presented} <- [
             {{:dns_id, ~c"a.example.com"}, {:dNSName, ~c"*.example.com"}},
             {{:dns_id, ~c"A.EXAMPLE.com"}, {:dNSName, ~c"*.example.COM"}},
             {{:dns_id, ~c"a.b.example.com"}, {:dNSName, ~c"*.example.com"}},
             {{:dns_id, ~c"example"}, {:dNSName, ~c"*.example"}},
-            {{:dns_id, ~c"127.0.0.1"}, {:iPAddress, [127, 0, 0, 1]}},
             {{:dns_id, ~c"127.0.0.1"}, {:iPAddress, [127, 0, 0, 2]}},
             {{:dns_id, ~c"localhost"}, {:iPAddress, [127, 0, 0, 1]}},
             {{:dns_id, ~c"localhost"}, {:dNSName, ~c"localhost"}},
             {{:ip, {127, 0, 0, 1}}, {:iPAddress, [127, 0, 0, 1]}}
           ] do
-        assert match.(reference, presented) == mint_match.(reference, presented)
+        assert final.(match.(reference, presented), reference, presented) ==
+                 final.(mint_match.(reference, presented), reference, presented)
       end
+
+      assert mint_match.({:dns_id, ~c"127.0.0.1"}, {:iPAddress, [127, 0, 0, 1]})
+      refute match.({:dns_id, ~c"127.0.0.1"}, {:iPAddress, [127, 0, 0, 1]})
     end
 
     test "check the certificate of the server" do
@@ -708,11 +748,12 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       end)
 
       connect = fn hostname, options ->
-        Transport.connect(:https, {127, 0, 0, 1}, hostname, port, options)
+        options = [hostname: hostname, protocols: [:http1], transport_opts: options]
+        Conn.connect(:https, {127, 0, 0, 1}, port, options)
       end
 
-      assert {:ok, socket} = connect.("localhost", cacertfile: @cacertfile)
-      :ssl.close(socket)
+      assert {:ok, conn} = connect.("localhost", cacertfile: @cacertfile)
+      Conn.close(conn)
 
       # The CA of the test is not a CA of the system.
       assert {:error, %Mint.TransportError{reason: {:tls_alert, {:unknown_ca, _text}}}} =
@@ -737,38 +778,39 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       other = root("Other", valid)
       expired = root("Expired", {{2001, 1, 1}, {2002, 1, 1}})
 
-      assert Transport.partial_chain({:cacerts, [trusted]}, [other, trusted]) ==
+      assert TLS.partial_chain({:cacerts, [trusted]}, [other, trusted]) ==
                {:trusted_ca, trusted}
 
-      assert Transport.partial_chain({:cacerts, [trusted]}, [other]) == :unknown_ca
+      assert TLS.partial_chain({:cacerts, [trusted]}, [other]) == :unknown_ca
 
       # An expired certificate at the start of the chain does not count.
-      assert Transport.partial_chain({:cacerts, [expired]}, [expired]) == :unknown_ca
+      assert TLS.partial_chain({:cacerts, [expired]}, [expired]) == :unknown_ca
 
-      assert Transport.partial_chain({:cacerts, [trusted]}, [expired, trusted]) ==
+      assert TLS.partial_chain({:cacerts, [trusted]}, [expired, trusted]) ==
                {:trusted_ca, trusted}
 
       # The entries of the CA certificates of the system.
       entries = [{:cert, trusted, :public_key.pkix_decode_cert(trusted, :otp)}]
-      assert Transport.partial_chain({:cacerts, entries}, [trusted]) == {:trusted_ca, trusted}
+      options = TLS.options("localhost", tls_options: [cacerts: entries])
+      assert options[:partial_chain].([trusted]) == {:trusted_ca, trusted}
 
       # A file of CA certificates.
       [{:Certificate, ca, :not_encrypted}] = :public_key.pem_decode(File.read!(@cacertfile))
-      assert Transport.partial_chain({:file, @cacertfile}, [ca]) == {:trusted_ca, ca}
+      assert TLS.partial_chain({:file, @cacertfile}, [ca]) == {:trusted_ca, ca}
     end
 
     test "reads the years of UTCTime and GeneralizedTime (RFC 5280, section 4.1.2.5)" do
       # 1990 is a UTCTime "90", and 2049 a GeneralizedTime.
       old = root("Old", {{1990, 1, 1}, {2049, 1, 1}})
-      assert Transport.partial_chain({:cacerts, [old]}, [old]) == {:trusted_ca, old}
+      assert TLS.partial_chain({:cacerts, [old]}, [old]) == {:trusted_ca, old}
 
       # 1950 is a UTCTime "50": the first year of the UTCTime.
       first = root("First", {{1950, 1, 1}, {2049, 1, 1}})
-      assert Transport.partial_chain({:cacerts, [first]}, [first]) == {:trusted_ca, first}
+      assert TLS.partial_chain({:cacerts, [first]}, [first]) == {:trusted_ca, first}
 
       # 2051 to 2060: the certificate is not valid yet.
       later = root("Later", {{2051, 1, 1}, {2060, 1, 1}})
-      assert Transport.partial_chain({:cacerts, [later]}, [later]) == :unknown_ca
+      assert TLS.partial_chain({:cacerts, [later]}, [later]) == :unknown_ca
     end
   end
 
@@ -777,7 +819,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
   # suites of TLS 1.2 (for example with a CBC cipher) gets no connection,
   # unless the caller gives these suites.
   test "a TLS connection offers only the default cipher suites of Erlang/OTP" do
-    refute Keyword.has_key?(Transport.tls_options("localhost", []), :ciphers)
+    refute Keyword.has_key?(TLS.options("localhost"), :ciphers)
 
     all = :ssl.filter_cipher_suites(:ssl.cipher_suites(:all, :"tlsv1.2"), [])
     old = all -- :ssl.cipher_suites(:default, :"tlsv1.2")
@@ -797,25 +839,23 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
     spawn_link(fn -> handshake_each(listener) end)
     options = [cacertfile: @cacertfile, versions: [:"tlsv1.2"]]
 
+    connect = fn options ->
+      options = [hostname: "localhost", protocols: [:http1], transport_opts: options]
+      Conn.connect(:https, {127, 0, 0, 1}, port, options)
+    end
+
     assert {:error, %Mint.TransportError{reason: {:tls_alert, {alert, _text}}}} =
-             Transport.connect(:https, {127, 0, 0, 1}, "localhost", port, options)
+             connect.(options)
 
     assert alert in [:insufficient_security, :handshake_failure]
 
-    assert {:ok, socket} =
-             Transport.connect(
-               :https,
-               {127, 0, 0, 1},
-               "localhost",
-               port,
-               [ciphers: old] ++ options
-             )
+    assert {:ok, conn} = connect.([ciphers: old] ++ options)
 
     assert {:ok, [selected_cipher_suite: suite]} =
-             :ssl.connection_information(socket, [:selected_cipher_suite])
+             :ssl.connection_information(Conn.get_socket(conn), [:selected_cipher_suite])
 
     assert suite in old
-    :ssl.close(socket)
+    Conn.close(conn)
     :ssl.close(listener)
   end
 

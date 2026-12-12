@@ -9,38 +9,32 @@ defmodule Web.Internal.AddressTest do
   defp ipv4, do: tuple({integer(0..255), integer(0..255), integer(0..255), integer(0..255)})
   defp ipv6, do: map(list_of(integer(0..65_535), length: 8), &List.to_tuple/1)
 
-  describe "ip/1 and endpoint/1" do
-    property "give the tuple of each IPv4 address" do
+  describe "ip/1" do
+    property "gives the tuple of each IPv4 address" do
       check all(address <- ipv4()) do
         text = address |> :inet.ntoa() |> to_string()
         assert Address.ip(text) == {:ok, address}
-        assert Address.endpoint(text) == address
-        assert Address.mint(text) == address
       end
     end
 
-    property "give the tuple of each IPv6 address, with or with no brackets" do
+    property "gives the tuple of each IPv6 address, with or with no brackets" do
       check all(address <- ipv6()) do
         text = address |> :inet.ntoa() |> to_string()
         assert Address.ip(text) == {:ok, address}
         assert Address.ip("[" <> text <> "]") == {:ok, address}
-        assert Address.endpoint("[" <> text <> "]") == address
       end
     end
 
-    test "keep a name, for a lookup by the connect" do
+    test "gives no address for a name: the connect looks up the name" do
       for host <- ["localhost", "example.com", "1.2.3", "[localhost]", "[::1", "[::1]x"] do
         assert Address.ip(host) == :error
-        assert Address.endpoint(host) == String.to_charlist(host)
-        assert Address.mint(host) == host
       end
     end
   end
 
-  test "hostname/1 and mint_options/2 remove the brackets of an IPv6 address" do
+  test "hostname/1 removes the brackets of an IPv6 address" do
     assert Address.hostname("[::1]") == "::1"
     assert Address.hostname("example.com") == "example.com"
-    assert Address.mint_options("[::1]", mode: :passive) == [hostname: "::1", mode: :passive]
   end
 
   test "format/2 puts brackets on an IPv6 address" do
@@ -48,6 +42,13 @@ defmodule Web.Internal.AddressTest do
     assert Address.format("[::1]", 80) == "[::1]:80"
     assert Address.format("127.0.0.1", 80) == "127.0.0.1:80"
     assert Address.format("localhost", 80) == "localhost:80"
+  end
+
+  property "format/2 gives the same text for an address tuple and for its text" do
+    check all(address <- one_of([ipv4(), ipv6()]), port <- integer(0..65_535)) do
+      text = address |> :inet.ntoa() |> to_string()
+      assert Address.format(address, port) == Address.format(text, port)
+    end
   end
 
   describe "a connection to an IPv4 address" do

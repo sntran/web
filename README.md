@@ -381,7 +381,7 @@ network:
 
 | Setting                             | Default   | Time                                                              |
 | ----------------------------------- | --------- | ----------------------------------------------------------------- |
-| `config :web, connect_timeout: ms`  | 10000 ms  | To open a connection.                                             |
+| `config :web, connect_timeout: ms`  | 10000 ms  | To open a connection: the look-up, the connects, and TLS.         |
 | `config :web, receive_timeout: ms`  | 300000 ms | To wait for the response headers, or for the next part of a body. |
 
 A request that fails for one of these limits rejects with `Web.TypeError`,
@@ -603,10 +603,12 @@ to_string(chunk.value)
 ```
 
 An IPv6 address has brackets, as in a URL: `Web.connect("[::1]:8080")`, or
-`Web.connect(%{hostname: "::1", port: 8080})`. The socket reads its
-connection only when the readable side wants data: it asks for one message
-of the connection for each pull of the stream. Thus the readable side keeps
-the bytes of its high water mark at most (64 KiB), and one message more.
+`Web.connect(%{hostname: "::1", port: 8080})`. For a name, the socket
+connects to each IPv4 address in sequence, and then to each IPv6 address,
+as `fetch` does. The socket reads its connection only when the readable
+side wants data: it asks for one message of the connection for each pull
+of the stream. Thus the readable side keeps the bytes of its high water
+mark at most (64 KiB), and one message more.
 
 The socket closes as the Sockets API specifies. `Socket.close/2` cancels
 the readable side and aborts the writable side with its reason, and the
@@ -621,11 +623,15 @@ protocols of the TLS handshake, and `opened` gives the protocol that the
 server selected.
 
 A TLS socket verifies the certificate of the server and its host name,
-with the trust store of the operating system. `fetch` does the same. The
-setting `:tls_options` gives TLS options to the two functions: a keyword
-list of options of the Erlang application `:ssl`. Each new connection
-reads the setting. For example, this setting names a file of private
-certificate authorities:
+with the trust store of the operating system. `fetch` does the same: the
+two functions have one TLS client, with TLS 1.3 and TLS 1.2. A wildcard
+name of a certificate is for one label (`*.example.com` is for
+`a.example.com`, and not for `a.b.example.com`). A host that is an IP
+address must be in an entry `iPAddress` of the certificate, and the
+handshake has no server name for it. The setting `:tls_options` gives TLS
+options to the two functions: a keyword list of options of the Erlang
+application `:ssl`. Each new connection reads the setting. For example,
+this setting names a file of private certificate authorities:
 
 ```elixir
 config :web, tls_options: [cacertfile: "/etc/ssl/private-ca.pem"]

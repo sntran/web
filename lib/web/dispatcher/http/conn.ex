@@ -2,61 +2,106 @@ defmodule Web.Dispatcher.HTTP.Conn do
   @moduledoc false
 
   # A connection of the HTTP client: `Web.Dispatcher.HTTP.HTTP1` for
-  # HTTP/1.1, and `Mint.HTTP2` for HTTP/2. `connect/4` opens the socket and
-  # selects the protocol; each other function goes to the module of the
-  # protocol.
+  # HTTP/1.1, and `Mint.HTTP2` for HTTP/2. `connect/4` opens the socket
+  # with `Web.Socket.Transport`, and selects the protocol; each other
+  # function goes to the module of the protocol.
+  #
+  # The cause of an error of the socket is a `%Mint.TransportError{}` with
+  # the reason of `Web.Socket.Transport`.
 
   alias Web.Dispatcher.HTTP.HTTP1
-  alias Web.Dispatcher.HTTP.Transport
+  alias Web.Internal.ResourceTiming
+  alias Web.Socket.Transport
 
   @type t :: HTTP1.t() | Mint.HTTP2.t()
 
+  # The key of the connection timing info in the private data of a
+  # connection.
+  @timing :web_connection_timing
+
   @doc """
-  Opens a connection. The options:
+  Opens a connection to a host: a name or an address. The options:
 
     * `:hostname` (required): the host of the URL, for the header `Host`
       and for the TLS checks.
     * `:protocols`: `[:http1]`, `[:http2]`, or the two (the default).
     * `:mode`: `:active` (the default) or `:passive`.
-    * `:transport_opts`: the options of the socket and of TLS, see
-      `Web.Dispatcher.HTTP.Transport.connect/5`.
+    * `:transport_opts`: `:timeout`, the time for the connect, and options
+      of the socket: options of `:gen_tcp` for `http`, and options of
+      `:ssl` for `https`, which come before the setting `:tls_options`.
+      The socket has `nodelay: true`, unless an option or the setting
+      gives `nodelay: false`.
     * the options of `Mint.HTTP2`, for example `:client_settings`.
 
   The protocol is the protocol of Mint 1.x for the same options: with TLS,
   ALPN selects HTTP/2 (`h2`) or HTTP/1.1. With no TLS, `[:http2]` is HTTP/2
   with prior knowledge, and the two protocols are HTTP/1.1.
+
+  The connection has its connection timing info in its private data (the
+  steps "obtain a connection" and "create a connection" of the Fetch
+  Standard): see `timing/1`.
   """
   @spec connect(:http | :https, :inet.ip_address() | String.t(), :inet.port_number(), keyword()) ::
           {:ok, t()} | {:error, term()}
-  def connect(scheme, address, port, options) do
+  def connect(scheme, host, port, options) do
     hostname = Keyword.fetch!(options, :hostname)
     protocols = options |> Keyword.get(:protocols, [:http1, :http2]) |> Enum.sort()
-    transport = Keyword.get(options, :transport_opts, [])
 
-    transport =
-      case alpn(scheme, protocols) do
-        nil -> transport
-        alpn -> Keyword.put(transport, :alpn_advertised_protocols, alpn)
-      end
+    case Transport.connect(host, port, transport_options(scheme, hostname, protocols, options)) do
+      {:ok, socket, times} ->
+        with {:ok, conn} <- initiate(scheme, socket, hostname, port, protocols, options),
+             do: {:ok, put_private(conn, @timing, timing(scheme, conn, times))}
 
-    with {:ok, socket} <- Transport.connect(scheme, address, hostname, port, transport) do
-      case protocol(scheme, socket, protocols) do
-        :http1 ->
-          HTTP1.initiate(scheme, socket, hostname, port, options)
-
-        :http2 ->
-          Mint.HTTP2.initiate(scheme, socket, hostname, port, options)
-
-        {:error, reason} ->
-          :ssl.close(socket)
-          {:error, %Mint.TransportError{reason: reason}}
-      end
+      {:error, reason} ->
+        {:error, %Mint.TransportError{reason: reason}}
     end
   end
 
-  defp alpn(:https, [:http2]), do: ["h2"]
-  defp alpn(:https, [:http1, :http2]), do: ["http/1.1", "h2"]
-  defp alpn(_scheme, _protocols), do: nil
+  # The socket sends each write at once. A request can be more than one
+  # write: the head and then each part of a stream body, or the last
+  # message of the TLS handshake and then the request. Without the option,
+  # a write waits for the acknowledgement of the write before it (the
+  # algorithm of Nagle), and the server can hold that acknowledgement for
+  # 40 ms.
+  @tcp_options [nodelay: true]
+
+  defp transport_options(scheme, hostname, protocols, options) do
+    {timeout, transport} = options |> Keyword.get(:transport_opts, []) |> Keyword.pop(:timeout)
+    timeout = if timeout == nil, do: [], else: [timeout: timeout]
+
+    case scheme do
+      :http ->
+        [tcp_options: tcp_options(transport)] ++ timeout
+
+      :https ->
+        tls = [tls: true, host: hostname, alpn: alpn(protocols), tls_options: transport]
+        tls ++ [tcp_options: @tcp_options] ++ timeout
+    end
+  end
+
+  # The options of the caller stay first: `:gen_tcp` needs this for the
+  # option `:inet_backend`.
+  defp tcp_options(transport) do
+    if List.keymember?(transport, :nodelay, 0), do: transport, else: transport ++ @tcp_options
+  end
+
+  defp alpn([:http2]), do: ["h2"]
+  defp alpn([:http1, :http2]), do: ["http/1.1", "h2"]
+  defp alpn([:http1]), do: []
+
+  defp initiate(scheme, socket, hostname, port, protocols, options) do
+    case protocol(scheme, socket, protocols) do
+      :http1 ->
+        HTTP1.initiate(scheme, socket, hostname, port, options)
+
+      :http2 ->
+        Mint.HTTP2.initiate(scheme, socket, hostname, port, options)
+
+      {:error, reason} ->
+        Transport.close(socket)
+        {:error, %Mint.TransportError{reason: reason}}
+    end
+  end
 
   defp protocol(_scheme, _socket, [:http1]), do: :http1
   defp protocol(:http, _socket, [:http2]), do: :http2
@@ -66,13 +111,28 @@ defmodule Web.Dispatcher.HTTP.Conn do
   # section 3.2), or none. HTTP/2 needs ALPN with TLS (RFC 9113, section
   # 3.2).
   defp protocol(:https, socket, protocols) do
-    case :ssl.negotiated_protocol(socket) do
-      {:ok, "h2"} -> :http2
-      {:ok, "http/1.1"} -> :http1
-      {:error, :protocol_not_negotiated} when protocols != [:http2] -> :http1
-      {:error, reason} -> {:error, reason}
+    case Transport.alpn(socket) do
+      "h2" -> :http2
+      "http/1.1" -> :http1
+      nil when protocols != [:http2] -> :http1
+      _other -> {:error, :protocol_not_negotiated}
     end
   end
+
+  defp timing(scheme, conn, times) do
+    ResourceTiming.connection(
+      times.lookup_start,
+      times.lookup_end,
+      times.connect_start,
+      times.connect_end,
+      times.secure_start,
+      ResourceTiming.alpn(scheme, protocol(conn))
+    )
+  end
+
+  @doc "The connection timing info of a connection that `connect/4` opened."
+  @spec timing(t()) :: ResourceTiming.connection() | nil
+  def timing(conn), do: get_private(conn, @timing)
 
   @doc "The protocol of the connection."
   @spec protocol(t()) :: :http1 | :http2

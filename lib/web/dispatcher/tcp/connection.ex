@@ -6,11 +6,12 @@ defmodule Web.Dispatcher.TCP.Connection do
   # and keep their state in its process dictionary. They are the callbacks
   # of `Web.Dispatcher.RequestProcess`.
   #
-  # A short process opens the connection, and gives the socket to the
-  # process of the request. The process then writes the request body, and
-  # gives the event `:open`. Each message of the socket comes to the process
-  # directly. The events of the body are `{:data, piece}` for each message,
-  # and `:done` when the peer closes the connection, or `{:error, reason}`.
+  # A short process opens the connection with `Web.Socket.Transport`, and
+  # gives the socket to the process of the request. The process then writes
+  # the request body, and gives the event `:open`. Each message of the
+  # socket comes to the process directly. The events of the body are
+  # `{:data, piece}` for each message, and `:done` when the peer closes the
+  # connection, or `{:error, reason}`.
   #
   # The process asks its socket for one message at a time, and stops to ask
   # while it has 64 KiB that no reader took: the backpressure. See
@@ -18,8 +19,8 @@ defmodule Web.Dispatcher.TCP.Connection do
 
   @behaviour Web.Dispatcher.RequestProcess
 
-  alias Web.Internal.Address
   alias Web.Internal.Bytes
+  alias Web.Socket.Transport
 
   @state {__MODULE__, :state}
   @events {__MODULE__, :events}
@@ -102,21 +103,17 @@ defmodule Web.Dispatcher.TCP.Connection do
   # ---------------------------------------------------------------------------
 
   # A short process connects, thus the process of the request answers each
-  # message while the connection opens.
+  # message while the connection opens. The connect has the time of the
+  # setting `:connect_timeout`.
   defp connect(host, port) do
     owner = self()
     ref = make_ref()
-    # A message of the socket has 64 KiB at most. The default buffer of
-    # `:gen_tcp` gives messages of approximately 9 KiB: a stream read gave
-    # 470 MiB/s with it, and 1685 MiB/s with this buffer.
-    options = [:binary, packet: :raw, active: false, buffer: 65_536]
-    timeout = Web.Application.connect_timeout()
 
     pid =
       spawn_link(fn ->
         result =
-          with {:ok, socket} <- :gen_tcp.connect(Address.endpoint(host), port, options, timeout),
-               :ok <- :gen_tcp.controlling_process(socket, owner),
+          with {:ok, socket, _times} <- Transport.connect(host, port),
+               :ok <- Transport.controlling_process(socket, owner),
                do: {:ok, socket}
 
         send(owner, {ref, result})
@@ -145,14 +142,14 @@ defmodule Web.Dispatcher.TCP.Connection do
   end
 
   defp handle({:tcp_closed, socket}, %{phase: :open, socket: socket} = state) do
-    :gen_tcp.close(socket)
+    Transport.close(socket)
     emit(:done)
     put(%{state | phase: :done, socket: nil, armed?: false})
     :handled
   end
 
   defp handle({:tcp_error, socket, reason}, %{phase: :open, socket: socket} = state) do
-    :gen_tcp.close(socket)
+    Transport.close(socket)
     put(fail(%{state | socket: nil}, reason))
     :handled
   end
@@ -167,13 +164,13 @@ defmodule Web.Dispatcher.TCP.Connection do
         listen(%{state | phase: :open, body: nil})
 
       {:error, reason} ->
-        :gen_tcp.close(state.socket)
+        Transport.close(state.socket)
         fail(%{state | socket: nil}, reason)
     end
   end
 
   defp send_body(_socket, nil), do: :ok
-  defp send_body(socket, body), do: :gen_tcp.send(socket, body)
+  defp send_body(socket, body), do: Transport.send(socket, body)
 
   # The socket gives its next message, and then waits. Thus the mailbox has
   # one message of the socket at most. The flag is set before the socket can
@@ -185,13 +182,13 @@ defmodule Web.Dispatcher.TCP.Connection do
     armed = %{state | armed?: true}
     put(armed)
 
-    case :inet.setopts(state.socket, active: :once) do
+    case Transport.setopts(state.socket, active: :once) do
       :ok ->
         armed
 
       # The socket is closed: no message comes. The body fails.
       {:error, reason} ->
-        :gen_tcp.close(state.socket)
+        Transport.close(state.socket)
         fail(%{state | socket: nil}, reason)
     end
   end
@@ -215,7 +212,7 @@ defmodule Web.Dispatcher.TCP.Connection do
     # before the stop.
     receive do
       # coveralls-ignore-next-line
-      {^ref, {:ok, socket}} -> :gen_tcp.close(socket)
+      {^ref, {:ok, socket}} -> Transport.close(socket)
     after
       0 -> :ok
     end
@@ -224,7 +221,7 @@ defmodule Web.Dispatcher.TCP.Connection do
   end
 
   defp stop(%{socket: socket} = state) when socket != nil do
-    :gen_tcp.close(socket)
+    Transport.close(socket)
     stop(%{state | socket: nil})
   end
 

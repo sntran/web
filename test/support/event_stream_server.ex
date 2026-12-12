@@ -4,7 +4,8 @@ defmodule Web.Test.EventStreamServer do
   # An HTTP/1.1 server for the tests of `Web.EventSource`. The test gives
   # each response, one part at a time:
   #
-  #   * `start/1` gives the port. For each request, the server sends
+  #   * `start/1` gives the port. Call it in the test process: the server
+  #     stops when the test ends. For each request, the server sends
   #     `{:event_stream_request, conn, request}` to the test process. `conn`
   #     is the process of the connection, and `request` is a map with
   #     `:method`, `:target`, and `:headers` (names in lowercase).
@@ -25,7 +26,9 @@ defmodule Web.Test.EventStreamServer do
       :gen_tcp.listen(0, [:binary, packet: :raw, active: false, reuseaddr: true])
 
     {:ok, port} = :inet.port(listen_socket)
-    {:ok, pid} = Task.start(fn -> accept_loop(listen_socket, parent) end)
+    # The links stop the server and its connections at the end of the
+    # test.
+    {:ok, pid} = Task.start_link(fn -> accept_loop(listen_socket, parent) end)
     :ok = :gen_tcp.controlling_process(listen_socket, pid)
     port
   end
@@ -86,7 +89,7 @@ defmodule Web.Test.EventStreamServer do
   defp accept_loop(listen_socket, parent) do
     case :gen_tcp.accept(listen_socket) do
       {:ok, socket} ->
-        {:ok, pid} = Task.start(fn -> serve(socket, parent) end)
+        {:ok, pid} = Task.start_link(fn -> serve(socket, parent) end)
         :ok = :gen_tcp.controlling_process(socket, pid)
         send(pid, :socket)
         accept_loop(listen_socket, parent)

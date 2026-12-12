@@ -64,9 +64,14 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
     end
   end
 
-  # The host of the URL, with the brackets of an IPv6 address and with no
-  # zone ID, and the port when it is not the default port of the scheme.
-  defp host(scheme, hostname, port) do
+  @doc """
+  The host of a URL for the header `Host`, and for the pseudo-header field
+  `:authority` of HTTP/2: with the brackets of an IPv6 address and with no
+  zone ID, and with the port when it is not the default port of the
+  scheme.
+  """
+  @spec host(:http | :https, String.t(), :inet.port_number()) :: String.t()
+  def host(scheme, hostname, port) do
     [address | _zone] = String.split(hostname, "%", parts: 2)
 
     host =

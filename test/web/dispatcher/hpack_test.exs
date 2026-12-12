@@ -603,7 +603,9 @@ defmodule Web.Dispatcher.HTTP.HPACKTest do
 
       block = entry <> :binary.copy(<<0xBE>>, 100) <> <<0x40, 1, "b", 1, "c">>
 
-      assert {:ok, :too_large, table} = HPACK.decode(block, decoder(), 50_000)
+      # The size is the size of the list of the full block: 101 fields of
+      # 1,000 bytes, and one field of 34 bytes.
+      assert {:ok, {:too_large, 101_034}, table} = HPACK.decode(block, decoder(), 50_000)
       # The table has the entries of the full block.
       assert HPACK.entries(table) == [{"b", "c"}, {"a", value}]
       assert {:ok, [{"b", "c"}], ^table} = HPACK.decode(<<0xBE>>, table, 50_000)
@@ -611,7 +613,7 @@ defmodule Web.Dispatcher.HTTP.HPACKTest do
       # The limit is the size of the names and the values, plus 32 for
       # each field.
       assert {:ok, [_one], _table} = HPACK.decode(entry, decoder(), 1_000)
-      assert {:ok, :too_large, _table} = HPACK.decode(entry, decoder(), 999)
+      assert {:ok, {:too_large, 1_000}, _table} = HPACK.decode(entry, decoder(), 999)
       assert {:ok, headers, _table} = HPACK.decode(block, decoder())
       assert length(headers) == 102
     end
@@ -732,7 +734,7 @@ defmodule Web.Dispatcher.HTTP.HPACKTest do
   property "the decoder gives a result or an error for each input, and does not fail" do
     check all(block <- binary(), limit <- member_of([0, 100, 4_096])) do
       case HPACK.decode(block, HPACK.decoder(limit), 1_000) do
-        {:ok, :too_large, %HPACK{}} -> :ok
+        {:ok, {:too_large, size}, %HPACK{}} -> assert size > 1_000
         {:ok, headers, %HPACK{} = table} -> assert is_list(headers) and HPACK.size(table) <= limit
         {:error, _reason} -> :ok
       end

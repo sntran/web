@@ -113,6 +113,14 @@ defmodule Web.Dispatcher.HTTP.Conn do
     )
   end
 
+  @doc """
+  The cause of an error of the protocol: the protocol, and the reason of
+  its module. An error of the socket has no such form: its cause is the
+  reason of `Web.Socket.Transport`.
+  """
+  @spec error(:http1 | :http2, term()) :: {:http1 | :http2, term()}
+  def error(protocol, reason) when protocol in [:http1, :http2], do: {protocol, reason}
+
   @doc "The connection timing info of a connection that `connect/4` opened."
   @spec timing(t()) :: ResourceTiming.connection() | nil
   def timing(conn), do: get_private(conn, @timing)

@@ -35,7 +35,7 @@ defmodule Web.Dispatcher.HTTP.HPACK do
   #   * the decoded list has a limit: the size of the names and the values
   #     plus 32 for each field. Above the limit, the decoder reads the
   #     rest of the block to keep its table correct, and it keeps no more
-  #     fields: the result is `:too_large`. Thus a small block of index
+  #     fields: the result is `{:too_large, size}`. Thus a small block of index
   #     references cannot fill the memory.
   #
   # The decoder copies each name and each value: a string that is a part
@@ -246,8 +246,9 @@ defmodule Web.Dispatcher.HTTP.HPACK do
 
   @doc """
   Decodes a complete header block. `max_list_size` is the limit of the
-  size of the decoded list: the result is `{:ok, :too_large, table}` for
-  a block that gives more.
+  size of the decoded list: the result is `{:ok, {:too_large, size}, table}`
+  for a block that gives more, with the size of the list of the full
+  block.
 
   The errors are `:incomplete` (the block ends in a field),
   `:integer_too_large`, `{:invalid_index, index}`, `:invalid_huffman`,
@@ -256,10 +257,16 @@ defmodule Web.Dispatcher.HTTP.HPACK do
   not correct: the connection cannot continue (RFC 7541, section 2.3.3).
   """
   @spec decode(binary(), t(), non_neg_integer() | :infinity) ::
-          {:ok, [header()] | :too_large, t()} | {:error, term()}
+          {:ok, [header()] | {:too_large, pos_integer()}, t()} | {:error, term()}
   def decode(block, %__MODULE__{} = table, max_list_size \\ :infinity) when is_binary(block) do
     room = if max_list_size == :infinity, do: 1 <<< 59, else: max_list_size
-    updates(block, table, room)
+
+    # Above the limit, the room is negative: the size of the list is the
+    # limit plus the bytes that the room does not have.
+    case updates(block, table, room) do
+      {:too_large, room, table} -> {:ok, {:too_large, max_list_size - room}, table}
+      result -> result
+    end
   catch
     :throw, {:hpack, reason} -> {:error, reason}
   end
@@ -275,7 +282,7 @@ defmodule Web.Dispatcher.HTTP.HPACK do
 
   defp updates(block, table, room), do: fields(block, table, [], room)
 
-  defp fields(<<>>, table, :too_large, _room), do: {:ok, :too_large, table}
+  defp fields(<<>>, table, :too_large, room), do: {:too_large, room, table}
   defp fields(<<>>, table, acc, _room), do: {:ok, :lists.reverse(acc), table}
 
   # An indexed field (section 6.1).
@@ -301,8 +308,8 @@ defmodule Web.Dispatcher.HTTP.HPACK do
     add(rest, table, name, value, acc, room)
   end
 
-  defp add(rest, table, _name, _value, :too_large, room),
-    do: fields(rest, table, :too_large, room)
+  defp add(rest, table, name, value, :too_large, room),
+    do: fields(rest, table, :too_large, room - (byte_size(name) + byte_size(value) + 32))
 
   defp add(rest, table, name, value, acc, room) do
     case room - (byte_size(name) + byte_size(value) + 32) do

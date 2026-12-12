@@ -30,7 +30,9 @@ defmodule Web.Dispatcher.HTTP.HTTP2.Frame do
   # `{:custom_error, integer}` for each other code. A parameter of
   # SETTINGS is `{name, value}` with the names of section 6.5.2 as atoms,
   # and `{integer, value}` for an identifier that the module does not
-  # know: section 6.5.2 says that a recipient ignores it.
+  # know: section 6.5.2 says that a recipient ignores it. The module knows
+  # two more parameters: SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 8441) and
+  # SETTINGS_NO_RFC7540_PRIORITIES (RFC 9218, section 2.1).
   #
   # ## The errors
   #
@@ -111,7 +113,8 @@ defmodule Web.Dispatcher.HTTP.HTTP2.Frame do
     http_1_1_required: 0xD
   ]
 
-  # The parameters of SETTINGS (section 6.5.2, and RFC 8441 for 0x8).
+  # The parameters of SETTINGS (section 6.5.2, RFC 8441 for 0x8, and
+  # RFC 9218 for 0x9).
   @parameters [
     header_table_size: 0x1,
     enable_push: 0x2,
@@ -119,7 +122,8 @@ defmodule Web.Dispatcher.HTTP.HTTP2.Frame do
     initial_window_size: 0x4,
     max_frame_size: 0x5,
     max_header_list_size: 0x6,
-    enable_connect_protocol: 0x8
+    enable_connect_protocol: 0x8,
+    no_rfc7540_priorities: 0x9
   ]
 
   @doc """
@@ -383,6 +387,13 @@ defmodule Web.Dispatcher.HTTP.HTTP2.Frame do
 
   defp parameters(<<0x8::16, value::32, rest::binary>>, acc),
     do: parameters(rest, [{:enable_connect_protocol, value == 1} | acc])
+
+  # RFC 9218, section 2.1: the value is 0 or 1.
+  defp parameters(<<0x9::16, value::32, _rest::binary>>, _acc) when value > 1,
+    do: connection(:protocol_error, "SETTINGS_NO_RFC7540_PRIORITIES is #{value}")
+
+  defp parameters(<<0x9::16, value::32, rest::binary>>, acc),
+    do: parameters(rest, [{:no_rfc7540_priorities, value == 1} | acc])
 
   defp parameters(<<number::16, value::32, rest::binary>>, acc),
     do: parameters(rest, [{parameter(number), value} | acc])

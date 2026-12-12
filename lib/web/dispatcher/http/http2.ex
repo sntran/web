@@ -26,12 +26,33 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   #     connection is 16 MiB.
   #   * SETTINGS_MAX_HEADER_LIST_SIZE is 256 KiB, as the limit of the
   #     parser of HTTP/1.1.
+  #   * SETTINGS_NO_RFC7540_PRIORITIES is 1 (RFC 9218, section 2.1): see
+  #     "The priority".
   #   * Each other setting has its default value: a dynamic table of
   #     4,096 bytes, and frames of 16,384 bytes at most.
   #
   # The first frame of the server is a SETTINGS frame: before it, the
   # state is `:handshaking`, and the client uses the default settings of
   # the server, with 100 concurrent streams.
+  #
+  # ## The acknowledgement of SETTINGS (section 6.5.3)
+  #
+  # The server acknowledges the SETTINGS frame of the client.
+  # `settings_deadline` is the time limit for the acknowledgement: a
+  # monotonic time in milliseconds. The limit has the length of the connect
+  # time limit of the connection: the option `:timeout` of
+  # `:transport_opts`, or else the setting `connect_timeout`. It starts
+  # when the client sent its SETTINGS frame: the time of the connect and of
+  # the TLS handshake is not a part of it. The value `:infinity` gives no
+  # limit.
+  #
+  # The connection has no timer. `stream/2` examines the limit after the
+  # frames of each message of the socket. When the acknowledgement did not
+  # come and the limit is not in the future, the result is a connection
+  # error of type SETTINGS_TIMEOUT. An acknowledgement in the message comes
+  # first. After the acknowledgement, the limit is `nil`, and `stream/2`
+  # reads no clock. A server that sends nothing gives no message: the time
+  # limits of the request handle that case. See `tla/Http2Settings.tla`.
   #
   # ## The streams (section 5.1)
   #
@@ -52,6 +73,24 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   #     HPACK decoder: the two ends keep the same state (section 5.1).
   #     The client does not keep the closed streams, thus it does not
   #     know which side closed a stream.
+  #
+  # ## The priority (section 5.3.2, and RFC 9218)
+  #
+  # Section 5.3.2 deprecates the priority scheme of RFC 7540. The client
+  # sends no signal of that scheme, and it tells the server so with
+  # SETTINGS_NO_RFC7540_PRIORITIES. The priority of a HEADERS frame and a
+  # PRIORITY frame of the server have no effect.
+  #
+  # The priority of a request is its header field `priority` (RFC 9218,
+  # section 4): the caller gives it, see `Web.Dispatcher.HTTP.Exchange`.
+  # The client sends no PRIORITY_UPDATE frame. A PRIORITY_UPDATE frame of
+  # the server is a connection error of type PROTOCOL_ERROR (RFC 9218,
+  # section 7.1).
+  #
+  # `settings` has SETTINGS_NO_RFC7540_PRIORITIES of the first SETTINGS
+  # frame of the server. A server must not change the value (RFC 9218,
+  # section 2.1): a different value in a subsequent frame has no effect.
+  # The value changes nothing that the client sends.
   #
   # ## Flow control (sections 5.2 and 6.9)
   #
@@ -124,6 +163,9 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   # The type of a CONTINUATION frame (section 6.10).
   @continuation 0x9
 
+  # The type of a PRIORITY_UPDATE frame (RFC 9218, section 7.1).
+  @priority_update 0x10
+
   # Section 8.2.2: a message of HTTP/2 does not have these fields.
   @connection_specific ~w(connection keep-alive proxy-connection te transfer-encoding upgrade)
 
@@ -146,7 +188,8 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
               initial_window_size: @default_window,
               max_frame_size: 16_384,
               max_header_list_size: :infinity,
-              enable_connect_protocol: false
+              enable_connect_protocol: false,
+              no_rfc7540_priorities: false
             },
             send_window: @default_window,
             receive_window: @connection_window,
@@ -157,6 +200,10 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
             # flag, and the bytes of the block.
             block: nil,
             pings: :queue.new(),
+            # The time limit for the acknowledgement of the SETTINGS frame
+            # of the client, or `nil` after the acknowledgement and for no
+            # limit.
+            settings_deadline: nil,
             private: %{}
 
   @type t :: %__MODULE__{}
@@ -185,6 +232,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
     mode = Keyword.get(options, :mode, :active)
 
     settings = [
+      no_rfc7540_priorities: true,
       enable_push: false,
       initial_window_size: @stream_window,
       max_header_list_size: @max_header_list_size
@@ -208,6 +256,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
          scheme: Atom.to_string(scheme),
          authority: HTTP1.host(scheme, hostname, port),
          mode: mode,
+         settings_deadline: settings_deadline(options),
          encoder: HPACK.encoder(),
          decoder: HPACK.decoder()
        }}
@@ -215,6 +264,21 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
       {:error, reason} ->
         Transport.close(socket)
         {:error, reason}
+    end
+  end
+
+  # Section 6.5.3: the time limit for the acknowledgement of the SETTINGS
+  # frame starts now, after the frame went to the socket. Its length is
+  # the connect time limit: see `Web.Socket.Transport.connect/3`.
+  defp settings_deadline(options) do
+    timeout =
+      options
+      |> Keyword.get(:transport_opts, [])
+      |> Keyword.get_lazy(:timeout, &Web.Application.connect_timeout/0)
+
+    case timeout do
+      :infinity -> nil
+      timeout -> System.monotonic_time(:millisecond) + timeout
     end
   end
 
@@ -309,13 +373,25 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   # ---------------------------------------------------------------------------
 
   @doc """
-  Sends a request. The body is `nil`, iodata, or `:stream`: the pieces of
-  a body from a stream go with `stream_request_body/3`. A body of iodata
-  goes in the windows of flow control: a larger one is an error. The
-  response comes as events of `stream/2`.
+  Sends a request. The body is `nil`, iodata, `:stream`, or `{:stream,
+  length}`: the pieces of a body from a stream go with
+  `stream_request_body/3`. A body of iodata goes in the windows of flow
+  control: a larger one is an error. The response comes as events of
+  `stream/2`.
+
+  `{:stream, length}` is a body of a known length that goes in pieces, for
+  example because it is larger than a window. The request has the field
+  `content-length` with the length, as a request with a body of iodata. A
+  field `content-length` of the caller stays: the request has one such
+  field at most.
   """
-  @spec request(t(), String.t(), String.t(), [{String.t(), String.t()}], nil | iodata() | :stream) ::
-          {:ok, t(), reference()} | {:error, t(), term()}
+  @spec request(
+          t(),
+          String.t(),
+          String.t(),
+          [{String.t(), String.t()}],
+          nil | iodata() | :stream | {:stream, non_neg_integer()}
+        ) :: {:ok, t(), reference()} | {:error, t(), term()}
   def request(%__MODULE__{state: :closed} = conn, _method, _target, _headers, _body),
     do: {:error, conn, error(:closed)}
 
@@ -324,6 +400,9 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   def request(%__MODULE__{state: state, next_id: next_id} = conn, _method, _target, _headers, _b)
       when is_tuple(state) or next_id > @max_stream,
       do: {:error, conn, error(:closed_for_writing)}
+
+  def request(%__MODULE__{} = conn, method, target, headers, {:stream, length}),
+    do: request(conn, method, target, put_length(headers, length), :stream)
 
   def request(%__MODULE__{} = conn, method, target, headers, body) do
     settings = conn.settings
@@ -378,6 +457,15 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
     else
       {:error, reason} -> {:error, conn, error(reason)}
     end
+  end
+
+  # The field `content-length` of a body of a known length that goes in
+  # pieces (RFC 9110, section 8.6). The names of the caller can have upper
+  # case here.
+  defp put_length(headers, length) do
+    if Enum.any?(headers, fn {name, _value} -> Ascii.downcase(name) == "content-length" end),
+      do: headers,
+      else: [{"content-length", Integer.to_string(length)} | headers]
   end
 
   # A method is a token (RFC 9110, section 9.1).
@@ -628,6 +716,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
       end
 
     {conn, events} = frames(conn, data, [])
+    :ok = check_settings_deadline(conn, events)
     finish(conn, :lists.reverse(events))
   catch
     {__MODULE__, conn, reason, events} -> {:error, conn, reason, :lists.reverse(events)}
@@ -646,6 +735,21 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
       do: {:error, shut(conn), reason, []}
 
   def stream(%__MODULE__{}, _message), do: :unknown
+
+  # Section 6.5.3: a connection error when the server did not acknowledge
+  # the SETTINGS frame of the client in its time limit. The check is after
+  # the frames of a message: an acknowledgement in the message removes the
+  # limit first.
+  defp check_settings_deadline(%{settings_deadline: nil}, _events), do: :ok
+
+  defp check_settings_deadline(conn, events) do
+    if System.monotonic_time(:millisecond) < conn.settings_deadline do
+      :ok
+    else
+      text = "the server did not acknowledge the SETTINGS frame in its time limit"
+      connection_error(conn, :settings_timeout, text, events)
+    end
+  end
 
   # After the frames of a message: the frames of the client go in one
   # write, and the socket gives its next message.
@@ -720,9 +824,12 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   defp frame(%{block: nil, state: state} = conn, frame, events) when state != :handshaking,
     do: handle(frame, conn, events)
 
-  # Section 3.4: the first frame of the server is a SETTINGS frame.
-  defp frame(%{state: :handshaking} = conn, {:settings, _parameters} = frame, events),
-    do: handle(frame, %{conn | state: :open}, events)
+  # Section 3.4: the first frame of the server is a SETTINGS frame. The
+  # state changes after the frame: `setting/3` knows the first frame.
+  defp frame(%{state: :handshaking} = conn, {:settings, _parameters} = frame, events) do
+    {conn, events} = handle(frame, conn, events)
+    {%{conn | state: :open}, events}
+  end
 
   # A server that refuses the connection tells why.
   defp frame(%{state: :handshaking} = conn, {:goaway, _last, code, debug}, events) do
@@ -814,8 +921,10 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   end
 
   # The settings of the client have no value that the acknowledgement
-  # changes: the client uses them from the start.
-  defp handle(:settings_ack, conn, events), do: {conn, events}
+  # changes: the client uses them from the start. The acknowledgement
+  # removes its time limit (section 6.5.3).
+  defp handle(:settings_ack, %{settings_deadline: nil} = conn, events), do: {conn, events}
+  defp handle(:settings_ack, conn, events), do: {%{conn | settings_deadline: nil}, events}
 
   # PUSH_PROMISE (section 8.4): the client told the server that it does
   # not permit push.
@@ -881,6 +990,12 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
     end
   end
 
+  # PRIORITY_UPDATE (RFC 9218, section 7.1): only a client sends this
+  # frame.
+  defp handle({:unknown, @priority_update, _flags, _id, _payload}, conn, events) do
+    connection_error(conn, :protocol_error, "the server sent a PRIORITY_UPDATE frame", events)
+  end
+
   # Section 4.1: a frame of a type that the client does not know has no
   # effect.
   defp handle({:unknown, _type, _flags, _id, _payload}, conn, events), do: {conn, events}
@@ -937,6 +1052,12 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
     else
       put_setting(%{conn | streams: streams}, setting)
     end
+  end
+
+  # RFC 9218, section 2.1: the value of the first SETTINGS frame stays. A
+  # server must not change it, and the client can ignore a change.
+  defp setting({:no_rfc7540_priorities, _value} = setting, conn, _events) do
+    if conn.state == :handshaking, do: put_setting(conn, setting), else: conn
   end
 
   # A setting that the client does not know has a number for its name: it

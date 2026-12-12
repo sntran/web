@@ -8,6 +8,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
   import Bitwise
 
   alias Web.Dispatcher.HTTP
+  alias Web.Dispatcher.HTTP.Exchange
   alias Web.Dispatcher.HTTP.HPACK
   alias Web.Dispatcher.HTTP.HTTP2
   alias Web.Dispatcher.HTTP.HTTP2.Frame
@@ -42,6 +43,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
     assert sent(server, 2) == [
              {:settings,
               [
+                no_rfc7540_priorities: true,
                 enable_push: false,
                 initial_window_size: @stream_window,
                 max_header_list_size: @max_header_list_size
@@ -52,11 +54,15 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
     {conn, server}
   end
 
-  # A connection after the SETTINGS frame of the server.
+  # A connection after the SETTINGS frame of the server, and after its
+  # acknowledgement of the SETTINGS frame of the client: the connection has
+  # no time limit for the acknowledgement, thus a test does not depend on
+  # the clock.
   defp ready(context, settings \\ []) do
     {conn, server} = open(context)
-    assert {:ok, conn, []} = push(conn, [{:settings, settings}])
+    assert {:ok, conn, []} = push(conn, [{:settings, settings}, :settings_ack])
     assert sent(server, 1) == [:settings_ack]
+    assert conn.settings_deadline == nil
     {conn, server}
   end
 
@@ -212,6 +218,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
           {"an acknowledgement of SETTINGS", :settings_ack},
           {"a WINDOW_UPDATE frame", {:window_update, 0, 10}},
           {"a frame of a type that the client does not know", {:unknown, 0xFA, 0, 0, "x"}},
+          {"a PRIORITY_UPDATE frame", {:unknown, 0x10, 0, 0, <<1::32, "u=1">>}},
           {"a PRIORITY frame of a wrong size", <<0, 0, 4, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0>>}
         ] do
       test "is a connection error when the first frame is #{name}", context do
@@ -302,11 +309,19 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
       assert conn.settings == before
     end
 
-    test "an acknowledgement of the server has no effect", context do
-      {conn, server} = ready(context)
-      assert {:ok, same, []} = push(conn, [:settings_ack, :settings_ack])
-      assert same == conn
-      sent_nothing(conn, server)
+    test "an acknowledgement of the server removes the time limit, and has no other effect",
+         context do
+      {conn, server} = open(context)
+      assert {:ok, conn, []} = push(conn, [{:settings, []}])
+      assert sent(server, 1) == [:settings_ack]
+      assert is_integer(conn.settings_deadline)
+      assert {:ok, acknowledged, []} = push(conn, [:settings_ack])
+      assert acknowledged == %{conn | settings_deadline: nil}
+
+      # A second acknowledgement has no effect.
+      assert {:ok, same, []} = push(acknowledged, [:settings_ack, :settings_ack])
+      assert same == acknowledged
+      sent_nothing(same, server)
     end
 
     test "SETTINGS_ENABLE_PUSH of 1 is a connection error", context do
@@ -392,6 +407,179 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
 
       assert {byte_size(first), byte_size(second), byte_size(third)} == {20_000, 20_000, 10_000}
       assert first <> second <> third == body
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # The acknowledgement of SETTINGS
+  # ---------------------------------------------------------------------------
+
+  describe "the acknowledgement of SETTINGS (section 6.5.3)" do
+    # A connection whose time limit for the acknowledgement is `timeout`.
+    # With 0, each message of the server comes after the limit.
+    defp open_with_limit(context, timeout),
+      do: open(context, transport_opts: [timeout: timeout])
+
+    defp now, do: System.monotonic_time(:millisecond)
+
+    test "a message with no acknowledgement after the time limit is a connection error",
+         context do
+      {conn, server} = open_with_limit(context, 0)
+      assert {:error, conn, {:http2, reason}, []} = push(conn, [{:settings, []}])
+
+      assert reason ==
+               {:settings_timeout,
+                "the server did not acknowledge the SETTINGS frame in its time limit"}
+
+      # The answers that waited go before the GOAWAY frame, then the
+      # socket closes.
+      assert [:settings_ack, {:goaway, 0, :settings_timeout, text}] = sent(server, 2)
+      assert text == elem(reason, 1)
+      assert :gen_tcp.recv(server, 0, 1_000) == {:error, :closed}
+      assert conn.state == :closed
+      assert conn.out == []
+      refute HTTP2.open?(conn, :read)
+    end
+
+    test "the error keeps the events of the frames of the message", context do
+      {conn, server} = open_with_limit(context, 0)
+      {conn, ref, 1, _fields} = get(conn, server)
+      {conn, _other, 3, _fields} = get(conn, server)
+      frames = [{:settings, []}, ok(1), {:data, 1, "body", true, nil}]
+
+      assert {:error, conn, {:http2, {:settings_timeout, _text}}, events} = push(conn, frames)
+
+      assert events == [
+               {:status, ref, 200},
+               {:headers, ref, []},
+               {:data, ref, "body"},
+               {:done, ref}
+             ]
+
+      assert [:settings_ack, {:goaway, 0, :settings_timeout, _text}] = sent(server, 2)
+      assert conn.state == :closed
+    end
+
+    test "an acknowledgement in the message comes before the check of the limit", context do
+      for frames <- [
+            [{:settings, []}, :settings_ack],
+            [{:settings, []}, {:ping, false, "12345678"}, :settings_ack],
+            [{:settings, []}, :settings_ack, {:ping, false, "12345678"}]
+          ] do
+        {conn, server} = open_with_limit(context, 0)
+        assert {:ok, conn, []} = push(conn, frames)
+        assert conn.settings_deadline == nil
+        assert conn.state == :open
+        answers = Enum.count(frames, &(&1 != :settings_ack))
+        assert [:settings_ack | _pings] = sent(server, answers)
+
+        # A subsequent message comes after the limit: it is not an error.
+        {conn, ref, 1, _fields} = get(conn, server)
+        assert {:ok, conn, events} = push(conn, [ok(1, [], true)])
+        assert List.last(events) == {:done, ref}
+        sent_nothing(conn, server)
+      end
+    end
+
+    test "an acknowledgement in a subsequent message, before the limit, removes the limit",
+         context do
+      {conn, server} = open_with_limit(context, 3_600_000)
+      assert {:ok, conn, []} = push(conn, [{:settings, []}])
+      assert sent(server, 1) == [:settings_ack]
+      assert {:ok, conn, []} = push(conn, [{:ping, false, "12345678"}])
+      assert sent(server, 1) == [{:ping, true, "12345678"}]
+      assert is_integer(conn.settings_deadline)
+
+      assert {:ok, conn, []} = push(conn, [:settings_ack])
+      assert conn.settings_deadline == nil
+      assert HTTP2.open?(conn)
+      sent_nothing(conn, server)
+    end
+
+    test "the limit is the time of the SETTINGS frame plus the connect time limit", context do
+      # The option `:timeout` of `:transport_opts`.
+      before = now()
+      {conn, _server} = open_with_limit(context, 5_000)
+      assert conn.settings_deadline in (before + 5_000)..(now() + 5_000)
+
+      # With no option: the setting `connect_timeout`.
+      timeout = Web.Application.connect_timeout()
+      assert is_integer(timeout)
+      before = now()
+      {conn, _server} = open(context)
+      assert conn.settings_deadline in (before + timeout)..(now() + timeout)
+    end
+
+    test "a message at the time of the limit is an error, and a message before it is not",
+         context do
+      {conn, server} = open_with_limit(context, 3_600_000)
+      assert {:ok, conn, []} = push(conn, [{:settings, []}])
+      assert sent(server, 1) == [:settings_ack]
+
+      # The clock is 1 ms before the limit at most: the limit is in the
+      # future for a time that is longer than the test.
+      future = %{conn | settings_deadline: now() + 3_600_000}
+      assert {:ok, _conn, []} = push(future, [{:ping, false, "12345678"}])
+      assert sent(server, 1) == [{:ping, true, "12345678"}]
+
+      # The clock is at the limit, or after it.
+      late = %{conn | settings_deadline: now()}
+      {_conn, []} = connection_error(late, server, [{:window_update, 0, 1}], :settings_timeout)
+    end
+
+    test "a message in the millisecond of the limit is an error", context do
+      # The clock of the check is the time of the limit when the clock
+      # after the message is that time. This is so in most attempts: one
+      # such attempt is sufficient.
+      exact? =
+        Enum.any?(1..1_000, fn _attempt ->
+          {conn, server} = open_with_limit(context, 3_600_000)
+          conn = %{conn | settings_deadline: now()}
+          result = push(conn, [{:settings, []}])
+          assert {:error, conn, {:http2, {:settings_timeout, _text}}, []} = result
+          assert [:settings_ack, {:goaway, 0, :settings_timeout, _text}] = sent(server, 2)
+          now() == conn.settings_deadline
+        end)
+
+      assert exact?
+    end
+
+    test "the limit `:infinity` gives no time limit", context do
+      {conn, server} = open_with_limit(context, :infinity)
+      assert conn.settings_deadline == nil
+      assert {:ok, conn, []} = push(conn, [{:settings, []}])
+      assert sent(server, 1) == [:settings_ack]
+      {conn, ref, 1, _fields} = get(conn, server)
+      assert {:ok, conn, events} = push(conn, [ok(1, [], true)])
+      assert List.last(events) == {:done, ref}
+      assert conn.settings_deadline == nil
+      assert HTTP2.open?(conn)
+    end
+
+    test "each message after the limit is examined, also one with a part of a frame", context do
+      {conn, server} = open_with_limit(context, 3_600_000)
+      assert {:ok, conn, []} = push(conn, [{:settings, []}])
+      assert sent(server, 1) == [:settings_ack]
+      <<part::binary-size(5), _rest::binary>> = wire([{:ping, false, "12345678"}])
+      late = %{conn | settings_deadline: now()}
+      {_conn, []} = connection_error(late, server, [part], :settings_timeout)
+    end
+
+    test "the limit continues after a GOAWAY frame of the server", context do
+      {conn, server} = open_with_limit(context, 3_600_000)
+      {conn, _ref, 1, _fields} = get(conn, server)
+      assert {:ok, conn, []} = push(conn, [{:settings, []}, {:goaway, 1, :no_error, ""}])
+      assert sent(server, 1) == [:settings_ack]
+      late = %{conn | settings_deadline: now()}
+      {_conn, [_status, _headers]} = connection_error(late, server, [ok(1)], :settings_timeout)
+    end
+
+    test "a different connection error of the message comes first", context do
+      {conn, server} = open_with_limit(context, 0)
+      frames = [{:settings, []}, {:data, 1, "x", false, nil}]
+      assert {:error, conn, {:http2, {:protocol_error, _text}}, []} = push(conn, frames)
+      assert [:settings_ack, {:goaway, 0, :protocol_error, _text}] = sent(server, 2)
+      assert conn.state == :closed
     end
   end
 
@@ -569,6 +757,127 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
       assert {:ok, _conn, _ref} = HTTP2.request(conn, "POST", "/", [], :stream)
       assert [{:headers, 3, block, false, true, nil, nil}] = sent(server, 1)
       refute List.keymember?(fields(block), "content-length", 0)
+    end
+
+    test "of a known length that goes in pieces has its `content-length`", context do
+      {conn, server} = ready(context)
+      assert {:ok, conn, ref} = HTTP2.request(conn, "POST", "/", [], {:stream, 70_000})
+
+      # The header section does not end the stream, and has no data.
+      assert [{:headers, 1, block, false, true, nil, nil}] = sent(server, 1)
+      assert for({"content-length", value} <- fields(block), do: value) == ["70000"]
+      assert HTTP2.get_window_size(conn, :connection) == 65_535
+      assert HTTP2.get_window_size(conn, {:request, ref}) == 65_535
+
+      # The pieces go as the pieces of a body from a stream.
+      assert {:ok, conn} = HTTP2.stream_request_body(conn, ref, :binary.copy("a", 16_384))
+      assert [{:data, 1, piece, false, nil}] = sent(server, 1)
+      assert byte_size(piece) == 16_384
+      assert HTTP2.get_window_size(conn, {:request, ref}) == 65_535 - 16_384
+
+      assert {:ok, conn} = HTTP2.stream_request_body(conn, ref, :eof)
+      assert sent(server, 1) == [{:data, 1, "", true, nil}]
+      sent_nothing(conn, server)
+    end
+
+    test "of a known length in pieces keeps the `content-length` of the caller", context do
+      {conn, server} = ready(context)
+
+      for {name, id} <- [{"Content-Length", 1}, {"content-length", 3}], reduce: conn do
+        conn ->
+          headers = [{"x-a", "1"}, {name, "5"}]
+          assert {:ok, conn, _ref} = HTTP2.request(conn, "POST", "/", headers, {:stream, 70_000})
+          assert [{:headers, ^id, block, false, true, nil, nil}] = sent(server, 1)
+          assert for({"content-length", value} <- fields(block), do: value) == ["5"]
+          assert {"x-a", "1"} in fields(block)
+          conn
+      end
+    end
+
+    test "of a known length in pieces has the other fields of the caller", context do
+      {conn, server} = ready(context)
+      headers = [{"X-A", "1"}, {"Host", "other.example"}]
+      assert {:ok, _conn, _ref} = HTTP2.request(conn, "POST", "/p", headers, {:stream, 0})
+      assert [{:headers, 1, block, false, true, nil, nil}] = sent(server, 1)
+      fields = fields(block)
+
+      assert Enum.take(fields, 4) == [
+               {":method", "POST"},
+               {":scheme", "http"},
+               {":authority", "other.example"},
+               {":path", "/p"}
+             ]
+
+      assert {"x-a", "1"} in fields
+      assert {"content-length", "0"} in fields
+      assert Enum.count(fields, &match?({"user-agent", _value}, &1)) == 1
+    end
+
+    test "of a known length in pieces has the checks of each request", context do
+      {conn, server} = ready(context, max_header_list_size: 150)
+      body = {:stream, 70_000}
+
+      assert {:error, ^conn, {:http2, {:invalid_header_name, "a b"}}} =
+               HTTP2.request(conn, "POST", "/", [{"a b", "1"}], body)
+
+      assert {:error, ^conn, {:http2, {:invalid_request_method, "P T"}}} =
+               HTTP2.request(conn, "P T", "/", [], body)
+
+      # The field `content-length` is in the size of the header list.
+      assert {:error, ^conn, {:http2, {:max_header_list_size_exceeded, size, 150}}} =
+               HTTP2.request(conn, "POST", "/", [{"user-agent", "a"}], body)
+
+      assert {:error, ^conn, {:http2, {:max_header_list_size_exceeded, less, 150}}} =
+               HTTP2.request(conn, "POST", "/", [{"user-agent", "a"}], :stream)
+
+      assert size - less == byte_size("content-length") + byte_size("70000") + 32
+      conn = sent_nothing(conn, server)
+
+      {:ok, conn} = HTTP2.close(conn)
+      assert HTTP2.request(conn, "POST", "/", [], body) == {:error, conn, {:http2, :closed}}
+    end
+
+    # `Exchange.body_argument/2` makes the body argument of a request from
+    # a body in memory.
+    test "in memory goes as one block in the window, and with its length above it", context do
+      {conn, server} = ready(context)
+      window = :binary.copy("w", 65_535)
+
+      # A body of the size of the window goes with the request.
+      assert Exchange.body_argument(conn, {:data, [window]}) == {[window], "", :sent}
+      assert Exchange.body_argument(conn, {:data, ""}) == {"", "", :sent}
+
+      # One byte more: the body goes in pieces, and the argument has the
+      # length.
+      assert Exchange.body_argument(conn, {:data, [window, "x"]}) ==
+               {{:stream, 65_536}, window <> "x", :ready}
+
+      # A request with no body, and a body from a stream.
+      assert Exchange.body_argument(conn, nil) == {nil, "", :sent}
+      assert Exchange.body_argument(conn, :stream) == {:stream, "", :waiting}
+      assert Exchange.body_argument(conn, {:stream, ["a"]}) == {:stream, "", :waiting}
+
+      # The window of the connection is the limit when it is smaller than
+      # the window of a new stream.
+      assert {:ok, conn, _ref} = HTTP2.request(conn, "POST", "/", [], :binary.copy("a", 65_000))
+      assert [{:headers, 1, block, false, true, nil, nil} | data] = sent(server, 5)
+      assert {"content-length", "65000"} in fields(block)
+      assert length(data) == 4
+      assert HTTP2.get_window_size(conn, :connection) == 535
+
+      small = :binary.copy("b", 535)
+      assert Exchange.body_argument(conn, {:data, small}) == {small, "", :sent}
+
+      assert {{:stream, 536} = argument, pending, :ready} =
+               Exchange.body_argument(conn, {:data, [small, "b"]})
+
+      assert pending == small <> "b"
+
+      # The request with that argument has the length of the body.
+      assert {:ok, conn, _ref} = HTTP2.request(conn, "POST", "/", [], argument)
+      assert [{:headers, 3, block, false, true, nil, nil}] = sent(server, 1)
+      assert for({"content-length", value} <- fields(block), do: value) == ["536"]
+      sent_nothing(conn, server)
     end
 
     test "of iodata that is larger than a window is an error", context do
@@ -1204,6 +1513,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
           {"a PING frame", {:ping, false, "12345678"}},
           {"a SETTINGS frame", {:settings, []}},
           {"a frame of a type that the client does not know", {:unknown, 0xFA, 0, 1, ""}},
+          {"a PRIORITY_UPDATE frame", {:unknown, 0x10, 0, 0, <<1::32, "u=1">>}},
           {"a CONTINUATION frame of a different stream", {:continuation, 3, "", true}},
           {"a PRIORITY frame of a wrong size", <<0, 0, 4, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0>>},
           # The type of the frame gives the error: a different error of the
@@ -1605,6 +1915,153 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
   end
 
   # ---------------------------------------------------------------------------
+  # The priority
+  # ---------------------------------------------------------------------------
+
+  describe "the priority (section 5.3.2, and RFC 9218)" do
+    test "the first SETTINGS frame of the client has SETTINGS_NO_RFC7540_PRIORITIES of 1",
+         context do
+      {:ok, socket, _times} = Transport.connect({127, 0, 0, 1}, context.port)
+      {:ok, server} = :gen_tcp.accept(context.listener, 1_000)
+      {:ok, _conn} = HTTP2.initiate(:http, socket, "localhost", context.port, mode: :passive)
+      assert :gen_tcp.recv(server, 24, 1_000) == {:ok, @preface}
+
+      # The bytes of the frame: the type 4, no flag, the stream 0.
+      assert {:ok, <<length::24, 4, 0, 0::32>>} = :gen_tcp.recv(server, 9, 1_000)
+      assert {:ok, payload} = :gen_tcp.recv(server, length, 1_000)
+      parameters = for <<number::16, value::32 <- payload>>, do: {number, value}
+      assert {0x9, 1} in parameters
+      assert Enum.count(parameters, fn {number, _value} -> number == 0x9 end) == 1
+    end
+
+    test "the client keeps the value of the first SETTINGS frame of the server", context do
+      {conn, server} = open(context)
+      assert HTTP2.get_server_setting(conn, :no_rfc7540_priorities) == false
+
+      assert {:ok, conn, []} = push(conn, [{:settings, [no_rfc7540_priorities: true]}])
+      assert sent(server, 1) == [:settings_ack]
+      assert HTTP2.get_server_setting(conn, :no_rfc7540_priorities) == true
+
+      # A server must not change the value: a change has no effect.
+      frames = [{:settings, [no_rfc7540_priorities: false, max_concurrent_streams: 9]}]
+      assert {:ok, conn, []} = push(conn, frames)
+      assert sent(server, 1) == [:settings_ack]
+      assert HTTP2.get_server_setting(conn, :no_rfc7540_priorities) == true
+      assert HTTP2.get_server_setting(conn, :max_concurrent_streams) == 9
+      assert HTTP2.open?(conn)
+    end
+
+    test "a value that comes after the first SETTINGS frame has no effect", context do
+      # The first frame has no value: the value is 0.
+      {conn, server} = ready(context, max_concurrent_streams: 5)
+
+      for value <- [true, false] do
+        assert {:ok, conn, []} = push(conn, [{:settings, [no_rfc7540_priorities: value]}])
+        assert sent(server, 1) == [:settings_ack]
+        assert HTTP2.get_server_setting(conn, :no_rfc7540_priorities) == false
+        assert HTTP2.open?(conn)
+      end
+    end
+
+    test "the last value of the first SETTINGS frame is the value", context do
+      {conn, server} = open(context)
+      frames = [{:settings, [no_rfc7540_priorities: false, no_rfc7540_priorities: true]}]
+      assert {:ok, conn, []} = push(conn, frames)
+      assert sent(server, 1) == [:settings_ack]
+      assert HTTP2.get_server_setting(conn, :no_rfc7540_priorities) == true
+    end
+
+    test "a value that is not 0 or 1 is a connection error", context do
+      frame = <<0, 0, 6, 4, 0, 0, 0, 0, 0, 9::16, 2::32>>
+
+      # In the first SETTINGS frame.
+      {conn, server} = open(context)
+      {_conn, []} = connection_error(conn, server, [frame], :protocol_error)
+
+      # In a subsequent frame, although its value has no effect.
+      {conn, server} = ready(context)
+      {conn, _ref, 1, _fields} = get(conn, server)
+      {_conn, []} = connection_error(conn, server, [frame], :protocol_error)
+    end
+
+    test "a request does not wait for the value of the server, and has no priority signal",
+         context do
+      {conn, server} = open(context)
+      assert {:ok, conn, _ref} = HTTP2.request(conn, "GET", "/", [{"priority", "u=1"}], nil)
+
+      # The HEADERS frame has no priority of RFC 7540. The field `priority`
+      # of the caller goes as each other field.
+      assert [{:headers, 1, block, true, true, nil, nil}] = sent(server, 1)
+      assert {"priority", "u=1"} in fields(block)
+
+      assert {:ok, conn, []} = push(conn, [{:settings, [no_rfc7540_priorities: true]}])
+      assert sent(server, 1) == [:settings_ack]
+      assert {:ok, _conn, _ref} = HTTP2.request(conn, "GET", "/", [], nil)
+      assert [{:headers, 3, block, true, true, nil, nil}] = sent(server, 1)
+      refute List.keymember?(fields(block), "priority", 0)
+    end
+
+    for {name, frame} <- [
+          {"for a stream", {:unknown, 0x10, 0, 0, <<1::32, "u=1">>}},
+          {"for a stream that is not open", {:unknown, 0x10, 0, 0, <<99::32, "u=5, i">>}},
+          {"with no payload", {:unknown, 0x10, 0, 0, ""}},
+          {"with flags", {:unknown, 0x10, 0xFF, 0, <<1::32>>}},
+          {"with a stream identifier", {:unknown, 0x10, 0, 1, <<1::32, "u=1">>}}
+        ] do
+      test "a PRIORITY_UPDATE frame #{name} is a connection error (RFC 9218, section 7.1)",
+           context do
+        {conn, server} = ready(context)
+        {conn, _ref, 1, _fields} = get(conn, server)
+
+        {_conn, []} =
+          connection_error(conn, server, [unquote(Macro.escape(frame))], :protocol_error)
+      end
+    end
+
+    test "a PRIORITY_UPDATE frame tells its cause, and keeps the events before it", context do
+      {conn, server} = ready(context)
+      {conn, ref, 1, _fields} = get(conn, server)
+      frames = [ok(1), {:ping, false, "12345678"}, {:unknown, 0x10, 0, 0, <<1::32, "u=1">>}]
+      assert {:error, conn, {:http2, {:protocol_error, text}}, events} = push(conn, frames)
+      assert text == "the server sent a PRIORITY_UPDATE frame"
+      assert events == [{:status, ref, 200}, {:headers, ref, []}]
+      assert [{:ping, true, "12345678"}, {:goaway, 0, :protocol_error, ^text}] = sent(server, 2)
+      assert conn.state == :closed
+    end
+
+    test "a PRIORITY_UPDATE frame after a GOAWAY frame is a connection error", context do
+      {conn, server} = ready(context)
+      {conn, _ref, 1, _fields} = get(conn, server)
+      assert {:ok, conn, []} = push(conn, [{:goaway, 1, :no_error, ""}])
+      frame = {:unknown, 0x10, 0, 0, <<1::32, "u=1">>}
+      {_conn, []} = connection_error(conn, server, [frame], :protocol_error)
+    end
+
+    test "a PRIORITY_UPDATE frame above the size limit is an error of the frame size",
+         context do
+      # Section 4.2: the size of the frame gives the error, before its
+      # payload comes.
+      {conn, server} = ready(context)
+
+      {_conn, []} =
+        connection_error(conn, server, [<<16_385::24, 0x10, 0, 0::32>>], :frame_size_error)
+    end
+
+    test "the frame types near PRIORITY_UPDATE have no effect", context do
+      {conn, server} = ready(context)
+
+      frames = [
+        {:unknown, 0x0F, 0, 0, <<1::32, "u=1">>},
+        {:unknown, 0x11, 0, 0, <<1::32, "u=1">>}
+      ]
+
+      assert {:ok, same, []} = push(conn, frames)
+      assert same == conn
+      sent_nothing(conn, server)
+    end
+  end
+
+  # ---------------------------------------------------------------------------
   # GOAWAY
   # ---------------------------------------------------------------------------
 
@@ -1689,6 +2146,46 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
       assert {:ok, conn, events} = push(conn, [{:goaway, 1, :no_error, "now"}])
       assert events == [{:error, second, {:http2, :unprocessed}}]
       assert conn.state == {:goaway, :no_error, "now"}
+    end
+
+    # Section 6.8: a server must not make the last stream identifier
+    # larger. The streams above the first identifier got their error, and
+    # their requests can be on a different connection. They do not come
+    # back.
+    test "a second GOAWAY frame with a larger identifier brings no stream back", context do
+      {conn, server} = ready(context)
+      {conn, first, 1, _fields} = get(conn, server)
+      {conn, second, 3, _fields} = get(conn, server)
+      {conn, third, 5, _fields} = get(conn, server)
+
+      assert {:ok, conn, events} = push(conn, [{:goaway, 1, :no_error, "one"}])
+
+      assert Enum.sort(events) ==
+               Enum.sort([
+                 {:error, second, {:http2, :unprocessed}},
+                 {:error, third, {:http2, :unprocessed}}
+               ])
+
+      for last <- [3, 5, 0x7FFFFFFF], reduce: conn do
+        conn ->
+          assert {:ok, conn, []} = push(conn, [{:goaway, last, :no_error, "two"}])
+          assert conn.state == {:goaway, :no_error, "two"}
+          assert HTTP2.open_request_count(conn) == 1
+          assert HTTP2.get_window_size(conn, {:request, second}) == 0
+          conn
+      end
+
+      # The connection takes no new request.
+      assert {:error, ^conn, {:http2, :closed_for_writing}} =
+               HTTP2.request(conn, "GET", "/", [], nil)
+
+      # A response on a stream that got its error gives no event. The
+      # response of the stream that the server processed comes.
+      frames = [ok(3), {:data, 3, "late", true, nil}, ok(5, [], true), ok(1, [], true)]
+      assert {:ok, conn, events} = push(conn, frames)
+      assert events == [{:status, first, 200}, {:headers, first, []}, {:done, first}]
+      assert HTTP2.open_request_count(conn) == 0
+      sent_nothing(conn, server)
     end
 
     test "the body of a request that the server processes continues", context do

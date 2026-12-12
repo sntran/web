@@ -17,9 +17,30 @@ defmodule Web.Request do
 
   A server runtime has no page and no CORS, as Node.js and Deno. Thus the
   values of `mode`, `credentials`, `cache`, `referrer`, `referrer_policy`,
-  `integrity`, `keepalive`, and the option `:priority` do not change what
-  `Web.fetch/2` sends. The constructor examines them as the Standard
-  specifies.
+  `integrity`, and `keepalive` do not change what `Web.fetch/2` sends. The
+  constructor examines them as the Standard specifies.
+
+  ## The priority
+
+  The option `:priority` is the member `priority` of `RequestInit`:
+  `"high"`, `"low"`, or `"auto"`, which is the default. The `Request` class
+  of the Standard has no attribute for the priority, thus the struct has no
+  field for it. The Standard says that a user agent uses the priority "in
+  an implementation-defined manner". `Web.fetch/2` of an `http:` or
+  `https:` URL sends it as the header field `priority` of RFC 9218, on
+  HTTP/1.1 and on HTTP/2:
+
+  | Priority | Header field |
+  | --- | --- |
+  | `"high"` | `priority: u=1` |
+  | `"low"` | `priority: u=5` |
+  | `"auto"` | No field: a request with no field has the urgency 3. |
+
+  A header `priority` of the request stays as it is: `Web.fetch/2` adds no
+  second field. A request that is made from a request keeps the priority
+  of that request, unless the options give a priority. A redirect keeps the
+  priority. A fetch of a URL with a different scheme sends no header
+  fields: the priority has no effect there.
 
   The function `body_used?/1` is the attribute `bodyUsed`.
 
@@ -320,7 +341,7 @@ defmodule Web.Request do
       |> put_keepalive(init)
       |> put_method(init)
 
-    :ok = validate_priority!(init)
+    init = put_priority!(init)
     :ok = validate_no_cors_method!(request)
 
     headers =
@@ -496,11 +517,19 @@ defmodule Web.Request do
   end
 
   # The priority of a request has no field: the `Request` class of the
-  # Standard does not show it.
-  defp validate_priority!(init) do
-    case Keyword.get(init, :priority) do
-      nil -> :ok
-      value -> if enum!(value, :priority, @priorities), do: :ok
+  # Standard does not show it. The request keeps the value as text with
+  # its options: see `finish/3`. The HTTP client reads it there.
+  #
+  # The value is the "internal priority" of the Standard, which is
+  # implementation-defined. The constructor gives the internal priority of
+  # an input request to the new request, and the step "If init["priority"]
+  # exists" changes it. A value of `nil` is a member that does not exist,
+  # as for each other option: the priority of the input request stays.
+  defp put_priority!(init) do
+    case Keyword.fetch(init, :priority) do
+      :error -> init
+      {:ok, nil} -> Keyword.delete(init, :priority)
+      {:ok, value} -> Keyword.put(init, :priority, enum!(value, :priority, @priorities))
     end
   end
 

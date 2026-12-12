@@ -57,9 +57,16 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
   # The two modules have functions with the same names and the same
   # arguments. The clients are in the passive mode: the test gives each
   # message of the socket to `stream/2`.
+  #
+  # A known difference: Mint has no time limit for the acknowledgement of
+  # its SETTINGS frame (section 6.5.3). The connection of the library has
+  # no limit here: a script does not depend on the clock. A test of the
+  # known difference sets `:settings_timeout`.
   defp connect(HTTP2, port) do
     {:ok, socket, _times} = Transport.connect({127, 0, 0, 1}, port)
-    {:ok, conn} = HTTP2.initiate(:http, socket, "localhost", port, mode: :passive)
+    timeout = Process.get(:settings_timeout, :infinity)
+    options = [mode: :passive, transport_opts: [timeout: timeout]]
+    {:ok, conn} = HTTP2.initiate(:http, socket, "localhost", port, options)
     conn
   end
 
@@ -130,11 +137,27 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
     library
   end
 
+  # A known difference: Mint has no body of a known length that goes in
+  # pieces. The equal request of Mint is a body from a stream, with the
+  # field `content-length` from the caller.
+  defp request(Mint.HTTP2, conn, method, path, headers, {:stream, length}) do
+    headers =
+      if List.keymember?(headers, "content-length", 0),
+        do: headers,
+        else: [{"content-length", Integer.to_string(length)} | headers]
+
+    Mint.HTTP2.request(conn, method, path, headers, :stream)
+  end
+
+  defp request(module, conn, method, path, headers, body),
+    do: module.request(conn, method, path, headers, body)
+
   defp step({:request, method, path, headers, body}, state) do
-    case state.module.request(state.conn, method, path, headers, body) do
+    case request(state.module, state.conn, method, path, headers, body) do
       {:ok, conn, ref} ->
         number = map_size(state.requests) + 1
-        streaming = if body == :stream, do: [number | state.streaming], else: state.streaming
+        open? = body == :stream or match?({:stream, _length}, body)
+        streaming = if open?, do: [number | state.streaming], else: state.streaming
 
         state = %{
           state
@@ -685,11 +708,24 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
       constant(:request),
       member_of(["GET", "POST", "HEAD"]),
       member_of(["/", "/a?b=c"]),
-      list_of(member_of([{"x-a", "1"}, {"accept", "*/*"}, {"cookie", "a=b"}, {"cookie", "c=d"}]),
-        max_length: 3
-      ),
-      frequency([{3, constant(nil)}, {3, constant(:stream)}, {2, body()}])
+      list_of(member_of(request_fields()), max_length: 3),
+      frequency([
+        {3, constant(nil)},
+        {3, constant(:stream)},
+        {2, body()},
+        {2, tuple({constant(:stream), member_of([0, 5, 70_000])})}
+      ])
     })
+  end
+
+  defp request_fields do
+    [
+      {"x-a", "1"},
+      {"accept", "*/*"},
+      {"cookie", "a=b"},
+      {"cookie", "c=d"},
+      {"content-length", "3"}
+    ]
   end
 
   defp body, do: map(integer(1..300), &:binary.copy("b", &1))
@@ -751,7 +787,10 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
       tuple({constant(:max_concurrent_streams), member_of([0, 1, 100])}),
       tuple({constant(:header_table_size), member_of([0, 100, 4_096])}),
       tuple({constant(:max_header_list_size), member_of([50, 100_000])}),
-      tuple({constant(:enable_push), frequency([{19, constant(false)}, {1, constant(true)}])})
+      tuple({constant(:enable_push), frequency([{19, constant(false)}, {1, constant(true)}])}),
+      # Mint does not know this setting (RFC 9218, section 2.1). The values
+      # 0 and 1 change nothing that a caller can see.
+      tuple({constant(:no_rfc7540_priorities), boolean()})
     ])
   end
 
@@ -906,6 +945,51 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
                {:data, 1, "12345", false},
                {:data, 1, "", true}
              ] = frames_of(results)
+    end
+
+    test "send the length of a request body that goes in pieces", context do
+      script = [
+        {:frames, [{:settings, [initial_window_size: 10]}], 0},
+        {:request, "POST", "/", [], {:stream, 15}},
+        {:body, 1, "1234567890"},
+        {:frames, [{:window_update, 1, 5}], 0},
+        {:body, 1, "12345"},
+        {:body, 1, :eof},
+        {:request, "POST", "/", [{"content-length", "3"}], {:stream, 15}},
+        {:request, "POST", "/", [{"content-length", "3"}], "12345"},
+        {:request, "POST", "/", [], :stream}
+      ]
+
+      results = compare(script, context)
+
+      assert Enum.map(results, &elem(&1, 0)) == [
+               {:ok, []},
+               :ok,
+               :ok,
+               {:ok, []},
+               :ok,
+               :ok,
+               :ok,
+               :ok,
+               :ok
+             ]
+
+      assert [
+               :settings_ack,
+               {:headers, 1, one, false},
+               {:data, 1, "1234567890", false},
+               {:data, 1, "12345", false},
+               {:data, 1, "", true},
+               {:headers, 2, two, false},
+               {:headers, 3, three, false},
+               {:data, 3, "12345", true},
+               {:headers, 4, four, false}
+             ] = frames_of(results)
+
+      assert for({"content-length", value} <- one, do: value) == ["15"]
+      assert for({"content-length", value} <- two, do: value) == ["3"]
+      assert for({"content-length", value} <- three, do: value) == ["3"]
+      refute List.keymember?(four, "content-length", 0)
     end
 
     test "send a request body from memory, and refuse one above a window", context do
@@ -1259,6 +1343,23 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
       assert [:settings_ack, {:headers, 1, _fields, true}] = frames_of(results)
     end
 
+    test "give the same results for each value of SETTINGS_NO_RFC7540_PRIORITIES", context do
+      for {first, second} <- [{true, false}, {false, true}, {true, true}] do
+        script = [
+          {:frames, [{:settings, [no_rfc7540_priorities: first]}], 0},
+          {:request, "GET", "/", [], nil},
+          {:frames, [{:settings, [no_rfc7540_priorities: second]}, {:priority, 1}], 0},
+          {:frames, [{:headers, 1, [{":status", "200"}], true}], 0}
+        ]
+
+        results = compare(script, context)
+        assert events_of(results) == [{:status, 1, 200}, {:headers, 1, []}, {:done, 1}]
+
+        assert [:settings_ack, {:headers, 1, fields, true}, :settings_ack] = frames_of(results)
+        refute List.keymember?(fields, "priority", 0)
+      end
+    end
+
     test "stop a request for a RST_STREAM frame, and for a cancel", context do
       script = [
         @start,
@@ -1513,6 +1614,55 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
                  {:headers, 1, [{"x-trailer", "1"}]},
                  {:done, 1}
                ]}, _view, []} = reference
+    end
+
+    test "a PRIORITY_UPDATE frame of the server is an error of the connection (RFC 9218, section 7.1)",
+         context do
+      # Mint does not know the frame type 0x10: the frame has no effect.
+      frame = <<7::24, 0x10, 0, 0::32, 1::32, "u=1">>
+      script = [@start, {:request, "GET", "/", [], nil}, {:bytes, frame}]
+      {library, reference} = last_of(script, context)
+
+      assert {{:error, {:http2, :protocol_error}, []}, %{read: false},
+              [{:goaway, :protocol_error}]} = library
+
+      assert {{:ok, []}, %{read: true, requests: 1}, []} = reference
+    end
+
+    test "SETTINGS_NO_RFC7540_PRIORITIES is 0 or 1 (RFC 9218, section 2.1)", context do
+      # Mint does not know the setting 0x9: the value has no effect.
+      frame = <<6::24, 4, 0, 0::32, 9::16, 2::32>>
+
+      for script <- [[{:bytes, frame}], [@start, {:bytes, frame}]] do
+        {library, reference} = last_of(script, context)
+
+        assert {{:error, {:http2, :protocol_error}, []}, %{read: false},
+                [{:goaway, :protocol_error}]} = library
+
+        assert {{:ok, []}, %{read: true}, [:settings_ack]} = reference
+      end
+    end
+
+    test "the acknowledgement of SETTINGS has a time limit (section 6.5.3)", context do
+      # With the limit 0, each message of the server comes after the limit.
+      Process.put(:settings_timeout, 0)
+      script = [@start, {:request, "GET", "/", [], nil}]
+
+      # The message has no acknowledgement: the library closes the
+      # connection, and Mint does not.
+      [library, library_request] = run(HTTP2, script, context)
+      [reference, reference_request] = run(Mint.HTTP2, script, context)
+
+      assert {{:error, {:http2, :settings_timeout}, []}, %{read: false},
+              [:settings_ack, {:goaway, :settings_timeout}]} = library
+
+      assert {{:error, {:http2, :closed}}, _view, []} = library_request
+      assert {{:ok, []}, %{read: true}, [:settings_ack]} = reference
+      assert {:ok, %{requests: 1}, [{:headers, 1, _fields, true}]} = reference_request
+
+      # The message has the acknowledgement: the results are equal.
+      script = [{:frames, [{:settings, []}, :settings_ack], 0}, {:request, "GET", "/", [], nil}]
+      assert [{{:ok, []}, _view, [:settings_ack]}, _request] = compare(script, context)
     end
 
     test "a SETTINGS frame with two wrong values gives the error of the window first (section 6.5.2)",

@@ -318,9 +318,12 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   @doc false
   # The body argument of the request of the HTTP client, the bytes to send
   # after it, and the state of the end of the body. HTTP/2 sends a body
-  # only in its window: a body that is larger goes in parts.
+  # only in its window: a body that is larger goes in parts. The argument
+  # `{:stream, length}` tells its length to the HTTP client: the request
+  # has the header `content-length`, as on HTTP/1.1.
   @spec body_argument(Conn.t(), nil | {:data, iodata()} | :stream | {:stream, term()}) ::
-          {nil | iodata() | :stream, binary(), :sent | :ready | :waiting}
+          {nil | iodata() | :stream | {:stream, non_neg_integer()}, binary(),
+           :sent | :ready | :waiting}
   def body_argument(_conn, nil), do: {nil, "", :sent}
   def body_argument(_conn, :stream), do: {:stream, "", :waiting}
   def body_argument(_conn, {:stream, _enumerable}), do: {:stream, "", :waiting}
@@ -338,9 +341,11 @@ defmodule Web.Dispatcher.HTTP.Exchange do
             HTTP2.get_server_setting(conn, :initial_window_size)
           )
 
-        if IO.iodata_length(data) <= window,
+        size = IO.iodata_length(data)
+
+        if size <= window,
           do: {data, "", :sent},
-          else: {:stream, IO.iodata_to_binary(data), :ready}
+          else: {{:stream, size}, IO.iodata_to_binary(data), :ready}
     end
   end
 

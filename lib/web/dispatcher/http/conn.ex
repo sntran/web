@@ -137,10 +137,17 @@ defmodule Web.Dispatcher.HTTP.Conn do
 
   @doc """
   Sends a request. The body is `nil`, iodata, or `:stream`: the pieces of
-  a body from a stream go with `stream_request_body/3`.
+  a body from a stream go with `stream_request_body/3`. A connection of
+  HTTP/2 also takes `{:stream, length}`, a body of a known length that
+  goes in pieces: see `Web.Dispatcher.HTTP.HTTP2.request/5`.
   """
-  @spec request(t(), String.t(), String.t(), list(), nil | iodata() | :stream) ::
-          {:ok, t(), reference()} | {:error, t(), term()}
+  @spec request(
+          t(),
+          String.t(),
+          String.t(),
+          list(),
+          nil | iodata() | :stream | {:stream, non_neg_integer()}
+        ) :: {:ok, t(), reference()} | {:error, t(), term()}
   def request(%HTTP1{} = conn, method, target, headers, body),
     do: HTTP1.request(conn, method, target, headers, body)
 

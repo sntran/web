@@ -758,6 +758,84 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
       refute List.keymember?(fields(block), "content-length", 0)
     end
 
+    test "of a known length that goes in pieces has its `content-length`", context do
+      {conn, server} = ready(context)
+      assert {:ok, conn, ref} = HTTP2.request(conn, "POST", "/", [], {:stream, 70_000})
+
+      # The header section does not end the stream, and has no data.
+      assert [{:headers, 1, block, false, true, nil, nil}] = sent(server, 1)
+      assert for({"content-length", value} <- fields(block), do: value) == ["70000"]
+      assert HTTP2.get_window_size(conn, :connection) == 65_535
+      assert HTTP2.get_window_size(conn, {:request, ref}) == 65_535
+
+      # The pieces go as the pieces of a body from a stream.
+      assert {:ok, conn} = HTTP2.stream_request_body(conn, ref, :binary.copy("a", 16_384))
+      assert [{:data, 1, piece, false, nil}] = sent(server, 1)
+      assert byte_size(piece) == 16_384
+      assert HTTP2.get_window_size(conn, {:request, ref}) == 65_535 - 16_384
+
+      assert {:ok, conn} = HTTP2.stream_request_body(conn, ref, :eof)
+      assert sent(server, 1) == [{:data, 1, "", true, nil}]
+      sent_nothing(conn, server)
+    end
+
+    test "of a known length in pieces keeps the `content-length` of the caller", context do
+      {conn, server} = ready(context)
+
+      for {name, id} <- [{"Content-Length", 1}, {"content-length", 3}], reduce: conn do
+        conn ->
+          headers = [{"x-a", "1"}, {name, "5"}]
+          assert {:ok, conn, _ref} = HTTP2.request(conn, "POST", "/", headers, {:stream, 70_000})
+          assert [{:headers, ^id, block, false, true, nil, nil}] = sent(server, 1)
+          assert for({"content-length", value} <- fields(block), do: value) == ["5"]
+          assert {"x-a", "1"} in fields(block)
+          conn
+      end
+    end
+
+    test "of a known length in pieces has the other fields of the caller", context do
+      {conn, server} = ready(context)
+      headers = [{"X-A", "1"}, {"Host", "other.example"}]
+      assert {:ok, _conn, _ref} = HTTP2.request(conn, "POST", "/p", headers, {:stream, 0})
+      assert [{:headers, 1, block, false, true, nil, nil}] = sent(server, 1)
+      fields = fields(block)
+
+      assert Enum.take(fields, 4) == [
+               {":method", "POST"},
+               {":scheme", "http"},
+               {":authority", "other.example"},
+               {":path", "/p"}
+             ]
+
+      assert {"x-a", "1"} in fields
+      assert {"content-length", "0"} in fields
+      assert Enum.count(fields, &match?({"user-agent", _value}, &1)) == 1
+    end
+
+    test "of a known length in pieces has the checks of each request", context do
+      {conn, server} = ready(context, max_header_list_size: 150)
+      body = {:stream, 70_000}
+
+      assert {:error, ^conn, {:http2, {:invalid_header_name, "a b"}}} =
+               HTTP2.request(conn, "POST", "/", [{"a b", "1"}], body)
+
+      assert {:error, ^conn, {:http2, {:invalid_request_method, "P T"}}} =
+               HTTP2.request(conn, "P T", "/", [], body)
+
+      # The field `content-length` is in the size of the header list.
+      assert {:error, ^conn, {:http2, {:max_header_list_size_exceeded, size, 150}}} =
+               HTTP2.request(conn, "POST", "/", [{"user-agent", "a"}], body)
+
+      assert {:error, ^conn, {:http2, {:max_header_list_size_exceeded, less, 150}}} =
+               HTTP2.request(conn, "POST", "/", [{"user-agent", "a"}], :stream)
+
+      assert size - less == byte_size("content-length") + byte_size("70000") + 32
+      conn = sent_nothing(conn, server)
+
+      {:ok, conn} = HTTP2.close(conn)
+      assert HTTP2.request(conn, "POST", "/", [], body) == {:error, conn, {:http2, :closed}}
+    end
+
     test "of iodata that is larger than a window is an error", context do
       {conn, server} = ready(context, initial_window_size: 10)
 

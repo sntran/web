@@ -373,13 +373,25 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   # ---------------------------------------------------------------------------
 
   @doc """
-  Sends a request. The body is `nil`, iodata, or `:stream`: the pieces of
-  a body from a stream go with `stream_request_body/3`. A body of iodata
-  goes in the windows of flow control: a larger one is an error. The
-  response comes as events of `stream/2`.
+  Sends a request. The body is `nil`, iodata, `:stream`, or `{:stream,
+  length}`: the pieces of a body from a stream go with
+  `stream_request_body/3`. A body of iodata goes in the windows of flow
+  control: a larger one is an error. The response comes as events of
+  `stream/2`.
+
+  `{:stream, length}` is a body of a known length that goes in pieces, for
+  example because it is larger than a window. The request has the field
+  `content-length` with the length, as a request with a body of iodata. A
+  field `content-length` of the caller stays: the request has one such
+  field at most.
   """
-  @spec request(t(), String.t(), String.t(), [{String.t(), String.t()}], nil | iodata() | :stream) ::
-          {:ok, t(), reference()} | {:error, t(), term()}
+  @spec request(
+          t(),
+          String.t(),
+          String.t(),
+          [{String.t(), String.t()}],
+          nil | iodata() | :stream | {:stream, non_neg_integer()}
+        ) :: {:ok, t(), reference()} | {:error, t(), term()}
   def request(%__MODULE__{state: :closed} = conn, _method, _target, _headers, _body),
     do: {:error, conn, error(:closed)}
 
@@ -388,6 +400,9 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   def request(%__MODULE__{state: state, next_id: next_id} = conn, _method, _target, _headers, _b)
       when is_tuple(state) or next_id > @max_stream,
       do: {:error, conn, error(:closed_for_writing)}
+
+  def request(%__MODULE__{} = conn, method, target, headers, {:stream, length}),
+    do: request(conn, method, target, put_length(headers, length), :stream)
 
   def request(%__MODULE__{} = conn, method, target, headers, body) do
     settings = conn.settings
@@ -442,6 +457,15 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
     else
       {:error, reason} -> {:error, conn, error(reason)}
     end
+  end
+
+  # The field `content-length` of a body of a known length that goes in
+  # pieces (RFC 9110, section 8.6). The names of the caller can have upper
+  # case here.
+  defp put_length(headers, length) do
+    if Enum.any?(headers, fn {name, _value} -> Ascii.downcase(name) == "content-length" end),
+      do: headers,
+      else: [{"content-length", Integer.to_string(length)} | headers]
   end
 
   # A method is a token (RFC 9110, section 9.1).

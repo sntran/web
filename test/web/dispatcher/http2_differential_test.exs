@@ -137,11 +137,27 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
     library
   end
 
+  # A known difference: Mint has no body of a known length that goes in
+  # pieces. The equal request of Mint is a body from a stream, with the
+  # field `content-length` from the caller.
+  defp request(Mint.HTTP2, conn, method, path, headers, {:stream, length}) do
+    headers =
+      if List.keymember?(headers, "content-length", 0),
+        do: headers,
+        else: [{"content-length", Integer.to_string(length)} | headers]
+
+    Mint.HTTP2.request(conn, method, path, headers, :stream)
+  end
+
+  defp request(module, conn, method, path, headers, body),
+    do: module.request(conn, method, path, headers, body)
+
   defp step({:request, method, path, headers, body}, state) do
-    case state.module.request(state.conn, method, path, headers, body) do
+    case request(state.module, state.conn, method, path, headers, body) do
       {:ok, conn, ref} ->
         number = map_size(state.requests) + 1
-        streaming = if body == :stream, do: [number | state.streaming], else: state.streaming
+        open? = body == :stream or match?({:stream, _length}, body)
+        streaming = if open?, do: [number | state.streaming], else: state.streaming
 
         state = %{
           state
@@ -692,11 +708,24 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
       constant(:request),
       member_of(["GET", "POST", "HEAD"]),
       member_of(["/", "/a?b=c"]),
-      list_of(member_of([{"x-a", "1"}, {"accept", "*/*"}, {"cookie", "a=b"}, {"cookie", "c=d"}]),
-        max_length: 3
-      ),
-      frequency([{3, constant(nil)}, {3, constant(:stream)}, {2, body()}])
+      list_of(member_of(request_fields()), max_length: 3),
+      frequency([
+        {3, constant(nil)},
+        {3, constant(:stream)},
+        {2, body()},
+        {2, tuple({constant(:stream), member_of([0, 5, 70_000])})}
+      ])
     })
+  end
+
+  defp request_fields do
+    [
+      {"x-a", "1"},
+      {"accept", "*/*"},
+      {"cookie", "a=b"},
+      {"cookie", "c=d"},
+      {"content-length", "3"}
+    ]
   end
 
   defp body, do: map(integer(1..300), &:binary.copy("b", &1))
@@ -916,6 +945,51 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
                {:data, 1, "12345", false},
                {:data, 1, "", true}
              ] = frames_of(results)
+    end
+
+    test "send the length of a request body that goes in pieces", context do
+      script = [
+        {:frames, [{:settings, [initial_window_size: 10]}], 0},
+        {:request, "POST", "/", [], {:stream, 15}},
+        {:body, 1, "1234567890"},
+        {:frames, [{:window_update, 1, 5}], 0},
+        {:body, 1, "12345"},
+        {:body, 1, :eof},
+        {:request, "POST", "/", [{"content-length", "3"}], {:stream, 15}},
+        {:request, "POST", "/", [{"content-length", "3"}], "12345"},
+        {:request, "POST", "/", [], :stream}
+      ]
+
+      results = compare(script, context)
+
+      assert Enum.map(results, &elem(&1, 0)) == [
+               {:ok, []},
+               :ok,
+               :ok,
+               {:ok, []},
+               :ok,
+               :ok,
+               :ok,
+               :ok,
+               :ok
+             ]
+
+      assert [
+               :settings_ack,
+               {:headers, 1, one, false},
+               {:data, 1, "1234567890", false},
+               {:data, 1, "12345", false},
+               {:data, 1, "", true},
+               {:headers, 2, two, false},
+               {:headers, 3, three, false},
+               {:data, 3, "12345", true},
+               {:headers, 4, four, false}
+             ] = frames_of(results)
+
+      assert for({"content-length", value} <- one, do: value) == ["15"]
+      assert for({"content-length", value} <- two, do: value) == ["3"]
+      assert for({"content-length", value} <- three, do: value) == ["3"]
+      refute List.keymember?(four, "content-length", 0)
     end
 
     test "send a request body from memory, and refuse one above a window", context do

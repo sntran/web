@@ -8,6 +8,26 @@ exclude =
     [:cluster]
   end
 
+# The tests with the tag `:nghttp2` use a server of Node.js: see
+# `test/support/nghttp2/server.js`. They do not run on a machine that has no
+# program `node`, or that has a version before Node.js 14.
+node? =
+  with node when is_binary(node) <- System.find_executable("node"),
+       {version, 0} <- System.cmd(node, ["--version"]),
+       [_version, major] <- Regex.run(~r/\Av(\d+)\./, version) do
+    String.to_integer(major) >= 14
+  else
+    _no_node -> false
+  end
+
+exclude =
+  if node? do
+    exclude
+  else
+    IO.puts("Node.js 14 or later is not available: the tests with the tag :nghttp2 do not run.")
+    [:nghttp2 | exclude]
+  end
+
 # The tests in `test/wpt/` are ports of web-platform-tests. A test with the
 # tag `:wpt_failure` shows a known difference of this library from the
 # Standard: a comment above it tells the difference. These tests do not run

@@ -147,9 +147,11 @@ const routes = {
     stream.respond(head, { endStream: true });
   },
 
-  // The size and the SHA-256 digest of the request body.
-  "/digest"(stream) {
+  // The size and the SHA-256 digest of the request body, and the header
+  // field `content-length` of the request: `null` for no field.
+  "/digest"(stream, fields) {
     const hash = crypto.createHash("sha256");
+    const length = fields["content-length"] ?? null;
     let size = 0;
 
     stream.on("data", (chunk) => {
@@ -157,7 +159,7 @@ const routes = {
       size += chunk.length;
     });
 
-    stream.on("end", () => json(stream, { size, sha256: hash.digest("hex") }));
+    stream.on("end", () => json(stream, { size, sha256: hash.digest("hex"), length }));
   },
 
   // A body of `size` bytes: see `cycle`. The server writes the next part

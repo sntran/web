@@ -111,9 +111,16 @@ defmodule Web.FetchNghttp2Test do
 
   defp hex(digest), do: Base.encode16(digest, case: :lower)
 
-  # The answer of the route `/digest` for a request body.
-  defp digest(body),
-    do: %{"size" => byte_size(body), "sha256" => hex(:crypto.hash(:sha256, body))}
+  # The answer of the route `/digest` for a request body. `length` is the
+  # header field `content-length` that the server got: the size of a body
+  # of a known length, and `nil` for a body from a stream.
+  defp digest(body, length \\ :known) do
+    %{
+      "size" => byte_size(body),
+      "sha256" => hex(:crypto.hash(:sha256, body)),
+      "length" => if(length == :known, do: Integer.to_string(byte_size(body)))
+    }
+  end
 
   # The size and the SHA-256 digest of a response body. The digest comes
   # from the chunks: a failure does not print the bytes of the body.
@@ -218,6 +225,16 @@ defmodule Web.FetchNghttp2Test do
         end
       end
 
+      # RFC 9218: the option `priority` is the header field `priority`.
+      test "sends the priority of a request as a header field", %{base: base} do
+        for {priority, field} <- [{"high", "u=1"}, {"low", "u=5"}, {"auto", nil}] do
+          fields = json(get(base <> "/fields", priority: priority))
+          assert fields["priority"] == field
+        end
+
+        assert json(get(base <> "/fields"))["priority"] == nil
+      end
+
       test "gives a response with no body: HEAD, 204, and 304", %{base: base} do
         response = get(base <> "/small", method: "HEAD")
         assert {response.status, Headers.get(response.headers, "content-length")} == {200, "2"}
@@ -292,7 +309,8 @@ defmodule Web.FetchNghttp2Test do
       end
 
       # The first window of flow control of a stream has 65,535 bytes: a
-      # larger body waits for WINDOW_UPDATE frames of the server.
+      # larger body waits for WINDOW_UPDATE frames of the server. The
+      # request has the header field `content-length` for each size.
       for size <- mode.requests do
         test "sends a request body of #{size} bytes from memory", %{base: base} do
           body = :rand.bytes(unquote(size))
@@ -307,7 +325,7 @@ defmodule Web.FetchNghttp2Test do
         stream = ReadableStream.from(chunks)
 
         assert json(post(base <> "/digest", stream, duplex: "half")) ==
-                 digest(IO.iodata_to_binary(chunks))
+                 digest(IO.iodata_to_binary(chunks), nil)
       end
 
       # A body that is larger than the windows of flow control of the client
@@ -357,10 +375,15 @@ defmodule Web.FetchNghttp2Test do
       # not wait for that answer: `:ssl.close/1` only waits 5,000 ms.
       test "uses a new connection after a GOAWAY frame of the server", %{base: base} do
         session = text(get(base <> "/session"))
-        {time, body} = :timer.tc(fn -> text(get(base <> "/goaway")) end, :millisecond)
-        assert body == session
+        {time, goaway} = :timer.tc(fn -> text(get(base <> "/goaway")) end, :millisecond)
         assert time < 2_500
-        refute text(get(base <> "/session")) == session
+
+        # The requests of a shared connection use one connection. A
+        # connection of the pool goes back to the pool after the end of the
+        # response: the subsequent request can be on a new connection.
+        if unquote(mode.protocols == [:http2]), do: assert(goaway == session)
+
+        refute text(get(base <> "/session")) == goaway
       end
 
       # The checks below are for a connection that the requests share.

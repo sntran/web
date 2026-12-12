@@ -590,6 +590,25 @@ All notable changes to this project are documented in this file.
     `{:proxy, {:status, 407}}`.
   - `connect_timeout` is one time limit for the proxy, the answer, and the
     handshake. The Resource Timing connect times include the proxy.
+- `Web.EventSource`, the client of server-sent events (HTML Standard,
+  section 9.2): `new/1,2` (`with_credentials`), `url/1`,
+  `with_credentials?/1`, `ready_state/1`, `connecting/0`, `open/0`,
+  `closed/0`, `onopen/1,2`, `onmessage/1,2`, `onerror/1,2`, `close/1`,
+  `add_event_listener/3,4`, `remove_event_listener/3,4`, and
+  `dispatch_event/2`.
+  - Each event source is one process. It reads the body with no stream
+    process: the process of the request sends each piece in one message,
+    and the event source gives the bytes back for each 32 KiB.
+  - The ready state, the steps "announce the connection", "fail the
+    connection", and "reestablish the connection", the field `retry`, the
+    header `Last-Event-ID`, the origin of the final URL, and trusted
+    events. The default reconnection time is 3000 ms.
+  - An event source stays until `close/1`, or until the process that made
+    it stops, as a `Web.BroadcastChannel`. `Web.using/2` closes it, and
+    `use Web` aliases `EventSource`.
+  - `tla/EventSource.tla`, its model checks with a `Bug` value for each
+    rule, and a conformance test.
+  - The WPT files of `eventsource/` run in QuickJS: 66 of 84 tests pass.
 
 ### Changed
 
@@ -602,6 +621,9 @@ All notable changes to this project are documented in this file.
   the cause `{:proxy, {:status, 407}}`, as the Fetch Standard specifies
   for a fetch that cannot ask a user for the credentials of a proxy.
   Before, it was a response. The connection of the response closes.
+- `Web.PerformanceResourceTiming`: `initiator_type` is `"other"` for a
+  fetch of a `Web.EventSource`, as the Resource Timing Standard specifies.
+  It stays `"fetch"` for each other fetch.
 - A request of `Web.fetch/2` with no header `User-Agent` gets the default
   value `web/<version>`, for example `web/0.5.0`, for HTTP/1.1 and HTTP/2.
   The value was `mint/<version>`.

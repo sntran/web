@@ -19,6 +19,7 @@
 * **Structured Data**: `structured_clone/2` of the HTML Standard, with transferable `ArrayBuffer`s and message ports.
 * **Messaging**: `MessageChannel` and `MessagePort` of the HTML Standard, with the port message queue and transferable ports.
 * **Cluster Coordination**: `BroadcastChannel` to the channels of all the connected BEAM nodes.
+* **Server-Sent Events**: `EventSource` of the HTML Standard, with one process for each event source.
 * **Developer Tools**: `Console` for `Logger`, `Performance` for times, marks, and measures, and `PerformanceObserver` to get the entries when a process makes them.
 * **Capability Sockets**: WINTERCG-style `Socket` handles with readable/writable streams and `STARTTLS` upgrades.
 * **Resource Disposal**: `Symbol.dispose` and a `using` macro with the rules of ECMAScript.
@@ -897,6 +898,39 @@ worker behind that port, run:
 mix run examples/secure_worker.exs
 ```
 
+`Web.EventSource` reads server-sent events, as `EventSource` of the HTML
+Standard. It fetches its URL with `Web.fetch/2`, fires an event for each
+event of the stream, and connects again after the reconnection time (3000
+ms, or the field `retry`), with the header `Last-Event-ID`.
+
+```elixir
+use Web
+
+source = EventSource.new("https://example.com/updates")
+
+EventSource.onmessage(source, fn event ->
+  IO.puts("#{event.last_event_id}: #{event.data} from #{event.origin}")
+end)
+
+EventSource.add_event_listener(source, "price", fn event ->
+  IO.puts("price: #{event.data}")
+end)
+
+using source do
+  # The work. The block closes the event source at its end.
+end
+```
+
+Each event source is one process. It reads the body with no stream
+process: the process of the request sends each piece of the body in one
+message. The event source fires the events in the sequence of the
+Standard. Add the listeners just after `new/2`. A slow listener slows the
+stream, and the server waits for it. An event source stays until
+`close/1`, or until the process that made it stops. `receive_timeout` is
+the limit of each read of the stream: a server that sends no event for a
+longer time must send a comment line (`:`). The setting `:proxy` applies
+to the fetch of an event source.
+
 `Web.Console` has the functions of `console` for the `Logger` of Elixir:
 the levels, the format of the Console Standard, tables, groups, timers,
 and counters. `Web.Performance` has `now/0`, marks, and measures of the
@@ -1134,7 +1168,9 @@ Timeline that calls `fetch`, or loads a `.sub.` script, starts a server for
 its run, and the server stops at the end of the run. The `fetch` of that
 file goes to `Web.fetch/2`, which sends each request over HTTP to the
 server. The other files start no server: their `fetch` reads a file of WPT
-next to the test. The host names of WPT (`web-platform.test` and
+next to the test. A file of the suite of `EventSource` that makes an
+`EventSource` also starts a server. The server holds the request of a new
+`EventSource` until the JavaScript task that made it ends. The host names of WPT (`web-platform.test` and
 `not-web-platform.test`, with the subdomains `www`, `www1`, `www2`, and two
 IDN subdomains) resolve to 127.0.0.1: the test support adds them to the
 host table of `inet_db`, and puts the lookup in that table first. The
@@ -1160,11 +1196,13 @@ when the server also has no request in progress. For a file that loads
 | `AbortController`, `AbortSignal`, `Event`, and `EventTarget` | 76 | 71 | 5 | 0 | 0 | 0 |
 | `performance`, its marks and measures, and `PerformanceObserver` | 218 | 202 | 16 | 0 | 0 | 0 |
 | The "resource" entries of Resource Timing | 89 | 86 | 0 | 0 | 0 | 3 |
+| `EventSource` | 84 | 66 | 1 | 4 | 0 | 13 |
 
-20314 of 21065 tests pass. The tests that are not in the scope of the library
+20380 of 21149 tests pass. The tests that are not in the scope of the library
 use `XMLHttpRequest` or `FileReader`, the guard of the forbidden headers of a
 browser, an HTTP cache, the `FileList` of HTML, the shared memory of
-JavaScript, or the conversion of JavaScript of a value to a string. The
+JavaScript, the conversion of JavaScript of a value to a string, the origin
+of a document and the header `Origin`, the CORS check, or a cookie store. The
 library will not have them: `Web.fetch/2` and the
 functions of `Web.Blob` replace `XMLHttpRequest` and `FileReader`, and a
 server runtime, such as Node.js and Deno, sends each header that the caller
@@ -1180,7 +1218,8 @@ as a browser gives the base URL of a document.
 
 A test that the runner cannot run needs a feature that the runner does not
 have yet: the conversion to an async sequence of `ReadableStream.from()`,
-`MessageChannel`, `crypto`, `structuredClone`, or a proxy for `META: pac`. A
+`MessageChannel`, `crypto`, `structuredClone`, a proxy for `META: pac`, or
+the event `load` and `window.stop()` (1 test). A
 string of Elixir is UTF-8, thus a lone surrogate of JavaScript cannot come to
 the library. The runner answers a call when the library is at rest. Thus the
 library can do a step before the call returns, where JavaScript does it in a
@@ -1188,7 +1227,8 @@ later microtask (53 stream tests), and the task of a `PerformanceObserver`
 runs before the call that made the entry returns, where a browser runs it
 after the script (4 tests). A call of `fetch` returns when the server gave
 the response: an abort after the call comes too late (1 test). The layer
-calls a callback with no `this` value, and makes a new array at each read of
+calls an event listener or an event handler with the current target as
+`this`, and each other callback with no `this` value, and makes a new array at each read of
 a `FrozenArray`. The detail `nil` of an
 entry is `undefined` in JavaScript, where the Standard gives `null`, and a
 JavaScript object goes to the library as a reference, which the library
@@ -1202,6 +1242,9 @@ between two calls. The differences of the library are:
   accepts only a `Uint8Array` (5 tests).
 * A `Request` does not keep the blob of a blob URL: a revoke before the
   fetch makes the fetch fail (2 tests).
+* `EventSource.new/2` starts the fetch at once. Thus a fetch that fails at
+  once fires `error` before the next statement of the script, where a
+  browser fires it in a later task (4 tests).
 * A view of a byte stream is a `Web.Uint8Array`: the library has no other
   typed array and no `DataView` (15 tests).
 * `TextEncoderStream` converts a chunk with `String.Chars`, not with the
@@ -1272,6 +1315,7 @@ easy to make and hard to find with an example test:
 | `Http2Settings.tla`  | The SETTINGS rules of an HTTP/2 connection: the time limit for the acknowledgement with no timer, the first value of SETTINGS_NO_RFC7540_PRIORITIES, and PRIORITY_UPDATE as an error. |
 | `MessagePort.tla`    | The port message queue, the start, the transfer, and the close. |
 | `BroadcastChannel.tla` | The channels of one name, with a channel that is slow.   |
+| `EventSource.tla`    | The processing model of an event source: one fetch at a time, the ready state, the last event ID in each request, no event or fetch after the close, no new connection after a failure, and the stop. |
 | `Disposal.tla`       | The blocks of `using`: each resource is released one time. |
 | `Console.tla`        | The groups, the timers, and the counters of the console.   |
 | `Performance.tla`    | The marks and the measures of a process.                   |

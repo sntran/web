@@ -285,17 +285,29 @@ defmodule Web.Dispatcher.HTTP.HPACK do
   defp fields(<<>>, table, :too_large, room), do: {:too_large, room, table}
   defp fields(<<>>, table, acc, _room), do: {:ok, :lists.reverse(acc), table}
 
-  # An indexed field (section 6.1).
-  defp fields(<<byte, rest::binary>>, table, acc, room) when byte >= 0x80 do
-    {index, rest} = read_integer(byte &&& 0x7F, 0x7F, rest)
-    {name, value} = fetch(table, index)
-    add(rest, table, name, value, acc, room)
+  # An indexed field (section 6.1). The first clause is for an index in
+  # one byte, the most frequent field: the loop continues in this
+  # function, thus the runtime system makes no new binary for the bytes
+  # that follow.
+  defp fields(<<1::1, index::7, rest::binary>>, table, acc, room) when index < 0x7F do
+    {name, value} = entry = fetch(table, index)
+    room = room - (byte_size(name) + byte_size(value) + 32)
+    fields(rest, table, keep(entry, acc, room), room)
+  end
+
+  defp fields(<<0xFF, rest::binary>>, table, acc, room) do
+    {index, rest} = continue(rest, 0x7F, 0)
+    {name, value} = entry = fetch(table, index)
+    room = room - (byte_size(name) + byte_size(value) + 32)
+    fields(rest, table, keep(entry, acc, room), room)
   end
 
   # A literal with incremental indexing (section 6.2.1).
   defp fields(<<byte, rest::binary>>, table, acc, room) when byte >= 0x40 do
     {name, value, rest} = literal(byte &&& 0x3F, 0x3F, rest, table)
-    add(rest, insert(table, name, value), name, value, acc, room)
+    entry = {name, value}
+    room = room - (byte_size(name) + byte_size(value) + 32)
+    fields(rest, insert(table, entry), keep(entry, acc, room), room)
   end
 
   defp fields(<<byte, _rest::binary>>, _table, _acc, _room) when byte >= 0x20,
@@ -305,18 +317,14 @@ defmodule Web.Dispatcher.HTTP.HPACK do
   # 6.2.3).
   defp fields(<<byte, rest::binary>>, table, acc, room) do
     {name, value, rest} = literal(byte &&& 0x0F, 0x0F, rest, table)
-    add(rest, table, name, value, acc, room)
+    room = room - (byte_size(name) + byte_size(value) + 32)
+    fields(rest, table, keep({name, value}, acc, room), room)
   end
 
-  defp add(rest, table, name, value, :too_large, room),
-    do: fields(rest, table, :too_large, room - (byte_size(name) + byte_size(value) + 32))
-
-  defp add(rest, table, name, value, acc, room) do
-    case room - (byte_size(name) + byte_size(value) + 32) do
-      room when room < 0 -> fields(rest, table, :too_large, room)
-      room -> fields(rest, table, [{name, value} | acc], room)
-    end
-  end
+  # The list keeps a field while the room is not negative. The room does
+  # not become larger: after the limit, the list keeps no field.
+  defp keep(_entry, _acc, room) when room < 0, do: :too_large
+  defp keep(entry, acc, _room), do: [entry | acc]
 
   # A new name, or the name of an entry.
   defp literal(0, _max, rest, _table) do
@@ -325,14 +333,25 @@ defmodule Web.Dispatcher.HTTP.HPACK do
     {name, value, rest}
   end
 
-  defp literal(prefix, max, rest, table) do
-    {index, rest} = read_integer(prefix, max, rest)
+  defp literal(index, max, rest, table) when index < max do
     {name, _value} = fetch(table, index)
     {value, rest} = read_string(rest)
     {name, value, rest}
   end
 
-  # A string literal (section 5.2).
+  defp literal(max, max, rest, table) do
+    {index, rest} = continue(rest, max, 0)
+    {name, _value} = fetch(table, index)
+    {value, rest} = read_string(rest)
+    {name, value, rest}
+  end
+
+  # A string literal (section 5.2). The first clause is for a string of
+  # fewer than 127 bytes with no Huffman code.
+  defp read_string(<<0::1, length::7, data::binary-size(length), rest::binary>>)
+       when length < 0x7F,
+       do: {:binary.copy(data), rest}
+
   defp read_string(<<byte, rest::binary>>) do
     {length, rest} = read_integer(byte &&& 0x7F, 0x7F, rest)
 
@@ -384,7 +403,7 @@ defmodule Web.Dispatcher.HTTP.HPACK do
   # The dynamic table
   # ---------------------------------------------------------------------------
 
-  defp insert(table, name, value) do
+  defp insert(table, {name, value} = entry) do
     size = byte_size(name) + byte_size(value) + 32
 
     case evict(table, table.max - size) do
@@ -396,7 +415,7 @@ defmodule Web.Dispatcher.HTTP.HPACK do
 
         %{
           table
-          | entries: Map.put(table.entries, number, {name, value}),
+          | entries: Map.put(table.entries, number, entry),
             next: number + 1,
             size: table.size + size
         }
@@ -476,7 +495,14 @@ defmodule Web.Dispatcher.HTTP.HPACK do
     encode(rest, table, [acc | never])
   end
 
-  defp dynamic(rest, table, acc, name, value, static, mode) do
+  # A field whose value changes with each message is not in the dynamic
+  # table: the encoder does not look for it.
+  defp dynamic(rest, table, acc, _name, value, static, :plain) do
+    plain = [put_integer(0x00, 0x0F, static), put_string(value, table)]
+    encode(rest, table, [acc | plain])
+  end
+
+  defp dynamic(rest, table, acc, name, value, static, :index) do
     pair = {name, value}
 
     case table.pairs do
@@ -485,7 +511,7 @@ defmodule Web.Dispatcher.HTTP.HPACK do
         encode(rest, table, [acc, put_integer(0x80, 0x7F, index)])
 
       _none ->
-        literal(rest, table, acc, name, value, static || dynamic_name(table, name), mode)
+        literal(rest, table, acc, pair, static || dynamic_name(table, name))
     end
   end
 
@@ -496,24 +522,39 @@ defmodule Web.Dispatcher.HTTP.HPACK do
     end
   end
 
-  defp literal(rest, table, acc, name, value, index, mode) do
+  defp literal(rest, table, acc, {name, value} = pair, index) do
     size = byte_size(name) + byte_size(value) + 32
 
-    if mode == :plain or size * 4 > table.max * 3 do
+    if size * 4 > table.max * 3 do
       encode(rest, table, [acc, name(0x00, 0x0F, index, name, table), put_string(value, table)])
     else
       field = [name(0x40, 0x3F, index, name, table), put_string(value, table)]
-      encode(rest, remember(table, name, value), [acc | field])
+      encode(rest, remember(table, pair, size), [acc | field])
     end
   end
 
-  defp remember(table, name, value) do
+  # The new entry of the dynamic table, with its sequence number for the
+  # pair and for the name. The first clause is for a table with room: one
+  # change of the table.
+  defp remember(%{size: used, max: max, next: number} = table, {name, _value} = pair, size)
+       when used + size <= max do
+    %{
+      table
+      | entries: Map.put(table.entries, number, pair),
+        next: number + 1,
+        size: used + size,
+        pairs: Map.put(table.pairs, pair, number),
+        names: Map.put(table.names, name, number)
+    }
+  end
+
+  defp remember(table, {name, _value} = pair, _size) do
     number = table.next
-    table = insert(table, name, value)
+    table = insert(table, pair)
 
     %{
       table
-      | pairs: Map.put(table.pairs, {name, value}, number),
+      | pairs: Map.put(table.pairs, pair, number),
         names: Map.put(table.names, name, number)
     }
   end
@@ -527,8 +568,8 @@ defmodule Web.Dispatcher.HTTP.HPACK do
   defp put_string(text, _table) do
     size = byte_size(text)
 
-    case Huffman.encoded_size(text) do
-      coded when coded <= size -> [put_integer(0x80, 0x7F, coded), Huffman.encode(text)]
+    case Huffman.encode(text) do
+      coded when byte_size(coded) <= size -> [put_integer(0x80, 0x7F, byte_size(coded)), coded]
       _longer -> [put_integer(0x00, 0x7F, size), text]
     end
   end

@@ -281,7 +281,6 @@ defmodule Web.Dispatcher.HTTP.HPACKTest do
         expected = <<code::size(length), (1 <<< padding) - 1::size(padding)>>
 
         assert Huffman.encode(<<symbol>>) == expected
-        assert Huffman.encoded_size(<<symbol>>) == byte_size(expected)
         assert Huffman.decode(expected) == {:ok, <<symbol>>}
       end
     end
@@ -315,7 +314,6 @@ defmodule Web.Dispatcher.HTTP.HPACKTest do
     property "a string that is encoded and decoded does not change" do
       check all(text <- binary()) do
         coded = Huffman.encode(text)
-        assert byte_size(coded) == Huffman.encoded_size(text)
         assert Huffman.decode(coded) == {:ok, text}
       end
     end
@@ -582,6 +580,50 @@ defmodule Web.Dispatcher.HTTP.HPACKTest do
       end
     end
 
+    test "gives the entry of an index of more than one byte" do
+      # 70 entries of 34 bytes: the dynamic table has the indexes 62 to
+      # 131, and the newest entry has the index 62.
+      block = for number <- 1..70, into: <<>>, do: <<0x40, 1, "n", 1, number>>
+      {:ok, _fields, table} = HPACK.decode(block, decoder())
+
+      # The index 127 is a full prefix of 7 bits and the byte 0.
+      assert {:ok, [{"n", <<5>>}], ^table} = HPACK.decode(<<0xFF, 0>>, table)
+      assert {:ok, [{"n", <<1>>}], ^table} = HPACK.decode(<<0xFF, 4>>, table)
+      assert HPACK.decode(<<0xFF, 5>>, table) == {:error, {:invalid_index, 132}}
+
+      # The name of a literal: a prefix of 6 bits, and a prefix of 4 bits.
+      assert {:ok, [{"n", "v"}], after_literal} = HPACK.decode(<<0x7F, 64, 1, "v">>, table)
+      assert hd(HPACK.entries(after_literal)) == {"n", "v"}
+      assert {:ok, [{"n", "v"}], ^table} = HPACK.decode(<<0x0F, 112, 1, "v">>, table)
+    end
+
+    test "counts each representation of a field for the limit of the list" do
+      {:ok, _fields, table} = HPACK.decode(<<0x40, 1, "a", 1, "b">>, decoder())
+
+      blocks = [
+        # An index of one byte, and the same index in two bytes.
+        <<0xBE>>,
+        # A literal with incremental indexing, without indexing, and never
+        # indexed.
+        <<0x40, 1, "a", 1, "b">>,
+        <<0x00, 1, "a", 1, "b">>,
+        <<0x10, 1, "a", 1, "b">>
+      ]
+
+      for block <- blocks do
+        assert {:ok, [{"a", "b"}], _table} = HPACK.decode(block, table, 34)
+        assert {:ok, {:too_large, 34}, _table} = HPACK.decode(block, table, 33)
+        assert {:ok, {:too_large, 68}, _table} = HPACK.decode(block <> block, table, 33)
+      end
+
+      # An index of more than one byte.
+      many = for number <- 1..70, into: <<>>, do: <<0x40, 1, "n", 1, number>>
+      {:ok, _fields, table} = HPACK.decode(many, decoder())
+      assert {:ok, [{"n", <<5>>}], ^table} = HPACK.decode(<<0xFF, 0>>, table, 34)
+      assert {:ok, {:too_large, 34}, ^table} = HPACK.decode(<<0xFF, 0>>, table, 33)
+      assert {:ok, {:too_large, 68}, ^table} = HPACK.decode(<<0xFF, 0, 0xFF, 0>>, table, 33)
+    end
+
     test "copies the strings out of the block" do
       # The runtime system copies a part of 64 bytes or less itself. Thus
       # the name and the value are longer.
@@ -592,6 +634,13 @@ defmodule Web.Dispatcher.HTTP.HPACKTest do
       assert {:ok, [{^name, ^value} = {name, value}], _table} = HPACK.decode(field, decoder())
       assert :binary.referenced_byte_size(name) == 70
       assert :binary.referenced_byte_size(value) == 100
+
+      # A string of 127 bytes or more has its length in more than one byte.
+      long = String.duplicate("w", 200)
+      block = <<0x00, 1, "n", 0x7F, 73, long::binary, 0::size(8 * 10_000)>>
+      <<field::binary-size(205), _rest::binary>> = block
+      assert {:ok, [{"n", ^long = long}], _table} = HPACK.decode(field, decoder())
+      assert :binary.referenced_byte_size(long) == 200
     end
 
     test "stops to keep fields above the limit of the list, and keeps its table correct" do

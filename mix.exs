@@ -71,10 +71,10 @@ defmodule Web.MixProject do
     [
       {:castore, "~> 1.0"},
       {:idna, "~> 8.0"},
-      # Mint, and hpax that comes with it, are the references of the
-      # differential tests of the HTTP client. The library does not use
-      # them. Req, in `:dev`, uses Mint also: Mix needs the two
-      # environments here.
+      # Mint, and hpax that comes with Mint and with Bandit, are the
+      # references of the differential tests of the HTTP client. The
+      # library does not use them. Req, in `:dev`, uses Mint also: Mix
+      # needs the two environments here.
       {:mint, "~> 1.6", only: [:dev, :test]},
       {:benchee, "~> 1.5", only: [:dev, :test]},
       {:stream_data, "~> 1.3", only: :test},

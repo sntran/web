@@ -341,9 +341,6 @@ defmodule Web.Dispatcher.HTTP.HPACK.Huffman do
                child
              end)
 
-  @encode_table @codes |> Enum.take(256) |> List.to_tuple()
-  @lengths @codes |> Enum.take(256) |> Enum.map(&elem(&1, 1)) |> List.to_tuple()
-
   @doc """
   Decodes a string that has the Huffman code. Returns `:error` for the
   symbol EOS in the string, and for a padding that is not valid.
@@ -370,9 +367,11 @@ defmodule Web.Dispatcher.HTTP.HPACK.Huffman do
   @spec encode(binary()) :: binary()
   def encode(data) when is_binary(data), do: encode(data, <<>>)
 
-  defp encode(<<byte, rest::binary>>, acc) do
-    {code, length} = elem(@encode_table, byte)
-    encode(rest, <<acc::bitstring, code::size(length)>>)
+  # One clause for each symbol: the code and its number of bits are
+  # constants in the clause.
+  for {{code, length}, symbol} <- @codes |> Enum.take(256) |> Enum.with_index() do
+    defp encode(<<unquote(symbol), rest::binary>>, acc),
+      do: encode(rest, <<acc::bitstring, unquote(code)::size(unquote(length))>>)
   end
 
   defp encode(<<>>, acc) do
@@ -381,13 +380,4 @@ defmodule Web.Dispatcher.HTTP.HPACK.Huffman do
       used -> <<acc::bitstring, 0xFF::size(8 - used)>>
     end
   end
-
-  @doc "The number of bytes of a string with the Huffman code."
-  @spec encoded_size(binary()) :: non_neg_integer()
-  def encoded_size(data) when is_binary(data), do: encoded_size(data, 0)
-
-  defp encoded_size(<<byte, rest::binary>>, bits),
-    do: encoded_size(rest, bits + elem(@lengths, byte))
-
-  defp encoded_size(<<>>, bits), do: (bits + 7) >>> 3
 end

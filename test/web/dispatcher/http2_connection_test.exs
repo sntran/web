@@ -53,8 +53,8 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
   end
 
   # A connection after the SETTINGS frame of the server.
-  defp ready(context, settings \\ []) do
-    {conn, server} = open(context)
+  defp ready(context, settings \\ [], options \\ []) do
+    {conn, server} = open(context, options)
     assert {:ok, conn, []} = push(conn, [{:settings, settings}])
     assert sent(server, 1) == [:settings_ack]
     {conn, server}
@@ -1852,6 +1852,294 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
       assert {:ok, conn, []} = push(conn, [{:data, 1, data, false, nil}])
       assert sent(server, 1) == [{:window_update, 0, half}]
       assert conn.receive_window == @connection_window
+    end
+  end
+
+  describe "the window of a stream with `flow: :credit` (section 6.9)" do
+    # A request, the head of its response, and DATA frames of 16,384 bytes
+    # that fill the window of the stream: the frames come in messages of
+    # 64 frames.
+    defp fill_stream(conn, server) do
+      {conn, ref, id, _fields} = get(conn, server)
+      assert {:ok, conn, [_status, _headers]} = push(conn, [ok(id)])
+      data = :binary.copy("d", 16_384)
+
+      conn =
+        for _message <- 1..4, reduce: conn do
+          conn ->
+            frames = List.duplicate({:data, id, data, false, nil}, 64)
+            assert {:ok, conn, events} = push(conn, frames)
+            assert events == List.duplicate({:data, ref, data}, 64)
+            conn
+        end
+
+      assert conn.streams[id].receive_window == 0
+      {conn, ref, id}
+    end
+
+    test "does not go back when the data comes", context do
+      {conn, server} = ready(context, [], flow: :credit)
+      {conn, _ref, 1} = fill_stream(conn, server)
+      assert conn.receive_window == @connection_window - @stream_window
+      sent_nothing(conn, server)
+    end
+
+    test "goes back with `credit/3`: a WINDOW_UPDATE frame with the bytes of the reader",
+         context do
+      {conn, server} = ready(context, [], flow: :credit)
+      {conn, ref, 1} = fill_stream(conn, server)
+
+      assert {:ok, conn} = HTTP2.credit(conn, ref, 1_000)
+      assert sent(server, 1) == [{:window_update, 1, 1_000}]
+      assert conn.streams[1].receive_window == 1_000
+      # The window of the connection does not change.
+      assert conn.receive_window == @connection_window - @stream_window
+
+      # The server uses the window: the last byte is not above it.
+      data = :binary.copy("e", 1_000)
+      assert {:ok, conn, [{:data, ^ref, ^data}]} = push(conn, [{:data, 1, data, false, nil}])
+      assert conn.streams[1].receive_window == 0
+
+      assert {:ok, conn} = HTTP2.credit(conn, ref, @stream_window)
+      assert sent(server, 1) == [{:window_update, 1, @stream_window}]
+      assert conn.streams[1].receive_window == @stream_window
+      sent_nothing(conn, server)
+    end
+
+    test "the smallest credit of a caller is half of the window" do
+      assert HTTP2.credit_step() == div(@stream_window, 2)
+    end
+
+    test "a credit of a request that ended has no effect", context do
+      {conn, server} = ready(context, [], flow: :credit)
+      {conn, ended, 1, _fields} = get(conn, server)
+      {conn, cancelled, 3, _fields} = get(conn, server)
+      assert {:ok, conn, _events} = push(conn, [ok(1, [], true)])
+      assert {:ok, conn} = HTTP2.cancel_request(conn, cancelled)
+      assert sent(server, 1) == [{:rst_stream, 3, :cancel}]
+
+      assert HTTP2.credit(conn, ended, 1_000) == {:ok, conn}
+      assert HTTP2.credit(conn, cancelled, 1_000) == {:ok, conn}
+      # A request that the caller does not know has no reference.
+      assert HTTP2.credit(conn, nil, 1_000) == {:ok, conn}
+      sent_nothing(conn, server)
+    end
+
+    test "a credit closes the connection when the socket cannot send", context do
+      {conn, server} = ready(context, [], flow: :credit)
+      {conn, ref, 1} = fill_stream(conn, server)
+      :ok = :gen_tcp.close(conn.socket)
+      assert {:error, closed, :closed} = HTTP2.credit(conn, ref, 1_000)
+      assert closed.state == :closed
+    end
+
+    test "the padding of a DATA frame goes back when the frame comes", context do
+      {conn, server} = ready(context, [], flow: :credit)
+      {conn, ref, 1, _fields} = get(conn, server)
+      frames = [ok(1), {:data, 1, "12345", false, 100}, {:data, 1, "678", false, nil}]
+      assert {:ok, conn, events} = push(conn, frames)
+      assert [_status, _headers, {:data, ^ref, "12345"}, {:data, ^ref, "678"}] = events
+
+      # 100 bytes of padding, and the length byte. The 8 bytes of data wait
+      # for a reader.
+      assert sent(server, 1) == [{:window_update, 1, 101}]
+      assert conn.streams[1].receive_window == @stream_window - 8
+      assert conn.receive_window == @connection_window - 109
+      sent_nothing(conn, server)
+    end
+
+    test "the padding of the last DATA frame of a response sends no frame", context do
+      {conn, server} = ready(context, [], flow: :credit)
+      {conn, ref, 1, _fields} = get(conn, server)
+      assert {:ok, conn, events} = push(conn, [ok(1), {:data, 1, "end", true, 100}])
+      assert [_status, _headers, {:data, ^ref, "end"}, {:done, ^ref}] = events
+      sent_nothing(conn, server)
+    end
+
+    test "the window of the connection goes back when the data comes", context do
+      {conn, server} = ready(context, [], flow: :credit)
+      {conn, _ref, 1} = fill_stream(conn, server)
+      conn = sent_nothing(conn, server)
+
+      # The second stream makes the window of the connection the half: the
+      # connection gets its bytes back, and the two streams get none.
+      {conn, _ref, 3} = fill_stream(conn, server)
+      assert sent(server, 1) == [{:window_update, 0, div(@connection_window, 2)}]
+      assert conn.receive_window == @connection_window
+      assert conn.streams[1].receive_window == 0
+      assert conn.streams[3].receive_window == 0
+      sent_nothing(conn, server)
+    end
+  end
+
+  describe "a server that sends more than a window (section 6.9.1)" do
+    test "of a stream gets a stream error of FLOW_CONTROL_ERROR", context do
+      {conn, server} = ready(context, [], flow: :credit)
+      {conn, ref, 1} = fill_stream(conn, server)
+      {conn, other, 3, _fields} = get(conn, server)
+
+      # One byte above the window: the request gets no data of the frame.
+      assert {:ok, conn, events} = push(conn, [{:data, 1, "x", false, nil}, ok(3, [], true)])
+
+      assert [{:error, ^ref, {:http2, {:flow_control_error, text}}}, _status, _headers, done] =
+               events
+
+      assert text == "the server sent more DATA than the window of the stream"
+      assert done == {:done, other}
+      assert sent(server, 1) == [{:rst_stream, 1, :flow_control_error}]
+      assert HTTP2.open?(conn)
+      assert HTTP2.open_request_count(conn) == 0
+
+      # The byte counts for the window of the connection, and also the data
+      # that comes after the error.
+      assert conn.receive_window == @connection_window - @stream_window - 1
+      assert {:ok, conn, []} = push(conn, [{:data, 1, "more", false, nil}])
+      assert conn.receive_window == @connection_window - @stream_window - 5
+      sent_nothing(conn, server)
+    end
+
+    test "of a stream gets the error for the frame that is above the window only", context do
+      {conn, server} = ready(context, [], flow: :credit)
+      {conn, ref, 1} = fill_stream(conn, server)
+      assert {:ok, conn} = HTTP2.credit(conn, ref, 10)
+      [_window_update] = sent(server, 1)
+
+      # 10 bytes are in the window. The 11th byte is not: the frame with the
+      # padding is 5 + 5 + 1 bytes.
+      frames = [{:data, 1, "12345", false, nil}, {:data, 1, "12345", false, 5}]
+      {conn, reason, events} = stream_error(conn, server, ref, 1, frames, :flow_control_error)
+      assert {:flow_control_error, _text} = reason
+      assert events == [{:data, ref, "12345"}]
+      assert conn.receive_window == @connection_window - @stream_window - 16
+    end
+
+    test "of a stream gets the error also for the last frame of the response", context do
+      {conn, server} = ready(context, [], flow: :credit)
+      {conn, ref, 1} = fill_stream(conn, server)
+      frames = [{:data, 1, "x", true, nil}]
+      {_conn, reason, []} = stream_error(conn, server, ref, 1, frames, :flow_control_error)
+      assert {:flow_control_error, _text} = reason
+    end
+
+    test "of a stream gets no error for an empty frame, and for the end of the response",
+         context do
+      {conn, server} = ready(context, [], flow: :credit)
+      {conn, ref, 1} = fill_stream(conn, server)
+      frames = [{:data, 1, "", false, nil}, {:data, 1, "", true, nil}]
+      assert {:ok, conn, events} = push(conn, frames)
+      assert events == [{:data, ref, ""}, {:data, ref, ""}, {:done, ref}]
+      sent_nothing(conn, server)
+    end
+
+    # The window of the connection goes back at half of its size, and a
+    # frame has 16,384 bytes at most. Thus a server cannot make this window
+    # empty: the test makes it small in the connection.
+    for flow <- [:arrival, :credit] do
+      test "of the connection gets a connection error of FLOW_CONTROL_ERROR with `flow: #{flow}`",
+           context do
+        {conn, server} = ready(context, [], flow: unquote(flow))
+        {conn, ref, 1, _fields} = get(conn, server)
+        conn = %{conn | receive_window: 10}
+
+        # A frame of 11 bytes is one byte above the window: the request
+        # gets no data of the frame.
+        frames = [ok(1), {:data, 1, "12345678901", false, nil}]
+
+        assert {:error, conn, {:http2, {:flow_control_error, text}}, events} =
+                 push(conn, frames)
+
+        assert text == "the server sent more DATA than the window of the connection"
+        assert sent_goaway(server, :flow_control_error) == text
+        assert events == [{:status, ref, 200}, {:headers, ref, []}]
+        assert conn.state == :closed
+      end
+    end
+
+    test "of the connection gets no error for a frame that uses the window to its end",
+         context do
+      {conn, server} = ready(context)
+      {conn, ref, 1, _fields} = get(conn, server)
+      conn = %{conn | receive_window: 10}
+
+      assert {:ok, conn, events} = push(conn, [ok(1), {:data, 1, "1234567890", false, nil}])
+      assert List.last(events) == {:data, ref, "1234567890"}
+      assert sent(server, 1) == [{:window_update, 0, @connection_window}]
+      assert conn.receive_window == @connection_window
+    end
+
+    test "of the connection gets the error also on a stream that is closed", context do
+      {conn, server} = ready(context)
+      {conn, ref, 1, _fields} = get(conn, server)
+      assert {:ok, conn} = HTTP2.cancel_request(conn, ref)
+      [_rst_stream] = sent(server, 1)
+      conn = %{conn | receive_window: 10}
+
+      {_conn, []} =
+        connection_error(
+          conn,
+          server,
+          [{:data, 1, "12345678901", false, nil}],
+          :flow_control_error
+        )
+    end
+
+    # With `flow: :arrival`, the window goes back when the data comes: the
+    # client cannot see such a server, and it gives no error.
+    test "of a stream gets no error with `flow: :arrival`", context do
+      {conn, server} = ready(context)
+      {conn, ref, 1, _fields} = get(conn, server)
+      data = :binary.copy("d", 16_384)
+      half = div(@stream_window, 2)
+
+      # 300 frames in one message: more than the window of 256 frames.
+      frames = [ok(1) | List.duplicate({:data, 1, data, false, nil}, 300)]
+      assert {:ok, conn, [_status, _headers | events]} = push(conn, frames)
+      assert events == List.duplicate({:data, ref, data}, 300)
+      assert sent(server, 2) == [{:window_update, 1, half}, {:window_update, 1, half}]
+      assert conn.streams[1].receive_window == @stream_window - 44 * 16_384
+      sent_nothing(conn, server)
+    end
+
+    # Section 6.9.2: SETTINGS_INITIAL_WINDOW_SIZE of the server is for the
+    # data of the client. The window for the data of the server is the
+    # value that the client sent at the start.
+    for value <- [0, 0x7FFFFFFF] do
+      test "uses the window of the client when the server has the initial window #{value}",
+           context do
+        {conn, server} = ready(context, [], flow: :credit)
+        {conn, ref, 1} = fill_stream(conn, server)
+
+        # The server changes its initial window while the stream is open:
+        # the window for the data of the server does not change.
+        assert {:ok, conn, []} = push(conn, [{:settings, initial_window_size: unquote(value)}])
+        assert sent(server, 1) == [:settings_ack]
+        assert conn.streams[1].receive_window == 0
+
+        # A new stream has the window of the client also.
+        {conn, _ref, 3, _fields} = get(conn, server)
+        assert conn.streams[3].receive_window == @stream_window
+
+        frames = [{:data, 1, "x", false, nil}]
+        assert {:ok, conn, [{:error, ^ref, {:http2, reason}}]} = push(conn, frames)
+        assert {:flow_control_error, _text} = reason
+        assert sent(server, 1) == [{:rst_stream, 1, :flow_control_error}]
+        assert HTTP2.open_request_count(conn) == 1
+      end
+    end
+
+    # The client sends its settings one time, at the start, and its windows
+    # are not smaller than the defaults. Thus the client uses them before
+    # the acknowledgement of the server: a server that has the settings can
+    # use the full window, and a server that does not have them uses less.
+    test "uses the window of the client before the server acknowledges its settings", context do
+      {conn, server} = open(context, flow: :credit)
+      assert {:ok, conn, []} = push(conn, [{:settings, []}])
+      assert sent(server, 1) == [:settings_ack]
+      {conn, ref, 1} = fill_stream(conn, server)
+
+      frames = [:settings_ack, {:data, 1, "x", false, nil}]
+      {_conn, reason, []} = stream_error(conn, server, ref, 1, frames, :flow_control_error)
+      assert {:flow_control_error, _text} = reason
     end
   end
 

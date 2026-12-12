@@ -109,6 +109,9 @@ function request(message) {
     if (reply.id === id) {
       // The lines after the answer go in a new task.
       if (pending.indexOf("\n") >= 0) os.setTimeout(dispatchPending, 0);
+      // The server of the run holds the requests of the call until this
+      // task ends: see `hold/1` of the server.
+      if (reply.held) os.setTimeout(() => request({ t: "taskEnd" }), 0);
       return reply;
     }
     dispatch(reply);
@@ -321,9 +324,14 @@ function watchdog() {
       idleChecks++;
       if (!start.server || idleChecks >= 2) {
         idleChecks = 0;
-        for (const test of startedTests) {
-          if (test.phase === test.phases.STARTED) test.force_timeout();
-        }
+        const running = [...startedTests].filter((test) => test.phase === test.phases.STARTED);
+        // With no test that runs, a test that did not start times out: for
+        // example an `async_test` whose step waits for an event that does
+        // not come.
+        const stuck = running.length > 0
+          ? running
+          : [...startedTests].filter((test) => test.phase === test.phases.INITIAL);
+        for (const test of stuck) test.force_timeout();
       }
     } else {
       idleChecks = 0;
@@ -347,7 +355,8 @@ std.loadScript(start.idlParser);
 std.loadScript(start.layer);
 dispatcher = globalThis.__webidl.install(
   { request, send },
-  start.idls.map((path) => std.loadFile(path)),
+  // A file of WebIDL, or the text of some definitions of a large file.
+  start.idls.map((idl) => (typeof idl === "string" ? std.loadFile(idl) : idl.text)),
   start.exposed,
 );
 
@@ -363,6 +372,18 @@ if (start.idlGlobal) {
   Object.defineProperty(globalThis, "DedicatedWorkerGlobalScope", {
     value: DedicatedWorkerGlobalScope, writable: true, configurable: true,
   });
+}
+
+// A `.window.js` file runs in a window, and its tests read `document.title`:
+// the title of `META: title`, which the page of WPT has. The runner has no
+// other part of a document. `testharness.js` looks at `document` when it
+// loads: thus the runner makes it after the harness.
+if (start.window) {
+  globalThis.document = {
+    title: start.title,
+    getElementsByTagName: (name) =>
+      (name === "title" && start.title !== "" ? [{ firstChild: { data: start.title } }] : []),
+  };
 }
 
 // A helper script that the server of WPT changes (`.sub.` in its name)

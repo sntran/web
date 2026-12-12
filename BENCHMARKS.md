@@ -298,9 +298,19 @@ The process of the request is necessary: it answers a reader of a body
 that comes slowly, the abort signal, and the time limits, while the
 response comes. Finch has a blocking request function, and its pool has no
 other public function, thus a process that uses Finch cannot answer while
-it waits. A small request with `fetch` takes approximately 20–25 µs more
+it waits. A small request with `fetch` takes approximately 20–30 µs more
 than Req, on this machine: the process of the request, the promise, and
-the objects of the response.
+the objects of the response. The connection is not the cause: see "The
+connection of the library and Mint".
+
+The state of the process of a request is a map of 32 keys, which is a flat
+map in Erlang/OTP. With one more key, the map is a hash map, and each
+change of the state costs more: a small request then took 2 to 5 % more
+time, in rounds in turns with the build before. A test makes sure that
+the state has 32 keys at most. With 32 keys, the time of `fetch` divided by
+the time of Req in the same run was 1.22 (as a map) and 1.24 (as a
+binary), where the build before the last changes of HTTP/2 gave 1.20 and
+1.25, in 4 rounds in turns.
 
 For a large body, the process of the request reads the socket and gives
 the chunks to the stream. It reads one message of the socket at a time,
@@ -308,6 +318,80 @@ and it stops to read while it has 64 KiB that no reader took. Thus the
 memory of a stream read stays small.
 
 The numbers vary by up to 2 times between runs on this virtual machine.
+
+## The connection of the library and Mint
+
+```shell
+mix run bench/http_connections.exs
+```
+
+Finch and Req use Mint for their connections. Before version 0.5.0 was
+complete, `fetch` used Mint also. This script compares the connection of
+the library (`Web.Dispatcher.HTTP.Conn`, an internal module) with
+`Mint.HTTP` 1.11, with no other layer: no pool, no `fetch`, and no stream.
+One process owns the socket, and the same code drives the two clients:
+their functions have the same form. The server is Bandit in the same
+virtual machine, thus its work is in each number. The two clients tell the
+server the same windows of flow control for HTTP/2 (4 MiB for a stream, 16
+MiB for the connection). The library gives its sockets `nodelay: true`,
+and Mint does not: the script gives Mint that option, and two rows show
+Mint with its default. The clients run in turns, in 9 rounds. Each cell
+has the medians of three runs of the script. Mint is a dependency only in
+the environments `:dev` and `:test`.
+
+| Test | Mint | Library |
+| --- | --- | --- |
+| HTTP/1.1, small GET | 62–65 µs | 58–60 µs |
+| HTTP/1.1, response body of 64 MiB | 1403–1603 MiB/s | 1936–2281 MiB/s |
+| HTTP/1.1, request body of 64 MiB | 1906–2232 MiB/s | 1925–2043 MiB/s |
+| HTTP/1.1 with TLS, small GET | 41–42 µs | 37 µs |
+| HTTP/1.1 with TLS, response body of 64 MiB | 976–1097 MiB/s | 1084–1204 MiB/s |
+| HTTP/1.1 with TLS, response body, Mint with its default | 613–684 MiB/s | — |
+| HTTP/1.1 with TLS, request body of 64 MiB | 606–717 MiB/s | 615–731 MiB/s |
+| HTTP/2, small GET | 87–92 µs | 79–86 µs |
+| HTTP/2, response body of 64 MiB | 1501–2061 MiB/s | 1442–1707 MiB/s |
+| HTTP/2, request body of 64 MiB | 697–737 MiB/s | 667–763 MiB/s |
+| HTTP/2, 100 requests at a time on one connection | 25803–26845 req/s | 26839–27699 req/s |
+| HTTP/2 with TLS, small GET | 63–64 µs | 56–57 µs |
+| HTTP/2 with TLS, response body of 64 MiB | 1114–1214 MiB/s | 1143–1293 MiB/s |
+| HTTP/2 with TLS, response body, Mint with its default | 555–672 MiB/s | — |
+| HTTP/2 with TLS, request body of 64 MiB | 413–438 MiB/s | 410–451 MiB/s |
+| HTTP/2 with TLS, 100 requests at a time on one connection | 14623–17247 req/s | 14672–18528 req/s |
+
+A small request is 5 to 13 % faster with the connection of the library, in
+each run. A response body of HTTP/1.1 with no TLS is approximately 40 %
+faster. A response body with TLS is 2 to 13 % faster than Mint with
+`nodelay: true`, and 1.6 to 2.3 times faster than Mint with its default:
+that option is the cause of the difference. The concurrent
+requests are 0 to 7 % faster. The request bodies are equal in the noise of
+the machine. One row is slower: the response body of HTTP/2 with no TLS,
+by 3 to 18 % in the medians of the three runs. The ranges of the rounds of
+that row are one in the other (1255–4187 for Mint, 1345–2860 for the
+library).
+
+## A shared HTTP/2 connection with a slow reader
+
+With `config :web, http_protocols: [:http2]`, the requests of an origin
+share one connection, and the window of a stream goes back to the server
+only for the bytes that a reader took. The build before this rule and the
+build with it ran in turns, with `fetch` and a Bandit server on the same
+machine. Each cell has the median, and the range of the rounds.
+
+| Test | Before | With the rule |
+| --- | --- | --- |
+| A body of 64 MiB with a reader that does not read: the bytes that the request holds | 67,108,864 | 4,194,304 |
+| A body of 64 MiB, read as a stream, 6 rounds | 1231 MiB/s (1145–1440) | 1230 MiB/s (1175–1287) |
+| The same with TLS | 1060 MiB/s (1022–1076) | 1008 MiB/s (881–1156) |
+| A small request, one at a time, 4 rounds | 150 µs (144–151) | 155 µs (149–162) |
+| The same with TLS | 129 µs (126–132) | 132 µs (123–136) |
+| 50 processes, 4 rounds | 17605 req/s (17217–18262) | 18113 req/s (17035–19055) |
+| The same with TLS | 11568 req/s (11179–11865) | 11514 req/s (10985–11988) |
+
+The request sends one message to the process of the connection for each 2
+MiB that the reader took, and no message for a smaller response. The
+speeds are equal in the noise of the machine. In an earlier measurement
+with all processors busy, the stream read of the large body was
+approximately 10 % slower with no TLS, and 4 % slower with TLS.
 
 ## A `tcp:` fetch
 

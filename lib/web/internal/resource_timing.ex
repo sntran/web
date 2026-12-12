@@ -40,6 +40,10 @@ defmodule Web.Internal.ResourceTiming do
 
   @key {__MODULE__, :info}
 
+  # The global object and the initiator type of the fetches of a process
+  # that fetches for a different global object: see `act_for/2`.
+  @initiator {__MODULE__, :initiator}
+
   # The codings that are in the HTTP Content Coding Registry, and that the
   # content decoder of the library supports. The Registry has "identity",
   # but a response must not have it: it is not here.
@@ -120,11 +124,18 @@ defmodule Web.Internal.ResourceTiming do
       when protocol in ["http:", "https:"] do
     start = now()
 
-    {PerformanceTimeline.resources(true),
+    {buffer, initiator_type} =
+      case Process.get(@initiator) do
+        nil -> {PerformanceTimeline.resources(true), "fetch"}
+        initiator -> initiator
+      end
+
+    {buffer,
      %{
        # The request's URL: the first URL of the URL list. The entry
        # serializes it.
        url: url,
+       initiator_type: initiator_type,
        start_time: start,
        redirect_start: 0.0,
        redirect_end: 0.0,
@@ -133,6 +144,18 @@ defmodule Web.Internal.ResourceTiming do
   end
 
   def start(%Web.Request{}), do: nil
+
+  @doc """
+  The fetches of the calling process act for the global object of the
+  resource timing buffer `buffer`, with the request's initiator type
+  `initiator_type`: the process of a `Web.EventSource` fetches for the
+  global object of its holder, with the initiator type "other".
+  """
+  @spec act_for(ResourceTimingBuffer.t(), String.t()) :: :ok
+  def act_for(buffer, initiator_type) when is_binary(initiator_type) do
+    _previous = Process.put(@initiator, {buffer, initiator_type})
+    :ok
+  end
 
   @doc "The timing info goes to the process of the request."
   @spec put(timing() | nil) :: :ok
@@ -202,6 +225,7 @@ defmodule Web.Internal.ResourceTiming do
       name: Web.URL.href(info.url),
       start_time: info.start_time,
       duration: end_time - info.start_time,
+      initiator_type: Map.get(info, :initiator_type, "fetch"),
       next_hop_protocol: connection.alpn,
       redirect_start: info.redirect_start,
       redirect_end: info.redirect_end,
@@ -233,6 +257,7 @@ defmodule Web.Internal.ResourceTiming do
   def entry({:error, info, end_time}) do
     %PerformanceResourceTiming{
       name: Web.URL.href(info.url),
+      initiator_type: Map.get(info, :initiator_type, "fetch"),
       start_time: info.start_time,
       duration: end_time - info.start_time,
       fetch_start: info.start_time,
@@ -267,7 +292,7 @@ defmodule Web.Internal.ResourceTiming do
 
   # The steps "mark resource timing": the record of the entry goes to the
   # resource timing buffer of the global object of the fetch. The request's
-  # initiator type is "fetch".
+  # initiator type is "fetch", or the type of `act_for/2`.
   defp with_info(record) do
     case Process.get(@key) do
       nil -> :ok

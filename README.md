@@ -414,6 +414,13 @@ connection that the server closed, and a request that an HTTP/2 server did
 not process, go again on a new connection. A request with a body from a
 stream does not go again.
 
+The option `:priority` of `fetch` and of `Request.new/2` (`"high"`,
+`"low"`, or `"auto"`) is the header field `priority` of RFC 9218 on an
+`http:` or `https:` URL. `"high"` sends `priority: u=1`, `"low"` sends
+`priority: u=5`, and `"auto"` sends no field. A header `priority` of the
+request stays as it is. A request that is made from a request keeps the
+priority, and a redirect keeps it.
+
 A request that fails on the network rejects with `Web.TypeError`, and the
 field `cause` has the failure:
 
@@ -421,11 +428,17 @@ field `cause` has the failure:
 | ------- | ----------------- |
 | An error of the socket | The reason of Erlang/OTP: for example `:econnrefused`, `:nxdomain`, `:timeout`, `:closed`, or `{:tls_alert, {alert, text}}` for an alert of TLS. |
 | An error of HTTP/1.1 | `{:http1, reason}`: for example `{:http1, :invalid_status_line}`. |
-| An error of HTTP/2 | `{:http2, reason}`: for example `{:http2, {:server_closed_request, :cancel}}` for a RST_STREAM frame of the server, or `{:http2, {:server_closed_connection, code, text}}` for a GOAWAY frame with an error code. |
+| An error of HTTP/2 | `{:http2, reason}`: for example `{:http2, {:server_closed_request, :cancel}}` for a RST_STREAM frame of the server, `{:http2, {:server_closed_connection, code, text}}` for a GOAWAY frame with an error code, or `{:http2, {:settings_timeout, text}}` when the server did not acknowledge the SETTINGS frame of the client in the connect time limit. |
 
 An HTTP/2 connection of the client permits no server push. It gives the
 server a window of 4 MiB for each stream and of 16 MiB for the connection,
-and it accepts a header list of 256 KiB at most.
+and it accepts a header list of 256 KiB at most. It tells the server that
+it uses no priority signal of RFC 7540, and a PRIORITY_UPDATE frame of a
+server is a connection error. A request body of a known length has the
+header `content-length`, also when it is larger than a window of flow
+control. A server must acknowledge the SETTINGS frame of the client in the
+connect time limit: the first message of the server after the limit with
+no acknowledgement closes the connection.
 
 Each request has its own signal, as the Fetch Standard specifies:
 `Request.new/2` and `Request.clone/1` make a new `AbortSignal` that depends
@@ -1155,6 +1168,7 @@ easy to make and hard to find with an example test:
 | `SocketClose.tla`    | The close of a socket, the half close, and `startTls()`, as the Sockets API specifies. |
 | `SharedConnection.tla` | HTTP/2 streams: one run of each request, the limit, GOAWAY. |
 | `Http2Flow.tla`      | The flow control of an HTTP/2 connection: no DATA frame of the client above a window, no window above 2^31-1, and each byte that the client took back to the server as window. |
+| `Http2Settings.tla`  | The SETTINGS rules of an HTTP/2 connection: the time limit for the acknowledgement with no timer, the first value of SETTINGS_NO_RFC7540_PRIORITIES, and PRIORITY_UPDATE as an error. |
 | `MessagePort.tla`    | The port message queue, the start, the transfer, and the close. |
 | `BroadcastChannel.tla` | The channels of one name, with a channel that is slow.   |
 | `Disposal.tla`       | The blocks of `using`: each resource is released one time. |

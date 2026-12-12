@@ -280,6 +280,27 @@ All notable changes to this project are documented in this file.
   `Bug` values and a conformance test on the connection of the library. No
   DATA frame of the client is above a window, no window is above 2^31-1,
   and each byte that the client took goes back to the server as window.
+- The option `:priority` of `Web.fetch/2` and of `Web.Request.new/2` has
+  an effect on an `http:` or `https:` URL: it is the header field
+  `priority` of RFC 9218, on HTTP/1.1 and on HTTP/2. `"high"` sends
+  `priority: u=1`, `"low"` sends `priority: u=5`, and `"auto"` sends no
+  field (the default urgency is 3). A header `priority` of the request
+  stays, and the request has no second field. A request that is made from
+  a request keeps the priority unless the options give one, and a redirect
+  keeps it. The request keeps the value as the text `"high"`, `"low"`, or
+  `"auto"` in `request.options[:priority]`.
+- `tla/Http2Settings.tla`: the SETTINGS rules of an HTTP/2 connection, with
+  8 `Bug` values, model-check tests, and a conformance test on the
+  connection of the library. The specification has the time limit for the
+  acknowledgement of SETTINGS with no timer, the first value of
+  SETTINGS_NO_RFC7540_PRIORITIES, and PRIORITY_UPDATE as an error.
+- Interoperation tests of `Web.fetch/2` over HTTP/2 with nghttp2. The
+  server is the module `http2` of Node.js:
+  `test/support/nghttp2/server.js`. The tests use the shared connection
+  with no TLS and with TLS, and a connection of the pool that selects
+  HTTP/2 with ALPN. They have the tag `:nghttp2`, and they run on a
+  machine that has Node.js 14 or later. Run only these tests with
+  `mix test --only nghttp2`.
 - With `config :web, http_protocols: [:http2]`, the requests of an origin
   share one connection, and one process of the origin owns it. A request
   body goes in the window of HTTP/2: a part that is larger waits until the
@@ -588,6 +609,25 @@ All notable changes to this project are documented in this file.
     the end of the response, as in a browser. Servers on nghttp2 can send
     it and no END_STREAM flag. A body that is shorter than its
     `content-length` stays an error.
+  - The connection tells the server that it uses no priority signal of
+    RFC 7540 (SETTINGS_NO_RFC7540_PRIORITIES 1; RFC 9113, section 5.3.2,
+    and RFC 9218, section 2.1). A value of the server for this setting
+    that is not 0 or 1 is a connection error of type PROTOCOL_ERROR. A
+    PRIORITY_UPDATE frame of a server is a connection error of type
+    PROTOCOL_ERROR also (RFC 9218, section 7.1): only a client sends that
+    frame.
+  - **Breaking** for a server that does not obey RFC 9113: a server must
+    acknowledge the SETTINGS frame of the client in the connect time limit
+    (the setting `:connect_timeout`; `:infinity` gives no limit). The
+    first message of the server after the limit with no acknowledgement
+    closes the connection with the error SETTINGS_TIMEOUT (section 6.5.3),
+    and the fetch rejects with the cause
+    `{:http2, {:settings_timeout, text}}`. The connection has no timer for
+    this: it examines the limit when a message of the server comes.
+  - Each request body of a known length has the header `content-length`,
+    also a body that is larger than a window of flow control and goes in
+    parts. A `content-length` of the caller stays, and the request has one
+    such field at most. A body from a stream has no `content-length`.
 - `Web.connect/2`, `fetch` of a `tcp:` URL, and `fetch` of an `http:` or
   `https:` URL open their connections with one internal TCP and TLS
   client. It is the client of `Web.connect/2`: the HTTP client is an HTTP

@@ -319,6 +319,55 @@ memory of a stream read stays small.
 
 The numbers vary by up to 2 times between runs on this virtual machine.
 
+## Where the time of a small `fetch` goes
+
+The connection of the library is faster than Mint (see "The connection of
+the library and Mint"), but `fetch` is slower than Finch. To find the
+cause, a script that is not in the repository measured each layer for the
+small response of a Bandit server on the machine, one request at a time,
+in turns, in 3 runs. The times are medians:
+
+| Layer | Time |
+| --- | --- |
+| A Mint connection, in the process of the caller, with no pool | 62–63 µs |
+| A connection of the library, in the process of the caller, with no pool | 57–59 µs |
+| `Finch.request/3` | 81–85 µs |
+| `Finch.request/3` in a `Task` | 95–98 µs |
+| `fetch`, `await`, and `text/1` | 118–130 µs |
+
+- Approximately 14 µs is the process of the request and its promise: a
+  `Task` around Finch shows the same cost.
+- Approximately 20–30 µs is work that Finch does not do: two transfers of
+  the socket (from the pool to the process of the request, and back), the
+  objects of the Fetch Standard (the request, the headers, and the
+  response), the signal, the receive timer, and the entry of Resource
+  Timing.
+- The remaining time is the wake-up of a process on a different scheduler.
+  With one scheduler (`elixir --erl "+S 1"`), `fetch` takes 28–31 µs more
+  than Finch. With the 4 schedulers of the machine, it takes 33–49 µs
+  more.
+
+Two changes for this time were measured, and they are not in the library:
+
+1. The process of a request stays for some time after its promise
+   settles, and it hibernates in that time. A plain `receive`, without the
+   hibernation, is not faster:
+
+   | Form | One request at a time | 50 processes | Memory of each waiting process |
+   | --- | --- | --- | --- |
+   | Hibernate (the library) | 124–129 µs | 17680–18089 req/s | 2984–3444 B |
+   | Plain `receive` | 120–124 µs | 16324–17018 req/s | 34363–34645 B |
+   | Garbage collection, then `receive` | 125–130 µs | 17010–17767 req/s | 8387–8398 B |
+
+   The forms ran in turns in one VM, in 8 rounds, in 3 runs. The
+   differences are in the noise of the machine, and a waiting process
+   without the hibernation has 10 times the memory.
+
+2. The process of a request keeps its state in the process dictionary.
+   A trace of 100 small fetches gave 32 writes of 12 keys for each fetch.
+   These writes and 64 reads cost 2.71–2.84 µs in a new process (3 runs of
+   50000), which is approximately 2 % of a fetch and less than the noise.
+
 ## The connection of the library and Mint
 
 ```shell

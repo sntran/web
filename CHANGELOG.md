@@ -573,9 +573,35 @@ All notable changes to this project are documented in this file.
 - A test with a second node for `Web.BroadcastChannel`. It has the tag
   `:cluster`, and it does not run on a machine that cannot start Erlang
   distribution.
+- The setting `config :web, proxy: ...` gives an HTTP proxy to
+  `Web.fetch/2` (`http:`, `https:`, `tcp:`) and `Web.connect/2`. See
+  "Proxy" in README.md.
+  - The values are `:system` (the default; it reads the environment
+    variables), `nil` (no proxy), a proxy URL, or a keyword list with
+    `:http`, `:https`, `:tcp`, and `:no_proxy`.
+  - `https:`, `tcp:`, `Web.connect/2`, and `http:` with
+    `http_protocols: [:http2]` use a `CONNECT` tunnel. The TLS handshake
+    (with ALPN), `Socket.start_tls/1`, and `secure_transport: "on"` run in
+    the tunnel.
+  - `http:` with HTTP/1.1 sends each request to the proxy in the absolute
+    form, with `Proxy-Authorization`.
+  - A failure before the tunnel is open rejects with the cause
+    `{:proxy, reason}`, for example `{:proxy, :econnrefused}` or
+    `{:proxy, {:status, 407}}`.
+  - `connect_timeout` is one time limit for the proxy, the answer, and the
+    handshake. The Resource Timing connect times include the proxy.
 
 ### Changed
 
+- **Breaking:** the default setting `proxy: :system` reads `http_proxy`,
+  `https_proxy`, `all_proxy`, and `no_proxy`. An application that has
+  these variables in its environment now sends its connections through
+  that proxy. Hosts of the machine (localhost, 127.0.0.0/8, ::1) stay
+  direct. To keep the old behavior, set `config :web, proxy: nil`.
+- **Breaking:** a response with the status 407 is a network error with
+  the cause `{:proxy, {:status, 407}}`, as the Fetch Standard specifies
+  for a fetch that cannot ask a user for the credentials of a proxy.
+  Before, it was a response. The connection of the response closes.
 - A request of `Web.fetch/2` with no header `User-Agent` gets the default
   value `web/<version>`, for example `web/0.5.0`, for HTTP/1.1 and HTTP/2.
   The value was `mint/<version>`.
@@ -1768,6 +1794,11 @@ All notable changes to this project are documented in this file.
 
 ### Security
 
+- The password of a proxy is never in a cause, an `inspect`, or a log
+  line.
+- The library does not read `HTTP_PROXY` in upper case ("httpoxy").
+- A proxy URL that is not valid, or that has a scheme that is not `http:`,
+  makes the connection fail. The connection does not go direct.
 - The check of the host name of a certificate follows RFC 9525 for
   `Web.connect/2` and `fetch`. The wildcard character is permitted only as
   the complete first label, for one label: `*.example.com` is for

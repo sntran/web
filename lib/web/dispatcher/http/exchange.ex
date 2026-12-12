@@ -103,7 +103,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
       origin: {scheme(url), url.hostname, port(url)},
       method: request.method,
       path: url.pathname <> query(url),
-      headers: request_headers(request.headers, request.cache),
+      headers: request_headers(request.headers, request.cache, request.options[:priority]),
       body: request_body(request),
       redirect: redirect_mode(request),
       protocols: Web.Application.http_protocols(),
@@ -1180,11 +1180,15 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # that the body decoder knows. A request with the header `range` gets
   # `identity`, as the Fetch Standard specifies: the range is a range of the
   # bytes that the server has.
-  defp request_headers(headers, cache) do
+  #
+  # The priority of the request is not a step of "HTTP-network-or-cache
+  # fetch": see `priority_header/2`.
+  defp request_headers(headers, cache, priority) do
     headers =
       headers
       |> put_new_header("user-agent", HTTP.user_agent())
       |> cache_headers(cache)
+      |> priority_header(priority)
 
     headers =
       cond do
@@ -1230,6 +1234,17 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   end
 
   defp cache_headers(headers, _cache), do: headers
+
+  # The Fetch Standard says that a user agent uses the priority of a
+  # request "in an implementation-defined manner", and it names RFC 9218.
+  # The priority goes as the header field `priority` of that RFC, with the
+  # parameter urgency (section 4.1): 1 for "high" and 5 for "low". The
+  # default urgency is 3, thus "auto" sends no field. The field is an
+  # end-to-end field (section 5): it goes on HTTP/1.1 and on HTTP/2. A
+  # header `priority` of the request stays: the caller knows more.
+  defp priority_header(headers, "high"), do: put_new_header(headers, "priority", "u=1")
+  defp priority_header(headers, "low"), do: put_new_header(headers, "priority", "u=5")
+  defp priority_header(headers, _auto), do: headers
 
   defp put_new_header(headers, name, value) do
     if Web.Headers.__has_lower__(headers, name),

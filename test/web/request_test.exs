@@ -528,9 +528,46 @@ defmodule Web.RequestTest do
     test "take a priority, which is not a field" do
       for priority <- ["high", "low", "auto", :low] do
         request = Request.new("https://example.com/", priority: priority)
-        assert request.options[:priority] == priority
+        # The value stays as text with the options of the request.
+        assert request.options[:priority] == to_string(priority)
         refute Map.has_key?(request, :priority)
       end
+    end
+
+    test "have no priority when the options give none" do
+      refute Keyword.has_key?(Request.new("https://example.com/").options, :priority)
+
+      refute Keyword.has_key?(
+               Request.new("https://example.com/", priority: nil).options,
+               :priority
+             )
+    end
+
+    # The step "If init["priority"] exists" of the constructor.
+    test "keep the priority of an input request, unless the options give one" do
+      request = Request.new("https://example.com/", priority: "high")
+
+      assert Request.new(request).options[:priority] == "high"
+      assert Request.new(request, []).options[:priority] == "high"
+      assert Request.new(request, method: "POST", body: "x").options[:priority] == "high"
+      # `nil` is a member that does not exist.
+      assert Request.new(request, priority: nil).options[:priority] == "high"
+
+      assert Request.new(request, priority: "low").options[:priority] == "low"
+      assert Request.new(request, priority: :auto).options[:priority] == "auto"
+      assert Request.new(request, priority: "low", priority: "high").options[:priority] == "low"
+
+      # The copy of a copy.
+      copy = Request.new(Request.new(request, priority: "low"), cache: "no-store")
+      assert copy.options[:priority] == "low"
+
+      assert_raise TypeError, ~r/priority/, fn -> Request.new(request, priority: "urgent") end
+    end
+
+    test "keep the priority in a clone" do
+      request = Request.new("https://example.com/", priority: "low", method: "POST", body: "x")
+      {request, clone} = Request.clone(request)
+      assert {request.options[:priority], clone.options[:priority]} == {"low", "low"}
     end
 
     test "take the integrity and the keepalive flag" do

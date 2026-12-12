@@ -189,6 +189,12 @@ connections of an origin, and the reads of a socket.
 - The coverage is 100 %. Mark a line with `coveralls-ignore` only for a
   branch that a test cannot reach at a known time, for example a race of
   two processes, and write a comment that tells why.
+- The tests with the tag `:nghttp2` are interoperation tests of
+  `Web.fetch/2` over HTTP/2. Their server is nghttp2, in the module `http2`
+  of Node.js: see `test/support/nghttp2/server.js`. They need the program
+  `node` of Node.js 14 or later. On a machine that does not have it, the
+  test helper prints one line, and these tests do not run. To run only
+  these tests, use `mix test --only nghttp2`.
 
 ## The gate
 

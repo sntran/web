@@ -1,0 +1,367 @@
+defmodule Web.Internal.EventStreamTest do
+  # The parser of an event stream: the steps "interpret an event stream" of
+  # the HTML Standard. A reference parser that follows the text of the
+  # Standard on all the stream at once gives the expected actions.
+  use ExUnit.Case, async: true
+  use ExUnitProperties
+
+  alias Web.Internal.EventStream
+
+  # Parses the chunks, one at a time, and gives all the actions.
+  defp parse(chunks, last_event_id \\ "") do
+    {actions, _parser} =
+      Enum.reduce(chunks, {[], EventStream.new(last_event_id)}, fn chunk, {acc, parser} ->
+        {actions, parser} = EventStream.parse(parser, chunk)
+        {acc ++ actions, parser}
+      end)
+
+    actions
+  end
+
+  # The events of the actions, as `{type, data, id}`.
+  defp events(actions) do
+    for {:dispatch, id, type, data} <- actions, data != nil, do: {type, data, id}
+  end
+
+  # ---------------------------------------------------------------------------
+  # The reference parser
+  # ---------------------------------------------------------------------------
+
+  # The text of the Standard on the full stream: "UTF-8 decode" (the
+  # decoder of `Web.TextDecoder`), then each line, with the data buffer as a
+  # string.
+  defp reference(bytes, last_event_id \\ "") do
+    text = Web.TextDecoder.decode(Web.TextDecoder.new(), bytes)
+    lines = text |> String.split(~r/\r\n|\r|\n/) |> Enum.drop(-1)
+    state = %{data: "", type: "", id: last_event_id, actions: []}
+    Enum.reduce(lines, state, &reference_line/2).actions |> Enum.reverse()
+  end
+
+  # The steps "dispatch the event": the last event ID string is the last
+  # event ID buffer (step 1), then an empty data buffer gives no event (step
+  # 2).
+  defp reference_line("", %{data: ""} = state) do
+    %{state | type: "", actions: [{:dispatch, state.id, nil, nil} | state.actions]}
+  end
+
+  defp reference_line("", state) do
+    data = String.replace_suffix(state.data, "\n", "")
+    type = if state.type == "", do: "message", else: state.type
+    %{state | data: "", type: "", actions: [{:dispatch, state.id, type, data} | state.actions]}
+  end
+
+  defp reference_line(":" <> _comment, state), do: state
+
+  defp reference_line(line, state) do
+    case String.split(line, ":", parts: 2) do
+      [name, " " <> value] -> reference_field(name, value, state)
+      [name, value] -> reference_field(name, value, state)
+      [name] -> reference_field(name, "", state)
+    end
+  end
+
+  # The steps "process the field".
+  defp reference_field("event", value, state), do: %{state | type: value}
+  defp reference_field("data", value, state), do: %{state | data: state.data <> value <> "\n"}
+
+  defp reference_field("id", value, state) do
+    if String.contains?(value, <<0>>), do: state, else: %{state | id: value}
+  end
+
+  defp reference_field("retry", value, state) do
+    if value =~ ~r/\A[0-9]+\z/,
+      do: %{state | actions: [{:retry, String.to_integer(value)} | state.actions]},
+      else: state
+  end
+
+  defp reference_field(_name, _value, state), do: state
+
+  # ---------------------------------------------------------------------------
+  # Generators
+  # ---------------------------------------------------------------------------
+
+  defp line_end, do: member_of(["\r\n", "\n", "\r"])
+
+  defp value do
+    one_of([
+      member_of(["", " ", "  x", "a b", "1", "042", "1a", "-1", "é", "€", "😀", "x:y", <<0>>]),
+      member_of([<<0xE2, 0x82>>, <<0xF0, 0x80>>, <<0xFF>>, <<0xEF, 0xBB, 0xBF>>, <<0xC3>>]),
+      string(:printable, max_length: 6),
+      binary(max_length: 4)
+    ])
+  end
+
+  defp line do
+    one_of([
+      constant(""),
+      map(value(), &(":" <> &1)),
+      tuple(
+        {member_of(["data", "event", "id", "retry", "dat", "Data", "", "x y"]), separator(),
+         value()}
+      )
+      |> map(fn {name, separator, value} -> name <> separator <> value end)
+    ])
+  end
+
+  defp separator, do: member_of([":", ": ", ":  ", ""])
+
+  # A stream: lines with their line ends, maybe a BOM before them, and maybe
+  # a line with no end at the end.
+  defp stream do
+    gen all(
+          bom <- member_of(["", <<0xEF, 0xBB, 0xBF>>, <<0xEF, 0xBB>>, <<0xEF>>]),
+          lines <- list_of(tuple({line(), line_end()}), max_length: 14),
+          tail <- one_of([constant(""), value()])
+        ) do
+      IO.iodata_to_binary([bom, Enum.map(lines, &Tuple.to_list/1), tail])
+    end
+  end
+
+  # Splits a binary at random positions.
+  defp split(binary, []), do: [binary]
+
+  defp split(binary, [size | sizes]) do
+    size = min(size, byte_size(binary))
+    <<head::binary-size(^size), rest::binary>> = binary
+    [head | split(rest, sizes)]
+  end
+
+  # ---------------------------------------------------------------------------
+  # Properties
+  # ---------------------------------------------------------------------------
+
+  describe "properties" do
+    property "the actions are those of the text of the Standard on all the stream" do
+      check all(bytes <- stream(), id <- member_of(["", "7"])) do
+        assert parse([bytes], id) == reference(bytes, id)
+      end
+    end
+
+    property "each split of the stream into chunks gives the same actions" do
+      check all(
+              bytes <- stream(),
+              sizes <- list_of(integer(0..6), max_length: 20)
+            ) do
+        assert parse(split(bytes, sizes)) == parse([bytes])
+      end
+    end
+
+    property "a stream of random bytes in random chunks gives the actions of the reference" do
+      check all(
+              bytes <- binary(max_length: 40),
+              sizes <- list_of(integer(0..5), max_length: 10)
+            ) do
+        assert parse(split(bytes, sizes)) == reference(bytes)
+      end
+    end
+
+    property "a stream of one byte in each chunk gives the same actions" do
+      check all(bytes <- stream()) do
+        assert parse(for <<byte <- bytes>>, do: <<byte>>) == parse([bytes])
+      end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # The examples of the Standard (section 9.2.4)
+  # ---------------------------------------------------------------------------
+
+  describe "the examples of the Standard" do
+    test "a stock ticker with two events" do
+      stream = "data: YHOO\ndata: +2\ndata: 10\n\n"
+      assert events(parse([stream])) == [{"message", "YHOO\n+2\n10", ""}]
+    end
+
+    test "four blocks: a comment, an ID, two events, and a block with no data" do
+      stream =
+        ": test stream\n\ndata: first event\nid: 1\n\ndata:second event\nid\n\ndata:  third event\n"
+
+      assert parse([stream]) == [
+               {:dispatch, "", nil, nil},
+               {:dispatch, "1", "message", "first event"},
+               {:dispatch, "", "message", "second event"}
+             ]
+    end
+
+    test "an incomplete event at the end of the stream does not dispatch" do
+      assert events(parse(["data:  third event\n"])) == []
+      assert events(parse(["data: x\n\ndata: y"])) == [{"message", "x", ""}]
+    end
+
+    test "a field with no colon, and an empty data field" do
+      assert events(parse(["data\n\ndata\ndata\n\ndata:\n"])) == [
+               {"message", "", ""},
+               {"message", "\n", ""}
+             ]
+    end
+
+    test "one space after the colon goes away, not two" do
+      assert events(parse(["data:test\n\ndata: test\n\ndata:  test\n\n"])) == [
+               {"message", "test", ""},
+               {"message", "test", ""},
+               {"message", " test", ""}
+             ]
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # The steps
+  # ---------------------------------------------------------------------------
+
+  describe "the line ends" do
+    test "CRLF, LF, and CR end a line" do
+      assert events(parse(["data:a\r\n\r\ndata:b\n\ndata:c\r\rdata:d\r\n\n"])) == [
+               {"message", "a", ""},
+               {"message", "b", ""},
+               {"message", "c", ""},
+               {"message", "d", ""}
+             ]
+    end
+
+    test "a CR at the end of a chunk and an LF at the start of the next chunk are one line end" do
+      assert events(parse(["data:a\r", "\ndata:b\r", "\n\r", "\n"])) == [{"message", "a\nb", ""}]
+    end
+
+    test "a CR at the end of a chunk ends its line at once" do
+      {actions, parser} = EventStream.parse(EventStream.new(), "data:a\r\r")
+      assert events(actions) == [{"message", "a", ""}]
+      assert {[], _parser} = EventStream.parse(parser, "\n")
+    end
+
+    test "a CR at the end of a chunk and no bytes in the next chunk keep the state" do
+      assert events(parse(["data:a\r", "", "\n", "\n"])) == [{"message", "a", ""}]
+    end
+
+    test "a line in many chunks is one line" do
+      assert events(parse(["da", "ta", ":", " he", "llo", "\n", "\n"])) == [
+               {"message", "hello", ""}
+             ]
+    end
+  end
+
+  describe "the byte order mark" do
+    test "a BOM at the start goes away" do
+      assert events(parse([<<0xEF, 0xBB, 0xBF>> <> "data:a\n\n"])) == [{"message", "a", ""}]
+    end
+
+    test "a BOM in three chunks goes away" do
+      assert events(parse([<<0xEF>>, <<0xBB>>, <<0xBF, "data:a\n\n">>])) == [{"message", "a", ""}]
+    end
+
+    test "a second BOM is a part of the line: the field name is not data" do
+      bom = <<0xEF, 0xBB, 0xBF>>
+      assert events(parse([bom <> bom <> "data:a\n\ndata:b\n\n"])) == [{"message", "b", ""}]
+    end
+
+    test "a BOM after the first bytes is text" do
+      assert events(parse(["data:" <> <<0xEF, 0xBB, 0xBF>> <> "\n\n"])) == [
+               {"message", "\uFEFF", ""}
+             ]
+    end
+
+    test "the start of a BOM, then other bytes, is text that is not valid" do
+      assert events(parse([<<0xEF, 0xBB>>, "\ndata:a\n\n"])) == [{"message", "a", ""}]
+      assert events(parse([<<0xEF>>, "data:a\n\n"])) == []
+    end
+
+    test "an empty first chunk waits for the BOM" do
+      assert events(parse(["", <<0xEF, 0xBB, 0xBF>>, "data:a\n\n"])) == [{"message", "a", ""}]
+    end
+  end
+
+  describe "UTF-8 decode" do
+    test "each sequence that is not valid becomes U+FFFD" do
+      assert events(parse([<<"data:", 0xE2, 0x82, "a", 0xFF, "\n\n">>])) == [
+               {"message", "\uFFFDa\uFFFD", ""}
+             ]
+    end
+
+    test "a character in two chunks is one character" do
+      assert events(parse([<<"data:", 0xE2, 0x82>>, <<0xAC, "\n\n">>])) == [{"message", "€", ""}]
+    end
+
+    test "the type and the ID are decoded" do
+      assert events(parse([<<"event:", 0xFF, "\nid:", 0xC3, "\ndata\n\n">>])) == [
+               {"\uFFFD", "", "\uFFFD"}
+             ]
+    end
+
+    test "a value of a large chunk does not keep the chunk" do
+      chunk = "data:a\n\n" <> String.duplicate("x", 1000)
+      [{"message", data, ""}] = events(parse([chunk]))
+      assert :binary.referenced_byte_size(data) == 1
+    end
+  end
+
+  describe "the fields" do
+    test "event sets the type of the next event only" do
+      assert events(parse(["event:add\ndata:1\n\ndata:2\n\n"])) == [
+               {"add", "1", ""},
+               {"message", "2", ""}
+             ]
+    end
+
+    test "an empty event field gives the type message" do
+      assert events(parse(["event\ndata:1\n\nevent:\ndata:2\n\n"])) == [
+               {"message", "1", ""},
+               {"message", "2", ""}
+             ]
+    end
+
+    test "the last event field of a block sets the type" do
+      assert events(parse(["event:a\nevent:b\ndata\n\n"])) == [{"b", "", ""}]
+    end
+
+    test "an id field sets the ID of the event and of the events after it" do
+      assert events(parse(["id:1\ndata:a\n\ndata:b\n\nid\ndata:c\n\n"])) == [
+               {"message", "a", "1"},
+               {"message", "b", "1"},
+               {"message", "c", ""}
+             ]
+    end
+
+    test "an id field with U+0000 has no effect" do
+      assert events(parse(["id:1\n\nid:2\u00003\ndata:a\n\n"])) == [{"message", "a", "1"}]
+    end
+
+    test "the last event ID buffer starts with the given ID" do
+      assert events(parse(["data:a\n\n"], "5")) == [{"message", "a", "5"}]
+    end
+
+    test "a block with no data sets the last event ID string, and has no event" do
+      assert parse(["id:9\n\n"]) == [{:dispatch, "9", nil, nil}]
+    end
+
+    test "a block with no data clears the event type" do
+      assert events(parse(["event:a\n\ndata:x\n\n"])) == [{"message", "x", ""}]
+    end
+
+    test "retry with ASCII digits only changes the reconnection time" do
+      assert parse(["retry:1000\nretry: 0\nretry:0012\n"]) == [
+               {:retry, 1000},
+               {:retry, 0},
+               {:retry, 12}
+             ]
+    end
+
+    test "retry with other characters has no effect" do
+      assert parse(["retry\nretry:\nretry:1a\nretry:-1\nretry:1.5\nretry:١\nretry: 1 \n"]) == []
+    end
+
+    test "a large retry value is an integer" do
+      assert parse(["retry:99999999999999999999\n"]) == [{:retry, 99_999_999_999_999_999_999}]
+    end
+
+    test "names are compared with case" do
+      assert events(parse(["Data:a\nDATA:b\nevent :x\ndata:c\n\n"])) == [{"message", "c", ""}]
+    end
+
+    test "a field with an unknown name has no effect" do
+      assert events(parse(["foo:bar\ndata:a\n\n"])) == [{"message", "a", ""}]
+    end
+
+    test "a comment has no effect" do
+      assert events(parse([":data:a\n\n:\ndata:b\n\n"])) == [{"message", "b", ""}]
+    end
+  end
+end

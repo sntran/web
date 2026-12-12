@@ -372,8 +372,11 @@ The process of a request stops to read its connection while it has
 64 KiB of the body that no reader took: the backpressure. The content
 decoder also gives its output only as the reader takes it, thus a small
 compressed body that expands much does not fill the memory. A connection
-of HTTP/2 that the requests share does not stop for one request: its
-window of HTTP/2 limits the body of each response.
+of HTTP/2 that the requests share does not stop for one request. There,
+the window of a stream goes back to the server only for the bytes that a
+reader took: a request holds one window (4 MiB) of a body at most, and a
+slow reader does not stop the other requests. The receive timeout does not
+apply while the server waits for the reader.
 
 `fetch` has no time limit for a full request, as in the Fetch Standard. Use
 `AbortSignal.timeout/1` for that limit. Two settings limit the wait for the
@@ -432,7 +435,7 @@ field `cause` has the failure:
 | ------- | ----------------- |
 | An error of the socket | The reason of Erlang/OTP: for example `:econnrefused`, `:nxdomain`, `:timeout`, `:closed`, or `{:tls_alert, {alert, text}}` for an alert of TLS. |
 | An error of HTTP/1.1 | `{:http1, reason}`: for example `{:http1, :invalid_status_line}`. |
-| An error of HTTP/2 | `{:http2, reason}`: for example `{:http2, {:server_closed_request, :cancel}}` for a RST_STREAM frame of the server, `{:http2, {:server_closed_connection, code, text}}` for a GOAWAY frame with an error code, `{:http2, :refused}` for the third connection of a request that ended before the server accepted a stream, or `{:http2, {:settings_timeout, text}}` when the server did not acknowledge the SETTINGS frame of the client in the connect time limit. |
+| An error of HTTP/2 | `{:http2, reason}`: for example `{:http2, {:server_closed_request, :cancel}}` for a RST_STREAM frame of the server, `{:http2, {:server_closed_connection, code, text}}` for a GOAWAY frame with an error code, `{:http2, {:flow_control_error, text}}` for a server that sends more data than a window, `{:http2, :refused}` for the third connection of a request that ended before the server accepted a stream, or `{:http2, {:settings_timeout, text}}` when the server did not acknowledge the SETTINGS frame of the client in the connect time limit. |
 
 An HTTP/2 connection of the client permits no server push. It gives the
 server a window of 4 MiB for each stream and of 16 MiB for the connection,
@@ -1172,6 +1175,7 @@ easy to make and hard to find with an example test:
 | `SocketClose.tla`    | The close of a socket, the half close, and `startTls()`, as the Sockets API specifies. |
 | `SharedConnection.tla` | HTTP/2 streams: one run of each request, the limit, GOAWAY, the limit of the refusals. |
 | `Http2Flow.tla`      | The flow control of an HTTP/2 connection: no DATA frame of the client above a window, no window above 2^31-1, and each byte that the client took back to the server as window. |
+| `Http2Credit.tla`    | The flow control by credit of a shared HTTP/2 connection: one window of data at most for a request, the windows of the two ends agree, no time limit while the server waits for the reader, and each reader gets its body. |
 | `Http2Settings.tla`  | The SETTINGS rules of an HTTP/2 connection: the time limit for the acknowledgement with no timer, the first value of SETTINGS_NO_RFC7540_PRIORITIES, and PRIORITY_UPDATE as an error. |
 | `MessagePort.tla`    | The port message queue, the start, the transfer, and the close. |
 | `BroadcastChannel.tla` | The channels of one name, with a channel that is slow.   |

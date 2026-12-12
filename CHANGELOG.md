@@ -280,6 +280,13 @@ All notable changes to this project are documented in this file.
   `Bug` values and a conformance test on the connection of the library. No
   DATA frame of the client is above a window, no window is above 2^31-1,
   and each byte that the client took goes back to the server as window.
+- `tla/Http2Credit.tla`: the flow control by credit of the response
+  bodies on a shared HTTP/2 connection, with 8 `Bug` values. A request
+  holds no more bytes than the window of a stream, the windows of the two
+  ends agree, the time limit does not apply while the server waits for
+  the reader, and each reader that reads gets its body. A conformance test
+  compares each step of the real connection with the specification, and a
+  property test checks the properties on real requests.
 - The option `:priority` of `Web.fetch/2` and of `Web.Request.new/2` has
   an effect on an `http:` or `https:` URL: it is the header field
   `priority` of RFC 9218, on HTTP/1.1 and on HTTP/2. `"high"` sends
@@ -641,6 +648,28 @@ All notable changes to this project are documented in this file.
     also a body that is larger than a window of flow control and goes in
     parts. A `content-length` of the caller stays, and the request has one
     such field at most. A body from a stream has no `content-length`.
+  - With `config :web, http_protocols: [:http2]`, the window of a stream
+    goes back to the server only for the bytes that a reader took, in
+    steps of 2 MiB or more. A request with a slow reader holds one window
+    of the stream (4 MiB) at most, and the 64 KiB of the decoded body. A
+    stream of the body gets each piece that the request has at a pull,
+    thus a stream reader that stops can keep one more window in the
+    stream.
+    Before, the data of the response collected in the process of the
+    request with no limit: with a body of 64 MiB and a reader that did not
+    read, the process held 67,108,864 bytes, and it holds 4,194,304 bytes
+    now. The window of the connection goes back when the data comes, thus
+    a slow reader does not stop the other requests of the connection. A
+    response that is smaller than 2 MiB sends no message for this. The
+    receive timeout (`config :web, receive_timeout: ms`) does not apply
+    while the server waits for the reader of the body, as on a connection
+    of the pool.
+  - A server that sends more DATA than the window of a stream gets a
+    stream error (RST_STREAM with FLOW_CONTROL_ERROR, section 6.9.1), and
+    the body of the response rejects with the cause
+    `{:http2, {:flow_control_error, text}}`. A server that sends more DATA
+    than the window of the connection gets a connection error (GOAWAY
+    with FLOW_CONTROL_ERROR). Before, the client accepted the data.
 - `Web.connect/2`, `fetch` of a `tcp:` URL, and `fetch` of an `http:` or
   `https:` URL open their connections with one internal TCP and TLS
   client. It is the client of `Web.connect/2`: the HTTP client is an HTTP
@@ -1747,7 +1776,11 @@ All notable changes to this project are documented in this file.
   of 256 KiB (a small block of index references cannot fill the memory), a
   dynamic table of 4,096 bytes, an integer of HPACK of 5 bytes after its
   prefix, and a frame of 16,384 bytes. The answers to a flood of SETTINGS
-  or PING frames go in one write for each message of the socket.
+  or PING frames go in one write for each message of the socket. The data
+  of a response body that no reader took is one window of its stream at
+  most, and a server that sends more than a window gets the error
+  FLOW_CONTROL_ERROR. A server that refuses a request gets it 3 times at
+  most.
 - **Breaking:** a TLS socket from `Web.connect/2` or
   `Web.Socket.start_tls/1` verifies the certificate of the server and its
   host name. Before, the default was `verify: :verify_none`: the socket

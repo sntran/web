@@ -15,7 +15,12 @@ defmodule Web.FetchNghttp2Test do
   @server Path.expand("../support/nghttp2/server.js", __DIR__)
   @ssl_directory Path.expand("../support/ssl", __DIR__)
 
+  alias Web.Test.HTTP2ScriptServer, as: ScriptServer
+
   @mebibyte 1_048_576
+
+  # The window that the client gives the server for each stream.
+  @window 4 * @mebibyte
 
   # The body of the route `/bytes` of the server: the byte at the position
   # `i` is `rem(i, 251)`.
@@ -339,6 +344,28 @@ defmodule Web.FetchNghttp2Test do
           assert response.status == 200
           assert measure(response) == expected(unquote(size))
         end
+      end
+
+      # A request holds one window of a body at most while its reader does
+      # not read. The server sends a second body of the same size in that
+      # time: after it, the server had the time to fill the window of the
+      # first stream. On the shared connection, the second request uses the
+      # connection of the first: the reader that does not read does not
+      # stop it.
+      test "holds one window of a body that no reader takes, and then gives each byte",
+           %{base: base} do
+        size = 3 * @window
+        session = text(get(base <> "/session"))
+        promise = fetch(base <> "/bytes?size=#{size}")
+        slow = await(promise)
+
+        assert measure(get(base <> "/bytes?size=#{size}")) == expected(size)
+
+        if unquote(mode.protocols == [:http2]),
+          do: assert(text(get(base <> "/session")) == session)
+
+        assert ScriptServer.held(promise) <= @window
+        assert measure(slow) == expected(size)
       end
 
       # RFC 9113, section 8.1: a server can send a RST_STREAM frame with

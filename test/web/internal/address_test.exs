@@ -101,7 +101,7 @@ defmodule Web.Internal.AddressTest do
         {true, {:fulfilled, response}} ->
           assert await(Web.Response.text(response)) == "ok"
 
-        {false, {:rejected, %Web.TypeError{cause: %Mint.TransportError{reason: reason}}}} ->
+        {false, {:rejected, %Web.TypeError{cause: reason}}} ->
           refute reason == :nxdomain
       end
     end

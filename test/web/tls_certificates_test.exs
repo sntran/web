@@ -153,7 +153,7 @@ defmodule Web.TLSCertificatesTest do
         assert Web.await(Web.Response.text(response)) == version
         :ok
 
-      {:rejected, %Web.TypeError{cause: %Mint.TransportError{reason: reason}}} ->
+      {:rejected, %Web.TypeError{cause: reason}} ->
         alert(reason)
     end
   end

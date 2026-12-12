@@ -284,10 +284,10 @@ processes did 5209–5252 requests each second. That comparison ran in a
 separate Mix project on the same machine. With Finch as its HTTP client,
 `fetch` took 135–141 µs for the small request as a binary.
 
-The HTTP client of `fetch` is in the library, on the connection functions
-of Mint. A request with `fetch` has one process: the process of the
-request, which is also the promise. It gets the connection from the pool
-of its origin, and owns the socket while the response comes. Thus the
+The HTTP client of `fetch` is in the library, with its own connections of
+HTTP/1.1 and HTTP/2. A request with `fetch` has one process: the process
+of the request, which is also the promise. It gets the connection from the
+pool of its origin, and owns the socket while the response comes. Thus the
 messages of the socket come to it directly. Req has no process: it runs
 Finch in the process that calls it. A process that waits for a message
 must wake up when the message comes, thus each process between the

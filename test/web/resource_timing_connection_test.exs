@@ -109,8 +109,9 @@ defmodule Web.ResourceTimingConnectionTest do
     end)
   end
 
-  # Two results of a connect are the same: the same error, or a
-  # connection for both.
+  # Two results of a connect are the same: a connection for both, or the
+  # same error. The cause of an error of the socket is the reason of the
+  # struct of Mint.
   defp same_result?(expected, fun) do
     case {expected, fun.()} do
       {{:ok, first}, {:ok, second}} ->
@@ -118,8 +119,8 @@ defmodule Web.ResourceTimingConnectionTest do
         Conn.close(second)
         true
 
-      {expected, actual} ->
-        expected == actual
+      {{:error, %Mint.TransportError{reason: reason}}, actual} ->
+        actual == {:error, reason}
     end
   end
 
@@ -236,8 +237,8 @@ defmodule Web.ResourceTimingConnectionTest do
 
       for host <- ["no-such-host.invalid", "multi.test"] do
         expected = Mint.HTTP.connect(:http, host, 1, options)
-        assert {:error, %Mint.TransportError{} = error} = expected
-        assert Exchange.open_connection(:http, host, 1, options) == {:error, error}
+        assert {:error, %Mint.TransportError{reason: reason}} = expected
+        assert Exchange.open_connection(:http, host, 1, options) == {:error, reason}
       end
 
       # A name that is not valid: gen_tcp exits.
@@ -255,8 +256,8 @@ defmodule Web.ResourceTimingConnectionTest do
       set_env(:connect_timeout, 0)
       options = Exchange.connect_options(:http, [:http1])
       expected = Mint.HTTP.connect(:http, "multi.test", port, options)
-      assert Exchange.open_connection(:http, "multi.test", port, options) == expected
       assert {:error, %Mint.TransportError{reason: :timeout}} = expected
+      assert Exchange.open_connection(:http, "multi.test", port, options) == {:error, :timeout}
     end
 
     test "is the look-up of the HTTP client with an option of the family", %{port: port} do

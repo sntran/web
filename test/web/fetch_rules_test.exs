@@ -316,11 +316,10 @@ defmodule Web.FetchRulesTest do
       response = await(fetch(url(port, "/truncated")))
       assert response.status == 200
 
-      # The reader does not get a part of the body as the full body.
-      assert %TypeError{message: "The response body is not complete.", cause: cause} =
+      # The reader does not get a part of the body as the full body. The
+      # cause is the reason of the socket.
+      assert %TypeError{message: "The response body is not complete.", cause: :closed} =
                catch_exit(await(Response.text(response)))
-
-      assert is_exception(cause)
     end
 
     test "gives the abort reason when the signal aborts", %{port: port} do

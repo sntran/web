@@ -3,8 +3,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
 
   # A connection of HTTP/1.1 (RFC 9112) of the HTTP client, on a socket of
   # `:gen_tcp` or `:ssl` that `Web.Socket.Transport` opened. The
-  # functions are the functions of `Mint.HTTP` that the HTTP client uses,
-  # with the same results and the same errors: see
+  # functions are the functions that the HTTP client uses: see
   # `Web.Dispatcher.HTTP.Conn`.
   #
   # The connection sends one request at a time: a new request waits for
@@ -12,11 +11,12 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
   # of a request come from `Web.Dispatcher.HTTP.HTTP1.Request`, and the
   # events of a response from `Web.Dispatcher.HTTP.HTTP1.Response`.
   #
-  # The errors are `%Mint.TransportError{}` for the socket, and
-  # `%Mint.HTTPError{}` with this module for the protocol: the reasons are
-  # the reasons of `Mint.HTTP1` where the cause is the same.
+  # An error of the socket is the reason of `Web.Socket.Transport`, for
+  # example `:closed`. An error of the protocol is `{:http1, reason}`: see
+  # `Web.Dispatcher.HTTP.Conn.error/2`.
 
   alias Web.Dispatcher.HTTP
+  alias Web.Dispatcher.HTTP.Conn
   alias Web.Dispatcher.HTTP.HTTP1.Request
   alias Web.Dispatcher.HTTP.HTTP1.Response
   alias Web.Socket.Transport
@@ -45,13 +45,13 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
   The socket closes when the connection cannot start.
   """
   @spec initiate(:http | :https, term(), String.t(), :inet.port_number(), keyword()) ::
-          {:ok, t()} | {:error, Mint.TransportError.t()}
+          {:ok, t()} | {:error, term()}
   def initiate(scheme, socket, hostname, port, options) do
     transport = if scheme == :https, do: :ssl, else: :gen_tcp
     mode = Keyword.get(options, :mode, :active)
 
-    # The buffer of the socket is as large as its buffers of the system, as
-    # in Mint: a read then takes the data of the system in one call.
+    # The buffer of the socket is as large as its buffers of the system: a
+    # read then takes the data of the system in one call.
     with {:ok, sizes} <- Transport.getopts(socket, [:sndbuf, :recbuf, :buffer]),
          :ok <- Transport.setopts(socket, buffer: sizes |> Keyword.values() |> Enum.max()),
          :ok <- if(mode == :active, do: Transport.setopts(socket, active: :once), else: :ok) do
@@ -60,7 +60,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
     else
       {:error, reason} ->
         Transport.close(socket)
-        {:error, %Mint.TransportError{reason: reason}}
+        {:error, reason}
     end
   end
 
@@ -89,7 +89,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
   comes as events of `stream/2`.
   """
   @spec request(t(), String.t(), String.t(), [{String.t(), String.t()}], nil | iodata() | :stream) ::
-          {:ok, t(), reference()} | {:error, t(), Exception.t()}
+          {:ok, t(), reference()} | {:error, t(), term()}
   def request(%__MODULE__{state: :closed} = conn, _method, _target, _headers, _body),
     do: {:error, conn, error(:closed)}
 
@@ -109,13 +109,13 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
         {:ok, %{conn | request: request, streaming: streaming}, ref}
 
       {:error, reason} ->
-        {:error, shut(conn), transport_error(reason)}
+        {:error, shut(conn), reason}
     end
   end
 
   @doc "Sends a piece of the request body from a stream, or its end (`:eof`)."
   @spec stream_request_body(t(), reference(), iodata() | :eof) ::
-          {:ok, t()} | {:error, t(), Exception.t()}
+          {:ok, t()} | {:error, t(), term()}
   def stream_request_body(%__MODULE__{state: :closed} = conn, _ref, _data),
     do: {:error, conn, error(:closed)}
 
@@ -123,7 +123,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
     case Transport.send(conn.socket, Request.chunk(framing, data)) do
       :ok when data == :eof -> {:ok, %{conn | streaming: nil}}
       :ok -> {:ok, conn}
-      {:error, reason} -> {:error, shut(conn), transport_error(reason)}
+      {:error, reason} -> {:error, shut(conn), reason}
     end
   end
 
@@ -133,7 +133,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
   """
   @spec stream(t(), term()) ::
           {:ok, t(), [Response.event()]}
-          | {:error, t(), Exception.t(), [Response.event()]}
+          | {:error, t(), term(), [Response.event()]}
           | :unknown
   def stream(%__MODULE__{socket: socket} = conn, {tag, socket, data})
       when tag in [:tcp, :ssl] do
@@ -141,7 +141,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
       {:ok, %{mode: :active, state: :open} = conn, events} ->
         case Transport.setopts(socket, active: :once) do
           :ok -> {:ok, conn, events}
-          {:error, reason} -> {:error, shut(conn), transport_error(reason), events}
+          {:error, reason} -> {:error, shut(conn), reason, events}
         end
 
       result ->
@@ -157,13 +157,13 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
          {:ok, events} <- Response.close(parser) do
       {:ok, %{conn | request: nil}, events}
     else
-      _incomplete -> {:error, %{conn | request: nil}, transport_error(:closed), []}
+      _incomplete -> {:error, %{conn | request: nil}, :closed, []}
     end
   end
 
   def stream(%__MODULE__{socket: socket} = conn, {tag, socket, reason})
       when tag in [:tcp_error, :ssl_error] do
-    {:error, shut(conn), transport_error(reason), []}
+    {:error, shut(conn), reason, []}
   end
 
   def stream(%__MODULE__{}, _message), do: :unknown
@@ -181,7 +181,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
           else: {:ok, %{conn | request: %{request | parser: parser}}, events}
 
       {:error, :closed, events} ->
-        {:error, shut(%{conn | request: nil}), transport_error(:closed), events}
+        {:error, shut(%{conn | request: nil}), :closed, events}
 
       {:error, reason, events} ->
         {:error, shut(%{conn | request: nil}), error(reason), events}
@@ -222,26 +222,19 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
   Gives the socket to another process, with its messages in the mailbox:
   see `Web.Socket.Transport.controlling_process/2`.
   """
-  @spec controlling_process(t(), pid()) :: {:ok, t()} | {:error, Mint.TransportError.t()}
+  @spec controlling_process(t(), pid()) :: {:ok, t()} | {:error, term()}
   def controlling_process(%__MODULE__{} = conn, pid) do
-    case Transport.controlling_process(conn.socket, pid) do
-      :ok -> {:ok, conn}
-      {:error, reason} -> {:error, transport_error(reason)}
-    end
+    with :ok <- Transport.controlling_process(conn.socket, pid), do: {:ok, conn}
   end
 
   @doc """
   Sets the mode of the socket: `:active` gives the next message of the
   socket, and `:passive` gives no message.
   """
-  @spec set_mode(t(), :active | :passive) :: {:ok, t()} | {:error, Mint.TransportError.t()}
+  @spec set_mode(t(), :active | :passive) :: {:ok, t()} | {:error, term()}
   def set_mode(%__MODULE__{} = conn, mode) do
     active = if mode == :active, do: :once, else: false
-
-    case Transport.setopts(conn.socket, active: active) do
-      :ok -> {:ok, %{conn | mode: mode}}
-      {:error, reason} -> {:error, transport_error(reason)}
-    end
+    with :ok <- Transport.setopts(conn.socket, active: active), do: {:ok, %{conn | mode: mode}}
   end
 
   @doc "The socket of the connection."
@@ -277,46 +270,5 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
     end
   end
 
-  @doc "The message of an error of the protocol, for `Mint.HTTPError.message/1`."
-  @spec format_error(term()) :: String.t()
-  def format_error(:closed), do: "the connection is closed"
-  def format_error({:unexpected_data, data}), do: "received unexpected data: " <> inspect(data)
-  def format_error(:invalid_status_line), do: "invalid status line"
-  def format_error(:invalid_header), do: "invalid header"
-  def format_error(:invalid_trailer_header), do: "invalid trailer header"
-  def format_error(:invalid_chunk_size), do: "invalid chunk size"
-  def format_error(:missing_crlf_after_chunk), do: "missing CRLF after chunk"
-
-  def format_error({:response_line_too_long, max}),
-    do: "the response line is larger than #{max} bytes"
-
-  def format_error({:max_header_list_size_exceeded, max}),
-    do: "the response header or trailer section is larger than #{max} bytes"
-
-  def format_error(:transfer_encoding_and_content_length),
-    do: "the response has both a Transfer-Encoding header and a Content-Length header"
-
-  def format_error({:invalid_content_length_header, value}),
-    do: "invalid Content-Length header: #{inspect(value)}"
-
-  def format_error(:empty_token_list),
-    do: "header should contain a list of values, but it doesn't"
-
-  def format_error({:invalid_token_list, value}),
-    do: "header contains invalid tokens: #{inspect(value)}"
-
-  def format_error({:invalid_request_method, method}),
-    do: "invalid request method: #{inspect(method)}"
-
-  def format_error({:invalid_request_target, target}),
-    do: "invalid request target: #{inspect(target)}"
-
-  def format_error({:invalid_header_name, name}), do: "invalid header name: #{inspect(name)}"
-
-  def format_error({:invalid_header_value, name, value}),
-    do:
-      "invalid value for header (NUL, CR, and LF are not allowed) #{inspect(name)}: #{inspect(value)}"
-
-  defp error(reason), do: %Mint.HTTPError{module: __MODULE__, reason: reason}
-  defp transport_error(reason), do: %Mint.TransportError{reason: reason}
+  defp error(reason), do: Conn.error(:http1, reason)
 end

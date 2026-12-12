@@ -9,6 +9,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
 
   alias Web.Dispatcher.HTTP.Conn
   alias Web.Dispatcher.HTTP.HTTP1
+  alias Web.Dispatcher.HTTP.HTTP2
   alias Web.Socket.TLS
   alias Web.Socket.Transport
 
@@ -158,7 +159,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       assert {:ok, conn, [_status, _headers, _data]} = next(conn)
       :gen_tcp.close(server)
 
-      assert {:error, conn, %Mint.TransportError{reason: :closed}, []} = next(conn)
+      assert {:error, conn, :closed, []} = next(conn)
       refute HTTP1.open?(conn)
     end
 
@@ -169,8 +170,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       :ok = :gen_tcp.send(server, "HTTP/1.1 200 OK\r\nx-a: b\rc\r\n\r\n")
 
       assert {:error, conn, error, [{:status, ^ref, 200}]} = next(conn)
-      assert error == %Mint.HTTPError{module: HTTP1, reason: :invalid_header}
-      assert Exception.message(error) == "invalid header"
+      assert error == {:http1, :invalid_header}
       refute HTTP1.open?(conn)
       assert {:error, :closed} = :gen_tcp.recv(server, 0, 1_000)
     end
@@ -180,7 +180,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       {:ok, conn, _ref} = HTTP1.request(conn, "GET", "/", [], nil)
       :ok = :gen_tcp.send(server, "HTTP/1.0 100 Continue\r\ntransfer-encoding: chunked\r\n\r\n")
 
-      assert {:error, conn, %Mint.TransportError{reason: :closed}, [_status, _headers]} =
+      assert {:error, conn, :closed, [_status, _headers]} =
                next(conn)
 
       refute HTTP1.open?(conn)
@@ -192,8 +192,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       :ok = :gen_tcp.send(server, "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\nHTTP")
 
       assert {:error, conn, error, [_status, _headers, {:done, ^ref}]} = next(conn)
-      assert error.reason == {:unexpected_data, "HTTP"}
-      assert Exception.message(error) == ~s(received unexpected data: "HTTP")
+      assert error == {:http1, {:unexpected_data, "HTTP"}}
       refute HTTP1.open?(conn)
 
       # An idle connection in the active mode.
@@ -203,7 +202,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       :ok = :gen_tcp.send(server, "x")
       assert_receive {:tcp, ^socket, "x"} = message, 1_000
 
-      assert {:error, conn, %Mint.HTTPError{reason: {:unexpected_data, "x"}}, []} =
+      assert {:error, conn, {:http1, {:unexpected_data, "x"}}, []} =
                HTTP1.stream(conn, message)
 
       refute HTTP1.open?(conn)
@@ -212,7 +211,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
     test "a close with no request is an error", context do
       {conn, server} = open(context)
       :gen_tcp.close(server)
-      assert {:error, conn, %Mint.TransportError{reason: :closed}, []} = next(conn)
+      assert {:error, conn, :closed, []} = next(conn)
       refute HTTP1.open?(conn)
     end
 
@@ -222,7 +221,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       assert HTTP1.stream(conn, {:tcp, make_ref(), "x"}) == :unknown
       assert HTTP1.stream(conn, :other) == :unknown
 
-      assert {:error, conn, %Mint.TransportError{reason: :econnreset}, []} =
+      assert {:error, conn, :econnreset, []} =
                HTTP1.stream(conn, {:tcp_error, socket, :econnreset})
 
       refute HTTP1.open?(conn)
@@ -248,7 +247,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       assert_receive {:tcp, ^socket, _data} = message, 1_000
       :ok = :gen_tcp.close(socket)
 
-      assert {:error, conn, %Mint.TransportError{reason: :einval}, [_status]} =
+      assert {:error, conn, :einval, [_status]} =
                HTTP1.stream(conn, message)
 
       refute HTTP1.open?(conn)
@@ -261,10 +260,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
 
       assert {:error, conn, error} = HTTP1.request(conn, "GET", "/", [{"x-a", "b\r\nc"}], nil)
 
-      assert error == %Mint.HTTPError{
-               module: HTTP1,
-               reason: {:invalid_header_value, "x-a", "b\r\nc"}
-             }
+      assert error == {:http1, {:invalid_header_value, "x-a", "b\r\nc"}}
 
       assert HTTP1.open?(conn)
       assert {:error, :timeout} = :gen_tcp.recv(server, 0, 0)
@@ -276,18 +272,15 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       {:ok, conn} = HTTP1.close(conn)
       {:ok, conn} = HTTP1.close(conn)
 
-      assert {:error, ^conn, %Mint.HTTPError{reason: :closed} = error} =
-               HTTP1.request(conn, "GET", "/", [], nil)
-
-      assert Exception.message(error) == "the connection is closed"
-      assert {:error, ^conn, ^error} = HTTP1.stream_request_body(conn, ref, "x")
+      assert {:error, ^conn, {:http1, :closed}} = HTTP1.request(conn, "GET", "/", [], nil)
+      assert {:error, ^conn, {:http1, :closed}} = HTTP1.stream_request_body(conn, ref, "x")
     end
 
     test "an error of the socket closes the connection", context do
       {conn, _server} = open(context)
       :ok = :gen_tcp.close(HTTP1.get_socket(conn))
 
-      assert {:error, conn, %Mint.TransportError{reason: :closed}} =
+      assert {:error, conn, :closed} =
                HTTP1.request(conn, "GET", "/", [], nil)
 
       refute HTTP1.open?(conn)
@@ -296,10 +289,25 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       {:ok, conn, ref} = HTTP1.request(conn, "POST", "/", [], :stream)
       :ok = :gen_tcp.close(HTTP1.get_socket(conn))
 
-      assert {:error, conn, %Mint.TransportError{reason: :closed}} =
+      assert {:error, conn, :closed} =
                HTTP1.stream_request_body(conn, ref, "x")
 
       refute HTTP1.open?(conn)
+    end
+  end
+
+  describe "the cause of an error" do
+    test "has the protocol when the error is of the protocol" do
+      assert Conn.error(:http1, :invalid_status_line) == {:http1, :invalid_status_line}
+      assert Conn.error(:http2, :unprocessed) == {:http2, :unprocessed}
+      refute Conn.socket_error?({:http1, :closed})
+      refute Conn.socket_error?({:http2, :closed})
+    end
+
+    test "is the reason of Erlang/OTP when the error is of the socket" do
+      assert Conn.socket_error?(:closed)
+      assert Conn.socket_error?(:timeout)
+      assert Conn.socket_error?({:tls_alert, {:unknown_ca, ~c"text"}})
     end
   end
 
@@ -323,10 +331,10 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
 
       :ok = :gen_tcp.close(HTTP1.get_socket(conn))
 
-      assert {:error, %Mint.TransportError{reason: :closed}} =
+      assert {:error, :closed} =
                HTTP1.controlling_process(conn, pid)
 
-      assert {:error, %Mint.TransportError{reason: :einval}} = HTTP1.set_mode(conn, :active)
+      assert {:error, :einval} = HTTP1.set_mode(conn, :active)
     end
 
     test "has the buffer of the system, or closes when it cannot start", context do
@@ -338,7 +346,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       :ok = :gen_tcp.close(socket)
 
       assert HTTP1.initiate(:http, socket, "localhost", 80, []) ==
-               {:error, %Mint.TransportError{reason: :einval}}
+               {:error, :einval}
     end
 
     test "has the private data of the HTTP client", context do
@@ -362,33 +370,6 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
         {:ok, _conn, _ref} = HTTP1.request(conn, "GET", "/", [], nil)
         assert head(server) =~ "\r\nhost: #{host}\r\n"
       end
-    end
-  end
-
-  test "format_error/1 gives the message of each error" do
-    for {reason, expected} <- [
-          {:closed, "the connection is closed"},
-          {{:unexpected_data, "x"}, ~s(received unexpected data: "x")},
-          {:invalid_status_line, "invalid status line"},
-          {:invalid_header, "invalid header"},
-          {:invalid_trailer_header, "invalid trailer header"},
-          {:invalid_chunk_size, "invalid chunk size"},
-          {:missing_crlf_after_chunk, "missing CRLF after chunk"},
-          {{:response_line_too_long, 9}, "the response line is larger than 9 bytes"},
-          {{:max_header_list_size_exceeded, 9},
-           "the response header or trailer section is larger than 9 bytes"},
-          {:transfer_encoding_and_content_length,
-           "the response has both a Transfer-Encoding header and a Content-Length header"},
-          {{:invalid_content_length_header, "x"}, ~s(invalid Content-Length header: "x")},
-          {:empty_token_list, "header should contain a list of values, but it doesn't"},
-          {{:invalid_token_list, "a b"}, ~s(header contains invalid tokens: "a b")},
-          {{:invalid_request_method, "a b"}, ~s(invalid request method: "a b")},
-          {{:invalid_request_target, "a b"}, ~s(invalid request target: "a b")},
-          {{:invalid_header_name, "a b"}, ~s(invalid header name: "a b")},
-          {{:invalid_header_value, "a", "\0"},
-           ~S[invalid value for header (NUL, CR, and LF are not allowed) "a": <<0>>]}
-        ] do
-      assert Exception.message(%Mint.HTTPError{module: HTTP1, reason: reason}) == expected
     end
   end
 
@@ -441,15 +422,15 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       assert {:ok, %HTTP1{}} = tls_connect(start_tls.(nil), [:http2, :http1])
       assert {:ok, %HTTP1{}} = tls_connect(start_tls.(["h2"]), [:http1])
 
-      assert {:ok, %Mint.HTTP2{} = conn} =
+      assert {:ok, %HTTP2{} = conn} =
                tls_connect(start_tls.(["h2", "http/1.1"]), [:http1, :http2])
 
       assert Conn.protocol(conn) == :http2
-      assert {:ok, %Mint.HTTP2{}} = tls_connect(start_tls.(["h2"]), [:http2])
+      assert {:ok, %HTTP2{}} = tls_connect(start_tls.(["h2"]), [:http2])
 
       # With [:http2], the client offers only "h2": a server that prefers
       # HTTP/1.1 selects HTTP/2.
-      assert {:ok, %Mint.HTTP2{}} = tls_connect(start_tls.(["http/1.1", "h2"]), [:http2])
+      assert {:ok, %HTTP2{}} = tls_connect(start_tls.(["http/1.1", "h2"]), [:http2])
     end
 
     test "gives a TLS socket and its messages to another process" do
@@ -514,20 +495,43 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       send(self(), {:ssl_error, socket, :econnreset})
 
       assert HTTP1.controlling_process(conn, self()) ==
-               {:error, %Mint.TransportError{reason: :econnreset}}
+               {:error, :econnreset}
 
       send(self(), {:ssl_closed, socket})
 
       assert HTTP1.controlling_process(conn, self()) ==
-               {:error, %Mint.TransportError{reason: :closed}}
+               {:error, :closed}
 
       :ssl.close(socket)
-      assert {:error, %Mint.TransportError{}} = HTTP1.controlling_process(conn, self())
+      assert {:error, reason} = HTTP1.controlling_process(conn, self())
+      assert Conn.socket_error?(reason)
     end
 
     test "is an error when HTTP/2 has no ALPN with TLS", %{start_tls: start_tls} do
       assert tls_connect(start_tls.(nil), [:http2]) ==
-               {:error, %Mint.TransportError{reason: :protocol_not_negotiated}}
+               {:error, :protocol_not_negotiated}
+    end
+
+    test "closes the socket when HTTP/2 has no ALPN with TLS" do
+      {:ok, listener} =
+        :ssl.listen(0,
+          certfile: Path.join(@ssl_directory, "test_server_cert.pem"),
+          keyfile: Path.join(@ssl_directory, "test_server_key.pem"),
+          active: false,
+          reuseaddr: true
+        )
+
+      {:ok, {_address, port}} = :ssl.sockname(listener)
+      test = self()
+
+      spawn_link(fn ->
+        {:ok, socket} = :ssl.transport_accept(listener)
+        {:ok, socket} = :ssl.handshake(socket, 2_000)
+        send(test, {:server, :ssl.recv(socket, 0, 2_000)})
+      end)
+
+      assert tls_connect(port, [:http2]) == {:error, :protocol_not_negotiated}
+      assert_receive {:server, {:error, :closed}}, 3_000
     end
 
     test "is HTTP/2 with prior knowledge only for [:http2] with no TLS", context do
@@ -541,7 +545,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
                  [protocols: [:http1, :http2]] ++ options
                )
 
-      assert {:ok, %Mint.HTTP2{}} =
+      assert {:ok, %HTTP2{}} =
                Conn.connect(:http, {127, 0, 0, 1}, context.port, [protocols: [:http2]] ++ options)
     end
 
@@ -564,7 +568,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       :gen_tcp.close(context.listener)
 
       assert Conn.connect(:http, {127, 0, 0, 1}, context.port, hostname: "localhost") ==
-               {:error, %Mint.TransportError{reason: :econnrefused}}
+               {:error, :econnrefused}
     end
   end
 
@@ -765,10 +769,10 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       Conn.close(conn)
 
       # The CA of the test is not a CA of the system.
-      assert {:error, %Mint.TransportError{reason: {:tls_alert, {:unknown_ca, _text}}}} =
+      assert {:error, {:tls_alert, {:unknown_ca, _text}}} =
                connect.("localhost", [])
 
-      assert {:error, %Mint.TransportError{reason: {:tls_alert, {:bad_certificate, _text}}}} =
+      assert {:error, {:tls_alert, {:bad_certificate, _text}}} =
                connect.("example.com", cacertfile: @cacertfile)
     end
   end
@@ -853,7 +857,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       Conn.connect(:https, {127, 0, 0, 1}, port, options)
     end
 
-    assert {:error, %Mint.TransportError{reason: {:tls_alert, {alert, _text}}}} =
+    assert {:error, {:tls_alert, {alert, _text}}} =
              connect.(options)
 
     assert alert in [:insufficient_security, :handshake_failure]

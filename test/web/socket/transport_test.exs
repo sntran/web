@@ -366,9 +366,10 @@ defmodule Web.Socket.TransportTest do
           Transport.connect("multi.test", context.port, timeout: 0)
         end)
 
-      # No connect to the next address after the time limit.
+      # No connect after the time limit: the result does not change from
+      # run to run.
       assert result == {:error, :timeout}
-      assert length(calls) <= 1
+      assert calls == []
 
       {{:ok, _socket, _times}, calls} =
         traced([{:gen_tcp, :connect, 4}], fn ->

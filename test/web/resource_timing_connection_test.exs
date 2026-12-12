@@ -253,10 +253,9 @@ defmodule Web.ResourceTimingConnectionTest do
       assert %{domain_lookup_start: _start} = Exchange.connection_timing(conn)
       Conn.close(conn)
 
+      # With no time, the client starts no connect.
       set_env(:connect_timeout, 0)
       options = Exchange.connect_options(:http, [:http1])
-      expected = Mint.HTTP.connect(:http, "multi.test", port, options)
-      assert {:error, %Mint.TransportError{reason: :timeout}} = expected
       assert Exchange.open_connection(:http, "multi.test", port, options) == {:error, :timeout}
     end
 

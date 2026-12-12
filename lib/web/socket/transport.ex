@@ -240,12 +240,21 @@ defmodule Web.Socket.Transport do
   defp mapped?(_address), do: false
 
   # The connects to the addresses, in sequence. The start of the
-  # connection is the time of the last try.
-  defp connect_each([address | rest], plan, timeout, deadline, lookup) do
+  # connection is the time of the last try. With no time, the module
+  # starts no connect: a connect with a time limit of 0 can pass or fail
+  # on the local machine, and the result must not change from run to run.
+  defp connect_each(addresses, plan, timeout, deadline, lookup) do
+    case remaining(timeout, deadline) do
+      0 -> {:error, :timeout}
+      time -> connect_each(addresses, plan, timeout, deadline, lookup, time)
+    end
+  end
+
+  defp connect_each([address | rest], plan, timeout, deadline, lookup, time) do
     connect_start = now()
     options = if plan.secure?, do: TLS.for_peer(plan.options, address), else: plan.options
 
-    case plan.connect.(address, plan.port, options, remaining(timeout, deadline)) do
+    case plan.connect.(address, plan.port, options, time) do
       {:ok, socket} ->
         connect_end = now()
         {lookup_start, lookup_end} = lookup || {connect_start, connect_start}

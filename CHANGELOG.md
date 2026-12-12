@@ -578,7 +578,9 @@ All notable changes to this project are documented in this file.
   codec on its sockets, with no stream and no process between. The three
   functions have the same look-up of a name, the same time limit (the
   setting `:connect_timeout` is for the look-ups, the connects, and the
-  TLS handshake), and the same socket options. `Web.connect/2` and `fetch`
+  TLS handshake), and the same socket options. When no time stays for a
+  connect, the client starts no connect, and the result is the timeout
+  error. `Web.connect/2` and `fetch`
   have one set of TLS options and one set of checks of the certificate:
   the trust store, a chain of 4 certificates at most, the function for a
   partial chain (a root that another root signed), and the default

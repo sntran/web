@@ -18,7 +18,8 @@ defmodule Web.Dispatcher.RequestProcess do
   #     specifies, and the process holds the body. A read of all the bytes,
   #     such as `text/1`, gets them in one message at the end of the body. A
   #     stream read makes a stream process, and the process gives each piece
-  #     to it when it pulls.
+  #     to it when it pulls. A reader with no stream, a `Web.EventSource`,
+  #     gets each piece in one message: see `push_body/1`.
   #   * The network side stops to read its socket while the process has
   #     64 KiB that no reader took: the backpressure. See `credit/1` of the
   #     network module.
@@ -228,6 +229,35 @@ defmodule Web.Dispatcher.RequestProcess do
 
   defp abort_event(_message, _subscription), do: nil
 
+  @doc """
+  Reads a body that a process holds, with no stream process: the reader
+  gets each piece in one message. Call it after
+  `Web.Internal.LazyStream.take/1` gave `:held`. Returns the tag of the
+  messages:
+
+    * `{tag, {:data, bytes}}` for the bytes that the process has, and then
+      for each piece;
+    * `{tag, :done}` or `{tag, {:error, error}}` at the end;
+    * `{:DOWN, tag, :process, holder, reason}` when the holder stops first.
+
+  The bytes that the reader got stay in the count of the network until the
+  reader gives them back with `credit_body/2`. Thus the reader has 64 KiB
+  at most that it did not give back, as the backpressure of each body.
+  """
+  @spec push_body(LazyStream.t()) :: reference()
+  def push_body(%LazyStream{source: {:held, holder}, ref: ref}) do
+    tag = Process.monitor(holder)
+    send(holder, {:web_body, ref, {:push, tag, self()}})
+    tag
+  end
+
+  @doc "Gives back bytes that a reader of `push_body/1` used."
+  @spec credit_body(LazyStream.t(), pos_integer()) :: :ok
+  def credit_body(%LazyStream{source: {:held, holder}, ref: ref}, bytes) do
+    send(holder, {:web_body, ref, {:credit, bytes}})
+    :ok
+  end
+
   @doc "A pending promise stops when its owner stops, and its work stops."
   @spec stop_request(map()) :: no_return()
   def stop_request(context) do
@@ -414,6 +444,22 @@ defmodule Web.Dispatcher.RequestProcess do
   defp reader_request(%{mode: :stream, pieces: [_ | _]} = body, :pull), do: flush_pieces(body)
   defp reader_request(body, :pull), do: %{body | stream_wants?: true}
 
+  # A reader that takes each piece in a message: see `push_body/1`. The
+  # process monitors it as it monitors a stream process. The bytes that
+  # the process has go in one message.
+  defp reader_request(body, {:push, tag, pid}) do
+    %{body | mode: :push, taker: {tag, pid}, stream_monitor: Process.monitor(pid)}
+    |> push_pieces()
+    |> push_end()
+  end
+
+  # The reader of `push_body/1` used the bytes: they leave the count of the
+  # network.
+  defp reader_request(body, {:credit, bytes}) do
+    body.network.credit(bytes)
+    body
+  end
+
   defp other_message(body, {:DOWN, monitor, :process, _pid, _reason})
        when monitor == body.stream_monitor do
     stop_body(body)
@@ -438,6 +484,7 @@ defmodule Web.Dispatcher.RequestProcess do
       :buffer -> body
       :take -> answer_take(body)
       :stream -> close_if_ended(body)
+      :push -> push_end(body)
     end
   end
 
@@ -460,7 +507,28 @@ defmodule Web.Dispatcher.RequestProcess do
   end
 
   defp take_piece(%{mode: :stream, stream_wants?: true} = body, _piece), do: flush_pieces(body)
+  defp take_piece(%{mode: :push} = body, _piece), do: push_pieces(body)
   defp take_piece(body, _piece), do: body
+
+  # The pieces go to the reader of `push_body/1` in one message. They stay
+  # in the count of the network until the reader gives them back.
+  defp push_pieces(%{pieces: []} = body), do: body
+
+  defp push_pieces(%{taker: {tag, pid}} = body) do
+    send(pid, {tag, {:data, bytes(body)}})
+    %{body | pieces: [], size: 0}
+  end
+
+  defp push_end(%{ended: nil} = body), do: body
+
+  defp push_end(%{taker: {tag, pid}} = body) do
+    case body.ended do
+      {:ok, :done} -> send(pid, {tag, :done})
+      {:error, error} -> send(pid, {tag, {:error, error}})
+    end
+
+    :stop
+  end
 
   # The pieces go to the stream, and leave the buffer of the process.
   defp flush_pieces(body) do
@@ -496,6 +564,7 @@ defmodule Web.Dispatcher.RequestProcess do
     case body.mode do
       :buffer -> hold(%{body | ended: {:error, reason}, pieces: [], size: 0})
       :take -> answer_take(%{body | ended: {:error, reason}})
+      :push -> push_end(%{body | ended: {:error, reason}})
     end
   end
 

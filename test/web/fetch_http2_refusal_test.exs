@@ -245,9 +245,46 @@ defmodule Web.FetchHTTP2RefusalTest do
     # of that stream can have run: it gets the error of the socket. The
     # requests in the queue did not go to the server: they go again, 2
     # times at most.
+    #
+    # The server closes a connection only after each request that waits is
+    # in the queue of its process: a request that comes after the close
+    # goes to the next connection with no refusal. A call trace of
+    # `Multiplex.handle_info/2` gives each request that a live process of a
+    # shared connection takes.
     test "has the limit for a request in the queue of a connection that fails" do
-      url = server(:gen_tcp, [max_concurrent_streams: 1], fn _connection, _id -> :close end)
+      test = self()
+
+      url =
+        server(:gen_tcp, [max_concurrent_streams: 1], fn connection, _id ->
+          send(test, {:waits, connection, self()})
+
+          receive do
+            :close -> :close
+          end
+        end)
+
+      request = [{[{:request, :_, :_, :_}, :_], [], []}]
+      :erlang.trace_pattern({Multiplex, :handle_info, 2}, request, [])
+      :erlang.trace(:new_processes, true, [:call])
+
+      on_exit(fn ->
+        :erlang.trace(:new_processes, false, [:call])
+        :erlang.trace_pattern({Multiplex, :handle_info, 2}, false, [])
+      end)
+
       promises = for _request <- 1..4, do: fetch(url)
+
+      # The connection n has 5 - n requests: one stream, and the queue.
+      for connection <- 1..3 do
+        for _request <- 1..(5 - connection) do
+          assert_receive {:trace, _pid, :call,
+                          {Multiplex, :handle_info, [{:request, _, _, _}, _]}},
+                         5_000
+        end
+
+        assert_receive {:waits, ^connection, server}, 5_000
+        send(server, :close)
+      end
 
       causes =
         for promise <- promises do

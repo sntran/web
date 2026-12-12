@@ -500,6 +500,8 @@ defmodule Web.AbortSignal do
   def __keep__(signal, owner, keeper) do
     case start_process(signal, owner) do
       {:ok, pid} -> keep_or_again(signal, owner, keeper, pid)
+      # Only the race of `start_process/2` gives `:again`: see there.
+      # coveralls-ignore-next-line
       :again -> __keep__(signal, owner, keeper)
       :aborted -> :aborted
     end

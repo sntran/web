@@ -82,6 +82,9 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # buffer. The content decoder gives its pieces to a function with no
   # other argument, thus the count is not in the state.
   @inflight {__MODULE__, :inflight}
+  # The refusals of the server that the request counted: see `retry/2`.
+  # The count is not in the state, which has 32 keys.
+  @refusals {__MODULE__, :refusals}
   # The bytes of DATA of the response whose window went back to the server,
   # on a shared connection: see `flow/1`.
   @credited {__MODULE__, :credited}
@@ -145,8 +148,6 @@ defmodule Web.Dispatcher.HTTP.Exchange do
       conn: nil,
       request_ref: nil,
       reused?: false,
-      # The new attempts after a refusal of the server: see `retry/2`.
-      refusals: 0,
       pool: nil,
       slot: nil,
       monitor: nil,
@@ -162,6 +163,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     Process.put(@events, :queue.new())
     Process.put(@inflight, 0)
     Process.put(@decoded, 0)
+    Process.put(@refusals, 0)
 
     # The times and the sizes of Resource Timing: see `timing/0`. The time
     # of the current message of the network, and of the first message of
@@ -657,10 +659,16 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   defp refused?(reason), do: reason == @refused or reason == @refused_stream
 
-  defp refused(%{refusals: refusals} = state) when refusals < @max_refusals,
-    do: %{state | refusals: refusals + 1}
+  defp refused(state) do
+    case Process.get(@refusals) do
+      refusals when refusals < @max_refusals ->
+        Process.put(@refusals, refusals + 1)
+        state
 
-  defp refused(_state), do: nil
+      _limit ->
+        nil
+    end
+  end
 
   # The pool gives only a connection that is open for requests, thus a
   # connection that closed gives an error of the socket.

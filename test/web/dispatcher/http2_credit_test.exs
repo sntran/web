@@ -144,6 +144,18 @@ defmodule Web.Dispatcher.HTTP.HTTP2CreditTest do
     end
   end
 
+  describe "the state of a request" do
+    # A map of 32 keys at most is a flat map. A larger map is a hash map:
+    # each change of the state costs more, and a small fetch was 2 to 5 %
+    # slower with a state of 33 keys.
+    test "is a flat map: it has 32 keys at most", context do
+      promise = request(context, 1)
+      Server.head(context.server, 1, @ok)
+      _response = await(promise)
+      assert map_size(state(promise)) <= 32
+    end
+  end
+
   describe "a response body with a reader that does not read" do
     test "is one window of the stream at most, and the reader then gets each byte", context do
       body = random(@window + 1_500_000)

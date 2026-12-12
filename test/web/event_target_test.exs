@@ -193,6 +193,29 @@ defmodule Web.EventTargetTest do
     end
   end
 
+  describe "the store of the calling process" do
+    test "a request to a process that keeps no listeners gives the default" do
+      assert Store.request(self(), {:get_handler, "x"}, :none) == :none
+    end
+
+    test "a process keeps its listeners, and dispatches with no message" do
+      test = self()
+
+      task =
+        Task.async(fn ->
+          :ok = Store.start_local()
+          :ok = Web.EventTarget.__add__(self(), "x", fn -> send(test, {:called, self()}) end, %{})
+          assert Dispatch.dispatch(%Target{}, Web.Event.new("x"), self())
+          {:messages, messages} = Process.info(self(), :messages)
+          messages
+        end)
+
+      assert Task.await(task) == []
+      assert_received {:called, pid}
+      assert pid == task.pid
+    end
+  end
+
   test "two functions with different values are two callbacks" do
     test = self()
     make = fn value -> fn -> send(test, value) end end

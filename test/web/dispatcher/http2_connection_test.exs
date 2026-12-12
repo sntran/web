@@ -53,11 +53,15 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
     {conn, server}
   end
 
-  # A connection after the SETTINGS frame of the server.
+  # A connection after the SETTINGS frame of the server, and after its
+  # acknowledgement of the SETTINGS frame of the client: the connection has
+  # no time limit for the acknowledgement, thus a test does not depend on
+  # the clock.
   defp ready(context, settings \\ []) do
     {conn, server} = open(context)
-    assert {:ok, conn, []} = push(conn, [{:settings, settings}])
+    assert {:ok, conn, []} = push(conn, [{:settings, settings}, :settings_ack])
     assert sent(server, 1) == [:settings_ack]
+    assert conn.settings_deadline == nil
     {conn, server}
   end
 
@@ -304,11 +308,19 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
       assert conn.settings == before
     end
 
-    test "an acknowledgement of the server has no effect", context do
-      {conn, server} = ready(context)
-      assert {:ok, same, []} = push(conn, [:settings_ack, :settings_ack])
-      assert same == conn
-      sent_nothing(conn, server)
+    test "an acknowledgement of the server removes the time limit, and has no other effect",
+         context do
+      {conn, server} = open(context)
+      assert {:ok, conn, []} = push(conn, [{:settings, []}])
+      assert sent(server, 1) == [:settings_ack]
+      assert is_integer(conn.settings_deadline)
+      assert {:ok, acknowledged, []} = push(conn, [:settings_ack])
+      assert acknowledged == %{conn | settings_deadline: nil}
+
+      # A second acknowledgement has no effect.
+      assert {:ok, same, []} = push(acknowledged, [:settings_ack, :settings_ack])
+      assert same == acknowledged
+      sent_nothing(same, server)
     end
 
     test "SETTINGS_ENABLE_PUSH of 1 is a connection error", context do
@@ -394,6 +406,179 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
 
       assert {byte_size(first), byte_size(second), byte_size(third)} == {20_000, 20_000, 10_000}
       assert first <> second <> third == body
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # The acknowledgement of SETTINGS
+  # ---------------------------------------------------------------------------
+
+  describe "the acknowledgement of SETTINGS (section 6.5.3)" do
+    # A connection whose time limit for the acknowledgement is `timeout`.
+    # With 0, each message of the server comes after the limit.
+    defp open_with_limit(context, timeout),
+      do: open(context, transport_opts: [timeout: timeout])
+
+    defp now, do: System.monotonic_time(:millisecond)
+
+    test "a message with no acknowledgement after the time limit is a connection error",
+         context do
+      {conn, server} = open_with_limit(context, 0)
+      assert {:error, conn, {:http2, reason}, []} = push(conn, [{:settings, []}])
+
+      assert reason ==
+               {:settings_timeout,
+                "the server did not acknowledge the SETTINGS frame in its time limit"}
+
+      # The answers that waited go before the GOAWAY frame, then the
+      # socket closes.
+      assert [:settings_ack, {:goaway, 0, :settings_timeout, text}] = sent(server, 2)
+      assert text == elem(reason, 1)
+      assert :gen_tcp.recv(server, 0, 1_000) == {:error, :closed}
+      assert conn.state == :closed
+      assert conn.out == []
+      refute HTTP2.open?(conn, :read)
+    end
+
+    test "the error keeps the events of the frames of the message", context do
+      {conn, server} = open_with_limit(context, 0)
+      {conn, ref, 1, _fields} = get(conn, server)
+      {conn, _other, 3, _fields} = get(conn, server)
+      frames = [{:settings, []}, ok(1), {:data, 1, "body", true, nil}]
+
+      assert {:error, conn, {:http2, {:settings_timeout, _text}}, events} = push(conn, frames)
+
+      assert events == [
+               {:status, ref, 200},
+               {:headers, ref, []},
+               {:data, ref, "body"},
+               {:done, ref}
+             ]
+
+      assert [:settings_ack, {:goaway, 0, :settings_timeout, _text}] = sent(server, 2)
+      assert conn.state == :closed
+    end
+
+    test "an acknowledgement in the message comes before the check of the limit", context do
+      for frames <- [
+            [{:settings, []}, :settings_ack],
+            [{:settings, []}, {:ping, false, "12345678"}, :settings_ack],
+            [{:settings, []}, :settings_ack, {:ping, false, "12345678"}]
+          ] do
+        {conn, server} = open_with_limit(context, 0)
+        assert {:ok, conn, []} = push(conn, frames)
+        assert conn.settings_deadline == nil
+        assert conn.state == :open
+        answers = Enum.count(frames, &(&1 != :settings_ack))
+        assert [:settings_ack | _pings] = sent(server, answers)
+
+        # A subsequent message comes after the limit: it is not an error.
+        {conn, ref, 1, _fields} = get(conn, server)
+        assert {:ok, conn, events} = push(conn, [ok(1, [], true)])
+        assert List.last(events) == {:done, ref}
+        sent_nothing(conn, server)
+      end
+    end
+
+    test "an acknowledgement in a subsequent message, before the limit, removes the limit",
+         context do
+      {conn, server} = open_with_limit(context, 3_600_000)
+      assert {:ok, conn, []} = push(conn, [{:settings, []}])
+      assert sent(server, 1) == [:settings_ack]
+      assert {:ok, conn, []} = push(conn, [{:ping, false, "12345678"}])
+      assert sent(server, 1) == [{:ping, true, "12345678"}]
+      assert is_integer(conn.settings_deadline)
+
+      assert {:ok, conn, []} = push(conn, [:settings_ack])
+      assert conn.settings_deadline == nil
+      assert HTTP2.open?(conn)
+      sent_nothing(conn, server)
+    end
+
+    test "the limit is the time of the SETTINGS frame plus the connect time limit", context do
+      # The option `:timeout` of `:transport_opts`.
+      before = now()
+      {conn, _server} = open_with_limit(context, 5_000)
+      assert conn.settings_deadline in (before + 5_000)..(now() + 5_000)
+
+      # With no option: the setting `connect_timeout`.
+      timeout = Web.Application.connect_timeout()
+      assert is_integer(timeout)
+      before = now()
+      {conn, _server} = open(context)
+      assert conn.settings_deadline in (before + timeout)..(now() + timeout)
+    end
+
+    test "a message at the time of the limit is an error, and a message before it is not",
+         context do
+      {conn, server} = open_with_limit(context, 3_600_000)
+      assert {:ok, conn, []} = push(conn, [{:settings, []}])
+      assert sent(server, 1) == [:settings_ack]
+
+      # The clock is 1 ms before the limit at most: the limit is in the
+      # future for a time that is longer than the test.
+      future = %{conn | settings_deadline: now() + 3_600_000}
+      assert {:ok, _conn, []} = push(future, [{:ping, false, "12345678"}])
+      assert sent(server, 1) == [{:ping, true, "12345678"}]
+
+      # The clock is at the limit, or after it.
+      late = %{conn | settings_deadline: now()}
+      {_conn, []} = connection_error(late, server, [{:window_update, 0, 1}], :settings_timeout)
+    end
+
+    test "a message in the millisecond of the limit is an error", context do
+      # The clock of the check is the time of the limit when the clock
+      # after the message is that time. This is so in most attempts: one
+      # such attempt is sufficient.
+      exact? =
+        Enum.any?(1..1_000, fn _attempt ->
+          {conn, server} = open_with_limit(context, 3_600_000)
+          conn = %{conn | settings_deadline: now()}
+          result = push(conn, [{:settings, []}])
+          assert {:error, conn, {:http2, {:settings_timeout, _text}}, []} = result
+          assert [:settings_ack, {:goaway, 0, :settings_timeout, _text}] = sent(server, 2)
+          now() == conn.settings_deadline
+        end)
+
+      assert exact?
+    end
+
+    test "the limit `:infinity` gives no time limit", context do
+      {conn, server} = open_with_limit(context, :infinity)
+      assert conn.settings_deadline == nil
+      assert {:ok, conn, []} = push(conn, [{:settings, []}])
+      assert sent(server, 1) == [:settings_ack]
+      {conn, ref, 1, _fields} = get(conn, server)
+      assert {:ok, conn, events} = push(conn, [ok(1, [], true)])
+      assert List.last(events) == {:done, ref}
+      assert conn.settings_deadline == nil
+      assert HTTP2.open?(conn)
+    end
+
+    test "each message after the limit is examined, also one with a part of a frame", context do
+      {conn, server} = open_with_limit(context, 3_600_000)
+      assert {:ok, conn, []} = push(conn, [{:settings, []}])
+      assert sent(server, 1) == [:settings_ack]
+      <<part::binary-size(5), _rest::binary>> = wire([{:ping, false, "12345678"}])
+      late = %{conn | settings_deadline: now()}
+      {_conn, []} = connection_error(late, server, [part], :settings_timeout)
+    end
+
+    test "the limit continues after a GOAWAY frame of the server", context do
+      {conn, server} = open_with_limit(context, 3_600_000)
+      {conn, _ref, 1, _fields} = get(conn, server)
+      assert {:ok, conn, []} = push(conn, [{:settings, []}, {:goaway, 1, :no_error, ""}])
+      assert sent(server, 1) == [:settings_ack]
+      late = %{conn | settings_deadline: now()}
+      {_conn, [_status, _headers]} = connection_error(late, server, [ok(1)], :settings_timeout)
+    end
+
+    test "a different connection error of the message comes first", context do
+      {conn, server} = open_with_limit(context, 0)
+      frames = [{:settings, []}, {:data, 1, "x", false, nil}]
+      assert {:error, conn, {:http2, {:protocol_error, _text}}, []} = push(conn, frames)
+      assert [:settings_ack, {:goaway, 0, :protocol_error, _text}] = sent(server, 2)
+      assert conn.state == :closed
     end
   end
 

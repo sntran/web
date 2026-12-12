@@ -35,6 +35,25 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   # state is `:handshaking`, and the client uses the default settings of
   # the server, with 100 concurrent streams.
   #
+  # ## The acknowledgement of SETTINGS (section 6.5.3)
+  #
+  # The server acknowledges the SETTINGS frame of the client.
+  # `settings_deadline` is the time limit for the acknowledgement: a
+  # monotonic time in milliseconds. The limit has the length of the connect
+  # time limit of the connection: the option `:timeout` of
+  # `:transport_opts`, or else the setting `connect_timeout`. It starts
+  # when the client sent its SETTINGS frame: the time of the connect and of
+  # the TLS handshake is not a part of it. The value `:infinity` gives no
+  # limit.
+  #
+  # The connection has no timer. `stream/2` examines the limit after the
+  # frames of each message of the socket. When the acknowledgement did not
+  # come and the limit is not in the future, the result is a connection
+  # error of type SETTINGS_TIMEOUT. An acknowledgement in the message comes
+  # first. After the acknowledgement, the limit is `nil`, and `stream/2`
+  # reads no clock. A server that sends nothing gives no message: the time
+  # limits of the request handle that case. See `tla/Http2Settings.tla`.
+  #
   # ## The streams (section 5.1)
   #
   # A request opens a stream with the next odd identifier. `streams` has
@@ -181,6 +200,10 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
             # flag, and the bytes of the block.
             block: nil,
             pings: :queue.new(),
+            # The time limit for the acknowledgement of the SETTINGS frame
+            # of the client, or `nil` after the acknowledgement and for no
+            # limit.
+            settings_deadline: nil,
             private: %{}
 
   @type t :: %__MODULE__{}
@@ -233,6 +256,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
          scheme: Atom.to_string(scheme),
          authority: HTTP1.host(scheme, hostname, port),
          mode: mode,
+         settings_deadline: settings_deadline(options),
          encoder: HPACK.encoder(),
          decoder: HPACK.decoder()
        }}
@@ -240,6 +264,21 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
       {:error, reason} ->
         Transport.close(socket)
         {:error, reason}
+    end
+  end
+
+  # Section 6.5.3: the time limit for the acknowledgement of the SETTINGS
+  # frame starts now, after the frame went to the socket. Its length is
+  # the connect time limit: see `Web.Socket.Transport.connect/3`.
+  defp settings_deadline(options) do
+    timeout =
+      options
+      |> Keyword.get(:transport_opts, [])
+      |> Keyword.get_lazy(:timeout, &Web.Application.connect_timeout/0)
+
+    case timeout do
+      :infinity -> nil
+      timeout -> System.monotonic_time(:millisecond) + timeout
     end
   end
 
@@ -653,6 +692,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
       end
 
     {conn, events} = frames(conn, data, [])
+    :ok = check_settings_deadline(conn, events)
     finish(conn, :lists.reverse(events))
   catch
     {__MODULE__, conn, reason, events} -> {:error, conn, reason, :lists.reverse(events)}
@@ -671,6 +711,21 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
       do: {:error, shut(conn), reason, []}
 
   def stream(%__MODULE__{}, _message), do: :unknown
+
+  # Section 6.5.3: a connection error when the server did not acknowledge
+  # the SETTINGS frame of the client in its time limit. The check is after
+  # the frames of a message: an acknowledgement in the message removes the
+  # limit first.
+  defp check_settings_deadline(%{settings_deadline: nil}, _events), do: :ok
+
+  defp check_settings_deadline(conn, events) do
+    if System.monotonic_time(:millisecond) < conn.settings_deadline do
+      :ok
+    else
+      text = "the server did not acknowledge the SETTINGS frame in its time limit"
+      connection_error(conn, :settings_timeout, text, events)
+    end
+  end
 
   # After the frames of a message: the frames of the client go in one
   # write, and the socket gives its next message.
@@ -842,8 +897,10 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   end
 
   # The settings of the client have no value that the acknowledgement
-  # changes: the client uses them from the start.
-  defp handle(:settings_ack, conn, events), do: {conn, events}
+  # changes: the client uses them from the start. The acknowledgement
+  # removes its time limit (section 6.5.3).
+  defp handle(:settings_ack, %{settings_deadline: nil} = conn, events), do: {conn, events}
+  defp handle(:settings_ack, conn, events), do: {%{conn | settings_deadline: nil}, events}
 
   # PUSH_PROMISE (section 8.4): the client told the server that it does
   # not permit push.

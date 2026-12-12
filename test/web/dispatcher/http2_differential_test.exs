@@ -57,9 +57,16 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
   # The two modules have functions with the same names and the same
   # arguments. The clients are in the passive mode: the test gives each
   # message of the socket to `stream/2`.
+  #
+  # A known difference: Mint has no time limit for the acknowledgement of
+  # its SETTINGS frame (section 6.5.3). The connection of the library has
+  # no limit here: a script does not depend on the clock. A test of the
+  # known difference sets `:settings_timeout`.
   defp connect(HTTP2, port) do
     {:ok, socket, _times} = Transport.connect({127, 0, 0, 1}, port)
-    {:ok, conn} = HTTP2.initiate(:http, socket, "localhost", port, mode: :passive)
+    timeout = Process.get(:settings_timeout, :infinity)
+    options = [mode: :passive, transport_opts: [timeout: timeout]]
+    {:ok, conn} = HTTP2.initiate(:http, socket, "localhost", port, options)
     conn
   end
 
@@ -1560,6 +1567,28 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
 
         assert {{:ok, []}, %{read: true}, [:settings_ack]} = reference
       end
+    end
+
+    test "the acknowledgement of SETTINGS has a time limit (section 6.5.3)", context do
+      # With the limit 0, each message of the server comes after the limit.
+      Process.put(:settings_timeout, 0)
+      script = [@start, {:request, "GET", "/", [], nil}]
+
+      # The message has no acknowledgement: the library closes the
+      # connection, and Mint does not.
+      [library, library_request] = run(HTTP2, script, context)
+      [reference, reference_request] = run(Mint.HTTP2, script, context)
+
+      assert {{:error, {:http2, :settings_timeout}, []}, %{read: false},
+              [:settings_ack, {:goaway, :settings_timeout}]} = library
+
+      assert {{:error, {:http2, :closed}}, _view, []} = library_request
+      assert {{:ok, []}, %{read: true}, [:settings_ack]} = reference
+      assert {:ok, %{requests: 1}, [{:headers, 1, _fields, true}]} = reference_request
+
+      # The message has the acknowledgement: the results are equal.
+      script = [{:frames, [{:settings, []}, :settings_ack], 0}, {:request, "GET", "/", [], nil}]
+      assert [{{:ok, []}, _view, [:settings_ack]}, _request] = compare(script, context)
     end
 
     test "a SETTINGS frame with two wrong values gives the error of the window first (section 6.5.2)",

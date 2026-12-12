@@ -545,6 +545,12 @@ All notable changes to this project are documented in this file.
   `Web.connect/2` with `alpn: ["h2"]`. A connection with only HTTP/1.1
   (`http_protocols: [:http1]`) offers each default suite. An option
   `:ciphers` of the setting `tls_options` stays as it is.
+- The close of a TLS connection sends the close alert and then closes: it
+  does not wait for the close alert of the peer. `:ssl.close/1` only waits
+  5 seconds for a peer that does not answer the close. For example, the
+  HTTP/2 server of Node.js does not answer after its GOAWAY frame: the end
+  of that response body came 5 seconds late on a connection of the pool.
+  This is for `Web.fetch/2` and for a socket of `Web.connect/2`.
 - **Breaking:** the field `cause` of the `Web.TypeError` of a
   `Web.fetch/2` that fails on the network has a new form. An error of the
   socket is the reason of Erlang/OTP, as `Web.connect/2` gives it: for

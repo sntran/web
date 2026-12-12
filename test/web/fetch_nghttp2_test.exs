@@ -351,6 +351,18 @@ defmodule Web.FetchNghttp2Test do
         assert cause == {:http2, {:server_closed_request, :internal_error}}
       end
 
+      # The body of `/session` and of `/goaway` is the number of the
+      # connection at the server. After its GOAWAY frame, the server does not
+      # answer the close of a TLS connection. The end of the response must
+      # not wait for that answer: `:ssl.close/1` only waits 5,000 ms.
+      test "uses a new connection after a GOAWAY frame of the server", %{base: base} do
+        session = text(get(base <> "/session"))
+        {time, body} = :timer.tc(fn -> text(get(base <> "/goaway")) end, :millisecond)
+        assert body == session
+        assert time < 2_500
+        refute text(get(base <> "/session")) == session
+      end
+
       # The checks below are for a connection that the requests share.
       if mode.protocols == [:http2] do
         # The server answers the requests of a group only when it has as many
@@ -392,14 +404,6 @@ defmodule Web.FetchNghttp2Test do
           # connection that stays open.
           assert json(get(base <> "/closed?name=#{name}")) == %{"code" => 8, "open" => true}
           assert text(get(base <> "/session")) == session
-        end
-
-        # The body of `/session` and of `/goaway` is the number of the
-        # connection at the server.
-        test "uses a new connection after a GOAWAY frame of the server", %{base: base} do
-          session = text(get(base <> "/session"))
-          assert text(get(base <> "/goaway")) == session
-          refute text(get(base <> "/session")) == session
         end
       end
     end

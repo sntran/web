@@ -1022,4 +1022,116 @@ defmodule Web.Socket.TransportTest do
       assert :ok = Transport.close(socket)
     end
   end
+
+  # A relay between the client and a TLS server: it moves the bytes of the
+  # two directions. After the message `:hold`, it keeps the bytes of the
+  # client, and it keeps its side of the connection open when the client
+  # closes. Thus the client has a peer that does not answer a close. The
+  # relay gives the bytes that it kept to the test when the client sends
+  # the end of its data.
+  defp relay(server_port) do
+    test = self()
+    options = [:binary, active: false, reuseaddr: true, exit_on_close: false]
+    {:ok, listener} = :gen_tcp.listen(0, [{:ip, {127, 0, 0, 1}} | options])
+    {:ok, port} = :inet.port(listener)
+
+    pid =
+      spawn_link(fn ->
+        {:ok, client} = :gen_tcp.accept(listener)
+        {:ok, server} = :gen_tcp.connect({127, 0, 0, 1}, server_port, [:binary, active: true])
+        :ok = :inet.setopts(client, active: true)
+        relay(test, client, server, nil)
+      end)
+
+    on_exit(fn -> send(pid, :stop) end)
+    {port, pid}
+  end
+
+  defp relay(test, client, server, kept) do
+    receive do
+      :hold ->
+        send(test, :held)
+        relay(test, client, server, [])
+
+      {:tcp, ^client, data} when kept == nil ->
+        :ok = :gen_tcp.send(server, data)
+        relay(test, client, server, kept)
+
+      {:tcp, ^client, data} ->
+        relay(test, client, server, [kept, data])
+
+      {:tcp, ^server, data} ->
+        :ok = :gen_tcp.send(client, data)
+        relay(test, client, server, kept)
+
+      {:tcp_closed, ^client} ->
+        send(test, {:end_of_client, IO.iodata_to_binary(kept)})
+        relay(test, client, server, kept)
+
+      :stop ->
+        :ok
+    end
+  end
+
+  describe "close/1 of a TLS socket" do
+    # The records of TLS that the client sends for its close. With TLS 1.2,
+    # the type of a record is not encrypted: 21 is an alert. With TLS 1.3,
+    # an alert is in a record of the type 23 with 19 bytes: 2 bytes of the
+    # alert, 1 byte of its type, and 16 bytes of the tag.
+    for {version, type, size} <- [{:"tlsv1.2", 21, nil}, {:"tlsv1.3", 23, 19}] do
+      test "sends the close alert and does not wait for the peer, #{version}", context do
+        server_port = tls_server(context.certificate, versions: [unquote(version)])
+        {port, relay} = relay(server_port)
+
+        options = [
+          tls: true,
+          tls_options: [versions: [unquote(version)]] ++ context.trust
+        ]
+
+        {:ok, socket, _times} = Transport.connect("localhost", port, options)
+        # The server has each byte of the handshake of the client.
+        assert_receive {:server_name, "localhost", _server}, 2_000
+        send(relay, :hold)
+        assert_receive :held, 1_000
+
+        {time, result} = :timer.tc(fn -> Transport.close(socket) end, :millisecond)
+        assert result == :ok
+        # `:ssl.close/1` only waits 5,000 ms for this peer.
+        assert time < 2_500
+
+        assert_receive {:end_of_client, bytes}, 1_000
+        assert <<unquote(type), _version::16, length::16, alert::binary>> = bytes
+        assert byte_size(alert) == length
+        assert unquote(size) in [nil, length]
+
+        # A second close has no effect.
+        assert :ok = Transport.close(socket)
+      end
+    end
+
+    test "sends the data before the close alert", context do
+      server_port = tls_server(context.certificate)
+      options = [tls: true, tls_options: context.trust]
+      {:ok, socket, _times} = Transport.connect("localhost", server_port, options)
+      assert_receive {:server_name, "localhost", server}, 2_000
+
+      data = :binary.copy(<<7>>, 4 * 1_048_576)
+      assert :ok = Transport.send(socket, data)
+      assert :ok = Transport.close(socket)
+
+      assert :ssl.recv(server, byte_size(data), 5_000) == {:ok, data}
+      assert :ssl.recv(server, 0, 5_000) == {:error, :closed}
+    end
+
+    test "closes a socket that the peer closed", context do
+      server_port = tls_server(context.certificate)
+      options = [tls: true, tls_options: context.trust]
+      {:ok, socket, _times} = Transport.connect("localhost", server_port, options)
+      assert_receive {:server_name, "localhost", server}, 2_000
+
+      :ok = :ssl.close(server)
+      assert Transport.recv(socket, 0, 2_000) == {:error, :closed}
+      assert :ok = Transport.close(socket)
+    end
+  end
 end

@@ -389,9 +389,21 @@ defmodule Web.Socket.Transport do
     end
   end
 
-  @doc "Closes the socket."
+  @doc """
+  Closes the socket.
+
+  A TLS socket sends its close alert and then closes: the function does not
+  wait for the close alert of the peer. `:ssl.close/1` only waits 5 seconds
+  for a peer that does not answer the close, for example an HTTP/2 server
+  after its GOAWAY frame. `:ssl.shutdown/2` of the two directions sends the
+  alert, and `:ssl.close/1` after it does not wait.
+  """
   @spec close(socket()) :: :ok | {:error, term()}
-  def close(socket) when is_tls(socket), do: :ssl.close(socket)
+  def close(socket) when is_tls(socket) do
+    _closed = :ssl.shutdown(socket, :read_write)
+    :ssl.close(socket)
+  end
+
   def close(socket), do: :gen_tcp.close(socket)
 
   @doc "The local address and port of the socket."

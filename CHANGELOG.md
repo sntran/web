@@ -268,13 +268,18 @@ All notable changes to this project are documented in this file.
   Req and Finch are dependencies only in the environment `:dev`.
 - `bench/operation_cost.exs`, which measures the cost of one element or one
   operation of a stream, of `text/1` of a body in memory, and of a promise.
-- The HTTP client of `Web.fetch/2` is in the library, on the connection
-  functions of Mint. Finch is not a dependency now. Each origin has a pool
-  of 25 connections. The process of the request owns the socket while the
-  response comes, thus no other process is between the network and the
-  response. A small request takes approximately 10 µs less than with
-  Finch. A stream read of a large body has approximately the same speed and
-  memory, see `BENCHMARKS.md`.
+- The HTTP client of `Web.fetch/2` is in the library, with its own
+  connections of HTTP/1.1 and HTTP/2. Finch and Mint are not runtime
+  dependencies now: the package has `castore` and `idna` only. Each origin
+  has a pool of 25 connections. The process of the request owns the socket
+  while the response comes, thus no other process is between the network
+  and the response. A small request takes approximately 10 µs less than
+  with Finch. A stream read of a large body has approximately the same
+  speed and memory, see `BENCHMARKS.md`.
+- `tla/Http2Flow.tla`: the flow control of an HTTP/2 connection, with 9
+  `Bug` values and a conformance test on the connection of the library. No
+  DATA frame of the client is above a window, no window is above 2^31-1,
+  and each byte that the client took goes back to the server as window.
 - With `config :web, http_protocols: [:http2]`, the requests of an origin
   share one connection, and one process of the origin owns it. A request
   body goes in the window of HTTP/2: a part that is larger waits until the
@@ -530,16 +535,43 @@ All notable changes to this project are documented in this file.
   of TLS 1.3 and TLS 1.2 that Erlang/OTP has, also suites with a CBC
   cipher. For a server that has only such a suite, give the option
   `:ciphers` in `config :web, tls_options: [...]`.
-- The HTTP client of `Web.fetch/2` has its own HTTP/1.1 connection (RFC
-  9112): a request encoder and a response parser. Mint stays for HTTP/2.
-  The library also opens the socket itself, with the TCP and TLS client
-  of the next entry, and selects the protocol with ALPN. The speed of a
-  small `fetch` does not change. A caller sees the same errors, with these changes: the field `module` of a
-  `Mint.HTTPError` of HTTP/1.1 is an internal module of the library; a head
-  of a response above 256 KiB gives `{:response_line_too_long, 262144}` or
-  `{:max_header_list_size_exceeded, 262144}`; and two `content-length`
-  values that are not the same give `{:invalid_content_length_header,
-  value}` (the same values are one value, as RFC 9112 permits).
+- **Breaking:** the field `cause` of the `Web.TypeError` of a
+  `Web.fetch/2` that fails on the network has a new form. An error of the
+  socket is the reason of Erlang/OTP, as `Web.connect/2` gives it: for
+  example `:econnrefused`, `:nxdomain`, `:timeout`, `:closed`, or
+  `{:tls_alert, {alert, text}}`. Before, it was
+  `%Mint.TransportError{reason: reason}`. An error of the HTTP protocol is
+  `{:http1, reason}` or `{:http2, reason}`. Before, it was
+  `%Mint.HTTPError{reason: reason}`. The cause is not an exception now:
+  `Exception.message/1` does not apply to it.
+- The HTTP client of `Web.fetch/2` has its own connection of HTTP/1.1 (RFC
+  9112: a request encoder and a response parser) and of HTTP/2 (RFC 9113:
+  a frame codec and a connection, with the header compression of RFC
+  7541). The library also opens the socket itself, with the TCP and TLS
+  client of the next entry, and selects the protocol with ALPN. The speed
+  of a small `fetch` with HTTP/1.1 does not change. With HTTP/2, a small
+  `fetch` takes approximately 215 µs (before: approximately 260 µs). With
+  HTTP/1.1, a head of a response above 256 KiB gives the cause
+  `{:http1, {:response_line_too_long, 262144}}` or
+  `{:http1, {:max_header_list_size_exceeded, 262144}}`, and two
+  `content-length` values that are not the same give
+  `{:http1, {:invalid_content_length_header, value}}` (the same values are
+  one value, as RFC 9112 permits).
+- An HTTP/2 connection of `Web.fetch/2` follows RFC 9113 in these parts:
+  - Each connection tells the server that it permits no server push
+    (SETTINGS_ENABLE_PUSH 0). Before, only the shared connection of
+    `http_protocols: [:http2]` did.
+  - The header fields `authorization`, `proxy-authorization`, and `cookie`
+    go in the "never indexed" form of HPACK (RFC 7541, section 7.1.3).
+  - The connection-specific header fields of a request (`connection`,
+    `keep-alive`, `proxy-connection`, `transfer-encoding`, `upgrade`, and
+    `te` with a value that is not `trailers`) do not go, and `host` becomes
+    the pseudo-header field `:authority`.
+  - A response whose field name is not a token is an error of its request.
+  - A RST_STREAM frame with the code NO_ERROR after the response head is
+    the end of the response, as in a browser. Servers on nghttp2 can send
+    it and no END_STREAM flag. A body that is shorter than its
+    `content-length` stays an error.
 - `Web.connect/2`, `fetch` of a `tcp:` URL, and `fetch` of an `http:` or
   `https:` URL open their connections with one internal TCP and TLS
   client. It is the client of `Web.connect/2`: the HTTP client is an HTTP
@@ -586,7 +618,7 @@ All notable changes to this project are documented in this file.
   `:gen_tcp` does, thus the entry has the time of the look-up. The errors
   are the same as before. With the transport options `:ip`, `:ifaddr`,
   `:tcp_module`, or `:inet_backend`, or with a different TCP module or
-  backend of `:kernel`, Mint looks up the addresses, as before. The
+  backend of `:kernel`, `:gen_tcp` looks up the addresses. The
   connect timeout is for the look-up and the connect together: the TLS
   handshake gets the time that is left, not a full timeout.
 - A fetch starts no process for its entry, and the end of a body waits
@@ -1182,7 +1214,8 @@ All notable changes to this project are documented in this file.
   entries are in the sequence of their start times.
 - The packages `mint` (1.11.0), `hpax` (1.1.0), and `idna` (8.0.0) are
   updated, because `mix hex.audit` reported security advisories for the
-  versions before. `idna` 8.0.0 has the tables of Unicode 18.0.
+  versions before. `idna` 8.0.0 has the tables of Unicode 18.0. Only the
+  tests and the benchmarks use `mint` and `hpax` now.
 - The fixtures of the Web Platform Tests are pinned to a newer commit, which
   agrees with Unicode 18.0.
 - **Breaking:** `Web.URL` accepts each host that is all ASCII and has no
@@ -1638,6 +1671,12 @@ All notable changes to this project are documented in this file.
   and response splitting (RFC 9112, section 11): `transfer-encoding` with
   `content-length`, `content-length` values that are not the same, a bare
   CR, a NUL, and a chunk line that is not valid.
+- The HTTP/2 connection has a limit for each part that a server controls:
+  a header block of 256 KiB in CONTINUATION frames, a decoded header list
+  of 256 KiB (a small block of index references cannot fill the memory), a
+  dynamic table of 4,096 bytes, an integer of HPACK of 5 bytes after its
+  prefix, and a frame of 16,384 bytes. The answers to a flood of SETTINGS
+  or PING frames go in one write for each message of the socket.
 - **Breaking:** a TLS socket from `Web.connect/2` or
   `Web.Socket.start_tls/1` verifies the certificate of the server and its
   host name. Before, the default was `verify: :verify_none`: the socket
@@ -1649,6 +1688,11 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A request on a shared HTTP/2 connection (`http_protocols: [:http2]`)
+  that the connection refuses, for example for a header list above the
+  limit of the server, rejects with its cause, and the connection stays
+  open. Before, the process of the connection stopped, and each request on
+  it failed.
 - A name with only IPv6 addresses connects, in `Web.connect/2` and in
   `fetch`. Before, the connect gave `:nxdomain`. A name with an IPv4
   address that refuses the connection gets a connect to its IPv6

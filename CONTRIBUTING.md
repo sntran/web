@@ -79,8 +79,8 @@ does not specify.
 ## Dependencies
 
 - Do not add a runtime dependency for a feature that the library can have
-  on Erlang/OTP or on a small protocol library. For example, the HTTP client
-  of `Web.fetch/2` is in the library, on the connection functions of Mint.
+  on Erlang/OTP. For example, the HTTP client of `Web.fetch/2` is in the
+  library, with its own connections of HTTP/1.1 and HTTP/2.
 - A library that only a benchmark or a test uses is a dependency of the
   environment `:dev` or `:test` only.
 

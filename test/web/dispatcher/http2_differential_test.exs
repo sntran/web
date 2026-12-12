@@ -713,10 +713,11 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
          {constant(:data), pick(), binary(max_length: 12), boolean(),
           one_of([constant(nil), integer(0..3)])}
        )},
+      # The code NO_ERROR is a known difference from Mint: see its tests.
       {4,
        tuple(
          {constant(:rst_stream), pick(),
-          member_of([:no_error, :cancel, :refused_stream, {:custom_error, 99}])}
+          member_of([:cancel, :refused_stream, {:custom_error, 99}])}
        )},
       {5, tuple({constant(:window_update), pick(), member_of([1, 1_000])})},
       {2, tuple({constant(:window_overflow), pick()})},
@@ -1060,6 +1061,23 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
                script |> compare(context) |> List.last()
     end
 
+    test "give the same error for a RST_STREAM frame with NO_ERROR before the end of a response",
+         context do
+      for frames <- [
+            [{:rst_stream, 1, :no_error}],
+            [{:headers, 1, [{":status", "103"}], false}, {:rst_stream, 1, :no_error}],
+            [
+              {:headers, 1, [{":status", "200"}, {"content-length", "4"}], false},
+              {:data, 1, "abc", false, nil},
+              {:rst_stream, 1, :no_error}
+            ]
+          ] do
+        script = [@start, {:request, "GET", "/", [], nil}, {:frames, frames, 0}]
+        assert {{:ok, events}, %{requests: 0}, []} = script |> compare(context) |> List.last()
+        assert List.last(events) == {:error, 1, {:http2, {:server_closed_request, :no_error}}}
+      end
+    end
+
     test "give the same events for the responses with no body", context do
       script = [
         @start,
@@ -1393,6 +1411,26 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
       assert {{:ok, []}, %{requests: 1}, [:settings_ack]} = library
 
       assert {{:ok, [{:error, 1, {:http2, :flow_control_error}}]}, %{requests: 0}, _frames} =
+               reference
+    end
+
+    test "a RST_STREAM frame with NO_ERROR after the response head ends the response (section 8.1)",
+         context do
+      frames = [
+        {:headers, 1, [{":status", "200"}, {"content-length", "3"}], false},
+        {:data, 1, "abc", false, nil},
+        {:rst_stream, 1, :no_error}
+      ]
+
+      script = [@start, {:request, "POST", "/", [], :stream}, {:frames, frames, 0}]
+      {library, reference} = last_of(script, context)
+
+      assert {{:ok, [_status, _headers, {:data, 1, "abc"}, {:done, 1}]}, %{requests: 0}, []} =
+               library
+
+      error = {:error, 1, {:http2, {:server_closed_request, :no_error}}}
+
+      assert {{:ok, [_status, _headers, {:data, 1, "abc"}, ^error]}, %{requests: 0}, []} =
                reference
     end
 

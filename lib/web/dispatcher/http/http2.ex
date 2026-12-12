@@ -88,6 +88,10 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   # `Web.Dispatcher.HTTP.Conn.error/2`. An error of the socket is the
   # reason of `Web.Socket.Transport`.
   #
+  # A RST_STREAM frame of the server is the error `{:server_closed_request,
+  # code}` of its request. The code NO_ERROR after the response head is
+  # not an error: it is the end of the response (section 8.1).
+  #
   # After a GOAWAY frame of the server (section 6.8), the state is
   # `{:goaway, code, debug}`: the connection takes no new request, and the
   # requests that the server did not process get the error `:unprocessed`.
@@ -116,6 +120,9 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   # The largest frame that the client takes: the default of
   # SETTINGS_MAX_FRAME_SIZE.
   @max_frame_size 16_384
+
+  # The type of a CONTINUATION frame (section 6.10).
+  @continuation 0x9
 
   # Section 8.2.2: a message of HTTP/2 does not have these fields.
   @connection_specific ~w(connection keep-alive proxy-connection te transfer-encoding upgrade)
@@ -688,10 +695,25 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
         {conn, events} = frame(conn, {:malformed, id, code, text}, events)
         frames(conn, rest, events)
 
+      # After a header block that is not complete, the type and the stream
+      # of a frame give the error: a different error of the same frame
+      # does not come first.
       {:error, {:connection, code, text}} ->
-        connection_error(conn, code, text, events)
+        if continuation?(conn.block, data),
+          do: connection_error(conn, code, text, events),
+          else: block_error(conn, events)
     end
   end
+
+  # Tells if a frame can come now: no header block continues, or the frame
+  # is a CONTINUATION frame of the stream of the block.
+  defp continuation?(nil, _data), do: true
+
+  defp continuation?(
+         {id, _end, _block},
+         <<_length::24, type, _flags, _::1, other::31, _::binary>>
+       ),
+       do: type == @continuation and other == id
 
   # The usual case: a frame on an open connection, and no header block
   # that continues.
@@ -716,7 +738,9 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   defp frame(%{block: {id, _end, _block}} = conn, {:continuation, id, _f, _e} = frame, events),
     do: handle(frame, conn, events)
 
-  defp frame(conn, _frame, events) do
+  defp frame(conn, _frame, events), do: block_error(conn, events)
+
+  defp block_error(conn, events) do
     text = "a header block continues, and the next frame is not its CONTINUATION frame"
     connection_error(conn, :protocol_error, text, events)
   end
@@ -773,15 +797,12 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   # PRIORITY (section 6.3): the frame has no effect, on each stream.
   defp handle({:priority, _id, _priority}, conn, events), do: {conn, events}
 
-  # RST_STREAM (section 6.4).
+  # RST_STREAM (section 6.4). The client sends no RST_STREAM frame as an
+  # answer.
   defp handle({:rst_stream, id, code}, conn, events) do
     case conn.streams do
-      %{^id => stream} ->
-        {remove(conn, id, stream.ref),
-         [{:error, stream.ref, error({:server_closed_request, code})} | events]}
-
-      _closed ->
-        {not_idle(conn, id, events), events}
+      %{^id => stream} -> {remove(conn, id, stream.ref), [reset_event(stream, code) | events]}
+      _closed -> {not_idle(conn, id, events), events}
     end
   end
 
@@ -873,6 +894,19 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
       _closed -> {conn, events}
     end
   end
+
+  # Section 8.1: a server can stop a request with the code NO_ERROR after
+  # its response. A server can send this frame, and no END_STREAM flag
+  # before it: nghttp2 does not send its last DATA frame, which is empty,
+  # while a window is 0. Thus NO_ERROR after the response head is the end
+  # of the response, as in a browser. A body that is shorter than its
+  # `content-length` stays an error.
+  defp reset_event(%{phase: :body, length: length, received: received, ref: ref}, :no_error)
+       when length == nil or length == received,
+       do: {:done, ref}
+
+  defp reset_event(%{ref: ref}, code),
+    do: {:error, ref, error({:server_closed_request, code})}
 
   # ---------------------------------------------------------------------------
   # The settings of the server

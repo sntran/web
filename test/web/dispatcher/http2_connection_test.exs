@@ -1205,7 +1205,16 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
           {"a SETTINGS frame", {:settings, []}},
           {"a frame of a type that the client does not know", {:unknown, 0xFA, 0, 1, ""}},
           {"a CONTINUATION frame of a different stream", {:continuation, 3, "", true}},
-          {"a PRIORITY frame of a wrong size", <<0, 0, 4, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0>>}
+          {"a PRIORITY frame of a wrong size", <<0, 0, 4, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0>>},
+          # The type of the frame gives the error: a different error of the
+          # same frame does not come first.
+          {"a SETTINGS frame with a value that is not valid",
+           <<6::24, 4, 0, 0::32, 4::16, 0x80000000::32>>},
+          {"a WINDOW_UPDATE frame of the connection with the increment 0",
+           <<4::24, 8, 0, 0::32, 0::32>>},
+          {"a DATA frame above the size limit", <<16_385::24, 0, 0, 1::32>>},
+          {"a CONTINUATION frame of a different stream above the size limit",
+           <<16_385::24, 9, 0, 3::32>>}
         ] do
       test "#{name} in a header block is a connection error", context do
         {conn, server} = ready(context)
@@ -1214,6 +1223,14 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
         frames = [{:headers, 1, "", false, false, nil, nil}, unquote(Macro.escape(frame))]
         {_conn, []} = connection_error(conn, server, frames, :protocol_error)
       end
+    end
+
+    test "a CONTINUATION frame of the block above the size limit is a connection error",
+         context do
+      {conn, server} = ready(context)
+      {conn, _ref, 1, _fields} = get(conn, server)
+      frames = [{:headers, 1, "", false, false, nil, nil}, <<16_385::24, 9, 0, 1::32>>]
+      {_conn, []} = connection_error(conn, server, frames, :frame_size_error)
     end
 
     test "a CONTINUATION frame with no header block is a connection error", context do
@@ -1324,6 +1341,87 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
       assert conn.refs == %{}
       # The client sends no RST_STREAM frame for a stream that the server
       # reset.
+      sent_nothing(conn, server)
+    end
+
+    # Section 8.1. nghttp2 sends RST_STREAM with NO_ERROR, and no END_STREAM
+    # flag before it, when a window of the client is 0 at the end of the
+    # response.
+    test "of the server with NO_ERROR after the response head ends the response", context do
+      {conn, server} = ready(context)
+
+      # A body with no `content-length`.
+      {conn, ref, 1, _fields} = get(conn, server)
+      frames = [ok(1), {:data, 1, "abc", false, nil}, {:rst_stream, 1, :no_error}]
+      assert {:ok, conn, events} = push(conn, frames)
+
+      assert events == [
+               {:status, ref, 200},
+               {:headers, ref, []},
+               {:data, ref, "abc"},
+               {:done, ref}
+             ]
+
+      # A body that has the size of its `content-length`, and a later
+      # message of the socket.
+      {conn, ref, 3, _fields} = get(conn, server)
+      frames = [ok(3, [{"content-length", "3"}]), {:data, 3, "abc", false, nil}]
+      assert {:ok, conn, [_status, _headers, {:data, ^ref, "abc"}]} = push(conn, frames)
+      assert {:ok, conn, [{:done, ^ref}]} = push(conn, [{:rst_stream, 3, :no_error}])
+
+      # A response with no body.
+      {conn, ref, 5, _fields} = get(conn, server)
+      frames = [ok(5), {:rst_stream, 5, :no_error}]
+      assert {:ok, conn, [_status, _headers, {:done, ^ref}]} = push(conn, frames)
+
+      # While the request body goes: the server stops it (section 8.1).
+      assert {:ok, conn, ref} = HTTP2.request(conn, "POST", "/", [], :stream)
+      assert [{:headers, 7, _block, false, true, nil, nil}] = sent(server, 1)
+      frames = [ok(7), {:data, 7, "early", false, nil}, {:rst_stream, 7, :no_error}]
+      assert {:ok, conn, events} = push(conn, frames)
+      assert List.last(events) == {:done, ref}
+
+      assert {:error, conn, {:http2, :unknown_request_to_stream}} =
+               HTTP2.stream_request_body(conn, ref, "late")
+
+      assert HTTP2.open_request_count(conn) == 0
+      assert conn.refs == %{}
+      # The client sends no RST_STREAM frame as an answer.
+      sent_nothing(conn, server)
+    end
+
+    test "of the server with NO_ERROR is an error when the response is not complete", context do
+      {conn, server} = ready(context)
+      error = {:http2, {:server_closed_request, :no_error}}
+
+      # No response head.
+      {conn, ref, 1, _fields} = get(conn, server)
+      assert {:ok, conn, [{:error, ^ref, ^error}]} = push(conn, [{:rst_stream, 1, :no_error}])
+
+      # Only an interim response.
+      {conn, ref, 3, _fields} = get(conn, server)
+      frames = [head(3, [{":status", "103"}]), {:rst_stream, 3, :no_error}]
+      assert {:ok, conn, [_status, _headers, {:error, ^ref, ^error}]} = push(conn, frames)
+
+      # A body that is shorter than its `content-length`.
+      {conn, ref, 5, _fields} = get(conn, server)
+
+      frames = [
+        ok(5, [{"content-length", "4"}]),
+        {:data, 5, "abc", false, nil},
+        {:rst_stream, 5, :no_error}
+      ]
+
+      assert {:ok, conn, events} = push(conn, frames)
+      assert List.last(events) == {:error, ref, error}
+
+      # A different code after the response head.
+      {conn, ref, 7, _fields} = get(conn, server)
+      frames = [ok(7), {:data, 7, "abc", false, nil}, {:rst_stream, 7, :cancel}]
+      assert {:ok, conn, events} = push(conn, frames)
+      assert List.last(events) == {:error, ref, {:http2, {:server_closed_request, :cancel}}}
+
+      assert HTTP2.open_request_count(conn) == 0
       sent_nothing(conn, server)
     end
 

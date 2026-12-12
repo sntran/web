@@ -5,9 +5,9 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Response do
   # pieces of any size, and each split of the same bytes gives the same
   # events and the same error.
   #
-  # The events are the events of `Mint.HTTP1`: `{:status, ref, status}`,
-  # `{:headers, ref, headers}` (the names in lower case), `{:data, ref,
-  # data}`, and `{:done, ref}`. An interim response (a status from 100 to
+  # The events are `{:status, ref, status}`, `{:headers, ref, headers}`
+  # (the names in lower case), `{:data, ref, data}`, and `{:done, ref}`,
+  # as for HTTP/2. An interim response (a status from 100 to
   # 199) gives its status and its headers, and then the next response
   # comes. A trailer section is parsed, and it gives no event: the Fetch
   # Standard does not use it.
@@ -25,7 +25,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Response do
   #   * The length of the body has the steps of RFC 9112, section 6.3, in
   #     their sequence. See `body/6`.
   #   * The status line, each chunk line, the header section, and the
-  #     trailer section have a limit of 256 KiB each, as in Mint.
+  #     trailer section have a limit of 256 KiB each.
 
   alias Web.Dispatcher.HTTP.HTTP1
   alias Web.Internal.Ascii
@@ -353,9 +353,8 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Response do
   defp status_byte?(9, char), do: char in ?1..?9
   defp status_byte?(_index, char), do: char in ?0..?9
 
-  # The reason phrase can be empty, also with no SP before it (as Mint
-  # permits). It has HTAB, SP, visible ASCII, and obs-text (RFC 9112,
-  # section 4).
+  # The reason phrase can be empty, also with no SP before it. It has
+  # HTAB, SP, visible ASCII, and obs-text (RFC 9112, section 4).
   defp status_line(<<"HTTP/1.", minor, ?\s, a, b, c, rest::binary>>) do
     if reason?(rest),
       do: {:ok, {1, minor - ?0}, (a - ?0) * 100 + (b - ?0) * 10 + (c - ?0)},

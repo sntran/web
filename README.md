@@ -385,7 +385,7 @@ network:
 | `config :web, receive_timeout: ms`  | 300000 ms | To wait for the response headers, or for the next part of a body. |
 
 A request that fails for one of these limits rejects with `Web.TypeError`,
-and the field `cause` has the timeout. The value `:infinity` removes a
+and the field `cause` is `:timeout`. The value `:infinity` removes a
 limit.
 
 `fetch` uses HTTP/1.1. The setting `:http_protocols` selects the HTTP
@@ -397,21 +397,34 @@ versions. The connection pools read it when the application starts.
 | `config :web, http_protocols: [:http2]`         | HTTP/2 only. The requests of an origin share one connection.      |
 | `config :web, http_protocols: [:http1, :http2]` | The server of a TLS connection selects the version (with ALPN).   |
 
-The HTTP client of `fetch` is in the library. It has its own connection
-for HTTP/1.1 (RFC 9112), and it uses the connection functions of Mint for
-HTTP/2. Its sockets come from the TCP and TLS client of `Web.connect/2`:
-the library has one client for `connect`, for `fetch`, and for a `tcp:`
-URL. A request with no header `User-Agent` gets the value
-`web/<version>`. A TLS connection offers the default cipher suites of
-Erlang/OTP. Each origin (a scheme, a host, and a port) has a pool of 25
-connections. A request waits for a free connection with no time limit, as
-in a browser, and its signal stops the wait. The process of the request
-owns the socket while the response comes, thus no other process is
-between the network and the response. With `[:http2]`, one process of the
-origin owns the shared connection. A request on an idle connection that
-the server closed, and a request that an HTTP/2 server did not process,
-go again on a new connection. A request with a body from a stream does not
-go again.
+The HTTP client of `fetch` is in the library. It has its own connection for
+HTTP/1.1 (RFC 9112) and for HTTP/2 (RFC 9113, with the header compression of
+RFC 7541): the library has no dependency for HTTP. Its sockets come from the
+TCP and TLS client of `Web.connect/2`: the library has one client for
+`connect`, for `fetch`, and for a `tcp:` URL. A request with no header
+`User-Agent` gets the value `web/<version>`. A TLS connection offers the
+default cipher suites of Erlang/OTP. Each origin (a scheme, a host, and a
+port) has a pool of 25 connections. A request waits for a free connection
+with no time limit, as in a browser, and its signal stops the wait. The
+process of the request owns the socket while the response comes, thus no
+other process is between the network and the response. With `[:http2]`, one
+process of the origin owns the shared connection. A request on an idle
+connection that the server closed, and a request that an HTTP/2 server did
+not process, go again on a new connection. A request with a body from a
+stream does not go again.
+
+A request that fails on the network rejects with `Web.TypeError`, and the
+field `cause` has the failure:
+
+| Failure | The field `cause` |
+| ------- | ----------------- |
+| An error of the socket | The reason of Erlang/OTP: for example `:econnrefused`, `:nxdomain`, `:timeout`, `:closed`, or `{:tls_alert, {alert, text}}` for an alert of TLS. |
+| An error of HTTP/1.1 | `{:http1, reason}`: for example `{:http1, :invalid_status_line}`. |
+| An error of HTTP/2 | `{:http2, reason}`: for example `{:http2, {:server_closed_request, :cancel}}` for a RST_STREAM frame of the server, or `{:http2, {:server_closed_connection, code, text}}` for a GOAWAY frame with an error code. |
+
+An HTTP/2 connection of the client permits no server push. It gives the
+server a window of 4 MiB for each stream and of 16 MiB for the connection,
+and it accepts a header list of 256 KiB at most.
 
 Each request has its own signal, as the Fetch Standard specifies:
 `Request.new/2` and `Request.clone/1` make a new `AbortSignal` that depends
@@ -1140,6 +1153,7 @@ easy to make and hard to find with an example test:
 | `SocketFlow.tla`     | A request reads its socket one message at a time, at the limit. |
 | `SocketClose.tla`    | The close of a socket, the half close, and `startTls()`, as the Sockets API specifies. |
 | `SharedConnection.tla` | HTTP/2 streams: one run of each request, the limit, GOAWAY. |
+| `Http2Flow.tla`      | The flow control of an HTTP/2 connection: no DATA frame of the client above a window, no window above 2^31-1, and each byte that the client took back to the server as window. |
 | `MessagePort.tla`    | The port message queue, the start, the transfer, and the close. |
 | `BroadcastChannel.tla` | The channels of one name, with a channel that is slow.   |
 | `Disposal.tla`       | The blocks of `using`: each resource is released one time. |

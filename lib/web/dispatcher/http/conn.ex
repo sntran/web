@@ -2,18 +2,20 @@ defmodule Web.Dispatcher.HTTP.Conn do
   @moduledoc false
 
   # A connection of the HTTP client: `Web.Dispatcher.HTTP.HTTP1` for
-  # HTTP/1.1, and `Mint.HTTP2` for HTTP/2. `connect/4` opens the socket
-  # with `Web.Socket.Transport`, and selects the protocol; each other
-  # function goes to the module of the protocol.
+  # HTTP/1.1, and `Web.Dispatcher.HTTP.HTTP2` for HTTP/2. `connect/4` opens
+  # the socket with `Web.Socket.Transport`, and selects the protocol; each
+  # other function goes to the module of the protocol.
   #
-  # The cause of an error of the socket is a `%Mint.TransportError{}` with
-  # the reason of `Web.Socket.Transport`.
+  # The cause of an error of the socket is the reason of
+  # `Web.Socket.Transport`, for example `:closed` or `:timeout`. The cause
+  # of an error of the protocol has the form of `error/2`.
 
   alias Web.Dispatcher.HTTP.HTTP1
+  alias Web.Dispatcher.HTTP.HTTP2
   alias Web.Internal.ResourceTiming
   alias Web.Socket.Transport
 
-  @type t :: HTTP1.t() | Mint.HTTP2.t()
+  @type t :: HTTP1.t() | HTTP2.t()
 
   # The key of the connection timing info in the private data of a
   # connection.
@@ -29,11 +31,9 @@ defmodule Web.Dispatcher.HTTP.Conn do
     * `:transport_opts`: `:timeout`, the time for the connect, and options
       of the socket: options of `:gen_tcp` for `http`, and options of
       `:ssl` for `https`, which come before the setting `:tls_options`.
-    * the options of `Mint.HTTP2`, for example `:client_settings`.
 
-  The protocol is the protocol of Mint 1.x for the same options: with TLS,
-  ALPN selects HTTP/2 (`h2`) or HTTP/1.1. With no TLS, `[:http2]` is HTTP/2
-  with prior knowledge, and the two protocols are HTTP/1.1.
+  With TLS, ALPN selects HTTP/2 (`h2`) or HTTP/1.1. With no TLS, `[:http2]`
+  is HTTP/2 with prior knowledge, and the two protocols are HTTP/1.1.
 
   The connection has its connection timing info in its private data (the
   steps "obtain a connection" and "create a connection" of the Fetch
@@ -45,13 +45,10 @@ defmodule Web.Dispatcher.HTTP.Conn do
     hostname = Keyword.fetch!(options, :hostname)
     protocols = options |> Keyword.get(:protocols, [:http1, :http2]) |> Enum.sort()
 
-    case Transport.connect(host, port, transport_options(scheme, hostname, protocols, options)) do
-      {:ok, socket, times} ->
-        with {:ok, conn} <- initiate(scheme, socket, hostname, port, protocols, options),
-             do: {:ok, put_private(conn, @timing, timing(scheme, conn, times))}
-
-      {:error, reason} ->
-        {:error, %Mint.TransportError{reason: reason}}
+    with {:ok, socket, times} <-
+           Transport.connect(host, port, transport_options(scheme, hostname, protocols, options)),
+         {:ok, conn} <- initiate(scheme, socket, hostname, port, protocols, options) do
+      {:ok, put_private(conn, @timing, timing(scheme, conn, times))}
     end
   end
 
@@ -78,11 +75,11 @@ defmodule Web.Dispatcher.HTTP.Conn do
         HTTP1.initiate(scheme, socket, hostname, port, options)
 
       :http2 ->
-        Mint.HTTP2.initiate(scheme, socket, hostname, port, options)
+        HTTP2.initiate(scheme, socket, hostname, port, options)
 
       {:error, reason} ->
         Transport.close(socket)
-        {:error, %Mint.TransportError{reason: reason}}
+        {:error, reason}
     end
   end
 
@@ -113,6 +110,22 @@ defmodule Web.Dispatcher.HTTP.Conn do
     )
   end
 
+  @doc """
+  The cause of an error of the protocol: the protocol, and the reason of
+  its module. An error of the socket has no such form: its cause is the
+  reason of `Web.Socket.Transport`.
+  """
+  @spec error(:http1 | :http2, term()) :: {:http1 | :http2, term()}
+  def error(protocol, reason) when protocol in [:http1, :http2], do: {protocol, reason}
+
+  @doc """
+  Tells if a cause is an error of the socket: it does not have the form of
+  `error/2`.
+  """
+  @spec socket_error?(term()) :: boolean()
+  def socket_error?({protocol, _reason}) when protocol in [:http1, :http2], do: false
+  def socket_error?(_reason), do: true
+
   @doc "The connection timing info of a connection that `connect/4` opened."
   @spec timing(t()) :: ResourceTiming.connection() | nil
   def timing(conn), do: get_private(conn, @timing)
@@ -120,62 +133,69 @@ defmodule Web.Dispatcher.HTTP.Conn do
   @doc "The protocol of the connection."
   @spec protocol(t()) :: :http1 | :http2
   def protocol(%HTTP1{}), do: :http1
-  def protocol(%Mint.HTTP2{}), do: :http2
+  def protocol(%HTTP2{}), do: :http2
 
-  @doc "Sends a request: see `Mint.HTTP.request/5`."
+  @doc """
+  Sends a request. The body is `nil`, iodata, or `:stream`: the pieces of
+  a body from a stream go with `stream_request_body/3`.
+  """
   @spec request(t(), String.t(), String.t(), list(), nil | iodata() | :stream) ::
           {:ok, t(), reference()} | {:error, t(), term()}
   def request(%HTTP1{} = conn, method, target, headers, body),
     do: HTTP1.request(conn, method, target, headers, body)
 
-  def request(conn, method, target, headers, body),
-    do: Mint.HTTP2.request(conn, method, target, headers, body)
+  def request(%HTTP2{} = conn, method, target, headers, body),
+    do: HTTP2.request(conn, method, target, headers, body)
 
-  @doc "Sends a piece of a request body: see `Mint.HTTP.stream_request_body/3`."
+  @doc "Sends a piece of a request body from a stream, or its end (`:eof`)."
   @spec stream_request_body(t(), reference(), iodata() | :eof) ::
           {:ok, t()} | {:error, t(), term()}
   def stream_request_body(%HTTP1{} = conn, ref, data),
     do: HTTP1.stream_request_body(conn, ref, data)
 
-  def stream_request_body(conn, ref, data), do: Mint.HTTP2.stream_request_body(conn, ref, data)
+  def stream_request_body(%HTTP2{} = conn, ref, data),
+    do: HTTP2.stream_request_body(conn, ref, data)
 
-  @doc "Takes a message of the socket: see `Mint.HTTP.stream/2`."
+  @doc """
+  Takes a message of the socket. Returns the events of the responses, or
+  `:unknown` for a different message.
+  """
   @spec stream(t(), term()) :: {:ok, t(), list()} | {:error, t(), term(), list()} | :unknown
   def stream(%HTTP1{} = conn, message), do: HTTP1.stream(conn, message)
-  def stream(conn, message), do: Mint.HTTP2.stream(conn, message)
+  def stream(%HTTP2{} = conn, message), do: HTTP2.stream(conn, message)
 
   @doc "Tells if the connection is open."
   @spec open?(t()) :: boolean()
   def open?(%HTTP1{} = conn), do: HTTP1.open?(conn)
-  def open?(conn), do: Mint.HTTP2.open?(conn)
+  def open?(%HTTP2{} = conn), do: HTTP2.open?(conn)
 
   @doc "Closes the connection."
   @spec close(t()) :: {:ok, t()}
   def close(%HTTP1{} = conn), do: HTTP1.close(conn)
-  def close(conn), do: Mint.HTTP2.close(conn)
+  def close(%HTTP2{} = conn), do: HTTP2.close(conn)
 
   @doc "Gives the socket to another process."
   @spec controlling_process(t(), pid()) :: {:ok, t()} | {:error, term()}
   def controlling_process(%HTTP1{} = conn, pid), do: HTTP1.controlling_process(conn, pid)
-  def controlling_process(conn, pid), do: Mint.HTTP2.controlling_process(conn, pid)
+  def controlling_process(%HTTP2{} = conn, pid), do: HTTP2.controlling_process(conn, pid)
 
   @doc "Sets the mode of the socket."
   @spec set_mode(t(), :active | :passive) :: {:ok, t()} | {:error, term()}
   def set_mode(%HTTP1{} = conn, mode), do: HTTP1.set_mode(conn, mode)
-  def set_mode(conn, mode), do: Mint.HTTP2.set_mode(conn, mode)
+  def set_mode(%HTTP2{} = conn, mode), do: HTTP2.set_mode(conn, mode)
 
   @doc "The socket of the connection."
   @spec get_socket(t()) :: term()
   def get_socket(%HTTP1{} = conn), do: HTTP1.get_socket(conn)
-  def get_socket(conn), do: Mint.HTTP2.get_socket(conn)
+  def get_socket(%HTTP2{} = conn), do: HTTP2.get_socket(conn)
 
   @doc "Puts a value in the private data of the connection."
   @spec put_private(t(), atom(), term()) :: t()
   def put_private(%HTTP1{} = conn, key, value), do: HTTP1.put_private(conn, key, value)
-  def put_private(conn, key, value), do: Mint.HTTP2.put_private(conn, key, value)
+  def put_private(%HTTP2{} = conn, key, value), do: HTTP2.put_private(conn, key, value)
 
   @doc "A value of the private data of the connection, or `nil`."
   @spec get_private(t(), atom()) :: term()
   def get_private(%HTTP1{} = conn, key), do: HTTP1.get_private(conn, key)
-  def get_private(conn, key), do: Mint.HTTP2.get_private(conn, key)
+  def get_private(%HTTP2{} = conn, key), do: HTTP2.get_private(conn, key)
 end

@@ -495,7 +495,7 @@ defmodule Web.Dispatcher.HTTPProcessTest do
 
       assert %Web.TypeError{
                message: "The response body is not complete.",
-               cause: %Mint.TransportError{reason: :closed}
+               cause: :closed
              } = catch_exit(Web.await(read))
 
       eventually(fn -> stopped?([request]) end)

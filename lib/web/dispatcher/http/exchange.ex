@@ -53,6 +53,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   alias Web.Dispatcher.HTTP
   alias Web.Dispatcher.HTTP.Conn
+  alias Web.Dispatcher.HTTP.HTTP2
   alias Web.Dispatcher.HTTP.Multiplex
   alias Web.Dispatcher.HTTP.Pool
   alias Web.Internal.Address
@@ -228,7 +229,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   def expire do
     Process.get(@state)
     |> stop()
-    |> fail(%Mint.TransportError{reason: :timeout})
+    |> fail(:timeout)
   end
 
   @doc """
@@ -294,12 +295,9 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # options come from the setting `:tls_options`: see `Web.Socket.TLS`.
   @spec connect_options(:http | :https, [:http1 | :http2]) :: keyword()
   def connect_options(_scheme, protocols) do
-    # The URL parser makes the request target, as in a browser: the HTTP
-    # client does not check it again. For example, a path can have `|`.
     [
       mode: :passive,
       protocols: protocols,
-      skip_target_validation: true,
       transport_opts: [timeout: Web.Application.connect_timeout()]
     ]
   end
@@ -336,8 +334,8 @@ defmodule Web.Dispatcher.HTTP.Exchange do
       :http2 ->
         window =
           min(
-            Mint.HTTP2.get_window_size(conn, :connection),
-            Mint.HTTP2.get_server_setting(conn, :initial_window_size)
+            HTTP2.get_window_size(conn, :connection),
+            HTTP2.get_server_setting(conn, :initial_window_size)
           )
 
         if IO.iodata_length(data) <= window,
@@ -381,8 +379,8 @@ defmodule Web.Dispatcher.HTTP.Exchange do
       :http2 ->
         Enum.min([
           size,
-          Mint.HTTP2.get_window_size(conn, :connection),
-          Mint.HTTP2.get_window_size(conn, {:request, ref})
+          HTTP2.get_window_size(conn, :connection),
+          HTTP2.get_window_size(conn, {:request, ref})
         ])
     end
   end
@@ -608,13 +606,13 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   # A stream that the server refused did not run also.
   defp unprocessed?(reason) do
-    match?(%Mint.HTTPError{reason: :unprocessed}, reason) or
-      match?(%Mint.HTTPError{reason: {:server_closed_request, :refused_stream}}, reason)
+    reason == Conn.error(:http2, :unprocessed) or
+      reason == Conn.error(:http2, {:server_closed_request, :refused_stream})
   end
 
   # The pool gives only a connection that is open for requests, thus a
-  # connection that closed gives an error of the transport.
-  defp closed?(reason), do: match?(%Mint.TransportError{}, reason)
+  # connection that closed gives an error of the socket.
+  defp closed?(reason), do: Conn.socket_error?(reason)
 
   # The server stopped the stream of the request.
   defp stream_failure(state, reason) do
@@ -728,7 +726,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
       # The socket is closed: no message comes. The request fails.
       {:error, reason} ->
-        network_failure(state, %Mint.TransportError{reason: reason})
+        network_failure(state, reason)
         Process.get(@state)
     end
   end

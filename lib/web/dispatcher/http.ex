@@ -1,7 +1,7 @@
 defmodule Web.Dispatcher.HTTP do
   @moduledoc false
 
-  # HTTP dispatcher with its own HTTP/1.1 connection, Mint for HTTP/2, its
+  # HTTP dispatcher with its own connections of HTTP/1.1 and HTTP/2, its
   # own connection pools, and zero-buffer streaming.
   @behaviour Web.Dispatcher
 

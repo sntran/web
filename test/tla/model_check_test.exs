@@ -1013,6 +1013,110 @@ defmodule Web.TLA.ModelCheckTest do
     end
   end
 
+  describe "Http2Flow" do
+    # Two streams, with small windows of the client: the two streams use
+    # the window of the connection for the request bodies, and a change of
+    # the initial window changes the two.
+    @two_streams_send [
+      {~s(Streams = {"s1"}), ~s(Streams = {"s1", "s2"})},
+      {"MaxWindow = 4", "MaxWindow = 2"},
+      {"Default = 2", "Default = 1"},
+      {"ConnWindow = 4", "ConnWindow = 1"},
+      {"StreamWindow = 3", "StreamWindow = 1"},
+      {"Padding = 1", "Padding = 0"},
+      {"Initials = {0, 3}", "Initials = {2}"},
+      {"Increments = {1, 3}", "Increments = {1}"}
+    ]
+
+    # Two streams, with no window for the request bodies: the two streams
+    # use the window of the connection for the response bodies.
+    @two_streams_receive [
+      {~s(Streams = {"s1"}), ~s(Streams = {"s1", "s2"})},
+      {"Default = 2", "Default = 0"},
+      {"ConnWindow = 4", "ConnWindow = 3"},
+      {"StreamWindow = 3", "StreamWindow = 2"},
+      {"Padding = 1", "Padding = 0"},
+      {"Initials = {0, 3}", "Initials = {}"},
+      {"Increments = {1, 3}", "Increments = {}"}
+    ]
+
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("Http2Flow"))
+    end
+
+    test "the design has all its properties with two streams that send" do
+      assert_holds(SpecModel.check("Http2Flow", @two_streams_send))
+    end
+
+    test "the design has all its properties with two streams that receive" do
+      assert_holds(SpecModel.check("Http2Flow", @two_streams_receive))
+    end
+
+    test "a client that gives a window back only when it is empty is found" do
+      assert_violates(SpecModel.check("Http2Flow", bug("refill_at_zero")), "KeepsLessThanHalf")
+    end
+
+    test "a new stream with the default window, not the window of the server, is found" do
+      assert_violates(
+        SpecModel.check("Http2Flow", bug("new_stream_default")),
+        "SendWithinWindow"
+      )
+    end
+
+    test "a request body that does not use the window of the connection is found" do
+      assert_violates(
+        SpecModel.check("Http2Flow", bug("connection_window_ignored")),
+        "SendWithinWindow"
+      )
+    end
+
+    # Each stream is in its window: only the two together are above the
+    # window of the connection.
+    test "two request bodies that are together above the window of the connection are found" do
+      only_default = [
+        {~s(Streams = {"s1"}), ~s(Streams = {"s1", "s2"})},
+        {"Initials = {0, 3}", "Initials = {}"},
+        {"Increments = {1, 3}", "Increments = {}"},
+        bug("connection_window_ignored")
+      ]
+
+      assert_violates(SpecModel.check("Http2Flow", only_default), "SendWithinWindow")
+    end
+
+    test "padding that the client does not count is found" do
+      assert_violates(
+        SpecModel.check("Http2Flow", bug("padding_not_counted")),
+        "ConnectionCredit"
+      )
+    end
+
+    test "data on a closed stream that the client does not count is found" do
+      assert_violates(
+        SpecModel.check("Http2Flow", bug("closed_stream_not_counted")),
+        "ConnectionCredit"
+      )
+    end
+
+    test "a window of a stream that does not go back to the server is found" do
+      assert_violates(SpecModel.check("Http2Flow", bug("stream_update_not_sent")), "StreamCredit")
+    end
+
+    test "a WINDOW_UPDATE that makes a window too large is found" do
+      assert_violates(SpecModel.check("Http2Flow", bug("update_overflow")), "WindowBounded")
+    end
+
+    test "a change of the initial window that does not change the streams is found" do
+      assert_violates(
+        SpecModel.check("Http2Flow", bug("settings_skip_streams")),
+        "SendWithinWindow"
+      )
+    end
+
+    test "a change of the initial window that makes a window too large is found" do
+      assert_violates(SpecModel.check("Http2Flow", bug("settings_overflow")), "WindowBounded")
+    end
+  end
+
   describe "PipeAbort" do
     test "the design has all its properties" do
       assert_holds(SpecModel.check("PipeAbort"))

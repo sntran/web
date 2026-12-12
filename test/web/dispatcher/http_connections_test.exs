@@ -8,6 +8,8 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
 
   alias Web.Dispatcher.HTTP.Conn
   alias Web.Dispatcher.HTTP.Exchange
+  alias Web.Dispatcher.HTTP.HTTP2
+  alias Web.Dispatcher.HTTP.HTTP2.Frame
   alias Web.Dispatcher.HTTP.Multiplex
   alias Web.Dispatcher.HTTP.Pool
 
@@ -389,7 +391,8 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
 
       :erlang.port_close(port_of(process))
 
-      assert %TypeError{message: "The response body is not complete."} =
+      # The cause is the reason of the socket.
+      assert %TypeError{message: "The response body is not complete.", cause: :einval} =
                catch_exit(await(Response.text(response)))
     end
 
@@ -496,6 +499,38 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       assert_received :answered
     end
 
+    # The server answers the first request on a connection, and answers
+    # the second with bytes that are no response. It answers a request on a
+    # new connection.
+    defp bad_answer_server do
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, port} = :inet.port(listener)
+
+      spawn_link(fn ->
+        {:ok, first} = :gen_tcp.accept(listener)
+        {:ok, _request} = :gen_tcp.recv(first, 0)
+        :ok = :gen_tcp.send(first, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst")
+        {:ok, _request} = :gen_tcp.recv(first, 0)
+        :ok = :gen_tcp.send(first, "no response\r\n\r\n")
+
+        {:ok, second} = :gen_tcp.accept(listener)
+        {:ok, _request} = :gen_tcp.recv(second, 0)
+        :ok = :gen_tcp.send(second, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecond")
+        read_until_closed(second)
+      end)
+
+      "http://localhost:#{port}/"
+    end
+
+    # The server got the request: only a socket that closed lets the
+    # request go again.
+    test "does not send a request again after an error of the protocol" do
+      url = bad_answer_server()
+      fetch_first(url)
+
+      assert %TypeError{cause: {:http1, :invalid_status_line}} = catch_exit(await(fetch(url)))
+    end
+
     test "does not send a body from a stream again" do
       url = closing_server()
       fetch_first(url)
@@ -506,7 +541,8 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       # answer "second" and does not fail.
       body = ReadableStream.from(["one", "two"])
       error = catch_exit(await(fetch(url, method: "POST", body: body, duplex: "half")))
-      assert %TypeError{cause: %Mint.TransportError{}} = error
+      assert %TypeError{cause: cause} = error
+      assert Conn.socket_error?(cause)
     end
   end
 
@@ -593,11 +629,11 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       # server comes to the pool.
       :sys.replace_state(pool, fn state ->
         [conn] = state.idle
-        {:ok, conn, _ref} = Mint.HTTP2.ping(conn)
+        {:ok, conn, _ref} = HTTP2.ping(conn)
         %{state | idle: [conn]}
       end)
 
-      eventually(fn -> match?([%Mint.HTTP2{ping_queue: {[], []}}], idle(pool)) end)
+      eventually(fn -> match?([%HTTP2{pings: {[], []}}], idle(pool)) end)
       assert await(fetch(context.base <> "/")).status == 200
     end
 
@@ -685,10 +721,10 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       # of the next request fails. The server did not get that request, thus
       # it goes again. The server can have processed the request on the
       # network: it gets the error.
-      :erlang.port_close(Mint.HTTP.get_socket(:sys.get_state(mux).conn))
+      :erlang.port_close(Conn.get_socket(:sys.get_state(mux).conn))
 
       assert await(Response.text(await(fetch(context.base <> "/")))) == "ok"
-      assert %TypeError{cause: %Mint.TransportError{reason: :closed}} = catch_exit(await(held))
+      assert %TypeError{cause: :closed} = catch_exit(await(held))
       assert_receive {:DOWN, ^ref, :process, ^mux, :normal}, 2_000
       send(handler, :release)
     end
@@ -751,6 +787,10 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       test = self()
       gate = make_ref()
 
+      # A second request of the connection, which waits for its response.
+      held = fetch(context.base <> "/hold")
+      [handler] = held(1)
+
       # The source gives the second chunk when the test lets it.
       chunks =
         Stream.map(1..2, fn index ->
@@ -776,7 +816,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       eventually(fn -> stream_window(mux, promise.pid) > 65_535 end)
 
       ref = Process.monitor(mux)
-      socket = Mint.HTTP.get_socket(:sys.get_state(mux).conn)
+      socket = Conn.get_socket(:sys.get_state(mux).conn)
       :erlang.suspend_process(mux)
       send(source, {gate, :go})
 
@@ -787,14 +827,98 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       :erlang.port_close(socket)
       :erlang.resume_process(mux)
 
-      assert %TypeError{} = catch_exit(await(promise))
+      # The request gets the error of its write. The other request gets
+      # the error of a closed connection.
+      assert %TypeError{cause: :closed} = catch_exit(await(promise))
+      assert %TypeError{cause: :closed} = catch_exit(await(held))
       assert_receive {:DOWN, ^ref, :process, ^mux, :normal}, 2_000
+      send(handler, :release)
     end
 
     defp stream_window(mux, pid) do
       state = :sys.get_state(mux)
       [entry] = for {_ref, %{pid: ^pid} = entry} <- state.entries, do: entry
-      Mint.HTTP2.get_window_size(state.conn, {:request, entry.request_ref})
+      HTTP2.get_window_size(state.conn, {:request, entry.request_ref})
+    end
+
+    test "gives its error to a request that it refuses, and stays open for the others" do
+      settings = [max_header_list_size: 1_000]
+      context = start_server(http_2_options: [default_local_settings: settings])
+
+      # The settings of the server come before the first response.
+      assert await(Response.text(await(fetch(context.base <> "/")))) == "ok"
+      mux = multiplex(context)
+      assert HTTP2.get_server_setting(:sys.get_state(mux).conn, :max_header_list_size) == 1_000
+
+      # The header list is larger than the limit of the server: the
+      # connection sends nothing, and the request gets the error.
+      value = String.duplicate("a", 2_000)
+      promise = fetch(context.base <> "/echo-header", headers: [{"x-test", value}])
+
+      assert %TypeError{cause: {:http2, {:max_header_list_size_exceeded, size, 1_000}}} =
+               catch_exit(await(promise))
+
+      assert size > 2_000
+      assert :sys.get_state(mux).entries == %{}
+
+      response = await(fetch(context.base <> "/echo-header", headers: [{"x-test", "small"}]))
+      assert await(Response.text(response)) == "small"
+      assert multiplex(context) == mux
+    end
+
+    # A server of the test. It stops the first stream with the error code,
+    # and it answers each later stream with the status 200 and the body
+    # "again".
+    defp refusing_server(code) do
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, port} = :inet.port(listener)
+
+      spawn_link(fn ->
+        {:ok, socket} = :gen_tcp.accept(listener)
+        {:ok, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"} = :gen_tcp.recv(socket, 24)
+        :ok = :gen_tcp.send(socket, Frame.encode({:settings, []}))
+        refuse(socket, code, "")
+      end)
+
+      "http://localhost:#{port}/"
+    end
+
+    defp refuse(socket, code, buffer) do
+      case Frame.decode(buffer, 16_384) do
+        {:ok, {:headers, 1, _block, _end_stream?, true, nil, nil}, rest} ->
+          :ok = :gen_tcp.send(socket, Frame.encode({:rst_stream, 1, code}))
+          refuse(socket, code, rest)
+
+        # The block is the status 200: an index of the static table of
+        # HPACK.
+        {:ok, {:headers, id, _block, _end_stream?, true, nil, nil}, rest} ->
+          head = Frame.encode({:headers, id, <<0x88>>, false, true, nil, nil})
+          :ok = :gen_tcp.send(socket, [head, Frame.encode({:data, id, "again", true, nil})])
+          refuse(socket, code, rest)
+
+        {:ok, _frame, rest} ->
+          refuse(socket, code, rest)
+
+        :more ->
+          case :gen_tcp.recv(socket, 0) do
+            {:ok, data} -> refuse(socket, code, buffer <> data)
+            {:error, _reason} -> :ok
+          end
+      end
+    end
+
+    # RFC 9113, section 8.7: the server did not process a stream that it
+    # refused with REFUSED_STREAM.
+    test "sends a request again when the server refused its stream" do
+      url = refusing_server(:refused_stream)
+      assert await(Response.text(await(fetch(url)))) == "again"
+    end
+
+    test "gives the error of a stream that the server stopped with a different code" do
+      url = refusing_server(:cancel)
+
+      assert %TypeError{cause: {:http2, {:server_closed_request, :cancel}}} =
+               catch_exit(await(fetch(url)))
     end
 
     test "stops when the server closes it for new streams, and the request goes on a new one" do

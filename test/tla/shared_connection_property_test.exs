@@ -110,7 +110,7 @@ defmodule Web.TLA.SharedConnectionPropertyTest do
           # ErrorOnlyAfterFailure: a request that the server did not
           # process went again, thus the only error is a closed connection.
           {:rejected, error} ->
-            assert %Web.TypeError{cause: %Mint.TransportError{reason: :closed}} = error
+            assert %Web.TypeError{cause: :closed} = error
             assert runs(server, id) <= 1
         end
       end

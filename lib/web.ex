@@ -341,7 +341,10 @@ defmodule Web do
         function then makes no connection.
       - The reason of the signal, when the signal aborts the request.
       - `Web.TypeError` with the failure in the field `cause`, for each
-        network failure.
+        network failure. An error of the socket has the reason of
+        Erlang/OTP: for example `:econnrefused`, `:timeout`, `:closed`, or
+        `{:tls_alert, {alert, text}}`. An error of the HTTP protocol is
+        `{:http1, reason}` or `{:http2, reason}`.
 
   ## Examples
 
@@ -440,8 +443,7 @@ defmodule Web do
   defp fetch_error_detail(:about_url_not_blank), do: ": the only about: URL is about:blank"
   defp fetch_error_detail(:data_url_not_valid), do: ": the data: URL is not valid"
 
-  defp fetch_error_detail(%{__exception__: true, reason: :timeout}),
-    do: ": the server did not answer in time"
+  defp fetch_error_detail(:timeout), do: ": the server did not answer in time"
 
   defp fetch_error_detail(_reason), do: ""
 

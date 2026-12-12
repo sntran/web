@@ -500,10 +500,6 @@ defmodule Web.Platform.Test do
        when name in ["AbortError", "TimeoutError"],
        do: true
 
-  defp retryable_fetch_error?(%Mint.TransportError{reason: reason}) do
-    transient_network_error?(reason)
-  end
-
   defp retryable_fetch_error?({:aborted, _reason}), do: true
   defp retryable_fetch_error?({:shutdown, reason}), do: retryable_fetch_error?(reason)
   defp retryable_fetch_error?(reason), do: transient_network_error?(reason)

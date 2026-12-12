@@ -205,7 +205,11 @@ defmodule Web.Dispatcher.HTTP.HTTP1.RequestTest do
       {:ok, conn, _ref} ->
         {:sent, conn}
 
+      # The error of Mint, and the error of the library.
       {:error, conn, %{reason: reason}} ->
+        {{:error, reason}, conn}
+
+      {:error, conn, {:http1, reason}} ->
         {{:error, reason}, conn}
     end
   end

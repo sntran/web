@@ -35,13 +35,15 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
 
   use GenServer
 
+  alias Web.Dispatcher.HTTP.Conn
   alias Web.Dispatcher.HTTP.Exchange
+  alias Web.Dispatcher.HTTP.HTTP2
   alias Web.Internal.ResourceTiming
 
   @registry Web.Dispatcher.HTTP.Registry
   @supervisor Web.Dispatcher.HTTP.Connections
 
-  @unprocessed %Mint.HTTPError{module: Mint.HTTP2, reason: :unprocessed}
+  @unprocessed Conn.error(:http2, :unprocessed)
 
   @doc false
   def child_spec(origin) do
@@ -99,7 +101,7 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
     options =
       scheme
       |> Exchange.connect_options([:http2])
-      |> Keyword.merge(mode: :active, client_settings: [enable_push: false])
+      |> Keyword.merge(mode: :active)
 
     case Exchange.open_connection(scheme, host, port, options) do
       {:ok, conn} ->
@@ -185,7 +187,7 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   def handle_info(message, state) do
     time = ResourceTiming.now()
 
-    case Mint.HTTP.stream(state.conn, message) do
+    case HTTP2.stream(state.conn, message) do
       :unknown ->
         state
 
@@ -201,8 +203,8 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
       {:error, conn, reason, responses} ->
         state = %{state | conn: conn, ready?: true} |> deliver(responses, time)
 
-        with true <- Mint.HTTP.open?(conn, :read),
-             {:ok, conn} <- Mint.HTTP.set_mode(conn, :active) do
+        with true <- HTTP2.open?(conn, :read),
+             {:ok, conn} <- HTTP2.set_mode(conn, :active) do
           check(%{state | conn: conn})
         else
           _closed -> fail_all(state, reason)
@@ -223,17 +225,17 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
       %{state | queue: queue} |> open_stream(Map.fetch!(state.entries, ref)) |> start_queued()
     else
       _no ->
-        if Mint.HTTP.open?(state.conn, :read),
+        if HTTP2.open?(state.conn, :read),
           do: state,
-          else: fail_all(state, %Mint.TransportError{reason: :closed})
+          else: fail_all(state, :closed)
     end
   end
 
   # Before the settings of the server, the client does not know its limit:
   # the connection has one stream.
   defp stream_allowed?(%{conn: conn, ready?: ready?}) do
-    limit = if ready?, do: Mint.HTTP2.get_server_setting(conn, :max_concurrent_streams), else: 1
-    Mint.HTTP.open?(conn) and Mint.HTTP.open_request_count(conn) < limit
+    limit = if ready?, do: HTTP2.get_server_setting(conn, :max_concurrent_streams), else: 1
+    HTTP2.open?(conn) and HTTP2.open_request_count(conn) < limit
   end
 
   defp open_stream(state, entry) do
@@ -241,7 +243,7 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
     {argument, pending, body_end} = Exchange.body_argument(state.conn, entry.body)
     request_start = ResourceTiming.now()
 
-    case Mint.HTTP.request(state.conn, method, path, headers, argument) do
+    case HTTP2.request(state.conn, method, path, headers, argument) do
       {:ok, conn, request_ref} ->
         entry = %{
           entry
@@ -255,17 +257,20 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
         |> put_entry(entry)
         |> write(entry)
 
-      # The write of the request failed: the server closed the socket, and
-      # the close is not in the mailbox yet. The server did not get the
-      # request, thus it goes again on a new connection. `stream_allowed?/1`
-      # gives no request to a connection that Mint knows closed or full, and
-      # a write has no time limit: each error here is the error of the
-      # transport. Mint keeps the connection open after it: the process
-      # closes it, and `start_queued/1` gives the other requests their
-      # errors.
-      {:error, conn, %Mint.TransportError{}} ->
-        send(entry.pid, {entry.ref, :events, [{:error, @unprocessed}]})
-        {:ok, conn} = Mint.HTTP.close(conn)
+      # An error of the socket: the write of the request failed. The server
+      # closed the socket, and the close is not in the mailbox yet. The
+      # server did not get the request, thus it goes again on a new
+      # connection. The connection is closed, and `start_queued/1` gives
+      # the other requests their errors.
+      #
+      # An error of the protocol: the connection refused the request, and
+      # sent nothing. For example, the header list is larger than the limit
+      # of the server. The request gets the error, and the connection stays
+      # open for the other requests. `stream_allowed?/1` gives no request
+      # to a connection that is closed or full.
+      {:error, conn, reason} ->
+        error = if Conn.socket_error?(reason), do: @unprocessed, else: reason
+        send(entry.pid, {entry.ref, :events, [{:error, error}]})
         %{state | conn: conn} |> remove(entry)
     end
   end
@@ -354,7 +359,7 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
       {:ok, entry} ->
         # The result is `{:ok, conn}`, or `{:error, conn, reason}` for a
         # connection that closed: the next message tells it.
-        conn = state.conn |> Mint.HTTP2.cancel_request(entry.request_ref) |> elem(1)
+        conn = state.conn |> HTTP2.cancel_request(entry.request_ref) |> elem(1)
         remove(%{state | conn: conn}, entry)
 
       # The response ended while the cancel was on its way.
@@ -382,10 +387,10 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   # in the queue go again on a new connection.
   defp check(state) do
     cond do
-      not Mint.HTTP.open?(state.conn, :read) ->
-        fail_all(state, %Mint.TransportError{reason: :closed})
+      not HTTP2.open?(state.conn, :read) ->
+        fail_all(state, :closed)
 
-      Mint.HTTP.open?(state.conn, :write) ->
+      HTTP2.open?(state.conn, :write) ->
         start_queued(state)
 
       true ->

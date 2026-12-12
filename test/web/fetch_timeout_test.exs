@@ -64,7 +64,7 @@ defmodule Web.FetchTimeoutTest do
 
       assert {:rejected, %Web.TypeError{message: message, cause: cause}} = outcome
       assert message == "fetch failed: the server did not answer in time"
-      assert %{reason: :timeout} = cause
+      assert cause == :timeout
       assert time >= @receive_timeout
       assert time < 20 * @receive_timeout
     end
@@ -83,7 +83,7 @@ defmodule Web.FetchTimeoutTest do
       assert {:rejected, %Web.TypeError{message: "The response body is not complete."} = error} =
                outcome
 
-      assert %{reason: :timeout} = error.cause
+      assert error.cause == :timeout
       assert time < 20 * @receive_timeout
     end
 
@@ -213,7 +213,6 @@ defmodule Web.FetchTimeoutTest do
                [
                  mode: :passive,
                  protocols: [:http1],
-                 skip_target_validation: true,
                  transport_opts: [timeout: 1_234]
                ]
     end
@@ -241,7 +240,7 @@ defmodule Web.FetchTimeoutTest do
       assert catch_exit(await(socket.opened))
     end
 
-    test "rejects a fetch with the cause of the transport" do
+    test "rejects a fetch with the reason of the socket as the cause" do
       # A port that the system gave, and that is closed again, refuses the
       # connection immediately. Port 1 is a bad port of the Fetch Standard:
       # the fetch makes no connection to it.
@@ -249,7 +248,7 @@ defmodule Web.FetchTimeoutTest do
       {:ok, port} = :inet.port(listener)
       :ok = :gen_tcp.close(listener)
 
-      assert {:rejected, %Web.TypeError{message: "fetch failed", cause: %{reason: :econnrefused}}} =
+      assert {:rejected, %Web.TypeError{message: "fetch failed", cause: :econnrefused}} =
                Promise.wait(fetch("http://localhost:#{port}/"))
     end
   end

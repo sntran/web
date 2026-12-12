@@ -4,9 +4,8 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Request do
   # The encoder of a request of HTTP/1.1 (RFC 9112, sections 3, 5, 6, and
   # 7): the request line, the header fields, and the framing of the body.
   #
-  # For a request that Mint 1.x accepts, the bytes are the bytes that
-  # `Mint.HTTP1` sends: the names in lower case, and the header fields in
-  # this sequence:
+  # The names of the header fields go in lower case, and the header
+  # fields in this sequence:
   #
   #   1. `content-length` (a body of known length) or `transfer-encoding`
   #      (a body from a stream), when the header list does not have it,
@@ -14,12 +13,10 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Request do
   #   3. `user-agent`, when the header list does not have it,
   #   4. the header list, in its sequence.
   #
-  # The difference is the check of a header value. Mint sends only the
-  # bytes 0x09, 0x20 to 0x7E. The Fetch Standard permits each byte except
-  # NUL, CR, and LF in a header value, and RFC 9110 (section 5.5) makes
-  # only these three bytes dangerous. Thus each other byte goes with no
-  # change, and a value with one of the three bytes gives an error: a
-  # request with it is not sent.
+  # The Fetch Standard permits each byte except NUL, CR, and LF in a
+  # header value, and RFC 9110 (section 5.5) makes only these three bytes
+  # dangerous. Thus each other byte goes with no change, and a value with
+  # one of the three bytes gives an error: a request with it is not sent.
 
   alias Web.Dispatcher.HTTP.HTTP1
   alias Web.Internal.Ascii
@@ -84,8 +81,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Request do
 
   # The URL parser makes the request target, and it encodes each byte that
   # is not visible ASCII (RFC 3986, section 2). Each other byte goes with
-  # no further check, as `Mint.HTTP1` does with `skip_target_validation`:
-  # for example, a path can have `|`.
+  # no further check: for example, a path can have `|`.
   defp check_target(""), do: {:error, {:invalid_request_target, ""}}
   defp check_target(target), do: check_target(target, target)
 

@@ -82,6 +82,14 @@ defmodule Web.EventSource do
   `Web.EventTarget`. `dispatch_event/2` runs the listeners in the calling
   process, before it returns.
 
+  `new/2` starts the connection at once: add the listeners just after it.
+  An event that fires before a listener is added does not go to that
+  listener. In a browser, the events come in later tasks, after the script
+  that made the event source. A fetch that fails at once, for example of
+  a URL whose scheme is not `http:` or `https:`, can fire its event `error`
+  before the caller adds a listener: `ready_state/1` then gives
+  `closed/0`.
+
   ## Lifetime
 
   The VM cannot tell when an event source has no more references. An event

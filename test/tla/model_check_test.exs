@@ -978,6 +978,74 @@ defmodule Web.TLA.ModelCheckTest do
     end
   end
 
+  describe "Http2Settings" do
+    # One length of the time limit: the acknowledgement comes before the
+    # limit.
+    @long_limit {"Lengths = {-1, 0, 1}", "Lengths = {1}"}
+
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("Http2Settings"))
+    end
+
+    test "the design has all its properties with a longer time and longer limits" do
+      constants = [
+        {"MaxTime = 2", "MaxTime = 3"},
+        {"Lengths = {-1, 0, 1}", "Lengths = {0, 2, 3}"}
+      ]
+
+      assert_holds(SpecModel.check("Http2Settings", constants))
+    end
+
+    test "a client that does not examine the time limit is found" do
+      assert_violates(SpecModel.check("Http2Settings", bug("no_check")), "LateIsError")
+    end
+
+    test "a message at the time of the limit that is not an error is found" do
+      assert_violates(SpecModel.check("Http2Settings", bug("limit_excluded")), "LateIsError")
+    end
+
+    test "a time limit that stays after the acknowledgement is found" do
+      assert_violates(SpecModel.check("Http2Settings", bug("ack_ignored")), "TimeoutIsLate")
+
+      assert_violates(
+        SpecModel.check("Http2Settings", [@long_limit, bug("ack_ignored")]),
+        "NoLimitAfterAck"
+      )
+    end
+
+    test "a check of the limit before the frames of the message is found" do
+      assert_violates(
+        SpecModel.check("Http2Settings", bug("check_before_frames")),
+        "TimeoutIsLate"
+      )
+    end
+
+    test "a time limit that starts at the start of the connect is found" do
+      assert_violates(
+        SpecModel.check("Http2Settings", bug("limit_from_connect")),
+        "TimeoutIsLate"
+      )
+    end
+
+    test "a connection with no time limit that gives SETTINGS_TIMEOUT is found" do
+      assert_violates(SpecModel.check("Http2Settings", bug("no_limit_is_zero")), "TimeoutIsLate")
+    end
+
+    test "a value of a subsequent SETTINGS frame that the client uses is found" do
+      assert_violates(
+        SpecModel.check("Http2Settings", bug("later_value_used")),
+        "FirstValueStays"
+      )
+    end
+
+    test "a PRIORITY_UPDATE frame of the server that has no effect is found" do
+      assert_violates(
+        SpecModel.check("Http2Settings", bug("priority_update_ignored")),
+        "PriorityUpdateIsError"
+      )
+    end
+  end
+
   describe "SharedConnection" do
     test "the design has all its properties" do
       assert_holds(SpecModel.check("SharedConnection"))

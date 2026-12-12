@@ -1109,6 +1109,47 @@ defmodule Web.Socket.TransportTest do
       end
     end
 
+    # The shutdown of the two directions closes the read side of the TCP
+    # socket. An active TLS socket then tells its owner the close, when it
+    # sees the close before `:ssl.close/1`: this occurred in 1 of 8 closes.
+    # A passive socket tells nothing.
+    test "makes the socket passive before the shutdown", context do
+      server_port = tls_server(context.certificate)
+      options = [tls: true, tls_options: context.trust]
+      {:ok, socket, _times} = Transport.connect("localhost", server_port, options)
+      assert_receive {:server_name, "localhost", _server}, 2_000
+      :ok = Transport.setopts(socket, active: true)
+
+      {result, calls} =
+        traced([{:ssl, :setopts, 2}, {:ssl, :shutdown, 2}, {:ssl, :close, 1}], fn ->
+          Transport.close(socket)
+        end)
+
+      assert result == :ok
+
+      assert calls == [
+               {:ssl, :setopts, [socket, [active: false]]},
+               {:ssl, :shutdown, [socket, :read_write]},
+               {:ssl, :close, [socket]}
+             ]
+    end
+
+    test "leaves no message of the socket for its owner", context do
+      server_port = tls_server(context.certificate)
+      options = [tls: true, tls_options: context.trust]
+
+      for _round <- 1..20 do
+        {:ok, socket, _times} = Transport.connect("localhost", server_port, options)
+        assert_receive {:server_name, "localhost", _server}, 2_000
+        :ok = Transport.setopts(socket, active: true)
+        assert :ok = Transport.close(socket)
+        # The process of the socket answered the close, or it stopped
+        # before: each message that it sent is in the mailbox.
+        refute_received {:ssl_closed, ^socket}
+        refute_received {:ssl_error, ^socket, _reason}
+      end
+    end
+
     test "sends the data before the close alert", context do
       server_port = tls_server(context.certificate)
       options = [tls: true, tls_options: context.trust]

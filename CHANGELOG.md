@@ -591,7 +591,8 @@ All notable changes to this project are documented in this file.
   5 seconds for a peer that does not answer the close. For example, the
   HTTP/2 server of Node.js does not answer after its GOAWAY frame: the end
   of that response body came 5 seconds late on a connection of the pool.
-  This is for `Web.fetch/2` and for a socket of `Web.connect/2`.
+  The close leaves no message of the socket for its owner. This is for
+  `Web.fetch/2` and for a socket of `Web.connect/2`.
 - **Breaking:** the field `cause` of the `Web.TypeError` of a
   `Web.fetch/2` that fails on the network has a new form. An error of the
   socket is the reason of Erlang/OTP, as `Web.connect/2` gives it: for

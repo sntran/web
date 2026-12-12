@@ -397,9 +397,15 @@ defmodule Web.Socket.Transport do
   for a peer that does not answer the close, for example an HTTP/2 server
   after its GOAWAY frame. `:ssl.shutdown/2` of the two directions sends the
   alert, and `:ssl.close/1` after it does not wait.
+
+  The socket is passive before the shutdown. An active socket can tell its
+  owner the close of the shutdown (`{:ssl_closed, socket}`) before
+  `:ssl.close/1`: thus the close leaves no message of the socket, as
+  `:ssl.close/1` only.
   """
   @spec close(socket()) :: :ok | {:error, term()}
   def close(socket) when is_tls(socket) do
+    _passive = :ssl.setopts(socket, active: false)
     _closed = :ssl.shutdown(socket, :read_write)
     :ssl.close(socket)
   end

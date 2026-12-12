@@ -1,0 +1,7 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Aborting rejects with abort reason when aborted after fetch() called": "runner: the fetch is complete when its call returns",
+    "Call text() twice on aborted response": "standard: the Standard rejects a second read of an aborted body with TypeError"
+  }
+}

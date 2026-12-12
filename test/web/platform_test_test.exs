@@ -54,6 +54,8 @@ defmodule Web.Platform.TestTest do
         %{state | current: next, max: Kernel.max(max, next)}
       end)
 
+      # The server keeps the request for some time, thus the requests of
+      # the test run at the same time.
       try do
         Process.sleep(delay_ms)
         send_response(socket, status, headers, body)
@@ -71,6 +73,7 @@ defmodule Web.Platform.TestTest do
       :gen_tcp.close(socket)
     end
 
+    # A slow server.
     defp serve_script(socket, {:response, status, headers, body, delay_ms}) do
       Process.sleep(delay_ms)
       send_response(socket, status, headers, body)
@@ -82,6 +85,7 @@ defmodule Web.Platform.TestTest do
            {:partial_response, status, headers, partial_body, total_length, delay_ms}
          ) do
       send_partial_response(socket, status, headers, partial_body, total_length)
+      # The rest of the body does not come during this time: the body stalls.
       Process.sleep(delay_ms)
       :gen_tcp.close(socket)
     end
@@ -387,6 +391,51 @@ defmodule Web.Platform.TestTest do
       assert Enum.any?(cases, &(&1["kind"] == "transfer_blob_error"))
     after
       clear_cache(url)
+    end
+  end
+
+  # A file of the tree of WPT, and a file that WPT does not have. These
+  # tests use the network when the cache does not have the files.
+  test "tree_file/1 gives the local path of a file of WPT" do
+    path = PlatformTest.tree_file("resources/testharness.js")
+
+    assert Elixir.File.regular?(path)
+    assert path == PlatformTest.tree_file!("resources/testharness.js")
+    assert Elixir.File.read!(path) =~ "function test("
+  end
+
+  test "tree_file/1 gives nil for a file that WPT does not have, and keeps a marker" do
+    path = "fetch/api/resources/no-such-file-of-the-test.txt"
+    markers = fn -> Path.wildcard("tmp/wpt_cache/missing/*/#{path}.missing") end
+    Enum.each(markers.(), &Elixir.File.rm!/1)
+
+    assert PlatformTest.tree_file(path) == nil
+    assert [_marker] = markers.()
+    assert PlatformTest.tree_file(path) == nil
+    assert_raise RuntimeError, ~r/gave the status 404/, fn -> PlatformTest.tree_file!(path) end
+  end
+
+  test "tree_file/1 does not download a file that has a marker" do
+    # The revision is the name of the folder of the tree in the cache.
+    revision =
+      "resources/testharness.js"
+      |> PlatformTest.tree_file()
+      |> Path.dirname()
+      |> Path.dirname()
+      |> Path.basename()
+
+    path = "LICENSE.md"
+    target = Path.expand("tmp/wpt_cache/tree/#{revision}/#{path}")
+    marker = Path.expand("tmp/wpt_cache/missing/#{revision}/#{path}.missing")
+    Elixir.File.rm_rf!(target)
+    Elixir.File.mkdir_p!(Path.dirname(marker))
+    Elixir.File.write!(marker, "")
+
+    try do
+      assert PlatformTest.tree_file(path) == nil
+      refute Elixir.File.exists?(target)
+    after
+      Elixir.File.rm!(marker)
     end
   end
 

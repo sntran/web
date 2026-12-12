@@ -1,0 +1,7 @@
+{
+  "harness": "OK",
+  "failures": {
+    "RequestCache \"default\" mode checks the cache for previously cached content and avoids going to the network if a fresh response exists with Etag and fresh response": "scope: the library has no HTTP cache",
+    "RequestCache \"default\" mode checks the cache for previously cached content and avoids going to the network if a fresh response exists with Last-Modified and fresh response": "scope: the library has no HTTP cache"
+  }
+}

@@ -564,7 +564,7 @@ defmodule Web.EventSourceTest do
       {source, conn, _request} = connect(url)
       :ok = Server.drop(conn)
       assert_receive {:event, "error", _event, 0}
-      assert {:waiting, timer} = state(source).conn
+      assert %{conn: {:waiting, timer}, reconnection_time: 3_000} = state(source)
       assert :erlang.read_timer(timer) in 2_000..3_000
       EventSource.close(source)
     end

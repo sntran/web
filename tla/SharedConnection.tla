@@ -16,10 +16,21 @@
 (* connection. A request that can have run gives an error, only when the   *)
 (* connection failed.                                                       *)
 (*                                                                          *)
+(* The server can also refuse the stream of a request (RST_STREAM with      *)
+(* REFUSED_STREAM). The client counts a refusal: the refusal of a stream,  *)
+(* and each request that goes again from a connection that showed no        *)
+(* stream that the server accepted. A request goes again MaxRefusals times  *)
+(* at most after such refusals, then it gives an error. A request that     *)
+(* goes again from a connection that showed an accepted stream does not     *)
+(* count: that server makes progress. A connection shows an accepted       *)
+(* stream when a response comes, and when its GOAWAY frame tells a stream   *)
+(* that the server processed.                                               *)
+(*                                                                          *)
 (* The module shows that the server processes each request one time at     *)
 (* most, that a connection has no more streams than the server allows,     *)
-(* that a request gives an error only after a failure of a connection, and  *)
-(* that each request ends.                                                  *)
+(* that a request gives an error only after a failure of a connection or    *)
+(* at the limit of the refusals, that a request has no more refusals than   *)
+(* the limit, and that each request ends.                                   *)
 (*                                                                          *)
 (* The constant Bug is "none" for the design. Each other value removes one  *)
 (* rule of the design.                                                      *)
@@ -29,6 +40,7 @@ CONSTANTS
     Requests,     \* the requests
     MaxStreams,   \* the streams that the server allows on one connection
     MaxConns,     \* the number of the last connection: it does not close
+    MaxRefusals,  \* the refusals after which a request goes again
     Bug           \* "none", or the name of a rule to remove
 
 Conns == 0..MaxConns
@@ -40,9 +52,15 @@ VARIABLES
     conn,     \* each connection: "none", "open", "broken", "goaway", or "closed".
               \* "broken": the socket closed, and the client does not know it.
     current,  \* the connection that new requests use
-    failed    \* TRUE after a connection failed
+    broke,    \* each request: TRUE after its connection failed while the
+              \* request was one of its streams
+    accepted, \* each connection: TRUE after a response showed the client
+              \* a stream that the server accepted
+    refusals, \* the refusals that the client counted for each request
+    denied    \* the refusals of each request that must count, from the
+              \* facts and not from the variable `accepted`
 
-vars == <<req, on, runs, conn, current, failed>>
+vars == <<req, on, runs, conn, current, broke, accepted, refusals, denied>>
 
 Init ==
     /\ req = [r \in Requests |-> "new"]
@@ -50,9 +68,49 @@ Init ==
     /\ runs = [r \in Requests |-> 0]
     /\ conn = [c \in Conns |-> IF c = 0 THEN "open" ELSE "none"]
     /\ current = 0
-    /\ failed = FALSE
+    /\ broke = [r \in Requests |-> FALSE]
+    /\ accepted = [c \in Conns |-> FALSE]
+    /\ refusals = [r \in Requests |-> 0]
+    /\ denied = [r \in Requests |-> 0]
 
 Streams(c) == {r \in Requests : on[r] = c /\ req[r] \in {"open", "processed"}}
+
+\* The requests in the queue of a connection.
+Queued(c) == {r \in Requests : on[r] = c /\ req[r] = "queued"}
+
+\* The facts. The server processed a stream of the connection: its GOAWAY
+\* frame tells this.
+Served(c) == \E r \in Requests : on[r] = c /\ runs[r] > 0
+
+\* A response came on the connection.
+Answered(c) == \E r \in Requests : on[r] = c /\ req[r] = "done"
+
+\* The client counts a request that goes again when its connection showed
+\* no stream that the server accepted.
+Counts(shown) == ~shown \/ Bug = "count_with_progress"
+
+\* The next state of a request that the server did not process: it goes
+\* again, or it gives an error at the limit of the refusals.
+Again(r, shown) ==
+    IF Counts(shown) /\ refusals[r] >= MaxRefusals /\ Bug # "no_refusal_limit"
+      THEN "error"
+      ELSE "new"
+
+\* The refusals after the requests `back` did not run on a connection.
+\* The two numbers stop after the limit: the model stays finite.
+Counted(back, shown) ==
+    [r \in Requests |->
+        IF r \in back /\ Counts(shown) /\ refusals[r] <= MaxRefusals
+          THEN refusals[r] + 1
+          ELSE refusals[r]]
+
+\* The refusals that must count: `progress` is the fact that the server
+\* accepted a stream of the connection.
+Denied(back, progress) ==
+    [r \in Requests |->
+        IF r \in back /\ ~progress /\ denied[r] <= MaxRefusals + 1
+          THEN denied[r] + 1
+          ELSE denied[r]]
 
 \* A request goes to the queue of the current connection. The client does
 \* not see a socket that closed.
@@ -60,33 +118,44 @@ Submit(r) ==
     /\ req[r] = "new" /\ conn[current] \in {"open", "broken"}
     /\ req' = [req EXCEPT ![r] = "queued"]
     /\ on' = [on EXCEPT ![r] = current]
-    /\ UNCHANGED <<runs, conn, current, failed>>
+    /\ UNCHANGED <<runs, conn, current, broke, accepted, refusals, denied>>
 
 \* A request in the queue gets a stream when the server allows one more.
 Start(r) ==
     /\ req[r] = "queued" /\ conn[on[r]] = "open"
     /\ Cardinality(Streams(on[r])) < MaxStreams \/ Bug = "no_limit"
     /\ req' = [req EXCEPT ![r] = "open"]
-    /\ UNCHANGED <<on, runs, conn, current, failed>>
+    /\ UNCHANGED <<on, runs, conn, current, broke, accepted, refusals, denied>>
 
 \* The server processes the request of a stream.
 Process(r) ==
     /\ req[r] = "open" /\ conn[on[r]] \in {"open", "goaway"}
     /\ req' = [req EXCEPT ![r] = "processed"]
     /\ runs' = [runs EXCEPT ![r] = @ + 1]
-    /\ UNCHANGED <<on, conn, current, failed>>
+    /\ UNCHANGED <<on, conn, current, broke, accepted, refusals, denied>>
 
-\* The response comes.
+\* The response comes: the connection shows a stream that the server
+\* accepted.
 Respond(r) ==
     /\ req[r] = "processed" /\ conn[on[r]] \in {"open", "goaway"}
     /\ req' = [req EXCEPT ![r] = "done"]
-    /\ UNCHANGED <<on, runs, conn, current, failed>>
+    /\ accepted' = [accepted EXCEPT ![on[r]] = TRUE]
+    /\ UNCHANGED <<on, runs, conn, current, broke, refusals, denied>>
+
+\* The server refuses the stream of a request, and does not process it. The
+\* refusal counts always.
+Refuse(r) ==
+    /\ req[r] = "open" /\ conn[on[r]] \in {"open", "goaway"}
+    /\ req' = [req EXCEPT ![r] = Again(r, FALSE)]
+    /\ refusals' = Counted({r}, FALSE)
+    /\ denied' = Denied({r}, FALSE)
+    /\ UNCHANGED <<on, runs, conn, current, broke, accepted>>
 
 \* The socket of a connection closes, and the client does not know it yet.
 SocketCloses(c) ==
     /\ conn[c] = "open" /\ c < MaxConns
     /\ conn' = [conn EXCEPT ![c] = "broken"]
-    /\ UNCHANGED <<req, on, runs, current, failed>>
+    /\ UNCHANGED <<req, on, runs, current, broke, accepted, refusals, denied>>
 
 \* The next request starts a new connection when the current one takes no
 \* new streams.
@@ -94,15 +163,23 @@ NewConnection ==
     /\ conn[current] \in {"goaway", "closed"} /\ current < MaxConns
     /\ current' = current + 1
     /\ conn' = [conn EXCEPT ![current + 1] = "open"]
-    /\ UNCHANGED <<req, on, runs, failed>>
+    /\ UNCHANGED <<req, on, runs, broke, accepted, refusals, denied>>
+
+\* The GOAWAY frame of a connection tells the last stream that the server
+\* accepted: the connection shows an accepted stream when the server
+\* processed one of its streams.
+Shown(c) == accepted[c] \/ Served(c)
+
+\* The requests that go again after the GOAWAY frame of a connection.
+Back(c) == Queued(c) \cup {r \in Streams(c) : req[r] = "open"}
 
 \* The next state of a request on a connection that closes for new streams.
 \* A request in the queue did not go to the server, and the server tells
 \* the streams that it did not process: the two go again.
 AtGoAway(r, c) ==
     IF on[r] # c THEN req[r]
-    ELSE CASE req[r] = "queued" -> IF Bug = "fail_queued" THEN "error" ELSE "new"
-           [] req[r] = "open" -> "new"
+    ELSE CASE req[r] = "queued" -> IF Bug = "fail_queued" THEN "error" ELSE Again(r, Shown(c))
+           [] req[r] = "open" -> Again(r, Shown(c))
            [] req[r] = "processed" -> IF Bug = "retry_processed" THEN "new" ELSE "processed"
            [] OTHER -> req[r]
 
@@ -110,13 +187,17 @@ GoAway(c) ==
     /\ conn[c] = "open" /\ c < MaxConns
     /\ conn' = [conn EXCEPT ![c] = "goaway"]
     /\ req' = [r \in Requests |-> AtGoAway(r, c)]
-    /\ UNCHANGED <<on, runs, current, failed>>
+    /\ refusals' = Counted(Back(c), Shown(c))
+    /\ denied' = Denied(Back(c), Served(c))
+    /\ UNCHANGED <<on, runs, current, broke, accepted>>
 
 \* The next state of a request on a connection that fails. A stream can
-\* have run on the server: it gives an error.
+\* have run on the server: it gives an error. A request in the queue did
+\* not go to the server: it goes again. The client knows an accepted stream
+\* of this connection only from a response.
 AtFailure(r, c) ==
     IF on[r] # c THEN req[r]
-    ELSE CASE req[r] = "queued" -> IF Bug = "fail_queued" THEN "error" ELSE "new"
+    ELSE CASE req[r] = "queued" -> IF Bug = "fail_queued" THEN "error" ELSE Again(r, accepted[c])
            [] req[r] \in {"open", "processed"} -> "error"
            [] OTHER -> req[r]
 
@@ -124,16 +205,20 @@ Fail(c) ==
     /\ conn[c] \in {"open", "goaway"} /\ c < MaxConns
     /\ conn' = [conn EXCEPT ![c] = "closed"]
     /\ req' = [r \in Requests |-> AtFailure(r, c)]
-    /\ failed' = TRUE
-    /\ UNCHANGED <<on, runs, current>>
+    /\ refusals' = Counted(Queued(c), accepted[c])
+    /\ denied' = Denied(Queued(c), Answered(c))
+    /\ broke' = [r \in Requests |-> broke[r] \/ r \in Streams(c)]
+    /\ UNCHANGED <<on, runs, current, accepted>>
 
 \* The client reads the close of a socket that closed: the connection fails.
 Notice(c) ==
     /\ conn[c] = "broken"
     /\ conn' = [conn EXCEPT ![c] = "closed"]
     /\ req' = [r \in Requests |-> AtFailure(r, c)]
-    /\ failed' = TRUE
-    /\ UNCHANGED <<on, runs, current>>
+    /\ refusals' = Counted(Queued(c), accepted[c])
+    /\ denied' = Denied(Queued(c), Answered(c))
+    /\ broke' = [r \in Requests |-> broke[r] \/ r \in Streams(c)]
+    /\ UNCHANGED <<on, runs, current, accepted>>
 
 \* The write of a request in the queue fails on a socket that closed. The
 \* server did not get the request: it goes again, and the connection fails
@@ -144,11 +229,14 @@ WriteFails(r) ==
     /\ Cardinality(Streams(on[r])) < MaxStreams
     /\ IF Bug = "fail_written"
          THEN /\ req' = [req EXCEPT ![r] = "error"]
-              /\ UNCHANGED <<conn, failed>>
+              /\ UNCHANGED <<conn, broke, refusals, denied>>
          ELSE /\ conn' = [conn EXCEPT ![on[r]] = "closed"]
-              /\ req' = [q \in Requests |-> IF q = r THEN "new" ELSE AtFailure(q, on[r])]
-              /\ failed' = TRUE
-    /\ UNCHANGED <<on, runs, current>>
+              /\ req' = [q \in Requests |->
+                           IF q = r THEN Again(r, accepted[on[r]]) ELSE AtFailure(q, on[r])]
+              /\ refusals' = Counted(Queued(on[r]), accepted[on[r]])
+              /\ denied' = Denied(Queued(on[r]), Answered(on[r]))
+              /\ broke' = [q \in Requests |-> broke[q] \/ q \in Streams(on[r])]
+    /\ UNCHANGED <<on, runs, current, accepted>>
 
 \* Each request ended: nothing more occurs.
 Done ==
@@ -156,7 +244,8 @@ Done ==
     /\ UNCHANGED vars
 
 Next ==
-    \/ \E r \in Requests : Submit(r) \/ Start(r) \/ Process(r) \/ Respond(r) \/ WriteFails(r)
+    \/ \E r \in Requests :
+        Submit(r) \/ Start(r) \/ Process(r) \/ Respond(r) \/ Refuse(r) \/ WriteFails(r)
     \/ \E c \in Conns : GoAway(c) \/ Fail(c) \/ SocketCloses(c) \/ Notice(c)
     \/ NewConnection
     \/ Done
@@ -179,7 +268,10 @@ TypeOK ==
     /\ runs \in [Requests -> 0..2]
     /\ conn \in [Conns -> {"none", "open", "broken", "goaway", "closed"}]
     /\ current \in Conns
-    /\ failed \in BOOLEAN
+    /\ broke \in [Requests -> BOOLEAN]
+    /\ accepted \in [Conns -> BOOLEAN]
+    /\ refusals \in [Requests -> 0..(MaxRefusals + 1)]
+    /\ denied \in [Requests -> 0..(MaxRefusals + 2)]
 
 \* The server processes each request one time at most: a request goes
 \* again only when the server did not process it.
@@ -188,9 +280,18 @@ AtMostOnce == \A r \in Requests : runs[r] <= 1
 \* A connection has no more streams than the server allows.
 StreamsBounded == \A c \in Conns : Cardinality(Streams(c)) <= MaxStreams
 
-\* A request gives an error only after a failure of a connection: a
-\* connection that closes for new streams gives no error.
-ErrorOnlyAfterFailure == \A r \in Requests : req[r] = "error" => failed
+\* A request gives an error only after a failure of its connection while
+\* the request was a stream, or after more refusals than the limit: a
+\* connection that closes for new streams or fails after the server
+\* accepted one of its streams gives no error to the requests that the
+\* server did not get.
+ErrorOnlyAfterFailure ==
+    \A r \in Requests : req[r] = "error" => broke[r] \/ denied[r] > MaxRefusals
+
+\* A request goes again MaxRefusals times at most after the refusals that
+\* count: a server that refuses each attempt gets a limited number of
+\* attempts.
+RefusalsBounded == \A r \in Requests : denied[r] <= MaxRefusals + 1
 
 \* Each request ends.
 EachRequestEnds == \A r \in Requests : <>(req[r] \in {"done", "error"})

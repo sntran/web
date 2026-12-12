@@ -234,7 +234,7 @@ All notable changes to this project are documented in this file.
   `tla/FormDataParser.tla` (the live parser of a multipart form).
   `tla/AbortSignal.tla` has the listeners and the dependent signals, and
   `tla/SharedConnection.tla` has a socket that closed before the client
-  knows it. Each one has a conformance test or a property test on the real
+  knows it, and the limit of the refusals of a server. Each one has a conformance test or a property test on the real
   code, and each known defect is one value of its constant `Bug`.
 - `Web.fetch/2` decodes a response body with the header
   `Content-Encoding`, as the Fetch Standard specifies: `gzip`, `x-gzip`,
@@ -309,7 +309,20 @@ All notable changes to this project are documented in this file.
 - A request on an idle connection that the server closed, and a request
   that an HTTP/2 server did not process (`GOAWAY`, `REFUSED_STREAM`), go
   again on a new connection. A request with a body from a stream does not
-  go again.
+  go again. A server that refuses a request gets it 3 times at most: a
+  RST_STREAM frame with REFUSED_STREAM counts, and a connection that ends
+  before the server accepted one of its streams counts. Then the fetch
+  rejects with the cause `{:http2, {:server_closed_request,
+  :refused_stream}}` or `{:http2, :refused}`. A connection that closes for
+  new streams after the server accepted a stream does not count, thus a
+  server that limits the requests of a connection causes no error. Before
+  this limit, the interoperation tests found two loops with no end: a
+  server that refused each stream, and a server that sent a GOAWAY frame
+  for the first stream of each connection (6,403 connections in 3
+  seconds).
+- With `[:http2]`, the process of a shared connection that takes no new
+  request leaves the registry of the connections before it tells the
+  requests: a request that goes again does not find that connection.
 - The content decoder gives its output only as the reader takes it: the
   process of the request keeps 64 KiB of decoded data at most, also for a
   small compressed body that expands much.

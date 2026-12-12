@@ -1079,6 +1079,44 @@ defmodule Web.TLA.ModelCheckTest do
         "ErrorOnlyAfterFailure"
       )
     end
+
+    # One request, thus the model is small.
+    @one_request {~s(Requests = {"r1", "r2"}), ~s(Requests = {"r1"})}
+
+    test "the design has all its properties with a request that goes again two times" do
+      assert_holds(
+        SpecModel.check("SharedConnection", [
+          @one_request,
+          {"MaxConns = 2", "MaxConns = 3"},
+          {"MaxRefusals = 1", "MaxRefusals = 2"}
+        ])
+      )
+    end
+
+    test "a request that goes again after each refusal is found" do
+      assert_violates(
+        SpecModel.check("SharedConnection", bug("no_refusal_limit")),
+        "RefusalsBounded"
+      )
+    end
+
+    test "a request that does not end when the server refuses each attempt is found" do
+      assert_violates(
+        SpecModel.check("SharedConnection", [
+          @one_request,
+          bug("no_refusal_limit"),
+          {"    RefusalsBounded\n", ""}
+        ]),
+        "EachRequestEnds"
+      )
+    end
+
+    test "a refusal that counts after the server accepted a stream is found" do
+      assert_violates(
+        SpecModel.check("SharedConnection", bug("count_with_progress")),
+        "ErrorOnlyAfterFailure"
+      )
+    end
   end
 
   describe "Http2Flow" do

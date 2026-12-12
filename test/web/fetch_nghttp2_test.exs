@@ -360,6 +360,20 @@ defmodule Web.FetchNghttp2Test do
         end
       end
 
+      # RFC 9113, section 8.7: the server did not process a stream that it
+      # refuses, thus the request can go again. A server that refuses each
+      # attempt gets a limited number of attempts. Node.js cannot send a
+      # GOAWAY frame that refuses the first stream of a connection: the
+      # tests of that refusal use a server of the tests.
+      test "sends a request 3 times at most when the server refuses each stream",
+           %{base: base} do
+        id = unique()
+        error = catch_exit(get(base <> "/reset?code=7&id=#{id}"))
+        assert %TypeError{message: "fetch failed", cause: cause} = error
+        assert cause == {:http2, {:server_closed_request, :refused_stream}}
+        assert text(get(base <> "/count?id=#{id}")) == "3"
+      end
+
       test "gives the error of a stream that the server resets in the body", %{base: base} do
         response = get(base <> "/reset-in-body")
         assert response.status == 200

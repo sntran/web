@@ -412,7 +412,11 @@ other process is between the network and the response. With `[:http2]`, one
 process of the origin owns the shared connection. A request on an idle
 connection that the server closed, and a request that an HTTP/2 server did
 not process, go again on a new connection. A request with a body from a
-stream does not go again.
+stream does not go again. An HTTP/2 server that refuses a request (a
+RST_STREAM frame with REFUSED_STREAM, or a connection that ends before the
+server accepted one of its streams) gets the request 3 times at most: then
+the fetch rejects. A connection that closes for new streams after the
+server accepted a stream does not count.
 
 The option `:priority` of `fetch` and of `Request.new/2` (`"high"`,
 `"low"`, or `"auto"`) is the header field `priority` of RFC 9218 on an
@@ -428,7 +432,7 @@ field `cause` has the failure:
 | ------- | ----------------- |
 | An error of the socket | The reason of Erlang/OTP: for example `:econnrefused`, `:nxdomain`, `:timeout`, `:closed`, or `{:tls_alert, {alert, text}}` for an alert of TLS. |
 | An error of HTTP/1.1 | `{:http1, reason}`: for example `{:http1, :invalid_status_line}`. |
-| An error of HTTP/2 | `{:http2, reason}`: for example `{:http2, {:server_closed_request, :cancel}}` for a RST_STREAM frame of the server, `{:http2, {:server_closed_connection, code, text}}` for a GOAWAY frame with an error code, or `{:http2, {:settings_timeout, text}}` when the server did not acknowledge the SETTINGS frame of the client in the connect time limit. |
+| An error of HTTP/2 | `{:http2, reason}`: for example `{:http2, {:server_closed_request, :cancel}}` for a RST_STREAM frame of the server, `{:http2, {:server_closed_connection, code, text}}` for a GOAWAY frame with an error code, `{:http2, :refused}` for the third connection of a request that ended before the server accepted a stream, or `{:http2, {:settings_timeout, text}}` when the server did not acknowledge the SETTINGS frame of the client in the connect time limit. |
 
 An HTTP/2 connection of the client permits no server push. It gives the
 server a window of 4 MiB for each stream and of 16 MiB for the connection,
@@ -1166,7 +1170,7 @@ easy to make and hard to find with an example test:
 | `ConnectionPool.tla` | The connections of an origin, and the slots of a counting governor: the limit, the queue, and the stops. |
 | `SocketFlow.tla`     | A request reads its socket one message at a time, at the limit. |
 | `SocketClose.tla`    | The close of a socket, the half close, and `startTls()`, as the Sockets API specifies. |
-| `SharedConnection.tla` | HTTP/2 streams: one run of each request, the limit, GOAWAY. |
+| `SharedConnection.tla` | HTTP/2 streams: one run of each request, the limit, GOAWAY, the limit of the refusals. |
 | `Http2Flow.tla`      | The flow control of an HTTP/2 connection: no DATA frame of the client above a window, no window above 2^31-1, and each byte that the client took back to the server as window. |
 | `Http2Settings.tla`  | The SETTINGS rules of an HTTP/2 connection: the time limit for the acknowledgement with no timer, the first value of SETTINGS_NO_RFC7540_PRIORITIES, and PRIORITY_UPDATE as an error. |
 | `MessagePort.tla`    | The port message queue, the start, the transfer, and the close. |

@@ -48,6 +48,14 @@ for (let i = 0; i < cycle.length; i++) cycle[i] = i % 251;
 
 // The errors of the protocol that the server found: see `/log`.
 let log = [];
+// The number of the requests of each parameter `id`.
+const counts = new Map();
+
+function count(url) {
+  const id = url.searchParams.get("id");
+  counts.set(id, (counts.get(id) ?? 0) + 1);
+}
+
 // The number of each session. A new connection has a new number.
 const sessionNumbers = new WeakMap();
 let sessionCount = 0;
@@ -250,7 +258,13 @@ const routes = {
   // The server stops the stream before the response head: a RST_STREAM
   // frame with the error code `code`.
   "/reset"(stream, _fields, url) {
+    count(url);
     stream.close(Number(url.searchParams.get("code")));
+  },
+
+  // The number of the requests that had the parameter `id`.
+  "/count"(stream, _fields, url) {
+    text(stream, String(counts.get(url.searchParams.get("id")) ?? 0));
   },
 
   // The server stops the stream after the response head and a part of

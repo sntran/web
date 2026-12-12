@@ -133,7 +133,14 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   #
   # After a GOAWAY frame of the server (section 6.8), the state is
   # `{:goaway, code, debug}`: the connection takes no new request, and the
-  # requests that the server did not process get the error `:unprocessed`.
+  # requests that the server did not process get the error `:unprocessed`
+  # or `:refused`, see `unprocessed/1`. `accepted?` tells if the server
+  # accepted a stream of the connection: a response head came, or a GOAWAY
+  # frame with a last stream identifier above 0. A request that a
+  # connection gives back can go again with no limit only when the server
+  # accepted a stream: such a connection did work for a request. A server
+  # that accepts no stream of each connection gives the error `:refused`,
+  # and the caller limits the new attempts.
   # A GOAWAY frame with an error code makes `stream/2` give the error
   # `{:server_closed_connection, code, debug}` for each message: the
   # caller asks the socket for the next message itself.
@@ -200,6 +207,9 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
             # flag, and the bytes of the block.
             block: nil,
             pings: :queue.new(),
+            # The server accepted a stream of the connection: see "The
+            # errors".
+            accepted?: false,
             # The time limit for the acknowledgement of the SETTINGS frame
             # of the client, or `nil` after the acknowledgement and for no
             # limit.
@@ -291,6 +301,17 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   def open?(%__MODULE__{state: :closed}, _type), do: false
   def open?(%__MODULE__{state: {:goaway, _code, _debug}}, type), do: type == :read
   def open?(%__MODULE__{next_id: next_id}, type), do: type == :read or next_id <= @max_stream
+
+  @doc """
+  The error of a request that the connection gives back before the server
+  processed it: a request that did not go to the server, or a stream above
+  the last stream identifier of a GOAWAY frame. The error is `:unprocessed`
+  when the server accepted a stream of the connection, and `:refused` when
+  it accepted none.
+  """
+  @spec unprocessed(t()) :: {:http2, :unprocessed | :refused}
+  def unprocessed(%__MODULE__{accepted?: true}), do: error(:unprocessed)
+  def unprocessed(%__MODULE__{}), do: error(:refused)
 
   @doc "Closes the connection. An open connection sends a GOAWAY frame first."
   @spec close(t()) :: {:ok, t()}
@@ -951,10 +972,13 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   # GOAWAY (section 6.8): the server did not process the streams above the
   # last stream identifier.
   defp handle({:goaway, last_stream, code, debug}, conn, events) do
+    conn = if last_stream > 0, do: accepted(conn), else: conn
+    error = unprocessed(conn)
+
     {conn, events} =
       Enum.reduce(conn.streams, {conn, events}, fn
         {id, stream}, {conn, events} when id > last_stream ->
-          {remove(conn, id, stream.ref), [{:error, stream.ref, error(:unprocessed)} | events]}
+          {remove(conn, id, stream.ref), [{:error, stream.ref, error} | events]}
 
         _processed, acc ->
           acc
@@ -1180,6 +1204,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
     with {:ok, status} <- check_fields(fields, :head),
          {:ok, length} <- head(stream, status, tl(fields), end_stream?) do
       ref = stream.ref
+      conn = accepted(conn)
       events = [{:headers, ref, join_cookies(tl(fields))}, {:status, ref, status} | events]
 
       cond do
@@ -1198,6 +1223,11 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
       {:error, reason} -> stream_error(conn, id, stream, :protocol_error, reason, events)
     end
   end
+
+  # A response head, or a GOAWAY frame with a last stream identifier above
+  # 0: the server accepted a stream of the connection.
+  defp accepted(%{accepted?: true} = conn), do: conn
+  defp accepted(conn), do: %{conn | accepted?: true}
 
   # Sections 8.2 and 8.3: the pseudo-header fields come first, a response
   # has only `:status`, one time, and a trailer section has none. A

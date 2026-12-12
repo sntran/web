@@ -90,6 +90,15 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   @redirect_statuses [301, 302, 303, 307, 308]
   @default_receive_timeout 300_000
 
+  # The errors of a request that an HTTP/2 server did not process: see
+  # `retry/2`, and `Web.Dispatcher.HTTP.HTTP2.unprocessed/1`.
+  @unprocessed Conn.error(:http2, :unprocessed)
+  @refused Conn.error(:http2, :refused)
+  @refused_stream Conn.error(:http2, {:server_closed_request, :refused_stream})
+
+  # The new attempts of a request that a server refuses.
+  @max_refusals 2
+
   @doc """
   Starts the request on the network. The response comes as events: see
   `next/0`. Returns an error when the request cannot be sent, for example
@@ -128,6 +137,8 @@ defmodule Web.Dispatcher.HTTP.Exchange do
       conn: nil,
       request_ref: nil,
       reused?: false,
+      # The new attempts after a refusal of the server: see `retry/2`.
+      refusals: 0,
       pool: nil,
       slot: nil,
       monitor: nil,
@@ -588,32 +599,52 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   end
 
   # The connection failed: it closes. A request on a connection that was
-  # idle goes again on a different connection, see `retry?/2`.
+  # idle goes again on a different connection, see `retry/2`.
   defp network_failure(state, reason) do
     state = state |> close_conn() |> release(:closed) |> kill_pump()
-    if retry?(state, reason), do: checkout(state), else: fail(state, reason)
+
+    case retry(state, reason) do
+      nil -> fail(state, reason)
+      state -> checkout(state)
+    end
   end
 
-  # The request goes on a different connection when nothing of the
-  # response came, and the body can be sent again:
+  # The request goes again when nothing of the response came, and the body
+  # can be sent again. The result is the state of the new attempt, or `nil`
+  # for no new attempt.
   #
-  #   * a connection that was idle can be closed by the server before the
-  #     request, and
-  #   * an HTTP/2 server tells with `:unprocessed` that it did not use the
+  #   * A connection that was idle can be closed by the server before the
+  #     request: the request goes on a different connection.
+  #   * An HTTP/2 server tells with `:unprocessed` that it did not use the
   #     request, for example when it closes the connection for new streams.
-  defp retry?(state, reason) do
-    repeatable?(state) and (unprocessed?(reason) or (state.reused? and closed?(reason)))
+  #     The server accepted a stream of that connection, thus the
+  #     connection did work for a request: the number of these new attempts
+  #     has no limit.
+  #   * An HTTP/2 server refuses the request: it stops the stream with
+  #     REFUSED_STREAM (RFC 9113, section 8.7), or it accepted no stream
+  #     of the connection (`:refused`). A server that refuses each attempt
+  #     must not keep the request in a loop with no end: the request goes
+  #     again `@max_refusals` times at most, and then it fails with the
+  #     error of the last attempt.
+  defp retry(state, reason) do
+    cond do
+      not repeatable?(state) -> nil
+      refused?(reason) -> refused(state)
+      reason == @unprocessed or (state.reused? and closed?(reason)) -> state
+      true -> nil
+    end
   end
 
   defp repeatable?(state) do
     not state.started? and not match?({:stream, _enumerable}, state.body)
   end
 
-  # A stream that the server refused did not run also.
-  defp unprocessed?(reason) do
-    reason == Conn.error(:http2, :unprocessed) or
-      reason == Conn.error(:http2, {:server_closed_request, :refused_stream})
-  end
+  defp refused?(reason), do: reason == @refused or reason == @refused_stream
+
+  defp refused(%{refusals: refusals} = state) when refusals < @max_refusals,
+    do: %{state | refusals: refusals + 1}
+
+  defp refused(_state), do: nil
 
   # The pool gives only a connection that is open for requests, thus a
   # connection that closed gives an error of the socket.
@@ -625,9 +656,10 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     Process.demonitor(state.monitor, [:flush])
     state = stop(%{state | failure: nil, multiplex: nil, monitor: nil})
 
-    if retry?(state, reason),
-      do: start_multiplex(%{state | kind: :head}),
-      else: fail(state, reason)
+    case retry(state, reason) do
+      nil -> fail(state, reason)
+      state -> start_multiplex(%{state | kind: :head})
+    end
   end
 
   # The responses of one message of the socket.

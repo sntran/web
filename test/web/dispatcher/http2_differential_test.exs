@@ -364,6 +364,12 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
   defp detail({:max_header_list_size_exceeded, _size, max}),
     do: {:max_header_list_size_exceeded, max}
 
+  # A known difference: the library gives `:refused` for a request that a
+  # connection gives back when the server accepted no stream of that
+  # connection. Mint gives `:unprocessed`. The test of the known difference
+  # sets `:refusals` to see the error of the library.
+  defp detail(:refused), do: if(Process.get(:refusals, false), do: :refused, else: :unprocessed)
+
   defp detail(reason), do: reason
 
   # ---------------------------------------------------------------------------
@@ -1445,6 +1451,34 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
               [{:rst_stream, 1, :protocol_error}]} = library
 
       assert {{:error, {:http2, :protocol_error}, []}, %{read: false}, _frames} = reference
+    end
+
+    test "a GOAWAY frame of a server that accepted no stream gives the error :refused", context do
+      Process.put(:refusals, true)
+
+      # The server accepted no stream: the last stream identifier is 0.
+      script = [
+        @start,
+        {:request, "GET", "/", [], nil},
+        {:frames, [{:goaway, 0, :no_error, ""}], 0}
+      ]
+
+      {library, reference} = last_of(script, context)
+      assert {{:ok, [{:error, 1, {:http2, :refused}}]}, %{write: false}, _frames} = library
+      assert {{:ok, [{:error, 1, {:http2, :unprocessed}}]}, %{write: false}, _frames} = reference
+
+      # The server accepted the stream 1: the two clients give `:unprocessed`
+      # for the stream 2.
+      script = [
+        @start,
+        {:request, "GET", "/", [], nil},
+        {:request, "GET", "/", [], nil},
+        {:frames, [{:goaway, 1, :no_error, ""}], 0}
+      ]
+
+      {library, reference} = last_of(script, context)
+      assert {{:ok, [{:error, 2, {:http2, :unprocessed}}]}, %{write: false}, _frames} = library
+      assert library == reference
     end
 
     test "a request body continues after a GOAWAY frame that includes its stream (section 6.8)",

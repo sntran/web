@@ -19,7 +19,10 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   #     streams, the next requests use a new process. Thus a connection
   #     that closes never takes new requests. A request in the queue did not
   #     go to the server: it gets `:unprocessed`, and goes again on a new
-  #     connection. See `tla/SharedConnection.tla`.
+  #     connection. When the server accepted no stream of the connection,
+  #     the error is `:refused`, and the request goes again 2 times at
+  #     most: see `Web.Dispatcher.HTTP.HTTP2.unprocessed/1`, and
+  #     `tla/SharedConnection.tla`.
   #
   # The messages of a request: `{:request, pid, ref, {method, path,
   # headers, body}}`, then `{:body, ref, chunk}` and `{:body, ref, :eof}`
@@ -42,8 +45,6 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
 
   @registry Web.Dispatcher.HTTP.Registry
   @supervisor Web.Dispatcher.HTTP.Connections
-
-  @unprocessed Conn.error(:http2, :unprocessed)
 
   @doc false
   def child_spec(origin) do
@@ -193,6 +194,7 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
 
       {:ok, conn, responses} ->
         %{state | conn: conn, ready?: true}
+        |> leave()
         |> deliver(responses, time)
         |> write_all()
         |> check()
@@ -201,7 +203,7 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
       # error, for example a GOAWAY with an error code: the process asks
       # for it, thus it sees the close of the server.
       {:error, conn, reason, responses} ->
-        state = %{state | conn: conn, ready?: true} |> deliver(responses, time)
+        state = %{state | conn: conn, ready?: true} |> leave() |> deliver(responses, time)
 
         with true <- HTTP2.open?(conn, :read),
              {:ok, conn} <- HTTP2.set_mode(conn, :active) do
@@ -215,6 +217,17 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
 
   defp noreply({:stop, _reason, _state} = stop), do: stop
   defp noreply(state), do: {:noreply, state}
+
+  # A connection that takes no new stream leaves the registry before its
+  # requests get their events. A request that goes again then finds no
+  # process of the origin, and starts a new connection: it does not go to
+  # the queue of this connection, which would give it back a second time.
+  defp leave(state) do
+    if not HTTP2.open?(state.conn, :write),
+      do: Registry.unregister(@registry, key(state.origin))
+
+    state
+  end
 
   # The requests in the queue start while the server allows more streams.
   # A write that failed closed the connection: its requests get their
@@ -269,7 +282,7 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
       # open for the other requests. `stream_allowed?/1` gives no request
       # to a connection that is closed or full.
       {:error, conn, reason} ->
-        error = if Conn.socket_error?(reason), do: @unprocessed, else: reason
+        error = if Conn.socket_error?(reason), do: HTTP2.unprocessed(conn), else: reason
         send(entry.pid, {entry.ref, :events, [{:error, error}]})
         %{state | conn: conn} |> remove(entry)
     end
@@ -397,16 +410,18 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
         Registry.unregister(@registry, key(state.origin))
 
         if Enum.all?(Map.values(state.entries), &(&1.request_ref == nil)),
-          do: fail_all(state, @unprocessed),
+          do: fail_all(state, HTTP2.unprocessed(state.conn)),
           else: state
     end
   end
 
   # A request in the queue did not go to the server: it gets the error
-  # `:unprocessed`, and goes again on a new connection.
+  # `:unprocessed` or `:refused`, and goes again on a new connection.
   defp fail_all(state, reason) do
+    unprocessed = HTTP2.unprocessed(state.conn)
+
     for {_ref, entry} <- state.entries do
-      error = if entry.request_ref == nil, do: @unprocessed, else: reason
+      error = if entry.request_ref == nil, do: unprocessed, else: reason
       send(entry.pid, {entry.ref, :events, [{:error, error}]})
     end
 

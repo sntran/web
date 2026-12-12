@@ -12,6 +12,12 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   #     queue until a stream ends.
   #   * A request body goes in the window of HTTP/2: a part that is larger
   #     waits for the server to make the window larger.
+  #   * A response body goes in the window of its stream. The window goes
+  #     back to the server only for the bytes that a reader took: the
+  #     process of the request tells them (the credit). Thus a request with
+  #     a slow reader holds one window of data at most, and it does not
+  #     stop the other requests: the window of the connection goes back
+  #     when the data comes. See `tla/Http2Credit.tla`.
   #   * The process monitors each process of a request. A request whose
   #     process stops is cancelled.
   #   * When the connection fails, each request on it gets the error, and
@@ -26,7 +32,8 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   #
   # The messages of a request: `{:request, pid, ref, {method, path,
   # headers, body}}`, then `{:body, ref, chunk}` and `{:body, ref, :eof}`
-  # for a body from a stream, and `{:cancel, ref}`. The answers:
+  # for a body from a stream, `{:credit, ref, bytes}` for the bytes of the
+  # response body that a reader took, and `{:cancel, ref}`. The answers:
   # `{ref, :events, events}`, and `{ref, :sent}` when a chunk of the body is
   # on the network. See `Web.Dispatcher.HTTP.Exchange`.
   #
@@ -103,6 +110,7 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
       scheme
       |> Exchange.connect_options([:http2])
       |> Keyword.merge(mode: :active)
+      |> Keyword.put(:flow, :credit)
 
     case Exchange.open_connection(scheme, host, port, options) do
       {:ok, conn} ->
@@ -175,6 +183,15 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
       :error ->
         {:noreply, state}
     end
+  end
+
+  # A request that ended has no entry, and its stream is closed: its credit
+  # has no effect. A write that failed closed the connection: each request
+  # gets the error.
+  def handle_info({:credit, ref, bytes}, state) do
+    request_ref = get_in(state.entries, [ref, :request_ref])
+    conn = state.conn |> HTTP2.credit(request_ref, bytes) |> elem(1)
+    %{state | conn: conn} |> check() |> noreply()
   end
 
   def handle_info({:cancel, ref}, state), do: state |> cancel(ref) |> check() |> noreply()

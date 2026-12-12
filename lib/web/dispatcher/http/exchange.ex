@@ -30,7 +30,9 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # The process stops to read its socket while it has 64 KiB of the body
   # that no reader took: `credit/1` gives the bytes that left its buffer.
   # This is the backpressure. A connection of HTTP/2 that the requests share
-  # does not stop: the other requests use it also.
+  # does not stop: the other requests use it also. There, the window of the
+  # stream of the request goes back to the server only for the bytes that
+  # left the process: see `flow/1`.
   #
   # ## The times of Resource Timing
   #
@@ -80,11 +82,17 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # buffer. The content decoder gives its pieces to a function with no
   # other argument, thus the count is not in the state.
   @inflight {__MODULE__, :inflight}
+  # The bytes of DATA of the response whose window went back to the server,
+  # on a shared connection: see `flow/1`.
+  @credited {__MODULE__, :credited}
 
   # The bytes of the body that the process keeps while no reader takes
   # them, and the largest body of a redirect that the process reads to its
   # end: a larger one closes its connection.
   @limit 65_536
+
+  # The smallest credit that goes to the process of a shared connection.
+  @credit_step HTTP2.credit_step()
 
   @null_body_statuses [101, 103, 204, 205, 304]
   @redirect_statuses [301, 302, 303, 307, 308]
@@ -256,6 +264,14 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     case drain(Process.get(@state)) do
       %{phase: :finished} = state ->
         after_batch(state, nil)
+
+      # The time of the receive timeout starts again when the process
+      # waits for the network again.
+      %{multiplex: pid, paused?: paused?} = state when is_pid(pid) ->
+        case flow(state) do
+          %{paused?: ^paused?} = state -> put(state)
+          state -> state |> watch_time() |> put()
+        end
 
       %{phase: :open, paused?: true} = state ->
         if Process.get(@inflight) < @limit,
@@ -502,7 +518,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   defp handle({ref, :events, events}, %{request_ref: ref, multiplex: pid} = state)
        when is_pid(pid) do
     case events |> Enum.reduce(state, &response_event/2) |> drain() do
-      %{failure: nil} = state -> state |> watch_time() |> put()
+      %{failure: nil} = state -> state |> flow() |> watch_time() |> put()
       %{failure: reason} = state -> stream_failure(state, reason)
     end
 
@@ -783,6 +799,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
       end
 
     send(pid, {:request, self(), ref, {state.method, state.path, state.headers, body}})
+    Process.put(@credited, 0)
 
     %{
       state
@@ -797,6 +814,51 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     |> watch_time()
     |> put()
   end
+
+  # The flow of a response body on a shared connection. The connection does
+  # not stop for one request. Thus the server gets the window of the stream
+  # back only for the bytes of DATA that left the process (the credit): a
+  # reader took them, the content decoder used them, or the process dropped
+  # them. The credit goes to the process of the connection in steps of
+  # `@credit_step` or more: a response that is smaller sends no message.
+  # The data that the process holds is thus not larger than the window of
+  # the stream: see `tla/Http2Credit.tla`.
+  #
+  # While the process has the limit of bytes that no reader took, it waits
+  # for the reader, and not for the network: the receive timeout does not
+  # apply, as for a process that does not read its socket.
+  defp flow(%{phase: :open, multiplex: pid} = state) when is_pid(pid) do
+    inflight = Process.get(@inflight)
+    credited = Process.get(@credited)
+    credit = released(state, inflight, credited) - credited
+
+    if credit >= @credit_step do
+      send(pid, {:credit, state.request_ref, credit})
+      Process.put(@credited, credited + credit)
+    end
+
+    paused? = inflight >= @limit
+    if state.paused? == paused?, do: state, else: %{state | paused?: paused?}
+  end
+
+  defp flow(state), do: state
+
+  # The bytes of DATA that left the process. With no decoder, they are the
+  # bytes of the pieces that a reader took. A decoder gives its pieces
+  # while the process is below its limit: below the limit, the decoder used
+  # each byte that came. At the limit, the decoder can have bytes that it
+  # did not use: the result is the credit that went. After the end of the
+  # stream, the decoder gives pieces to the limit or to its end: no credit
+  # goes for a stream that ended. The data of a response with no body, and
+  # of a redirect, does not stay.
+  defp released(%{kind: :body, decoder: nil}, inflight, _credited),
+    do: Process.get(@decoded) - inflight
+
+  defp released(%{kind: :body}, inflight, _credited) when inflight < @limit,
+    do: Process.get(@encoded) || 0
+
+  defp released(%{kind: :body}, _inflight, credited), do: credited
+  defp released(state, _inflight, _credited), do: state.discarded
 
   # ---------------------------------------------------------------------------
   # The request body from a stream
@@ -1029,6 +1091,12 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     else
       %{state | discarded: discarded}
     end
+  end
+
+  # The data of a response with no body goes away. Its count is for the
+  # credit of a shared connection: see `flow/1`.
+  defp response_event({:data, data}, %{kind: :null} = state) do
+    %{state | discarded: state.discarded + byte_size(data)}
   end
 
   # The end of a body that the decoder has: `drain/1` gives the end after

@@ -1223,6 +1223,137 @@ defmodule Web.TLA.ModelCheckTest do
     end
   end
 
+  describe "Http2Credit" do
+    # Two streams with small windows, and the reader of the stream "s1"
+    # does not read: the two streams use the window of the connection.
+    @one_reader [
+      {~s(Streams = {"s1"}), ~s(Streams = {"s1", "s2"})},
+      {~s(Readers = {"s1"}), ~s(Readers = {"s2"})},
+      {"Window = 2", "Window = 1"},
+      {"ConnWindow = 3", "ConnWindow = 1"},
+      {"Body = 3", "Body = 2"},
+      {"Padding = 1", "Padding = 0"}
+    ]
+
+    # A different property finds the fault when these are not in the
+    # configuration.
+    @no_window_agrees {"    WindowAgrees\n", ""}
+    @no_time_limit {"    NoTimeLimitAtReader\n", ""}
+
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("Http2Credit"))
+    end
+
+    test "the design has all its properties with a step of the full window" do
+      assert_holds(SpecModel.check("Http2Credit", [{"Step = 1", "Step = 2"}]))
+    end
+
+    test "the design has all its properties with a body of more than two windows" do
+      assert_holds(SpecModel.check("Http2Credit", [{"Body = 3", "Body = 5"}]))
+    end
+
+    test "the design has all its properties when one of two readers does not read" do
+      assert_holds(SpecModel.check("Http2Credit", @one_reader))
+    end
+
+    test "a window of a stream that goes back when the data comes is found" do
+      assert_violates(SpecModel.check("Http2Credit", bug("arrival")), "WindowAgrees")
+
+      assert_violates(
+        SpecModel.check("Http2Credit", [bug("arrival"), @no_window_agrees]),
+        "HeldBounded"
+      )
+    end
+
+    test "a credit of a stream that ended, given to a different stream, is found" do
+      assert_violates(
+        SpecModel.check("Http2Credit", [bug("stale_credit") | @one_reader]),
+        "WindowAgrees"
+      )
+
+      assert_violates(
+        SpecModel.check("Http2Credit", [bug("stale_credit"), @no_window_agrees | @one_reader]),
+        "HeldBounded"
+      )
+    end
+
+    test "a credit that the request does not send is found" do
+      assert_violates(SpecModel.check("Http2Credit", bug("credit_lost")), "WindowAgrees")
+
+      assert_violates(
+        SpecModel.check("Http2Credit", [bug("credit_lost"), @no_window_agrees, @no_time_limit]),
+        "ReaderGetsBody"
+      )
+    end
+
+    test "a credit that the request sends two times is found" do
+      assert_violates(SpecModel.check("Http2Credit", bug("credit_twice")), "WindowAgrees")
+
+      assert_violates(
+        SpecModel.check("Http2Credit", [
+          bug("credit_twice"),
+          @no_window_agrees,
+          {"Body = 3", "Body = 5"}
+        ]),
+        "HeldBounded"
+      )
+    end
+
+    test "a client that accepts more data than the window of a stream is found" do
+      assert_violates(
+        SpecModel.check("Http2Credit", bug("over_window_accepted")),
+        "HeldBounded"
+      )
+    end
+
+    test "padding that does not go back to the server is found" do
+      assert_violates(SpecModel.check("Http2Credit", bug("padding_kept")), "WindowAgrees")
+
+      assert_violates(
+        SpecModel.check("Http2Credit", [
+          bug("padding_kept"),
+          @no_window_agrees,
+          @no_time_limit,
+          {"Step = 1", "Step = 2"}
+        ]),
+        "ReaderGetsBody"
+      )
+    end
+
+    # The reader of "s1" does not read, and the request of "s2" stops.
+    test "a window of the connection that goes back only with a credit is found" do
+      assert_violates(
+        SpecModel.check("Http2Credit", [bug("connection_by_credit") | @one_reader]),
+        "ReaderGetsBody"
+      )
+    end
+
+    test "a time limit that applies while the server waits for the reader is found" do
+      assert_violates(
+        SpecModel.check("Http2Credit", bug("time_limit_always")),
+        "NoTimeLimitAtReader"
+      )
+    end
+
+    # The relation between the numbers: Step <= Window, and
+    # Limit <= Window - Step + 1.
+    test "a step of credit that is larger than the window is found" do
+      assert_violates(
+        SpecModel.check("Http2Credit", [{"Step = 1", "Step = 3"}, @no_time_limit]),
+        "ReaderGetsBody"
+      )
+    end
+
+    test "a limit of the request that is too large for the step of credit is found" do
+      assert_holds(SpecModel.check("Http2Credit", [{"Limit = 1", "Limit = 2"}]))
+
+      assert_violates(
+        SpecModel.check("Http2Credit", [{"Limit = 1", "Limit = 2"}, {"Step = 1", "Step = 2"}]),
+        "NoTimeLimitAtReader"
+      )
+    end
+  end
+
   describe "PipeAbort" do
     test "the design has all its properties" do
       assert_holds(SpecModel.check("PipeAbort"))

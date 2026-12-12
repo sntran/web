@@ -104,11 +104,39 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   # `receive_window` and the `receive_window` of a stream are the bytes of
   # DATA that the server can send: the payload of a DATA frame with its
   # padding (section 6.1). The client gives the bytes back with
-  # WINDOW_UPDATE when a window is at half of its size or less. It does
-  # this when the data comes, and it does not wait for a reader of the
-  # body: the process that owns the socket stops to read the socket when
-  # it has too much data. Thus a window of the client is never empty, and
-  # the client cannot see a server that sends more than a window.
+  # WINDOW_UPDATE. The window of the connection goes back when the data
+  # comes: at half of its size or less, the client gives back each byte
+  # that it took. Thus one response does not stop the other responses.
+  # The option `:flow` of `initiate/5` selects how the window of a stream
+  # goes back:
+  #
+  #   * `:arrival` (the default): when the data comes, as the window of
+  #     the connection. It does not wait for a reader of the body: the
+  #     process that owns the socket stops to read the socket when it has
+  #     too much data. This is for a connection with one request at a
+  #     time.
+  #   * `:credit`: only at `credit/3`. The caller tells the bytes of the
+  #     body that a reader took, and the stream gets a WINDOW_UPDATE frame
+  #     for them. Thus the data that no reader took is not larger than
+  #     the window of the stream. The padding has no reader: its bytes go
+  #     back when the frame comes. This is for a connection that many
+  #     requests share: see `Web.Dispatcher.HTTP.Multiplex` and
+  #     `tla/Http2Credit.tla`.
+  #
+  # A DATA frame that is larger than the window of its stream is a stream
+  # error of type FLOW_CONTROL_ERROR, and a DATA frame that is larger than
+  # the window of the connection is a connection error of the same type
+  # (section 6.9.1). The client tells its windows one time, in its first
+  # frames and before its first request, and it does not make them
+  # smaller after that. Thus the server has the windows at the start of
+  # each stream, and a window of the client is never smaller than the
+  # window that the server has: a server that obeys the windows gets no
+  # such error. A server that did not apply the settings of the client
+  # has the default window, which is smaller. With `:arrival`, a window
+  # of the client is larger than its half after each frame, and a frame
+  # is not larger than 16,384 bytes: the error cannot occur. With
+  # `:credit`, the window of a stream can be empty: a server that does
+  # not stop then gets the error, and does not fill the memory.
   #
   # ## The frames that the client sends in `stream/2`
   #
@@ -180,6 +208,9 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
             scheme: "https",
             authority: "",
             mode: :active,
+            # How the window of a stream goes back to the server: `:arrival`
+            # or `:credit`.
+            flow: :arrival,
             state: :handshaking,
             # The bytes of a frame that is not complete.
             buffer: "",
@@ -233,13 +264,15 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   @doc """
   A connection on an open socket. `hostname` and `port` give the
   pseudo-header field `:authority`. The option `:mode` is `:active` (the
-  default) or `:passive`. The socket closes when the connection cannot
-  start.
+  default) or `:passive`. The option `:flow` is `:arrival` (the default)
+  or `:credit`: see "Flow control" above. The socket closes when the
+  connection cannot start.
   """
   @spec initiate(:http | :https, term(), String.t(), :inet.port_number(), keyword()) ::
           {:ok, t()} | {:error, term()}
   def initiate(scheme, socket, hostname, port, options) do
     mode = Keyword.get(options, :mode, :active)
+    flow = Keyword.get(options, :flow, :arrival)
 
     settings = [
       no_rfc7540_priorities: true,
@@ -267,6 +300,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
          authority: HTTP1.host(scheme, hostname, port),
          mode: mode,
          settings_deadline: settings_deadline(options),
+         flow: flow,
          encoder: HPACK.encoder(),
          decoder: HPACK.decoder()
        }}
@@ -700,6 +734,41 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   end
 
   @doc """
+  Gives a part of the window of a request back to the server: a reader
+  took `bytes` of the body of its response. The stream gets a
+  WINDOW_UPDATE frame at once. This is for a connection with the option
+  `flow: :credit`. A request that ended has no effect.
+  """
+  @spec credit(t(), reference() | nil, pos_integer()) :: {:ok, t()} | {:error, t(), term()}
+  def credit(%__MODULE__{} = conn, ref, bytes) when is_integer(bytes) and bytes > 0 do
+    case conn.refs do
+      %{^ref => id} ->
+        stream = Map.fetch!(conn.streams, id)
+        stream = %{stream | receive_window: stream.receive_window + bytes}
+        send_data(conn, Frame.encode({:window_update, id, bytes}), id, stream)
+
+      _ended ->
+        {:ok, conn}
+    end
+  end
+
+  @doc """
+  The smallest credit that a caller gives to `credit/3`: half of the
+  window of a stream. A caller collects the bytes that a reader took, and
+  gives them at this size or more. Thus a response that is smaller sends
+  no WINDOW_UPDATE frame, and the server always has half of the window or
+  more when the reader took each byte.
+
+  A smaller step sends more frames, and it did not make a large body
+  faster in the measurements. A step that is much larger is not possible:
+  the server cannot send, and the caller holds less than its limit and
+  thus waits for the network with its time limit. See
+  `NoTimeLimitAtReader` in `tla/Http2Credit.tla`.
+  """
+  @spec credit_step() :: pos_integer()
+  def credit_step, do: div(@stream_window, 2)
+
+  @doc """
   Sends a PING frame with 8 bytes (section 6.7). The answer of the server
   is the event `{:pong, ref}` of `stream/2`.
   """
@@ -881,7 +950,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   # connection also when the stream is closed.
   defp handle({:data, id, data, end_stream?, padding}, conn, events) do
     size = Frame.flow_size(data, padding)
-    conn = connection_received(conn, size)
+    conn = connection_received(conn, size, events)
 
     case conn.streams do
       %{^id => stream} -> data(conn, id, stream, data, size, end_stream?, events)
@@ -1098,8 +1167,13 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
 
   # The bytes of a DATA frame leave the window of the connection. The
   # client gives the window back when it is at half of its size or less.
-  defp connection_received(conn, size) do
+  defp connection_received(conn, size, events) do
     case conn.receive_window - size do
+      # Section 6.9.1: the server does not send more than the window.
+      window when window < 0 ->
+        text = "the server sent more DATA than the window of the connection"
+        connection_error(conn, :flow_control_error, text, events)
+
       window when window <= div(@connection_window, 2) ->
         update = Frame.encode({:window_update, 0, @connection_window - window})
         %{conn | receive_window: @connection_window, out: [update | conn.out]}
@@ -1114,6 +1188,11 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
     received = stream.received + byte_size(data)
 
     cond do
+      # Section 6.9.1: the server does not send more than the window.
+      window < 0 ->
+        text = "the server sent more DATA than the window of the stream"
+        stream_error(conn, id, stream, :flow_control_error, {:flow_control_error, text}, events)
+
       # Section 8.1: a response starts with a HEADERS frame.
       stream.phase == :head ->
         text = "a DATA frame came before the header section of the response"
@@ -1126,6 +1205,14 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
 
       end_stream? ->
         end_stream(conn, id, %{stream | received: received}, [{:data, stream.ref, data} | events])
+
+      # The window goes back at `credit/3`. The padding has no reader: its
+      # bytes go back at once.
+      conn.flow == :credit ->
+        padding = size - byte_size(data)
+        stream = %{stream | receive_window: window + padding, received: received}
+        conn = %{conn | streams: Map.put(conn.streams, id, stream)}
+        {give_back(conn, id, padding), [{:data, stream.ref, data} | events]}
 
       window <= div(@stream_window, 2) ->
         update = Frame.encode({:window_update, id, @stream_window - window})
@@ -1140,6 +1227,11 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
          [{:data, stream.ref, data} | events]}
     end
   end
+
+  defp give_back(conn, _id, 0), do: conn
+
+  defp give_back(conn, id, bytes),
+    do: %{conn | out: [Frame.encode({:window_update, id, bytes}) | conn.out]}
 
   # The server ended the stream. Section 8.1.1: the body has the size of
   # its `content-length`. When the request body did not end, the client

@@ -630,7 +630,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       # `Web.Socket.TLS`.
       ciphers =
         if "h2" in Keyword.get(transport, :alpn_advertised_protocols, []) do
-          Enum.filter(:ssl.cipher_suites(:default, :"tlsv1.3"), &Web.Socket.TLS.http2_cipher?/1)
+          Enum.filter(:ssl.cipher_suites(:default, :"tlsv1.3"), &TLS.http2_cipher?/1)
         else
           Keyword.get(transport, :ciphers)
         end

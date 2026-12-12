@@ -28,21 +28,22 @@ defmodule Web.Socket.TLSTest do
       options = TLS.options("example.com")
 
       assert options[:server_name_indication] == ~c"example.com"
-      assert options[:versions] == [:"tlsv1.3", :"tlsv1.2"]
       assert options[:verify] == :verify_peer
       assert options[:depth] == 4
-      assert options[:secure_renegotiate] == true
-      assert options[:reuse_sessions] == true
       assert options[:customize_hostname_check] == [match_fun: &TLS.match_fun/2]
       assert is_function(options[:partial_chain], 1)
 
       assert Keyword.take(options, [:packet, :mode, :active]) ==
                [packet: :raw, mode: :binary, active: false]
 
-      # The certificate authorities of the system, and the default cipher
-      # suites of Erlang/OTP.
+      # The certificate authorities of the system. The versions, the cipher
+      # suites, the renegotiation, and the reuse of sessions are the
+      # defaults of Erlang/OTP.
       assert options[:cacerts] == :public_key.cacerts_get()
-      refute Keyword.has_key?(options, :ciphers)
+
+      for key <- [:versions, :ciphers, :secure_renegotiate, :reuse_sessions],
+          do: refute(Keyword.has_key?(options, key))
+
       refute Keyword.has_key?(options, :alpn_advertised_protocols)
 
       # Each option is one time in the options.
@@ -132,16 +133,6 @@ defmodule Web.Socket.TLSTest do
       options = TLS.options("example.com", tls_options: [cacertfile: file])
       assert options[:partial_chain].([authority]) == {:trusted_ca, authority}
       assert options[:partial_chain].([root.cert]) == :unknown_ca
-    end
-
-    test "gives the options of TLS 1.2 only with TLS 1.2" do
-      options = TLS.options("example.com", tls_options: [versions: [:"tlsv1.3"]])
-      refute Keyword.has_key?(options, :reuse_sessions)
-      refute Keyword.has_key?(options, :secure_renegotiate)
-
-      options = TLS.options("example.com", tls_options: [versions: [:"tlsv1.2"]])
-      assert options[:reuse_sessions] == true
-      assert options[:secure_renegotiate] == true
     end
 
     test "gives a server name with no brackets and no dot at its end" do
@@ -440,7 +431,11 @@ defmodule Web.Socket.TLSTest do
             {{:dns_id, ~c"127.0.0.1"}, {:iPAddress, [127, 0, 0, 1]}},
             {{:dns_id, ~c"example.com"}, {:uniformResourceIdentifier, ~c"https://example.com"}},
             {{:uri_id, ~c"https://example.com"}, {:dNSName, ~c"example.com"}},
-            {{:dns_id, ~c"example.com"}, {:rfc822Name, ~c"example.com"}}
+            {{:dns_id, ~c"example.com"}, {:rfc822Name, ~c"example.com"}},
+            # The Common Name of the subject is not the name of a server
+            # (RFC 9525). Erlang/OTP 27 and before gave it to the function
+            # in this form, for a certificate with no alternative name.
+            {~c"example.com", {:cn, ~c"example.com"}}
           ] do
         assert {reference, presented, TLS.match_fun(reference, presented)} ==
                  {reference, presented, false}

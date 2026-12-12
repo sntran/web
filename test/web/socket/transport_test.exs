@@ -139,7 +139,8 @@ defmodule Web.Socket.TransportTest do
   end
 
   describe "connect/3 to an IP address" do
-    test "gives a socket that is binary, raw, and passive, with a buffer of 64 KiB", context do
+    test "gives a socket that is binary, raw, and passive, with a buffer of 64 KiB and nodelay",
+         context do
       for host <- [{127, 0, 0, 1}, "127.0.0.1"] do
         assert {:ok, socket, times} = Transport.connect(host, context.port)
         assert {:ok, server} = :gen_tcp.accept(context.listener, 1_000)
@@ -148,8 +149,8 @@ defmodule Web.Socket.TransportTest do
         assert Transport.getopts(socket, [:mode, :packet, :active, :buffer]) ==
                  {:ok, [mode: :binary, packet: 0, active: false, buffer: 65_536]}
 
-        # Only the HTTP client asks for `nodelay`.
-        assert Transport.getopts(socket, [:nodelay]) == {:ok, [nodelay: false]}
+        # The socket sends each write at once.
+        assert Transport.getopts(socket, [:nodelay]) == {:ok, [nodelay: true]}
 
         # An address has no look-up, and a TCP connection has no handshake.
         assert {times.lookup_start, times.lookup_end} ==
@@ -164,14 +165,15 @@ defmodule Web.Socket.TransportTest do
       end
     end
 
-    test "keeps the mode of the socket, and takes the buffer of the caller", context do
-      options = [buffer: 4_096, mode: :list, packet: 4, active: true]
+    test "keeps the mode of the socket, and takes the buffer and nodelay of the caller",
+         context do
+      options = [buffer: 4_096, nodelay: false, mode: :list, packet: 4, active: true]
 
       assert {:ok, socket, _times} =
                Transport.connect({127, 0, 0, 1}, context.port, tcp_options: options)
 
-      assert Transport.getopts(socket, [:mode, :packet, :active, :buffer]) ==
-               {:ok, [mode: :binary, packet: 0, active: false, buffer: 4_096]}
+      assert Transport.getopts(socket, [:mode, :packet, :active, :buffer, :nodelay]) ==
+               {:ok, [mode: :binary, packet: 0, active: false, buffer: 4_096, nodelay: false]}
     end
 
     test "gives the error of the connect" do
@@ -529,7 +531,15 @@ defmodule Web.Socket.TransportTest do
                {:error, :test}
 
       assert_received {:connect, ~c"localhost", 7, options, 9}
-      assert options == [mode: :binary, packet: :raw, active: false, buffer: 65_536]
+
+      assert options == [
+               mode: :binary,
+               packet: :raw,
+               active: false,
+               buffer: 65_536,
+               nodelay: true
+             ]
+
       refute_received {:connect, _host, _port, _options, _timeout}
 
       assert Transport.connect("127.0.0.1", 7, connect_fun: connect) == {:error, :test}
@@ -576,7 +586,7 @@ defmodule Web.Socket.TransportTest do
       assert Transport.getopts(socket, [:mode, :packet, :active, :buffer]) ==
                {:ok, [buffer: 65_536, active: false, packet: :raw, mode: :binary]}
 
-      assert Transport.getopts(socket, [:nodelay]) == {:ok, [nodelay: false]}
+      assert Transport.getopts(socket, [:nodelay]) == {:ok, [nodelay: true]}
 
       # No protocol without the option `:alpn`.
       assert Transport.alpn(socket) == nil
@@ -585,6 +595,32 @@ defmodule Web.Socket.TransportTest do
       options = [alpn: ["http/1.1", "h2"]] ++ options
       assert {:ok, socket, _times} = Transport.connect("localhost", port, options)
       assert Transport.alpn(socket) == "h2"
+    end
+
+    test "uses TLS 1.3 or TLS 1.2, the default versions of Erlang/OTP", context do
+      options = [tls: true, tls_options: context.trust]
+
+      for {versions, protocol} <- [
+            {[:"tlsv1.3", :"tlsv1.2"], :"tlsv1.3"},
+            {[:"tlsv1.2", :"tlsv1.1"], :"tlsv1.2"}
+          ] do
+        port = tls_server(context.certificate, versions: versions)
+        assert {:ok, socket, _times} = Transport.connect("localhost", port, options)
+        assert :ssl.connection_information(socket, [:protocol]) == {:ok, [protocol: protocol]}
+      end
+
+      # A server with only an older version gets no connection: it has no
+      # cipher suite of the client.
+      port = tls_server(context.certificate, versions: [:"tlsv1.1"])
+
+      assert {:error, {:tls_alert, {:insufficient_security, _text}}} =
+               Transport.connect("localhost", port, options)
+
+      # The setting can give the versions.
+      port = tls_server(context.certificate)
+      set_env(:tls_options, versions: [:"tlsv1.2"])
+      assert {:ok, socket, _times} = Transport.connect("localhost", port, options)
+      assert :ssl.connection_information(socket, [:protocol]) == {:ok, [protocol: :"tlsv1.2"]}
     end
 
     test "sends the name of the host, and no IP address, as the server name", context do

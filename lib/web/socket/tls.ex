@@ -8,17 +8,22 @@ defmodule Web.Socket.TLS do
   #
   # The precedence, from the lowest:
   #
-  #   1. the defaults: TLS 1.3 and TLS 1.2, the check of the certificate
-  #      (`verify_peer`, a chain of 4 certificates at most), secure
-  #      renegotiation, the reuse of sessions, and the server name;
+  #   1. the defaults: the check of the certificate (`verify_peer`, a
+  #      chain of 4 certificates at most), and the server name;
   #   2. the setting `config :web, tls_options: [...]`;
   #   3. the options of the caller: `:tls_options`, then `:server_name`
   #      and `:alpn`;
   #   4. the socket is binary, raw, and passive. No option changes this.
   #
-  # The cipher suites are the default suites of Erlang/OTP for the
-  # versions: the options have no `:ciphers`, unless the setting gives one.
-  # The default suites have only AEAD ciphers.
+  # Each other option has the default of Erlang/OTP, unless the setting
+  # gives it:
+  #
+  #   * the versions are TLS 1.3 and TLS 1.2, or the versions of the
+  #     setting `:protocol_version` of the application `:ssl`;
+  #   * the cipher suites are the default suites for the versions. They
+  #     have only AEAD ciphers;
+  #   * the renegotiation of TLS 1.2 is secure (RFC 5746), and a
+  #     connection of TLS 1.2 can use a session again.
   #
   # With `verify_peer`, and when no option gives them:
   #
@@ -74,11 +79,8 @@ defmodule Web.Socket.TLS do
   def options(host, options \\ []) do
     [
       server_name_indication: server_name(host),
-      versions: versions(),
       verify: :verify_peer,
-      depth: 4,
-      secure_renegotiate: true,
-      reuse_sessions: true
+      depth: 4
     ]
     |> Keyword.merge(Web.Application.tls_options())
     |> Keyword.merge(Keyword.get(options, :tls_options, []))
@@ -86,7 +88,6 @@ defmodule Web.Socket.TLS do
     |> put_alpn(Keyword.get(options, :alpn, []))
     |> Keyword.merge(@socket_options)
     |> verify_options()
-    |> version_options()
   end
 
   @doc """
@@ -130,11 +131,6 @@ defmodule Web.Socket.TLS do
   defp put_alpn(options, []), do: options
   defp put_alpn(options, alpn), do: Keyword.put(options, :alpn_advertised_protocols, alpn)
 
-  defp versions do
-    available = Keyword.get(:ssl.versions(), :available)
-    Enum.filter([:"tlsv1.3", :"tlsv1.2"], &(&1 in available))
-  end
-
   defp verify_options(options) do
     if Keyword.get(options, :verify) == :verify_peer do
       options = put_cacerts(options)
@@ -145,14 +141,6 @@ defmodule Web.Socket.TLS do
     else
       options
     end
-  end
-
-  # The options of renegotiation and of the reuse of sessions are not for
-  # TLS 1.3.
-  defp version_options(options) do
-    if Enum.any?([:tlsv1, :"tlsv1.1", :"tlsv1.2"], &(&1 in Keyword.get(options, :versions, []))),
-      do: options,
-      else: Keyword.drop(options, [:reuse_sessions, :secure_renegotiate])
   end
 
   # The CA certificates of the option of the caller or of the setting,

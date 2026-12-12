@@ -399,7 +399,9 @@ versions. The connection pools read it when the application starts.
 
 The HTTP client of `fetch` is in the library. It has its own connection
 for HTTP/1.1 (RFC 9112), and it uses the connection functions of Mint for
-HTTP/2. A request with no header `User-Agent` gets the value
+HTTP/2. Its sockets come from the TCP and TLS client of `Web.connect/2`:
+the library has one client for `connect`, for `fetch`, and for a `tcp:`
+URL. A request with no header `User-Agent` gets the value
 `web/<version>`. A TLS connection offers the default cipher suites of
 Erlang/OTP. Each origin (a scheme, a host, and a port) has a pool of 25
 connections. A request waits for a free connection with no time limit, as
@@ -605,7 +607,8 @@ to_string(chunk.value)
 An IPv6 address has brackets, as in a URL: `Web.connect("[::1]:8080")`, or
 `Web.connect(%{hostname: "::1", port: 8080})`. For a name, the socket
 connects to each IPv4 address in sequence, and then to each IPv6 address,
-as `fetch` does. The socket reads its connection only when the readable
+as `fetch` does. The socket sends each write at once (the option `nodelay`
+of TCP). The socket reads its connection only when the readable
 side wants data: it asks for one message of the connection for each pull
 of the stream. Thus the readable side keeps the bytes of its high water
 mark at most (64 KiB), and one message more.
@@ -624,7 +627,8 @@ server selected.
 
 A TLS socket verifies the certificate of the server and its host name,
 with the trust store of the operating system. `fetch` does the same: the
-two functions have one TLS client, with TLS 1.3 and TLS 1.2. A wildcard
+two functions have one TLS client, with the default versions and cipher
+suites of Erlang/OTP (TLS 1.3 and TLS 1.2). A wildcard
 name of a certificate is for one label (`*.example.com` is for
 `a.example.com`, and not for `a.b.example.com`). A host that is an IP
 address must be in an entry `iPAddress` of the certificate, and the

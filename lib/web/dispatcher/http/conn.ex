@@ -29,8 +29,6 @@ defmodule Web.Dispatcher.HTTP.Conn do
     * `:transport_opts`: `:timeout`, the time for the connect, and options
       of the socket: options of `:gen_tcp` for `http`, and options of
       `:ssl` for `https`, which come before the setting `:tls_options`.
-      The socket has `nodelay: true`, unless an option or the setting
-      gives `nodelay: false`.
     * the options of `Mint.HTTP2`, for example `:client_settings`.
 
   The protocol is the protocol of Mint 1.x for the same options: with TLS,
@@ -57,32 +55,17 @@ defmodule Web.Dispatcher.HTTP.Conn do
     end
   end
 
-  # The socket sends each write at once. A request can be more than one
-  # write: the head and then each part of a stream body, or the last
-  # message of the TLS handshake and then the request. Without the option,
-  # a write waits for the acknowledgement of the write before it (the
-  # algorithm of Nagle), and the server can hold that acknowledgement for
-  # 40 ms.
-  @tcp_options [nodelay: true]
-
   defp transport_options(scheme, hostname, protocols, options) do
     {timeout, transport} = options |> Keyword.get(:transport_opts, []) |> Keyword.pop(:timeout)
     timeout = if timeout == nil, do: [], else: [timeout: timeout]
 
     case scheme do
       :http ->
-        [tcp_options: tcp_options(transport)] ++ timeout
+        [tcp_options: transport] ++ timeout
 
       :https ->
-        tls = [tls: true, host: hostname, alpn: alpn(protocols), tls_options: transport]
-        tls ++ [tcp_options: @tcp_options] ++ timeout
+        [tls: true, host: hostname, alpn: alpn(protocols), tls_options: transport] ++ timeout
     end
-  end
-
-  # The options of the caller stay first: `:gen_tcp` needs this for the
-  # option `:inet_backend`.
-  defp tcp_options(transport) do
-    if List.keymember?(transport, :nodelay, 0), do: transport, else: transport ++ @tcp_options
   end
 
   defp alpn([:http2]), do: ["h2"]

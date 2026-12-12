@@ -532,14 +532,40 @@ All notable changes to this project are documented in this file.
   `:ciphers` in `config :web, tls_options: [...]`.
 - The HTTP client of `Web.fetch/2` has its own HTTP/1.1 connection (RFC
   9112): a request encoder and a response parser. Mint stays for HTTP/2.
-  The library also opens the socket itself (`:gen_tcp` and `:ssl`), with
-  the same TLS checks as before, and selects the protocol with ALPN. The speed of a small `fetch` does not change. A caller sees the
-  same errors, with these changes: the field `module` of a
+  The library also opens the socket itself, with the TCP and TLS client
+  of the next entry, and selects the protocol with ALPN. The speed of a
+  small `fetch` does not change. A caller sees the same errors, with these changes: the field `module` of a
   `Mint.HTTPError` of HTTP/1.1 is an internal module of the library; a head
   of a response above 256 KiB gives `{:response_line_too_long, 262144}` or
   `{:max_header_list_size_exceeded, 262144}`; and two `content-length`
   values that are not the same give `{:invalid_content_length_header,
   value}` (the same values are one value, as RFC 9112 permits).
+- `Web.connect/2`, `fetch` of a `tcp:` URL, and `fetch` of an `http:` or
+  `https:` URL open their connections with one internal TCP and TLS
+  client. It is the client of `Web.connect/2`: the HTTP client is an HTTP
+  codec on its sockets, with no stream and no process between. The three
+  functions have the same look-up of a name, the same time limit (the
+  setting `:connect_timeout` is for the look-ups, the connects, and the
+  TLS handshake), and the same socket options. `Web.connect/2` and `fetch`
+  have one set of TLS options and one set of checks of the certificate:
+  the trust store, a chain of 4 certificates at most, the function for a
+  partial chain (a root that another root signed), and the default
+  versions (TLS 1.3 and TLS 1.2) and cipher suites of Erlang/OTP.
+- The options `:sni` and `:alpn` of `Web.connect/2` come before the
+  setting `:tls_options`. Before, the setting came first. The setting
+  cannot change the mode of a socket (`packet`, `mode`, and `active`).
+- A TLS handshake has no server name (SNI) for a host that is an IP
+  address (RFC 6066, section 3). The certificate must have the address in
+  an entry `iPAddress`. Before, the text of the address was the server
+  name.
+- Each socket of the library has a buffer of 64 KiB and the option
+  `nodelay` of TCP: it sends each write at once. Before, only the sockets
+  of `Web.connect/2` with no TLS and of `tcp:` had the buffer, and no
+  socket had `nodelay`. To get the algorithm of Nagle again for TLS
+  connections, put `nodelay: false` in the setting `:tls_options`.
+- The setting `:tls_options` does not take the options `inet4` and `inet6`
+  of Mint. The client connects to the IPv4 addresses of a name, and then
+  to its IPv6 addresses.
 - **Breaking:** `Web.fetch/2` blocks the bad ports of the Fetch Standard
   ("port blocking", step 7 of "main fetch"): a request to an `http:` or
   `https:` URL with a bad port, for example 25 or 6667, rejects with
@@ -1600,6 +1626,14 @@ All notable changes to this project are documented in this file.
 
 ### Security
 
+- The check of the host name of a certificate follows RFC 9525 for
+  `Web.connect/2` and `fetch`. The wildcard character is permitted only as
+  the complete first label, for one label: `*.example.com` is for
+  `a.example.com`. Before, `Web.connect/2` accepted a partial wildcard,
+  such as `f*.example.com` for `foo.example.com`. A host that is an IP
+  address matches only an entry `iPAddress` with the same bytes. Before,
+  `fetch` compared the text of the host, thus it also accepted a text
+  such as `127.1` for the address 127.0.0.1.
 - The HTTP/1.1 response parser refuses the responses of request smuggling
   and response splitting (RFC 9112, section 11): `transfer-encoding` with
   `content-length`, `content-length` values that are not the same, a bare
@@ -1615,6 +1649,23 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A name with only IPv6 addresses connects, in `Web.connect/2` and in
+  `fetch`. Before, the connect gave `:nxdomain`. A name with an IPv4
+  address that refuses the connection gets a connect to its IPv6
+  addresses also, for example a server that listens only on `::1` for
+  `localhost`.
+- A request of `Web.fetch/2` with a body from a stream, and each new
+  HTTPS connection of HTTP/1.1, waited approximately 40 ms for an
+  acknowledgement of the server (the algorithm of Nagle with a delayed
+  acknowledgement). A stream body of 2 chunks took 44 ms, and takes
+  0.5 ms. The first request on a new HTTPS connection took 48 ms, and
+  takes 5.5 ms. Two writes and then a read on a `Web.connect/2` socket
+  took 44 ms, and take 0.2 ms.
+- A new HTTPS connection of `Web.fetch/2` decoded each certificate of the
+  trust store for each handshake (approximately 1.5 ms). The check now
+  compares the bytes first.
+- A host with a dot at its end, such as `example.com.`, passes the check
+  of the certificate: the server name has no dot at its end (RFC 6066).
 - `Web.fetch/2` sends each byte of a header value that the Fetch Standard
   permits (each byte except 0x00, 0x0A, and 0x0D) over HTTP/1.1, also a
   control character and a byte above 0x7E. Mint refused these values.

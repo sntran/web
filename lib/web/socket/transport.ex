@@ -38,12 +38,21 @@ defmodule Web.Socket.Transport do
   #
   # ## The socket options
   #
-  # A socket is binary, raw, and passive: no option changes this. Its
-  # buffer is 64 KiB: a message of the socket has 64 KiB at most. The
-  # default buffer of `:gen_tcp` gives messages of approximately 9 KiB: a
-  # read of 64 MiB on a `Web.connect/2` socket gave 426 MiB/s with the
-  # default, and 1466 MiB/s with this buffer. A caller can give other
-  # options of `:gen_tcp`: the HTTP client asks for `nodelay`.
+  # A socket is binary, raw, and passive: no option changes this. It has
+  # two more options, unless the caller gives them:
+  #
+  #   * `buffer: 65_536`: a message of the socket has 64 KiB at most. The
+  #     default buffer of `:gen_tcp` gives messages of approximately 9 KiB:
+  #     a read of 64 MiB on a `Web.connect/2` socket gave 426 MiB/s with
+  #     the default, and 1466 MiB/s with this buffer.
+  #   * `nodelay: true`: the socket sends each write at once. Without the
+  #     option, a write waits for the acknowledgement of the write before
+  #     it (the algorithm of Nagle), and the peer can hold that
+  #     acknowledgement for 40 ms. Two writes and then a read are frequent:
+  #     the head and the body of a request, each part of a stream body, or
+  #     the last message of the TLS handshake and then the first data. Two
+  #     writes and one read on a `Web.connect/2` socket took 44 ms without
+  #     the option, and 0.2 ms with it.
   #
   # ## The time limits
   #
@@ -56,7 +65,7 @@ defmodule Web.Socket.Transport do
 
   # The time for the TLS handshake of `upgrade/3`.
   @handshake_timeout 5_000
-  @buffer 65_536
+  @defaults [buffer: 65_536, nodelay: true]
   @socket_options [mode: :binary, packet: :raw, active: false]
 
   @type socket :: :gen_tcp.socket() | :ssl.sslsocket()
@@ -130,7 +139,7 @@ defmodule Web.Socket.Transport do
         secure?: true,
         test?: Keyword.has_key?(options, :ssl_connect_fun),
         connect: Keyword.get(options, :ssl_connect_fun, &:ssl.connect/4),
-        options: put_buffer(Keyword.merge(tcp_options, TLS.options(host, options)))
+        options: put_defaults(Keyword.merge(tcp_options, TLS.options(host, options)))
       }
     else
       %{
@@ -138,14 +147,15 @@ defmodule Web.Socket.Transport do
         secure?: false,
         test?: Keyword.has_key?(options, :connect_fun),
         connect: Keyword.get(options, :connect_fun, &:gen_tcp.connect/4),
-        options: put_buffer(tcp_options ++ @socket_options)
+        options: put_defaults(tcp_options ++ @socket_options)
       }
     end
   end
 
-  # The buffer of the module, when the caller gives none.
-  defp put_buffer(options) do
-    if List.keymember?(options, :buffer, 0), do: options, else: options ++ [buffer: @buffer]
+  # The buffer and `nodelay` of the module, when the caller does not give
+  # them. The options of the caller stay first.
+  defp put_defaults(options) do
+    options ++ Enum.reject(@defaults, fn {key, _value} -> List.keymember?(options, key, 0) end)
   end
 
   defp address(host) when is_tuple(host), do: {:ok, host}
@@ -163,7 +173,7 @@ defmodule Web.Socket.Transport do
 
   defp lookup?(plan) do
     Application.get_env(:kernel, :inet_backend, :inet) == :inet and
-      :inet_db.tcp_module() == :inet_tcp and
+      Keyword.get(:inet.get_rc(), :tcp, :inet_tcp) == :inet_tcp and
       not Enum.any?(plan.options, &family_option?/1)
   end
 

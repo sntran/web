@@ -625,17 +625,26 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       assert Keyword.get(library, :ciphers) == Keyword.get(transport, :ciphers)
       mint = if transport[:ciphers], do: mint, else: Keyword.delete(mint, :ciphers)
 
-      # The library gives the buffer of its sockets: see
-      # `Web.Socket.Transport`. The HTTP client gives `nodelay: true`,
-      # unless the caller gives the option. Each option is one time in the
-      # options.
+      # The library gives the buffer and `nodelay: true` to its sockets,
+      # unless the caller gives the option: see `Web.Socket.Transport`.
+      # Each option is one time in the options.
       assert Keyword.get(library, :buffer) == 65_536
       assert Keyword.get(library, :nodelay) == Keyword.get(transport, :nodelay, true)
       assert Keyword.keys(library) == Enum.uniq(Keyword.keys(library))
       socket = if Keyword.has_key?(transport, :nodelay), do: [:buffer], else: [:buffer, :nodelay]
 
+      # The library gives no versions, and no options of the renegotiation
+      # and of the reuse of sessions: the connect uses the defaults of
+      # Erlang/OTP, which are the values that Mint gives. A caller that
+      # gives the option `:versions` gets it with no change.
+      assert Keyword.get(library, :versions) == Keyword.get(transport, :versions)
+      refute Keyword.has_key?(library, :secure_renegotiate)
+      refute Keyword.has_key?(library, :reuse_sessions)
+      defaults = [:secure_renegotiate, :reuse_sessions]
+      defaults = if transport[:versions], do: defaults, else: [:versions | defaults]
+
       assert Enum.sort(Keyword.drop(library, socket ++ functions)) ==
-               Enum.sort(Keyword.drop(mint, functions))
+               Enum.sort(Keyword.drop(mint, functions ++ defaults))
 
       {library, mint}
     end

@@ -7,6 +7,8 @@ defmodule Web.WPT.QuickJS.WebSocketTest do
   #
   # The files of `stream/tentative/` with the variant `?default` are in
   # `Web.WPT.QuickJS.WebSocketStreamTest`: they need a longer linger time.
+  # `Create-blocked-port.any.js` is in `Web.WPT.QuickJS.ProxyTest`: its
+  # `META: pac` changes a setting of the application.
   #
   # A file with the lines `// META: variant=...` runs one time for each
   # variant that the server can run. This module has the variant `?default`
@@ -44,7 +46,6 @@ defmodule Web.WPT.QuickJS.WebSocketTest do
     "websockets/Close-server-initiated-close.any.js?default",
     "websockets/Close-undefined.any.js?default",
     "websockets/Create-asciiSep-protocol-string.any.js?default",
-    "websockets/Create-blocked-port.any.js",
     "websockets/Create-extensions-empty.any.js?default",
     "websockets/Create-http-urls.any.js",
     "websockets/Create-invalid-urls.any.js",

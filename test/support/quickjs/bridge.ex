@@ -78,6 +78,7 @@ defmodule Web.Test.QuickJS.Bridge do
   alias Web.Performance.Mark, as: PerformanceMark
   alias Web.Platform.Test, as: WPT
   alias Web.Test.QuickJS
+  alias Web.Test.QuickJS.PAC
   alias Web.Test.QuickJS.Server
   alias Web.Test.QuickJS.Server.Substitution
 
@@ -311,6 +312,7 @@ defmodule Web.Test.QuickJS.Bridge do
     group = spawn_group_leader(Process.group_leader())
     scripts = meta_scripts(source, Path.dirname(path))
     server = server(path, source, scripts, group)
+    proxy = pac(source, Path.dirname(path), server)
     page = page(path, server) <> query
 
     start = %{
@@ -379,16 +381,18 @@ defmodule Web.Test.QuickJS.Bridge do
     send_line(start)
 
     try do
-      loop(%{
-        port: port,
-        line: "",
-        results: %{},
-        order: [],
-        log: [],
-        done: nil,
-        error: nil,
-        at: now()
-      })
+      PAC.use(proxy, fn ->
+        loop(%{
+          port: port,
+          line: "",
+          results: %{},
+          order: [],
+          log: [],
+          done: nil,
+          error: nil,
+          at: now()
+        })
+      end)
     after
       if server, do: Server.stop(server)
       stop_group(group)
@@ -577,12 +581,33 @@ defmodule Web.Test.QuickJS.Bridge do
   # WPT, or a path from the directory of the test. The server of WPT
   # rewrites some paths from the root (`Server.rewrite/1`).
   defp meta_scripts(source, dir) do
-    for [_line, script] <- Regex.scan(~r{^// META: script=(\S+)}m, source) do
-      if String.starts_with?(script, "/") do
-        script |> String.trim_leading("/") |> Server.rewrite()
-      else
-        dir |> Path.join(script) |> Path.expand("/") |> String.trim_leading("/")
-      end
+    for [_line, script] <- Regex.scan(~r{^// META: script=(\S+)}m, source),
+        do: meta_path(script, dir)
+  end
+
+  defp meta_path("/" <> path, _dir), do: Server.rewrite(path)
+
+  defp meta_path(path, dir),
+    do: dir |> Path.join(path) |> Path.expand("/") |> String.trim_leading("/")
+
+  # `// META: pac=...` names a proxy auto-config file, as `script` names a
+  # helper script. The proxy is for the time of the run, and only with the
+  # server of the run: see `Web.Test.QuickJS.PAC`.
+  defp pac(_source, _dir, nil), do: nil
+
+  defp pac(source, dir, server) do
+    case Regex.run(~r{^// META: pac=(\S+)}m, source) do
+      [_line, file] ->
+        text =
+          case script(meta_path(file, dir), server) do
+            %{source: text} -> text
+            path -> File.read!(path)
+          end
+
+        PAC.setting(text, server)
+
+      nil ->
+        nil
     end
   end
 

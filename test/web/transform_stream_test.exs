@@ -7,6 +7,7 @@ defmodule Web.TransformStreamTest do
   import ExUnit.CaptureLog
 
   alias Web.ReadableStreamDefaultReader, as: Reader
+  alias Web.Test.Signals
   alias Web.Test.StreamEngine
   alias Web.TransformStreamDefaultController, as: Controller
   alias Web.WritableStreamDefaultWriter, as: Writer
@@ -526,7 +527,7 @@ defmodule Web.TransformStreamTest do
       # the owner rule, and then it grants the lock of the request. The owner
       # failed, thus the readable side stops at once after its end: a stop
       # comes only after the end of a stream.
-      monitor = Process.monitor(readable)
+      monitor = Signals.monitor(readable)
       Process.exit(writable, :kill)
       assert %Reader{} = Task.await(reader, :infinity)
 

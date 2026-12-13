@@ -12,6 +12,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
   alias Web.Dispatcher.HTTP.HTTP2.Frame
   alias Web.Dispatcher.HTTP.Multiplex
   alias Web.Dispatcher.HTTP.Pool
+  alias Web.Test.Signals
 
   @moduletag capture_log: true
 
@@ -697,7 +698,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       promise = fetch(context.base <> "/hold")
       [_handler] = held(1)
       mux = multiplex(context)
-      ref = Process.monitor(mux)
+      ref = Signals.monitor(mux)
 
       :ok = stop_supervised(context.server)
       assert %TypeError{} = catch_exit(await(promise))
@@ -925,7 +926,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       context = start_server(http_2_options: [max_requests: 1])
       assert await(fetch(context.base <> "/")).status == 200
       mux = multiplex(context)
-      ref = Process.monitor(mux)
+      ref = Signals.monitor(mux)
 
       # The server refuses the second stream: the request did not run, and
       # goes on a new connection.

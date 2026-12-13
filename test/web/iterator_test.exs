@@ -10,6 +10,7 @@ defmodule Web.IteratorTest do
   alias Web.Promise
   alias Web.RangeError
   alias Web.Test.ScriptedIterator, as: Script
+  alias Web.Test.Signals
   alias Web.TypeError
 
   doctest Web.Iterator
@@ -194,7 +195,7 @@ defmodule Web.IteratorTest do
         end)
 
       assert_receive {:iterator, iterator}
-      monitor = Process.monitor(iterator.pid)
+      monitor = Signals.monitor(iterator.pid)
       Process.exit(owner, :kill)
       assert_receive {:DOWN, ^monitor, :process, _pid, :normal}
     end

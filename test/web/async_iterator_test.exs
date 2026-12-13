@@ -11,6 +11,7 @@ defmodule Web.AsyncIteratorTest do
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultController, as: Controller
   alias Web.Test.ScriptedIterator, as: Script
+  alias Web.Test.Signals
   alias Web.TypeError
 
   doctest Web.AsyncIterator
@@ -293,7 +294,7 @@ defmodule Web.AsyncIteratorTest do
         end)
 
       assert_receive {:iterator, iterator, %{value: 1}}
-      monitor = Process.monitor(iterator.pid)
+      monitor = Signals.monitor(iterator.pid)
       Process.exit(owner, :kill)
       assert_receive {:DOWN, ^monitor, :process, _pid, :normal}
       assert_received :closed
@@ -1730,7 +1731,7 @@ defmodule Web.AsyncIteratorTest do
       assert await(first) == done()
       assert await(second) == done()
 
-      monitor = Process.monitor(iterator.pid)
+      monitor = Signals.monitor(iterator.pid)
       send(job, {:go, :ignored})
       assert_receive {:DOWN, ^monitor, :process, _pid, :normal}
     end

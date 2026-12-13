@@ -10,6 +10,7 @@ defmodule Web.EventTargetTest do
   alias Web.Internal.EventTarget.Dispatch
   alias Web.Internal.EventTarget.Runner
   alias Web.Internal.EventTarget.Store
+  alias Web.Test.Signals
 
   defmodule Target do
     defstruct [:label]
@@ -118,7 +119,7 @@ defmodule Web.EventTargetTest do
       system = start_runner()
       runner = system.runner
       monitor = Process.monitor(runner)
-      store_monitor = Process.monitor(system.store)
+      store_monitor = Signals.monitor(system.store)
 
       send(runner, :unexpected)
       _state = :sys.get_state(runner)

@@ -8,6 +8,7 @@ defmodule Web.AbortSignalEventTest do
   alias Web.AbortSignal
   alias Web.Event
   alias Web.EventTarget
+  alias Web.Test.Signals
   alias Web.Test.StreamEngine
 
   defp listen(signal, name) do
@@ -299,7 +300,7 @@ defmodule Web.AbortSignalEventTest do
       await_queue(source.pid, 1)
       Process.exit(dependent.pid, :kill)
       await_queue(source.pid, 2)
-      monitor = Process.monitor(aborter)
+      monitor = Signals.monitor(aborter)
       :erlang.resume_process(source.pid)
 
       assert_receive {:DOWN, ^monitor, :process, ^aborter, :normal}

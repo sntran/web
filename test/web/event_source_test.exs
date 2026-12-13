@@ -7,6 +7,7 @@ defmodule Web.EventSourceTest do
 
   alias Web.EventSource
   alias Web.Test.EventStreamServer, as: Server
+  alias Web.Test.Signals
 
   doctest Web.EventSource
 
@@ -737,7 +738,7 @@ defmodule Web.EventSourceTest do
 
       assert_receive {:source, source}
       assert_receive {:event_stream_request, conn, _request}
-      ref = Process.monitor(source.address)
+      ref = Signals.monitor(source.address)
       send(holder, :stop)
       assert_receive {:DOWN, ^ref, :process, _pid, :normal}
       assert EventSource.ready_state(source) == EventSource.closed()

@@ -24,6 +24,7 @@ defmodule Web.WebSocketTunnelTest do
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultReader, as: Reader
   alias Web.Test.HTTP2ScriptServer, as: Server
+  alias Web.Test.Signals
   alias Web.TestProxy
   alias Web.TestWebSocketServer, as: WebSocketServer
   alias Web.WebSocket
@@ -852,7 +853,7 @@ defmodule Web.WebSocketTunnelTest do
     test "of the server ends the stream with no reset" do
       context = start()
       socket = open(context)
-      ref = Process.monitor(socket.address)
+      ref = Signals.monitor(socket.address)
       server_frame(context, 0x8, <<1001::16, "away">>)
       assert client_frame(1) == {0x8, <<1001::16>>}
       Server.frames(context.server, [{:data, 1, "", true, nil}])
@@ -870,7 +871,7 @@ defmodule Web.WebSocketTunnelTest do
       context = start()
       {holder, socket} = holder(context.url)
       _fields = connect_fields(1)
-      ref = Process.monitor(socket.address)
+      ref = Signals.monitor(socket.address)
       send(holder, :stop)
       assert_receive {:DOWN, ^ref, :process, _pid, :normal}, 5_000
       assert_receive {:frame, {:rst_stream, 1, :cancel}}, 5_000
@@ -885,7 +886,7 @@ defmodule Web.WebSocketTunnelTest do
       settle(context, socket.address)
       assert WebSocket.ready_state(socket) == WebSocket.open()
 
-      ref = Process.monitor(socket.address)
+      ref = Signals.monitor(socket.address)
       send(holder, :stop)
       assert client_frame(1) == {0x8, ""}
       server_frame(context, 0x8, <<1000::16>>, true)

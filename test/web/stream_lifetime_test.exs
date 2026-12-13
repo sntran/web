@@ -5,6 +5,7 @@ defmodule Web.StreamLifetimeTest do
 
   use Web
 
+  alias Web.Test.Signals
   alias Web.Test.StreamEngine
 
   @linger 100
@@ -593,12 +594,25 @@ defmodule Web.StreamLifetimeTest do
     end
 
     test "does not stop the stream when the owner stops and the cancel callback raises" do
-      stream =
-        in_short_process(fn ->
-          ReadableStream.new(%{cancel: fn _reason -> raise "no cancel" end})
+      test = self()
+
+      owner =
+        spawn(fn ->
+          send(
+            test,
+            {:stream, ReadableStream.new(%{cancel: fn _reason -> raise "no cancel" end})}
+          )
+
+          receive do
+            :stop -> :ok
+          end
         end)
 
-      monitor = Process.monitor(stream.controller_pid)
+      # The monitor comes before the stop of the owner: the stream can stop
+      # soon after its owner.
+      assert_receive {:stream, stream}
+      monitor = Signals.monitor(stream.controller_pid)
+      send(owner, :stop)
       assert_receive {:DOWN, ^monitor, :process, _pid, :normal}, 2_000
     end
 

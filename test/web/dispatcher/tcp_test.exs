@@ -11,6 +11,7 @@ defmodule Web.Dispatcher.TCPTest do
   alias Web.ReadableStreamDefaultReader
   alias Web.Request
   alias Web.Response
+  alias Web.Test.Signals
 
   defmodule TCPServer do
     # credo:disable-for-next-line
@@ -441,7 +442,7 @@ defmodule Web.Dispatcher.TCPTest do
 
       assert_receive {:promise, promise}, 1_000
       eventually(fn -> match?({%{phase: :connect}, _inflight}, connection(promise.pid)) end)
-      monitor = Process.monitor(promise.pid)
+      monitor = Signals.monitor(promise.pid)
 
       Process.exit(owner, :kill)
       assert_receive {:DOWN, ^monitor, :process, _pid, :normal}, 1_000

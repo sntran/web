@@ -9,6 +9,7 @@ defmodule Web.FormDataTest do
   alias Web.AsyncContext
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultReader
+  alias Web.Test.Signals
   alias Web.Test.StreamEngine
   alias Web.TestSupport.CrashReport
 
@@ -2006,7 +2007,7 @@ defmodule Web.FormDataTest do
       _reader = ReadableStream.get_reader(file.stream)
       waiter = call_result(fn -> Web.FormData.get(form, "after") end)
       wait_for_pending(form.coordinator, 1)
-      monitor = Process.monitor(form.coordinator)
+      monitor = Signals.monitor(form.coordinator)
 
       send(owner, :stop)
       assert_receive {:DOWN, ^monitor, :process, _pid, :shutdown}

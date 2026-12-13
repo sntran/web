@@ -649,6 +649,17 @@ defmodule Web.WebSocketTunnelTest do
       assert_receive {:frame, {:rst_stream, 1, :cancel}}, 5_000
     end
 
+    test "a message larger than the limit fails the connection with 1009" do
+      set_env(:web_socket_max_message_size, 10)
+      context = start()
+      _socket = open(context)
+      server_frame(context, 0x1, "eleven char")
+      assert client_frame(1) == {0x8, <<1009::16>>}
+      assert_receive {:event, "close", %{was_clean: false, code: 1006}}, 5_000
+      assert_receive {:frame, {:data, 1, "", true, _padding}}, 5_000
+      assert_receive {:frame, {:rst_stream, 1, :cancel}}, 5_000
+    end
+
     test "a write of a WebSocketStream completes when the connection sent the bytes" do
       context = start()
       stream = WebSocketStream.new(context.url)

@@ -5,7 +5,10 @@ defmodule Web.Test.QuickJS.WPT do
   # runs against the library: see `Web.Test.QuickJS.Bridge`.
   #
   # The file `test/wpt/quickjs/expectations/<path of the test>.json` lists
-  # each test that does not pass, with the group of its cause. A test that is
+  # each test that does not pass, with the group of its cause. A variant of
+  # a file, such as `websockets/Close-1000.any.js?wss`, has its own list:
+  # `<path of the test>.<variant>.json`, for example
+  # `websockets/Close-1000.any.js.wss.json`. A test that is
   # not in the list must pass. A test in the list that passes is also an
   # error: remove it from the list, as the library now follows the Standard.
   # The exception is a test with a group of `@unstable`: its result can
@@ -29,7 +32,9 @@ defmodule Web.Test.QuickJS.WPT do
   @slow_calls "runner: each call waits until the library is at rest, and the test allows 200 ms for some calls"
   @deferred_race "runner: a deferred call of the layer and the next statement of JavaScript race"
   @slow_marks "runner: each call waits until the library is at rest, and the test allows 20 ms between two calls"
-  @unstable [@real_time, @slow_calls, @deferred_race, @slow_marks]
+  @no_pac "runner: no proxy auto-config (PAC), thus the host of a blocked port does not resolve, and the error can come before the listener"
+  @fast_send "runner: on a busy machine, the server of the run can send the messages of the test in less than the 2 seconds of the test"
+  @unstable [@real_time, @slow_calls, @deferred_race, @slow_marks, @no_pac, @fast_send]
 
   @doc "Runs the WPT file at `path`, and compares the results with the list."
   def check!(path) do
@@ -142,7 +147,7 @@ defmodule Web.Test.QuickJS.WPT do
     :ok
   end
 
-  defp file(path), do: Path.join(@root, path <> ".json")
+  defp file(path), do: Path.join(@root, String.replace(path, "?", ".", global: false) <> ".json")
   defp relative(path), do: Path.relative_to(path, File.cwd!())
 
   @doc """
@@ -195,7 +200,8 @@ defmodule Web.Test.QuickJS.WPT do
     ] ++
       microtask_causes() ++
       file_api_dom_causes() ++
-      server_causes() ++ performance_causes() ++ event_source_causes() ++ base_causes()
+      server_causes() ++
+      performance_causes() ++ event_source_causes() ++ web_socket_causes() ++ base_causes()
   end
 
   # The rules of the files of server-sent events (`EventSource`).
@@ -230,6 +236,73 @@ defmodule Web.Test.QuickJS.WPT do
       # `window.stop()`.
       {:path, "eventsource/eventsource-request-cancellation.window.js",
        "runner: no event load, and no window.stop()"}
+    ]
+  end
+
+  # The rules of the files of `websockets/`.
+  defp web_socket_causes do
+    clean_close =
+      "runner: the server ends a connection with a TCP close, not a reset, thus the library sees a clean close"
+
+    [
+      # `Create-blocked-port.any.js` needs the PAC file of its META line: it
+      # sends the hosts `bad-port-<port>.wpt` to the HTTPS port of WPT. The
+      # name does not resolve: the error comes from the DNS look-up, at a
+      # time that changes from run to run. The library fires the event
+      # `error` before the test adds its listener when the look-up fails
+      # first.
+      {:test, "websockets/Create-blocked-port.any.js", "Basic check",
+       "runner: no proxy auto-config (PAC), thus the host names of .wpt do not resolve"},
+      {:test, "websockets/Create-blocked-port.any.js", ~r/^WebSocket blocked port test /,
+       @no_pac},
+      # `ws.close()` in the state CONNECTING fires `error` and `close` in the
+      # process of the socket at once. The bridge answers the call when the
+      # library is at rest, thus the listeners run before `close()`
+      # returns. In a browser, the events come in a later task.
+      {:path, "websockets/interfaces/WebSocket/close/close-connecting-async.any.js",
+       "runner: the bridge answers a call when the library is at rest, thus the events of the call run before it returns"},
+      # The option bag of the constructor (`{protocols}`) and the option
+      # `targetAddressSpace` of Local Network Access are proposals: the
+      # constructor of the WebSockets Standard takes a string or a sequence.
+      {:path, "websockets/constructor/option-bag.any.js",
+       "standard: the test checks an option bag of the constructor that the WebSockets Standard does not have"},
+      {:path, "websockets/constructor/target-address-space.any.js",
+       "scope: a server runtime has no Local Network Access (targetAddressSpace)"},
+      # The page of a `.https.` file is on HTTPS in WPT. A server runtime has
+      # no secure context and blocks no mixed content.
+      {:path, "websockets/mixed-content.https.any.js",
+       "scope: a server runtime has no secure context, thus no check of mixed content"},
+      {:test, "websockets/basic-auth.any.js",
+       "HTTP basic authentication should work with WebSockets",
+       "library: the opening handshake does not send the credentials of the URL"},
+      # The close algorithm of the writable side of the pull request
+      # whatwg/websockets#48 starts the closing handshake and returns:
+      # `close()` of the writer does not wait for the end of the handshake.
+      {:test, "websockets/stream/tentative/close.any.js",
+       "writer close() promise should not resolve until handshake completes",
+       "standard: in whatwg/websockets#48, close() of the writable side does not wait for the closing handshake"},
+      # The server sends its close frame, then reads a message of the client
+      # in the place of the close frame of the client: this is an error of
+      # `pywebsocket3` (`ConnectionTerminatedException`). Python then closes
+      # the socket with bytes that it did not read, and the system sends a
+      # reset: the close is not clean. The server of the runner reads until
+      # the client closes (see `Web.Test.QuickJS.Server.WebSocket`).
+      {:test, "websockets/stream/tentative/remote-close.any.js",
+       "close with unwritten data should not be considered clean", clean_close},
+      {:test, "websockets/stream/tentative/write.any.js",
+       ~r/^(a write that was incomplete at close time should reject|garbage collection after close with a pending write promise should not crash)$/,
+       clean_close},
+      # The server measures the time that 16 messages of 1 MiB take, while
+      # the test reads no message for 2 seconds. In 1 full run of the
+      # module of 4, on a busy machine, the time was 0.12 seconds. The run
+      # of this file alone passed 20 times of 20.
+      {:test, "websockets/stream/tentative/backpressure-receive.any.js",
+       "backpressure should be applied to received messages", @fast_send},
+      # A buffer goes to the library as its bytes, with no flag of a
+      # resizable buffer or of a shared buffer.
+      {:test, "websockets/stream/tentative/write.any.js",
+       ~r/^writing a (resizable ArrayBuffer|view on a shared buffer) should be rejected$/,
+       "runner: a buffer goes to the library as its bytes, with no resizable or shared flag"}
     ]
   end
 
@@ -588,10 +661,10 @@ defmodule Web.Test.QuickJS.WPT do
   end
 
   defp match({:test, test_path, %Regex{} = regex, group}, path, name, _message),
-    do: if(path == test_path and Regex.match?(regex, name), do: group)
+    do: if(same_file?(path, test_path) and Regex.match?(regex, name), do: group)
 
   defp match({:test, test_path, test_name, group}, path, name, _message),
-    do: if(path == test_path and name == test_name, do: group)
+    do: if(same_file?(path, test_path) and name == test_name, do: group)
 
   defp match({:path, prefix, group}, path, _name, _message),
     do: if(String.starts_with?(path, prefix), do: group)
@@ -605,6 +678,11 @@ defmodule Web.Test.QuickJS.WPT do
       name -> group <> name
     end
   end
+
+  # A rule for a file is also for each variant of the file. A rule for a
+  # variant, such as `websockets/Close-1000.any.js?wss`, is only for it.
+  defp same_file?(path, test_path),
+    do: path == test_path or String.starts_with?(path, test_path <> "?")
 
   defp capture(regex, message) do
     case Regex.run(regex, message) do

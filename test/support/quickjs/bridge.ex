@@ -105,6 +105,7 @@ defmodule Web.Test.QuickJS.Bridge do
     "AbortSignal" => Web.AbortSignal,
     "Blob" => Web.Blob,
     "ByteLengthQueuingStrategy" => Web.ByteLengthQueuingStrategy,
+    "CloseEvent" => Web.CloseEvent,
     "CompressionStream" => Web.CompressionStream,
     "CountQueuingStrategy" => Web.CountQueuingStrategy,
     "CustomEvent" => Web.CustomEvent,
@@ -143,6 +144,9 @@ defmodule Web.Test.QuickJS.Bridge do
     "URL" => Web.URL,
     "URLPattern" => Web.URLPattern,
     "URLSearchParams" => Web.URLSearchParams,
+    "WebSocket" => Web.WebSocket,
+    "WebSocketError" => Web.WebSocketError,
+    "WebSocketStream" => Web.WebSocketStream,
     "WritableStream" => Web.WritableStream,
     "WritableStreamDefaultController" => Web.WritableStreamDefaultController,
     "WritableStreamDefaultWriter" => Web.WritableStreamDefaultWriter
@@ -168,19 +172,27 @@ defmodule Web.Test.QuickJS.Bridge do
       "dom/",
       "fetch/api/abort",
       "fetch/api/request",
-      "fetch/api/response"
+      "fetch/api/response",
+      "websockets/stream/"
     ],
     "AbortSignal" => [
       "streams/",
       "dom/",
       "fetch/api/abort",
       "fetch/api/request",
-      "fetch/api/response"
+      "fetch/api/response",
+      "websockets/stream/"
     ],
     # Server-sent events: the definitions come from `html.idl`, see
     # `extra_idls/1`.
     "EventSource" => ["eventsource/"],
-    "MessageEvent" => ["eventsource/"],
+    "MessageEvent" => ["eventsource/", "websockets/"],
+    # The WebSockets Standard, and the interfaces of the pull request
+    # whatwg/websockets#48: see `extra_idls/1`.
+    "CloseEvent" => ["websockets/"],
+    "WebSocket" => ["websockets/"],
+    "WebSocketError" => ["websockets/"],
+    "WebSocketStream" => ["websockets/"],
     # The tests of the Performance Timeline, of Resource Timing, and of
     # User Timing. Their global object has `performance`.
     "Performance" => @performance_paths,
@@ -193,10 +205,17 @@ defmodule Web.Test.QuickJS.Bridge do
     "PerformanceServerTiming" => @performance_paths
   }
 
-  # The suites whose `fetch` goes to the library, and the suite of
-  # `EventSource`: the library fetches from the server of WPT of the run.
-  # See `server/4`.
-  @served ["fetch/", "FileAPI/", "resource-timing/", "performance-timeline/", "eventsource/"]
+  # The suites whose `fetch` goes to the library, and the suites of
+  # `EventSource` and of `WebSocket`: the library connects to the server of
+  # WPT of the run. See `server/4`.
+  @served [
+    "fetch/",
+    "FileAPI/",
+    "resource-timing/",
+    "performance-timeline/",
+    "eventsource/",
+    "websockets/"
+  ]
 
   # The suites whose page loads its scripts with a fetch of the library,
   # which makes their "resource" entries. See `load_page/3`.
@@ -244,9 +263,18 @@ defmodule Web.Test.QuickJS.Bridge do
   # Definitions of other Standards that the files above use.
   @local_idls [Path.expand("../wpt/quickjs/event_handler.idl", __DIR__)]
 
+  # The interfaces of the pull request whatwg/websockets#48, which WPT
+  # `interfaces/websockets.idl` does not have yet.
+  @websocket_stream_idl Path.expand("../wpt/quickjs/websocket_stream.idl", __DIR__)
+
   # An open `EventSource` is work in progress for the watchdog of the
   # runner, for at most the time limit of a file of WPT: see `deliver/1`.
   @event_source_limit 10_000
+
+  # The constructors that connect to the server of the run. The server
+  # holds their requests until the task of JavaScript ends: see
+  # `start_call/2`.
+  @held_constructors ["EventSource", "WebSocket", "WebSocketStream"]
 
   # The operations that write into a buffer argument. The library has
   # immutable buffers: the function gives `{result, new_buffer}`, and the
@@ -257,8 +285,10 @@ defmodule Web.Test.QuickJS.Bridge do
   @page {__MODULE__, :page}
 
   @doc """
-  Runs the WPT file at `path`, such as `"url/url-searchparams.any.js"`.
-  Returns `%{status: status, message: message, results: results, log: log}`:
+  Runs the WPT file at `path`, such as `"url/url-searchparams.any.js"`. A
+  variant of the file is its query, such as
+  `"websockets/Close-1000.any.js?wss"`: see `variant/1`. Returns
+  `%{status: status, message: message, results: results, log: log}`:
   the status of the harness, and a map from the name of each test to
   `{status, message}`.
   """
@@ -276,11 +306,12 @@ defmodule Web.Test.QuickJS.Bridge do
   end
 
   defp run(path) do
+    {path, query} = variant(path)
     source = File.read!(WPT.tree_file!(path))
     group = spawn_group_leader(Process.group_leader())
     scripts = meta_scripts(source, Path.dirname(path))
     server = server(path, source, scripts, group)
-    page = page(path, server)
+    page = page(path, server) <> query
 
     start = %{
       harness: WPT.tree_file!("resources/testharness.js"),
@@ -366,12 +397,24 @@ defmodule Web.Test.QuickJS.Bridge do
     end
   end
 
+  # A file with the lines `// META: variant=...` runs one time for each
+  # variant: WPT makes a page for each one, with the variant as the query
+  # of its URL. The helper scripts read it from `location.search`, for
+  # example `websockets/constants.sub.js` for `?wss`.
+  defp variant(path) do
+    case String.split(path, "?", parts: 2) do
+      [file, query] -> {file, "?" <> query}
+      [file] -> {file, ""}
+    end
+  end
+
   # The server of WPT of a file whose `fetch` goes to the library, or
   # `nil`: a file of the suites of `@served` that calls `fetch`, makes an
   # `EventSource`, or loads a helper script that the server changes
   # (`.sub.`), or that has a page with "resource" entries
   # (`@resource_pages`). The other files start no server: their `fetch`
-  # reads a file of WPT next to the test.
+  # reads a file of WPT next to the test. The files of `websockets/` that
+  # connect load `constants.sub.js`.
   #
   # One server for each run: its processes are processes of the run, thus
   # the rest check sees the server while it answers, and the bridge stops
@@ -473,8 +516,16 @@ defmodule Web.Test.QuickJS.Bridge do
 
   # The definitions of server-sent events and of `MessageEvent` in
   # `html.idl`. The file is large, thus the runner reads only these
-  # definitions, for the files that use them.
-  defp extra_idls("eventsource/" <> _rest) do
+  # definitions, for the files that use them. A `WebSocket` gives a
+  # `MessageEvent` for each message.
+  defp extra_idls("eventsource/" <> _rest), do: [html_definitions()]
+
+  defp extra_idls("websockets/" <> _rest),
+    do: [html_definitions(), WPT.tree_file!("interfaces/websockets.idl"), @websocket_stream_idl]
+
+  defp extra_idls(_path), do: []
+
+  defp html_definitions do
     text = File.read!(WPT.tree_file!("interfaces/html.idl"))
 
     [definitions] =
@@ -483,10 +534,8 @@ defmodule Web.Test.QuickJS.Bridge do
         text
       )
 
-    [%{text: definitions}]
+    %{text: definitions}
   end
-
-  defp extra_idls(_path), do: []
 
   defp exposed(path) do
     for {name, _module} <- @interfaces,
@@ -955,13 +1004,14 @@ defmodule Web.Test.QuickJS.Bridge do
     count = Map.get(message, "n", length(args))
     member = message["m"]
 
-    # The constructor of `EventSource` starts a fetch. The server holds its
-    # request until the task of JavaScript ends (`held` in the answer): the
-    # listeners that the task adds get the events.
-    held? = interface == "EventSource" and kind == "constructor" and get(:server) != nil
+    # The constructors of `EventSource`, `WebSocket`, and `WebSocketStream`
+    # connect to the server. The server holds the request until the task of
+    # JavaScript ends (`held` in the answer): the listeners that the task
+    # adds get the events.
+    held? = interface in @held_constructors and kind == "constructor" and get(:server) != nil
     if held?, do: Server.hold(get(:server))
 
-    executor = free_executor()
+    executor = target_process(self, Map.get(message, "w", [])) || free_executor()
     ref = make_ref()
 
     send(
@@ -969,7 +1019,6 @@ defmodule Web.Test.QuickJS.Bridge do
       {:run, ref, fn -> invoke(interface, kind, module, member, self, args, count) end}
     )
 
-    put(:executors, Map.put(get(:executors), executor, :busy))
     put(:calls, Map.put(get(:calls), ref, {kind, message, module}))
 
     wait(id, Map.get(message, "w", []), nil, %{
@@ -982,14 +1031,31 @@ defmodule Web.Test.QuickJS.Bridge do
     error -> reply(id, {:error, encode_error(error)})
   end
 
-  defp free_executor do
-    case Enum.find(get(:executors), fn {_pid, state} -> state == :free end) do
-      {pid, :free} ->
-        pid
+  # A socket runs the listeners of its events in its own process, and that
+  # process keeps the listeners: a call of a different process waits until
+  # the listener returns. Thus a call of JavaScript on a socket during a
+  # listener of that socket, such as `ws.onclose = null` in `ws.onopen`,
+  # runs in the process of the socket, which waits for the listener (see
+  # `await_js/2`), as a listener of Elixir does.
+  defp target_process(%Web.WebSocket{address: pid}, within) do
+    running = for id <- within, {invoker, _ref} <- [Map.get(get(:invokes), id)], do: invoker
+    if pid in running, do: pid
+  end
 
-      nil ->
-        start_executor()
-    end
+  defp target_process(_self, _within), do: nil
+
+  defp free_executor do
+    executor =
+      case Enum.find(get(:executors), fn {_pid, state} -> state == :free end) do
+        {pid, :free} ->
+          pid
+
+        nil ->
+          start_executor()
+      end
+
+    put(:executors, Map.put(get(:executors), executor, :busy))
+    executor
   end
 
   defp start_executor do
@@ -1008,27 +1074,34 @@ defmodule Web.Test.QuickJS.Bridge do
   defp executor_loop(bridge) do
     receive do
       {:run, ref, fun} ->
-        outcome =
-          try do
-            fun.()
-          rescue
-            error ->
-              if System.get_env("WEB_BRIDGE_DEBUG"),
-                do: IO.puts(Exception.format(:error, error, __STACKTRACE__))
-
-              {:raised, error}
-          catch
-            :throw, value -> {:thrown, value}
-            kind, reason -> {:raised, %RuntimeError{message: "#{kind}: #{inspect(reason)}"}}
-          end
-
-        send(bridge, {:done, self(), ref, outcome})
+        run_call(bridge, ref, fun)
         executor_loop(bridge)
     end
   end
 
+  defp run_call(bridge, ref, fun) do
+    outcome =
+      try do
+        fun.()
+      rescue
+        error ->
+          if System.get_env("WEB_BRIDGE_DEBUG"),
+            do: IO.puts(Exception.format(:error, error, __STACKTRACE__))
+
+          {:raised, error}
+      catch
+        :throw, value -> {:thrown, value}
+        kind, reason -> {:raised, %RuntimeError{message: "#{kind}: #{inspect(reason)}"}}
+      end
+
+    send(bridge, {:done, self(), ref, outcome})
+  end
+
   defp call_done(executor, ref, outcome) do
-    put(:executors, Map.put(get(:executors), executor, :free))
+    # A socket that runs a call is not an executor: `Map.replace/3` changes
+    # only the state of an executor.
+    put(:executors, Map.replace(get(:executors), executor, :free))
+
     {{kind, message, module}, calls} = Map.pop(get(:calls), ref)
     put(:calls, calls)
 
@@ -1263,6 +1336,9 @@ defmodule Web.Test.QuickJS.Bridge do
   defp adapt("CustomEvent", "constructor", _member, _self, [type | init]),
     do: {:ok, Web.CustomEvent.new(type, options(init))}
 
+  defp adapt("CloseEvent", "constructor", _member, _self, [type | init]),
+    do: {:ok, Web.CloseEvent.new(type, options(init))}
+
   # A boolean in place of the options is the option `capture`. A callback
   # that is `null` is `nil` in the library.
   defp adapt("EventTarget", "operation", "addEventListener", self, [type, callback | rest]) do
@@ -1289,6 +1365,21 @@ defmodule Web.Test.QuickJS.Bridge do
     source = Web.EventSource.new(absolute(url), List.first(init) || [])
     Process.group_leader(source.address, Process.group_leader())
     {:ok, source}
+  end
+
+  # The same for the process of a socket. The subprotocols are a string or
+  # a sequence. A `WebSocketStream` whose signal aborted before the
+  # constructor has no process.
+  defp adapt("WebSocket", "constructor", _member, _self, [url | protocols]) do
+    socket = Web.WebSocket.new(absolute(url), List.first(protocols) || [])
+    Process.group_leader(socket.address, Process.group_leader())
+    {:ok, socket}
+  end
+
+  defp adapt("WebSocketStream", "constructor", _member, _self, [url | options]) do
+    stream = Web.WebSocketStream.new(absolute(url), List.first(options) || [])
+    if stream.address, do: Process.group_leader(stream.address, Process.group_leader())
+    {:ok, stream}
   end
 
   # `throw_if_aborted/1` raises the reason as an error of Erlang, also a
@@ -1495,10 +1586,22 @@ defmodule Web.Test.QuickJS.Bridge do
   defp call_js(bridge, id, args) do
     ref = make_ref()
     send(bridge, {:invoke, self(), ref, id, args})
+    await_js(bridge, ref)
+  end
 
+  # While the process waits, it runs the calls of JavaScript on its own
+  # socket: see `target_process/2`.
+  defp await_js(bridge, ref) do
     receive do
-      {^ref, {:ok, value}} -> value
-      {^ref, {:throw, value}} -> throw(value)
+      {^ref, {:ok, value}} ->
+        value
+
+      {^ref, {:throw, value}} ->
+        throw(value)
+
+      {:run, run_ref, fun} when is_function(fun, 0) ->
+        run_call(bridge, run_ref, fun)
+        await_js(bridge, ref)
     end
   end
 
@@ -1853,7 +1956,8 @@ defmodule Web.Test.QuickJS.Bridge do
   # An event has an identity of its own, its flags: the event that a
   # listener gets is the event of the dispatch, with a target.
   defp intern_key(%module{flags: flags})
-       when module in [Web.Event, Web.CustomEvent, Web.MessageEvent] and flags != nil,
+       when module in [Web.Event, Web.CustomEvent, Web.MessageEvent, Web.CloseEvent] and
+              flags != nil,
        do: {:event, flags}
 
   defp intern_key(value), do: value
@@ -1912,6 +2016,15 @@ defmodule Web.Test.QuickJS.Bridge do
   defp encode(%PerformanceObject{} = performance),
     do: %{"$h" => new_handle(performance), "$c" => "Performance", "$i" => 1}
 
+  # The same error of the library is the same JavaScript object, for example
+  # the stored error of a stream in each promise that rejects with it. An
+  # error with an interface of its own, such as `WebSocketError`, is also an
+  # error: see `encode_error/1`.
+  defp encode(error) when is_exception(error) do
+    %{"$err" => fields} = encode_error(error)
+    %{"$err" => Map.put(fields, "id", error_id(error))}
+  end
+
   # A struct that refers to a process comes back with the same handle: the
   # layer keeps its object (`$i`).
   defp encode(%module{} = struct) when is_map_key(@classes, module) and module in @values,
@@ -1919,13 +2032,6 @@ defmodule Web.Test.QuickJS.Bridge do
 
   defp encode(%module{} = struct) when is_map_key(@classes, module),
     do: %{"$h" => new_handle(struct), "$c" => Map.fetch!(@classes, module), "$i" => 1}
-
-  # The same error of the library is the same JavaScript object, for example
-  # the stored error of a stream in each promise that rejects with it.
-  defp encode(error) when is_exception(error) do
-    %{"$err" => fields} = encode_error(error)
-    %{"$err" => Map.put(fields, "id", error_id(error))}
-  end
 
   defp encode(%_{} = struct), do: struct |> Map.from_struct() |> encode()
 
@@ -1953,6 +2059,21 @@ defmodule Web.Test.QuickJS.Bridge do
 
   defp encode_error(%Web.SyntaxError{message: message}),
     do: %{"$err" => %{"name" => "SyntaxError", "message" => text(message)}}
+
+  # A `WebSocketError` is a `DOMException` and an object of its interface:
+  # its handle (`h`) gives the struct to the getters `closeCode` and
+  # `reason`, and to the library when JavaScript gives the error back.
+  defp encode_error(%Web.WebSocketError{} = error) do
+    %{
+      "$err" => %{
+        "name" => "DOMException",
+        "domName" => error.name,
+        "message" => text(error.message),
+        "h" => new_handle(error),
+        "c" => "WebSocketError"
+      }
+    }
+  end
 
   defp encode_error(%Web.DOMException{} = error) do
     %{

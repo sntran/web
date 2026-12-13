@@ -24,9 +24,18 @@ defmodule Web.Test.QuickJS.Server.Certificate do
 
   @doc """
   The options of `:ssl` for a client that trusts the certificate: the
-  authority of the certificate in `cacerts`.
+  authority of the certificate in `cacerts`, and the authorities of the
+  system. Thus a run with this setting can also download a file of WPT
+  that is not in the cache of the tests.
   """
-  def tls_options, do: [cacerts: [certificate().root]]
+  def tls_options, do: [cacerts: [certificate().root | system_cacerts()]]
+
+  defp system_cacerts do
+    :public_key.cacerts_get()
+  rescue
+    # A system with no trust store.
+    _error -> []
+  end
 
   # The certificate of the VM. Two processes can ask for it at the same
   # time: the lock makes one certificate.

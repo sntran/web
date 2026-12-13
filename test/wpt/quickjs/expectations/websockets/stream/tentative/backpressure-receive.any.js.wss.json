@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "backpressure should be applied to received messages": "runner: on a busy machine, the server of the run can send the messages of the test in less than the 2 seconds of the test"
+  }
+}

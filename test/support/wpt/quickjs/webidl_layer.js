@@ -41,6 +41,11 @@
   const promises = new Map();
   const undefinedPromises = new Set();
 
+  // The promises of the library with the type of a dictionary, such as
+  // `Promise<WebSocketCloseInfo>`: their values get the names of the
+  // members of WebIDL. See `decodeDictionary`.
+  const dictionaryPromises = new Map();
+
   // One wrapper for each handle of an object of the library.
   const wrappers = new Map();
 
@@ -77,12 +82,14 @@
     for (const list of parsed) for (const d of list) if (d.type !== "includes") add(d);
     for (const list of parsed) for (const d of list) if (d.type === "includes") add(d);
     for (const name of exposed) classes.set(name, makeInterface(name));
-    // The parent of an interface can come after it in the list.
+    // The parent of an interface can come after it in the list. The
+    // parent `DOMException` is the class of the layer: see "Errors".
     for (const [name, cls] of classes) {
       const parent = definitions.get(name).inheritance;
-      if (parent && classes.has(parent)) {
-        Object.setPrototypeOf(cls.prototype, classes.get(parent).prototype);
-        Object.setPrototypeOf(cls, classes.get(parent));
+      const parentClass = parent === "DOMException" ? globalThis.DOMException : classes.get(parent);
+      if (parentClass) {
+        Object.setPrototypeOf(cls.prototype, parentClass.prototype);
+        Object.setPrototypeOf(cls, parentClass);
       }
     }
     for (const [name, cls] of classes) {
@@ -195,9 +202,19 @@
   function makeError(error) {
     if (error.id !== undefined && libraryErrors.has(error.id)) return libraryErrors.get(error.id);
     const constructors = { TypeError, RangeError, SyntaxError, Error };
-    const object = error.name === "DOMException"
-      ? new globalThis.DOMException(error.message, error.domName)
-      : new (constructors[error.name] || Error)(error.message);
+    let object;
+    if (error.c !== undefined && classes.has(error.c)) {
+      // An interface that inherits `DOMException`, such as
+      // `WebSocketError`: a `DOMException` with the handle (`h`) of the
+      // library for the attributes of its interface.
+      object = Object.create(classes.get(error.c).prototype);
+      domExceptions.set(object, { message: error.message, name: error.domName });
+      platform.set(object, { handle: error.h, cls: error.c });
+    } else if (error.name === "DOMException") {
+      object = new globalThis.DOMException(error.message, error.domName);
+    } else {
+      object = new (constructors[error.name] || Error)(error.message);
+    }
     if (error.id !== undefined) libraryErrors.set(error.id, object);
     return object;
   }
@@ -551,6 +568,13 @@
     const attributes = extAttrs.concat(t.extAttrs || []);
 
     if (t.nullable && (value === null || value === undefined)) return null;
+    // A callback function with [LegacyTreatNonObjectAsNull], such as
+    // `EventHandlerNonNull`: a value that is not an object is null.
+    const callbackDefinition = definitions.get(t.idlType);
+    if (t.nullable && !isObject(value) && callbackDefinition && callbackDefinition.type === "callback" &&
+        (callbackDefinition.extAttrs || []).some((a) => a.name === "LegacyTreatNonObjectAsNull")) {
+      return null;
+    }
     if (t.union) return convertUnion(t, value, attributes);
     if (t.generic === "sequence" || t.generic === "FrozenArray") return convertSequence(t.idlType[0], value);
     if (t.generic === "record") return convertRecord(t.idlType[0], t.idlType[1], value);
@@ -876,13 +900,19 @@
       queueMicrotask(() => invoke(message));
     } else if (message.t === "settle") {
       const entry = promises.get(message.p) || (libraryPromise(message.p), promises.get(message.p));
-      if ("ok" in message) entry.resolve(undefinedPromises.has(message.p) ? undefined : decodeAny(message.ok));
+      if ("ok" in message) entry.resolve(settledValue(message.p, message.ok));
       else entry.reject(decodeAny(message.error));
     } else if (message.t === "invoke") {
       invoke(message);
     } else {
       throw new Error("The layer does not know the line " + JSON.stringify(message));
     }
+  }
+
+  function settledValue(id, value) {
+    if (undefinedPromises.has(id)) return undefined;
+    if (dictionaryPromises.has(id)) return fromLibrary(dictionaryPromises.get(id), value);
+    return decodeAny(value);
   }
 
   // The library calls a JavaScript function. A promise that the function
@@ -950,6 +980,11 @@
         undefinedPromises.add(value.$pr);
         return libraryPromise(value.$pr);
       }
+    }
+    if (t.generic === "Promise" && definitions.get(resolve(t.idlType[0]).idlType)?.type === "dictionary" &&
+        value !== null && typeof value === "object") {
+      if ("$pv" in value && "ok" in value.$pv) return Promise.resolve(fromLibrary(t.idlType[0], value.$pv.ok));
+      if ("$pr" in value) dictionaryPromises.set(value.$pr, t.idlType[0]);
     }
     if (t.generic === "Promise") return decodeAny(value);
     if (value === null && t.nullable) return null;
@@ -1297,6 +1332,13 @@
         i: name, k: "constructor", n: declared(definition.arguments),
         a: convertArguments(name, "constructor", definition.arguments, values),
       });
+      // The library gives an error for an interface that inherits
+      // `DOMException`: see `makeError`.
+      if (result !== null && typeof result === "object" && "$err" in result) {
+        const error = makeError(result.$err);
+        if (Object.getPrototypeOf(error) !== new.target.prototype) Object.setPrototypeOf(error, new.target.prototype);
+        return error;
+      }
       const object = Object.create(new.target.prototype);
       platform.set(object, { handle: result.$h, cls: name });
       addUnforgeable(object, name);
@@ -1380,9 +1422,15 @@
           configurable: true,
         };
         if (!m.readonly) {
+          // A value that is not in the enumeration of the attribute changes
+          // nothing, as WebIDL specifies for the setter.
+          const type = definitions.get(resolve(m.idlType).idlType);
+          const values = type?.type === "enum" && !m.idlType.nullable ? type.values.map((v) => v.value) : null;
           descriptor.set = function (value) {
             const self = { $h: handleOf(this, name, m.name) };
-            call({ i: name, k: "setter", m: m.name, self, a: [convert(m.idlType, value, m.extAttrs || [])] });
+            const argument = values ? toString(value) : convert(m.idlType, value, m.extAttrs || []);
+            if (values && !values.includes(argument)) return;
+            call({ i: name, k: "setter", m: m.name, self, a: [argument] });
           };
         }
         // The names of the accessor functions, as WebIDL specifies.

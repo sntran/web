@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "writer close() promise should not resolve until handshake completes": "standard: in whatwg/websockets#48, close() of the writable side does not wait for the closing handshake"
+  }
+}

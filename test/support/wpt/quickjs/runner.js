@@ -181,14 +181,17 @@ globalThis.GLOBAL = {
   isShadowRealm: () => false,
 };
 // The URL of the page is on the server of WPT of the run, or, with no
-// server, on the first HTTP port of WPT.
+// server, on the first HTTP port of WPT. The query of the URL is the
+// variant of the file, such as `?wss`: see `variant/1` in the bridge.
 const page = start.page;
 const pageOrigin = page.match(/^[a-z]+:\/\/[^/]+/)[0];
 const pageHost = pageOrigin.slice("http://".length);
+const pagePath = page.slice(pageOrigin.length).split("?")[0];
+const pageQuery = page.slice(pageOrigin.length + pagePath.length);
 globalThis.location = {
   href: page, origin: pageOrigin, protocol: "http:",
   host: pageHost, hostname: pageHost.split(":")[0], port: pageHost.split(":")[1] || "",
-  pathname: page.slice(pageOrigin.length), search: "", hash: "",
+  pathname: pagePath, search: pageQuery, hash: "",
   toString() { return this.href; },
 };
 

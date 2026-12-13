@@ -1,13 +1,18 @@
 defmodule Web.Dispatcher.HTTP.Multiplex do
   @moduledoc false
 
-  # The HTTP/2 connection of one origin, for the setting `[:http2]`. The
-  # requests of the origin share the connection: each request is a stream
-  # of the connection. This process owns the socket, and sends the events
-  # of each response to the process of its request.
+  # The HTTP/2 connection of one origin, for the setting `[:http2]`, and
+  # for a TLS origin with the setting `[:http1, :http2]`. The requests of
+  # the origin share the connection: each request is a stream of the
+  # connection. This process owns the socket, and sends the events of each
+  # response to the process of its request.
   #
-  #   * The process connects when it starts. A request that comes before
-  #     the connection is open waits in the mailbox.
+  #   * With `[:http2]`, the process connects when it starts. A request
+  #     that comes before the connection is open waits in the mailbox.
+  #   * With `[:http1, :http2]`, a new connection of the pool that selects
+  #     HTTP/2 becomes the shared connection: the process of its request
+  #     starts this process with the open connection, see `share/2`. Only
+  #     one process of an origin registers: a second connection closes.
   #   * When the server allows no more streams now, a request waits in a
   #     queue until a stream ends.
   #   * A request body goes in the window of HTTP/2: a part that is larger
@@ -70,8 +75,11 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   end
 
   @doc false
-  def start_link(origin) do
-    GenServer.start_link(__MODULE__, origin, name: {:via, Registry, {@registry, key(origin)}})
+  # `opened` is `nil`, or a connection that is open and the process that
+  # owns its socket: see `share/2`.
+  def start_link(origin, opened \\ nil) do
+    name = {:via, Registry, {@registry, key(origin)}}
+    GenServer.start_link(__MODULE__, {origin, opened}, name: name)
   end
 
   @doc "The process of the connection of an origin. It starts at the first request."
@@ -99,16 +107,51 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
     end
   end
 
+  @doc """
+  Makes a new connection of the pool the shared connection of its origin,
+  and returns the process of the shared connection. The process of a
+  request calls it, after the connection selected HTTP/2: the connection
+  has the options of `Web.Dispatcher.HTTP.Exchange.connect_options/2`, and
+  its socket is in the passive mode.
+
+  The registry has one process for each origin: the start of the process
+  is the check. The process of the request gives the socket to the new
+  process, and then sends its request, as for `get/1`. The new process
+  takes the socket at that request, or when the process of the request
+  stops: thus no message of the socket goes to a different process. When
+  the origin has a process already, the new connection closes, and the
+  result is that process.
+  """
+  @spec share({:http | :https, String.t(), :inet.port_number()}, HTTP2.t()) :: pid()
+  def share(origin, conn) do
+    spec = %{child_spec(origin) | start: {__MODULE__, :start_link, [origin, {conn, self()}]}}
+
+    case DynamicSupervisor.start_child(@supervisor, spec) do
+      {:ok, pid} ->
+        # A socket that closed gives an error: the new process finds the
+        # close when it takes the socket.
+        _result = HTTP2.controlling_process(conn, pid)
+        pid
+
+      {:error, {:already_started, pid}} ->
+        HTTP2.close(conn)
+        pid
+    end
+  end
+
   defp key(origin), do: {__MODULE__, origin}
 
   @impl true
-  def init(origin) do
+  def init({origin, opened}) do
     state = %{
       origin: origin,
       conn: nil,
       failed: nil,
       # The settings of the server came: they come in its first frame.
       ready?: false,
+      # The process that gives the socket, and its monitor, until this
+      # process takes the socket: see `share/2`.
+      opener: nil,
       # The requests by the reference of the process of the request, the
       # references of the HTTP client, the monitors, and the queue.
       entries: %{},
@@ -117,7 +160,10 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
       queue: :queue.new()
     }
 
-    {:ok, state, {:continue, :connect}}
+    case opened do
+      nil -> {:ok, state, {:continue, :connect}}
+      {conn, pid} -> {:ok, %{state | conn: conn, opener: {pid, Process.monitor(pid)}}}
+    end
   end
 
   @impl true
@@ -128,7 +174,6 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
       scheme
       |> Exchange.connect_options([:http2])
       |> Keyword.merge(mode: :active)
-      |> Keyword.put(:flow, :credit)
 
     case Exchange.open_connection(scheme, host, port, options) do
       {:ok, conn} ->
@@ -168,6 +213,19 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
 
   def handle_info(_message, %{failed: reason} = state) when reason != nil do
     {:noreply, state, 0}
+  end
+
+  # The process that gives the socket sends its request after the socket:
+  # this process takes the socket first.
+  def handle_info({:request, pid, _ref, _request} = message, %{opener: {pid, monitor}} = state) do
+    Process.demonitor(monitor, [:flush])
+    handle_info(message, take(state))
+  end
+
+  # That process stopped before its request. The socket came to this
+  # process, or it closed when that process stopped.
+  def handle_info({:DOWN, monitor, :process, _down, _reason}, %{opener: {_pid, monitor}} = state) do
+    state |> take() |> check() |> noreply()
   end
 
   def handle_info({:request, pid, ref, {method, path, headers, body}}, state) do
@@ -331,6 +389,19 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
 
   defp noreply({:stop, _reason, _state} = stop), do: stop
   defp noreply(state), do: {:noreply, state}
+
+  # The socket came in the passive mode: the process asks for its first
+  # message. A socket that closed closes the connection, and `check/1`
+  # then gives each request its error.
+  defp take(state) do
+    conn =
+      case HTTP2.set_mode(state.conn, :active) do
+        {:ok, conn} -> conn
+        {:error, _reason} -> state.conn |> HTTP2.close() |> elem(1)
+      end
+
+    %{state | conn: conn, opener: nil}
+  end
 
   # A connection that takes no new stream leaves the registry before its
   # requests get their events. A request that goes again then finds no
@@ -642,7 +713,10 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   # does not take new streams stops when no stream of it runs. The requests
   # and the tunnels in its queue get their errors at once, and go again on
   # a new connection: a tunnel has no time limit, thus they do not wait for
-  # the end of the streams that run.
+  # the end of the streams that run. Before this process has the socket,
+  # the requests wait in the queue.
+  defp check(%{opener: {_pid, _monitor}} = state), do: state
+
   defp check(state) do
     cond do
       not HTTP2.open?(state.conn, :read) ->

@@ -12,11 +12,14 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   #   * With the setting `[:http1]`, and with the two versions, the
   #     connection comes from the pool of its origin, and goes back to the
   #     pool at the end of the response: see `Web.Dispatcher.HTTP.Pool`.
-  #     With the two versions, a TLS connection can use HTTP/2: it has one
-  #     request at a time.
   #   * With the setting `[:http2]`, the requests of an origin share one
   #     connection. Its process sends the events of each response to the
   #     process of the request: see `Web.Dispatcher.HTTP.Multiplex`.
+  #   * With the two versions, a request of a TLS origin uses the shared
+  #     HTTP/2 connection of the origin when it has one, as a browser does.
+  #     Else the request gets a connection from the pool. A new connection
+  #     of the pool that selects HTTP/2 (ALPN `h2`) becomes the shared
+  #     connection of the origin: see `share/2`.
   #
   # `handle/1` takes each message of the network, and `next/0` gives the
   # events of the response in their sequence:
@@ -182,10 +185,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     Process.put(@received, {0.0, nil})
     Process.put(@encoded, nil)
 
-    case state.protocols do
-      [:http2] -> start_multiplex(state)
-      _protocols -> checkout(state)
-    end
+    attempt(state)
   rescue
     error -> {:error, error}
   end
@@ -331,8 +331,14 @@ defmodule Web.Dispatcher.HTTP.Exchange do
       mode: :passive,
       protocols: protocols,
       transport_opts: [timeout: Web.Application.connect_timeout()]
-    ]
+    ] ++ flow_option(protocols)
   end
+
+  # A connection of HTTP/2 is always the shared connection of its origin,
+  # also a new connection of the pool: the window of a stream goes back by
+  # credit. See `Web.Dispatcher.HTTP.Multiplex`.
+  defp flow_option([:http1]), do: []
+  defp flow_option(_protocols), do: [flow: :credit]
 
   @doc false
   # Opens a connection of the HTTP client to the host of a URL: see
@@ -426,6 +432,26 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # A connection from the pool
   # ---------------------------------------------------------------------------
 
+  # The first step of a request, and of each new attempt. With the two
+  # versions, the request first looks for the shared HTTP/2 connection of
+  # its origin.
+  defp attempt(%{protocols: [:http2]} = state), do: start_multiplex(state)
+
+  defp attempt(state) do
+    case shared(state) do
+      nil -> checkout(state)
+      pid -> start_multiplex(state, pid)
+    end
+  end
+
+  # The shared HTTP/2 connection of a TLS origin with the two versions: one
+  # look-up in the registry. An `http:` URL uses HTTP/1.1, with no upgrade
+  # to HTTP/2.
+  defp shared(%{protocols: [:http1, :http2], origin: {:https, _host, _port}} = state),
+    do: Multiplex.lookup(state.origin)
+
+  defp shared(_state), do: nil
+
   # The process asks the pool for a connection, and waits for it with the
   # other messages: an abort stops the wait.
   defp checkout(state) do
@@ -450,7 +476,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
     case grant do
       {:conn, conn} -> send_request(conn, true, state)
-      :connect -> connect(state)
+      :connect -> open(state)
     end
 
     :handled
@@ -461,6 +487,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     state = %{state | connector: nil}
 
     case result do
+      {:ok, %HTTP2{} = conn} -> share(conn, state)
       {:ok, conn} -> send_request(conn, false, state)
       {:error, reason} -> state |> release(:closed) |> fail(reason)
     end
@@ -469,16 +496,9 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   end
 
   # The end of the wait before a new attempt: see `wait/2`. The new attempt
-  # goes as the first attempt went: on the shared connection, or on a
-  # connection of the pool.
+  # goes as the first attempt went: see `attempt/1`.
   defp handle({:timeout, timer, :retry}, %{phase: :wait, request_ref: timer} = state) do
-    state = %{state | request_ref: nil, kind: :head}
-
-    case state.protocols do
-      [:http2] -> start_multiplex(state)
-      _protocols -> checkout(state)
-    end
-
+    attempt(%{state | request_ref: nil, kind: :head})
     :handled
   end
 
@@ -490,7 +510,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     state = %{state | monitor: nil}
 
     if is_pid(state.multiplex) and reason in [:normal, :noproc] and repeatable?(state) do
-      start_multiplex(%{state | multiplex: nil})
+      attempt(%{state | multiplex: nil})
     else
       %{state | pool: nil, multiplex: nil}
       |> stop()
@@ -580,6 +600,16 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   defp handle(_message, _state), do: :unknown
 
+  # A slot for a new connection. The origin can have a shared connection
+  # now, for example after a wait in the queue of the pool: then the slot
+  # goes back, and the request goes on the shared connection.
+  defp open(state) do
+    case shared(state) do
+      nil -> connect(state)
+      pid -> state |> release(:closed) |> start_multiplex(pid)
+    end
+  end
+
   # A new connection: a short process connects, thus the process of the
   # request answers each message while the connection opens. The process
   # gives the socket to the process of the request.
@@ -599,6 +629,21 @@ defmodule Web.Dispatcher.HTTP.Exchange do
       end)
 
     put(%{state | phase: :connect, connector: {pid, ref}})
+  end
+
+  # A new connection of the pool selected HTTP/2: it becomes the shared
+  # connection of the origin, and the request goes on it. When two new
+  # connections select HTTP/2 at the same time, only one becomes the
+  # shared connection: the other one closes, and its request goes on the
+  # shared connection. See `Web.Dispatcher.HTTP.Multiplex.share/2` and
+  # `tla/MixedSharing.tla`.
+  #
+  # The pool does not own the connection, thus the slot goes back. It goes
+  # back after the registry has the shared connection: a request that
+  # gets the slot then finds the shared connection, see `open/1`.
+  defp share(conn, state) do
+    pid = Multiplex.share(state.origin, conn)
+    state |> release(:closed) |> start_multiplex(pid)
   end
 
   defp send_request(conn, reused?, state) do
@@ -634,14 +679,15 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   end
 
   # The connection failed: it closes. A request on a connection that was
-  # idle goes again on a different connection, see `retry/2`.
+  # idle goes again on a different connection, see `retry/2`. A connection
+  # of the pool is a connection of HTTP/1.1, which does not refuse a
+  # request: its new attempt has no wait.
   defp network_failure(state, reason) do
     state = state |> close_conn() |> release(:closed) |> kill_pump()
 
     case retry(state, reason) do
       nil -> fail(state, reason)
       {0, state} -> checkout(state)
-      {time, state} -> wait(state, time)
     end
   end
 
@@ -732,7 +778,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
     case retry(state, reason) do
       nil -> fail(state, reason)
-      {0, state} -> start_multiplex(%{state | kind: :head})
+      {0, state} -> attempt(%{state | kind: :head})
       {time, state} -> wait(state, time)
     end
   end
@@ -748,10 +794,6 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   # After the responses of a message: at the end of the response, the
   # connection waits for `finish/0`, or closes at a failure.
-  defp after_batch(%{failure: failure} = state, _reason) when failure != nil do
-    network_failure(%{state | failure: nil}, failure)
-  end
-
   defp after_batch(%{phase: :finished} = state, reason) do
     if reason == nil and Conn.open?(state.conn) and state.body_end == :sent,
       do: put(%{state | deadline: :infinity}),
@@ -847,8 +889,9 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # A shared connection of HTTP/2
   # ---------------------------------------------------------------------------
 
-  defp start_multiplex(state) do
-    pid = Multiplex.get(state.origin)
+  defp start_multiplex(state), do: start_multiplex(state, Multiplex.get(state.origin))
+
+  defp start_multiplex(state, pid) do
     ref = make_ref()
 
     body =
@@ -1173,8 +1216,10 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   defp response_event(:done, %{kind: kind} = state) when kind != :closed, do: finished(state)
 
-  # The server stopped the stream. The function after the events closes the
-  # connection, or sends the request again.
+  # The server stopped the stream of the request on the shared connection:
+  # `stream_failure/2` sends the request again, or gives the error. A
+  # connection of the pool is a connection of HTTP/1.1: it has no such
+  # event.
   defp response_event({:error, reason}, %{kind: kind} = state) when kind != :closed do
     %{state | failure: reason, kind: :closed}
   end

@@ -178,7 +178,7 @@ defmodule Web.FetchNghttp2Test do
       responses: [0, 1, 16_384, 65_535, 65_536, 48 * @mebibyte]
     },
     %{
-      name: "a connection of the pool with TLS and ALPN",
+      name: "the shared connection from the pool with TLS and ALPN",
       base: :secure,
       protocols: [:http1, :http2],
       protocol: "h2",

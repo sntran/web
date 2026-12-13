@@ -505,22 +505,25 @@ defmodule Web.FetchHTTP2RefusalTest do
     end
   end
 
-  describe "a request on a connection of the pool" do
+  # A new connection of the pool that selects HTTP/2 becomes the shared
+  # connection of the origin: the new attempts of a request go on it, as
+  # with `[:http2]`.
+  describe "a request in the setting [:http1, :http2]" do
     setup do
       set_env(:refused_retry_delay, 10)
       use_protocols([:http1, :http2])
     end
 
-    test "goes again 2 times when the server refuses its stream" do
-      url = server(:ssl, fn connection, _id -> if connection <= 2, do: :refuse, else: :answer end)
-      assert text(url) == "3"
-      assert streams() == [{1, 1}, {2, 1}, {3, 1}]
+    test "goes again 2 times on the shared connection when the server refuses its stream" do
+      url = server(:ssl, fn _connection, id -> if id <= 3, do: :refuse, else: :answer end)
+      assert text(url) == "1"
+      assert streams() == [{1, 1}, {1, 3}, {1, 5}]
     end
 
     test "fails when the server refuses its stream a third time" do
       url = server(:ssl, fn _connection, _id -> :refuse end)
       assert cause(url) == {:http2, {:server_closed_request, :refused_stream}}
-      assert streams() == [{1, 1}, {2, 1}, {3, 1}]
+      assert streams() == [{1, 1}, {1, 3}, {1, 5}]
     end
 
     test "goes again 2 times when the server accepts no stream of each connection" do
@@ -540,14 +543,9 @@ defmodule Web.FetchHTTP2RefusalTest do
     test "waits before the second new attempt when the server refuses its stream" do
       set_env(:refused_retry_delay, 100)
 
-      url =
-        server(
-          :ssl,
-          timed(fn connection, _id -> if connection <= 2, do: :refuse, else: :answer end)
-        )
-
-      assert text(url) == "3"
-      assert streams() == [{1, 1}, {2, 1}, {3, 1}]
+      url = server(:ssl, timed(fn _connection, id -> if id <= 3, do: :refuse, else: :answer end))
+      assert text(url) == "1"
+      assert streams() == [{1, 1}, {1, 3}, {1, 5}]
       assert [_first, second, third] = times()
       assert third - second >= 100_000
     end
@@ -557,7 +555,7 @@ defmodule Web.FetchHTTP2RefusalTest do
       trace_waits()
       url = server(:ssl, fn _connection, _id -> :refuse end)
       abort_in_wait(url)
-      assert streams() == [{1, 1}, {2, 1}]
+      assert streams() == [{1, 1}, {1, 3}]
     end
 
     # The process of the request is the promise: a pending promise stops
@@ -583,7 +581,7 @@ defmodule Web.FetchHTTP2RefusalTest do
       send(caller, :stop)
       assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 5_000
       assert :erlang.read_timer(timer) == false
-      assert streams() == [{1, 1}, {2, 1}]
+      assert streams() == [{1, 1}, {1, 3}]
     end
 
     # The first connection processes a request, and closes for new streams
@@ -598,14 +596,12 @@ defmodule Web.FetchHTTP2RefusalTest do
           _connection, _id -> :answer
         end)
 
-      # The second request must use the first connection: the test waits
-      # until the pool has it.
-      pool = Pool.get({:https, "localhost", URI.parse(url).port})
-      :erlang.trace(pool, true, [:receive])
+      # The second request uses the first connection: it is the shared
+      # connection of the origin, and the pool has no connection.
+      origin = {:https, "localhost", URI.parse(url).port}
       assert text(url) == "1"
-      assert_receive {:trace, ^pool, :receive, {:checkin, _slot, %HTTP2{}}}, 2_000
-      :erlang.trace(pool, false, [:receive])
-      assert %{idle: [%HTTP2{}]} = :sys.get_state(pool)
+      assert is_pid(Multiplex.lookup(origin))
+      assert %{idle: []} = :sys.get_state(Pool.get(origin))
 
       assert text(url) == "4"
       assert streams() == [{1, 1}, {1, 3}, {2, 1}, {3, 1}, {4, 1}]

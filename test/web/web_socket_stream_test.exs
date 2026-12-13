@@ -194,6 +194,10 @@ defmodule Web.WebSocketStreamTest do
       else: wait_idle(stream)
   end
 
+  defp wait_active(stream) do
+    if :sys.get_state(stream.address).active, do: :ok, else: wait_active(stream)
+  end
+
   defp wait_idle(stream) do
     state = :sys.get_state(stream.address)
     if state.stream.pull == nil and state.active == false, do: state, else: wait_idle(stream)
@@ -321,7 +325,9 @@ defmodule Web.WebSocketStreamTest do
       {stream, conn, info} = open(url)
       writer = WritableStream.get_writer(info.writable)
       engine = stream.address
-      # The engine gets the close of the connection before the write.
+      # The engine gets the close of the connection before the write. The
+      # socket sends the close only after the engine asked for bytes.
+      wait_active(stream)
       true = :erlang.suspend_process(engine)
       :ok = Server.close_conn(conn)
       wait_message(engine, &match?({:tcp_closed, _socket}, &1))

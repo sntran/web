@@ -24,10 +24,13 @@ defmodule Web.Internal.WebSocket.Frame do
   # frames and the same error. The pieces of a large frame stay in a list
   # until the frame is complete: then the decoder joins them one time.
   #
-  # `next/1` gives one frame at a time. It examines the header of a frame
+  # `next/3` gives one frame at a time. It examines the header of a frame
   # before its payload arrives, thus a bad header fails at once. The
   # errors give the status code of the close frame (section 7.4.1): 1002
-  # (a protocol error) for each error of a frame.
+  # (a protocol error) for each error of a frame, and 1009 (a message that
+  # is too big) for a data frame that makes its message larger than the
+  # limit. The decoder does not keep the bytes of such a frame: the check
+  # occurs at the header.
 
   import Bitwise
 
@@ -141,19 +144,32 @@ defmodule Web.Internal.WebSocket.Frame do
 
   @doc """
   Gives the next frame. `{:more, decoder}` tells that the frame is not
-  complete, and `{:error, 1002}` that the bytes are not a valid frame of a
-  server.
+  complete, `{:error, 1002}` that the bytes are not a valid frame of a
+  server, and `{:error, 1009}` that the payload of a data frame makes its
+  message larger than `limit` bytes. `size` is the size of the message
+  before the frame: a continuation frame adds to it, and a text or binary
+  frame starts a new message. A control frame is not a part of a message.
   """
-  @spec next(t()) :: {:ok, frame(), t()} | {:more, t()} | {:error, 1002}
-  def next(%__MODULE__{buffer: buffer} = decoder) when byte_size(buffer) < decoder.need,
-    do: {:more, decoder}
+  @spec next(t(), pos_integer() | :infinity, non_neg_integer()) ::
+          {:ok, frame(), t()} | {:more, t()} | {:error, 1002 | 1009}
+  def next(decoder, limit \\ :infinity, size \\ 0)
 
-  def next(%__MODULE__{buffer: <<first, second, rest::binary>>} = decoder) do
+  def next(%__MODULE__{buffer: buffer} = decoder, _limit, _size)
+      when byte_size(buffer) < decoder.need,
+      do: {:more, decoder}
+
+  def next(%__MODULE__{buffer: <<first, second, rest::binary>>} = decoder, limit, size) do
     case check(first, second) do
-      :ok -> frame(decoder, first, second &&& 0x7F, rest)
+      :ok -> frame(decoder, first, second &&& 0x7F, rest, room(first &&& 0x0F, limit, size))
       error -> error
     end
   end
+
+  # The largest payload of the frame.
+  defp room(_opcode, :infinity, _size), do: :infinity
+  defp room(@continuation, limit, size), do: limit - size
+  defp room(opcode, limit, _size) when opcode in [@text, @binary], do: limit
+  defp room(_control, _limit, _size), do: :infinity
 
   # A frame of the server has no mask (section 5.1). RSV2 and RSV3 have no
   # extension. A control frame has the bit FIN and 125 bytes at most
@@ -174,21 +190,27 @@ defmodule Web.Internal.WebSocket.Frame do
 
   # The extended payload length. The most significant bit of a 64-bit
   # length is 0 (section 5.2).
-  defp frame(decoder, first, 126, <<size::16, rest::binary>>),
-    do: payload(decoder, first, size, 4, rest)
+  defp frame(decoder, first, 126, <<size::16, rest::binary>>, room),
+    do: payload(decoder, first, size, 4, rest, room)
 
-  defp frame(decoder, first, 127, <<0::1, size::63, rest::binary>>),
-    do: payload(decoder, first, size, 10, rest)
+  defp frame(decoder, first, 127, <<0::1, size::63, rest::binary>>, room),
+    do: payload(decoder, first, size, 10, rest, room)
 
-  defp frame(_decoder, _first, 127, <<1::1, _rest::bitstring>>), do: {:error, 1002}
+  defp frame(_decoder, _first, 127, <<1::1, _rest::bitstring>>, _room), do: {:error, 1002}
 
-  defp frame(decoder, first, size, rest) when size < 126,
-    do: payload(decoder, first, size, 2, rest)
+  defp frame(decoder, first, size, rest, room) when size < 126,
+    do: payload(decoder, first, size, 2, rest, room)
 
-  defp frame(decoder, _first, 126, _rest), do: {:more, %{decoder | need: 4}}
-  defp frame(decoder, _first, 127, _rest), do: {:more, %{decoder | need: 10}}
+  defp frame(decoder, _first, 126, _rest, _room), do: {:more, %{decoder | need: 4}}
+  defp frame(decoder, _first, 127, _rest, _room), do: {:more, %{decoder | need: 10}}
 
-  defp payload(decoder, first, size, header, rest) do
+  # The size check comes before the payload: the decoder does not wait
+  # for the bytes of a frame that is too large.
+  defp payload(_decoder, _first, size, _header, _rest, room)
+       when is_integer(room) and size > room,
+       do: {:error, 1009}
+
+  defp payload(decoder, first, size, header, rest, _room) do
     case rest do
       <<payload::binary-size(^size), after_frame::binary>> ->
         frame = {(first &&& 0x80) != 0, (first &&& 0x40) != 0, first &&& 0x0F, payload}

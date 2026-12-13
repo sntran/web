@@ -47,6 +47,7 @@ defmodule Web.TLA.WebSocketConformanceTest do
       {4, tuple({constant(:frame), member_of(["msg", "ping"])})},
       {2, tuple({constant(:frame), constant("close")})},
       {1, tuple({constant(:frame), constant("bad")})},
+      {1, constant(:big)},
       {2, constant(:eof)},
       {3, constant(:send)},
       {2, constant(:close)},
@@ -168,6 +169,14 @@ defmodule Web.TLA.WebSocketConformanceTest do
 
     if_enabled(model, "ServerSends", [frame], fn ->
       server_send(system, Server.frame(opcode, payload))
+    end)
+  end
+
+  # The header of a frame of 2^62 bytes, larger than the default limit of a
+  # message: a frame "bad" of the specification.
+  defp run(:big, model, system) do
+    if_enabled(model, "ServerSends", ["bad"], fn ->
+      server_send(system, <<0x82, 127, 0::1, 2 ** 62::63>>)
     end)
   end
 

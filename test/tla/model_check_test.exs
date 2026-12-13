@@ -1434,6 +1434,210 @@ defmodule Web.TLA.ModelCheckTest do
     end
   end
 
+  describe "Http2Tunnel" do
+    # The owner does not write, and the server sends no data: the start and
+    # the end of the tunnel.
+    @no_data [{"Writes = 1", "Writes = 0"}, {"Body = 1", "Body = 0"}]
+    # The owner only cancels: a smaller model.
+    @cancel_only {~s(Cancels = {"cancel", "down"}), ~s(Cancels = {"cancel"})}
+    # Writes that are larger than the window of the server, and a write with
+    # no bytes after them.
+    @large_writes [
+      {"Body = 1", "Body = 0"},
+      {"Size = 1", "Size = 2"},
+      {"Empty = FALSE", "Empty = TRUE"}
+    ]
+    # Data of the server that is larger than the window of the tunnel, with
+    # a credit step of the full window.
+    @large_data [
+      {"Writes = 1", "Writes = 0"},
+      {"Body = 1", "Body = 2"},
+      {"Window = 1", "Window = 2"},
+      {"Step = 1", "Step = 2"}
+    ]
+    # A request uses the connection also. The window of the connection is
+    # the window of a stream.
+    @request [
+      {"Writes = 1", "Writes = 0"},
+      {"Request = FALSE", "Request = TRUE"},
+      {"ConnWindow = 3", "ConnWindow = 1"},
+      @cancel_only
+    ]
+    # A request uses the connection also, and the server allows one stream.
+    @one_stream [
+      {"Writes = 1", "Writes = 0"},
+      {"Request = FALSE", "Request = TRUE"},
+      {"MaxStreams = 2", "MaxStreams = 1"},
+      @cancel_only
+    ]
+
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("Http2Tunnel"))
+    end
+
+    test "the design has all its properties with writes larger than the window" do
+      assert_holds(SpecModel.check("Http2Tunnel", @large_writes))
+    end
+
+    test "the design has all its properties with data larger than the window" do
+      assert_holds(SpecModel.check("Http2Tunnel", @large_data))
+    end
+
+    test "the design has all its properties with a request on the connection" do
+      assert_holds(SpecModel.check("Http2Tunnel", @request))
+    end
+
+    test "the design has all its properties with a request and a limit of one stream" do
+      assert_holds(SpecModel.check("Http2Tunnel", @one_stream))
+    end
+
+    test "an extended CONNECT before the first SETTINGS frame is found" do
+      assert_violates(
+        SpecModel.check("Http2Tunnel", [bug("connect_before_setting"), @cancel_only | @no_data]),
+        "ConnectPermitted"
+      )
+    end
+
+    test "a change of the setting from 1 to 0 that is not an error is found" do
+      assert_violates(
+        SpecModel.check("Http2Tunnel", [bug("drop_accepted"), @cancel_only | @no_data]),
+        "DropIsError"
+      )
+    end
+
+    test "a tunnel that does not count for the limit of the streams is found" do
+      assert_violates(
+        SpecModel.check("Http2Tunnel", [bug("tunnel_not_counted") | @one_stream]),
+        "StreamsBounded"
+      )
+    end
+
+    test "a window of the tunnel that goes back when the data comes is found" do
+      assert_violates(
+        SpecModel.check("Http2Tunnel", [bug("credit_on_arrival") | @large_data]),
+        "WindowAgrees"
+      )
+
+      assert_violates(
+        SpecModel.check("Http2Tunnel", [
+          bug("credit_on_arrival"),
+          {"    WindowAgrees\n", ""},
+          {"Writes = 1", "Writes = 0"},
+          {"Body = 1", "Body = 2"},
+          @cancel_only
+        ]),
+        "HeldBounded"
+      )
+    end
+
+    test "a credit that loses the bytes collected before it is found" do
+      assert_violates(
+        SpecModel.check("Http2Tunnel", [bug("credit_lost") | @large_data]),
+        "WindowAgrees"
+      )
+    end
+
+    test "a window of the connection that goes back only with the credit is found" do
+      assert_violates(
+        SpecModel.check("Http2Tunnel", [bug("connection_by_credit") | @request]),
+        "RequestEnds"
+      )
+    end
+
+    test "a write that does not wait for the window of the server is found" do
+      assert_violates(
+        SpecModel.check("Http2Tunnel", [bug("write_ignores_window"), @cancel_only | @large_writes]),
+        "SendWithinWindow"
+      )
+    end
+
+    test "an END_STREAM flag before the writes that wait is found" do
+      assert_violates(
+        SpecModel.check("Http2Tunnel", [bug("finish_before_writes"), @cancel_only | @large_writes]),
+        "NoDataAfterEnd"
+      )
+    end
+
+    test "an acknowledgement before the bytes of the write went is found" do
+      assert_violates(
+        SpecModel.check("Http2Tunnel", [
+          bug("ack_early"),
+          @cancel_only,
+          {"Body = 1", "Body = 0"}
+        ]),
+        "AckAfterBytes"
+      )
+    end
+
+    test "a message after a cancel is found" do
+      assert_violates(
+        SpecModel.check("Http2Tunnel", [
+          bug("message_after_cancel"),
+          @cancel_only,
+          {"Writes = 1", "Writes = 0"}
+        ]),
+        "NoLateMessage"
+      )
+    end
+
+    test "the body of a status that is not 2xx, given to the owner, is found" do
+      assert_violates(
+        SpecModel.check("Http2Tunnel", [
+          bug("data_after_refusal"),
+          @cancel_only,
+          {"Writes = 1", "Writes = 0"}
+        ]),
+        "NoLateMessage"
+      )
+    end
+
+    test "a GOAWAY frame that stops a tunnel that the server read is found" do
+      assert_violates(
+        SpecModel.check("Http2Tunnel", [bug("goaway_fails_accepted"), @cancel_only | @no_data]),
+        "ErrorHasCause"
+      )
+    end
+
+    test "a GOAWAY frame that does not stop a tunnel that the server did not read is found" do
+      assert_violates(
+        SpecModel.check("Http2Tunnel", [bug("goaway_keeps_unaccepted"), @cancel_only | @no_data]),
+        "OwnerLearns"
+      )
+    end
+
+    test "a tunnel that keeps the process after the connection closed is found" do
+      assert_violates(
+        SpecModel.check("Http2Tunnel", [bug("tunnel_keeps_process"), @cancel_only | @no_data]),
+        "ProcessStops"
+      )
+    end
+
+    test "a stream that stays after the stop of its owner is found" do
+      assert_violates(
+        SpecModel.check("Http2Tunnel", [bug("owner_stop_kept") | @no_data]),
+        "StreamCloses"
+      )
+    end
+
+    test "an END_STREAM flag of the server that closes the side of the owner is found" do
+      assert_violates(
+        SpecModel.check("Http2Tunnel", [
+          bug("end_resets"),
+          @cancel_only,
+          {"Body = 1", "Body = 0"}
+        ]),
+        "WriteAnswered"
+      )
+    end
+
+    test "a queue that waits for the end of a tunnel after a GOAWAY frame is found" do
+      assert_violates(
+        SpecModel.check("Http2Tunnel", [bug("queue_waits") | @one_stream]),
+        "RequestLeaves"
+      )
+    end
+  end
+
   describe "PipeAbort" do
     test "the design has all its properties" do
       assert_holds(SpecModel.check("PipeAbort"))

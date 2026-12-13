@@ -1199,6 +1199,47 @@ defmodule Web.TLA.ModelCheckTest do
     end
   end
 
+  describe "MixedSharing" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("MixedSharing"))
+    end
+
+    test "the design with one slot in the pool has all its properties" do
+      assert_holds(SpecModel.check("MixedSharing", {"Size = 2", "Size = 1"}))
+    end
+
+    # The race of three new connections. With no GOAWAY, the model is
+    # small.
+    test "the design with three requests has all its properties" do
+      assert_holds(
+        SpecModel.check("MixedSharing", [
+          {~s(Requests = {"r1", "r2"}), ~s(Requests = {"r1", "r2", "r3"})},
+          {"MaxGoaways = 1", "MaxGoaways = 0"},
+          {"MaxConns = 4", "MaxConns = 3"}
+        ])
+      )
+    end
+
+    test "a second shared connection with no check of the registry is found" do
+      assert_violates(SpecModel.check("MixedSharing", bug("no_check")), "OneShared")
+    end
+
+    test "a request that loses the race and does not go on the shared connection is found" do
+      assert_violates(
+        SpecModel.check("MixedSharing", bug("lost_request")),
+        "EachRequestAnswered"
+      )
+    end
+
+    test "a slot that does not go back for a new HTTP/2 connection is found" do
+      assert_violates(SpecModel.check("MixedSharing", bug("slot_leak")), "SlotsBack")
+    end
+
+    test "a connection that loses the race and stays open is found" do
+      assert_violates(SpecModel.check("MixedSharing", bug("open_conn")), "NoOrphan")
+    end
+  end
+
   describe "Http2Flow" do
     # Two streams, with small windows of the client: the two streams use
     # the window of the connection for the request bodies, and a change of

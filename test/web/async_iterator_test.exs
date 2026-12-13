@@ -169,16 +169,6 @@ defmodule Web.AsyncIteratorTest do
     linked
   end
 
-  # The job of a method for the read `index`.
-  defp job_of(pid, index) do
-    {:dictionary, dictionary} = Process.info(pid, :dictionary)
-    assert dictionary
-    :erlang.suspend_process(pid)
-    {:links, links} = Process.info(pid, :links)
-    :erlang.resume_process(pid)
-    Enum.at(Enum.sort(links), index)
-  end
-
   describe "from/1" do
     property "gives the elements of an enumerable, and then the end" do
       check all(values <- list_of(term(), max_length: 8)) do
@@ -1853,10 +1843,13 @@ defmodule Web.AsyncIteratorTest do
       source = Script.new()
       promise = AsyncIterator.reduce(source, blocking(:reducer), 0, 2)
       first = Script.assert_next()
-      second = Script.assert_next()
+      # A job reads for itself: the reply of the read goes to the job. (A
+      # sort of the linked pids does not give the sequence of the jobs: the
+      # VM can give a smaller pid to a newer process.)
+      {job, _ref} = second = Script.assert_next()
       Script.give(second, :b)
       Script.settle([promise.pid])
-      Process.exit(job_of(promise.pid, 1), :kill)
+      Process.exit(job, :kill)
       Script.give(first, :a)
       {0, :a, reducer} = assert_called(:reducer)
       send(reducer, {:go, 1})

@@ -1873,4 +1873,77 @@ defmodule Web.TLA.ModelCheckTest do
       assert_violates(result, "SequentialReads")
     end
   end
+
+  describe "WebSocket" do
+    @stream {~s(Mode = "socket"), ~s(Mode = "stream")}
+
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("WebSocket"))
+    end
+
+    test "the design of a WebSocketStream has all its properties" do
+      assert_holds(SpecModel.check("WebSocket", @stream))
+    end
+
+    test "an event open after a close during the connect is found" do
+      assert_violates(SpecModel.check("WebSocket", bug("open_after_close")), "NoOpenAfterClose")
+    end
+
+    test "a message after the state OPEN is found" do
+      assert_violates(
+        SpecModel.check("WebSocket", bug("message_after_close")),
+        "NoMessageAfterOpen"
+      )
+    end
+
+    test "a process that does not stop at the close is found" do
+      assert_violates(SpecModel.check("WebSocket", bug("keep_running")), "ReadyState")
+    end
+
+    test "a second close frame of the client is found" do
+      assert_violates(SpecModel.check("WebSocket", bug("echo_after_close")), "OneCloseFrame")
+    end
+
+    test "a pong after the close frame of the client is found" do
+      assert_violates(SpecModel.check("WebSocket", bug("pong_after_close")), "NoFrameAfterClose")
+    end
+
+    test "a message after the close frame of the client is found" do
+      assert_violates(SpecModel.check("WebSocket", bug("send_after_close")), "NoFrameAfterClose")
+    end
+
+    test "a closing handshake with no timer is found" do
+      assert_violates(SpecModel.check("WebSocket", bug("no_closing_timer")), "CloseEnds")
+    end
+
+    test "a wait for the TCP close with no timer of its own is found" do
+      assert_violates(SpecModel.check("WebSocket", bug("no_linger_timer")), "CleanClose")
+    end
+
+    test "a bufferedAmount that the close resets is found" do
+      assert_violates(SpecModel.check("WebSocket", bug("reset_buffered")), "BufferedCount")
+    end
+
+    test "a WebSocketStream that reads with no pull is found" do
+      assert_violates(
+        SpecModel.check("WebSocket", [bug("no_backpressure"), @stream]),
+        "QueueBound"
+      )
+    end
+
+    test "a failure with no event error is found" do
+      assert_violates(SpecModel.check("WebSocket", bug("no_error_event")), "ErrorOnFailure")
+    end
+
+    test "a close after the two close frames that is not clean is found" do
+      assert_violates(
+        SpecModel.check("WebSocket", bug("unclean_after_handshake")),
+        "CleanClose"
+      )
+    end
+
+    test "a process that does not see the stop of its holder is found" do
+      assert_violates(SpecModel.check("WebSocket", bug("holder_ignored")), "HolderStopEnds")
+    end
+  end
 end

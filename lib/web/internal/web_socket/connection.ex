@@ -58,13 +58,16 @@ defmodule Web.Internal.WebSocket.Connection do
   #
   # ## The credentials of the URL
   #
-  # The request of the Standard has the flag "use-URL-credentials". Thus
-  # the steps "HTTP-network-or-cache fetch" of the Fetch Standard apply:
-  # the first request has no `Authorization`. A response with the status
-  # 401, for a URL with a user or a password, gives one new request with
-  # `Authorization: Basic` and the user and the password of the URL (the
-  # "authentication fetch", see `Web.Socket.Proxy.credentials/1`). A
-  # second 401 fails the connection. On HTTP/1.1, the new request goes on
+  # The steps "HTTP-network-or-cache fetch" of the Fetch Standard apply:
+  # the first request has no `Authorization`. The request of the
+  # WebSockets Standard does not set the flag "use-URL-credentials", thus
+  # for a response with the status 401 the Fetch Standard asks the user
+  # for a user name and a password. A library has no user to ask: the
+  # user and the password of the URL are the answer. For a URL with a user
+  # or a password, the 401 thus gives one new request with `Authorization:
+  # Basic` and the user and the password of the URL (the "authentication
+  # fetch", see `Web.Socket.Proxy.credentials/1`). A second 401 fails the
+  # connection. On HTTP/1.1, the new request goes on
   # a new connection: a server can close the connection after a 401. On
   # HTTP/2, it goes on a new tunnel, with the same choice of the
   # transport. The new attempt of a tunnel that the server did not

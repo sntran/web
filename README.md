@@ -853,6 +853,12 @@ tunnel: a `ws:` URL uses the proxy of `http:`, and a `wss:` URL the proxy
 of `https:`. The settings `:connect_timeout` and `:receive_timeout` limit
 the connect and the response of the opening handshake.
 
+The opening handshake is a fetch. A URL with a bad port of the Fetch
+Standard fails the connection with no connect, as for `fetch`. The user and
+the password of a URL (`wss://user:password@host/`) go in the header
+`Authorization: Basic` only after the server answers with the status 401,
+as the "authentication fetch" of the Fetch Standard specifies.
+
 With the setting `:http_protocols`, a WebSocket can use HTTP/2 (RFC 8441):
 
 | Setting | Transport of a WebSocket |
@@ -1302,12 +1308,12 @@ when the server also has no request in progress. For a file that loads
 | `performance`, its marks and measures, and `PerformanceObserver` | 218 | 202 | 16 | 0 | 0 | 0 |
 | The "resource" entries of Resource Timing | 89 | 86 | 0 | 0 | 0 | 3 |
 | `EventSource` | 84 | 65 | 2 | 4 | 0 | 13 |
-| `WebSocket` | 306 | 199 | 87 | 1 | 4 | 15 |
+| `WebSocket` | 306 | 200 | 87 | 0 | 4 | 15 |
 | `CloseEvent` | 14 | 14 | 0 | 0 | 0 | 0 |
 | `WebSocketStream` | 97 | 84 | 11 | 0 | 2 | 0 |
 | `WebSocketError` | 10 | 10 | 0 | 0 | 0 | 0 |
 
-20686 of 21576 tests pass. The tests that are not in the scope of the library
+20687 of 21576 tests pass. The tests that are not in the scope of the library
 use `XMLHttpRequest` or `FileReader`, the guard of the forbidden headers of a
 browser, an HTTP cache, the `FileList` of HTML, the shared memory of
 JavaScript, the conversion of JavaScript of a value to a string, the origin

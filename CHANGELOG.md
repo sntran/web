@@ -632,6 +632,21 @@ All notable changes to this project are documented in this file.
     client of `fetch`, with the checks of RFC 6455. A TLS connection
     offers only `http/1.1` with ALPN. The closing handshake works in each
     order.
+  - The opening handshake is a fetch. Thus a URL with a bad port of the
+    Fetch Standard (for example `ws://host:6000/`) fails the connection
+    with no connect, as `Web.fetch/2` does: `new/2` does not raise, the
+    socket fires `error` and then `close` with the code 1006, and a
+    `Web.WebSocketStream` rejects `opened` and `closed`. The check is for
+    the port of the URL on HTTP/1.1, on a tunnel of HTTP/2, and through a
+    proxy, not for the port of the proxy.
+  - The user and the password of the URL (`wss://user:password@host/`)
+    go in the "authentication fetch" of the Fetch Standard: the first
+    request has no `Authorization`, and a response with the status 401
+    gives one new request with `Authorization: Basic` and the
+    percent-decoded user and password, on a new connection or on a new
+    tunnel of HTTP/2. A second 401 fails the connection. The setting
+    `:receive_timeout` is one time limit for the two responses. No error
+    and no log has the password.
   - A socket stays until its connection closed, or until the process that
     made it stops. Then an open socket starts the closing handshake with
     no status code. `Web.using/2` closes it, and `use Web` aliases
@@ -715,7 +730,7 @@ All notable changes to this project are documented in this file.
   Elixir.
 - The WPT files of `websockets/` run in QuickJS: the `.any.js` files,
   `constructor/`, `interfaces/`, and `stream/tentative/`, in the variants
-  `?default` and `?wss`. 307 of 427 tests pass (a test counts one time for
+  `?default` and `?wss`. 308 of 427 tests pass (a test counts one time for
   each variant). The runner gives the variant of a file to its page as the
   query of the URL, and each variant has its own list of failures. The
   variants `?wpt_flags=h2` and `?wpt_flags=websocket-h3` do not run: the

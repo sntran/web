@@ -24,9 +24,12 @@ defmodule Web.WebSocket do
 
   ## The connection
 
-  `new/2` starts the connection at once. Each socket has a new TCP or TLS
-  connection: a socket does not use the connection pool of `Web.fetch/2`.
-  The opening handshake is a request of HTTP/1.1, as `fetch` sends it,
+  `new/2` starts the connection at once. With the default setting
+  `http_protocols: [:http1]`, each socket has a new TCP or TLS connection:
+  a socket does not use the connection pool of `Web.fetch/2`. With HTTP/2,
+  a socket can be a tunnel of the extended `CONNECT` (RFC 8441) on the
+  shared HTTP/2 connection of its origin: see the settings below. On
+  HTTP/1.1, the opening handshake is a request, as `fetch` sends it,
   with the header fields of the Standard (`Upgrade`, `Connection`,
   `Sec-WebSocket-Key`, `Sec-WebSocket-Version`,
   `Sec-WebSocket-Protocol`, and `Sec-WebSocket-Extensions`). The library
@@ -124,6 +127,13 @@ defmodule Web.WebSocket do
       `ws:` connection uses the proxy of `http:`, and a `wss:` connection
       the proxy of `https:`. A connection through a proxy is always a
       tunnel (the method `CONNECT`);
+    * `config :web, http_protocols: [...]` - the HTTP versions, as for
+      `Web.fetch/2`. `[:http1]` (the default) uses HTTP/1.1. `[:http2]`
+      opens a tunnel of the extended `CONNECT` on the shared HTTP/2
+      connection of the origin: a `ws:` URL uses HTTP/2 with no TLS, and a
+      `wss:` URL uses TLS with ALPN `h2`. `[:http1, :http2]` opens a tunnel
+      only when the origin has a shared HTTP/2 connection already. A server
+      with no extended `CONNECT` gets the opening handshake of HTTP/1.1;
     * `config :web, web_socket_max_message_size: bytes` - the largest size
       of a message from the server: a positive integer, or `:infinity`.
       The default is 67108864 (64 MiB). The size is the size of the bytes

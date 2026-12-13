@@ -278,6 +278,24 @@ defmodule Web.TestWebSocketServer do
     binary_part(output, 0, byte_size(output) - 4)
   end
 
+  @doc """
+  The payload of a compressed message of `parts` × 16 MiB of zero bytes,
+  with no last four bytes: approximately 16 KiB for each 16 MiB. The
+  history of each part after the first is zero bytes, thus the same
+  DEFLATE blocks give each part.
+  """
+  @spec deflate_zeros(pos_integer()) :: binary()
+  def deflate_zeros(parts) do
+    z = :zlib.open()
+    :ok = :zlib.deflateInit(z, :best_compression, :deflated, -15, 9, :default)
+    zeros = :binary.copy(<<0>>, 16 * 1_048_576)
+    first = IO.iodata_to_binary(:zlib.deflate(z, zeros, :sync))
+    next = IO.iodata_to_binary(:zlib.deflate(z, zeros, :sync))
+    :zlib.close(z)
+    output = IO.iodata_to_binary([first | List.duplicate(next, parts - 1)])
+    binary_part(output, 0, byte_size(output) - 4)
+  end
+
   # ---------------------------------------------------------------------------
   # Bandit
   # ---------------------------------------------------------------------------

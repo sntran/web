@@ -67,6 +67,15 @@ defmodule Web.WPT.QuickJS.ServerTest do
     end
   end
 
+  defp recv_head(socket, acc) do
+    if String.ends_with?(acc, "\r\n\r\n") do
+      acc
+    else
+      {:ok, bytes} = :gen_tcp.recv(socket, 0, 10_000)
+      recv_head(socket, acc <> bytes)
+    end
+  end
+
   defp get(server, target, headers \\ []) do
     lines = Enum.map(headers, fn {name, value} -> [name, ": ", value, "\r\n"] end)
 
@@ -384,6 +393,48 @@ defmodule Web.WPT.QuickJS.ServerTest do
       assert exchange(server, "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nz\r\n") == ""
     end
 
+    test "is a proxy: a target in the absolute form gives the resource of its URL" do
+      server = start_server()
+
+      # The URL comes from the target, not from the header `Host`.
+      response =
+        exchange(
+          server,
+          "GET http://bad-port.wpt:30303/sub_location.sub.txt?a HTTP/1.1\r\n" <>
+            "Host: web-platform.test\r\nConnection: close\r\n\r\n"
+        )
+
+      assert parse(response).body == """
+             host: bad-port.wpt:30303
+             hostname: bad-port.wpt
+             path: /sub_location.sub.txt
+             port: 30303
+             query: ?a
+             server: http://bad-port.wpt:30303
+             """
+
+      response = exchange(server, "GET http://bad-port.wpt HTTP/1.1\r\nConnection: close\r\n\r\n")
+      assert parse(response).status_line == "HTTP/1.1 404 Not Found"
+    end
+
+    test "is a proxy: CONNECT gives the status 200, and the server reads the next requests" do
+      server = start_server()
+
+      response =
+        exchange(server, [
+          "CONNECT bad-port-22.wpt:22 HTTP/1.1\r\nHost: bad-port-22.wpt:22\r\n\r\n",
+          "GET /document.txt HTTP/1.1\r\nHost: bad-port-22.wpt:22\r\nConnection: close\r\n\r\n"
+        ])
+
+      [connect, rest] = String.split(response, "\r\n\r\n", parts: 2)
+      connect = parse(connect <> "\r\n\r\n")
+
+      assert connect.status_line == "HTTP/1.1 200 OK"
+      assert header(connect, "server") == "wptserve"
+      assert header(connect, "content-length") == nil
+      assert parse(rest).body == "This is a test document\n"
+    end
+
     test "closes each connection of an HTTPS port" do
       server = start_server()
       assert exchange(server, "GET / HTTP/1.1\r\n\r\n", hd(server.ports["https"])) == ""
@@ -553,6 +604,30 @@ defmodule Web.WPT.QuickJS.ServerTest do
       assert response =~ ~r/\AHTTP\/1\.1 200 /
       assert response =~ ~r/\r\n\r\n\.+\z/
       assert Server.stash_take(request, state, dir) == "closed"
+    end
+
+    test "accept-handshake.py gives the response 101, and keeps the connection" do
+      server = start_server()
+      port = hd(server.ports["http"])
+      {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false])
+
+      :ok =
+        :gen_tcp.send(
+          socket,
+          "GET /websockets/resources/accept-handshake.py HTTP/1.1\r\n" <>
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+
+      # The example of RFC 6455, section 1.3.
+      assert recv_head(socket, "") ==
+               "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" <>
+                 "Connection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+
+      assert :gen_tcp.recv(socket, 0, 100) == {:error, :timeout}
+      :ok = :gen_tcp.close(socket)
+
+      response = get(server, "/websockets/resources/accept-handshake.py")
+      assert response.status_line == "HTTP/1.1 500 Internal Server Error"
     end
 
     test "gives a JSON text as json.dumps of Python" do

@@ -927,8 +927,11 @@ ArrayBuffer.detached?(buffer)
 ```
 
 A value that refers to something that runs cannot be cloned: a pid, a
-function, a stream, a promise. The function then raises `Web.DOMException`
-with the name `DataCloneError`, and changes nothing.
+function, a stream, a promise. A struct of an interface that the Standards
+do not make serializable cannot be cloned, as in a browser: for example a
+`Web.Headers`, a `Web.URL`, or a `Web.URLSearchParams`. The function then
+raises `Web.DOMException` with the name `DataCloneError`, and changes
+nothing.
 
 `Web.MessageChannel.new/0` makes a channel with two connected ports, in its
 fields `port1` and `port2`. A message that one port sends arrives at the
@@ -1324,29 +1327,31 @@ when the server also has no request in progress. For a file that loads
 | Suite | WPT tests | Pass | The runner lacks a feature | The library differs | The Standard changed the test | Not in the scope of the library |
 | --- | --- | --- | --- | --- | --- | --- |
 | `Headers` | 287 | 153 | 0 | 0 | 0 | 134 |
-| `TextEncoder`, `TextDecoder`, and their streams | 12101 | 11885 | 16 | 0 | 2 | 198 |
-| `URL` and `URLSearchParams` | 4869 | 4867 | 2 | 0 | 0 | 0 |
+| `TextEncoder`, `TextDecoder`, and their streams | 12101 | 11888 | 13 | 0 | 2 | 198 |
+| `URL` and `URLSearchParams` | 4869 | 4869 | 0 | 0 | 0 | 0 |
 | `URLPattern` | 373 | 373 | 0 | 0 | 0 | 0 |
-| The streams, the readers, the writers, and the strategies | 1157 | 1030 | 109 | 1 | 0 | 17 |
+| The streams, the readers, the writers, and the strategies | 1157 | 1035 | 104 | 1 | 0 | 17 |
 | `CompressionStream` and `DecompressionStream` | 318 | 309 | 1 | 0 | 0 | 8 |
 | `Request`, `Response`, the body, and `data:` URLs | 930 | 837 | 7 | 6 | 3 | 77 |
-| `Blob`, `File`, and `FormData` | 647 | 501 | 5 | 3 | 0 | 138 |
+| `Blob`, `File`, and `FormData` | 647 | 506 | 0 | 3 | 0 | 138 |
 | `AbortController`, `AbortSignal`, `Event`, and `EventTarget` | 76 | 71 | 5 | 0 | 0 | 0 |
-| `performance`, its marks and measures, and `PerformanceObserver` | 218 | 202 | 16 | 0 | 0 | 0 |
+| `performance`, its marks and measures, and `PerformanceObserver` | 218 | 208 | 10 | 0 | 0 | 0 |
 | The "resource" entries of Resource Timing | 89 | 86 | 0 | 0 | 0 | 3 |
 | `EventSource` | 84 | 65 | 2 | 4 | 0 | 13 |
 | `WebSocket` | 306 | 201 | 3 | 83 | 4 | 15 |
 | `CloseEvent` | 14 | 14 | 0 | 0 | 0 | 0 |
 | `WebSocketStream` | 97 | 84 | 11 | 0 | 2 | 0 |
 | `WebSocketError` | 10 | 10 | 0 | 0 | 0 | 0 |
+| `structuredClone()`, `MessageChannel`, `MessagePort`, `MessageEvent`, and `BroadcastChannel` | 555 | 334 | 173 | 11 | 0 | 37 |
 
-20688 of 21576 tests pass. The tests that are not in the scope of the library
+21043 of 22131 tests pass. The tests that are not in the scope of the library
 use `XMLHttpRequest` or `FileReader`, the guard of the forbidden headers of a
 browser, an HTTP cache, the `FileList` of HTML, the shared memory of
 JavaScript, the conversion of JavaScript of a value to a string, the origin
 of a document and the header `Origin`, the CORS check, Local Network Access
-(`targetAddressSpace`), the mixed content check of a secure context, or a
-cookie store. The library will not have them: `Web.fetch/2` and the
+(`targetAddressSpace`), the mixed content check of a secure context, a
+cookie store, a canvas or an image of HTML, `FileList`, `Notification`,
+IndexedDB, or user activation. The library will not have them: `Web.fetch/2` and the
 functions of `Web.Blob` replace `XMLHttpRequest` and `FileReader`, and a
 server runtime, such as Node.js and Deno, sends each header that the caller
 gives. A library has no document, thus a blob URL has an opaque origin:
@@ -1361,8 +1366,8 @@ as a browser gives the base URL of a document.
 
 A test that the runner cannot run needs a feature that the runner does not
 have yet: the conversion to an async sequence of `ReadableStream.from()`,
-`MessageChannel`, `crypto`, `structuredClone`, or
-the event `load` and `window.stop()` (1 test). A
+`crypto`, a window with `postMessage()`, a `Worker`, the elements and the
+frames of a document, or the event `load` and `window.stop()` (1 test). A
 string of Elixir is UTF-8, thus a lone surrogate of JavaScript cannot come to
 the library. The runner answers a call when the library is at rest. Thus the
 library can do a step before the call returns, where JavaScript does it in a
@@ -1373,9 +1378,14 @@ the response: an abort after the call comes too late (1 test). The layer
 calls an event listener or an event handler with the current target as
 `this`, and each other callback with no `this` value, and makes a new array at each read of
 a `FrozenArray`. The detail `nil` of an
-entry is `undefined` in JavaScript, where the Standard gives `null`, and a
-JavaScript object goes to the library as a reference, which the library
-cannot clone. The executors of a run act for one global object, as the code
+entry is `undefined` in JavaScript, where the Standard gives `null`. A
+value that a Standard serializes goes to the library as its parts, and the
+library makes the clone: a transfer detaches the JavaScript buffer. The
+event `message` of a port or a channel is a task: the runner gives it to
+JavaScript after the script and its microtasks, before a later timer. The
+library fires the event of a `BroadcastChannel` before the call returns,
+thus a close after the post comes too late (1 test). A `DOMException` of
+the library has no stack of JavaScript (2 tests). The executors of a run act for one global object, as the code
 of one page. A timer of the library runs in real time,
 also while JavaScript runs: the result of a test of `AbortSignal.timeout()`
 can change from run to run, as the result of a test that allows 20 ms
@@ -1392,6 +1402,10 @@ than the reconnection time. The differences of the library are:
   in a later task (87 tests).
 * A view of a byte stream is a `Web.Uint8Array`: the library has no other
   typed array and no `DataView` (15 tests).
+* A `Web.ArrayBuffer` is not resizable (8 tests).
+* A `Web.ReadableStream` cannot be transferred (2 tests).
+* A `Web.MessagePort` fires the event `close` at the other port when a port
+  closes, as in Node.js. The HTML Standard has no such event (1 test).
 * `TextEncoderStream` converts a chunk with `String.Chars`, not with the
   rules of JavaScript: `nil` becomes `""`, not `"undefined"`.
 * With TLS, the `ssl` application of Erlang/OTP ends the connection when the

@@ -777,9 +777,25 @@ All notable changes to this project are documented in this file.
   `error` for a bad port before the next statement of the script. In the
   runner, the constructor of a socket whose process stopped before the call
   returned no longer throws `ArgumentError`.
+- The QuickJS runner of WPT has `structuredClone()`, `MessageChannel`,
+  `MessagePort`, `MessageEvent`, and `BroadcastChannel`. A value that a
+  Standard serializes goes to the library as its parts, and the library
+  makes each clone: a transfer detaches the JavaScript buffer. The event
+  `message` of a port or a channel comes to JavaScript as a task. The WPT
+  files of `webmessaging/`, `html/infrastructure/safe-passing-of-structured-data/`,
+  and `html/webappapis/structured-clone/` run: 334 of 555 tests pass. The
+  15 tests of other suites that needed `MessageChannel` or
+  `structuredClone()` pass.
 
 ### Changed
 
+- **Breaking:** `Web.structured_clone/2`, a message of a port or a
+  channel, the detail of a mark or a measure, and a chunk of a tee with a
+  clone raise `DataCloneError` for a struct of an interface that the HTML
+  Standard does not make serializable: `Web.Headers`, `Web.FormData`,
+  `Web.TextDecoder`, `Web.TextEncoder`, `Web.URL`, `Web.URLPattern`,
+  `Web.URLSearchParams`, `Web.Performance` and its entries, and
+  `Web.PerformanceObserverEntryList`. Before, the clone copied their data.
 - **Breaking:** the default setting `proxy: :system` reads `http_proxy`,
   `https_proxy`, `all_proxy`, and `no_proxy`. An application that has
   these variables in its environment now sends its connections through
@@ -2039,6 +2055,12 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- `Web.Blob.new/2` and `Web.File.new/3`: a detached `Web.ArrayBuffer`, or a
+  view of it, gives no bytes, as WebIDL specifies. Before, they raised
+  `Web.TypeError`.
+- A `Web.File` as the body of `Web.Response.new/2` or `Web.Request.new/2`
+  gives the bytes of the file, or its stream. The header `content-type` is
+  the type of the file, as for a `Web.Blob`.
 - After a GOAWAY frame, a request in the queue of a shared HTTP/2
   connection (`http_protocols: [:http2]`) gets its error at once and goes
   again on a new connection. Before, it waited until the streams that ran

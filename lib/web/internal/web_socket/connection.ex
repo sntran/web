@@ -34,7 +34,10 @@ defmodule Web.Internal.WebSocket.Connection do
   #     `:proxy` applies as for `fetch`.
   #   * `[:http1, :http2]`: a tunnel only when the origin has a shared
   #     HTTP/2 connection already (`Web.Dispatcher.HTTP.Multiplex.lookup/1`),
-  #     else HTTP/1.1. A browser does the same.
+  #     else HTTP/1.1. A `fetch` of the origin makes the shared connection
+  #     when the server selects HTTP/2 with ALPN. Chrome does the same: it
+  #     uses an open HTTP/2 connection of the origin when the server sent
+  #     SETTINGS_ENABLE_CONNECT_PROTOCOL, else a new HTTP/1.1 connection.
   #
   # A server whose first SETTINGS frame did not have
   # SETTINGS_ENABLE_CONNECT_PROTOCOL with the value 1 gives the error

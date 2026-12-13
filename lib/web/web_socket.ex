@@ -132,8 +132,10 @@ defmodule Web.WebSocket do
       opens a tunnel of the extended `CONNECT` on the shared HTTP/2
       connection of the origin: a `ws:` URL uses HTTP/2 with no TLS, and a
       `wss:` URL uses TLS with ALPN `h2`. `[:http1, :http2]` opens a tunnel
-      only when the origin has a shared HTTP/2 connection already. A server
-      with no extended `CONNECT` gets the opening handshake of HTTP/1.1;
+      only when the origin has a shared HTTP/2 connection already: a
+      `Web.fetch/2` of a `https:` URL of the origin makes it when the
+      server selects HTTP/2. A server with no extended `CONNECT` gets the
+      opening handshake of HTTP/1.1;
     * `config :web, web_socket_max_message_size: bytes` - the largest size
       of a message from the server: a positive integer, or `:infinity`.
       The default is 67108864 (64 MiB). The size is the size of the bytes

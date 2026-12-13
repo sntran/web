@@ -1,6 +1,6 @@
 {
   "harness": "OK",
   "failures": {
-    "user-activation": "library: no userActivation of MessageEvent, a tentative feature"
+    "user-activation": "scope: a server runtime has no user activation"
   }
 }

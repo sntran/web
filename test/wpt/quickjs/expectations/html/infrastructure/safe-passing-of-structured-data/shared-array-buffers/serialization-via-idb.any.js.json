@@ -1,7 +1,7 @@
 {
   "harness": "OK",
   "failures": {
-    "SharedArrayBuffer cloning via IndexedDB: basic case": "runner: no indexedDB",
-    "SharedArrayBuffer cloning via the IndexedDB: is interleaved correctly": "runner: no indexedDB"
+    "SharedArrayBuffer cloning via IndexedDB: basic case": "scope: the library has no IndexedDB",
+    "SharedArrayBuffer cloning via the IndexedDB: is interleaved correctly": "scope: the library has no IndexedDB"
   }
 }

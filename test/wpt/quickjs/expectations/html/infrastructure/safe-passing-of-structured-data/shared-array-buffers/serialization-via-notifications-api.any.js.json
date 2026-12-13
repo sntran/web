@@ -1,7 +1,7 @@
 {
   "harness": "OK",
   "failures": {
-    "SharedArrayBuffer cloning via the Notifications API's data member: basic case": "runner: no Notification",
-    "SharedArrayBuffer cloning via the Notifications API's data member: is interleaved correctly": "runner: no Notification"
+    "SharedArrayBuffer cloning via the Notifications API's data member: basic case": "scope: a server runtime has no notifications",
+    "SharedArrayBuffer cloning via the Notifications API's data member: is interleaved correctly": "scope: a server runtime has no notifications"
   }
 }

@@ -25,6 +25,7 @@ defmodule Web.Test.QuickJS.WPT do
   @microtask "runner: the library does the steps of a later microtask before the call returns"
   @creation_order "runner: the promises settle in the sequence of their creation"
   @new_error "runner: an error of the library is a new object each time"
+  @no_images "scope: the library has no canvas and no images of HTML"
   # `EventSource.new/2` and `WebSocket.new/2` start the fetch at once, and
   # the process of the object fires the events of a fetch that fails at
   # once (a URL that is not HTTP(S), a bad port) before the call returns.
@@ -348,9 +349,13 @@ defmodule Web.Test.QuickJS.WPT do
         {:test, stack <> "-optional.sub.window.js", ~r/iframe\)$/, no_elements},
         {:test, stack <> ".window.js",
          "structuredClone() preserves .stack on a thrown DOMException", no_elements},
-        {:test, safe <> "transfer-errors.window.js", ~r/ImageBitmap/, no_elements},
-        {:test, safe <> "window-postmessage.window.js", ~r/FileList|ImageData|ImageBitmap 1x1/,
-         no_elements},
+        # A canvas, an image, and a `FileList` of HTML are not in the scope
+        # of the library.
+        {:test, safe <> "transfer-errors.window.js", ~r/ImageBitmap/, @no_images},
+        {:test, safe <> "window-postmessage.window.js", ~r/ImageData|ImageBitmap 1x1/,
+         @no_images},
+        {:test, safe <> "window-postmessage.window.js", ~r/FileList/,
+         "scope: the library has no FileList"},
         # The global object of the runner is not a window: it has no
         # `postMessage()` with a target origin.
         {:test, safe <> "transfer-errors.window.js", ~r/ (ArrayBuffer|MessagePort)( |$)/,
@@ -373,7 +378,7 @@ defmodule Web.Test.QuickJS.WPT do
          "SharedArrayBuffer constructor does not exist without COOP+COEP",
          "runner: QuickJS has SharedArrayBuffer also with no cross-origin isolation"},
         {:path, safe <> "shared-array-buffers/serialization-via-idb.any.js",
-         "runner: no indexedDB"},
+         "scope: the library has no IndexedDB"},
         # The library sends the message to the process of each other channel
         # at once. That process fires the event before the call returns, thus
         # before the next statement closes the channel. In a browser, the
@@ -385,16 +390,16 @@ defmodule Web.Test.QuickJS.WPT do
         # of a `BroadcastChannel` is the name of the node.
         {:test, "webmessaging/broadcastchannel/basics.any.js",
          "postMessage results in correct event",
-         "library: the origin of a message of a BroadcastChannel is the node"},
+         "scope: a library has no document, thus no origin and no header Origin"},
         # The library fires the event `close` at the other port when a port
         # closes. The HTML Standard has no event `close` for a `MessagePort`.
         {:test, "webmessaging/message-channels/historical.any.js",
          "No close event should be fired when an entangled port is closed",
          "library: the other port gets the event close"},
         # `userActivation` of `MessageEvent` is a tentative feature: it is not
-        # in the HTML Standard.
+        # in the HTML Standard. A server runtime has no user activation.
         {:path, "webmessaging/message-channels/user-activation.tentative.any.js",
-         "library: no userActivation of MessageEvent, a tentative feature"}
+         "scope: a server runtime has no user activation"}
       ]
   end
 
@@ -754,6 +759,12 @@ defmodule Web.Test.QuickJS.WPT do
       # and the promises of `Blob` replace them.
       {:text, ["'XMLHttpRequest' is not defined"], "scope: the library has no XMLHttpRequest"},
       {:text, ["'FileReader' is not defined"], "scope: the library has no FileReader"},
+      # A server runtime has no canvas, no images, no notifications, and no
+      # IndexedDB of a browser.
+      {:text, ["'OffscreenCanvas' is not defined"], @no_images},
+      {:text, ["'Image' is not defined"], @no_images},
+      {:text, ["'Notification' is not defined"], "scope: a server runtime has no notifications"},
+      {:text, ["'indexedDB' is not defined"], "scope: the library has no IndexedDB"},
       {:name, ~r/'(\w+)' is not defined/, "runner: no "},
       {:name, ~r/The library has no ([\w.?]+\/\d)/, "library: no "},
       {:text, ["ArgumentError", "TypeError"], "library: ArgumentError, not TypeError"}

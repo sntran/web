@@ -59,6 +59,7 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   alias Web.Dispatcher.HTTP.Exchange
   alias Web.Dispatcher.HTTP.HTTP2
   alias Web.Internal.ResourceTiming
+  alias Web.Internal.Secret
 
   @registry Web.Dispatcher.HTTP.Registry
   @supervisor Web.Dispatcher.HTTP.Connections
@@ -140,6 +141,13 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
         {:noreply, %{state | failed: reason}, 0}
     end
   end
+
+  # A report of the process, and `:sys.get_status/1`, show no value of a
+  # header field with credentials: the requests and the tunnels keep their
+  # header fields, and the table of HPACK of the server can have
+  # `set-cookie`. See `Web.Internal.Secret`.
+  @impl true
+  def format_status(status), do: Secret.format_status(status)
 
   @impl true
   def handle_info(:timeout, %{failed: reason} = state) when reason != nil do

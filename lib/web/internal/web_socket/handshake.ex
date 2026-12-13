@@ -33,6 +33,7 @@ defmodule Web.Internal.WebSocket.Handshake do
   alias Web.Dispatcher.HTTP.HTTP1.Request
   alias Web.Dispatcher.HTTP.HTTP1.Response
   alias Web.Internal.Ascii
+  alias Web.Internal.Secret
   alias Web.Internal.WebSocket.Deflate
 
   # RFC 6455, section 1.3.
@@ -49,7 +50,8 @@ defmodule Web.Internal.WebSocket.Handshake do
   The steps "get a URL record" with no base URL: the URL must be absolute.
   `http:` becomes `ws:` and `https:` becomes `wss:`. Raises a
   `SyntaxError` for a URL that is not valid, a different scheme, and a
-  fragment (also an empty fragment).
+  fragment (also an empty fragment). The message of an error has no
+  password: see `Web.Internal.Secret`.
   """
   @spec url!(term()) :: Web.URL.t()
   def url!(url) do
@@ -61,13 +63,15 @@ defmodule Web.Internal.WebSocket.Handshake do
         "https:" -> Web.URL.protocol(url, "wss")
         "ws:" -> url
         "wss:" -> url
-        _scheme -> raise syntax_error("The URL scheme must be ws: or wss:: #{Web.URL.href(url)}")
+        _scheme -> raise syntax_error("The URL scheme must be ws: or wss:: #{shown(url)}")
       end
 
     if url.fragment != nil,
-      do: raise(syntax_error("The URL must have no fragment: #{Web.URL.href(url)}")),
+      do: raise(syntax_error("The URL must have no fragment: #{shown(url)}")),
       else: url
   end
+
+  defp shown(url), do: url |> Secret.url() |> Web.URL.href()
 
   defp parse!(%Web.URL{} = url), do: url
   defp parse!(nil), do: parse_string!("null")
@@ -77,7 +81,7 @@ defmodule Web.Internal.WebSocket.Handshake do
     Web.URL.new(url)
   rescue
     Web.TypeError ->
-      reraise syntax_error("The URL is not valid: #{inspect(url)}"), __STACKTRACE__
+      reraise syntax_error("The URL is not valid: #{inspect(Secret.text(url))}"), __STACKTRACE__
   end
 
   @doc """

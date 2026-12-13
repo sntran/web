@@ -43,6 +43,7 @@ defmodule Web.Response do
 
   alias Web.AsyncContext
   alias Web.Internal.JSON, as: JSONText
+  alias Web.Internal.Secret
 
   defstruct [
     :body,
@@ -282,11 +283,14 @@ defmodule Web.Response do
 
   defp redirect_location!(%Web.URL{} = url), do: Web.URL.href(url)
 
+  # The message has no password: see `Web.Internal.Secret`.
   defp redirect_location!(url) when is_binary(url) do
     url |> Web.URL.new() |> Web.URL.href()
   rescue
     Web.TypeError ->
-      reraise Web.TypeError, [message: "Invalid URL: #{inspect(url)}"], __STACKTRACE__
+      reraise Web.TypeError,
+              [message: "Invalid URL: #{inspect(Secret.text(url))}"],
+              __STACKTRACE__
   end
 
   defp redirect_location!(url) do

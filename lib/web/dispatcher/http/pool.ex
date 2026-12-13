@@ -26,6 +26,7 @@ defmodule Web.Dispatcher.HTTP.Pool do
   use GenServer
 
   alias Web.Dispatcher.HTTP.Conn
+  alias Web.Internal.Secret
 
   # The connections of one origin.
   @size 25
@@ -67,6 +68,13 @@ defmodule Web.Dispatcher.HTTP.Pool do
   def init({origin, size}) do
     {:ok, %{origin: origin, size: size, idle: [], slots: %{}, owners: %{}, waiting: :queue.new()}}
   end
+
+  # A report of the process, and `:sys.get_status/1`, show no value of a
+  # header field with credentials: the table of HPACK of an idle HTTP/2
+  # connection can have `set-cookie` of the server. A connection to a proxy
+  # keeps `Proxy-Authorization` in a function. See `Web.Internal.Secret`.
+  @impl true
+  def format_status(status), do: Secret.format_status(status)
 
   @impl true
   def handle_info({:checkout, pid, slot}, state) do

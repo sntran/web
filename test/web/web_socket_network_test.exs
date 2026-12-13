@@ -1,9 +1,12 @@
 defmodule Web.WebSocketNetworkTest do
   # The connection of `Web.WebSocket`: TLS, the proxy tunnel, the time
-  # limits, and the bad ports. The tests change the settings
-  # `:tls_options`, `:proxy`, `:connect_timeout`, and `:receive_timeout`,
-  # thus they do not run at the same time as other tests.
+  # limits, the bad ports, and the credentials of the URL. The tests
+  # change the settings `:tls_options`, `:proxy`, `:connect_timeout`, and
+  # `:receive_timeout`, thus they do not run at the same time as other
+  # tests.
   use ExUnit.Case, async: false
+
+  import ExUnit.CaptureLog
 
   alias Web.TestProxy
   alias Web.TestWebSocketServer, as: Server
@@ -57,6 +60,26 @@ defmodule Web.WebSocketNetworkTest do
     assert_receive {:DOWN, ^ref, :process, _pid, _reason}
     assert WebSocket.ready_state(socket) == WebSocket.closed()
     refute_received {:event, "open", _open}
+  end
+
+  @unauthorized "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\n" <>
+                  "Content-Length: 0\r\n\r\n"
+
+  # A URL with credentials for the server.
+  defp url(server, userinfo, path \\ "/"),
+    do: "ws://#{userinfo}@127.0.0.1:#{server.port}#{path}"
+
+  # The second request, after the 401 of the server to the first request.
+  # The first request has no `Authorization`, and the client closes its
+  # connection.
+  defp authentication_request do
+    assert_receive {:web_socket_request, first, head}
+    assert Server.header(head, "authorization") == nil
+    :ok = Server.send_bytes(first, @unauthorized)
+    assert_receive {:client_closed, ^first}
+    assert_receive {:web_socket_request, second, head}
+    assert second != first
+    {second, head}
   end
 
   describe "TLS" do
@@ -248,6 +271,133 @@ defmodule Web.WebSocketNetworkTest do
       :ok = Server.send_bytes(conn, Server.response(head))
       assert_receive {:event, "open", _open}
       assert [_connect] = TestProxy.heads(proxy)
+    end
+  end
+
+  describe "the credentials of the URL" do
+    test "a 401 gives one new request with Authorization, on a new connection" do
+      server = Server.start()
+      socket = WebSocket.new(url(server, "foo:bar", "/auth?q")) |> listen()
+      {conn, head} = authentication_request()
+      assert head =~ ~r"\AGET /auth\?q HTTP/1\.1\r\n"
+      assert Server.header(head, "host") == "127.0.0.1:#{server.port}"
+      assert Server.header(head, "authorization") == "Basic Zm9vOmJhcg=="
+      :ok = Server.send_bytes(conn, Server.response(head))
+      assert_receive {:event, "open", _open}
+      assert WebSocket.url(socket) == url(server, "foo:bar", "/auth?q")
+      WebSocket.send(socket, "in")
+      assert_receive {:client_frame, ^conn, %{payload: "in"}}
+    end
+
+    test "the user and the password are percent-decoded" do
+      server = Server.start()
+
+      for {userinfo, decoded} <- [
+            {"us%40er:p%3Ass%20w%c3%a9", "us@er:p:ss w\u00e9"},
+            {"user", "user:"},
+            {":pass", ":pass"},
+            {"a%zz:%4", "a%zz:%4"}
+          ] do
+        socket = WebSocket.new(url(server, userinfo)) |> listen()
+        {conn, head} = authentication_request()
+        assert Server.header(head, "authorization") == "Basic " <> Base.encode64(decoded)
+        :ok = Server.send_bytes(conn, Server.response(head))
+        assert_receive {:event, "open", %{target: ^socket}}
+        WebSocket.close(socket)
+      end
+    end
+
+    test "a second 401 fails the connection, with no third request" do
+      server = Server.start()
+      socket = WebSocket.new(url(server, "foo:bar")) |> listen()
+      ref = Process.monitor(socket.address)
+      {conn, _head} = authentication_request()
+      :ok = Server.send_bytes(conn, @unauthorized)
+      assert_failed()
+      assert_receive {:client_closed, ^conn}
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}
+      refute_received {:web_socket_request, _conn, _head}
+    end
+
+    test "a 401 for a URL with no credentials fails the connection, with no new request" do
+      server = Server.start()
+      socket = WebSocket.new(server.url) |> listen()
+      ref = Process.monitor(socket.address)
+      assert_receive {:web_socket_request, conn, _head}
+      :ok = Server.send_bytes(conn, @unauthorized)
+      assert_failed()
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}
+      refute_received {:web_socket_request, _conn, _head}
+    end
+
+    test "a status that is not 401 gives no new request" do
+      server = Server.start()
+      socket = WebSocket.new(url(server, "foo:bar")) |> listen()
+      ref = Process.monitor(socket.address)
+      assert_receive {:web_socket_request, conn, _head}
+      :ok = Server.send_bytes(conn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+      assert_failed()
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}
+      refute_received {:web_socket_request, _conn, _head}
+    end
+
+    test "a proxy: the new request goes on a new tunnel of the proxy" do
+      server = Server.start()
+      authority = "origin.test:#{server.port}"
+      proxy = TestProxy.start(routes: %{authority => {{127, 0, 0, 1}, server.port}})
+      set_env(:proxy, proxy.url)
+
+      _socket = WebSocket.new("ws://foo:bar@#{authority}/") |> listen()
+      {conn, head} = authentication_request()
+      assert Server.header(head, "authorization") == "Basic Zm9vOmJhcg=="
+      :ok = Server.send_bytes(conn, Server.response(head))
+      assert_receive {:event, "open", _open}
+
+      # The credentials of the URL are for the server, not for the proxy.
+      assert [first, second] = TestProxy.heads(proxy)
+
+      for connect <- [first, second] do
+        assert connect =~ "CONNECT #{authority} HTTP/1.1\r\n"
+        refute connect =~ ~r"authorization"i
+      end
+    end
+
+    test "receive_timeout: one time limit for the two requests" do
+      set_env(:receive_timeout, 500)
+      server = Server.start()
+      _socket = WebSocket.new(url(server, "foo:bar")) |> listen()
+      assert_receive {:web_socket_request, first, _head}
+      start = System.monotonic_time(:millisecond)
+
+      # The 401 comes 350 ms after the first request: the time limit is
+      # not a wait for a different process.
+      Process.send_after(self(), :late, 350)
+      assert_receive :late, 1_000
+      :ok = Server.send_bytes(first, @unauthorized)
+      assert_receive {:web_socket_request, _second, _head}
+      assert_failed()
+
+      # The time limit ends 500 ms after the first request. With a new
+      # time limit for the second request, it ends 850 ms after the first
+      # request at the earliest.
+      assert System.monotonic_time(:millisecond) - start < 800
+    end
+
+    test "no log and no error has the password" do
+      server = Server.start()
+
+      log =
+        capture_log(fn ->
+          stream = WebSocketStream.new(url(server, "foo:s3cret-pw"))
+          {conn, _head} = authentication_request()
+          :ok = Server.send_bytes(conn, @unauthorized)
+          assert {:rejected, opened} = Web.Promise.wait(stream.opened)
+          assert {:rejected, closed} = Web.Promise.wait(stream.closed)
+          refute inspect({opened, closed}) =~ "s3cret"
+        end)
+
+      refute log =~ "s3cret"
+      refute log =~ Base.encode64("foo:s3cret-pw")
     end
   end
 end

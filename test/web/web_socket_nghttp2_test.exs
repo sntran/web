@@ -208,6 +208,27 @@ defmodule Web.WebSocketNghttp2Test do
       assert {:fulfilled, %{close_code: 3000, reason: "bye"}} = Web.Promise.wait(stream.closed)
     end
 
+    test "a 401 gives one new request with the credentials of the URL", context do
+      auth = URI.encode_www_form(Base.encode64("us@er:pa:ss"))
+
+      for {url, transport} <- [{context.h2c, "h2c"}, {context.no_connect, "http/1.1"}] do
+        url = String.replace(url, "://", "://us%40er:pa%3Ass@")
+        {socket, ^transport} = open("#{url}/ws/echo?hello&auth=#{auth}")
+        assert echo(socket, "in") == "in"
+        WebSocket.close(socket, 1000)
+        assert_receive {:event, "close", %{was_clean: true, code: 1000}}, 10_000
+      end
+    end
+
+    test "a second 401 fails the connection", context do
+      for url <- [context.h2c, context.no_connect] do
+        url = String.replace(url, "://", "://foo:wrong@")
+        _socket = WebSocket.new("#{url}/ws/echo?auth=Zm9vOmJhcg%3D%3D") |> listen()
+        assert_receive {:event, "error", _error}, 10_000
+        assert_receive {:event, "close", %{was_clean: false, code: 1006}}, 10_000
+      end
+    end
+
     test "wss: a server with no extended CONNECT gets HTTP/1.1", context do
       {socket, "http/1.1"} = open("#{context.no_connect}/ws/echo?hello", "chat")
       assert WebSocket.protocol(socket) == "chat"

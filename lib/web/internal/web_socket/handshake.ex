@@ -15,7 +15,8 @@ defmodule Web.Internal.WebSocket.Handshake do
   # `Cache-Control: no-cache` of the cache mode `"no-store"`. The library
   # has no document and no cookie store: the request has no `Origin` and
   # no `Cookie`. The response to the request has no body, thus the request
-  # has no `Accept-Encoding`.
+  # has no `Accept-Encoding`. The request of an authentication fetch has
+  # the field `Authorization` also: see `Web.Internal.WebSocket.Connection`.
   #
   # ## The response
   #
@@ -143,7 +144,7 @@ defmodule Web.Internal.WebSocket.Handshake do
       {"upgrade", "websocket"},
       {"connection", "Upgrade"},
       {"sec-websocket-key", key}
-      | tunnel_headers(protocols)
+      | tunnel_headers(protocols, nil)
     ]
   end
 
@@ -151,29 +152,39 @@ defmodule Web.Internal.WebSocket.Handshake do
   The header fields of the request on HTTP/2 (RFC 8441, section 5): the
   fields of `headers/2` with no `Upgrade`, no `Connection`, and no
   `Sec-WebSocket-Key`. The pseudo-header field `:protocol` takes the
-  place of `Upgrade`.
+  place of `Upgrade`. With the credentials of `Web.Socket.Proxy.credentials/1`,
+  the fields have `Authorization` also.
   """
-  @spec tunnel_headers([String.t()]) :: [{String.t(), String.t()}]
-  def tunnel_headers(protocols) do
+  @spec tunnel_headers([String.t()], (-> String.t()) | nil) :: [{String.t(), String.t()}]
+  def tunnel_headers(protocols, credentials) do
     [{"sec-websocket-version", "13"}] ++
       if(protocols == [], do: [], else: [{"sec-websocket-protocol", Enum.join(protocols, ", ")}]) ++
       [
         {"sec-websocket-extensions", Deflate.offer()},
         {"pragma", "no-cache"},
         {"cache-control", "no-cache"}
-      ]
+      ] ++ authorization(credentials)
   end
+
+  # The function keeps the value out of the arguments: a crash report does
+  # not show the password.
+  defp authorization(nil), do: []
+  defp authorization(credentials), do: [{"authorization", credentials.()}]
 
   @doc "The target of the request: the path and the query of the URL."
   @spec path(Web.URL.t()) :: String.t()
   def path(url), do: url.pathname <> query(url)
 
-  @doc "The bytes of the request on HTTP/1.1."
-  @spec request(Web.URL.t(), [String.t()], String.t()) :: {:ok, iodata()} | {:error, term()}
-  def request(url, protocols, key) do
+  @doc """
+  The bytes of the request on HTTP/1.1. With the credentials of
+  `Web.Socket.Proxy.credentials/1`, the request has `Authorization` also.
+  """
+  @spec request(Web.URL.t(), [String.t()], String.t(), (-> String.t()) | nil) ::
+          {:ok, iodata()} | {:error, term()}
+  def request(url, protocols, key, credentials \\ nil) do
     {scheme, host, port} = target(url)
     path = path(url)
-    headers = headers(protocols, key)
+    headers = headers(protocols, key) ++ authorization(credentials)
 
     with {:ok, bytes, :identity} <-
            Request.encode(

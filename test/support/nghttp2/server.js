@@ -24,7 +24,7 @@
 //
 // The route `/ws/echo` is a WebSocket server (RFC 6455): on a tunnel of
 // the extended CONNECT (RFC 8441), and on HTTP/1.1 with the opening
-// handshake on the port with TLS. See `webSocket`, and
+// handshake on the port with TLS. See `webSocket`, `authorized`, and
 // `test/web/web_socket_nghttp2_test.exs`.
 //
 // The server needs Node.js 14 or later. An earlier version can refuse a
@@ -619,6 +619,14 @@ function webSocket(stream, transport, url) {
   });
 }
 
+// With the parameter `auth`, the opening handshake of `/ws/echo` needs the
+// field `authorization` with the value `Basic <auth>`: else the answer is
+// 401.
+function authorized(value, url) {
+  const auth = url.searchParams.get("auth");
+  return auth === null || value === `Basic ${auth}`;
+}
+
 // The response of the extended CONNECT of a WebSocket: the first
 // subprotocol of the client. With `name`, the server records the end of
 // the stream: see `/tunnel/closed`.
@@ -637,6 +645,11 @@ tunnels["/ws/echo"] = (stream, fields, url) => {
 
   if (fields[":protocol"] !== "websocket" || fields["sec-websocket-version"] !== "13") {
     stream.respond({ ":status": 400 }, { endStream: true });
+    return;
+  }
+
+  if (!authorized(fields["authorization"], url)) {
+    stream.respond({ ":status": 401, "www-authenticate": "Basic" }, { endStream: true });
     return;
   }
 
@@ -713,6 +726,11 @@ http1.on("upgrade", (request, socket, head) => {
 
   if (url.pathname !== "/ws/echo" || !key) {
     socket.end("HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n");
+    return;
+  }
+
+  if (!authorized(request.headers["authorization"], url)) {
+    socket.end("HTTP/1.1 401 Unauthorized\r\nwww-authenticate: Basic\r\ncontent-length: 0\r\n\r\n");
     return;
   }
 

@@ -373,10 +373,17 @@ defmodule Web.Socket.Proxy do
   defp url_port(""), do: 80
   defp url_port(port), do: String.to_integer(port)
 
-  # The user and the password of the URL are percent-encoded.
-  defp credentials(%Web.URL{username: "", password: ""}), do: nil
+  @doc """
+  The value of a header of the Basic scheme for the user and the password
+  of a URL, in a function, or `nil` for a URL with no user and no
+  password. The URL keeps them percent-encoded: the value has them
+  percent-decoded. The proxy (`Proxy-Authorization`) and the opening
+  handshake of a WebSocket (`Authorization`) use the value.
+  """
+  @spec credentials(Web.URL.t()) :: (-> String.t()) | nil
+  def credentials(%Web.URL{username: "", password: ""}), do: nil
 
-  defp credentials(url) do
+  def credentials(url) do
     value = "Basic " <> Base.encode64(decode(url.username) <> ":" <> decode(url.password))
     fn -> value end
   end

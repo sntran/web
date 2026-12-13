@@ -11,8 +11,8 @@ defmodule Web.Symbol do
   `Web.using/2` releases a disposable value at the end of its block. These
   values are disposable:
 
-    * `Web.MessagePort`, `Web.BroadcastChannel`, and `Web.EventSource` -
-      closes it;
+    * `Web.MessagePort`, `Web.BroadcastChannel`, `Web.EventSource`,
+      `Web.WebSocket`, and `Web.WebSocketStream` - closes it;
     * `Web.Socket` - closes it;
     * `Web.ReadableStreamDefaultReader`, `Web.ReadableStreamBYOBReader`, and
       `Web.WritableStreamDefaultWriter` - releases the lock;
@@ -172,6 +172,22 @@ defimpl Web.Symbol.Protocol, for: Web.EventSource do
   end
 
   def symbol(_source, _symbol, _args), do: :unsupported
+end
+
+defimpl Web.Symbol.Protocol, for: Web.WebSocket do
+  def symbol(socket, symbol, _args) when symbol in [:dispose, :async_dispose] do
+    Web.WebSocket.close(socket)
+  end
+
+  def symbol(_socket, _symbol, _args), do: :unsupported
+end
+
+defimpl Web.Symbol.Protocol, for: Web.WebSocketStream do
+  def symbol(stream, symbol, _args) when symbol in [:dispose, :async_dispose] do
+    Web.WebSocketStream.close(stream)
+  end
+
+  def symbol(_stream, _symbol, _args), do: :unsupported
 end
 
 defimpl Web.Symbol.Protocol, for: Web.MessagePort do

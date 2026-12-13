@@ -60,6 +60,7 @@ defmodule Web do
       alias Web.Blob
       alias Web.BroadcastChannel
       alias Web.ByteLengthQueuingStrategy
+      alias Web.CloseEvent
       alias Web.CompressionStream
       alias Web.Console
       alias Web.CountingGovernor
@@ -101,6 +102,9 @@ defmodule Web do
       alias Web.Uint8Array
       alias Web.URL
       alias Web.URLSearchParams
+      alias Web.WebSocket
+      alias Web.WebSocketError
+      alias Web.WebSocketStream
       alias Web.WritableStream
       alias Web.WritableStreamDefaultController
       alias Web.WritableStreamDefaultWriter
@@ -426,6 +430,7 @@ defmodule Web do
   end
 
   defp fetch_error(%Web.DOMException{} = error, _request), do: error
+  defp fetch_error(%Web.WebSocketError{} = error, _request), do: error
   defp fetch_error(%TypeError{} = error, _request), do: error
 
   defp fetch_error(reason, _request) do

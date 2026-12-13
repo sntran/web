@@ -541,13 +541,17 @@ defmodule Web.WPT.QuickJS.ServerTest do
 
       {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false])
       :ok = :gen_tcp.send(socket, "GET #{dir}infinite-slow-response.py?#{query} HTTP/1.1\r\n\r\n")
-      {:ok, _bytes} = :gen_tcp.recv(socket, 0, 10_000)
+      # The first bytes can end at each point of the response, also in the
+      # header: the test checks the whole response.
+      {:ok, first} = :gen_tcp.recv(socket, 0, 10_000)
 
       request = %Web.Test.QuickJS.Server.Request{path: dir <> "stash-take.py", server: server}
       assert Server.stash_take(request, state, dir) == "open"
       :ok = Server.stash_put(request, abort, true, dir)
 
-      assert read_all(socket, "") =~ ~r/(\A|\r\n\r\n)\.+\z/
+      response = read_all(socket, first)
+      assert response =~ ~r/\AHTTP\/1\.1 200 /
+      assert response =~ ~r/\r\n\r\n\.+\z/
       assert Server.stash_take(request, state, dir) == "closed"
     end
 

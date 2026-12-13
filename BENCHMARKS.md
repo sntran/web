@@ -504,3 +504,33 @@ socket process directly, and the socket asks its connection for one
 message for each pull, with a buffer of 64 KiB. The three promises
 `opened`, `closed`, and `upgraded` stay processes: each `Web.Promise` is a
 process.
+
+## A `Web.WebSocket` echo
+
+`mix run bench/web_socket.exs` measures the round trip of a message: the
+client sends a message, and the server sends it back. A small text message
+has 16 bytes, and a binary message has 1 MiB. Each row does 3000 round
+trips of the small message and 40 round trips of the large message. The
+servers are on the same machine: Bandit, and the HTTP/2 server of Node.js
+22 of the tests. No message is compressed. The numbers are the ranges of
+three runs.
+
+| Connection | Small: median | Small: p90 | 1 MiB: median | 1 MiB: p90 |
+| --- | --- | --- | --- | --- |
+| HTTP/1.1, Bandit | 51–57 µs | 57–63 µs | 3.38–3.40 ms | 3.72–3.95 ms |
+| HTTP/1.1, Bandit, raw `:gen_tcp` client | 39–45 µs | 51–59 µs | — | — |
+| HTTP/1.1 and TLS, Bandit | 28–29 µs | 32–46 µs | 5.39–5.85 ms | 6.51–7.79 ms |
+| HTTP/1.1 and TLS, Node.js | 61–65 µs | 72–77 µs | 4.35–4.52 ms | 5.64–6.28 ms |
+| HTTP/2 tunnel (h2c), Node.js | 61–67 µs | 74–82 µs | 4.04–5.03 ms | 4.86–6.20 ms |
+| HTTP/2 tunnel and TLS, Node.js | 70–72 µs | 82–84 µs | 5.12–6.05 ms | 6.50–7.24 ms |
+
+The client of raw `:gen_tcp` sends one frame and reads the echo in the
+same process, with no library. It shows that most of the time of the first
+row is the time of the server: the library adds approximately 10 µs. The
+server of Bandit with no TLS is slower than with TLS for a small message.
+
+On the same server of Node.js, a tunnel of HTTP/2 with TLS adds
+approximately 10 µs to a small message, and 15–35 % to a message of 1 MiB:
+the frames of HTTP/2 and the flow control of the stream are on the path of
+each message. Each row includes the mask of each frame of the client, as
+RFC 6455 specifies.

@@ -268,6 +268,9 @@ All notable changes to this project are documented in this file.
   Req and Finch are dependencies only in the environment `:dev`.
 - `bench/operation_cost.exs`, which measures the cost of one element or one
   operation of a stream, of `text/1` of a body in memory, and of a promise.
+- `bench/web_socket.exs`, which measures the round trip of a small message
+  and of a message of 1 MiB on a `Web.WebSocket`: HTTP/1.1 with Bandit, and
+  HTTP/1.1 and the tunnel of HTTP/2 with the server of Node.js of the tests.
 - `bench/http_connections.exs`, which compares the connection of the HTTP
   client with Mint 1.11, with no other layer, on HTTP/1.1 and HTTP/2, with
   no TLS and with TLS. The connection of the library is faster for a small

@@ -426,6 +426,22 @@ defmodule Web.WebSocketNetworkTest do
       assert_open(conn, head)
     end
 
+    test "the server closes the connection during the body of the 401: a new connection" do
+      server = Server.start(accepts: true)
+      _socket = WebSocket.new(url(server, "foo:bar")) |> listen()
+      assert_receive {:web_socket_request, first, _head}
+
+      # A part of the body, and the close.
+      half = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 10\r\n\r\nhalf"
+      :ok = Server.send_bytes(first, half)
+      :ok = Server.close_conn(first)
+      assert_receive {:web_socket_request, second, head}
+      assert second != first
+      assert Server.header(head, "authorization") == "Basic Zm9vOmJhcg=="
+      assert_open(second, head)
+      assert connections(server) == 2
+    end
+
     test "a 401 with a body that is not valid: a new connection" do
       server = Server.start()
       _socket = WebSocket.new(url(server, "foo:bar")) |> listen()

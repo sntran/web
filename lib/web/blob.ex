@@ -290,9 +290,17 @@ defmodule Web.Blob do
   end
 
   # The steps "process blob parts" of the File API. Only a string part has
-  # its line endings converted.
-  defp normalize_part(%Web.Uint8Array{} = part, _endings), do: Web.Uint8Array.to_binary(part)
-  defp normalize_part(%Web.ArrayBuffer{} = part, _endings), do: Web.ArrayBuffer.data(part)
+  # its line endings converted. A detached buffer gives no bytes: "get a
+  # copy of the bytes held by the buffer source" of WebIDL returns the
+  # empty byte sequence for it.
+  defp normalize_part(%Web.Uint8Array{buffer: buffer} = part, _endings) do
+    if Web.ArrayBuffer.detached?(buffer), do: "", else: Web.Uint8Array.to_binary(part)
+  end
+
+  defp normalize_part(%Web.ArrayBuffer{} = part, _endings) do
+    if Web.ArrayBuffer.detached?(part), do: "", else: Web.ArrayBuffer.data(part)
+  end
+
   defp normalize_part(%Web.File{} = part, _endings), do: from_file(part)
   defp normalize_part(part, "native") when is_binary(part), do: convert_to_native(part)
   defp normalize_part(part, _endings), do: part

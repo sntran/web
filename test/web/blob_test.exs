@@ -22,6 +22,18 @@ defmodule Web.BlobTest do
     assert Blob.to_binary(outer) == "abcd"
   end
 
+  test "new/2 gives no bytes for a detached buffer or a view of it" do
+    buffer = Web.ArrayBuffer.new("ABCD")
+    view = Web.Uint8Array.new(buffer, 1, 2)
+    _detached = Web.ArrayBuffer.detach(buffer)
+
+    for parts <- [[buffer], [view], ["a", view, "b"]] do
+      blob = Blob.new(parts)
+      assert blob.size == byte_size(Blob.to_binary(blob))
+      assert Blob.to_binary(blob) == Enum.join(Enum.filter(parts, &is_binary/1))
+    end
+  end
+
   test "new/2 treats nil type as empty string" do
     blob = Blob.new(["hello"], type: nil)
     assert blob.type == ""

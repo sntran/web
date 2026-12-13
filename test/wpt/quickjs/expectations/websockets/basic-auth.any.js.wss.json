@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "HTTP basic authentication should work with WebSockets": "library: the opening handshake does not send the credentials of the URL"
+  }
+}

@@ -10,6 +10,7 @@ defmodule Web.WPT.QuickJS.WebSocketServerTest do
   use ExUnit.Case, async: true
 
   alias Web.Test.QuickJS.Server
+  alias Web.Test.QuickJS.Server.Certificate
   alias Web.Test.QuickJS.Server.WebSocket
   alias Web.Test.QuickJS.Server.WebSocketClient, as: Client
 
@@ -699,6 +700,15 @@ defmodule Web.WPT.QuickJS.WebSocketServerTest do
       {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false])
       :ok = :gen_tcp.send(socket, "GET /echo HTTP/1.1\r\n\r\n")
       refute Client.read_all(%Client{transport: :gen_tcp, socket: socket}) =~ "HTTP"
+    end
+
+    # The options are a value of the setting `:tls_options` of the library,
+    # which replaces the authorities of the system: with them, a run can
+    # also download a file of WPT.
+    test "the options of a client trust the authority of the port and the authorities of the system" do
+      assert [_root | system] = Keyword.fetch!(Certificate.tls_options(), :cacerts)
+      assert system != []
+      assert system == :public_key.cacerts_get()
     end
   end
 

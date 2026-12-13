@@ -453,6 +453,31 @@ speeds are equal in the noise of the machine. In an earlier measurement
 with all processors busy, the stream read of the large body was
 approximately 10 % slower with no TLS, and 4 % slower with TLS.
 
+## The shared HTTP/2 connection of `[:http1, :http2]`
+
+With `config :web, http_protocols: [:http1, :http2]`, the first new
+connection of a TLS origin that selects HTTP/2 becomes the shared
+connection of the origin. The build before this rule and the build with it
+ran in turns, with 20 parallel `fetch` calls to a Bandit server with TLS on
+the same machine, 12 rounds. Each cell has the range of the medians of the
+rounds, and the median of the medians.
+
+| Test | Before | With the rule |
+| --- | --- | --- |
+| Server connections after the bursts | 21–23 | 1 |
+| 20 parallel requests on open connections | 2224–3518 µs (2752) | 2523–2808 µs (2652) |
+| 20 parallel requests with no open connection | 27481–49076 µs (39177) | 27035–45071 µs (39366) |
+| A small `fetch` of HTTP/1.1 with TLS, one at a time | 98–213 µs (127) | 118–165 µs (136) |
+| One look-up of the shared connection | 318–394 ns | 258–342 ns |
+
+The times are equal in the noise of the machine. The server gets 1
+connection in place of 21–23. The only new step for a request of HTTP/1.1
+is one look-up in the registry: approximately 0.3 µs, 0.2 % of a small
+`fetch`. A burst of requests to an origin with no connection still opens
+one connection for each request, up to 25: one becomes the shared
+connection, and the others close. Chrome holds the requests while the
+first connection opens.
+
 ## A `tcp:` fetch
 
 ```shell

@@ -347,6 +347,20 @@ All notable changes to this project are documented in this file.
   receive timeout does not apply in the wait. The value `0` gives no wait.
   `tla/SharedConnection.tla` specifies the wait and an abort in it (the
   invariants `WaitBeforeAgain` and `AbortEndsRequest`).
+- With `config :web, http_protocols: [:http1, :http2]`, the requests to a
+  TLS origin whose server selects HTTP/2 (ALPN) share one HTTP/2
+  connection, as in a browser. The first new connection of the pool that
+  selects HTTP/2 becomes the shared connection of the origin, and the next
+  requests use it. When two new connections select HTTP/2 at the same
+  time, one becomes the shared connection, and the other closes. Before,
+  each such connection had one request at a time, and parallel requests
+  opened up to 25 connections. Through a proxy, the requests share one
+  tunnel. An `http:` URL uses HTTP/1.1, as before.
+  `tla/MixedSharing.tla` specifies the shared connection, with a property
+  test.
+- With `[:http1, :http2]`, a WebSocket of a `wss:` URL uses a tunnel of
+  the extended `CONNECT` after a `fetch` of the origin made the shared
+  connection, when the server permits the extended `CONNECT`.
 - With `[:http2]`, the process of a shared connection that takes no new
   request leaves the registry of the connections before it tells the
   requests: a request that goes again does not find that connection.

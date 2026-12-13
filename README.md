@@ -396,11 +396,11 @@ limit.
 `fetch` uses HTTP/1.1. The setting `:http_protocols` selects the HTTP
 versions. The connection pools read it when the application starts.
 
-| Setting                                         | Versions                                                          |
-| ----------------------------------------------- | ----------------------------------------------------------------- |
-| `config :web, http_protocols: [:http1]`         | HTTP/1.1 only. This is the default.                               |
-| `config :web, http_protocols: [:http2]`         | HTTP/2 only. The requests of an origin share one connection.      |
-| `config :web, http_protocols: [:http1, :http2]` | The server of a TLS connection selects the version (with ALPN).   |
+| Setting                                         | Versions                                                                                                                                                                    |
+| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `config :web, http_protocols: [:http1]`         | HTTP/1.1 only. This is the default.                                                                                                                                         |
+| `config :web, http_protocols: [:http2]`         | HTTP/2 only. The requests of an origin share one connection.                                                                                                                |
+| `config :web, http_protocols: [:http1, :http2]` | The server of a TLS connection selects the version (with ALPN). With HTTP/2, the requests of an origin share one connection, as in a browser. An `http:` URL uses HTTP/1.1. |
 
 The HTTP client of `fetch` is in the library. It has its own connection for
 HTTP/1.1 (RFC 9112) and for HTTP/2 (RFC 9113, with the header compression of
@@ -414,8 +414,10 @@ port) has a pool of 25 connections. A request waits for a free connection
 with no time limit, as in a browser, and its signal stops the wait. The
 process of the request owns the socket while the response comes, thus no
 other process is between the network and the response. With `[:http2]`, one
-process of the origin owns the shared connection. A request on an idle
-connection that the server closed, and a request that an HTTP/2 server did
+process of the origin owns the shared connection. With `[:http1, :http2]`,
+the first new connection of a TLS origin that selects HTTP/2 becomes the
+shared connection, and the next requests of the origin use it. A request
+on an idle connection that the server closed, and a request that an HTTP/2 server did
 not process, go again on a new connection. A request with a body from a
 stream does not go again. An HTTP/2 server that refuses a request (a
 RST_STREAM frame with REFUSED_STREAM, or a connection that ends before the
@@ -883,7 +885,7 @@ With the setting `:http_protocols`, a WebSocket can use HTTP/2 (RFC 8441):
 | --- | --- |
 | `[:http1]` (the default) | A new HTTP/1.1 connection for each socket. |
 | `[:http2]` | A tunnel of the extended `CONNECT` on the shared HTTP/2 connection of the origin, with the requests of `fetch`. A `ws:` URL uses HTTP/2 with no TLS, and a `wss:` URL uses TLS with ALPN `h2`. |
-| `[:http1, :http2]` | A tunnel only when the origin has a shared HTTP/2 connection already. Else HTTP/1.1. In this mode, `fetch` does not make a shared connection, thus a WebSocket normally uses HTTP/1.1. |
+| `[:http1, :http2]` | A tunnel when the origin has a shared HTTP/2 connection: a `fetch` of an `https:` URL of the origin makes it when the server selects HTTP/2. Else HTTP/1.1. |
 
 A server that does not permit the extended `CONNECT` gets the opening
 handshake of HTTP/1.1 on a new connection. A tunnel that the server did not
@@ -1447,6 +1449,7 @@ easy to make and hard to find with an example test:
 | `SharedConnection.tla` | HTTP/2 streams: one run of each request, the limit, GOAWAY, the limit of the refusals, and the wait before the third attempt of a refused request, which an abort stops. |
 | `Http2Flow.tla`      | The flow control of an HTTP/2 connection: no DATA frame of the client above a window, no window above 2^31-1, and each byte that the client took back to the server as window. |
 | `Http2Credit.tla`    | The flow control by credit of a shared HTTP/2 connection: one window of data at most for a request, the windows of the two ends agree, no time limit while the server waits for the reader, and each reader gets its body. |
+| `MixedSharing.tla`   | The shared HTTP/2 connection of the setting `[:http1, :http2]`: one shared connection for each origin, each request gets one answer, each slot goes back to the pool, and a connection that loses the race does not stay open. |
 | `Http2Tunnel.tla`    | The tunnels of the extended `CONNECT` on the shared HTTP/2 connection: the setting, the windows in the two directions, the half closes, the cancel, the stop of the owner, GOAWAY, and the connection errors. |
 | `WebSocketTunnel.tla` | The transport of a WebSocket handshake: the choice of HTTP/1.1 or a tunnel by the setting, the change to HTTP/1.1 when the server does not permit the extended `CONNECT`, one new attempt for a tunnel that the server did not process, and one time limit for all the attempts. |
 | `WebSocketAuth.tla`  | The authentication fetch of a WebSocket handshake on HTTP/1.1: the request with `Authorization` goes on the connection of the 401 only when the 401 is persistent and its body is complete and small, and goes on a new connection one time when the server closes the kept connection before it answers. |

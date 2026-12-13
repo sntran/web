@@ -1363,7 +1363,7 @@ defmodule Web.Test.QuickJS.Bridge do
   # handle gives the process).
   defp adapt("EventSource", "constructor", _member, _self, [url | init]) do
     source = Web.EventSource.new(absolute(url), List.first(init) || [])
-    Process.group_leader(source.address, Process.group_leader())
+    join_run(source.address)
     {:ok, source}
   end
 
@@ -1372,13 +1372,13 @@ defmodule Web.Test.QuickJS.Bridge do
   # constructor has no process.
   defp adapt("WebSocket", "constructor", _member, _self, [url | protocols]) do
     socket = Web.WebSocket.new(absolute(url), List.first(protocols) || [])
-    Process.group_leader(socket.address, Process.group_leader())
+    join_run(socket.address)
     {:ok, socket}
   end
 
   defp adapt("WebSocketStream", "constructor", _member, _self, [url | options]) do
     stream = Web.WebSocketStream.new(absolute(url), List.first(options) || [])
-    if stream.address, do: Process.group_leader(stream.address, Process.group_leader())
+    if stream.address, do: join_run(stream.address)
     {:ok, stream}
   end
 
@@ -1427,6 +1427,17 @@ defmodule Web.Test.QuickJS.Bridge do
     do: {:ok, Web.PerformanceObserver.observe(self, Map.to_list(options))}
 
   defp adapt(_interface, _kind, _member, _self, _args), do: :default
+
+  @doc false
+  # Makes the process of a constructor a process of the run: it gets the
+  # group leader of the calling process. A process that stopped before the
+  # constructor returned (for example the socket of a URL with a bad port)
+  # has no group leader to change. Public for its test.
+  def join_run(pid) do
+    Process.group_leader(pid, Process.group_leader())
+  rescue
+    ArgumentError -> true
+  end
 
   # A relative URL of a test is relative to the page. The library has no
   # page: it takes an absolute URL. A URL that is not valid goes to the

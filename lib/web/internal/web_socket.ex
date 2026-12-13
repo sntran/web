@@ -54,6 +54,17 @@ defmodule Web.Internal.WebSocket do
   # costs three more messages: the pull, the enqueue, and the end of the
   # pull (see `Web.Stream`).
   #
+  # ## The size of a message
+  #
+  # The setting `web_socket_max_message_size` is the largest size of a
+  # message from the server: the bytes after the reassembly of the
+  # fragments and after the decompression. A larger message fails the
+  # connection with the status code 1009. The engine never keeps the bytes
+  # of such a message: the decoder refuses a frame at its header, when the
+  # length of the frame and the size of the message before it are larger
+  # than the limit, and the decompression stops at the limit. The messages
+  # of the client have no limit.
+  #
   # ## The writes
   #
   # `send/2` adds the bytes to `bufferedAmount` and sends one message to
@@ -121,6 +132,9 @@ defmodule Web.Internal.WebSocket do
   # and for the send of the close frame of a failure.
   @linger 2_000
 
+  # The largest size of a message from the server: 64 MiB.
+  @default_max_message_size 67_108_864
+
   @text Frame.opcode(:text)
   @binary Frame.opcode(:binary)
 
@@ -136,9 +150,28 @@ defmodule Web.Internal.WebSocket do
   @spec start(:socket | :stream, Web.URL.t(), [String.t()], pid(), map() | nil) ::
           {pid(), :atomics.atomics_ref()}
   def start(mode, url, protocols, holder, promises \\ nil) do
+    limit = max_message_size!()
     cells = cells()
-    pid = MessageTarget.start_server(__MODULE__, {mode, url, protocols, cells, holder, promises})
+    argument = {mode, url, protocols, cells, holder, promises, limit}
+    pid = MessageTarget.start_server(__MODULE__, argument)
     {pid, cells}
+  end
+
+  @doc """
+  The setting `web_socket_max_message_size`: a positive integer, or
+  `:infinity`. Raises `ArgumentError` for a different value.
+  """
+  @spec max_message_size!() :: pos_integer() | :infinity
+  def max_message_size! do
+    case Application.get_env(:web, :web_socket_max_message_size, @default_max_message_size) do
+      size when (is_integer(size) and size > 0) or size == :infinity ->
+        size
+
+      size ->
+        raise ArgumentError,
+              "The setting :web_socket_max_message_size of :web must be a positive " <>
+                "integer or :infinity, got: #{inspect(size)}"
+    end
   end
 
   @doc "The cells of a new socket."
@@ -399,7 +432,7 @@ defmodule Web.Internal.WebSocket do
   def start_link(argument), do: GenServer.start_link(__MODULE__, argument)
 
   @impl true
-  def init({mode, url, protocols, cells, holder, promises}) do
+  def init({mode, url, protocols, cells, holder, promises, limit}) do
     Process.flag(:trap_exit, true)
     Process.flag(:message_queue_data, :off_heap)
     if mode == :socket, do: :ok = Store.start_local()
@@ -422,6 +455,7 @@ defmodule Web.Internal.WebSocket do
       failed: false,
       decoder: Frame.new(),
       message: nil,
+      max_message_size: limit,
       deflate: nil,
       active: false,
       timer: nil,
@@ -760,7 +794,7 @@ defmodule Web.Internal.WebSocket do
 
   defp next_frame(state) do
     if wants_frame?(state) do
-      case Frame.next(state.decoder) do
+      case Frame.next(state.decoder, state.max_message_size, message_size(state.message)) do
         {:ok, frame, decoder} -> %{state | decoder: decoder} |> frame(frame) |> process()
         {:more, decoder} -> read(%{state | decoder: decoder})
         {:error, code} -> fail(state, code)
@@ -769,6 +803,9 @@ defmodule Web.Internal.WebSocket do
       state
     end
   end
+
+  defp message_size(nil), do: 0
+  defp message_size(message), do: message.size
 
   # The backpressure of a WebSocketStream: a frame only for a pull, or
   # when the messages are discarded.
@@ -791,10 +828,11 @@ defmodule Web.Internal.WebSocket do
   defp frame(state, {_fin, _rsv1, 0xA, _payload}), do: state
 
   defp frame(%{message: nil} = state, {fin, rsv1, opcode, payload}) when opcode in [1, 2] do
+    message = %{opcode: opcode, compressed: rsv1, parts: [], size: 0, tail: ""}
+
     if rsv1 and state.deflate == nil,
       do: fail(state, 1002),
-      else:
-        fragment(state, %{opcode: opcode, compressed: rsv1, parts: [], tail: ""}, fin, payload)
+      else: fragment(state, message, fin, payload)
   end
 
   defp frame(%{message: message} = state, {fin, false, 0x0, payload}) when message != nil,
@@ -814,11 +852,13 @@ defmodule Web.Internal.WebSocket do
   end
 
   # A text message is UTF-8: the check examines each fragment, thus it
-  # fails at the first bad fragment.
+  # fails at the first bad fragment. The size of a message is the size of
+  # its bytes after the decompression: the UTF-8 bytes of a text.
   defp fragment(state, message, fin, payload) do
     with {:ok, data} <- decompress(state, message, payload, fin),
          {:ok, tail} <- utf8(message, data) do
-      message = %{message | parts: [data | message.parts], tail: tail}
+      size = message.size + byte_size(data)
+      message = %{message | parts: [data | message.parts], size: size, tail: tail}
 
       cond do
         not fin -> %{state | message: message}
@@ -832,8 +872,18 @@ defmodule Web.Internal.WebSocket do
 
   defp decompress(_state, %{compressed: false}, payload, _fin), do: {:ok, payload}
 
-  defp decompress(state, _message, payload, fin) do
-    {:ok, Deflate.decompress(state.deflate, payload, fin)}
+  # The decoder checked the size of an uncompressed frame. The
+  # decompression stops when the message becomes larger than the limit.
+  defp decompress(state, message, payload, fin) do
+    room =
+      if state.max_message_size == :infinity,
+        do: :infinity,
+        else: state.max_message_size - message.size
+
+    case Deflate.decompress(state.deflate, payload, fin, room) do
+      {:ok, data} -> {:ok, data}
+      :too_large -> {:error, 1009}
+    end
   rescue
     ErlangError -> {:error, 1002}
   end

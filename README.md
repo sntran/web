@@ -847,11 +847,26 @@ connection does not close cleanly, `closed` rejects with a
 
 The two interfaces offer the extension `permessage-deflate` (RFC 7692). A
 `wss:` connection uses the TLS client of `fetch`, with the setting
-`:tls_options`, and offers only HTTP/1.1 with ALPN. The setting `:proxy`
-sends the connection through a `CONNECT` tunnel: a `ws:` URL uses the proxy
-of `http:`, and a `wss:` URL the proxy of `https:`. The settings
-`:connect_timeout` and `:receive_timeout` limit the connect and the
-response of the opening handshake.
+`:tls_options`, and offers HTTP/1.1 with ALPN, or `h2` for a tunnel (see
+below). The setting `:proxy` sends the connection through a `CONNECT`
+tunnel: a `ws:` URL uses the proxy of `http:`, and a `wss:` URL the proxy
+of `https:`. The settings `:connect_timeout` and `:receive_timeout` limit
+the connect and the response of the opening handshake.
+
+With the setting `:http_protocols`, a WebSocket can use HTTP/2 (RFC 8441):
+
+| Setting | Transport of a WebSocket |
+| --- | --- |
+| `[:http1]` (the default) | A new HTTP/1.1 connection for each socket. |
+| `[:http2]` | A tunnel of the extended `CONNECT` on the shared HTTP/2 connection of the origin, with the requests of `fetch`. A `ws:` URL uses HTTP/2 with no TLS, and a `wss:` URL uses TLS with ALPN `h2`. |
+| `[:http1, :http2]` | A tunnel only when the origin has a shared HTTP/2 connection already. Else HTTP/1.1. In this mode, `fetch` does not make a shared connection, thus a WebSocket normally uses HTTP/1.1. |
+
+A server that does not permit the extended `CONNECT` gets the opening
+handshake of HTTP/1.1 on a new connection. A tunnel that the server did not
+process gets one new attempt. `:receive_timeout` limits the response for all
+the attempts. The flow control of HTTP/2 is the backpressure: a
+`Web.WebSocketStream` that is not read holds one window of the stream
+(4 MiB) at most.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
@@ -1395,6 +1410,7 @@ easy to make and hard to find with an example test:
 | `Http2Flow.tla`      | The flow control of an HTTP/2 connection: no DATA frame of the client above a window, no window above 2^31-1, and each byte that the client took back to the server as window. |
 | `Http2Credit.tla`    | The flow control by credit of a shared HTTP/2 connection: one window of data at most for a request, the windows of the two ends agree, no time limit while the server waits for the reader, and each reader gets its body. |
 | `Http2Tunnel.tla`    | The tunnels of the extended `CONNECT` on the shared HTTP/2 connection: the setting, the windows in the two directions, the half closes, the cancel, the stop of the owner, GOAWAY, and the connection errors. |
+| `WebSocketTunnel.tla` | The transport of a WebSocket handshake: the choice of HTTP/1.1 or a tunnel by the setting, the change to HTTP/1.1 when the server does not permit the extended `CONNECT`, one new attempt for a tunnel that the server did not process, and one time limit for all the attempts. |
 | `Http2Settings.tla`  | The SETTINGS rules of an HTTP/2 connection: the time limit for the acknowledgement with no timer, the first value of SETTINGS_NO_RFC7540_PRIORITIES, and PRIORITY_UPDATE as an error. |
 | `MessagePort.tla`    | The port message queue, the start, the transfer, and the close. |
 | `BroadcastChannel.tla` | The channels of one name, with a channel that is slow.   |

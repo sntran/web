@@ -668,9 +668,31 @@ All notable changes to this project are documented in this file.
 - `tla/WebSocket.tla`, its model checks with a `Bug` value for each rule,
   and a conformance test that compares the process of a socket with the
   specification.
-- The shared HTTP/2 connection (`http_protocols: [:http2]`) can open
-  tunnels of the extended `CONNECT` (RFC 8441) for the WebSocket engine.
-  There is no public function yet.
+- `Web.WebSocket` and `Web.WebSocketStream` use HTTP/2 (RFC 8441) with the
+  setting `:http_protocols`:
+  - `[:http2]` opens a tunnel of the extended `CONNECT` on the shared
+    HTTP/2 connection of the origin, with the requests of `fetch`. A `ws:`
+    URL uses HTTP/2 with no TLS (prior knowledge), and a `wss:` URL uses
+    TLS with ALPN `h2`. The settings `:proxy`, `:connect_timeout`, and
+    `:tls_options` apply as for `fetch`.
+  - `[:http1, :http2]` opens a tunnel only when the origin has a shared
+    HTTP/2 connection already. Else it uses HTTP/1.1.
+  - `[:http1]` (the default) uses HTTP/1.1.
+  - On HTTP/2, the request has no `Sec-WebSocket-Key`. Only the status 200
+    opens the socket. The checks of `Sec-WebSocket-Protocol` and
+    `Sec-WebSocket-Extensions` stay.
+  - A server that does not send SETTINGS_ENABLE_CONNECT_PROTOCOL with the
+    value 1 gets the opening handshake of HTTP/1.1 on a new connection.
+  - A tunnel that the server did not process (REFUSED_STREAM, a GOAWAY
+    frame, or a connection that stops before the response) gets one new
+    attempt. `:receive_timeout` limits the response for all the attempts.
+  - The reads of the socket give the credit of the stream: a
+    `Web.WebSocketStream` that is not read holds one window of the stream
+    (4 MiB) at most.
+  - `tla/WebSocketTunnel.tla`: the choice of the transport, the change to
+    HTTP/1.1, the one new attempt, and the time limit, with model checks.
+- The shared HTTP/2 connection opens the tunnels of the extended `CONNECT`
+  for `Web.WebSocket` and `Web.WebSocketStream`.
   - The connection sends an extended `CONNECT` only after the server sent
     SETTINGS_ENABLE_CONNECT_PROTOCOL with the value 1.
   - A tunnel counts in the concurrent streams of the server, and uses the

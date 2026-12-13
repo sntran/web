@@ -23,7 +23,13 @@ defmodule Web.TLA.TransformLifetimeConformanceTest do
   #     one time, and the real sides must have done each timer step that the
   #     specification permits.
   #   * Each wait for a message or a result has no time limit.
-  use ExUnit.Case, async: true
+  #
+  # The module does not run at the same time as other tests. Each look of
+  # `await_rest/1` asks each process of the node for its state. Alone, the
+  # property takes approximately 1.5 seconds. With the asynchronous tests
+  # at the same time, the node has many more processes and a high load: in
+  # 1 full run with cover, the property took more than 30 seconds.
+  use ExUnit.Case, async: false
   use ExUnitProperties
 
   import Web, only: [await: 1]

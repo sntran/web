@@ -109,6 +109,14 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Response do
   def rest(%__MODULE__{phase: :done, buffer: buffer}), do: buffer
 
   @doc """
+  The size of the part of a body with a `Content-Length` that did not
+  come, or `nil` for a different body.
+  """
+  @spec remaining(t()) :: non_neg_integer() | nil
+  def remaining(%__MODULE__{phase: {:length, length}}), do: length
+  def remaining(%__MODULE__{}), do: nil
+
+  @doc """
   The tokens of a list of tokens in lower case (RFC 9110, section 5.6.1),
   for the fields `Transfer-Encoding` and `Connection`. Empty elements go
   away. A list with no token, or an element that is not a token, gives an

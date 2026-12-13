@@ -34,16 +34,17 @@
 (* has one timer for the response of all the tunnels. The handshake of     *)
 (* HTTP/1.1 has the time limits of its connector.                          *)
 (*                                                                           *)
-(* The authentication fetch of the Fetch Standard: the first request has   *)
-(* no field Authorization. The status 401, for a URL with credentials,     *)
-(* gives one new request with the field: a new tunnel with the same       *)
-(* choice of the transport and the same timer, or a new connection of     *)
-(* HTTP/1.1 in the connector. It does not use the new attempt of a tunnel  *)
-(* that the server did not process. Each later request keeps the field: a  *)
-(* new attempt, and the HTTP/1.1 of a server with no extended CONNECT. A   *)
-(* second 401 fails the handshake. A URL with a bad port gets the          *)
-(* connector of HTTP/1.1, which fails with no connect: the model has it as *)
-(* the end "failed" of HTTP/1.1.                                            *)
+(* The authentication fetch of the Fetch Standard: the first request has no  *)
+(* field Authorization. The status 401, for a URL with credentials, gives    *)
+(* one new request with the field: a new tunnel with the same choice of the  *)
+(* transport and the same timer, or a new request of HTTP/1.1 in the         *)
+(* connector (WebSocketAuth.tla: on the connection of the 401 or on a new    *)
+(* connection). It does not use the new attempt of a tunnel that the server  *)
+(* did not process. Each later request keeps the field: a new attempt, and   *)
+(* the HTTP/1.1 of a server with no extended CONNECT. A second 401 fails     *)
+(* the handshake. A URL with a bad port gets the connector of HTTP/1.1,      *)
+(* which fails with no connect: the model has it as the end "failed" of      *)
+(* HTTP/1.1.                                                                 *)
 (*                                                                           *)
 (* After the open, WebSocket.tla describes the engine: the tunnel is its   *)
 (* wire. The data and the END_STREAM flag of the server are the frames and *)
@@ -238,7 +239,7 @@ Http1Ends(r) ==
 Http1Done == \E r \in {"open", "failed"} : Http1Ends(r)
 
 \* The server of HTTP/1.1 answers 401: the connector starts the
-\* authentication fetch on a new connection, or the handshake fails.
+\* authentication fetch (see WebSocketAuth.tla), or the handshake fails.
 Http1Unauthorized ==
     /\ transport = "http1" /\ result = "none"
     /\ IF Auth

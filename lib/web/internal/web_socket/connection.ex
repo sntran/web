@@ -67,12 +67,19 @@ defmodule Web.Internal.WebSocket.Connection do
   # or a password, the 401 thus gives one new request with `Authorization:
   # Basic` and the user and the password of the URL (the "authentication
   # fetch", see `Web.Socket.Proxy.credentials/1`). A second 401 fails the
-  # connection. On HTTP/1.1, the new request goes on
-  # a new connection: a server can close the connection after a 401. On
-  # HTTP/2, it goes on a new tunnel, with the same choice of the
-  # transport. The new attempt of a tunnel that the server did not
-  # process, and the HTTP/1.1 of a server with no extended CONNECT, keep
-  # the field. No error and no log has the password.
+  # connection. On HTTP/2, the new request goes on a new tunnel, with the
+  # same choice of the transport. The new attempt of a tunnel that the
+  # server did not process, and the HTTP/1.1 of a server with no extended
+  # CONNECT, keep the field. No error and no log has the password.
+  #
+  # On HTTP/1.1, the new request goes on the connection of the 401 when
+  # the connection can take it, as in a browser: the 401 is persistent (no
+  # `Connection: close`), its body has a `Content-Length` or the chunked
+  # coding, and the connector reads all of its body, 64 KiB at most. Else
+  # the new request goes on a new connection. The server can close a kept
+  # connection before the new request or before its response: a socket
+  # error before the first byte of the response then gives the new request
+  # on a new connection, one time.
   #
   # ## The tunnel
   #
@@ -113,11 +120,12 @@ defmodule Web.Internal.WebSocket.Connection do
   # The connect, the proxy, and the TLS handshake have the time of the
   # setting `connect_timeout` (see `Web.Socket.Proxy.connect/4`). The
   # response has the time of the setting `receive_timeout` from the send
-  # of the request. The request of an authentication fetch has the rest
-  # of the same time: its connect has the time of `connect_timeout`. For a
-  # tunnel, the engine has the timer of the response: it starts at the
-  # start of the tunnel, and each new attempt and the authentication fetch
-  # keep it. An open connection has no time limit.
+  # of the request. The body of a 401 and the request of an authentication
+  # fetch have the rest of the same time: a new connect has the time of
+  # `connect_timeout`. For a tunnel, the engine has the timer of the
+  # response: it starts at the start of the tunnel, and each new attempt
+  # and the authentication fetch keep it. An open connection has no time
+  # limit.
 
   alias Web.Dispatcher.HTTP
   alias Web.Dispatcher.HTTP.HTTP1.Response
@@ -128,6 +136,11 @@ defmodule Web.Internal.WebSocket.Connection do
   alias Web.Socket.Transport
 
   @default_receive_timeout 300_000
+
+  # The largest body of a 401 that the connector reads to its end, for the
+  # request of the authentication fetch on the same connection: see
+  # `drain/4`.
+  @max_drain 65_536
 
   @typedoc "A connection of HTTP/1.1: its connector and writer, and the socket after the open."
   @type http1 :: %{pid: pid(), ref: reference(), socket: Transport.socket() | nil}
@@ -413,84 +426,191 @@ defmodule Web.Internal.WebSocket.Connection do
   end
 
   # A bad port fails with no connect: see above.
+  #
+  # The job of the handshake: `credentials` are the credentials of the
+  # request of an authentication fetch, or `nil`. `deadline` is the time
+  # limit of the first request, or `nil` before the first request.
   defp handshake(engine, url, protocols, authentication) do
-    if HTTP.bad_port?(url),
-      do: {:error, :bad_port},
-      else: attempt(engine, url, protocols, credentials(url, authentication), nil)
+    credentials = credentials(url, authentication)
+
+    job = %{
+      engine: engine,
+      url: url,
+      protocols: protocols,
+      credentials: credentials,
+      deadline: nil
+    }
+
+    if HTTP.bad_port?(url), do: {:error, :bad_port}, else: attempt(job)
   end
 
   # The steps "obtain a WebSocket connection" and "establish a WebSocket
-  # connection". A TLS connection offers only HTTP/1.1 with ALPN. The proxy
-  # of `ws:` is the proxy of `http:`, and the proxy of `wss:` the proxy of
-  # `https:`: the connection through a proxy is always a tunnel (RFC
-  # 6455, section 4.1). At the end, the engine owns the socket.
-  #
-  # `credentials` are the credentials of the request of an authentication
-  # fetch, or `nil`. `deadline` is the time limit of the first request, or
-  # `nil` before the first request.
-  defp attempt(engine, url, protocols, credentials, deadline) do
-    {scheme, host, port} = Handshake.target(url)
-    key = Handshake.key()
+  # connection" on a new connection. A TLS connection offers only HTTP/1.1
+  # with ALPN. The proxy of `ws:` is the proxy of `http:`, and the proxy of
+  # `wss:` the proxy of `https:`: the connection through a proxy is always
+  # a tunnel (RFC 6455, section 4.1).
+  defp attempt(job) do
+    {scheme, host, port} = Handshake.target(job.url)
     options = if scheme == :https, do: [tls: true, host: host, alpn: ["http/1.1"]], else: []
 
-    with {:ok, request} <- Handshake.request(url, protocols, key, credentials),
-         {:ok, socket, _times} <-
+    with {:ok, socket, _times} <-
            Proxy.connect(Proxy.route(scheme, host, port), host, port, options) do
-      deadline = deadline || deadline(receive_timeout())
+      exchange(socket, %{job | deadline: job.deadline || deadline(receive_timeout())}, :new)
+    end
+  end
 
-      with {:ok, result} <- response(socket, request, deadline, {key, protocols}),
-           :ok <- Transport.controlling_process(socket, engine, :passive) do
-        {:ok, socket, result}
-      else
-        {:error, reason} ->
-          Transport.close(socket)
-          authenticate(engine, url, protocols, credentials, deadline, reason)
-      end
+  # One request and its response on the socket. `connection` is `:new`
+  # for a new connection, or `:kept` for the connection of a 401. At the
+  # end, the engine owns the socket.
+  #
+  # The server can close a kept connection at each time: a socket error
+  # before the first byte of the response (`:unanswered`) then gives the
+  # request again on a new connection, one time. The server did not
+  # answer the request, and the request of a handshake has no body.
+  defp exchange(socket, job, connection) do
+    key = Handshake.key()
+
+    with {:ok, request} <- Handshake.request(job.url, job.protocols, key, job.credentials),
+         {:ok, result} <- response(socket, request, job.deadline, {key, job.protocols}),
+         :ok <- Transport.controlling_process(socket, job.engine, :passive) do
+      {:ok, socket, result}
+    else
+      {:unauthorized, parsed, size} ->
+        unauthorized(socket, parsed, size, job)
+
+      {:unanswered, _reason} when connection == :kept ->
+        Transport.close(socket)
+        attempt(job)
+
+      {_error, reason} ->
+        close(socket, reason)
     end
   end
 
   # The status 401 to the first request, for a URL with credentials: the
-  # authentication fetch, on a new connection.
-  defp authenticate(engine, url, protocols, nil, deadline, {:status, 401} = reason) do
-    case Proxy.credentials(url) do
-      nil -> {:error, reason}
-      credentials -> attempt(engine, url, protocols, credentials, deadline)
+  # authentication fetch. A second 401 fails the connection.
+  defp unauthorized(socket, parsed, size, %{credentials: nil} = job) do
+    case Proxy.credentials(job.url) do
+      nil -> close(socket, {:status, 401})
+      credentials -> authenticate(socket, parsed, size, %{job | credentials: credentials})
     end
   end
 
-  defp authenticate(_engine, _url, _protocols, _credentials, _deadline, reason),
-    do: {:error, reason}
+  defp unauthorized(socket, _parsed, _size, _job), do: close(socket, {:status, 401})
+
+  # The request of the authentication fetch goes on the connection of the
+  # 401 when the connection can take it (see `drain/4`), else on a new
+  # connection.
+  defp authenticate(socket, parsed, size, job) do
+    case drain(socket, parsed, size, job.deadline) do
+      :kept ->
+        exchange(socket, job, :kept)
+
+      :closed ->
+        Transport.close(socket)
+        attempt(job)
+
+      {:error, reason} ->
+        close(socket, reason)
+    end
+  end
+
+  # The body of the 401, as a browser reads it. The connection can take
+  # the next request when the response is persistent (RFC 9112, section
+  # 9.3: no `Connection: close`, and a body that does not end at the close
+  # of the connection), its body has a length (`Content-Length` or the
+  # chunked coding) of `@max_drain` bytes at most, the connector read all
+  # the body, and no byte came after it. `parsed` is `{:ok, parser}`, or
+  # `{:error, reason}` for a body that is not valid, and `size` is the size
+  # of the body that came. A socket error or a body that is not valid gives
+  # a new connection. The time limit fails the connection.
+  defp drain(_socket, {:error, _reason}, _size, _deadline), do: :closed
+
+  defp drain(socket, {:ok, parser}, size, deadline) do
+    cond do
+      not Response.persistent?(parser) ->
+        :closed
+
+      Response.done?(parser) ->
+        if Response.rest(parser) == "", do: :kept, else: :closed
+
+      size + (Response.remaining(parser) || 0) > @max_drain ->
+        :closed
+
+      true ->
+        drain_more(socket, parser, size, deadline)
+    end
+  end
+
+  defp drain_more(socket, parser, size, deadline) do
+    case Transport.recv(socket, 0, remaining(deadline)) do
+      {:ok, data} ->
+        {parsed, events} = parse(parser, data)
+        drain(socket, parsed, size + body_size(events), deadline)
+
+      {:error, :timeout} ->
+        {:error, :timeout}
+
+      {:error, _reason} ->
+        :closed
+    end
+  end
+
+  defp body_size(events) do
+    for {:data, _ref, data} <- events, reduce: 0, do: (size -> size + byte_size(data))
+  end
+
+  defp close(socket, reason) do
+    Transport.close(socket)
+    {:error, reason}
+  end
 
   defp receive_timeout,
     do: Application.get_env(:web, :receive_timeout, @default_receive_timeout)
 
+  # The first byte of the response tells that the server answered: see
+  # `exchange/3`. The time limit is not a socket error.
   defp response(socket, request, deadline, check) do
     with :ok <- Transport.send(socket, request),
-         do: read_response(socket, Response.new(make_ref(), "GET"), nil, deadline, check)
+         {:ok, data} <- Transport.recv(socket, 0, remaining(deadline)) do
+      read_response(socket, Response.new(make_ref(), "GET"), nil, data, deadline, check)
+    else
+      {:error, :timeout} -> {:error, :timeout}
+      {:error, reason} -> {:unanswered, reason}
+    end
   end
 
   # The bytes after the response are frames of the server: the result
-  # keeps them.
-  defp read_response(socket, parser, status, deadline, {key, protocols} = request) do
-    with {:ok, data} <- Transport.recv(socket, 0, remaining(deadline)),
-         {:ok, parser, events} <- parse(parser, data) do
-      case Handshake.final(events, status) do
-        {:final, status, headers} ->
-          result(parser, Handshake.validate(status, headers, key, protocols))
+  # keeps them. A 401 gives the result of the parse, also for a body that
+  # is not valid, and the size of its body that came: see `drain/4`.
+  defp read_response(socket, parser, status, data, deadline, {key, protocols} = request) do
+    {parsed, events} = parse(parser, data)
 
-        {:wait, status} ->
-          read_response(socket, parser, status, deadline, request)
-      end
+    case {parsed, Handshake.final(events, status)} do
+      {_parsed, {:final, 401, _headers}} ->
+        {:unauthorized, parsed, body_size(events)}
+
+      {{:error, reason}, _final} ->
+        {:error, reason}
+
+      {{:ok, parser}, {:final, status, headers}} ->
+        result(parser, Handshake.validate(status, headers, key, protocols))
+
+      {{:ok, parser}, {:wait, status}} ->
+        with {:ok, data} <- Transport.recv(socket, 0, remaining(deadline)),
+             do: read_response(socket, parser, status, data, deadline, request)
     end
   end
 
   defp result(parser, {:ok, result}), do: {:ok, Map.put(result, :rest, Response.rest(parser))}
   defp result(_parser, error), do: error
 
+  # The result of the parse, and the events: also the events before an
+  # error.
   defp parse(parser, data) do
     case Response.parse(parser, data) do
-      {:ok, parser, events} -> {:ok, parser, events}
-      {:error, reason, _events} -> {:error, reason}
+      {:ok, parser, events} -> {{:ok, parser}, events}
+      {:error, reason, events} -> {{:error, reason}, events}
     end
   end
 

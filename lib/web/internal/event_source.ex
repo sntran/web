@@ -65,6 +65,7 @@ defmodule Web.Internal.EventSource do
   alias Web.Internal.MessageTarget
   alias Web.Internal.PerformanceTimeline
   alias Web.Internal.ResourceTiming
+  alias Web.Internal.Secret
 
   @connecting 0
   @open 1
@@ -240,6 +241,11 @@ defmodule Web.Internal.EventSource do
 
     :ok
   end
+
+  # A report of the process, and `:sys.get_status/1`, show no password of
+  # the URL: see `Web.Internal.Secret`.
+  @impl true
+  def format_status(status), do: Secret.format_status(status)
 
   # ---------------------------------------------------------------------------
   # The fetch

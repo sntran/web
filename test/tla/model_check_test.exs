@@ -2297,4 +2297,59 @@ defmodule Web.TLA.ModelCheckTest do
       )
     end
   end
+
+  describe "WebSocketAuth" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("WebSocketAuth"))
+    end
+
+    test "the connection of a 401 with Connection: close for the new request is found" do
+      assert_violates(SpecModel.check("WebSocketAuth", bug("reuse_on_close")), "KeptFits")
+    end
+
+    test "the connection of a 401 with a body that has no length is found" do
+      assert_violates(SpecModel.check("WebSocketAuth", bug("reuse_no_length")), "KeptFits")
+    end
+
+    test "the connection of a 401 with a body of more than 64 KiB is found" do
+      assert_violates(SpecModel.check("WebSocketAuth", bug("no_limit")), "KeptFits")
+    end
+
+    test "the connection of a 401 with bytes after the body is found" do
+      assert_violates(SpecModel.check("WebSocketAuth", bug("reuse_with_extra")), "KeptFits")
+    end
+
+    test "the new request before the end of the body of the 401 is found" do
+      assert_violates(SpecModel.check("WebSocketAuth", bug("reuse_before_end")), "KeptFits")
+    end
+
+    test "a new connection for a connection that can take the request is found" do
+      assert_violates(
+        SpecModel.check("WebSocketAuth", bug("never_reuse")),
+        "ConnectionReused"
+      )
+    end
+
+    test "a close of the kept connection that fails the handshake is found" do
+      assert_violates(SpecModel.check("WebSocketAuth", bug("no_retry")), "RaceRetried")
+    end
+
+    test "the request again after a close of a new connection is found" do
+      assert_violates(
+        SpecModel.check("WebSocketAuth", bug("retry_new_connection")),
+        "RetryOnKept"
+      )
+    end
+
+    test "the request again after the first byte of the response is found" do
+      assert_violates(
+        SpecModel.check("WebSocketAuth", bug("retry_after_answer")),
+        "RetryUnanswered"
+      )
+    end
+
+    test "a body of a 401 with no time limit is found" do
+      assert_violates(SpecModel.check("WebSocketAuth", bug("no_body_limit")), "HandshakeEnds")
+    end
+  end
 end

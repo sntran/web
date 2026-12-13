@@ -106,6 +106,7 @@ defmodule Web.Internal.WebSocket do
   alias Web.Internal.EventTarget.Dispatch
   alias Web.Internal.EventTarget.Store
   alias Web.Internal.MessageTarget
+  alias Web.Internal.Secret
   alias Web.Internal.WebSocket.Connection
   alias Web.Internal.WebSocket.Deflate
   alias Web.Internal.WebSocket.Frame
@@ -595,6 +596,11 @@ defmodule Web.Internal.WebSocket do
     if state.conn, do: Connection.close(state.conn)
     Deflate.close(state.deflate)
   end
+
+  # A report of the process, and `:sys.get_status/1`, show no password of
+  # the URL and no `Authorization`: see `Web.Internal.Secret`.
+  @impl true
+  def format_status(status), do: Secret.format_status(status)
 
   defp finish(%{stop: true} = state), do: {:stop, :normal, state}
   defp finish(state), do: {:noreply, state}

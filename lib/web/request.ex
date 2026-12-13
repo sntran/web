@@ -84,6 +84,7 @@ defmodule Web.Request do
   use Web.Body
 
   alias Web.AsyncContext
+  alias Web.Internal.Secret
 
   defstruct [
     :url,
@@ -275,12 +276,15 @@ defmodule Web.Request do
     end
   end
 
-  # The BEAM has no base URL. Thus the input must be an absolute URL.
+  # The BEAM has no base URL. Thus the input must be an absolute URL. The
+  # message has no password: see `Web.Internal.Secret`.
   defp parse_url(input) do
     Web.URL.new(input)
   rescue
     Web.TypeError ->
-      reraise Web.TypeError, [message: "Invalid URL: #{inspect(input)}"], __STACKTRACE__
+      reraise Web.TypeError,
+              [message: "Invalid URL: #{inspect(Secret.text(input))}"],
+              __STACKTRACE__
   end
 
   defp validate_url(%Web.URL{username: username, password: password} = url) do

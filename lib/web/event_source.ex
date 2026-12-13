@@ -117,6 +117,7 @@ defmodule Web.EventSource do
   alias Web.EventTarget
   alias Web.Internal.EventSource, as: Engine
   alias Web.Internal.EventTarget.Store
+  alias Web.Internal.Secret
 
   @enforce_keys [:address, :url, :with_credentials, :ready]
   defstruct [:address, :url, :with_credentials, :ready]
@@ -180,13 +181,13 @@ defmodule Web.EventSource do
   defp url_string(nil), do: "null"
   defp url_string(url), do: to_string(url)
 
+  # The message has no password: see `Web.Internal.Secret`.
   defp parse_string!(url) do
     Web.URL.new(url)
   rescue
     Web.TypeError ->
-      reraise Web.DOMException,
-              [name: "SyntaxError", message: "The URL is not valid: #{inspect(url)}"],
-              __STACKTRACE__
+      message = "The URL is not valid: #{inspect(Secret.text(url))}"
+      reraise Web.DOMException, [name: "SyntaxError", message: message], __STACKTRACE__
   end
 
   # The member `withCredentials` of the dictionary `EventSourceInit`.

@@ -121,6 +121,21 @@ defmodule Web.ResponseTest do
     assert "hello" = await(Response.text(resp))
   end
 
+  test "new/1 takes a File as a Blob, with the type of the file" do
+    file = Web.File.new(["hello"], "a.txt", type: "text/plain")
+    resp = Response.new(file)
+
+    assert Web.Headers.get(resp.headers, "content-type") == "text/plain"
+    assert "hello" = await(Response.text(resp))
+
+    # A file of a stream gives that stream.
+    streamed = %{Web.File.new([], "b.txt") | stream: Web.ReadableStream.from(["from stream"])}
+    resp = Response.new(streamed)
+
+    refute Web.Headers.has(resp.headers, "content-type")
+    assert "from stream" = await(Response.text(resp))
+  end
+
   test "new/2 does not overwrite an explicit content-type header" do
     resp = Response.new("hello", headers: [{"content-type", "text/custom"}])
 

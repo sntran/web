@@ -298,11 +298,14 @@ defmodule Web.WPT.QuickJS.WebSocketHandlersTest do
 
   test "/receive-backpressure waits 2 seconds, then receives one message" do
     server = start_server()
+    # The handler starts its wait after it sends the response: a time from
+    # the end of the handshake can be less than the wait. Thus the time
+    # starts before the request.
+    start = System.monotonic_time(:millisecond)
 
     {response, client} =
       open!(server, "/receive-backpressure", [{"Sec-WebSocket-Extensions", "permessage-deflate"}])
 
-    start = System.monotonic_time(:millisecond)
     assert Client.header(response, "sec-websocket-extensions") == nil
 
     # The connection is a request in progress of the server while the
@@ -324,6 +327,9 @@ defmodule Web.WPT.QuickJS.WebSocketHandlersTest do
 
   test "/receive-many-with-backpressure sends the length of each message" do
     server = start_server()
+    # The first wait of the handler starts after the response: the time
+    # starts before the request, see the test of `/receive-backpressure`.
+    start = System.monotonic_time(:millisecond)
 
     {response, client} =
       open!(server, "/receive-many-with-backpressure", [
@@ -331,8 +337,6 @@ defmodule Web.WPT.QuickJS.WebSocketHandlersTest do
       ])
 
     assert Client.header(response, "sec-websocket-extensions") == nil
-
-    start = System.monotonic_time(:millisecond)
     client = client |> Client.send_text("héllo") |> Client.send_binary("héllo")
     assert {{:text, "5"}, client} = Client.read_message(client)
     assert {{:text, "6"}, client} = Client.read_message(client)

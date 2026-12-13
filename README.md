@@ -853,6 +853,10 @@ of `http:`, and a `wss:` URL the proxy of `https:`. The settings
 `:connect_timeout` and `:receive_timeout` limit the connect and the
 response of the opening handshake.
 
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `config :web, web_socket_max_message_size: bytes` | 67108864 (64 MiB) | The largest message from the server, after the reassembly of its fragments and after the decompression (a text counts its UTF-8 bytes). A larger message fails the connection with the status code 1009, and the socket does not keep its bytes. `:infinity` gives no limit. The messages that the client sends have no limit. |
+
 A socket stays until its connection closed, or until its holder (the
 process that made it) stops. When the holder stops, an open socket starts
 the closing handshake, and then stops. Close a socket when the work is

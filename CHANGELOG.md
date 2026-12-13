@@ -653,6 +653,16 @@ All notable changes to this project are documented in this file.
   WebSocket. Through a proxy, the connection always uses a `CONNECT`
   tunnel: a `ws:` URL uses the proxy of `http:`, and a `wss:` URL the
   proxy of `https:`.
+- The setting `config :web, web_socket_max_message_size: bytes`: the
+  largest message that a `Web.WebSocket` or a `Web.WebSocketStream`
+  receives, after the reassembly of its fragments and after the
+  decompression (a text counts its UTF-8 bytes). The default is 67108864
+  (64 MiB), and `:infinity` gives no limit. A larger message fails the
+  connection with the status code 1009. The socket refuses a frame at its
+  header and stops the decompression at the limit: it never keeps the
+  bytes of a larger message, thus a server cannot use all the memory of
+  the node. `new/2` raises `ArgumentError` for a value that is not valid.
+  The messages that the client sends have no limit.
 - `Web.fetch/2` rejects with a `Web.WebSocketError` that a dispatcher gives
   as its error, with no change, as it does for each `Web.DOMException`.
 - `tla/WebSocket.tla`, its model checks with a `Bug` value for each rule,

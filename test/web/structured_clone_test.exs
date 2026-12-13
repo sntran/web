@@ -125,12 +125,30 @@ defmodule Web.StructuredCloneTest do
 
       error = %Web.TypeError{message: "wrong", cause: %RuntimeError{message: "cause"}}
       assert Web.structured_clone(error) === error
+    end
 
-      headers = Headers.new([{"x-test", "1"}, {"x-test", "2"}])
-      assert Headers.to_list(Web.structured_clone(headers)) == Headers.to_list(headers)
-
-      params = URLSearchParams.new([{"a", "1"}, {"a", "2"}])
-      assert URLSearchParams.to_list(Web.structured_clone(params)) == [{"a", "1"}, {"a", "2"}]
+    # "Otherwise, if value is a platform object, then throw a
+    # DataCloneError": the HTML Standard serializes only the interfaces
+    # that it marks serializable.
+    test "a platform object that is not serializable cannot be cloned" do
+      for value <- [
+            Headers.new([{"x-test", "1"}]),
+            Web.FormData.new(),
+            %Web.Performance{},
+            %Web.Performance.Mark{name: "mark"},
+            %Web.Performance.Measure{name: "measure"},
+            %Web.PerformanceObserverEntryList{entries: []},
+            %Web.PerformanceResourceTiming{name: "https://example.com/"},
+            %Web.PerformanceServerTiming{name: "cache"},
+            Web.TextDecoder.new(),
+            Web.TextEncoder.new(),
+            Web.URL.new("https://example.com/"),
+            Web.URLPattern.new(%{pathname: "/a"}),
+            URLSearchParams.new([{"a", "1"}])
+          ] do
+        message = data_clone_error(fn -> Web.structured_clone(%{"value" => [value]}) end)
+        assert message =~ "cannot be cloned: it is not serializable"
+      end
     end
 
     test "the record of plain data is the term, and has no node" do
@@ -632,9 +650,7 @@ defmodule Web.StructuredCloneTest do
       array_buffer_gen(),
       uint8_array_gen(),
       blob_gen(),
-      file_gen(),
-      headers_gen(),
-      url_search_params_gen()
+      file_gen()
     ])
   end
 
@@ -750,7 +766,9 @@ defmodule Web.StructuredCloneTest do
     StreamData.one_of([
       StreamData.constant(self()),
       StreamData.constant(fn -> :ok end),
-      StreamData.constant(make_ref())
+      StreamData.constant(make_ref()),
+      headers_gen(),
+      url_search_params_gen()
     ])
   end
 
@@ -783,14 +801,6 @@ defmodule Web.StructuredCloneTest do
   defp canonicalize(%File{} = value) do
     {:file, Enum.map(value.parts, &canonicalize/1), value.type, value.name, value.size,
      value.last_modified}
-  end
-
-  defp canonicalize(%Headers{} = value) do
-    {:headers, Headers.to_list(value)}
-  end
-
-  defp canonicalize(%URLSearchParams{} = value) do
-    {:url_search_params, URLSearchParams.to_list(value)}
   end
 
   defp canonicalize(%MapSet{} = value) do

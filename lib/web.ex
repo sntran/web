@@ -243,6 +243,12 @@ defmodule Web do
   `Web.Response` cannot be cloned in each of their states. A
   `Web.MessagePort` can only be transferred.
 
+  A struct of an interface that the Standards do not make serializable
+  cannot be cloned, as in a browser: a `Web.Headers`, a `Web.FormData`, a
+  `Web.TextDecoder`, a `Web.TextEncoder`, a `Web.URL`, a `Web.URLPattern`,
+  a `Web.URLSearchParams`, `Web.Performance` and its entries, and a
+  `Web.PerformanceObserverEntryList`.
+
   ## Options
 
     * `:transfer` - a list of `Web.ArrayBuffer` and `Web.MessagePort`

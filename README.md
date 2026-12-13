@@ -1303,7 +1303,14 @@ do not run: the server has no HTTP/2 port and no HTTP/3 port. The host
 names of WPT (`web-platform.test` and
 `not-web-platform.test`, with the subdomains `www`, `www1`, `www2`, and two
 IDN subdomains) resolve to 127.0.0.1: the test support adds them to the
-host table of `inet_db`, and puts the lookup in that table first. The
+host table of `inet_db`, and puts the lookup in that table first. A file
+with `META: pac` runs with a proxy. QuickJS runs the proxy auto-config (PAC)
+file of the test for each host name of WPT, and the hosts that get "DIRECT"
+are the `no_proxy` list. For the time of the run, the setting `:proxy` sends
+the `http:` and `ws:` URLs of each other host to the first HTTP port of the
+server. The server is a proxy, as `wptserve` is: it serves a request in the
+absolute form, and it answers `CONNECT` with the status 200 and then reads
+the next requests of the connection. The
 server has two HTTP ports, two WebSocket ports (`ws`, and `wss` with TLS and
 a certificate that the runner makes), and an HTTPS port that closes each
 connection: it has no HTTPS and no HTTP/2. It gives the files of WPT with their
@@ -1322,18 +1329,18 @@ when the server also has no request in progress. For a file that loads
 | `URLPattern` | 373 | 373 | 0 | 0 | 0 | 0 |
 | The streams, the readers, the writers, and the strategies | 1157 | 1030 | 109 | 1 | 0 | 17 |
 | `CompressionStream` and `DecompressionStream` | 318 | 309 | 1 | 0 | 0 | 8 |
-| `Request`, `Response`, the body, and `data:` URLs | 930 | 837 | 8 | 6 | 3 | 76 |
+| `Request`, `Response`, the body, and `data:` URLs | 930 | 837 | 7 | 6 | 3 | 77 |
 | `Blob`, `File`, and `FormData` | 647 | 501 | 5 | 3 | 0 | 138 |
 | `AbortController`, `AbortSignal`, `Event`, and `EventTarget` | 76 | 71 | 5 | 0 | 0 | 0 |
 | `performance`, its marks and measures, and `PerformanceObserver` | 218 | 202 | 16 | 0 | 0 | 0 |
 | The "resource" entries of Resource Timing | 89 | 86 | 0 | 0 | 0 | 3 |
 | `EventSource` | 84 | 65 | 2 | 4 | 0 | 13 |
-| `WebSocket` | 306 | 200 | 87 | 0 | 4 | 15 |
+| `WebSocket` | 306 | 201 | 3 | 83 | 4 | 15 |
 | `CloseEvent` | 14 | 14 | 0 | 0 | 0 | 0 |
 | `WebSocketStream` | 97 | 84 | 11 | 0 | 2 | 0 |
 | `WebSocketError` | 10 | 10 | 0 | 0 | 0 | 0 |
 
-20687 of 21576 tests pass. The tests that are not in the scope of the library
+20688 of 21576 tests pass. The tests that are not in the scope of the library
 use `XMLHttpRequest` or `FileReader`, the guard of the forbidden headers of a
 browser, an HTTP cache, the `FileList` of HTML, the shared memory of
 JavaScript, the conversion of JavaScript of a value to a string, the origin
@@ -1354,7 +1361,7 @@ as a browser gives the base URL of a document.
 
 A test that the runner cannot run needs a feature that the runner does not
 have yet: the conversion to an async sequence of `ReadableStream.from()`,
-`MessageChannel`, `crypto`, `structuredClone`, a proxy for `META: pac`, or
+`MessageChannel`, `crypto`, `structuredClone`, or
 the event `load` and `window.stop()` (1 test). A
 string of Elixir is UTF-8, thus a lone surrogate of JavaScript cannot come to
 the library. The runner answers a call when the library is at rest. Thus the
@@ -1379,9 +1386,10 @@ than the reconnection time. The differences of the library are:
   accepts only a `Uint8Array` (5 tests).
 * A `Request` does not keep the blob of a blob URL: a revoke before the
   fetch makes the fetch fail (2 tests).
-* `EventSource.new/2` starts the fetch at once. Thus a fetch that fails at
-  once fires `error` before the next statement of the script, where a
-  browser fires it in a later task (4 tests).
+* `EventSource.new/2` and `WebSocket.new/2` start the fetch at once. Thus a
+  fetch that fails at once (a URL that is not HTTP(S), or a bad port) fires
+  `error` before the next statement of the script, where a browser fires it
+  in a later task (87 tests).
 * A view of a byte stream is a `Web.Uint8Array`: the library has no other
   typed array and no `DataView` (15 tests).
 * `TextEncoderStream` converts a chunk with `String.Chars`, not with the

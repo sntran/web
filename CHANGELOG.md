@@ -765,6 +765,18 @@ All notable changes to this project are documented in this file.
   query of the URL, and each variant has its own list of failures. The
   variants `?wpt_flags=h2` and `?wpt_flags=websocket-h3` do not run: the
   WPT server has no HTTP/2 port and no HTTP/3 port.
+- The QuickJS runner of WPT reads `META: pac`. QuickJS runs the proxy
+  auto-config (PAC) file of the test for each host name of WPT. For the
+  time of the run, the setting `:proxy` sends the `http:` and `ws:` URLs of
+  the hosts that do not get "DIRECT" to the server of the run. The server
+  is a proxy, as `wptserve` is: it serves a request in the absolute form,
+  and it answers `CONNECT` with the status 200. The server has the handler
+  `websockets/resources/accept-handshake.py`. The test "Basic check" of
+  `websockets/Create-blocked-port.any.js` passes. The 83 other tests of the
+  file fail for a difference of the library: `WebSocket.new/2` fires
+  `error` for a bad port before the next statement of the script. In the
+  runner, the constructor of a socket whose process stopped before the call
+  returned no longer throws `ArgumentError`.
 
 ### Changed
 

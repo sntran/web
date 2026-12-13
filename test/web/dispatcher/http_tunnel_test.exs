@@ -509,17 +509,23 @@ defmodule Web.Dispatcher.HTTP.TunnelTest do
       Tunnel.cancel(other)
     end
 
-    test "gives the error at once to a tunnel in the queue", context do
+    test "gives the error at once to a tunnel and a request in the queue", context do
       context =
         Map.merge(context, start(enable_connect_protocol: true, max_concurrent_streams: 1))
 
       tunnel = opened(context, 1)
       queued = open(context)
       queued_tag = queued.tag
+      ref = make_ref()
+      send(tunnel.pid, {:request, self(), ref, {"GET", "/", [], nil}})
       settle(context)
+      assert :queue.len(:sys.get_state(tunnel.pid).queue) == 2
 
+      # The tunnel that runs has no time limit: the queue does not wait for
+      # its end.
       Server.frames(context.server, [{:goaway, 1, :no_error, ""}])
       assert_receive {^queued_tag, {:error, {:http2, :unprocessed}}}, 5_000
+      assert_receive {^ref, :events, [{:error, {:http2, :unprocessed}}]}, 5_000
       sync(context, tunnel.pid)
       refute_message(tunnel)
 

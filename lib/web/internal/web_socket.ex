@@ -14,7 +14,11 @@ defmodule Web.Internal.WebSocket do
   #
   # The transport is behind `Web.Internal.WebSocket.Connection`: one linked
   # process connects, and then sends the bytes that the engine encodes.
-  # Thus a slow peer does not stop the reads.
+  # Thus a slow peer does not stop the reads. With the setting
+  # `:http_protocols`, the transport can be a tunnel of RFC 8441 on the
+  # shared HTTP/2 connection: then the engine is the owner of the tunnel,
+  # and the process of the connection sends the bytes. The functions of
+  # `Connection` give the new connection, and the engine keeps it.
   #
   # ## The cells
   #
@@ -447,8 +451,8 @@ defmodule Web.Internal.WebSocket do
   # A write of the writable stream of a WebSocketStream.
   def handle_call({:write, opcode, bytes}, from, state) do
     if writable?(state) do
-      Connection.write(state.conn, encode(state, opcode, bytes), {:reply, from})
-      {:noreply, state}
+      conn = Connection.write(state.conn, encode(state, opcode, bytes), {:reply, from})
+      {:noreply, %{state | conn: conn}}
     else
       {:reply, :ok, state}
     end
@@ -471,10 +475,11 @@ defmodule Web.Internal.WebSocket do
   def handle_cast({:send, opcode, bytes}, state) do
     if writable?(state) do
       done = {:sent, state.cells, @buffered, byte_size(bytes)}
-      Connection.write(state.conn, encode(state, opcode, bytes), done)
+      conn = Connection.write(state.conn, encode(state, opcode, bytes), done)
+      {:noreply, %{state | conn: conn}}
+    else
+      {:noreply, state}
     end
-
-    {:noreply, state}
   end
 
   def handle_cast(_message, state), do: {:noreply, state}
@@ -524,7 +529,13 @@ defmodule Web.Internal.WebSocket do
   end
 
   def handle_info(message, %{conn: conn} = state) when conn != nil do
-    case Connection.event(conn, message) do
+    {event, conn} = Connection.event(conn, message)
+    state = %{state | conn: conn}
+
+    case event do
+      {:open, result} ->
+        finish(established(state, result))
+
       {:data, bytes} ->
         finish(data(%{state | active: false}, bytes))
 
@@ -778,8 +789,7 @@ defmodule Web.Internal.WebSocket do
     do: stream.pull != nil or ready_state(cells) != @open
 
   defp read(%{active: false, conn: %{socket: socket} = conn} = state) when socket != nil do
-    :ok = Connection.read(conn)
-    %{state | active: true}
+    %{state | conn: Connection.read(conn), active: true}
   end
 
   defp read(state), do: state
@@ -809,8 +819,7 @@ defmodule Web.Internal.WebSocket do
   defp pong(%{sent_close: true} = state, _payload), do: state
 
   defp pong(state, payload) do
-    Connection.write(state.conn, Frame.encode(Frame.opcode(:pong), payload), nil)
-    state
+    %{state | conn: Connection.write(state.conn, Frame.encode(Frame.opcode(:pong), payload), nil)}
   end
 
   # A text message is UTF-8: the check examines each fragment, thus it
@@ -920,17 +929,17 @@ defmodule Web.Internal.WebSocket do
   end
 
   defp send_close(state, payload) do
-    Connection.write(state.conn, Frame.encode(Frame.opcode(:close), payload), nil)
-    %{state | sent_close: true}
+    conn = Connection.write(state.conn, Frame.encode(Frame.opcode(:close), payload), nil)
+    %{state | conn: conn, sent_close: true}
   end
 
   # The steps "fail the WebSocket connection" of an open connection: a
   # close frame with the status code, when the client did not send one.
   defp fail(state, code) do
     frame = if state.sent_close, do: [], else: Frame.encode(Frame.opcode(:close), <<code::16>>)
-    Connection.write(state.conn, frame, {:notify, :flush})
+    conn = Connection.write(state.conn, frame, {:notify, :flush})
 
-    %{closing(state) | failed: true, sent_close: true, message: nil}
+    %{closing(state) | conn: conn, failed: true, sent_close: true, message: nil}
     |> start_timer(:flush, @linger)
   end
 

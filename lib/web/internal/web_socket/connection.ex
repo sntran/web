@@ -1,34 +1,75 @@
 defmodule Web.Internal.WebSocket.Connection do
   @moduledoc false
 
-  # The transport of a WebSocket: a new TCP or TLS connection, with the
-  # opening handshake of HTTP/1.1. The engine (`Web.Internal.WebSocket`)
-  # uses the transport only through this module:
+  # The transport of a WebSocket: a new TCP or TLS connection with the
+  # opening handshake of HTTP/1.1, or a tunnel of the extended CONNECT of
+  # RFC 8441 on the shared HTTP/2 connection of the origin. The engine
+  # (`Web.Internal.WebSocket`) uses the transport only through this
+  # module:
   #
-  #   * `start/2` - starts the connection. The engine gets one message:
-  #     `{ref, {:open, socket, result}}` or `{ref, {:error, reason}}`. Then
-  #     `opened/2` gives the socket to the connection.
+  #   * `start/2` - starts the connection. The engine gets the result as
+  #     a message: `{ref, {:open, socket, result}}` or `{ref, {:error,
+  #     reason}}` for HTTP/1.1, and `{:open, result}` of `event/2` for a
+  #     tunnel. After `{:open, socket, result}`, `opened/2` gives the socket
+  #     to the connection.
   #   * `write/3` - sends bytes. `done` tells what occurs when the bytes
   #     left the process: see `complete/4`.
   #   * `read/1` - asks for the next bytes: one message `{:data, bytes}`
   #     of `event/2`.
-  #   * `event/2` - the meaning of a message for the engine: `{:data,
-  #     bytes}`, `:closed` (the server closed the connection), `{:error,
-  #     reason}`, `{:done, tag}`, or `:unknown`.
+  #   * `event/2` - the meaning of a message for the engine: `{:open,
+  #     result}`, `{:data, bytes}`, `:closed` (the server closed the
+  #     connection), `{:error, reason}`, `{:done, tag}`, or `:unknown`.
   #   * `close/1` - closes the connection and stops its process.
   #
-  # This boundary has the form of the HTTP/2 stream of RFC 8441
-  # (`Web.Dispatcher.HTTP.Tunnel`): bytes in after a request (a credit),
-  # bytes out with an acknowledgement, the end of the server side, and an
-  # error.
+  # `write/3`, `read/1`, and `event/2` give the new connection: a tunnel
+  # keeps its state in it.
+  #
+  # ## The choice of the transport
+  #
+  # The setting `:http_protocols` selects the transport, as for `fetch`:
+  #
+  #   * `[:http1]` (the default): HTTP/1.1.
+  #   * `[:http2]`: a tunnel. `ws:` uses HTTP/2 with no TLS (prior
+  #     knowledge), and `wss:` uses TLS with ALPN `h2`. The setting
+  #     `:proxy` applies as for `fetch`.
+  #   * `[:http1, :http2]`: a tunnel only when the origin has a shared
+  #     HTTP/2 connection already (`Web.Dispatcher.HTTP.Multiplex.lookup/1`),
+  #     else HTTP/1.1. A browser does the same.
+  #
+  # A server whose first SETTINGS frame did not have
+  # SETTINGS_ENABLE_CONNECT_PROTOCOL with the value 1 gives the error
+  # `:no_extended_connect`: the handshake then goes on HTTP/1.1, on a new
+  # connection. A server that did not process the tunnel (the errors
+  # `{:http2, :unprocessed}`, `{:http2, :refused}`, and
+  # `{:http2, {:server_closed_request, :refused_stream}}`, or the stop of
+  # the process of the connection with the reason `:normal` or `:noproc`)
+  # gets one new attempt, with the same choice of the transport. A second
+  # refusal fails the connection: the library does not open tunnels with
+  # no limit (see `Web.Dispatcher.HTTP.Tunnel`).
+  #
+  # ## The tunnel
+  #
+  # The engine is the owner of the tunnel: it gets the messages of the
+  # tunnel, and `event/2` gives their meaning. A final response with the
+  # status 200 has only the checks of `Sec-WebSocket-Protocol` and
+  # `Sec-WebSocket-Extensions` (RFC 8441, section 5): there is no key and
+  # no accept value. Each other status fails the connection.
+  #
+  # `read/1` gives back to the server the bytes that the engine took since
+  # the last read: the credit of the tunnel. Thus a WebSocketStream with a
+  # full queue holds one window of the stream at most (4 MiB). The writes
+  # go in their sequence: each `:sent` of the tunnel runs the next done
+  # step of the queue `sent`. The END_STREAM flag of the client goes only
+  # in `close/1`, after the last write: the engine writes nothing after
+  # its close frame.
   #
   # ## The process
   #
-  # The connect, the TLS handshake, and the wait for the response are
-  # blocking calls of Erlang/OTP. They run in a linked process, the
-  # connector, thus the engine always answers, also a `close/3` during the
-  # connect. At the end of the handshake, the connector gives the socket to
-  # the engine, which reads it.
+  # The connect, the TLS handshake, and the wait for the response of
+  # HTTP/1.1 are blocking calls of Erlang/OTP. They run in a linked
+  # process, the connector, thus the engine always answers, also a
+  # `close/3` during the connect. At the end of the handshake, the
+  # connector gives the socket to the engine, which reads it.
   #
   # Then the same process is the writer: it sends the frames that the
   # engine encoded. A send to a slow peer waits until the operating system
@@ -37,21 +78,48 @@ defmodule Web.Internal.WebSocket.Connection do
   # stream. The writer sends the bytes in the sequence of the messages of
   # the engine.
   #
+  # A tunnel has no process of its own: the process of the shared
+  # connection sends the bytes.
+  #
   # ## The time limits
   #
   # The connect, the proxy, and the TLS handshake have the time of the
   # setting `connect_timeout` (see `Web.Socket.Proxy.connect/4`). The
   # response has the time of the setting `receive_timeout` from the send
-  # of the request. An open connection has no time limit.
+  # of the request. For a tunnel, the engine has the timer of the
+  # response: it starts at the start of the tunnel, and the new attempt
+  # keeps it. An open connection has no time limit.
 
   alias Web.Dispatcher.HTTP.HTTP1.Response
+  alias Web.Dispatcher.HTTP.Multiplex
+  alias Web.Dispatcher.HTTP.Tunnel
   alias Web.Internal.WebSocket.Handshake
   alias Web.Socket.Proxy
   alias Web.Socket.Transport
 
   @default_receive_timeout 300_000
 
-  @type t :: %{pid: pid(), ref: reference(), socket: Transport.socket() | nil}
+  @typedoc "A connection of HTTP/1.1: its connector and writer, and the socket after the open."
+  @type http1 :: %{pid: pid(), ref: reference(), socket: Transport.socket() | nil}
+
+  @typedoc """
+  A tunnel: the handle, the handle again after the open (`socket`), the
+  URL and the subprotocols for a new attempt, the number of attempts, the
+  bytes that the engine took since the last credit, the done steps of the
+  writes, and the timer of the response.
+  """
+  @type tunnel :: %{
+          tunnel: Tunnel.t(),
+          socket: Tunnel.t() | nil,
+          url: Web.URL.t(),
+          protocols: [String.t()],
+          attempts: 1 | 2,
+          taken: non_neg_integer(),
+          sent: :queue.queue(done()),
+          timer: reference() | nil
+        }
+
+  @type t :: http1() | tunnel()
 
   @typedoc """
   The step after a write: `nil`, `{:sent, cells, index, bytes}` (the
@@ -66,6 +134,15 @@ defmodule Web.Internal.WebSocket.Connection do
           | {:reply, GenServer.from()}
           | {:notify, term()}
 
+  @typedoc "The meaning of a message for the engine."
+  @type event ::
+          {:open, Handshake.result()}
+          | {:data, binary()}
+          | :closed
+          | {:error, term()}
+          | {:done, term()}
+          | :unknown
+
   # ---------------------------------------------------------------------------
   # The functions of the engine
   # ---------------------------------------------------------------------------
@@ -76,54 +153,200 @@ defmodule Web.Internal.WebSocket.Connection do
   """
   @spec start(Web.URL.t(), [String.t()]) :: t()
   def start(url, protocols) do
+    case transport(url) do
+      {:tunnel, connection} -> open_tunnel(url, protocols, connection, 1, timer())
+      :http1 -> start_http1(url, protocols)
+    end
+  end
+
+  defp start_http1(url, protocols) do
     engine = self()
     ref = make_ref()
     pid = spawn_link(fn -> connect(engine, ref, url, protocols) end)
     %{pid: pid, ref: ref, socket: nil}
   end
 
+  # The choice of the transport: see above.
+  defp transport(url) do
+    origin = Handshake.target(url)
+
+    case Web.Application.http_protocols() do
+      [:http2] -> {:tunnel, origin}
+      [:http1, :http2] -> if pid = Multiplex.lookup(origin), do: {:tunnel, pid}, else: :http1
+      [:http1] -> :http1
+    end
+  end
+
+  defp open_tunnel(url, protocols, connection, attempts, timer) do
+    tunnel = Tunnel.open(connection, Handshake.path(url), "websocket", headers(protocols))
+
+    %{
+      tunnel: tunnel,
+      socket: nil,
+      url: url,
+      protocols: protocols,
+      attempts: attempts,
+      taken: 0,
+      sent: :queue.new(),
+      timer: timer
+    }
+  end
+
+  defp headers(protocols), do: Handshake.tunnel_headers(protocols)
+
+  defp timer do
+    case Application.get_env(:web, :receive_timeout, @default_receive_timeout) do
+      :infinity -> nil
+      timeout -> :erlang.start_timer(timeout, self(), {__MODULE__, :response})
+    end
+  end
+
   @doc "The connection after the message `{:open, socket, result}`."
-  @spec opened(t(), Transport.socket()) :: t()
+  @spec opened(http1(), Transport.socket()) :: http1()
   def opened(conn, socket), do: %{conn | socket: socket}
 
-  @doc "Sends bytes in the writer."
-  @spec write(t(), iodata(), done()) :: :ok
+  @doc "Sends bytes in the writer, or on the tunnel."
+  @spec write(t(), iodata(), done()) :: t()
+  def write(%{tunnel: tunnel} = conn, data, done) do
+    :ok = Tunnel.write(tunnel, data)
+    %{conn | sent: :queue.in(done, conn.sent)}
+  end
+
   def write(conn, data, done) do
     send(conn.pid, {conn.ref, :write, data, done})
-    :ok
+    conn
   end
 
   @doc "Asks for the next bytes of the server."
-  @spec read(t()) :: :ok
-  def read(conn) do
-    _result = Transport.setopts(conn.socket, active: :once)
-    :ok
+  @spec read(t()) :: t()
+  def read(%{tunnel: tunnel} = conn) do
+    :ok = Tunnel.credit(tunnel, conn.taken)
+    %{conn | taken: 0}
   end
 
-  @doc "The meaning of a message for the engine."
-  @spec event(t(), term()) ::
-          {:data, binary()} | :closed | {:error, term()} | {:done, term()} | :unknown
-  def event(%{socket: socket}, {kind, socket, data}) when kind in [:tcp, :ssl],
-    do: {:data, data}
+  def read(conn) do
+    _result = Transport.setopts(conn.socket, active: :once)
+    conn
+  end
 
-  def event(%{socket: socket}, {kind, socket}) when kind in [:tcp_closed, :ssl_closed],
-    do: :closed
+  @doc "The meaning of a message for the engine, and the new connection."
+  @spec event(t(), term()) :: {event(), t()}
+  def event(%{tunnel: %Tunnel{tag: tag}} = conn, {tag, message}), do: tunnel(conn, message)
 
-  def event(%{socket: socket}, {kind, socket, reason}) when kind in [:tcp_error, :ssl_error],
-    do: {:error, reason}
+  def event(%{tunnel: %Tunnel{tag: tag}} = conn, {:DOWN, tag, :process, _pid, reason}),
+    do: down(conn, reason)
 
-  def event(%{ref: ref}, {ref, {:write_error, reason}}), do: {:error, reason}
-  def event(%{ref: ref}, {ref, {:done, tag}}), do: {:done, tag}
-  def event(%{pid: pid}, {:EXIT, pid, reason}) when reason != :normal, do: {:error, reason}
-  def event(_conn, _message), do: :unknown
+  def event(%{timer: timer} = conn, {:timeout, timer, {__MODULE__, :response}})
+      when timer != nil,
+      do: {{:error, :timeout}, %{conn | timer: nil}}
+
+  def event(%{socket: socket} = conn, {kind, socket, data}) when kind in [:tcp, :ssl],
+    do: {{:data, data}, conn}
+
+  def event(%{socket: socket} = conn, {kind, socket}) when kind in [:tcp_closed, :ssl_closed],
+    do: {:closed, conn}
+
+  def event(%{socket: socket} = conn, {kind, socket, reason})
+      when kind in [:tcp_error, :ssl_error],
+      do: {{:error, reason}, conn}
+
+  def event(%{ref: ref} = conn, {ref, {:write_error, reason}}), do: {{:error, reason}, conn}
+  def event(%{ref: ref} = conn, {ref, {:done, tag}}), do: {{:done, tag}, conn}
+
+  def event(%{pid: pid} = conn, {:EXIT, pid, reason}) when reason != :normal,
+    do: {{:error, reason}, conn}
+
+  def event(conn, _message), do: {:unknown, conn}
 
   @doc "Closes the connection, and stops the process of the connection."
   @spec close(t()) :: :ok
+  def close(%{tunnel: tunnel} = conn) do
+    if conn.timer, do: :erlang.cancel_timer(conn.timer)
+
+    # The END_STREAM flag after the last write, as the FIN of TCP. When
+    # the server ended its side, it closes the stream. Else the cancel
+    # resets the stream: the engine reads no more.
+    if conn.socket, do: Tunnel.finish(tunnel)
+    Tunnel.cancel(tunnel)
+  end
+
   def close(conn) do
     Process.unlink(conn.pid)
     Process.exit(conn.pid, :kill)
     if conn.socket, do: Transport.close(conn.socket)
     :ok
+  end
+
+  # ---------------------------------------------------------------------------
+  # The tunnel
+  # ---------------------------------------------------------------------------
+
+  # The response. The status 200 opens the WebSocket (RFC 8441, section
+  # 5); the bytes after it are frames.
+  defp tunnel(%{socket: nil} = conn, {:response, status, headers}) do
+    if conn.timer, do: :erlang.cancel_timer(conn.timer)
+    conn = %{conn | timer: nil}
+
+    with 200 <- status,
+         {:ok, result} <- Handshake.validate_extensions(headers, conn.protocols) do
+      {{:open, Map.put(result, :rest, "")}, %{conn | socket: conn.tunnel}}
+    else
+      {:error, reason} -> {{:error, reason}, conn}
+      status -> {{:error, {:status, status}}, conn}
+    end
+  end
+
+  defp tunnel(conn, {:data, data}),
+    do: {{:data, data}, %{conn | taken: conn.taken + byte_size(data)}}
+
+  defp tunnel(conn, :sent) do
+    {{:value, done}, sent} = :queue.out(conn.sent)
+    {complete(done), %{conn | sent: sent}}
+  end
+
+  defp tunnel(conn, :end), do: {:closed, conn}
+
+  # A server with no extended CONNECT: HTTP/1.1 on a new connection.
+  defp tunnel(%{socket: nil} = conn, {:error, :no_extended_connect}),
+    do: {:unknown, http1(conn)}
+
+  defp tunnel(%{socket: nil} = conn, {:error, reason}) do
+    if unprocessed?(reason), do: again(conn, {:error, reason}), else: {{:error, reason}, conn}
+  end
+
+  defp tunnel(conn, {:error, reason}), do: {{:error, reason}, conn}
+
+  # The process of the connection stopped before it took the tunnel.
+  defp down(%{socket: nil} = conn, reason) when reason in [:normal, :noproc],
+    do: again(conn, {:error, {:down, reason}})
+
+  defp down(conn, reason), do: {{:error, {:down, reason}}, conn}
+
+  defp unprocessed?({:http2, :unprocessed}), do: true
+  defp unprocessed?({:http2, :refused}), do: true
+  defp unprocessed?({:http2, {:server_closed_request, :refused_stream}}), do: true
+  defp unprocessed?(_reason), do: false
+
+  # One new attempt, with the same choice of the transport and the same
+  # timer.
+  defp again(%{attempts: 1} = conn, _error) do
+    case transport(conn.url) do
+      {:tunnel, connection} ->
+        Tunnel.cancel(conn.tunnel)
+        {:unknown, open_tunnel(conn.url, conn.protocols, connection, 2, conn.timer)}
+
+      :http1 ->
+        {:unknown, http1(conn)}
+    end
+  end
+
+  defp again(conn, error), do: {error, conn}
+
+  # The handshake of HTTP/1.1 has the time limits of its connector.
+  defp http1(conn) do
+    if conn.timer, do: :erlang.cancel_timer(conn.timer)
+    Tunnel.cancel(conn.tunnel)
+    start_http1(conn.url, conn.protocols)
   end
 
   # ---------------------------------------------------------------------------
@@ -241,4 +464,13 @@ defmodule Web.Internal.WebSocket.Connection do
   defp complete({:sent, _cells, _index, _bytes}, false, _engine, _ref), do: :ok
   defp complete({:reply, from}, _ok?, _engine, _ref), do: GenServer.reply(from, :ok)
   defp complete({:notify, tag}, _ok?, engine, ref), do: send(engine, {ref, {:done, tag}})
+
+  # The same steps for a write of a tunnel, in the engine: the tunnel
+  # tells `:sent` when the bytes left the process of the connection.
+  defp complete({:notify, tag}), do: {:done, tag}
+
+  defp complete(done) do
+    complete(done, true, self(), nil)
+    :unknown
+  end
 end

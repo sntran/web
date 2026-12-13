@@ -75,10 +75,17 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
 
   @doc "The process of the connection of an origin. It starts at the first request."
   @spec get({:http | :https, String.t(), :inet.port_number()}) :: pid()
-  def get(origin) do
+  def get(origin), do: lookup(origin) || start(origin)
+
+  @doc """
+  The process of the connection of an origin, or `nil` when the origin has
+  no connection that takes new streams. No connection starts.
+  """
+  @spec lookup({:http | :https, String.t(), :inet.port_number()}) :: pid() | nil
+  def lookup(origin) do
     case Registry.lookup(@registry, key(origin)) do
       [{pid, _value}] -> pid
-      [] -> start(origin)
+      [] -> nil
     end
   end
 

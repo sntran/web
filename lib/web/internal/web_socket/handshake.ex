@@ -142,9 +142,20 @@ defmodule Web.Internal.WebSocket.Handshake do
     [
       {"upgrade", "websocket"},
       {"connection", "Upgrade"},
-      {"sec-websocket-key", key},
-      {"sec-websocket-version", "13"}
-    ] ++
+      {"sec-websocket-key", key}
+      | tunnel_headers(protocols)
+    ]
+  end
+
+  @doc """
+  The header fields of the request on HTTP/2 (RFC 8441, section 5): the
+  fields of `headers/2` with no `Upgrade`, no `Connection`, and no
+  `Sec-WebSocket-Key`. The pseudo-header field `:protocol` takes the
+  place of `Upgrade`.
+  """
+  @spec tunnel_headers([String.t()]) :: [{String.t(), String.t()}]
+  def tunnel_headers(protocols) do
+    [{"sec-websocket-version", "13"}] ++
       if(protocols == [], do: [], else: [{"sec-websocket-protocol", Enum.join(protocols, ", ")}]) ++
       [
         {"sec-websocket-extensions", Deflate.offer()},
@@ -153,11 +164,15 @@ defmodule Web.Internal.WebSocket.Handshake do
       ]
   end
 
+  @doc "The target of the request: the path and the query of the URL."
+  @spec path(Web.URL.t()) :: String.t()
+  def path(url), do: url.pathname <> query(url)
+
   @doc "The bytes of the request on HTTP/1.1."
   @spec request(Web.URL.t(), [String.t()], String.t()) :: {:ok, iodata()} | {:error, term()}
   def request(url, protocols, key) do
     {scheme, host, port} = target(url)
-    path = url.pathname <> query(url)
+    path = path(url)
     headers = headers(protocols, key)
 
     with {:ok, bytes, :identity} <-

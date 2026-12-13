@@ -17,6 +17,11 @@
 // The server stops when its standard input closes. Thus no server stays
 // when the process that started it stops.
 //
+// With the argument `--connect`, the server sends
+// SETTINGS_ENABLE_CONNECT_PROTOCOL with the value 1, and it takes the
+// extended CONNECT of RFC 8441: see `tunnels`, and
+// `test/web/tunnel_nghttp2_test.exs`.
+//
 // The server needs Node.js 14 or later. An earlier version can refuse a
 // new stream with ENHANCE_YOUR_CALM immediately after a stream ended,
 // while the client has no more streams than the server permits: see
@@ -319,14 +324,173 @@ const routes = {
   },
 };
 
-// The routes where the server or the client stops the stream on purpose.
-const stops = ["/reset", "/reset-in-body", "/open"];
+// The ends of the tunnels of `/tunnel/open`, by their name: see
+// `/tunnel/closed`.
+const tunnelEnds = new Map();
 
-const h2 = http2.createServer({ settings: { maxConcurrentStreams } });
+function tunnelEntry(name) {
+  if (!tunnelEnds.has(name)) tunnelEnds.set(name, { end: undefined, waiting: [] });
+  return tunnelEnds.get(name);
+}
+
+// The routes of the extended CONNECT (RFC 8441). Each one gets the stream
+// of the tunnel, the header fields of the request, and the URL. A 200
+// response opens the tunnel.
+const tunnels = {
+  // The server sends back each byte of the client. It ends its side when
+  // the client ends its side.
+  "/tunnel/echo"(stream, fields) {
+    const head = { ":status": 200 };
+    const protocol = fields["sec-websocket-protocol"];
+    if (protocol) head["sec-websocket-protocol"] = protocol.split(",")[0].trim();
+    stream.respond(head);
+    stream.pipe(stream);
+  },
+
+  // The header fields of the request, with the pseudo-header fields, as
+  // the data of the tunnel. Then the server ends its side. The server reads
+  // the data of the client, but not with `read=no`: then Node.js resets the
+  // stream with NO_ERROR, because it ends the stream before it reads data.
+  "/tunnel/fields"(stream, fields, url) {
+    stream.respond({ ":status": 200 });
+    if (url.searchParams.get("read") !== "no") stream.resume();
+    stream.end(JSON.stringify(fields));
+  },
+
+  // The size and the SHA-256 digest of the data of the client, as data of
+  // the tunnel after the end of the side of the client.
+  "/tunnel/digest"(stream) {
+    const hash = crypto.createHash("sha256");
+    let size = 0;
+    stream.respond({ ":status": 200 });
+
+    stream.on("data", (chunk) => {
+      hash.update(chunk);
+      size += chunk.length;
+    });
+
+    stream.on("end", () => stream.end(JSON.stringify({ size, sha256: hash.digest("hex") })));
+  },
+
+  // `size` bytes of `cycle`, as the route `/bytes`, with the flow control
+  // of the stream. Then the server ends its side. `size` is 1 or more.
+  "/tunnel/bytes"(stream, _fields, url) {
+    const size = Number(url.searchParams.get("size"));
+    let sent = 0;
+    stream.respond({ ":status": 200 });
+    stream.resume();
+
+    const write = () => {
+      while (sent < size) {
+        const start = sent % 251;
+        const part = cycle.slice(start, start + Math.min(partSize, size - sent));
+        sent += part.length;
+
+        if (sent === size) {
+          stream.end(part);
+        } else if (!stream.write(part)) {
+          stream.once("drain", write);
+          return;
+        }
+      }
+    };
+
+    write();
+  },
+
+  // The server ends its side after the response. It records the size and
+  // the SHA-256 digest of the data of the client with the name `name`
+  // when the client ends its side: see `/tunnel/closed`.
+  "/tunnel/half"(stream, _fields, url) {
+    const record = tunnelEntry(url.searchParams.get("name"));
+    const hash = crypto.createHash("sha256");
+    let size = 0;
+    stream.on("data", (chunk) => {
+      hash.update(chunk);
+      size += chunk.length;
+    });
+
+    stream.on("end", () => {
+      record.end = { size, sha256: hash.digest("hex") };
+      for (const waiter of record.waiting.splice(0)) json(waiter, record.end);
+    });
+
+    stream.respond({ ":status": 200 });
+    stream.end();
+  },
+
+  // A response with the status `status` and a body: no tunnel. The server
+  // reads the data of the client, thus the stream stays open until the
+  // client closes it.
+  "/tunnel/refuse"(stream, _fields, url) {
+    stream.respond({ ":status": Number(url.searchParams.get("status")) });
+    stream.resume();
+    stream.end("no tunnel");
+  },
+
+  // A tunnel that stays open. The server records its end with the name
+  // `name`: see `/tunnel/closed`.
+  "/tunnel/open"(stream, _fields, url) {
+    const record = tunnelEntry(url.searchParams.get("name"));
+    const session = stream.session;
+
+    stream.on("close", () => {
+      record.end = { code: stream.rstCode, open: !session.closed && !session.destroyed };
+      for (const waiter of record.waiting.splice(0)) json(waiter, record.end);
+    });
+
+    stream.respond({ ":status": 200 });
+    stream.write("open");
+    stream.resume();
+  },
+
+  // The server sends back each byte of the client, as `/tunnel/echo`,
+  // and it closes the session for new streams: a GOAWAY frame with
+  // NO_ERROR.
+  "/tunnel/goaway"(stream) {
+    stream.respond({ ":status": 200 });
+    stream.pipe(stream);
+    stream.session.goaway();
+  },
+
+  // The server stops the stream after its response: a RST_STREAM frame
+  // with the error code `code`.
+  "/tunnel/reset"(stream, _fields, url) {
+    stream.respond({ ":status": 200 });
+    stream.write("reset", () => stream.close(Number(url.searchParams.get("code"))));
+  },
+};
+
+// The record of the tunnel of `/tunnel/open` or `/tunnel/half` with the
+// name `name`. The response waits until that record exists.
+routes["/tunnel/closed"] = (stream, _fields, url) => {
+  const record = tunnelEntry(url.searchParams.get("name"));
+
+  if (record.end === undefined) {
+    record.waiting.push(stream);
+  } else {
+    json(stream, record.end);
+  }
+};
+
+// The routes where the server or the client stops the stream on purpose.
+const stops = [
+  "/reset",
+  "/reset-in-body",
+  "/open",
+  "/tunnel/open",
+  "/tunnel/refuse",
+  "/tunnel/reset",
+];
+
+const settings = { maxConcurrentStreams };
+if (process.argv.includes("--connect")) settings.enableConnectProtocol = true;
+const h2 = http2.createServer({ settings });
 
 h2.on("stream", (stream, fields) => {
   const url = new URL(fields[":path"], "http://localhost");
-  const route = routes[url.pathname];
+  const connect = fields[":method"] === "CONNECT";
+  const route = connect ? tunnels[url.pathname] : routes[url.pathname];
 
   // A stream error that has no listener stops Node.js.
   stream.on("error", (error) => {

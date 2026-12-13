@@ -14,6 +14,11 @@ defmodule Web.Test.QuickJS.Server do
   #   * Two HTTP ports (`ports[http][0]` and `ports[http][1]`) that the
   #     system gives. The server has no HTTPS: the HTTPS ports close each
   #     connection, thus a fetch of an HTTPS URL gets a network error.
+  #   * The WebSocket ports of `pywebsocket3`: `ports[ws][0]`, and
+  #     `ports[wss][0]` with TLS. See `Web.Test.QuickJS.Server.WebSocket`.
+  #     The server has no HTTP/2 and no HTTP/3: the ports `h2` and
+  #     `websocket-h3-https` are the HTTPS port that closes each
+  #     connection.
   #   * A path that ends with `.py` goes to the handler of that file in
   #     Elixir: see `Web.Test.QuickJS.Handlers`. Each other path is a file
   #     of WPT at the pinned commit, from the cache of the tests
@@ -42,6 +47,7 @@ defmodule Web.Test.QuickJS.Server do
   alias Web.Test.QuickJS.Server.Request
   alias Web.Test.QuickJS.Server.Response
   alias Web.Test.QuickJS.Server.Substitution
+  alias Web.Test.QuickJS.Server.WebSocket
 
   defstruct [:host, :ports, :config, :stash, :busy, :acceptors, :read]
 
@@ -81,15 +87,21 @@ defmodule Web.Test.QuickJS.Server do
     {http, http_port} = listen(:http)
     {http2, http2_port} = listen(:http)
     {https, https_port} = listen(:closed)
+    {ws, ws_port} = listen(:ws)
+    {wss, wss_port} = listen(:wss)
 
     ports = %{
       "http" => [http_port, http2_port],
       "https" => [https_port, https_port],
-      "https-public" => [https_port]
+      "https-public" => [https_port],
+      "ws" => [ws_port],
+      "wss" => [wss_port],
+      "h2" => [https_port],
+      "websocket-h3-https" => [https_port]
     }
 
     server = %{server | ports: ports, config: config(ports)}
-    acceptors = for listener <- [http, http2, https], do: accept(listener, server)
+    acceptors = for listener <- [http, http2, https, ws, wss], do: accept(listener, server)
     %{server | acceptors: acceptors}
   end
 
@@ -145,9 +157,11 @@ defmodule Web.Test.QuickJS.Server do
     :ok
   end
 
+  @doc false
   # The request of the calling process waits while the server holds the
   # requests. The process gets `:release` only if `release/1` took its key.
-  defp await_release(%__MODULE__{stash: stash}) do
+  # The WebSocket ports call it before the opening handshake.
+  def await_release(%__MODULE__{stash: stash}) do
     key = {:held, self()}
     :ets.insert(stash, {key})
 
@@ -289,6 +303,12 @@ defmodule Web.Test.QuickJS.Server do
 
   # A port of HTTPS: the server has no TLS, thus it closes the connection.
   defp connection(:closed, socket, _server), do: :gen_tcp.close(socket)
+
+  defp connection(kind, socket, server) when kind in [:ws, :wss] do
+    pid = spawn_link(fn -> receive(do: (:go -> WebSocket.serve(kind, socket, server))) end)
+    :ok = :gen_tcp.controlling_process(socket, pid)
+    send(pid, :go)
+  end
 
   defp connection(:http, socket, server) do
     pid = spawn_link(fn -> receive(do: (:go -> serve(socket, server, ""))) end)

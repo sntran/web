@@ -37,6 +37,16 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   # `{ref, :events, events}`, and `{ref, :sent}` when a chunk of the body is
   # on the network. See `Web.Dispatcher.HTTP.Exchange`.
   #
+  # A tunnel of the extended CONNECT (RFC 8441) is a stream of the
+  # connection also: it counts for the limit of the streams of the server,
+  # and its data has the flow by credit. Its messages: `{:tunnel, pid, tag,
+  # {protocol, path, headers}}`, then `{:write, tag, binary}`, `{:finish,
+  # tag}`, `{:credit, tag, bytes}`, and `{:cancel, tag}`. The tag is an
+  # alias of the process of the tunnel: the answers go to it. See
+  # `Web.Dispatcher.HTTP.Tunnel` and `tla/Http2Tunnel.tla`. A tunnel
+  # decides only after the first SETTINGS frame of the server: it waits in
+  # the queue until then.
+  #
   # The times of Resource Timing: the events of each message of the socket
   # start with `{:received, time}`, the time of the message. The first
   # events of a request also have `{:sent, connection, time}`: the
@@ -135,6 +145,12 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
     {:noreply, state, 0}
   end
 
+  def handle_info({:tunnel, _pid, tag, _request}, %{failed: reason} = state)
+      when reason != nil do
+    send(tag, {tag, {:error, reason}})
+    {:noreply, state, 0}
+  end
+
   def handle_info(_message, %{failed: reason} = state) when reason != nil do
     {:noreply, state, 0}
   end
@@ -143,6 +159,7 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
     monitor = Process.monitor(pid)
 
     entry = %{
+      kind: :request,
       pid: pid,
       ref: ref,
       monitor: monitor,
@@ -165,7 +182,72 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
         queue: :queue.in(ref, state.queue)
     }
 
-    state |> start_queued() |> noreply()
+    state |> check() |> noreply()
+  end
+
+  def handle_info({:tunnel, pid, tag, request}, state) do
+    monitor = Process.monitor(pid)
+
+    entry = %{
+      kind: :tunnel,
+      pid: pid,
+      ref: tag,
+      monitor: monitor,
+      request: request,
+      request_ref: nil,
+      # The bytes of the current write that wait for a window, the writes
+      # after it, and the acknowledgement of the current write.
+      pending: "",
+      writes: :queue.new(),
+      ack?: false,
+      # The end of the side of the owner: `:waiting`, `:ready` after
+      # `{:finish, tag}`, and `:sent` after its END_STREAM flag.
+      body_end: :waiting,
+      # The server ended its side.
+      ended?: false
+    }
+
+    state = %{
+      state
+      | entries: Map.put(state.entries, tag, entry),
+        monitors: Map.put(state.monitors, monitor, tag),
+        queue: :queue.in(tag, state.queue)
+    }
+
+    state |> check() |> noreply()
+  end
+
+  # The writes of a tunnel wait in their sequence. A write after the end of
+  # the side of the owner is an error of the owner: the stream stops.
+  def handle_info({:write, tag, data}, state) do
+    case Map.fetch(state.entries, tag) do
+      {:ok, %{body_end: :waiting, ack?: true} = entry} ->
+        put_entry(state, %{entry | writes: :queue.in(data, entry.writes)}) |> noreply()
+
+      {:ok, %{body_end: :waiting} = entry} ->
+        entry = %{entry | pending: data, ack?: true}
+        state |> put_entry(entry) |> write(entry) |> check() |> noreply()
+
+      {:ok, entry} ->
+        fail(entry, Conn.error(:http2, :request_is_not_streaming))
+        state |> cancel(tag) |> check() |> noreply()
+
+      # The tunnel ended while the write was on its way.
+      :error ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:finish, tag}, state) do
+    case Map.fetch(state.entries, tag) do
+      {:ok, %{body_end: :waiting} = entry} ->
+        entry = %{entry | body_end: :ready}
+        state |> put_entry(entry) |> write(entry) |> check() |> noreply()
+
+      # A second end, or a tunnel that ended.
+      _other ->
+        {:noreply, state}
+    end
   end
 
   def handle_info({:body, ref, chunk}, state) do
@@ -251,8 +333,9 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   # errors, and the process stops.
   defp start_queued(state) do
     with {{:value, ref}, queue} <- :queue.out(state.queue),
-         true <- stream_allowed?(state) do
-      %{state | queue: queue} |> open_stream(Map.fetch!(state.entries, ref)) |> start_queued()
+         entry = Map.fetch!(state.entries, ref),
+         true <- startable?(state, entry) do
+      %{state | queue: queue} |> open_stream(entry) |> start_queued()
     else
       _no ->
         if HTTP2.open?(state.conn, :read),
@@ -261,11 +344,40 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
     end
   end
 
+  # A tunnel waits for the first SETTINGS frame of the server. With no
+  # extended CONNECT, it gets its error with no stream.
+  defp startable?(state, %{kind: :tunnel}) do
+    case HTTP2.extended_connect(state.conn) do
+      nil -> false
+      false -> HTTP2.open?(state.conn)
+      true -> stream_allowed?(state)
+    end
+  end
+
+  defp startable?(state, _request), do: stream_allowed?(state)
+
   # Before the settings of the server, the client does not know its limit:
   # the connection has one stream.
   defp stream_allowed?(%{conn: conn, ready?: ready?}) do
     limit = if ready?, do: HTTP2.get_server_setting(conn, :max_concurrent_streams), else: 1
     HTTP2.open?(conn) and HTTP2.open_request_count(conn) < limit
+  end
+
+  defp open_stream(state, %{kind: :tunnel} = entry) do
+    {protocol, path, headers} = entry.request
+
+    case HTTP2.tunnel(state.conn, protocol, path, headers) do
+      {:ok, conn, request_ref} ->
+        entry = %{entry | request_ref: request_ref}
+
+        %{state | conn: conn, refs: Map.put(state.refs, request_ref, entry.ref)}
+        |> put_entry(entry)
+        |> write(entry)
+
+      {:error, conn, reason} ->
+        fail(entry, tunnel_error(conn, reason))
+        %{state | conn: conn} |> remove(entry)
+    end
   end
 
   defp open_stream(state, entry) do
@@ -305,6 +417,14 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
     end
   end
 
+  # The errors of `open_stream/2` for a tunnel. The server did not permit
+  # the extended CONNECT: the owner can use HTTP/1.1.
+  defp tunnel_error(_conn, {:http2, :no_extended_connect}), do: :no_extended_connect
+
+  defp tunnel_error(conn, reason) do
+    if Conn.socket_error?(reason), do: HTTP2.unprocessed(conn), else: reason
+  end
+
   # A body from a stream can have its end before its stream opens.
   defp merge_end(:ready, :waiting), do: :ready
   defp merge_end(_entry_end, body_end), do: body_end
@@ -314,6 +434,7 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   # The bytes of a request body go in the window. The process of the
   # request gets `:sent` when its chunk is on the network.
   defp write(state, %{request_ref: nil}), do: state
+  defp write(state, %{kind: :tunnel} = entry), do: write_tunnel(state, entry)
 
   defp write(state, entry) do
     case Exchange.write_body(state.conn, entry.request_ref, entry.pending, entry.body_end) do
@@ -335,6 +456,49 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
         %{state | conn: conn} |> cancel(entry.ref)
     end
   end
+
+  # The writes of a tunnel go in their sequence, in the windows. The owner
+  # gets `:sent` for each write when its last byte is on the network. The
+  # END_STREAM flag of the owner goes after its last write: while writes
+  # wait, the end of the side of the owner waits also.
+  defp write_tunnel(state, entry) do
+    last? = :queue.is_empty(entry.writes)
+    body_end = if last?, do: entry.body_end, else: :waiting
+
+    case Exchange.write_body(state.conn, entry.request_ref, entry.pending, body_end) do
+      {:ok, conn, pending, body_end} ->
+        state = %{state | conn: conn}
+
+        entry = %{
+          entry
+          | pending: pending,
+            body_end: if(last?, do: body_end, else: entry.body_end)
+        }
+
+        if pending == "" and entry.ack? do
+          tell(entry, :sent)
+          next(state, entry)
+        else
+          written(state, entry)
+        end
+
+      {:error, conn, reason} ->
+        fail(entry, reason)
+        %{state | conn: conn} |> cancel(entry.ref)
+    end
+  end
+
+  defp next(state, entry) do
+    case :queue.out(entry.writes) do
+      {{:value, data}, writes} -> write_tunnel(state, %{entry | pending: data, writes: writes})
+      {:empty, _writes} -> written(state, %{entry | ack?: false})
+    end
+  end
+
+  # The END_STREAM flag of the owner closes a stream whose server ended
+  # its side.
+  defp written(state, %{body_end: :sent, ended?: true} = entry), do: remove(state, entry)
+  defp written(state, entry), do: put_entry(state, entry)
 
   # A window can be larger after a message of the server.
   defp write_all(state) do
@@ -360,16 +524,64 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
         ref = Map.get(state.refs, request_ref),
         ref != nil,
         reduce: state do
-      state ->
-        entry = Map.fetch!(state.entries, ref)
-        events = :lists.reverse(events)
-        send(entry.pid, {entry.ref, :events, timed(state, entry, [{:received, time} | events])})
-
-        if Enum.any?(events, &final?/1),
-          do: remove(state, entry),
-          else: put_entry(state, %{entry | sent?: true})
+      state -> deliver(state, Map.fetch!(state.entries, ref), :lists.reverse(events), time)
     end
   end
+
+  defp deliver(state, %{kind: :tunnel} = entry, events, _time),
+    do: tunnel_events(state, entry, events)
+
+  defp deliver(state, entry, events, time) do
+    send(entry.pid, {entry.ref, :events, timed(state, entry, [{:received, time} | events])})
+
+    if Enum.any?(events, &final?/1),
+      do: remove(state, entry),
+      else: put_entry(state, %{entry | sent?: true})
+  end
+
+  # The events of a tunnel. An interim response gives no message. A final
+  # status that is not 2xx ends the tunnel: the stream is closed, and no
+  # other message goes. A DATA frame with no data gives no message.
+  defp tunnel_events(state, entry, [{:status, status}, {:headers, _headers} | rest])
+       when status < 200,
+       do: tunnel_events(state, entry, rest)
+
+  defp tunnel_events(state, entry, [{:status, status}, {:headers, headers} | rest]) do
+    tell(entry, {:response, status, headers})
+    if status < 300, do: tunnel_events(state, entry, rest), else: remove(state, entry)
+  end
+
+  defp tunnel_events(state, entry, [{:data, ""} | rest]), do: tunnel_events(state, entry, rest)
+
+  defp tunnel_events(state, entry, [{:data, data} | rest]) do
+    tell(entry, {:data, data})
+    tunnel_events(state, entry, rest)
+  end
+
+  # The server ended its side. The stream is closed when the owner ended
+  # its side also.
+  defp tunnel_events(state, entry, [:done | rest]) do
+    tell(entry, :end)
+    entry = %{entry | ended?: true}
+
+    if entry.body_end == :sent,
+      do: remove(state, entry),
+      else: tunnel_events(state, entry, rest)
+  end
+
+  defp tunnel_events(state, entry, [{:error, reason} | _rest]) do
+    tell(entry, {:error, reason})
+    remove(state, entry)
+  end
+
+  defp tunnel_events(state, entry, []), do: put_entry(state, entry)
+
+  # A tunnel gets its messages through the alias of its tag: after a
+  # cancel, the alias is not active, and a message to it goes away.
+  defp tell(%{ref: tag}, message), do: send(tag, {tag, message})
+
+  defp fail(%{kind: :tunnel} = entry, reason), do: tell(entry, {:error, reason})
+  defp fail(entry, reason), do: send(entry.pid, {entry.ref, :events, [{:error, reason}]})
 
   defp timed(_state, %{sent?: true}, events), do: events
 
@@ -392,11 +604,10 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
         conn = state.conn |> HTTP2.cancel_request(entry.request_ref) |> elem(1)
         remove(%{state | conn: conn}, entry)
 
-      # The response ended while the cancel was on its way.
-      # coveralls-ignore-start
+      # The response or the tunnel ended while the cancel was on its way.
+      # The owner of a tunnel cancels also after the end of its tunnel.
       :error ->
         state
-        # coveralls-ignore-stop
     end
   end
 
@@ -413,8 +624,10 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   end
 
   # After each change: the queue gets the free streams. A connection that
-  # does not take new streams stops when no stream of it runs: the requests
-  # in the queue go again on a new connection.
+  # does not take new streams stops when no stream of it runs. The requests
+  # and the tunnels in its queue get their errors at once, and go again on
+  # a new connection: a tunnel has no time limit, thus they do not wait for
+  # the end of the streams that run.
   defp check(state) do
     cond do
       not HTTP2.open?(state.conn, :read) ->
@@ -425,21 +638,33 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
 
       true ->
         Registry.unregister(@registry, key(state.origin))
-
-        if Enum.all?(Map.values(state.entries), &(&1.request_ref == nil)),
-          do: fail_all(state, HTTP2.unprocessed(state.conn)),
-          else: state
+        state = fail_queued(state)
+        if state.entries == %{}, do: {:stop, :normal, state}, else: state
     end
   end
 
+  defp fail_queued(state) do
+    unprocessed = HTTP2.unprocessed(state.conn)
+
+    state.queue
+    |> :queue.to_list()
+    |> Enum.reduce(state, fn ref, state ->
+      entry = Map.fetch!(state.entries, ref)
+      fail(entry, unprocessed)
+      remove(state, entry)
+    end)
+  end
+
   # A request in the queue did not go to the server: it gets the error
-  # `:unprocessed` or `:refused`, and goes again on a new connection.
+  # `:unprocessed` or `:refused`, and goes again on a new connection. A
+  # tunnel gets the same errors: its owner decides if it opens a new
+  # tunnel.
   defp fail_all(state, reason) do
     unprocessed = HTTP2.unprocessed(state.conn)
 
     for {_ref, entry} <- state.entries do
       error = if entry.request_ref == nil, do: unprocessed, else: reason
-      send(entry.pid, {entry.ref, :events, [{:error, error}]})
+      fail(entry, error)
     end
 
     {:stop, :normal, state}

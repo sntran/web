@@ -28,6 +28,13 @@ defmodule Web.Test.QuickJS.Server do
   #     first: see `rewrite/1`.
   #   * The stash of `wptserve` (`stash_put/4` and `stash_take/3`) has the
   #     values of the handlers, with the keys of the tests.
+  #   * The HTTP ports are also a proxy for each host, as in `wptserve`: a
+  #     request in the absolute form (`GET http://host:port/path`) gets the
+  #     resource of its path, and `CONNECT host:port` gets the status 200.
+  #     The next requests of the connection then go to this server. The
+  #     server has no TLS: the requests in the tunnel are HTTP. The bridge
+  #     uses the server as the proxy of a file with `META: pac`: see
+  #     `Web.Test.QuickJS.PAC`.
   #
   # The server writes its responses as `wptserve` does: the status line
   # has the message of the handler, the server adds only `Server`, `Date`,
@@ -342,6 +349,9 @@ defmodule Web.Test.QuickJS.Server do
 
   defp respond(socket, server, head, rest) do
     case parse_head(head) do
+      {:ok, %Request{method: "CONNECT"}} ->
+        tunnel(socket, rest)
+
       {:ok, request} ->
         respond_body(socket, server, request, rest)
 
@@ -354,6 +364,16 @@ defmodule Web.Test.QuickJS.Server do
 
         :close
     end
+  end
+
+  # The proxy: `handle_connect` of `wptserve` writes the status 200 with the
+  # headers `Server` and `Date`, and keeps the connection. The host of the
+  # request has no effect: this server reads the next requests of the
+  # connection, as it does on a server of `wptserve` with no TLS after the
+  # `CONNECT`.
+  defp tunnel(socket, rest) do
+    _response = socket |> Response.new("CONNECT") |> Response.write_status_headers()
+    {:keep, rest}
   end
 
   defp respond_body(socket, server, request, rest) do
@@ -415,7 +435,7 @@ defmodule Web.Test.QuickJS.Server do
     with [method, target, protocol] <- String.split(line, " "),
          true <- protocol in ["HTTP/1.0", "HTTP/1.1"],
          {:ok, headers} <- parse_headers(lines) do
-      path = target |> String.split("?", parts: 2) |> hd()
+      path = path(target)
 
       {:ok,
        %Request{method: method, target: target, path: path, protocol: protocol, headers: headers}}
@@ -423,6 +443,11 @@ defmodule Web.Test.QuickJS.Server do
       _other -> :error
     end
   end
+
+  # The path of the target. A request to a proxy has its target in the
+  # absolute form, as in `GET http://host:port/path HTTP/1.1`.
+  defp path("http://" <> _rest = target), do: URI.parse(target).path || "/"
+  defp path(target), do: target |> String.split("?", parts: 2) |> hd()
 
   defp parse_headers(lines) do
     Enum.reduce_while(lines, {:ok, []}, fn line, {:ok, headers} ->
@@ -437,6 +462,9 @@ defmodule Web.Test.QuickJS.Server do
   end
 
   # The URL of the request, from the header `Host`, as `wptserve` makes it.
+  # A target in the absolute form is the URL.
+  defp url(%Request{target: "http://" <> _rest = target}, _server), do: target
+
   defp url(request, server) do
     {host, port} =
       case Request.header(request, "host") do

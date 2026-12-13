@@ -25,6 +25,12 @@ defmodule Web.Test.QuickJS.WPT do
   @microtask "runner: the library does the steps of a later microtask before the call returns"
   @creation_order "runner: the promises settle in the sequence of their creation"
   @new_error "runner: an error of the library is a new object each time"
+  # `EventSource.new/2` and `WebSocket.new/2` start the fetch at once, and
+  # the process of the object fires the events of a fetch that fails at
+  # once (a URL that is not HTTP(S), a bad port) before the call returns.
+  # The test adds its listener in the next statement, thus the listener
+  # does not get the event. In a browser, the events come in a later task.
+  @failed_at_once "library: the event of a fetch that fails at once comes before the next statement"
 
   # The groups of the tests whose result can change from run to run, for a
   # cause that the runner cannot remove. Such a test can pass or fail.
@@ -32,7 +38,6 @@ defmodule Web.Test.QuickJS.WPT do
   @slow_calls "runner: each call waits until the library is at rest, and the test allows 200 ms for some calls"
   @deferred_race "runner: a deferred call of the layer and the next statement of JavaScript race"
   @slow_marks "runner: each call waits until the library is at rest, and the test allows 20 ms between two calls"
-  @no_pac "runner: no proxy auto-config (PAC), thus the host of a blocked port does not resolve, and the error can come before the listener"
   @fast_send "runner: on a busy machine, the server of the run can send the messages of the test in less than the 2 seconds of the test"
   @slow_reconnect "runner: on a busy machine, a reconnection can take more than the 250 ms over the reconnection time that the test allows"
   @unstable [
@@ -40,12 +45,14 @@ defmodule Web.Test.QuickJS.WPT do
     @slow_calls,
     @deferred_race,
     @slow_marks,
-    @no_pac,
     @fast_send,
     @slow_reconnect
   ]
 
-  @doc "Runs the WPT file at `path`, and compares the results with the list."
+  @doc """
+  Runs the WPT file at `path`, and compares the results with the list.
+  Returns the run, for more checks.
+  """
   def check!(path) do
     run = path |> Bridge.run!() |> stable_names()
 
@@ -54,6 +61,8 @@ defmodule Web.Test.QuickJS.WPT do
     else
       compare!(path, run)
     end
+
+    run
   end
 
   # The name of a test can have a URL of the server of the run, whose port
@@ -236,11 +245,8 @@ defmodule Web.Test.QuickJS.WPT do
        no_cookies},
       {:path, "eventsource/eventsource-reconnect.window.js", no_cookies},
       {:path, "eventsource/request-credentials.window.js", no_cookies},
-      # The fetch of a URL that is not HTTP(S) fails at once. The library
-      # fires the event `error` before the test adds its listener. In a
-      # browser, the event comes in a later task.
-      {:path, "eventsource/eventsource-constructor-non-same-origin.window.js",
-       "library: the event of a fetch that fails at once comes before the next statement"},
+      # The fetch of a URL that is not HTTP(S) fails at once.
+      {:path, "eventsource/eventsource-constructor-non-same-origin.window.js", @failed_at_once},
       # The test starts in the event `load` of the window, and calls
       # `window.stop()`.
       {:path, "eventsource/eventsource-request-cancellation.window.js",
@@ -261,16 +267,10 @@ defmodule Web.Test.QuickJS.WPT do
       "runner: the server ends a connection with a TCP close, not a reset, thus the library sees a clean close"
 
     [
-      # `Create-blocked-port.any.js` needs the PAC file of its META line: it
-      # sends the hosts `bad-port-<port>.wpt` to the HTTPS port of WPT. The
-      # name does not resolve: the error comes from the DNS look-up, at a
-      # time that changes from run to run. The library fires the event
-      # `error` before the test adds its listener when the look-up fails
-      # first.
-      {:test, "websockets/Create-blocked-port.any.js", "Basic check",
-       "runner: no proxy auto-config (PAC), thus the host names of .wpt do not resolve"},
+      # The fetch of a URL with a bad port fails at once, before the proxy
+      # of `META: pac`.
       {:test, "websockets/Create-blocked-port.any.js", ~r/^WebSocket blocked port test /,
-       @no_pac},
+       @failed_at_once},
       # `ws.close()` in the state CONNECTING fires `error` and `close` in the
       # process of the socket at once. The bridge answers the call when the
       # library is at rest, thus the listeners run before `close()`
@@ -400,11 +400,12 @@ defmodule Web.Test.QuickJS.WPT do
       # body is unusable. The test expects the abort reason two times.
       {:test, "fetch/api/abort/general.any.js", "Call text() twice on aborted response",
        "standard: the Standard rejects a second read of an aborted body with TypeError"},
-      # `META: pac` gives the browser a proxy for each request. The library
-      # has no proxy option, thus the host of the test has no address.
+      # The proxy of `META: pac` gives the response. A library has no
+      # origin, thus each response is a "basic" response: a request in the
+      # mode "no-cors" to a different origin gets no "opaque" response.
       {:test, "fetch/api/request/request-bad-port.any.js",
        "Request on a port that is not bad should succeed through the proxy.",
-       "runner: no proxy for META: pac"},
+       "scope: a library has no document, thus no origin and no header Origin"},
       # `idlharness.js` tests each interface of the IDL of the File API. The
       # library has no `FileReader` and no `FileReaderSync`: the promises of
       # `Blob` replace them. The HTML Standard makes a `FileList` for an

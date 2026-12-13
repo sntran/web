@@ -30,6 +30,7 @@ defmodule Web.Test.QuickJS.Handlers do
       "eventsource/resources/" <> name -> event_source(name, request, response)
       "common/redirect.py" -> common_redirect(request, response)
       "xhr/resources/content-in-chunks.py" -> content_in_chunks(request, response)
+      "websockets/resources/accept-handshake.py" -> accept_handshake(request, response)
       _other -> :not_found
     end
   end
@@ -786,6 +787,25 @@ defmodule Web.Test.QuickJS.Handlers do
       end)
 
     response |> Response.write_raw("0\r\n\r\n") |> elem(1)
+  end
+
+  # websockets/resources/accept-handshake.py: the response 101 of the opening
+  # handshake, written raw. The connection stays open. A request with no
+  # `Sec-WebSocket-Key` gets the error 500: `compute_accept/1` raises for
+  # `nil`, as `compute_accept(None)` raises in Python.
+  defp accept_handshake(request, response) do
+    key = Request.header(request, "sec-websocket-key")
+
+    output = [
+      "HTTP/1.1 101 Switching Protocols\r\n",
+      "Upgrade: websocket\r\n",
+      "Connection: Upgrade\r\n",
+      "Sec-WebSocket-Accept: ",
+      Server.WebSocket.compute_accept(key),
+      "\r\n\r\n"
+    ]
+
+    response |> Response.write_raw(output) |> elem(1)
   end
 
   # ---------------------------------------------------------------------------

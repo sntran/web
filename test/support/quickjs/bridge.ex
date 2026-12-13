@@ -78,6 +78,7 @@ defmodule Web.Test.QuickJS.Bridge do
   alias Web.Performance.Mark, as: PerformanceMark
   alias Web.Platform.Test, as: WPT
   alias Web.Test.QuickJS
+  alias Web.Test.QuickJS.PAC
   alias Web.Test.QuickJS.Server
   alias Web.Test.QuickJS.Server.Substitution
 
@@ -311,6 +312,7 @@ defmodule Web.Test.QuickJS.Bridge do
     group = spawn_group_leader(Process.group_leader())
     scripts = meta_scripts(source, Path.dirname(path))
     server = server(path, source, scripts, group)
+    proxy = pac(source, Path.dirname(path), server)
     page = page(path, server) <> query
 
     start = %{
@@ -379,16 +381,18 @@ defmodule Web.Test.QuickJS.Bridge do
     send_line(start)
 
     try do
-      loop(%{
-        port: port,
-        line: "",
-        results: %{},
-        order: [],
-        log: [],
-        done: nil,
-        error: nil,
-        at: now()
-      })
+      PAC.use(proxy, fn ->
+        loop(%{
+          port: port,
+          line: "",
+          results: %{},
+          order: [],
+          log: [],
+          done: nil,
+          error: nil,
+          at: now()
+        })
+      end)
     after
       if server, do: Server.stop(server)
       stop_group(group)
@@ -577,12 +581,33 @@ defmodule Web.Test.QuickJS.Bridge do
   # WPT, or a path from the directory of the test. The server of WPT
   # rewrites some paths from the root (`Server.rewrite/1`).
   defp meta_scripts(source, dir) do
-    for [_line, script] <- Regex.scan(~r{^// META: script=(\S+)}m, source) do
-      if String.starts_with?(script, "/") do
-        script |> String.trim_leading("/") |> Server.rewrite()
-      else
-        dir |> Path.join(script) |> Path.expand("/") |> String.trim_leading("/")
-      end
+    for [_line, script] <- Regex.scan(~r{^// META: script=(\S+)}m, source),
+        do: meta_path(script, dir)
+  end
+
+  defp meta_path("/" <> path, _dir), do: Server.rewrite(path)
+
+  defp meta_path(path, dir),
+    do: dir |> Path.join(path) |> Path.expand("/") |> String.trim_leading("/")
+
+  # `// META: pac=...` names a proxy auto-config file, as `script` names a
+  # helper script. The proxy is for the time of the run, and only with the
+  # server of the run: see `Web.Test.QuickJS.PAC`.
+  defp pac(_source, _dir, nil), do: nil
+
+  defp pac(source, dir, server) do
+    case Regex.run(~r{^// META: pac=(\S+)}m, source) do
+      [_line, file] ->
+        text =
+          case script(meta_path(file, dir), server) do
+            %{source: text} -> text
+            path -> File.read!(path)
+          end
+
+        PAC.setting(text, server)
+
+      nil ->
+        nil
     end
   end
 
@@ -1363,7 +1388,7 @@ defmodule Web.Test.QuickJS.Bridge do
   # handle gives the process).
   defp adapt("EventSource", "constructor", _member, _self, [url | init]) do
     source = Web.EventSource.new(absolute(url), List.first(init) || [])
-    Process.group_leader(source.address, Process.group_leader())
+    join_run(source.address)
     {:ok, source}
   end
 
@@ -1372,13 +1397,13 @@ defmodule Web.Test.QuickJS.Bridge do
   # constructor has no process.
   defp adapt("WebSocket", "constructor", _member, _self, [url | protocols]) do
     socket = Web.WebSocket.new(absolute(url), List.first(protocols) || [])
-    Process.group_leader(socket.address, Process.group_leader())
+    join_run(socket.address)
     {:ok, socket}
   end
 
   defp adapt("WebSocketStream", "constructor", _member, _self, [url | options]) do
     stream = Web.WebSocketStream.new(absolute(url), List.first(options) || [])
-    if stream.address, do: Process.group_leader(stream.address, Process.group_leader())
+    if stream.address, do: join_run(stream.address)
     {:ok, stream}
   end
 
@@ -1427,6 +1452,17 @@ defmodule Web.Test.QuickJS.Bridge do
     do: {:ok, Web.PerformanceObserver.observe(self, Map.to_list(options))}
 
   defp adapt(_interface, _kind, _member, _self, _args), do: :default
+
+  @doc false
+  # Makes the process of a constructor a process of the run: it gets the
+  # group leader of the calling process. A process that stopped before the
+  # constructor returned (for example the socket of a URL with a bad port)
+  # has no group leader to change. Public for its test.
+  def join_run(pid) do
+    Process.group_leader(pid, Process.group_leader())
+  rescue
+    ArgumentError -> true
+  end
 
   # A relative URL of a test is relative to the page. The library has no
   # page: it takes an absolute URL. A URL that is not valid goes to the

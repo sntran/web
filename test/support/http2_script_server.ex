@@ -38,10 +38,13 @@ defmodule Web.Test.HTTP2ScriptServer do
 
   @doc """
   Starts the server. Returns its process and its port. The server stops
-  with the process that started it.
+  with the process that started it. `settings` are the parameters of the
+  first SETTINGS frame of the server. With `:later`, the server sends no
+  frame at the start: the test sends the SETTINGS frame and its
+  acknowledgement with `frames/2`.
   """
-  @spec start() :: {pid(), :inet.port_number()}
-  def start do
+  @spec start(keyword() | :later) :: {pid(), :inet.port_number()}
+  def start(settings \\ []) do
     owner = self()
     {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
     {:ok, port} = :inet.port(listener)
@@ -50,11 +53,15 @@ defmodule Web.Test.HTTP2ScriptServer do
       spawn_link(fn ->
         {:ok, socket} = :gen_tcp.accept(listener)
         {:ok, @preface} = :gen_tcp.recv(socket, byte_size(@preface))
-        :ok = :gen_tcp.send(socket, Frame.encode({:settings, []}))
-        # The client sent its SETTINGS frame after the preface. The
-        # acknowledgement stops its time limit: a test does not depend on
-        # the clock.
-        :ok = :gen_tcp.send(socket, Frame.encode(:settings_ack))
+
+        if settings != :later do
+          :ok = :gen_tcp.send(socket, Frame.encode({:settings, settings}))
+          # The client sent its SETTINGS frame after the preface. The
+          # acknowledgement stops its time limit: a test does not depend on
+          # the clock.
+          :ok = :gen_tcp.send(socket, Frame.encode(:settings_ack))
+        end
+
         :ok = :inet.setopts(socket, active: true)
         serve(socket, owner, "", HPACK.encoder())
       end)

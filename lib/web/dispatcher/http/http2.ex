@@ -74,6 +74,35 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   #     The client does not keep the closed streams, thus it does not
   #     know which side closed a stream.
   #
+  # ## The extended CONNECT (RFC 8441)
+  #
+  # `tunnel/4` opens a tunnel: a stream with the method CONNECT and the
+  # pseudo-header field `:protocol`, for example `websocket`. The client
+  # sends it only after the server sent SETTINGS_ENABLE_CONNECT_PROTOCOL
+  # with the value 1 (RFC 8441, section 3). `extended_connect/1` tells the
+  # value: `nil` before the first SETTINGS frame of the server. A server
+  # that sends the value 1, and later the value 0, makes a connection error
+  # of type PROTOCOL_ERROR.
+  #
+  # A tunnel stream has the phase `:connect` until its final response. A
+  # 2xx response opens the tunnel: the phase is `:tunnel`, and each DATA
+  # frame after it is data of the tunnel. The response has no length: the
+  # client ignores `content-length` in a 2xx response to CONNECT (RFC 9110,
+  # section 9.3.6). Each other final status closes the stream: the client
+  # resets a stream that the server did not end, and the stream gives the
+  # event `{:done, ref}` after its head.
+  #
+  # The END_STREAM flag of the server ends its side of the tunnel, as the
+  # FIN bit of TCP (RFC 9113, section 8.5). The event is `{:done, ref}`.
+  # When the side of the client is open, the stream is then
+  # `:half_closed_remote`: the client can send DATA, and `:eof` of
+  # `stream_request_body/3` closes the stream. A DATA frame or a HEADERS
+  # frame of the server after the END_STREAM flag is a stream error of type
+  # STREAM_CLOSED (section 5.1). A HEADERS frame after the response is a
+  # stream error of type PROTOCOL_ERROR (section 8.5). A RST_STREAM frame
+  # of the server is always an error of a tunnel, also with the code
+  # NO_ERROR (RFC 8441, section 5).
+  #
   # ## The priority (section 5.3.2, and RFC 9218)
   #
   # Section 5.3.2 deprecates the priority scheme of RFC 7540. The client
@@ -407,6 +436,15 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   def get_server_setting(%__MODULE__{settings: settings}, name), do: Map.fetch!(settings, name)
 
   @doc """
+  Tells if the server permits the extended CONNECT of RFC 8441: the value
+  of SETTINGS_ENABLE_CONNECT_PROTOCOL. The result is `nil` before the
+  first SETTINGS frame of the server: the client does not know it yet.
+  """
+  @spec extended_connect(t()) :: boolean() | nil
+  def extended_connect(%__MODULE__{state: :handshaking}), do: nil
+  def extended_connect(%__MODULE__{settings: settings}), do: settings.enable_connect_protocol
+
+  @doc """
   The bytes of a request body that the window of the connection, or of a
   request, permits now. A request that ended has no window. The window of
   a request can be negative (section 6.9.2): the result is then 0.
@@ -514,6 +552,93 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
     else
       {:error, reason} -> {:error, conn, error(reason)}
     end
+  end
+
+  @doc """
+  Opens a tunnel with the extended CONNECT of RFC 8441: `protocol` is the
+  pseudo-header field `:protocol`, for example `"websocket"`, and `target`
+  is the path and the query. The stream has no END_STREAM flag: the data of
+  the tunnel goes with `stream_request_body/3`, after a 2xx response. See
+  "The extended CONNECT" above. The error `{:http2, :no_extended_connect}`
+  tells that the server did not send SETTINGS_ENABLE_CONNECT_PROTOCOL with
+  the value 1: the client sent nothing.
+  """
+  @spec tunnel(t(), String.t(), String.t(), [{String.t(), String.t()}]) ::
+          {:ok, t(), reference()} | {:error, t(), term()}
+  def tunnel(%__MODULE__{state: :closed} = conn, _protocol, _target, _headers),
+    do: {:error, conn, error(:closed)}
+
+  def tunnel(%__MODULE__{state: state, next_id: next_id} = conn, _protocol, _target, _headers)
+      when is_tuple(state) or next_id > @max_stream,
+      do: {:error, conn, error(:closed_for_writing)}
+
+  # RFC 8441, section 3: before the SETTINGS frame of the server, the value
+  # is the default, 0.
+  def tunnel(%__MODULE__{settings: %{enable_connect_protocol: false}} = conn, _p, _target, _h),
+    do: {:error, conn, error(:no_extended_connect)}
+
+  def tunnel(%__MODULE__{} = conn, protocol, target, headers) do
+    settings = conn.settings
+
+    with :ok <- check_protocol(protocol),
+         :ok <- check_target(target),
+         :ok <- check_streams(conn, settings.max_concurrent_streams),
+         {:ok, authority, fields} <- fields(headers, HTTP1.pattern(), nil, []),
+         fields = tunnel_fields(conn, protocol, target, authority, fields),
+         :ok <- check_list_size(fields, settings.max_header_list_size) do
+      id = conn.next_id
+      {block, encoder} = HPACK.encode(fields, conn.encoder)
+
+      case Transport.send(conn.socket, header_frames(id, block, false, settings.max_frame_size)) do
+        :ok ->
+          ref = make_ref()
+
+          stream = %{
+            ref: ref,
+            state: :open,
+            send_window: settings.initial_window_size,
+            receive_window: @stream_window,
+            head?: false,
+            phase: :connect,
+            length: nil,
+            received: 0
+          }
+
+          {:ok,
+           %{
+             conn
+             | encoder: encoder,
+               next_id: id + 2,
+               streams: Map.put(conn.streams, id, stream),
+               refs: Map.put(conn.refs, ref, id)
+           }, ref}
+
+        {:error, reason} ->
+          {:error, shut(conn), reason}
+      end
+    else
+      {:error, reason} -> {:error, conn, error(reason)}
+    end
+  end
+
+  # The value of `:protocol` is an upgrade token (RFC 8441, section 4): a
+  # token of RFC 9110.
+  defp check_protocol(protocol) do
+    if Ascii.token?(protocol), do: :ok, else: {:error, {:invalid_protocol, protocol}}
+  end
+
+  # RFC 8441, sections 4 and 5: `:scheme`, `:path`, and `:authority` give
+  # the target URI. The fields `connection` and `upgrade` do not go: see
+  # `fields/4`.
+  defp tunnel_fields(conn, protocol, target, authority, fields) do
+    [
+      {":method", "CONNECT"},
+      {":protocol", protocol},
+      {":scheme", conn.scheme},
+      {":authority", authority || conn.authority},
+      {":path", target}
+      | put_new(fields, "user-agent", &HTTP.user_agent/0)
+    ]
   end
 
   # The field `content-length` of a body of a known length that goes in
@@ -662,6 +787,8 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   @doc """
   Sends a piece of the request body from a stream, or its end (`:eof`). A
   piece that is larger than a window is an error: see `get_window_size/2`.
+  The data of a tunnel goes the same way, also after the end of the side
+  of the server.
   """
   @spec stream_request_body(t(), reference(), iodata() | :eof) ::
           {:ok, t()} | {:error, t(), term()}
@@ -670,11 +797,23 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
 
   def stream_request_body(%__MODULE__{} = conn, ref, data) do
     with %{^ref => id} <- conn.refs,
-         %{state: :open} = stream <- Map.fetch!(conn.streams, id) do
+         %{state: state} = stream when state != :half_closed_local <-
+           Map.fetch!(conn.streams, id) do
       send_body(conn, id, stream, data)
     else
       %{state: :half_closed_local} -> {:error, conn, error(:request_is_not_streaming)}
       _refs -> {:error, conn, error(:unknown_request_to_stream)}
+    end
+  end
+
+  # The end of the side of the client closes a tunnel whose server ended
+  # its side.
+  defp send_body(conn, id, %{state: :half_closed_remote} = stream, :eof) do
+    conn = remove(conn, id, stream.ref)
+
+    case Transport.send(conn.socket, Frame.encode({:data, id, "", true, nil})) do
+      :ok -> {:ok, conn}
+      {:error, reason} -> {:error, shut(conn), reason}
     end
   end
 
@@ -739,18 +878,19 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   Gives a part of the window of a request back to the server: a reader
   took `bytes` of the body of its response. The stream gets a
   WINDOW_UPDATE frame at once. This is for a connection with the option
-  `flow: :credit`. A request that ended has no effect.
+  `flow: :credit`. A request that ended has no effect, and a tunnel whose
+  server ended its side has no effect: the server sends no more data.
   """
   @spec credit(t(), reference() | nil, pos_integer()) :: {:ok, t()} | {:error, t(), term()}
   def credit(%__MODULE__{} = conn, ref, bytes) when is_integer(bytes) and bytes > 0 do
-    case conn.refs do
-      %{^ref => id} ->
-        stream = Map.fetch!(conn.streams, id)
-        stream = %{stream | receive_window: stream.receive_window + bytes}
-        send_data(conn, Frame.encode({:window_update, id, bytes}), id, stream)
-
-      _ended ->
-        {:ok, conn}
+    with %{^ref => id} <- conn.refs,
+         %{state: state} = stream when state != :half_closed_remote <-
+           Map.fetch!(conn.streams, id) do
+      stream = %{stream | receive_window: stream.receive_window + bytes}
+      send_data(conn, Frame.encode({:window_update, id, bytes}), id, stream)
+    else
+      # A request that ended, and a tunnel whose server ended its side.
+      _ended -> {:ok, conn}
     end
   end
 
@@ -1167,6 +1307,17 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
     connection_error(conn, :protocol_error, "the server sent SETTINGS_ENABLE_PUSH of 1", events)
   end
 
+  # RFC 8441, section 3: a server must not send the value 0 after the
+  # value 1. The codec refuses each other value than 0 and 1.
+  defp setting(
+         {:enable_connect_protocol, false},
+         %{settings: %{enable_connect_protocol: true}} = conn,
+         events
+       ) do
+    text = "the server sent SETTINGS_ENABLE_CONNECT_PROTOCOL of 0 after the value 1"
+    connection_error(conn, :protocol_error, text, events)
+  end
+
   # Section 6.9.2: the change goes to the window of each stream.
   defp setting({:initial_window_size, size} = setting, conn, events) do
     change = size - conn.settings.initial_window_size
@@ -1220,6 +1371,12 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
     end
   end
 
+  # Section 5.1: the server ended its side of the tunnel.
+  defp data(conn, id, %{state: :half_closed_remote} = stream, _data, _size, _end?, events) do
+    text = "a DATA frame came after the end of the stream"
+    stream_error(conn, id, stream, :stream_closed, {:stream_closed, text}, events)
+  end
+
   defp data(conn, id, stream, data, size, end_stream?, events) do
     window = stream.receive_window - size
     received = stream.received + byte_size(data)
@@ -1231,7 +1388,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
         stream_error(conn, id, stream, :flow_control_error, {:flow_control_error, text}, events)
 
       # Section 8.1: a response starts with a HEADERS frame.
-      stream.phase == :head ->
+      stream.phase in [:head, :connect] ->
         text = "a DATA frame came before the header section of the response"
         stream_error(conn, id, stream, :protocol_error, {:protocol_error, text}, events)
 
@@ -1269,6 +1426,13 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
 
   defp give_back(conn, id, bytes),
     do: %{conn | out: [Frame.encode({:window_update, id, bytes}) | conn.out]}
+
+  # RFC 9113, section 8.5: the END_STREAM flag of the server ends its side
+  # of a tunnel. The side of the client stays open.
+  defp end_stream(conn, id, %{phase: :tunnel, state: :open} = stream, events) do
+    stream = %{stream | state: :half_closed_remote}
+    {%{conn | streams: Map.put(conn.streams, id, stream)}, [{:done, stream.ref} | events]}
+  end
 
   # The server ended the stream. Section 8.1.1: the body has the size of
   # its `content-length`. When the request body did not end, the client
@@ -1316,6 +1480,50 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   defp response(conn, id, stream, {:too_large, size}, _end_stream?, events) do
     reason = {:max_header_list_size_exceeded, size, @max_header_list_size}
     stream_error(conn, id, stream, :protocol_error, reason, events)
+  end
+
+  # Section 5.1: the server ended its side of the tunnel. Section 8.5: after
+  # its response, a tunnel has only DATA frames of the server.
+  defp response(conn, id, %{phase: :tunnel} = stream, _fields, _end_stream?, events) do
+    {code, text} =
+      if stream.state == :half_closed_remote,
+        do: {:stream_closed, "a HEADERS frame came after the end of the stream"},
+        else: {:protocol_error, "a HEADERS frame came after the response of a tunnel"}
+
+    stream_error(conn, id, stream, code, {code, text}, events)
+  end
+
+  # RFC 8441, section 5: a 2xx response opens the tunnel. A different final
+  # status closes the stream: the client does not read its body.
+  defp response(conn, id, %{phase: :connect} = stream, fields, end_stream?, events) do
+    with {:ok, status} <- check_fields(fields, :head),
+         {:ok, nil} <- head(stream, status, tl(fields), end_stream?) do
+      ref = stream.ref
+      conn = accepted(conn)
+      events = [{:headers, ref, join_cookies(tl(fields))}, {:status, ref, status} | events]
+
+      cond do
+        status < 200 ->
+          {conn, events}
+
+        status < 300 and end_stream? ->
+          end_stream(conn, id, %{stream | phase: :tunnel}, events)
+
+        status < 300 ->
+          {%{conn | streams: Map.put(conn.streams, id, %{stream | phase: :tunnel})}, events}
+
+        end_stream? ->
+          end_stream(conn, id, stream, events)
+
+        true ->
+          conn = remove(conn, id, ref)
+
+          {%{conn | out: [Frame.encode({:rst_stream, id, :cancel}) | conn.out]},
+           [{:done, ref} | events]}
+      end
+    else
+      {:error, reason} -> stream_error(conn, id, stream, :protocol_error, reason, events)
+    end
   end
 
   # Section 8.1: the trailer section ends the stream. It gives no event:
@@ -1431,6 +1639,11 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
     do: {:error, {:protocol_error, "an interim response has END_STREAM"}}
 
   defp head(_stream, status, _fields, false) when status < 200, do: {:ok, nil}
+
+  # RFC 9110, section 9.3.6: the client ignores `content-length` in a 2xx
+  # response to CONNECT. The client does not read the body of a different
+  # status.
+  defp head(%{phase: :connect}, _status, _fields, _end_stream?), do: {:ok, nil}
   defp head(%{head?: true}, _status, _fields, _end_stream?), do: {:ok, 0}
   defp head(_stream, status, _fields, _end_stream?) when status in [204, 304], do: {:ok, 0}
 

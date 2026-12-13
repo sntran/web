@@ -38,6 +38,15 @@ defmodule Web.WebSocket do
   `Connection`, `Sec-WebSocket-Accept`, the extensions, and the
   subprotocol. With subprotocols, the server must select one of them.
 
+  The opening handshake is a fetch. Thus a URL with a bad port of the
+  Fetch Standard fails the connection with no connect, as for
+  `Web.fetch/2`: `new/2` does not raise. For a URL with a user or a
+  password, the first request has no `Authorization`. A response with the
+  status 401 then gives one new request with `Authorization: Basic` and
+  the user and the password of the URL (the "authentication fetch" of the
+  Fetch Standard), on a new connection or on a new tunnel of HTTP/2. A
+  second 401 fails the connection.
+
   The socket offers the extension `permessage-deflate` (RFC 7692), as the
   browsers do, and accepts each parameter of the RFC in the response.
   `extensions/1` then gives the extension and its parameters.
@@ -107,7 +116,8 @@ defmodule Web.WebSocket do
     * `config :web, connect_timeout: ms` - the time to connect: the look-up
       of the name, the connect, the proxy, and the TLS handshake;
     * `config :web, receive_timeout: ms` - the time for the response of the
-      opening handshake. An open connection has no time limit;
+      opening handshake, also with the request of an authentication
+      fetch. An open connection has no time limit;
     * `config :web, tls_options: [...]` - the options of `:ssl` for a
       `wss:` connection: see `Web.Socket`;
     * `config :web, proxy: ...` - the HTTP proxy, as for `Web.fetch/2`. A

@@ -288,9 +288,6 @@ defmodule Web.Test.QuickJS.WPT do
       # no secure context and blocks no mixed content.
       {:path, "websockets/mixed-content.https.any.js",
        "scope: a server runtime has no secure context, thus no check of mixed content"},
-      {:test, "websockets/basic-auth.any.js",
-       "HTTP basic authentication should work with WebSockets",
-       "library: the opening handshake does not send the credentials of the URL"},
       # The close algorithm of the writable side of the pull request
       # whatwg/websockets#48 starts the closing handshake and returns:
       # `close()` of the writer does not wait for the end of the handshake.

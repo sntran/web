@@ -30,6 +30,11 @@ defmodule Web.TestWebSocketServer do
   alias Web.Internal.WebSocket.Frame
   alias Web.Internal.WebSocket.Handshake
 
+  # Bad ports of the Fetch Standard that a test can listen on: the ports
+  # from 1024.
+  @bad_ports [6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10_080] ++
+               [1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061]
+
   @doc """
   Starts a scripted server on 127.0.0.1, linked to the caller. The option
   `:tls` gives the `:ssl` options of a TLS server.
@@ -193,6 +198,23 @@ defmodule Web.TestWebSocketServer do
   # ---------------------------------------------------------------------------
   # The functions of a test
   # ---------------------------------------------------------------------------
+
+  @doc """
+  A listener on 127.0.0.1, on a free port of the bad ports of the Fetch
+  Standard, and its port. The listener does not accept: a test sees a
+  connect with `:gen_tcp.accept(listener, 0)`.
+  """
+  @spec bad_port_listener() :: {:gen_tcp.socket(), :inet.port_number()}
+  def bad_port_listener do
+    Enum.find_value(@bad_ports, fn port ->
+      options = [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}]
+
+      case :gen_tcp.listen(port, options) do
+        {:ok, listener} -> {listener, port}
+        {:error, _in_use} -> nil
+      end
+    end)
+  end
 
   @doc "Sends bytes to the client."
   @spec send_bytes(%{pid: pid()}, iodata()) :: :ok

@@ -26,7 +26,8 @@ defmodule Web.TestProxy do
   #     200 answer. `:none` gives no answer, and `:close` closes the
   #     connection with no answer;
   #   * `:greeting` - `true`: the proxy waits for the first bytes of the
-  #     host, and sends them with the answer to `CONNECT` in one write.
+  #     host, and sends them with the answer to `CONNECT` in one write;
+  #   * `:port` - the port of the proxy. The default is a free port.
   #
   # After an answer that ends its work, the proxy sends the end of its data
   # and reads the connection until the client closes it. Thus the close
@@ -49,7 +50,7 @@ defmodule Web.TestProxy do
   @impl true
   def init(options) do
     listen = [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}, backlog: 128]
-    {:ok, listener} = :gen_tcp.listen(0, listen)
+    {:ok, listener} = :gen_tcp.listen(Keyword.get(options, :port, 0), listen)
     {:ok, port} = :inet.port(listener)
     server = self()
     acceptor = spawn_link(fn -> accept(listener, server, options) end)

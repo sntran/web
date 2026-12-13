@@ -2,8 +2,9 @@ defmodule Web.WebSocketTunnelTest do
   # A WebSocket on a tunnel of the extended CONNECT (RFC 8441): the setting
   # `:http_protocols` selects the transport, a server with no extended
   # CONNECT gets HTTP/1.1, and a tunnel that the server did not process
-  # gets one new attempt. See `Web.Internal.WebSocket.Connection` and
-  # `tla/WebSocketTunnel.tla`.
+  # gets one new attempt. A 401 for a URL with credentials gives one new
+  # tunnel with `Authorization`, and a bad port gives no tunnel. See
+  # `Web.Internal.WebSocket.Connection` and `tla/WebSocketTunnel.tla`.
   #
   # The server is the test: see `Web.Test.HTTP2ScriptServer`. The test
   # gets each frame of the client, and sends each frame of the server. The
@@ -197,6 +198,21 @@ defmodule Web.WebSocketTunnelTest do
       {:ok, more} = :gen_tcp.recv(socket, 0, 5_000)
       read_head(socket, bytes <> more)
     end
+  end
+
+  # The URL of the context, with credentials.
+  defp credentials_url(context, userinfo \\ "foo:bar"),
+    do: "ws://#{userinfo}@localhost:#{context.port}/chat"
+
+  @authorization {"authorization", "Basic Zm9vOmJhcg=="}
+
+  # The fields of the first tunnel have no `Authorization`. The server
+  # answers 401, and the client resets the stream.
+  defp unauthorized(context, id) do
+    fields = connect_fields(id)
+    refute List.keymember?(fields, "authorization", 0)
+    Server.head(context.server, id, [{":status", "401"}, {"www-authenticate", "Basic"}])
+    assert_receive {:frame, {:rst_stream, ^id, :cancel}}, 5_000
   end
 
   # A WebSocket of another process, the holder, which stops at the message
@@ -455,6 +471,137 @@ defmodule Web.WebSocketTunnelTest do
       Server.frames(context.server, [{:goaway, 0, :no_error, ""}])
 
       {conn, head} = http1_request()
+      :ok = :gen_tcp.send(conn, WebSocketServer.response(head))
+      assert_receive {:event, "open", _open}, 5_000
+    end
+  end
+
+  describe "a bad port" do
+    test "fails the connection with no tunnel and no connect" do
+      {listener, port} = WebSocketServer.bad_port_listener()
+      socket = WebSocket.new("ws://127.0.0.1:#{port}/chat") |> listen()
+      ref = Process.monitor(socket.address)
+
+      # The failure comes at once: the events can come before `listen/1`
+      # adds the listeners.
+      if WebSocket.ready_state(socket) == WebSocket.connecting(), do: assert_failed()
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}, 5_000
+      assert WebSocket.ready_state(socket) == WebSocket.closed()
+      assert Multiplex.lookup({:http, "127.0.0.1", port}) == nil
+      assert :gen_tcp.accept(listener, 0) == {:error, :timeout}
+    end
+
+    test "the connector gives the error :bad_port, also for [:http1, :http2]" do
+      for protocols <- [[:http2], [:http1, :http2], [:http1]] do
+        set_env(:http_protocols, protocols)
+        conn = Connection.start(Handshake.url!("wss://localhost:10080/"), [])
+        assert %{ref: ref, socket: nil} = conn
+        assert_receive {^ref, {:error, :bad_port}}, 5_000
+        :ok = Connection.close(conn)
+      end
+    end
+  end
+
+  describe "the credentials of the URL" do
+    test "a 401 gives one new tunnel with Authorization" do
+      context = start()
+      socket = WebSocket.new(credentials_url(context)) |> listen()
+      unauthorized(context, 1)
+
+      fields = connect_fields(3)
+      assert {":authority", "localhost:#{context.port}"} in fields
+      assert List.last(fields) == @authorization
+      Server.head(context.server, 3, [{":status", "200"}])
+      assert_receive {:event, "open", _open}, 5_000
+      WebSocket.send(socket, "up")
+      assert client_frame(3) == {0x1, "up"}
+    end
+
+    test "the user and the password are percent-decoded" do
+      context = start()
+      _socket = WebSocket.new(credentials_url(context, "us%40er:p%3Ass")) |> listen()
+      unauthorized(context, 1)
+      fields = connect_fields(3)
+      assert {"authorization", "Basic " <> Base.encode64("us@er:p:ss")} in fields
+    end
+
+    test "a second 401 fails the connection, with no third tunnel" do
+      context = start()
+      _socket = WebSocket.new(credentials_url(context)) |> listen()
+      unauthorized(context, 1)
+      assert @authorization in connect_fields(3)
+      Server.head(context.server, 3, [{":status", "401"}])
+      assert_failed()
+      assert_receive {:frame, {:rst_stream, 3, :cancel}}, 5_000
+      Server.settle(context.server, context.port, [])
+      refute_received {:frame, {:headers, _id, _block, _end_stream?, _end?, _p, _pad}}
+      assert_no_tunnel(context)
+    end
+
+    test "a 401 for a URL with no credentials fails the connection, with no new tunnel" do
+      context = start()
+      _socket = WebSocket.new(context.url) |> listen()
+      unauthorized(context, 1)
+      assert_failed()
+      Server.settle(context.server, context.port, [])
+      refute_received {:frame, {:headers, _id, _block, _end_stream?, _end?, _p, _pad}}
+    end
+
+    test "the new tunnel keeps the timer and the number of attempts" do
+      context = start()
+      conn = Connection.start(Handshake.url!(credentials_url(context)), [])
+      _fields = connect_fields(1)
+      timer = conn.timer
+      assert is_reference(timer)
+      tag = conn.tunnel.tag
+      Server.head(context.server, 1, [{":status", "401"}])
+      assert_receive {^tag, {:response, 401, _headers} = message}, 5_000
+
+      assert {:unknown, conn} = Connection.event(conn, {tag, message})
+      assert conn.timer == timer
+      assert conn.attempts == 1
+      assert conn.authentication
+      assert @authorization in connect_fields(3)
+      :ok = Connection.close(conn)
+      assert_receive {:frame, {:rst_stream, 3, :cancel}}, 5_000
+    end
+
+    test "a refused stream after the 401 keeps Authorization in the new attempt" do
+      context = start()
+      _socket = WebSocket.new(credentials_url(context)) |> listen()
+      unauthorized(context, 1)
+      assert @authorization in connect_fields(3)
+      Server.frames(context.server, [{:rst_stream, 3, :refused_stream}])
+      assert @authorization in connect_fields(5)
+      Server.head(context.server, 5, [{":status", "200"}])
+      assert_receive {:event, "open", _open}, 5_000
+    end
+
+    test "a 401 after a refused stream gives the authentication fetch" do
+      context = start()
+      _socket = WebSocket.new(credentials_url(context)) |> listen()
+      _fields = connect_fields(1)
+      Server.frames(context.server, [{:rst_stream, 1, :refused_stream}])
+      unauthorized(context, 3)
+      assert @authorization in connect_fields(5)
+      Server.head(context.server, 5, [{":status", "200"}])
+      assert_receive {:event, "open", _open}, 5_000
+    end
+
+    test "[:http1, :http2]: HTTP/1.1 after the 401 has Authorization" do
+      use_protocols([:http1, :http2])
+      context = start(@connect, connections: 2)
+      _mux = mux(context)
+      Server.ping(context.server)
+      _socket = WebSocket.new(credentials_url(context)) |> listen()
+      _fields = connect_fields(1)
+
+      # The connection goes away before the 401: the new request uses
+      # HTTP/1.1.
+      Server.frames(context.server, [{:goaway, 1, :no_error, ""}])
+      Server.head(context.server, 1, [{":status", "401"}])
+      {conn, head} = http1_request()
+      assert WebSocketServer.header(head, "authorization") == "Basic Zm9vOmJhcg=="
       :ok = :gen_tcp.send(conn, WebSocketServer.response(head))
       assert_receive {:event, "open", _open}, 5_000
     end

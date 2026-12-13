@@ -47,6 +47,30 @@ defmodule Web.Internal.WebSocket.Connection do
   # refusal fails the connection: the library does not open tunnels with
   # no limit (see `Web.Dispatcher.HTTP.Tunnel`).
   #
+  # ## The bad ports
+  #
+  # The opening handshake is a fetch (the WebSockets Standard, "establish
+  # a WebSocket connection"): a URL with a bad port of the Fetch Standard
+  # (`Web.Dispatcher.HTTP.bad_port?/1`) fails the connection with the
+  # error `:bad_port`, with no connect. The check is for the port of the
+  # URL, also through a proxy. The connector gives the error, thus the
+  # engine gets it as a message, as each other error of the handshake.
+  #
+  # ## The credentials of the URL
+  #
+  # The request of the Standard has the flag "use-URL-credentials". Thus
+  # the steps "HTTP-network-or-cache fetch" of the Fetch Standard apply:
+  # the first request has no `Authorization`. A response with the status
+  # 401, for a URL with a user or a password, gives one new request with
+  # `Authorization: Basic` and the user and the password of the URL (the
+  # "authentication fetch", see `Web.Socket.Proxy.credentials/1`). A
+  # second 401 fails the connection. On HTTP/1.1, the new request goes on
+  # a new connection: a server can close the connection after a 401. On
+  # HTTP/2, it goes on a new tunnel, with the same choice of the
+  # transport. The new attempt of a tunnel that the server did not
+  # process, and the HTTP/1.1 of a server with no extended CONNECT, keep
+  # the field. No error and no log has the password.
+  #
   # ## The tunnel
   #
   # The engine is the owner of the tunnel: it gets the messages of the
@@ -86,10 +110,13 @@ defmodule Web.Internal.WebSocket.Connection do
   # The connect, the proxy, and the TLS handshake have the time of the
   # setting `connect_timeout` (see `Web.Socket.Proxy.connect/4`). The
   # response has the time of the setting `receive_timeout` from the send
-  # of the request. For a tunnel, the engine has the timer of the
-  # response: it starts at the start of the tunnel, and the new attempt
-  # keeps it. An open connection has no time limit.
+  # of the request. The request of an authentication fetch has the rest
+  # of the same time: its connect has the time of `connect_timeout`. For a
+  # tunnel, the engine has the timer of the response: it starts at the
+  # start of the tunnel, and each new attempt and the authentication fetch
+  # keep it. An open connection has no time limit.
 
+  alias Web.Dispatcher.HTTP
   alias Web.Dispatcher.HTTP.HTTP1.Response
   alias Web.Dispatcher.HTTP.Multiplex
   alias Web.Dispatcher.HTTP.Tunnel
@@ -104,9 +131,10 @@ defmodule Web.Internal.WebSocket.Connection do
 
   @typedoc """
   A tunnel: the handle, the handle again after the open (`socket`), the
-  URL and the subprotocols for a new attempt, the number of attempts, the
-  bytes that the engine took since the last credit, the done steps of the
-  writes, and the timer of the response.
+  URL and the subprotocols for a new attempt, the number of attempts,
+  `true` for the request of an authentication fetch, the bytes that the
+  engine took since the last credit, the done steps of the writes, and
+  the timer of the response.
   """
   @type tunnel :: %{
           tunnel: Tunnel.t(),
@@ -114,6 +142,7 @@ defmodule Web.Internal.WebSocket.Connection do
           url: Web.URL.t(),
           protocols: [String.t()],
           attempts: 1 | 2,
+          authentication: boolean(),
           taken: non_neg_integer(),
           sent: :queue.queue(done()),
           timer: reference() | nil
@@ -154,31 +183,35 @@ defmodule Web.Internal.WebSocket.Connection do
   @spec start(Web.URL.t(), [String.t()]) :: t()
   def start(url, protocols) do
     case transport(url) do
-      {:tunnel, connection} -> open_tunnel(url, protocols, connection, 1, timer())
-      :http1 -> start_http1(url, protocols)
+      {:tunnel, connection} -> open_tunnel(url, protocols, connection, 1, false, timer())
+      :http1 -> start_http1(url, protocols, false)
     end
   end
 
-  defp start_http1(url, protocols) do
+  defp start_http1(url, protocols, authentication) do
     engine = self()
     ref = make_ref()
-    pid = spawn_link(fn -> connect(engine, ref, url, protocols) end)
+    pid = spawn_link(fn -> connect(engine, ref, url, protocols, authentication) end)
     %{pid: pid, ref: ref, socket: nil}
   end
 
-  # The choice of the transport: see above.
+  # The choice of the transport: see above. The connector gives the error
+  # of a bad port.
   defp transport(url) do
     origin = Handshake.target(url)
+    bad_port? = HTTP.bad_port?(url)
 
     case Web.Application.http_protocols() do
+      _protocols when bad_port? -> :http1
       [:http2] -> {:tunnel, origin}
       [:http1, :http2] -> if pid = Multiplex.lookup(origin), do: {:tunnel, pid}, else: :http1
       [:http1] -> :http1
     end
   end
 
-  defp open_tunnel(url, protocols, connection, attempts, timer) do
-    tunnel = Tunnel.open(connection, Handshake.path(url), "websocket", headers(protocols))
+  defp open_tunnel(url, protocols, connection, attempts, authentication, timer) do
+    headers = Handshake.tunnel_headers(protocols, credentials(url, authentication))
+    tunnel = Tunnel.open(connection, Handshake.path(url), "websocket", headers)
 
     %{
       tunnel: tunnel,
@@ -186,13 +219,16 @@ defmodule Web.Internal.WebSocket.Connection do
       url: url,
       protocols: protocols,
       attempts: attempts,
+      authentication: authentication,
       taken: 0,
       sent: :queue.new(),
       timer: timer
     }
   end
 
-  defp headers(protocols), do: Handshake.tunnel_headers(protocols)
+  # The credentials of the URL for the request of an authentication fetch.
+  defp credentials(url, true), do: Proxy.credentials(url)
+  defp credentials(_url, false), do: nil
 
   defp timer do
     case Application.get_env(:web, :receive_timeout, @default_receive_timeout) do
@@ -281,6 +317,12 @@ defmodule Web.Internal.WebSocket.Connection do
   # The tunnel
   # ---------------------------------------------------------------------------
 
+  # The status 401 for a URL with credentials: the authentication fetch,
+  # on a new tunnel with the same timer.
+  defp tunnel(%{socket: nil, authentication: false} = conn, {:response, 401, _headers})
+       when conn.url.username != "" or conn.url.password != "",
+       do: again(conn, conn.attempts, true)
+
   # The response. The status 200 opens the WebSocket (RFC 8441, section
   # 5); the bytes after it are frames.
   defp tunnel(%{socket: nil} = conn, {:response, status, headers}) do
@@ -329,32 +371,35 @@ defmodule Web.Internal.WebSocket.Connection do
 
   # One new attempt, with the same choice of the transport and the same
   # timer.
-  defp again(%{attempts: 1} = conn, _error) do
+  defp again(%{attempts: 1} = conn, _error), do: again(conn, 2, conn.authentication)
+  defp again(conn, error), do: {error, conn}
+
+  defp again(conn, attempts, authentication) do
     case transport(conn.url) do
       {:tunnel, connection} ->
         Tunnel.cancel(conn.tunnel)
-        {:unknown, open_tunnel(conn.url, conn.protocols, connection, 2, conn.timer)}
+
+        {:unknown,
+         open_tunnel(conn.url, conn.protocols, connection, attempts, authentication, conn.timer)}
 
       :http1 ->
-        {:unknown, http1(conn)}
+        {:unknown, http1(%{conn | authentication: authentication})}
     end
   end
-
-  defp again(conn, error), do: {error, conn}
 
   # The handshake of HTTP/1.1 has the time limits of its connector.
   defp http1(conn) do
     if conn.timer, do: :erlang.cancel_timer(conn.timer)
     Tunnel.cancel(conn.tunnel)
-    start_http1(conn.url, conn.protocols)
+    start_http1(conn.url, conn.protocols, conn.authentication)
   end
 
   # ---------------------------------------------------------------------------
   # The connector
   # ---------------------------------------------------------------------------
 
-  defp connect(engine, ref, url, protocols) do
-    case handshake(engine, url, protocols) do
+  defp connect(engine, ref, url, protocols, authentication) do
+    case handshake(engine, url, protocols, authentication) do
       {:ok, socket, result} ->
         send(engine, {ref, {:open, socket, result}})
         write_loop(engine, ref, socket, true)
@@ -364,36 +409,61 @@ defmodule Web.Internal.WebSocket.Connection do
     end
   end
 
+  # A bad port fails with no connect: see above.
+  defp handshake(engine, url, protocols, authentication) do
+    if HTTP.bad_port?(url),
+      do: {:error, :bad_port},
+      else: attempt(engine, url, protocols, credentials(url, authentication), nil)
+  end
+
   # The steps "obtain a WebSocket connection" and "establish a WebSocket
   # connection". A TLS connection offers only HTTP/1.1 with ALPN. The proxy
   # of `ws:` is the proxy of `http:`, and the proxy of `wss:` the proxy of
   # `https:`: the connection through a proxy is always a tunnel (RFC
   # 6455, section 4.1). At the end, the engine owns the socket.
-  defp handshake(engine, url, protocols) do
+  #
+  # `credentials` are the credentials of the request of an authentication
+  # fetch, or `nil`. `deadline` is the time limit of the first request, or
+  # `nil` before the first request.
+  defp attempt(engine, url, protocols, credentials, deadline) do
     {scheme, host, port} = Handshake.target(url)
     key = Handshake.key()
     options = if scheme == :https, do: [tls: true, host: host, alpn: ["http/1.1"]], else: []
 
-    with {:ok, request} <- Handshake.request(url, protocols, key),
+    with {:ok, request} <- Handshake.request(url, protocols, key, credentials),
          {:ok, socket, _times} <-
            Proxy.connect(Proxy.route(scheme, host, port), host, port, options) do
-      with {:ok, result} <- response(socket, request, key, protocols),
+      deadline = deadline || deadline(receive_timeout())
+
+      with {:ok, result} <- response(socket, request, deadline, {key, protocols}),
            :ok <- Transport.controlling_process(socket, engine, :passive) do
         {:ok, socket, result}
       else
         {:error, reason} ->
           Transport.close(socket)
-          {:error, reason}
+          authenticate(engine, url, protocols, credentials, deadline, reason)
       end
     end
   end
 
-  defp response(socket, request, key, protocols) do
-    deadline = deadline(Application.get_env(:web, :receive_timeout, @default_receive_timeout))
+  # The status 401 to the first request, for a URL with credentials: the
+  # authentication fetch, on a new connection.
+  defp authenticate(engine, url, protocols, nil, deadline, {:status, 401} = reason) do
+    case Proxy.credentials(url) do
+      nil -> {:error, reason}
+      credentials -> attempt(engine, url, protocols, credentials, deadline)
+    end
+  end
 
+  defp authenticate(_engine, _url, _protocols, _credentials, _deadline, reason),
+    do: {:error, reason}
+
+  defp receive_timeout,
+    do: Application.get_env(:web, :receive_timeout, @default_receive_timeout)
+
+  defp response(socket, request, deadline, check) do
     with :ok <- Transport.send(socket, request),
-         do:
-           read_response(socket, Response.new(make_ref(), "GET"), nil, deadline, {key, protocols})
+         do: read_response(socket, Response.new(make_ref(), "GET"), nil, deadline, check)
   end
 
   # The bytes after the response are frames of the server: the result

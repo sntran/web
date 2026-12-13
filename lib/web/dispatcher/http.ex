@@ -164,12 +164,16 @@ defmodule Web.Dispatcher.HTTP do
     end
   end
 
+  @doc false
   # "Should request be blocked due to a bad port": the URL of the request
   # has an HTTP(S) scheme, and its port is in the list of bad ports. A URL
-  # with the default port of its scheme has no port.
-  defp bad_port?(%Web.URL{port: port}), do: port in @bad_ports
+  # with the default port of its scheme has no port. The opening handshake
+  # of a WebSocket is a fetch also: `Web.Internal.WebSocket.Connection`
+  # uses the same check for a `ws:` or `wss:` URL.
+  @spec bad_port?(Web.URL.t() | term()) :: boolean()
+  def bad_port?(%Web.URL{port: port}), do: port in @bad_ports
   # A request that is not correct fails in `Exchange.start/1`.
-  defp bad_port?(_url), do: false
+  def bad_port?(_url), do: false
 
   # A network error: the entry of the fetch has the opaque timing info.
   defp reject(context, reason) do

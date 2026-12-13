@@ -2226,5 +2226,49 @@ defmodule Web.TLA.ModelCheckTest do
         "NoTunnelAfterOpen"
       )
     end
+
+    test "Authorization in the first request is found" do
+      assert_violates(SpecModel.check("WebSocketTunnel", bug("auth_first")), "AuthAfter401")
+    end
+
+    test "a 401 that fails the handshake with no authentication fetch is found" do
+      assert_violates(SpecModel.check("WebSocketTunnel", bug("no_auth")), "CredentialsUsed")
+    end
+
+    test "an authentication fetch for a URL with no credentials is found" do
+      assert_violates(
+        SpecModel.check("WebSocketTunnel", bug("auth_without_credentials")),
+        "AuthNeedsCredentials"
+      )
+    end
+
+    test "a second authentication fetch is found" do
+      assert_violates(SpecModel.check("WebSocketTunnel", bug("auth_forever")), "AuthOnce")
+    end
+
+    test "a new timer for the authentication fetch is found" do
+      assert_violates(
+        SpecModel.check("WebSocketTunnel", bug("auth_new_timer")),
+        "HandshakeTimeBound"
+      )
+    end
+
+    test "an authentication fetch that uses the new attempt is found" do
+      assert_violates(
+        SpecModel.check("WebSocketTunnel", bug("auth_counts_attempt")),
+        "UnprocessedRetried"
+      )
+    end
+
+    test "a new attempt with no Authorization after the authentication fetch is found" do
+      assert_violates(SpecModel.check("WebSocketTunnel", bug("retry_drops_field")), "AuthKept")
+    end
+
+    test "HTTP/1.1 with no Authorization after the authentication fetch is found" do
+      assert_violates(
+        SpecModel.check("WebSocketTunnel", bug("no_extended_drops_field")),
+        "AuthKept"
+      )
+    end
   end
 end

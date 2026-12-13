@@ -1301,13 +1301,13 @@ when the server also has no request in progress. For a file that loads
 | `AbortController`, `AbortSignal`, `Event`, and `EventTarget` | 76 | 71 | 5 | 0 | 0 | 0 |
 | `performance`, its marks and measures, and `PerformanceObserver` | 218 | 202 | 16 | 0 | 0 | 0 |
 | The "resource" entries of Resource Timing | 89 | 86 | 0 | 0 | 0 | 3 |
-| `EventSource` | 84 | 66 | 1 | 4 | 0 | 13 |
+| `EventSource` | 84 | 65 | 2 | 4 | 0 | 13 |
 | `WebSocket` | 306 | 199 | 87 | 1 | 4 | 15 |
 | `CloseEvent` | 14 | 14 | 0 | 0 | 0 | 0 |
 | `WebSocketStream` | 97 | 84 | 11 | 0 | 2 | 0 |
 | `WebSocketError` | 10 | 10 | 0 | 0 | 0 | 0 |
 
-20687 of 21576 tests pass. The tests that are not in the scope of the library
+20686 of 21576 tests pass. The tests that are not in the scope of the library
 use `XMLHttpRequest` or `FileReader`, the guard of the forbidden headers of a
 browser, an HTTP cache, the `FileList` of HTML, the shared memory of
 JavaScript, the conversion of JavaScript of a value to a string, the origin
@@ -1346,7 +1346,8 @@ cannot clone. The executors of a run act for one global object, as the code
 of one page. A timer of the library runs in real time,
 also while JavaScript runs: the result of a test of `AbortSignal.timeout()`
 can change from run to run, as the result of a test that allows 20 ms
-between two calls. The differences of the library are:
+between two calls, and of a test of `EventSource` that allows 250 ms more
+than the reconnection time. The differences of the library are:
 
 * A body accepts a binary of Elixir as a chunk of bytes. The Standard
   accepts only a `Uint8Array` (5 tests).

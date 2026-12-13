@@ -34,7 +34,16 @@ defmodule Web.Test.QuickJS.WPT do
   @slow_marks "runner: each call waits until the library is at rest, and the test allows 20 ms between two calls"
   @no_pac "runner: no proxy auto-config (PAC), thus the host of a blocked port does not resolve, and the error can come before the listener"
   @fast_send "runner: on a busy machine, the server of the run can send the messages of the test in less than the 2 seconds of the test"
-  @unstable [@real_time, @slow_calls, @deferred_race, @slow_marks, @no_pac, @fast_send]
+  @slow_reconnect "runner: on a busy machine, a reconnection can take more than the 250 ms over the reconnection time that the test allows"
+  @unstable [
+    @real_time,
+    @slow_calls,
+    @deferred_race,
+    @slow_marks,
+    @no_pac,
+    @fast_send,
+    @slow_reconnect
+  ]
 
   @doc "Runs the WPT file at `path`, and compares the results with the list."
   def check!(path) do
@@ -235,7 +244,14 @@ defmodule Web.Test.QuickJS.WPT do
       # The test starts in the event `load` of the window, and calls
       # `window.stop()`.
       {:path, "eventsource/eventsource-request-cancellation.window.js",
-       "runner: no event load, and no window.stop()"}
+       "runner: no event load, and no window.stop()"},
+      # The test measures the time between two events `open`, with the
+      # clock, and allows 1000 ms ± 25 %. In 1 full run with cover, on a
+      # busy machine (load 4 to 12 on 4 cores), the time was more than
+      # 1250 ms. The two files with a reconnection time of 3000 ms allow
+      # 750 ms more.
+      {:test, "eventsource/format-field-retry-bogus-2.any.js", "format-field-retry-bogus-2",
+       @slow_reconnect}
     ]
   end
 

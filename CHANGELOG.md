@@ -608,7 +608,9 @@ All notable changes to this project are documented in this file.
     `use Web` aliases `EventSource`.
   - `tla/EventSource.tla`, its model checks with a `Bug` value for each
     rule, and a conformance test.
-  - The WPT files of `eventsource/` run in QuickJS: 66 of 84 tests pass.
+  - The WPT files of `eventsource/` run in QuickJS: 65 of 84 tests pass.
+    1 more test passes when the machine is not busy: it measures the time
+    of a reconnection with the clock.
 - `Web.WebSocket`, a client of the WebSocket protocol (RFC 6455), as
   `WebSocket` of the WHATWG WebSockets Standard: `new/1,2` (one
   subprotocol or a list), `url/1`, `ready_state/1`, `buffered_amount/1`,

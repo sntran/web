@@ -25,7 +25,8 @@ defmodule Web.Body do
   #   * `%Web.URLSearchParams{}` gives
   #     `application/x-www-form-urlencoded;charset=UTF-8`.
   #   * A binary gives `text/plain;charset=UTF-8`.
-  #   * `%Web.Blob{}` gives the type of the blob, when it is not empty.
+  #   * `%Web.Blob{}` and `%Web.File{}` give the type of the blob, when it
+  #     is not empty.
   #   * `%Web.FormData{}` gives `multipart/form-data` with its boundary.
 
   alias Web.ArrayBuffer
@@ -153,6 +154,11 @@ defmodule Web.Body do
   def stream(%Web.ArrayBuffer{} = buffer), do: buffer |> ArrayBuffer.data() |> stream()
   def stream(%Web.Uint8Array{} = view), do: view |> Uint8Array.to_binary() |> stream()
   def stream(%Web.Blob{} = blob), do: blob |> Web.Blob.to_binary() |> stream()
+
+  # A file is a blob, as `BodyInit` of the Fetch Standard has it. A file of
+  # a stream gives that stream.
+  def stream(%Web.File{stream: nil} = file), do: file |> Web.Blob.to_binary() |> stream()
+  def stream(%Web.File{} = file), do: Web.File.stream(file)
 
   def stream(%Web.URLSearchParams{} = params),
     do: params |> Web.URLSearchParams.to_string() |> stream()
@@ -562,6 +568,7 @@ defmodule Web.Body do
   defp infer_content_type(%Web.FormData{} = form_data), do: Web.FormData.content_type(form_data)
 
   defp infer_content_type(%Web.Blob{type: type}) when type != "", do: type
+  defp infer_content_type(%Web.File{type: type}) when type != "", do: type
   defp infer_content_type(body) when is_binary(body), do: "text/plain;charset=UTF-8"
   defp infer_content_type(_body), do: nil
 

@@ -1,0 +1,8 @@
+{
+  "harness": "OK",
+  "failures": {
+    "structuredClone() preserves .stack on DOMException": "runner: a DOMException of the library has no stack of JavaScript",
+    "structuredClone() preserves .stack on a thrown DOMException": "runner: the document of a window file has only a title, thus no elements",
+    "structuredClone() preserves .stack via [[Stack]] internal slot, not as own property": "runner: an error of QuickJS has the own property stack"
+  }
+}

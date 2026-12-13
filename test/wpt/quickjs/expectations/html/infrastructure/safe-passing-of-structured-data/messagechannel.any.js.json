@@ -1,0 +1,12 @@
+{
+  "harness": "OK",
+  "failures": {
+    "A subclass instance will be received as its closest transferable superclass": "library: a ReadableStream is not transferable",
+    "ImageBitmap": "runner: no OffscreenCanvas",
+    "Length-tracking DataView is transferable": "library: an ArrayBuffer is not resizable",
+    "Length-tracking TypedArray is transferable": "library: an ArrayBuffer is not resizable",
+    "OffscreenCanvas": "runner: no OffscreenCanvas",
+    "Resizable ArrayBuffer": "library: an ArrayBuffer is not resizable",
+    "Resizable ArrayBuffer is transferable": "library: an ArrayBuffer is not resizable"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "MessageChannel/MessagePort should not work after a worker self.close()": "runner: no Worker"
+  }
+}

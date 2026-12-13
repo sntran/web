@@ -56,6 +56,29 @@ defmodule Web.Test.QuickJS.Bridge do
   # `Ref`. It comes back as the same object. `undefined` is `nil`, and
   # `null` is the atom `:null`: a stream can have the two as chunks.
   #
+  # ## Structured data
+  #
+  # A value that the steps of an operation serialize, such as the message
+  # of `postMessage()` or the value of `structuredClone()`, goes to the
+  # library as its parts: a `JSData`. The library clones it with
+  # `Web.structured_clone/2`, as it clones each Elixir term. A part that the
+  # library has is its struct: a buffer is a `Web.ArrayBuffer` with the
+  # identity of the JavaScript buffer, a `Uint8Array` is a
+  # `Web.Uint8Array`, and a blob, a file, and a port are their handles. A
+  # part that the library does not have, such as an object or a `Date`, is
+  # a `JSValue`. See "Structured data" below, and `serialize` in the layer.
+  #
+  # ## Tasks
+  #
+  # A port and a channel fire their events in their own processes, at the
+  # same time as JavaScript runs. In a browser, each event is a task of the
+  # event loop: it runs after the task that runs now. Thus the bridge holds
+  # the call of a listener for an event of a port or a channel, and gives
+  # it to JavaScript when the processes of the run are at rest, one event at
+  # a time. See `hold_task/4`. A timer of the runner does not fire while the
+  # bridge holds such a call: the events of the posts before the timer come
+  # first.
+  #
   # ## Names
   #
   # The name of a member goes to a function of the library with these rules:
@@ -93,6 +116,24 @@ defmodule Web.Test.QuickJS.Bridge do
     defstruct [:id]
   end
 
+  defmodule JSData do
+    @moduledoc false
+    # A JavaScript value that the steps of an operation serialize: its parts
+    # (`value`), and the number of the call that gave it (`seq`). See
+    # "Structured data" and "Tasks".
+    defstruct [:value, :seq]
+  end
+
+  defmodule JSValue do
+    @moduledoc false
+    # A part of a `JSData` that the library has no struct for, such as an
+    # object, an array, or a `Date`. `id` is the number of the object in the
+    # value: a part with the type `:ref` refers to the object with its
+    # number, thus the value can have the same object two times, and a
+    # cycle.
+    defstruct [:type, :id, :value]
+  end
+
   defmodule PerformanceObject do
     @moduledoc false
     # The object `performance` of the global object. The functions of
@@ -105,6 +146,7 @@ defmodule Web.Test.QuickJS.Bridge do
     "AbortController" => Web.AbortController,
     "AbortSignal" => Web.AbortSignal,
     "Blob" => Web.Blob,
+    "BroadcastChannel" => Web.BroadcastChannel,
     "ByteLengthQueuingStrategy" => Web.ByteLengthQueuingStrategy,
     "CloseEvent" => Web.CloseEvent,
     "CompressionStream" => Web.CompressionStream,
@@ -117,7 +159,9 @@ defmodule Web.Test.QuickJS.Bridge do
     "File" => Web.File,
     "FormData" => Web.FormData,
     "Headers" => Web.Headers,
+    "MessageChannel" => Web.MessageChannel,
     "MessageEvent" => Web.MessageEvent,
+    "MessagePort" => Web.MessagePort,
     # `performance` is the module `Web.Performance`. An entry is a struct:
     # the attributes of `PerformanceEntry` are its fields.
     "Performance" => Web.Performance,
@@ -154,7 +198,7 @@ defmodule Web.Test.QuickJS.Bridge do
   }
 
   # The operations of the global object that the runner gives to the
-  # library: `fetch` of a blob URL.
+  # library: `fetch` of a blob URL, and `structuredClone`.
   @globals %{"WindowOrWorkerGlobalScope" => Web}
 
   # The objects of the library that have no interface in the WebIDL files,
@@ -187,7 +231,6 @@ defmodule Web.Test.QuickJS.Bridge do
     # Server-sent events: the definitions come from `html.idl`, see
     # `extra_idls/1`.
     "EventSource" => ["eventsource/"],
-    "MessageEvent" => ["eventsource/", "websockets/"],
     # The WebSockets Standard, and the interfaces of the pull request
     # whatwg/websockets#48: see `extra_idls/1`.
     "CloseEvent" => ["websockets/"],
@@ -282,13 +325,16 @@ defmodule Web.Test.QuickJS.Bridge do
   # layer copies the bytes of the new buffer into the argument at the index.
   @out_buffers %{{"TextEncoder", "encodeInto"} => 1}
 
+  @local_tests Path.expand("../../wpt/quickjs/local", __DIR__)
+
   @state {__MODULE__, :state}
   @page {__MODULE__, :page}
 
   @doc """
   Runs the WPT file at `path`, such as `"url/url-searchparams.any.js"`. A
   variant of the file is its query, such as
-  `"websockets/Close-1000.any.js?wss"`: see `variant/1`. Returns
+  `"websockets/Close-1000.any.js?wss"`: see `variant/1`. A path that
+  starts with `local/` is a test of the bridge: see `test_file!/1`. Returns
   `%{status: status, message: message, results: results, log: log}`:
   the status of the harness, and a map from the name of each test to
   `{status, message}`.
@@ -308,7 +354,8 @@ defmodule Web.Test.QuickJS.Bridge do
 
   defp run(path) do
     {path, query} = variant(path)
-    source = File.read!(WPT.tree_file!(path))
+    test = test_file!(path)
+    source = File.read!(test)
     group = spawn_group_leader(Process.group_leader())
     scripts = meta_scripts(source, Path.dirname(path))
     server = server(path, source, scripts, group)
@@ -322,7 +369,7 @@ defmodule Web.Test.QuickJS.Bridge do
       idls: Enum.map(@idls, &WPT.tree_file!/1) ++ @local_idls ++ extra_idls(path),
       exposed: exposed(path),
       scripts: Enum.map(scripts, &script(&1, server)),
-      test: WPT.tree_file!(path),
+      test: test,
       dir: Path.dirname(path),
       page: page,
       window: String.ends_with?(path, ".window.js"),
@@ -371,7 +418,11 @@ defmodule Web.Test.QuickJS.Bridge do
       pending: [],
       snapshot: nil,
       deferred: MapSet.new(),
-      settles: %{}
+      settles: %{},
+      tasks: [],
+      task: nil,
+      next_task: 1,
+      next_seq: 1
     })
 
     init_buffers()
@@ -400,6 +451,11 @@ defmodule Web.Test.QuickJS.Bridge do
       close(port)
     end
   end
+
+  # A path that starts with `local/` is a file of `test/wpt/quickjs/local/`:
+  # a test of the bridge and of the layer, not a file of WPT.
+  defp test_file!("local/" <> name), do: Path.join(@local_tests, name)
+  defp test_file!(path), do: WPT.tree_file!(path)
 
   # A file with the lines `// META: variant=...` runs one time for each
   # variant: WPT makes a page for each one, with the variant as the query
@@ -518,27 +574,38 @@ defmodule Web.Test.QuickJS.Bridge do
     end
   end
 
-  # The definitions of server-sent events and of `MessageEvent` in
-  # `html.idl`. The file is large, thus the runner reads only these
-  # definitions, for the files that use them. A `WebSocket` gives a
-  # `MessageEvent` for each message.
-  defp extra_idls("eventsource/" <> _rest), do: [html_definitions()]
-
+  # The definitions of server-sent events, of `MessageEvent`, of the
+  # channel messaging, and of `structuredClone()` in `html.idl`. The file is
+  # large, thus the runner reads only these definitions. A `WebSocket` gives
+  # a `MessageEvent` for each message.
   defp extra_idls("websockets/" <> _rest),
-    do: [html_definitions(), WPT.tree_file!("interfaces/websockets.idl"), @websocket_stream_idl]
+    do:
+      html_definitions() ++
+        [WPT.tree_file!("interfaces/websockets.idl"), @websocket_stream_idl]
 
-  defp extra_idls(_path), do: []
+  defp extra_idls(_path), do: html_definitions()
 
   defp html_definitions do
     text = File.read!(WPT.tree_file!("interfaces/html.idl"))
 
-    [definitions] =
+    [events] =
       Regex.run(
         ~r/\[Exposed=[^\]]*\]\s*interface MessageEvent\b.*?dictionary EventSourceInit \{.*?\};/s,
         text
       )
 
-    %{text: definitions}
+    [channels] =
+      Regex.run(
+        ~r/\[Exposed=[^\]]*\]\s*interface MessageChannel\b.*?interface BroadcastChannel\b.*?\};/s,
+        text
+      )
+
+    # The operation of the mixin `WindowOrWorkerGlobalScope`. The other
+    # members of the mixin need a window.
+    [clone] = Regex.run(~r/^\s*any structuredClone\(.*\);$/m, text)
+    clone = "partial interface mixin WindowOrWorkerGlobalScope {\n" <> clone <> "\n};"
+
+    [%{text: events}, %{text: channels}, %{text: clone}]
   end
 
   defp exposed(path) do
@@ -654,7 +721,7 @@ defmodule Web.Test.QuickJS.Bridge do
   defp handle_message(message, run) do
     case message do
       {:done, executor, ref, outcome} -> call_done(executor, ref, outcome)
-      {:invoke, pid, ref, function, args} -> send_invoke(pid, ref, function, args)
+      {:invoke, pid, ref, function, args} -> js_invoke(pid, ref, function, args)
       {:settled, id, outcome} -> put(:settles, Map.put(get(:settles), id, outcome))
       _other -> :ok
     end
@@ -667,7 +734,7 @@ defmodule Web.Test.QuickJS.Bridge do
   # The bridge looks at the processes each millisecond while an answer
   # waits for them.
   defp wait_time(run) do
-    if Enum.any?(get(:pending), &(&1.reply != nil)) or get(:settles) != %{},
+    if Enum.any?(get(:pending), &(&1.reply != nil)) or get(:settles) != %{} or get(:tasks) != [],
       do: 1,
       else: max(0, @timeout - (now() - run.at))
   end
@@ -931,12 +998,11 @@ defmodule Web.Test.QuickJS.Bridge do
 
     check? =
       Enum.any?(pending, &(&1.reply != nil and not Map.get(&1, :value?, false))) or
-        get(:settles) != %{}
+        get(:settles) != %{} or get(:tasks) != []
 
     at_rest? =
       if check? do
-        invoking = Map.new(Map.values(get(:invokes)), fn {pid, _ref} -> {pid, true} end)
-        snapshot = snapshot(get(:group), invoking)
+        snapshot = snapshot(get(:group), invoking())
         previous = get(:snapshot)
         put(:snapshot, snapshot)
         snapshot != nil and snapshot == previous
@@ -946,6 +1012,8 @@ defmodule Web.Test.QuickJS.Bridge do
 
     if at_rest?, do: send_settles()
 
+    pending = if at_rest?, do: send_task(pending), else: pending
+
     # A call that JavaScript runs in a microtask does not hold an answer.
     invokes = Enum.reject(Map.keys(get(:invokes)), &MapSet.member?(get(:deferred), &1))
 
@@ -953,6 +1021,21 @@ defmodule Web.Test.QuickJS.Bridge do
       for entry <- pending, entry = advance(entry, at_rest?, invokes), entry != :sent, do: entry
 
     put(:pending, kept)
+  end
+
+  # The answers to the timers of the runner tell that a task came: its
+  # event comes before the timers.
+  defp send_task(pending) do
+    if next_task(), do: Enum.map(pending, &%{&1 | lines: true}), else: pending
+  end
+
+  # The processes that wait for the return of a JavaScript function. A
+  # listener process whose call the bridge holds for a task waits too.
+  defp invoking do
+    Map.new(Map.values(get(:invokes)) ++ get(:tasks), fn
+      {pid, _ref} -> {pid, true}
+      %{pid: pid} -> {pid, true}
+    end)
   end
 
   defp advance(%{reply: nil} = entry, _at_rest?, _invokes), do: entry
@@ -965,9 +1048,10 @@ defmodule Web.Test.QuickJS.Bridge do
   end
 
   # The answer to a timer is `false` when the bridge sent lines in that
-  # time: the runner then lets their reactions run first, and asks again.
+  # time, or holds the call of a listener for a task: the runner then lets
+  # their reactions run first, and asks again.
   defp deliver(%{reply: :quiesce} = entry) do
-    reply(entry.id, {:ok, not entry.lines})
+    reply(entry.id, {:ok, not entry.lines and get(:tasks) == []})
     :sent
   end
 
@@ -1144,8 +1228,13 @@ defmodule Web.Test.QuickJS.Bridge do
   defp outcome({:ok, value}, kind, message, module) do
     case {Map.get(@out_buffers, {message["i"], message["m"]}), value} do
       {index, {value, %Web.Uint8Array{} = buffer}} when is_integer(index) ->
-        bytes = :binary.bin_to_list(Web.Uint8Array.to_binary(buffer))
-        {:ok, encode(value), [%{"i" => index, "b" => bytes}]}
+        # A detached buffer has no bytes to write.
+        if Web.ArrayBuffer.detached?(buffer.buffer) do
+          {:ok, encode(value)}
+        else
+          bytes = :binary.bin_to_list(Web.Uint8Array.to_binary(buffer))
+          {:ok, encode(value), [%{"i" => index, "b" => bytes}]}
+        end
 
       _other ->
         {:ok, result(kind, message, module, value)}
@@ -1364,6 +1453,9 @@ defmodule Web.Test.QuickJS.Bridge do
   defp adapt("CloseEvent", "constructor", _member, _self, [type | init]),
     do: {:ok, Web.CloseEvent.new(type, options(init))}
 
+  defp adapt("MessageEvent", "constructor", _member, _self, [type | init]),
+    do: {:ok, Web.MessageEvent.new(type, options(init))}
+
   # A boolean in place of the options is the option `capture`. A callback
   # that is `null` is `nil` in the library.
   defp adapt("EventTarget", "operation", "addEventListener", self, [type, callback | rest]) do
@@ -1406,6 +1498,32 @@ defmodule Web.Test.QuickJS.Bridge do
     if stream.address, do: join_run(stream.address)
     {:ok, stream}
   end
+
+  # The two ports of a channel, and a broadcast channel: their servers, and
+  # the listener process and the store of each one, are processes of the
+  # run, as the process of an event source is. The library starts them
+  # under its supervisor. A transfer starts a new listener process from the
+  # server, thus in the run too.
+  defp adapt("MessageChannel", "constructor", _member, _self, []) do
+    channel = Web.MessageChannel.new()
+    adopt_target(channel.port1.address)
+    adopt_target(channel.port2.address)
+    {:ok, channel}
+  end
+
+  defp adapt("BroadcastChannel", "constructor", _member, _self, [name]) do
+    channel = Web.BroadcastChannel.new(name)
+    adopt_target(channel.address)
+    {:ok, channel}
+  end
+
+  # The transfer list is a sequence, or the dictionary
+  # `StructuredSerializeOptions`.
+  defp adapt("MessagePort", "operation", "postMessage", self, [message | options]),
+    do: {:ok, Web.MessagePort.post_message(self, message, transfer_list(options))}
+
+  defp adapt("WindowOrWorkerGlobalScope", "static", "structuredClone", _self, [value | options]),
+    do: {:ok, Web.structured_clone(value, transfer: transfer_list(options))}
 
   # `throw_if_aborted/1` raises the reason as an error of Erlang, also a
   # reason that is not an exception. JavaScript throws that value.
@@ -1480,6 +1598,15 @@ defmodule Web.Test.QuickJS.Bridge do
   defp options([%{} = init | _rest]), do: Map.to_list(init)
   defp options(_init), do: []
 
+  defp transfer_list([list | _rest]) when is_list(list), do: list
+  defp transfer_list([%{transfer: list} | _rest]), do: list
+  defp transfer_list(_options), do: []
+
+  defp adopt_target(server) do
+    %{target: %{listener: listener, store: store}} = :sys.get_state(server)
+    for pid <- [server, listener, store], do: Process.group_leader(pid, Process.group_leader())
+  end
+
   defp nullable(:null), do: nil
   defp nullable(value), do: value
 
@@ -1537,6 +1664,11 @@ defmodule Web.Test.QuickJS.Bridge do
       encode(value)
     end
   end
+
+  # The value of an attribute, such as `data` of an event, is the same
+  # JavaScript object at each read: see `structuredValue` in the layer.
+  defp result("getter", %{"self" => %{"$h" => handle}, "m" => member}, _module, %JSData{} = data),
+    do: Map.put(encode(data), "ck", "#{handle}.#{member}.#{:erlang.phash2(data)}")
 
   defp result(_kind, _message, _module, value), do: encode(value)
 
@@ -1641,13 +1773,100 @@ defmodule Web.Test.QuickJS.Bridge do
     end
   end
 
-  defp send_invoke(pid, ref, function, args) do
+  defp send_invoke(pid, ref, function, args, task? \\ false) do
     id = get(:next_invoke)
     put(:next_invoke, id + 1)
     put(:invokes, Map.put(get(:invokes), id, {pid, ref}))
     note_line()
     line = %{"t" => "invoke", "ref" => id, "f" => function, "a" => Enum.map(args, &encode/1)}
+
+    # JavaScript runs a task after the task that runs now: an answer does
+    # not wait for it, as for a deferred call.
+    line =
+      if task? do
+        put(:deferred, MapSet.put(get(:deferred), id))
+        Map.put(line, "task", 1)
+      else
+        line
+      end
+
     send_line(line |> Map.merge(current_target(args)) |> Map.merge(detached_buffers([])))
+  end
+
+  # ---------------------------------------------------------------------------
+  # Tasks
+  #
+  # The listener process of a port or a channel fires an event at once, but
+  # in a browser the event is a task: it runs after the task of JavaScript
+  # that runs now, and after the tasks that came before it. Thus the bridge
+  # holds the call of a listener for such an event, and gives the held
+  # calls to JavaScript when the processes of the run are at rest, one
+  # event at a time, as a task (`task` in the line): the layer runs it after
+  # the task that runs now.
+  #
+  # The processes of the ports and the channels run at the same time: the
+  # sequence of their calls changes from run to run. The bridge gives the
+  # held events in the sequence of the calls that sent their messages
+  # (`seq` of `JSData`), then in the sequence of their targets: the
+  # sequence in which JavaScript made them. Thus the events of one
+  # `postMessage()` of a `BroadcastChannel` come in the sequence of the
+  # creation of the channels, as the HTML Standard specifies.
+  #
+  # The next listeners of the event that runs now (the same listener
+  # process and the same event) do not wait: they are a part of the same
+  # dispatch.
+  # ---------------------------------------------------------------------------
+
+  defp js_invoke(pid, ref, function, args) do
+    case {task_event(args), get(:task)} do
+      {nil, _task} -> send_invoke(pid, ref, function, args)
+      {event, %{pid: ^pid, event: event}} -> send_invoke(pid, ref, function, args, true)
+      {_event, _task} -> hold_task(pid, ref, function, args)
+    end
+  end
+
+  # The flags of an event that a port or a channel fires: the identity of
+  # the event.
+  defp task_event([%{is_trusted: true, target: %module{}, flags: flags} | _rest])
+       when module in [Web.MessagePort, Web.BroadcastChannel],
+       do: flags
+
+  defp task_event(_args), do: nil
+
+  defp hold_task(pid, ref, function, [event | _rest] = args) do
+    seq =
+      case event do
+        %{data: %JSData{seq: seq}} -> seq
+        _other -> :none
+      end
+
+    order = get(:next_task)
+    put(:next_task, order + 1)
+    key = {seq, new_handle(event.target), order}
+    task = %{pid: pid, ref: ref, function: function, args: args, key: key}
+    put(:tasks, [task | get(:tasks)])
+  end
+
+  # At rest: the event that runs now is complete when JavaScript returned
+  # from each of its listeners. Then the next held event runs. Returns true
+  # when the bridge sent a task.
+  defp next_task do
+    with %{pid: pid} <- get(:task),
+         false <- Enum.any?(Map.values(get(:invokes)), &match?({^pid, _ref}, &1)) do
+      put(:task, nil)
+    end
+
+    case {get(:task), get(:tasks)} do
+      {nil, [_first | _rest] = tasks} ->
+        task = Enum.min_by(tasks, & &1.key)
+        put(:tasks, List.delete(tasks, task))
+        put(:task, %{pid: task.pid, event: task_event(task.args)})
+        send_invoke(task.pid, task.ref, task.function, task.args, true)
+        true
+
+      _other ->
+        false
+    end
   end
 
   # The current target of an event, the `this` value of an event listener:
@@ -1960,6 +2179,295 @@ defmodule Web.Test.QuickJS.Bridge do
   end
 
   # ---------------------------------------------------------------------------
+  # Structured data
+  #
+  # The layer gives the parts of a value that an operation serializes (see
+  # `serialize` in the layer), and the bridge makes Elixir terms of them:
+  #
+  #   * a number is a float, and a `BigInt` is an integer;
+  #   * a string is a binary. A string with a lone surrogate is WTF-8, as
+  #     UTF-8 cannot have the surrogate;
+  #   * a buffer is a `Web.ArrayBuffer` with the identity of the JavaScript
+  #     buffer (see "Buffers"), and a `Uint8Array` is a `Web.Uint8Array`.
+  #     Thus a transfer detaches the JavaScript buffer;
+  #   * a blob, a file, a port, and each other object of the library is its
+  #     handle;
+  #   * each other part is a `JSValue`. A `DOMException` is a `JSValue`
+  #     with a `Web.DOMException`: the `JSValue` keeps its identity. A value
+  #     that the steps refuse, such as a symbol, is a `JSValue` with a
+  #     reference: the library cannot clone it, and throws DataCloneError.
+  #
+  # The library clones this term as it clones each term. The way back makes
+  # the parts for the layer again, with the same numbers for the objects
+  # that come two times.
+  # ---------------------------------------------------------------------------
+
+  # The types of the parts that the library has no struct for.
+  @js_types %{
+    "o" => :object,
+    "a" => :array,
+    "B" => :boolean_object,
+    "N" => :number_object,
+    "I" => :bigint_object,
+    "S" => :string_object,
+    "d" => :date,
+    "r" => :regexp,
+    "m" => :map,
+    "s" => :set,
+    "e" => :error,
+    "dx" => :dom_exception
+  }
+
+  defp decode_structured(node) do
+    seq = get(:next_seq)
+    put(:next_seq, seq + 1)
+    {value, _memo} = structured(node, %{})
+    %JSData{value: value, seq: seq}
+  end
+
+  # `memo` has the buffers and the views by their numbers: a buffer or a
+  # view that comes two times is the same struct, thus the same value for
+  # the library.
+  defp structured(node, memo) when is_number(node), do: {node / 1, memo}
+  defp structured(node, memo) when is_binary(node) or is_boolean(node), do: {node, memo}
+  defp structured(%{"$bi" => digits}, memo), do: {String.to_integer(digits), memo}
+  defp structured(%{"$s" => units}, memo), do: {wtf8(units), memo}
+
+  defp structured(%{"$nc" => kind}, memo),
+    do: {%JSValue{type: :not_cloneable, value: {kind, make_ref()}}, memo}
+
+  defp structured(%{"$r" => id}, memo),
+    do: {Map.get(memo, id, %JSValue{type: :ref, id: id}), memo}
+
+  defp structured(%{"t" => "ab", "i" => id, "v" => %{"$ab" => entry}}, memo) do
+    buffer = decode_buffer(entry).buffer
+    {buffer, Map.put(memo, id, buffer)}
+  end
+
+  defp structured(%{"t" => "v", "i" => id, "y" => type, "v" => %{"$ab" => entry}}, memo) do
+    view = decode_buffer(entry)
+
+    value =
+      if type == "Uint8Array", do: view, else: %JSValue{type: :view, id: id, value: {type, view}}
+
+    {value, Map.put(memo, id, value)}
+  end
+
+  defp structured(%{"t" => type, "i" => id} = node, memo) do
+    {value, memo} = structured_value(type, node, memo)
+    {%JSValue{type: Map.fetch!(@js_types, type), id: id, value: value}, memo}
+  end
+
+  defp structured(node, memo), do: {decode(node), memo}
+
+  defp structured_value("o", %{"p" => properties}, memo), do: structured_pairs(properties, memo)
+
+  defp structured_value("a", %{"n" => length, "p" => properties}, memo) do
+    {properties, memo} = structured_pairs(properties, memo)
+    {{length, properties}, memo}
+  end
+
+  defp structured_value("B", %{"v" => value}, memo), do: {value, memo}
+  defp structured_value("I", %{"v" => digits}, memo), do: {String.to_integer(digits), memo}
+
+  defp structured_value(type, %{"v" => value}, memo) when type in ["N", "S", "d"],
+    do: structured(value, memo)
+
+  defp structured_value("r", %{"s" => source, "f" => flags}, memo) do
+    {source, memo} = structured(source, memo)
+    {{source, flags}, memo}
+  end
+
+  defp structured_value("m", %{"e" => entries}, memo), do: structured_pairs(entries, memo)
+
+  defp structured_value("s", %{"e" => items}, memo),
+    do: Enum.map_reduce(items, memo, &structured/2)
+
+  defp structured_value("dx", %{"n" => name, "m" => message}, memo) do
+    {name, memo} = structured(name, memo)
+    {message, memo} = structured(message, memo)
+    {Web.DOMException.exception(name: name, message: message), memo}
+  end
+
+  defp structured_value("e", %{"n" => name} = node, memo) do
+    Enum.reduce([{"m", :message}, {"c", :cause}, {"st", :stack}], {%{name: name}, memo}, fn
+      {field, key}, {error, memo} when is_map_key(node, field) ->
+        {value, memo} = structured(Map.fetch!(node, field), memo)
+        {Map.put(error, key, value), memo}
+
+      _missing, acc ->
+        acc
+    end)
+  end
+
+  defp structured_pairs(pairs, memo) do
+    Enum.map_reduce(pairs, memo, fn [key, value], memo ->
+      {key, memo} = structured(key, memo)
+      {value, memo} = structured(value, memo)
+      {{key, value}, memo}
+    end)
+  end
+
+  # The code units of a string with a lone surrogate. A pair of surrogates
+  # is one code point.
+  defp wtf8(units), do: wtf8(units, [])
+
+  defp wtf8([high, low | rest], acc) when high in 0xD800..0xDBFF and low in 0xDC00..0xDFFF,
+    do: wtf8(rest, [<<0x10000 + Bitwise.bsl(high - 0xD800, 10) + (low - 0xDC00)::utf8>> | acc])
+
+  defp wtf8([unit | rest], acc) when unit in 0xD800..0xDFFF do
+    bytes = <<0xED, 0x80 + Bitwise.bsr(unit - 0xD000, 6), 0x80 + Bitwise.band(unit, 0x3F)>>
+    wtf8(rest, [bytes | acc])
+  end
+
+  defp wtf8([unit | rest], acc), do: wtf8(rest, [<<unit::utf8>> | acc])
+  defp wtf8([], acc), do: acc |> Enum.reverse() |> IO.iodata_to_binary()
+
+  defp units(<<0xED, second, third, rest::binary>>) when second >= 0xA0,
+    do: [0xD000 + Bitwise.bsl(second - 0x80, 6) + (third - 0x80) | units(rest)]
+
+  defp units(<<code_point::utf8, rest::binary>>) when code_point >= 0x10000 do
+    value = code_point - 0x10000
+    [0xD800 + Bitwise.bsr(value, 10), 0xDC00 + Bitwise.band(value, 0x3FF) | units(rest)]
+  end
+
+  defp units(<<code_point::utf8, rest::binary>>), do: [code_point | units(rest)]
+  defp units(<<>>), do: []
+
+  defp encode_structured(%JSData{value: value}) do
+    {node, _ids} = to_node(value, %{})
+    %{"$sd" => node}
+  end
+
+  # `ids` gives a number to each object, buffer, and view: one that comes
+  # again is a reference to its number (`$r`).
+  defp to_node(value, ids) when is_integer(value), do: {%{"$bi" => Integer.to_string(value)}, ids}
+
+  defp to_node(value, ids) when is_binary(value) do
+    if String.valid?(value), do: {value, ids}, else: {%{"$s" => units(value)}, ids}
+  end
+
+  defp to_node(%JSValue{type: :ref, id: id}, ids),
+    do: {%{"$r" => Map.fetch!(ids, {:js, id})}, ids}
+
+  defp to_node(%JSValue{id: id} = part, ids) when id != nil do
+    {i, ids} = new_id(ids, {:js, id})
+    {fields, ids} = node_fields(part.type, part.value, ids)
+    {Map.merge(%{"i" => i}, fields), ids}
+  end
+
+  defp to_node(%Web.ArrayBuffer{} = buffer, ids) do
+    case Map.fetch(ids, {:buffer, Web.ArrayBuffer.identity(buffer)}) do
+      {:ok, i} ->
+        {%{"$r" => i}, ids}
+
+      :error ->
+        {i, ids} = new_id(ids, {:buffer, Web.ArrayBuffer.identity(buffer)})
+
+        bytes =
+          if Web.ArrayBuffer.detached?(buffer),
+            do: %{"d" => 1},
+            else: %{"b" => :binary.bin_to_list(buffer.data)}
+
+        {Map.merge(%{"t" => "ab", "i" => i}, bytes), ids}
+    end
+  end
+
+  defp to_node(%Web.Uint8Array{} = view, ids) do
+    case Map.fetch(ids, {:view, Web.Uint8Array.identity(view)}) do
+      {:ok, i} ->
+        {%{"$r" => i}, ids}
+
+      :error ->
+        {i, ids} = new_id(ids, {:view, Web.Uint8Array.identity(view)})
+        {fields, ids} = node_fields(:view, {"Uint8Array", view}, ids)
+        {Map.put(fields, "i", i), ids}
+    end
+  end
+
+  defp to_node(value, ids), do: {encode(value), ids}
+
+  defp new_id(ids, key) do
+    i = map_size(ids)
+    {i, Map.put(ids, key, i)}
+  end
+
+  defp node_fields(:object, properties, ids) do
+    {properties, ids} = pair_nodes(properties, ids)
+    {%{"t" => "o", "p" => properties}, ids}
+  end
+
+  defp node_fields(:array, {length, properties}, ids) do
+    {properties, ids} = pair_nodes(properties, ids)
+    {%{"t" => "a", "n" => length, "p" => properties}, ids}
+  end
+
+  defp node_fields(:boolean_object, value, ids), do: {%{"t" => "B", "v" => value}, ids}
+
+  defp node_fields(:bigint_object, value, ids),
+    do: {%{"t" => "I", "v" => Integer.to_string(value)}, ids}
+
+  defp node_fields(type, value, ids) when type in [:number_object, :string_object, :date] do
+    {value, ids} = to_node(value, ids)
+
+    {%{
+       "t" => Map.fetch!(%{number_object: "N", string_object: "S", date: "d"}, type),
+       "v" => value
+     }, ids}
+  end
+
+  defp node_fields(:regexp, {source, flags}, ids) do
+    {source, ids} = to_node(source, ids)
+    {%{"t" => "r", "s" => source, "f" => flags}, ids}
+  end
+
+  defp node_fields(:map, entries, ids) do
+    {entries, ids} = pair_nodes(entries, ids)
+    {%{"t" => "m", "e" => entries}, ids}
+  end
+
+  defp node_fields(:set, items, ids) do
+    {items, ids} = Enum.map_reduce(items, ids, &to_node/2)
+    {%{"t" => "s", "e" => items}, ids}
+  end
+
+  defp node_fields(:error, error, ids) do
+    Enum.reduce(
+      [message: "m", cause: "c", stack: "st"],
+      {%{"t" => "e", "n" => error.name}, ids},
+      fn
+        {key, field}, {node, ids} when is_map_key(error, key) ->
+          {value, ids} = to_node(Map.fetch!(error, key), ids)
+          {Map.put(node, field, value), ids}
+
+        _missing, acc ->
+          acc
+      end
+    )
+  end
+
+  defp node_fields(:dom_exception, %Web.DOMException{name: name, message: message}, ids) do
+    {name, ids} = to_node(name, ids)
+    {message, ids} = to_node(message, ids)
+    {%{"t" => "dx", "n" => name, "m" => message}, ids}
+  end
+
+  defp node_fields(:view, {type, view}, ids) do
+    {buffer, ids} = to_node(view.buffer, ids)
+
+    {%{"t" => "v", "y" => type, "ab" => buffer, "o" => view.byte_offset, "l" => view.byte_length},
+     ids}
+  end
+
+  defp pair_nodes(pairs, ids) do
+    Enum.map_reduce(pairs, ids, fn {key, value}, ids ->
+      {key, ids} = to_node(key, ids)
+      {value, ids} = to_node(value, ids)
+      {[key, value], ids}
+    end)
+  end
+
+  # ---------------------------------------------------------------------------
   # The values
   # ---------------------------------------------------------------------------
 
@@ -1999,6 +2507,8 @@ defmodule Web.Test.QuickJS.Bridge do
   defp intern_key(value), do: value
 
   defp decode(%{"$h" => handle}), do: fetch_handle(handle)
+  defp decode(%{"$sd" => node}), do: decode_structured(node)
+  defp decode(%{"$tb" => %{"$ab" => entry}}), do: decode_buffer(entry).buffer
   defp decode(%{"$ab" => entry}), do: decode_buffer(entry)
   defp decode(%{"$bs" => bytes}), do: :erlang.list_to_binary(bytes)
   defp decode(%{"$u" => _}), do: nil
@@ -2046,6 +2556,7 @@ defmodule Web.Test.QuickJS.Bridge do
   defp encode(%Ref{id: id}), do: %{"$js" => id}
   defp encode(%Web.Promise{} = promise), do: encode_promise(promise)
 
+  defp encode(%JSData{} = data), do: encode_structured(data)
   defp encode(%Web.Uint8Array{} = view), do: %{"$ab" => encode_buffer(view.buffer, view)}
   defp encode(%Web.ArrayBuffer{} = buffer), do: %{"$ab" => encode_buffer(buffer, nil)}
 

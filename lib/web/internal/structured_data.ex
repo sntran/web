@@ -270,6 +270,31 @@ defmodule Web.Internal.StructuredData do
     data_clone_error!("A #{inspect(module)} cannot be cloned.")
   end
 
+  # These structs are platform objects that the Standards do not make
+  # serializable, also when they have only data. The steps
+  # StructuredSerializeInternal of the HTML Standard throw a DataCloneError
+  # for such an object: "Otherwise, if value is a platform object, then
+  # throw a DataCloneError".
+  @platform_objects [
+    Web.Headers,
+    Web.FormData,
+    Web.Performance,
+    Web.Performance.Mark,
+    Web.Performance.Measure,
+    Web.PerformanceObserverEntryList,
+    Web.PerformanceResourceTiming,
+    Web.PerformanceServerTiming,
+    Web.TextDecoder,
+    Web.TextEncoder,
+    Web.URL,
+    Web.URLPattern,
+    Web.URLSearchParams
+  ]
+
+  defp scan(%module{}, _special?, _env) when module in @platform_objects do
+    data_clone_error!("A #{inspect(module)} cannot be cloned: it is not serializable.")
+  end
+
   defp scan(%module{} = struct, special?, env) do
     struct
     |> Map.from_struct()

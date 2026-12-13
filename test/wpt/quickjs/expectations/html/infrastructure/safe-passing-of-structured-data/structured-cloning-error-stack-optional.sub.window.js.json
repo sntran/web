@@ -1,0 +1,21 @@
+{
+  "harness": "OK",
+  "failures": {
+    "JS-engine-created TypeError (cross-site iframe)": "runner: the document of a window file has only a title, thus no elements",
+    "JS-engine-created TypeError (same-origin iframe)": "runner: the document of a window file has only a title, thus no elements",
+    "JS-engine-created TypeError (worker)": "runner: no Worker",
+    "page-created DOMException (cross-site iframe)": "runner: the document of a window file has only a title, thus no elements",
+    "page-created DOMException (same-origin iframe)": "runner: the document of a window file has only a title, thus no elements",
+    "page-created DOMException (structuredClone())": "runner: a DOMException of the library has no stack of JavaScript",
+    "page-created DOMException (worker)": "runner: no Worker",
+    "page-created Error (cross-site iframe)": "runner: the document of a window file has only a title, thus no elements",
+    "page-created Error (same-origin iframe)": "runner: the document of a window file has only a title, thus no elements",
+    "page-created Error (worker)": "runner: no Worker",
+    "web API-created DOMException (cross-site iframe)": "runner: the document of a window file has only a title, thus no elements",
+    "web API-created DOMException (same-origin iframe)": "runner: the document of a window file has only a title, thus no elements",
+    "web API-created DOMException (worker)": "runner: no Worker",
+    "web API-created TypeError (cross-site iframe)": "runner: the document of a window file has only a title, thus no elements",
+    "web API-created TypeError (same-origin iframe)": "runner: the document of a window file has only a title, thus no elements",
+    "web API-created TypeError (worker)": "runner: no Worker"
+  }
+}

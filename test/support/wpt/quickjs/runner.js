@@ -188,6 +188,8 @@ const pageOrigin = page.match(/^[a-z]+:\/\/[^/]+/)[0];
 const pageHost = pageOrigin.slice("http://".length);
 const pagePath = page.slice(pageOrigin.length).split("?")[0];
 const pageQuery = page.slice(pageOrigin.length + pagePath.length);
+// The page has no headers COOP and COEP: it is not cross-origin isolated.
+globalThis.crossOriginIsolated = false;
 globalThis.location = {
   href: page, origin: pageOrigin, protocol: "http:",
   host: pageHost, hostname: pageHost.split(":")[0], port: pageHost.split(":")[1] || "",
@@ -356,8 +358,17 @@ add_completion_callback((_tests, harness) => {
 
 std.loadScript(start.idlParser);
 std.loadScript(start.layer);
+// A task of the event loop, such as an event of a message port: it runs
+// after the task that runs now, and after its microtasks.
+function task(fn) {
+  os.setTimeout(() => {
+    activity++;
+    fn();
+  }, 0);
+}
+
 dispatcher = globalThis.__webidl.install(
-  { request, send },
+  { request, send, task },
   // A file of WebIDL, or the text of some definitions of a large file.
   start.idls.map((idl) => (typeof idl === "string" ? std.loadFile(idl) : idl.text)),
   start.exposed,

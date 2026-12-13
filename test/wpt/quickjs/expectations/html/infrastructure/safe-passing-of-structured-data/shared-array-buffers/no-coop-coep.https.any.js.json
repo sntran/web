@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "SharedArrayBuffer constructor does not exist without COOP+COEP": "runner: QuickJS has SharedArrayBuffer also with no cross-origin isolation"
+  }
+}

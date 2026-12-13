@@ -107,8 +107,11 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   @refused Conn.error(:http2, :refused)
   @refused_stream Conn.error(:http2, {:server_closed_request, :refused_stream})
 
-  # The new attempts of a request that a server refuses.
+  # The new attempts of a request that a server refuses, and the default
+  # base time in milliseconds of the wait before the second one: see
+  # `refusal_wait/1`.
   @max_refusals 2
+  @default_refused_retry_delay 1_000
 
   @doc """
   Starts the request on the network. The response comes as events: see
@@ -465,6 +468,20 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     :handled
   end
 
+  # The end of the wait before a new attempt: see `wait/2`. The new attempt
+  # goes as the first attempt went: on the shared connection, or on a
+  # connection of the pool.
+  defp handle({:timeout, timer, :retry}, %{phase: :wait, request_ref: timer} = state) do
+    state = %{state | request_ref: nil, kind: :head}
+
+    case state.protocols do
+      [:http2] -> start_multiplex(state)
+      _protocols -> checkout(state)
+    end
+
+    :handled
+  end
+
   # The pool, or the process of the shared connection, stopped. A process
   # of a shared connection that stops normally gives an error to each
   # request that it has: a request that gets no error did not start, and
@@ -623,13 +640,15 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
     case retry(state, reason) do
       nil -> fail(state, reason)
-      state -> checkout(state)
+      {0, state} -> checkout(state)
+      {time, state} -> wait(state, time)
     end
   end
 
   # The request goes again when nothing of the response came, and the body
-  # can be sent again. The result is the state of the new attempt, or `nil`
-  # for no new attempt.
+  # can be sent again. The result is the wait in milliseconds before the
+  # new attempt and the state of the new attempt, or `nil` for no new
+  # attempt.
   #
   #   * A connection that was idle can be closed by the server before the
   #     request: the request goes on a different connection.
@@ -643,12 +662,14 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   #     of the connection (`:refused`). A server that refuses each attempt
   #     must not keep the request in a loop with no end: the request goes
   #     again `@max_refusals` times at most, and then it fails with the
-  #     error of the last attempt.
+  #     error of the last attempt. A server can refuse for a short time,
+  #     for example while it opens a new connection: the second new
+  #     attempt comes after a wait, see `refusal_wait/1`.
   defp retry(state, reason) do
     cond do
       not repeatable?(state) -> nil
       refused?(reason) -> refused(state)
-      reason == @unprocessed or (state.reused? and closed?(reason)) -> state
+      reason == @unprocessed or (state.reused? and closed?(reason)) -> {0, state}
       true -> nil
     end
   end
@@ -663,11 +684,40 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     case Process.get(@refusals) do
       refusals when refusals < @max_refusals ->
         Process.put(@refusals, refusals + 1)
-        state
+        {refusal_wait(refusals + 1), state}
 
       _limit ->
         nil
     end
+  end
+
+  @doc false
+  # The wait in milliseconds before the new attempt `attempt` (1, 2, ...)
+  # of a request that the server refused. The rule is the rule of the
+  # HTTP/2 client of Go (`http2.Transport.RoundTrip`): the first new
+  # attempt goes at once. The new attempt n waits 2^(n - 2) times the base
+  # time, and a random time from 0 to 10 % of that wait more. Thus the
+  # clients that a server refused at the same time do not come back at the
+  # same time. No Standard gives the base time: it is the setting
+  # `:refused_retry_delay` (1000 ms by default). The value 0 gives no wait.
+  @spec refusal_wait(pos_integer()) :: non_neg_integer()
+  def refusal_wait(1), do: 0
+
+  def refusal_wait(attempt) do
+    base = Application.get_env(:web, :refused_retry_delay, @default_refused_retry_delay)
+    wait = base * Integer.pow(2, attempt - 2)
+    wait + :rand.uniform(div(wait, 10) + 1) - 1
+  end
+
+  # The wait before a new attempt. A timer sends a message, thus the
+  # process answers each other message in the wait: an abort or the end of
+  # the owner stops the wait (see `stop_phase/1`). The request has no
+  # stream in the wait: the field `request_ref` has the timer. The receive
+  # timeout does not apply, as before the first attempt: the time starts
+  # again when the new attempt is on the network.
+  defp wait(state, time) do
+    timer = :erlang.start_timer(time, self(), :retry)
+    put(%{state | phase: :wait, request_ref: timer, deadline: :infinity})
   end
 
   # The pool gives only a connection that is open for requests, thus a
@@ -682,7 +732,8 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
     case retry(state, reason) do
       nil -> fail(state, reason)
-      state -> start_multiplex(%{state | kind: :head})
+      {0, state} -> start_multiplex(%{state | kind: :head})
+      {time, state} -> wait(state, time)
     end
   end
 
@@ -974,6 +1025,13 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     end
 
     release(%{state | connector: nil}, :closed)
+  end
+
+  # The timer of a wait stops. A message of a timer that ended before the
+  # stop finds no wait: the process ignores it.
+  defp stop_phase(%{phase: :wait} = state) do
+    :erlang.cancel_timer(state.request_ref)
+    %{state | request_ref: nil}
   end
 
   defp stop_phase(%{multiplex: pid} = state) when is_pid(pid) do

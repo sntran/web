@@ -9,6 +9,9 @@ defmodule Web.FetchHTTP2RefusalTest do
   #   * A request on a connection whose server accepted a stream (the error
   #     `:unprocessed`) goes again with no limit: each such connection did
   #     work for a request.
+  #   * The first new attempt after a refusal goes at once. The second one
+  #     comes after a wait: the setting `:refused_retry_delay` gives its
+  #     base time. The tests of the limit use a small base time.
   #
   # The server of a test is a process that reads the frames of the client
   # and sends the frames of a script. The tests start the connection pools
@@ -17,10 +20,12 @@ defmodule Web.FetchHTTP2RefusalTest do
   use Web
 
   alias Web.Dispatcher.HTTP.Conn
+  alias Web.Dispatcher.HTTP.Exchange
   alias Web.Dispatcher.HTTP.HTTP2
   alias Web.Dispatcher.HTTP.HTTP2.Frame
   alias Web.Dispatcher.HTTP.Multiplex
   alias Web.Dispatcher.HTTP.Pool
+  alias Web.Test.Signals
 
   @moduletag capture_log: true
 
@@ -174,8 +179,75 @@ defmodule Web.FetchHTTP2RefusalTest do
     cause
   end
 
+  # The script of a server, and the time of each stream at the server: the
+  # server sends `{:at, microseconds}` to the test before its answer.
+  defp timed(script) do
+    test = self()
+
+    fn connection, id ->
+      send(test, {:at, System.monotonic_time(:microsecond)})
+      script.(connection, id)
+    end
+  end
+
+  # The times of the streams that the server got until now.
+  defp times(acc \\ []) do
+    receive do
+      {:at, time} -> times([time | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
+  end
+
+  # The test sees each wait of a request before a new attempt: a call trace
+  # of `Exchange.wait/2` in each new process, and its return.
+  defp trace_waits do
+    :erlang.trace_pattern({Exchange, :wait, 2}, [{:_, [], [{:return_trace}]}], [:local])
+    :erlang.trace(:new_processes, true, [:call])
+
+    on_exit(fn ->
+      :erlang.trace(:new_processes, false, [:call])
+      :erlang.trace_pattern({Exchange, :wait, 2}, false, [:local])
+    end)
+  end
+
+  # The process of a request is in its wait: the state is complete when
+  # `Exchange.wait/2` returns. Returns the timer of the wait. The receive
+  # timeout does not apply in the wait.
+  defp in_wait(pid) do
+    assert_receive {:trace, ^pid, :return_from, {Exchange, :wait, 2}, :ok}, 5_000
+    assert %{phase: :wait, request_ref: timer, deadline: :infinity} = exchange(pid)
+    timer
+  end
+
+  defp exchange(pid) do
+    {:dictionary, dictionary} = Process.info(pid, :dictionary)
+    :proplists.get_value({Exchange, :state}, dictionary)
+  end
+
+  # Each trace message that a process sent until now is in the mailbox.
+  defp trace_delivered do
+    ref = :erlang.trace_delivered(:all)
+    assert_receive {:trace_delivered, :all, ^ref}, 5_000
+  end
+
+  # An abort of the signal in the wait: the request rejects with the reason
+  # of the signal. The timer of the wait stops, and the request does not go
+  # again.
+  defp abort_in_wait(url) do
+    controller = AbortController.new()
+    promise = fetch(url, signal: controller.signal)
+    timer = in_wait(promise.pid)
+
+    AbortController.abort(controller, :stop)
+    assert catch_exit(await(promise)) == :stop
+    assert :erlang.read_timer(timer) == false
+    assert %{phase: :closed} = exchange(promise.pid)
+  end
+
   describe "a request on the shared connection" do
     setup do
+      set_env(:refused_retry_delay, 10)
       use_protocols([:http2])
     end
 
@@ -336,6 +408,55 @@ defmodule Web.FetchHTTP2RefusalTest do
       assert request.(Multiplex.get(origin)) == {:http2, :unprocessed}
     end
 
+    # The server gets the third attempt after the wait. The time is a
+    # lower bound only: a busy machine can make it longer.
+    test "waits before the second new attempt when the server refuses its stream" do
+      set_env(:refused_retry_delay, 100)
+
+      url =
+        server(:gen_tcp, timed(fn _connection, id -> if id <= 3, do: :refuse, else: :answer end))
+
+      assert text(url) == "1"
+      assert streams() == [{1, 1}, {1, 3}, {1, 5}]
+      assert [_first, second, third] = times()
+      assert third - second >= 100_000
+    end
+
+    test "waits before the second new attempt when the server accepts no stream of a connection" do
+      set_env(:refused_retry_delay, 100)
+
+      url =
+        server(
+          :gen_tcp,
+          timed(fn connection, _id -> if connection <= 2, do: {:goaway, 0}, else: :answer end)
+        )
+
+      assert text(url) == "3"
+      assert streams() == [{1, 1}, {2, 1}, {3, 1}]
+      assert [_first, second, third] = times()
+      assert third - second >= 100_000
+    end
+
+    # The wait is longer than the test: only the abort can end it.
+    test "rejects at once at an abort in the wait, and does not go again" do
+      set_env(:refused_retry_delay, 3_600_000)
+      trace_waits()
+      url = server(:gen_tcp, fn _connection, _id -> :refuse end)
+      abort_in_wait(url)
+      assert streams() == [{1, 1}, {1, 3}]
+    end
+
+    test "does not wait with the setting 0" do
+      set_env(:refused_retry_delay, 0)
+      trace_waits()
+      url = server(:gen_tcp, fn _connection, id -> if id <= 3, do: :refuse, else: :answer end)
+      assert text(url) == "1"
+      assert streams() == [{1, 1}, {1, 3}, {1, 5}]
+
+      trace_delivered()
+      refute_received {:trace, _pid, :call, {Exchange, :wait, _arguments}}
+    end
+
     test "does not go again with a body from a stream" do
       url = server(:gen_tcp, fn _connection, _id -> :refuse end)
       body = ReadableStream.from(["a"])
@@ -386,6 +507,7 @@ defmodule Web.FetchHTTP2RefusalTest do
 
   describe "a request on a connection of the pool" do
     setup do
+      set_env(:refused_retry_delay, 10)
       use_protocols([:http1, :http2])
     end
 
@@ -415,6 +537,55 @@ defmodule Web.FetchHTTP2RefusalTest do
       assert streams() == [{1, 1}, {2, 1}, {3, 1}]
     end
 
+    test "waits before the second new attempt when the server refuses its stream" do
+      set_env(:refused_retry_delay, 100)
+
+      url =
+        server(
+          :ssl,
+          timed(fn connection, _id -> if connection <= 2, do: :refuse, else: :answer end)
+        )
+
+      assert text(url) == "3"
+      assert streams() == [{1, 1}, {2, 1}, {3, 1}]
+      assert [_first, second, third] = times()
+      assert third - second >= 100_000
+    end
+
+    test "rejects at once at an abort in the wait, and does not go again" do
+      set_env(:refused_retry_delay, 3_600_000)
+      trace_waits()
+      url = server(:ssl, fn _connection, _id -> :refuse end)
+      abort_in_wait(url)
+      assert streams() == [{1, 1}, {2, 1}]
+    end
+
+    # The process of the request is the promise: a pending promise stops
+    # when the process that made it stops.
+    test "stops the wait when the caller stops" do
+      set_env(:refused_retry_delay, 3_600_000)
+      trace_waits()
+      url = server(:ssl, fn _connection, _id -> :refuse end)
+      test = self()
+
+      caller =
+        spawn(fn ->
+          send(test, {:promise, fetch(url)})
+
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+      assert_receive {:promise, %Promise{pid: pid}}, 5_000
+      timer = in_wait(pid)
+      ref = Signals.monitor(pid)
+      send(caller, :stop)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 5_000
+      assert :erlang.read_timer(timer) == false
+      assert streams() == [{1, 1}, {2, 1}]
+    end
+
     # The first connection processes a request, and closes for new streams
     # at the second request: that attempt does not count. Then 2 connections
     # accept no stream, and the request still goes again.
@@ -438,6 +609,32 @@ defmodule Web.FetchHTTP2RefusalTest do
 
       assert text(url) == "4"
       assert streams() == [{1, 1}, {1, 3}, {2, 1}, {3, 1}, {4, 1}]
+    end
+  end
+
+  # The wait in real time is too long for a test: these tests examine the
+  # computation of the wait.
+  describe "the wait before a new attempt" do
+    test "is 0 before the first new attempt, and 1 s and from 0 to 100 ms more before the second" do
+      # The setting has no value: the default applies.
+      assert Application.get_env(:web, :refused_retry_delay) == nil
+      assert Exchange.refusal_wait(1) == 0
+      waits = for _sample <- 1..1_000, do: Exchange.refusal_wait(2)
+      assert Enum.min(waits) >= 1_000
+      assert Enum.max(waits) <= 1_100
+      # The random part changes.
+      assert length(Enum.uniq(waits)) > 1
+    end
+
+    test "has the base time of the setting :refused_retry_delay" do
+      set_env(:refused_retry_delay, 0)
+      assert Exchange.refusal_wait(2) == 0
+
+      set_env(:refused_retry_delay, 50)
+      waits = for _sample <- 1..1_000, do: Exchange.refusal_wait(2)
+      assert Enum.min(waits) >= 50
+      assert Enum.max(waits) <= 55
+      assert Exchange.refusal_wait(1) == 0
     end
   end
 end

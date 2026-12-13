@@ -609,6 +609,83 @@ All notable changes to this project are documented in this file.
   - `tla/EventSource.tla`, its model checks with a `Bug` value for each
     rule, and a conformance test.
   - The WPT files of `eventsource/` run in QuickJS: 66 of 84 tests pass.
+- `Web.WebSocket`, a client of the WebSocket protocol (RFC 6455), as
+  `WebSocket` of the WHATWG WebSockets Standard: `new/1,2` (one
+  subprotocol or a list), `url/1`, `ready_state/1`, `buffered_amount/1`,
+  `extensions/1`, `protocol/1`, `binary_type/1,2`, `connecting/0`,
+  `open/0`, `closing/0`, `closed/0`, `onopen/1,2`, `onmessage/1,2`,
+  `onerror/1,2`, `onclose/1,2`, `add_event_listener/3,4`,
+  `remove_event_listener/3,4`, `dispatch_event/2`, `send/2` (a string, a
+  `Web.Blob`, a `Web.ArrayBuffer`, or a view), and `close/1,2,3`.
+  - Each socket has one process, and one linked process that connects and
+    then writes the bytes. Thus a slow server does not stop the reads, and
+    `close/3` works during the connect.
+  - The socket reads the next bytes only after the listeners of the
+    earlier message returned. The ready state, `buffered_amount/1`, and the
+    binary type are `:atomics` cells: a read sends no message.
+  - The opening handshake is a request of HTTP/1.1 on the TCP and TLS
+    client of `fetch`, with the checks of RFC 6455. A TLS connection
+    offers only `http/1.1` with ALPN. The closing handshake works in each
+    order.
+  - A socket stays until its connection closed, or until the process that
+    made it stops. Then an open socket starts the closing handshake with
+    no status code. `Web.using/2` closes it, and `use Web` aliases
+    `WebSocket`, `CloseEvent`, `WebSocketStream`, and `WebSocketError`.
+- `Web.WebSocketStream` and `Web.WebSocketError`, from the pull request
+  whatwg/websockets#48 of the WebSockets Standard. The pull request is not
+  merged: the interface can change.
+  - The promise `opened` gives the readable side, the writable side, the
+    extensions, and the subprotocol. The promise `closed` gives the close
+    code and the reason, or rejects with a `Web.WebSocketError`.
+  - The readable side gives one chunk for each message: a string, or a
+    `Web.Uint8Array`. The socket reads the next message only when the
+    readable side wants a chunk.
+  - The option `:signal` aborts the opening handshake. `close/1,2` takes
+    `close_code:` and `reason:`.
+- `Web.CloseEvent`: the event `close` of a WebSocket, with `was_clean`,
+  `code`, and `reason`.
+- The extension `permessage-deflate` (RFC 7692) for `Web.WebSocket` and
+  `Web.WebSocketStream`, with `:zlib`. The client offers it with
+  `client_max_window_bits`, and accepts each parameter of the RFC in the
+  response.
+- The settings `:proxy`, `:connect_timeout`, `:receive_timeout` (for the
+  response of the opening handshake), and `:tls_options` apply to a
+  WebSocket. Through a proxy, the connection always uses a `CONNECT`
+  tunnel: a `ws:` URL uses the proxy of `http:`, and a `wss:` URL the
+  proxy of `https:`.
+- The setting `config :web, web_socket_max_message_size: bytes`: the
+  largest message that a `Web.WebSocket` or a `Web.WebSocketStream`
+  receives, after the reassembly of its fragments and after the
+  decompression (a text counts its UTF-8 bytes). The default is 67108864
+  (64 MiB), and `:infinity` gives no limit. A larger message fails the
+  connection with the status code 1009. The socket refuses a frame at its
+  header and stops the decompression at the limit: it never keeps the
+  bytes of a larger message, thus a server cannot use all the memory of
+  the node. `new/2` raises `ArgumentError` for a value that is not valid.
+  The messages that the client sends have no limit.
+- `Web.fetch/2` rejects with a `Web.WebSocketError` that a dispatcher gives
+  as its error, with no change, as it does for each `Web.DOMException`.
+- `tla/WebSocket.tla`, its model checks with a `Bug` value for each rule,
+  and a conformance test that compares the process of a socket with the
+  specification.
+- The shared HTTP/2 connection (`http_protocols: [:http2]`) can open
+  tunnels of the extended `CONNECT` (RFC 8441) for the WebSocket engine.
+  There is no public function yet.
+  - The connection sends an extended `CONNECT` only after the server sent
+    SETTINGS_ENABLE_CONNECT_PROTOCOL with the value 1.
+  - A tunnel counts in the concurrent streams of the server, and uses the
+    flow control of its stream and of the connection. An owner that does
+    not read holds one window of 4 MiB at most, and the other streams
+    continue.
+  - `tla/Http2Tunnel.tla`, its model checks, and a conformance test. The
+    tests also use the HTTP/2 server of Node.js.
+- The WPT server of the QuickJS runner has the WebSocket ports of
+  `wptserve`: `ports[ws][0]`, and `ports[wss][0]` with TLS and a
+  certificate for each host name of WPT. The runner makes the certificate
+  one time for each run. The ports do the opening handshake, the frames,
+  the closing handshake, and `permessage-deflate`, as `pywebsocket3` at
+  the pinned commit. 26 handlers of `websockets/handlers/*_wsh.py` are in
+  Elixir.
 
 ### Changed
 
@@ -1816,6 +1893,9 @@ All notable changes to this project are documented in this file.
 
 ### Security
 
+- A server that sends SETTINGS_ENABLE_CONNECT_PROTOCOL with the value 0
+  after the value 1 causes a connection error of the type PROTOCOL_ERROR,
+  as RFC 8441 specifies.
 - The password of a proxy is never in a cause, an `inspect`, or a log
   line.
 - The library does not read `HTTP_PROXY` in upper case ("httpoxy").
@@ -1854,6 +1934,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- After a GOAWAY frame, a request in the queue of a shared HTTP/2
+  connection (`http_protocols: [:http2]`) gets its error at once and goes
+  again on a new connection. Before, it waited until the streams that ran
+  on the old connection ended.
 - A request on a shared HTTP/2 connection (`http_protocols: [:http2]`)
   that the connection refuses, for example for a header list above the
   limit of the server, rejects with its cause, and the connection stays

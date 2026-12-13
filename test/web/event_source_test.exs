@@ -43,7 +43,17 @@ defmodule Web.EventSourceTest do
     :ok = Server.respond(conn, 200, @stream)
     :ok = Server.chunk(conn, "retry: 0\n")
     assert_receive {:event, "open", _event, 1}
+    await_retry(source)
     {source, conn}
+  end
+
+  # The event source reads the field `retry` after the open event. A test
+  # that stops the connection before that waits for the default time.
+  defp await_retry(source) do
+    case state(source) do
+      %{reconnection_time: 0} -> :ok
+      _other -> await_retry(source)
+    end
   end
 
   # The state of the process: a call that it answers after its earlier

@@ -28,6 +28,10 @@ defmodule Web.Internal.WebSocket.Deflate do
   # of each smaller window, thus `server_max_window_bits` has no effect on
   # it. It keeps its history between the messages: with
   # `server_no_context_takeover`, the server does not use that history.
+  #
+  # A small payload can inflate to many GiB. Thus the decompression has a
+  # limit: it inflates parts of 16 KiB (`:zlib.safeInflate/2`), and stops
+  # at the first part that makes the output larger than the limit.
 
   import Bitwise
 
@@ -236,13 +240,36 @@ defmodule Web.Internal.WebSocket.Deflate do
   @doc """
   Decompresses the payload of one frame of a compressed message. `last`
   is true for the last frame: the four bytes `00 00 FF FF` follow it.
-  Raises `ErlangError` for data that is not valid.
+  `room` is the largest size of the output: a larger output gives
+  `:too_large`, and the function then keeps at most `room` bytes and one
+  part of 16 KiB. After `:too_large`, the context is not usable. Raises
+  `ErlangError` for data that is not valid.
   """
-  @spec decompress(t(), binary(), boolean()) :: binary()
-  def decompress(%{inflate: inflate}, data, last) do
-    output = :zlib.inflate(inflate, data)
-    output = if last, do: [output | :zlib.inflate(inflate, @tail)], else: output
-    IO.iodata_to_binary(output)
+  @spec decompress(t(), binary(), boolean(), non_neg_integer() | :infinity) ::
+          {:ok, binary()} | :too_large
+  def decompress(%{inflate: inflate}, data, last, room \\ :infinity) do
+    input = if last, do: [data, @tail], else: data
+    inflate(inflate, :zlib.safeInflate(inflate, input), [], room)
+  end
+
+  defp inflate(inflate, {status, output}, parts, room) do
+    case take(room, output) do
+      :too_large ->
+        :too_large
+
+      room when status == :continue ->
+        inflate(inflate, :zlib.safeInflate(inflate, []), [parts | output], room)
+
+      _room ->
+        {:ok, IO.iodata_to_binary([parts | output])}
+    end
+  end
+
+  defp take(:infinity, _output), do: :infinity
+
+  defp take(room, output) do
+    room = room - IO.iodata_length(output)
+    if room < 0, do: :too_large, else: room
   end
 
   @doc "Releases the contexts."

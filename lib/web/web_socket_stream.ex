@@ -62,7 +62,9 @@ defmodule Web.WebSocketStream do
 
   When the connection closed cleanly, the readable side closes, and the
   writable side gets an `InvalidStateError`. Else the two sides get the
-  `Web.WebSocketError` of `closed`.
+  `Web.WebSocketError` of `closed`. A message that is larger than the
+  setting `web_socket_max_message_size` fails the connection: see
+  `Web.WebSocket`.
 
   ## Processes
 
@@ -115,7 +117,8 @@ defmodule Web.WebSocketStream do
 
   Raises `Web.DOMException` with the name `SyntaxError` for a URL or a
   subprotocol that is not valid: see `Web.WebSocket.new/2`. Raises
-  `Web.TypeError` for an option that is not valid.
+  `Web.TypeError` for an option that is not valid, and `ArgumentError` for
+  a value of the setting `web_socket_max_message_size` that is not valid.
 
   ## Examples
 
@@ -132,6 +135,8 @@ defmodule Web.WebSocketStream do
     protocols = Handshake.protocols!(protocols)
 
     if Web.AbortSignal.aborted?(signal) do
+      # The same checks as a socket that starts.
+      _limit = Engine.max_message_size!()
       reason = Web.AbortSignal.reason(signal)
       opened = Promise.reject(reason)
       closed = Promise.reject(reason)

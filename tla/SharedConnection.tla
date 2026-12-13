@@ -26,11 +26,20 @@
 (* stream when a response comes, and when its GOAWAY frame tells a stream   *)
 (* that the server processed.                                               *)
 (*                                                                          *)
+(* The first new attempt after a refusal that counts goes at once. Before   *)
+(* each later one, the request waits: a server can refuse for a short time. *)
+(* The wait is a timer message (see `wait/2` in Exchange), thus the signal  *)
+(* of the request can abort it in the wait, and its caller can stop. The    *)
+(* request then ends at once, and the timer stops. The model has no time:   *)
+(* the wait is a state of the request.                                      *)
+(*                                                                          *)
 (* The module shows that the server processes each request one time at     *)
 (* most, that a connection has no more streams than the server allows,     *)
 (* that a request gives an error only after a failure of a connection or    *)
 (* at the limit of the refusals, that a request has no more refusals than   *)
-(* the limit, and that each request ends.                                   *)
+(* the limit, that a request waits before each new attempt after its second *)
+(* refusal, that an abort in the wait ends the request at once, and that    *)
+(* each request ends.                                                       *)
 (*                                                                          *)
 (* The constant Bug is "none" for the design. Each other value removes one  *)
 (* rule of the design.                                                      *)
@@ -46,7 +55,8 @@ CONSTANTS
 Conns == 0..MaxConns
 
 VARIABLES
-    req,      \* each request: "new", "queued", "open", "processed", "done", "error"
+    req,      \* each request: "new", "queued", "open", "processed", "done", "error",
+              \* "waiting" (the wait before a new attempt), or "aborted"
     on,       \* the connection of each request
     runs,     \* the number of times that the server processed each request
     conn,     \* each connection: "none", "open", "broken", "goaway", or "closed".
@@ -57,10 +67,15 @@ VARIABLES
     accepted, \* each connection: TRUE after a response showed the client
               \* a stream that the server accepted
     refusals, \* the refusals that the client counted for each request
-    denied    \* the refusals of each request that must count, from the
+    denied,   \* the refusals of each request that must count, from the
               \* facts and not from the variable `accepted`
+    waited,   \* the waits of each request that ended with a new attempt
+    aborted   \* each request: TRUE after an abort in the wait
 
-vars == <<req, on, runs, conn, current, broke, accepted, refusals, denied>>
+vars == <<req, on, runs, conn, current, broke, accepted, refusals, denied, waited, aborted>>
+
+\* The variables of the wait, for the actions that do not change them.
+waitVars == <<waited, aborted>>
 
 Init ==
     /\ req = [r \in Requests |-> "new"]
@@ -72,6 +87,8 @@ Init ==
     /\ accepted = [c \in Conns |-> FALSE]
     /\ refusals = [r \in Requests |-> 0]
     /\ denied = [r \in Requests |-> 0]
+    /\ waited = [r \in Requests |-> 0]
+    /\ aborted = [r \in Requests |-> FALSE]
 
 Streams(c) == {r \in Requests : on[r] = c /\ req[r] \in {"open", "processed"}}
 
@@ -90,11 +107,15 @@ Answered(c) == \E r \in Requests : on[r] = c /\ req[r] = "done"
 Counts(shown) == ~shown \/ Bug = "count_with_progress"
 
 \* The next state of a request that the server did not process: it goes
-\* again, or it gives an error at the limit of the refusals.
+\* again, or it gives an error at the limit of the refusals. After a
+\* refusal that counts, the first new attempt goes at once, and each later
+\* one waits. With the Bug "no_wait", no new attempt waits.
 Again(r, shown) ==
     IF Counts(shown) /\ refusals[r] >= MaxRefusals /\ Bug # "no_refusal_limit"
       THEN "error"
-      ELSE "new"
+      ELSE IF Counts(shown) /\ refusals[r] >= 1 /\ Bug # "no_wait"
+        THEN "waiting"
+        ELSE "new"
 
 \* The refusals after the requests `back` did not run on a connection.
 \* The two numbers stop after the limit: the model stays finite.
@@ -118,21 +139,21 @@ Submit(r) ==
     /\ req[r] = "new" /\ conn[current] \in {"open", "broken"}
     /\ req' = [req EXCEPT ![r] = "queued"]
     /\ on' = [on EXCEPT ![r] = current]
-    /\ UNCHANGED <<runs, conn, current, broke, accepted, refusals, denied>>
+    /\ UNCHANGED <<runs, conn, current, broke, accepted, refusals, denied, waitVars>>
 
 \* A request in the queue gets a stream when the server allows one more.
 Start(r) ==
     /\ req[r] = "queued" /\ conn[on[r]] = "open"
     /\ Cardinality(Streams(on[r])) < MaxStreams \/ Bug = "no_limit"
     /\ req' = [req EXCEPT ![r] = "open"]
-    /\ UNCHANGED <<on, runs, conn, current, broke, accepted, refusals, denied>>
+    /\ UNCHANGED <<on, runs, conn, current, broke, accepted, refusals, denied, waitVars>>
 
 \* The server processes the request of a stream.
 Process(r) ==
     /\ req[r] = "open" /\ conn[on[r]] \in {"open", "goaway"}
     /\ req' = [req EXCEPT ![r] = "processed"]
     /\ runs' = [runs EXCEPT ![r] = @ + 1]
-    /\ UNCHANGED <<on, conn, current, broke, accepted, refusals, denied>>
+    /\ UNCHANGED <<on, conn, current, broke, accepted, refusals, denied, waitVars>>
 
 \* The response comes: the connection shows a stream that the server
 \* accepted.
@@ -140,7 +161,7 @@ Respond(r) ==
     /\ req[r] = "processed" /\ conn[on[r]] \in {"open", "goaway"}
     /\ req' = [req EXCEPT ![r] = "done"]
     /\ accepted' = [accepted EXCEPT ![on[r]] = TRUE]
-    /\ UNCHANGED <<on, runs, conn, current, broke, refusals, denied>>
+    /\ UNCHANGED <<on, runs, conn, current, broke, refusals, denied, waitVars>>
 
 \* The server refuses the stream of a request, and does not process it. The
 \* refusal counts always.
@@ -149,13 +170,13 @@ Refuse(r) ==
     /\ req' = [req EXCEPT ![r] = Again(r, FALSE)]
     /\ refusals' = Counted({r}, FALSE)
     /\ denied' = Denied({r}, FALSE)
-    /\ UNCHANGED <<on, runs, conn, current, broke, accepted>>
+    /\ UNCHANGED <<on, runs, conn, current, broke, accepted, waitVars>>
 
 \* The socket of a connection closes, and the client does not know it yet.
 SocketCloses(c) ==
     /\ conn[c] = "open" /\ c < MaxConns
     /\ conn' = [conn EXCEPT ![c] = "broken"]
-    /\ UNCHANGED <<req, on, runs, current, broke, accepted, refusals, denied>>
+    /\ UNCHANGED <<req, on, runs, current, broke, accepted, refusals, denied, waitVars>>
 
 \* The next request starts a new connection when the current one takes no
 \* new streams.
@@ -163,7 +184,7 @@ NewConnection ==
     /\ conn[current] \in {"goaway", "closed"} /\ current < MaxConns
     /\ current' = current + 1
     /\ conn' = [conn EXCEPT ![current + 1] = "open"]
-    /\ UNCHANGED <<req, on, runs, broke, accepted, refusals, denied>>
+    /\ UNCHANGED <<req, on, runs, broke, accepted, refusals, denied, waitVars>>
 
 \* The GOAWAY frame of a connection tells the last stream that the server
 \* accepted: the connection shows an accepted stream when the server
@@ -189,7 +210,7 @@ GoAway(c) ==
     /\ req' = [r \in Requests |-> AtGoAway(r, c)]
     /\ refusals' = Counted(Back(c), Shown(c))
     /\ denied' = Denied(Back(c), Served(c))
-    /\ UNCHANGED <<on, runs, current, broke, accepted>>
+    /\ UNCHANGED <<on, runs, current, broke, accepted, waitVars>>
 
 \* The next state of a request on a connection that fails. A stream can
 \* have run on the server: it gives an error. A request in the queue did
@@ -208,7 +229,7 @@ Fail(c) ==
     /\ refusals' = Counted(Queued(c), accepted[c])
     /\ denied' = Denied(Queued(c), Answered(c))
     /\ broke' = [r \in Requests |-> broke[r] \/ r \in Streams(c)]
-    /\ UNCHANGED <<on, runs, current, accepted>>
+    /\ UNCHANGED <<on, runs, current, accepted, waitVars>>
 
 \* The client reads the close of a socket that closed: the connection fails.
 Notice(c) ==
@@ -218,7 +239,7 @@ Notice(c) ==
     /\ refusals' = Counted(Queued(c), accepted[c])
     /\ denied' = Denied(Queued(c), Answered(c))
     /\ broke' = [r \in Requests |-> broke[r] \/ r \in Streams(c)]
-    /\ UNCHANGED <<on, runs, current, accepted>>
+    /\ UNCHANGED <<on, runs, current, accepted, waitVars>>
 
 \* The write of a request in the queue fails on a socket that closed. The
 \* server did not get the request: it goes again, and the connection fails
@@ -236,16 +257,35 @@ WriteFails(r) ==
               /\ refusals' = Counted(Queued(on[r]), accepted[on[r]])
               /\ denied' = Denied(Queued(on[r]), Answered(on[r]))
               /\ broke' = [q \in Requests |-> broke[q] \/ q \in Streams(on[r])]
-    /\ UNCHANGED <<on, runs, current, accepted>>
+    /\ UNCHANGED <<on, runs, current, accepted, waitVars>>
+
+\* The timer of the wait sends its message: the request goes again. The
+\* count stops after the limit: the model stays finite.
+Resume(r) ==
+    /\ req[r] = "waiting"
+    /\ req' = [req EXCEPT ![r] = "new"]
+    /\ waited' = [waited EXCEPT ![r] = IF @ < MaxRefusals THEN @ + 1 ELSE @]
+    /\ UNCHANGED <<on, runs, conn, current, broke, accepted, refusals, denied, aborted>>
+
+\* The signal of the request aborts it in the wait, or the caller of the
+\* request stops. The request ends at once, and the timer stops. With the
+\* Bug "abort_keeps_wait", the wait continues, and its end sends the
+\* request again.
+Abort(r) ==
+    /\ req[r] = "waiting" /\ ~aborted[r]
+    /\ aborted' = [aborted EXCEPT ![r] = TRUE]
+    /\ req' = IF Bug = "abort_keeps_wait" THEN req ELSE [req EXCEPT ![r] = "aborted"]
+    /\ UNCHANGED <<on, runs, conn, current, broke, accepted, refusals, denied, waited>>
 
 \* Each request ended: nothing more occurs.
 Done ==
-    /\ \A r \in Requests : req[r] \in {"done", "error"}
+    /\ \A r \in Requests : req[r] \in {"done", "error", "aborted"}
     /\ UNCHANGED vars
 
 Next ==
     \/ \E r \in Requests :
         Submit(r) \/ Start(r) \/ Process(r) \/ Respond(r) \/ Refuse(r) \/ WriteFails(r)
+        \/ Resume(r) \/ Abort(r)
     \/ \E c \in Conns : GoAway(c) \/ Fail(c) \/ SocketCloses(c) \/ Notice(c)
     \/ NewConnection
     \/ Done
@@ -253,7 +293,7 @@ Next ==
 Fairness ==
     /\ \A r \in Requests :
         /\ WF_vars(Submit(r)) /\ WF_vars(Start(r)) /\ WF_vars(Process(r))
-        /\ WF_vars(Respond(r)) /\ WF_vars(WriteFails(r))
+        /\ WF_vars(Respond(r)) /\ WF_vars(WriteFails(r)) /\ WF_vars(Resume(r))
     /\ \A c \in Conns : WF_vars(Notice(c))
     /\ WF_vars(NewConnection)
 
@@ -263,7 +303,8 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 \* Properties
 
 TypeOK ==
-    /\ req \in [Requests -> {"new", "queued", "open", "processed", "done", "error"}]
+    /\ req \in [Requests ->
+                {"new", "queued", "open", "processed", "done", "error", "waiting", "aborted"}]
     /\ on \in [Requests -> Conns]
     /\ runs \in [Requests -> 0..2]
     /\ conn \in [Conns -> {"none", "open", "broken", "goaway", "closed"}]
@@ -272,6 +313,8 @@ TypeOK ==
     /\ accepted \in [Conns -> BOOLEAN]
     /\ refusals \in [Requests -> 0..(MaxRefusals + 1)]
     /\ denied \in [Requests -> 0..(MaxRefusals + 2)]
+    /\ waited \in [Requests -> 0..MaxRefusals]
+    /\ aborted \in [Requests -> BOOLEAN]
 
 \* The server processes each request one time at most: a request goes
 \* again only when the server did not process it.
@@ -293,6 +336,17 @@ ErrorOnlyAfterFailure ==
 \* attempts.
 RefusalsBounded == \A r \in Requests : denied[r] <= MaxRefusals + 1
 
+\* A request goes again after its second refusal that counts only after a
+\* wait: the first new attempt goes at once, and each later one waits.
+WaitBeforeAgain ==
+    \A r \in Requests :
+        req[r] \in {"new", "queued", "open", "processed", "done"} =>
+            waited[r] + 1 >= refusals[r]
+
+\* An abort in the wait ends the request at once: no new attempt of the
+\* request goes to the server.
+AbortEndsRequest == \A r \in Requests : aborted[r] => req[r] = "aborted"
+
 \* Each request ends.
-EachRequestEnds == \A r \in Requests : <>(req[r] \in {"done", "error"})
+EachRequestEnds == \A r \in Requests : <>(req[r] \in {"done", "error", "aborted"})
 =============================================================================

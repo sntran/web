@@ -7,6 +7,12 @@ defmodule Web.TLA.ModelCheckTest do
   # sure that a property finds it. Thus a property that cannot fail is found.
   use ExUnit.Case, async: true
 
+  # A model check is work of the processor, with no wait. The largest checks
+  # take approximately 12 s alone. In a run with coverage on a busy machine,
+  # they took more than the time limit of 30 s. The time limit stops only a
+  # check that does not end.
+  @moduletag timeout: 120_000
+
   alias Web.Test.SpecModel
 
   defp bug(name), do: {~s(Bug = "none"), ~s(Bug = "#{name}")}

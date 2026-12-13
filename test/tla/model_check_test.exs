@@ -2150,4 +2150,81 @@ defmodule Web.TLA.ModelCheckTest do
       assert_violates(SpecModel.check("WebSocket", bug("holder_ignored")), "HolderStopEnds")
     end
   end
+
+  describe "WebSocketTunnel" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("WebSocketTunnel"))
+    end
+
+    test "a tunnel for the setting [:http1] is found" do
+      assert_violates(SpecModel.check("WebSocketTunnel", bug("tunnel_on_h1")), "TunnelChosen")
+    end
+
+    test "a tunnel of [:http1, :http2] that starts a connection is found" do
+      assert_violates(
+        SpecModel.check("WebSocketTunnel", bug("mixed_starts_connection")),
+        "TunnelChosen"
+      )
+    end
+
+    test "a new attempt that does not do the choice of the transport again is found" do
+      assert_violates(
+        SpecModel.check("WebSocketTunnel", bug("retry_ignores_choice")),
+        "TunnelChosen"
+      )
+    end
+
+    test "a server with no extended CONNECT that fails the handshake is found" do
+      assert_violates(
+        SpecModel.check("WebSocketTunnel", bug("no_fallback")),
+        "NoExtendedFallsBack"
+      )
+    end
+
+    test "a tunnel that the server did not process, with no new attempt, is found" do
+      assert_violates(
+        SpecModel.check("WebSocketTunnel", bug("no_retry")),
+        "UnprocessedRetried"
+      )
+    end
+
+    test "new attempts with no limit are found" do
+      assert_violates(
+        SpecModel.check("WebSocketTunnel", bug("retry_forever")),
+        "TunnelsBounded"
+      )
+    end
+
+    test "a new attempt that keeps the first tunnel is found" do
+      assert_violates(
+        SpecModel.check("WebSocketTunnel", bug("keep_old_tunnel")),
+        "OneLiveTunnel"
+      )
+    end
+
+    test "a failed handshake that keeps its tunnel is found" do
+      assert_violates(SpecModel.check("WebSocketTunnel", bug("fail_keeps_tunnel")), "Released")
+    end
+
+    test "a tunnel with no timer of the response is found" do
+      assert_violates(
+        SpecModel.check("WebSocketTunnel", bug("no_handshake_timer")),
+        "HandshakeEnds"
+      )
+    end
+
+    test "a new timer for the new attempt is found" do
+      assert_violates(
+        SpecModel.check("WebSocketTunnel", bug("timer_per_attempt")),
+        "HandshakeTimeBound"
+      )
+    end
+
+    test "a new tunnel after the open is found" do
+      assert_violates(
+        SpecModel.check("WebSocketTunnel", bug("retry_after_open")),
+        "NoTunnelAfterOpen"
+      )
+    end
+  end
 end

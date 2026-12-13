@@ -1,0 +1,22 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Cannot transfer ArrayBuffer detached while the message was serialized": "runner: the global object has no postMessage()",
+    "Cannot transfer ImageBitmap detached while the message was serialized": "runner: the document of a window file has only a title, thus no elements",
+    "Cannot transfer MessagePort detached while the message was serialized": "runner: the global object has no postMessage()",
+    "Cannot transfer OffscreenCanvas detached while the message was serialized": "runner: no OffscreenCanvas",
+    "Cannot transfer all objects": "runner: no Image",
+    "Cannot transfer the same ArrayBuffer twice": "runner: the global object has no postMessage()",
+    "Cannot transfer the same ImageBitmap twice": "runner: the document of a window file has only a title, thus no elements",
+    "Cannot transfer the same MessagePort twice": "runner: the global object has no postMessage()",
+    "Cannot transfer the same OffscreenCanvas twice": "runner: no OffscreenCanvas",
+    "Serialize should make the ArrayBuffer detached, so it cannot be transferred again": "runner: the global object has no postMessage()",
+    "Serialize should make the ImageBitmap detached, so it cannot be transferred again": "runner: the document of a window file has only a title, thus no elements",
+    "Serialize should make the MessagePort detached, so it cannot be transferred again": "runner: the global object has no postMessage()",
+    "Serialize should make the OffscreenCanvas detached, so it cannot be transferred again": "runner: no OffscreenCanvas",
+    "Serialize should throw before a detached ArrayBuffer is found": "runner: the global object has no postMessage()",
+    "Serialize should throw before a detached ImageBitmap is found": "runner: the document of a window file has only a title, thus no elements",
+    "Serialize should throw before a detached MessagePort is found": "runner: the global object has no postMessage()",
+    "Serialize should throw before a detached OffscreenCanvas is found": "runner: no OffscreenCanvas"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "No close event should be fired when an entangled port is closed": "library: the other port gets the event close"
+  }
+}

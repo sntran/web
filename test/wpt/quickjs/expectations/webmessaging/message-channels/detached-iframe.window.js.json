@@ -1,0 +1,7 @@
+{
+  "harness": "OK",
+  "failures": {
+    "MessageChannel created from a detached iframe should not send messages (remove after create)": "runner: the document of a window file has only a title, thus no elements",
+    "MessageChannel created from a detached iframe should not send messages (remove before create)": "runner: the document of a window file has only a title, thus no elements"
+  }
+}

@@ -98,7 +98,17 @@
       });
     }
     installGlobalAttributes();
+    installGlobalOperations();
     return dispatch;
+  }
+
+  // The operations of the global object that the library does, such as
+  // `structuredClone`. `fetch` is in the runner: see `fetch` there.
+  function installGlobalOperations() {
+    const scope = definitions.get("WindowOrWorkerGlobalScope");
+    if (scope && scope.members.some((m) => m.type === "operation" && m.name === "structuredClone")) {
+      globalThis.structuredClone = globalOperation("WindowOrWorkerGlobalScope", "structuredClone");
+    }
   }
 
   // An attribute of the global object whose type is an interface of the
@@ -422,6 +432,168 @@
     return referenceIds.get(value);
   }
 
+  // ---------------------------------------------------------------------
+  // Structured data: see "Structured data" in the bridge
+  // ---------------------------------------------------------------------
+
+  // The values that the steps of an operation serialize, as the HTML
+  // Standard specifies with StructuredSerialize: the arguments (name,
+  // member, index) and the members of dictionaries (name, member). The
+  // library clones them: the layer gives the parts of the value, not a
+  // reference to the object.
+  const serializedValues = new Set([
+    "WindowOrWorkerGlobalScope.structuredClone.0",
+    "MessagePort.postMessage.0",
+    "BroadcastChannel.postMessage.0",
+    "PerformanceMarkOptions.detail",
+    "PerformanceMeasureOptions.detail",
+  ]);
+
+  // The transfer lists. A buffer in a transfer list goes as the buffer, not
+  // as a view of it (`$tb`): the library detaches the buffer.
+  const transferLists = new Set(["MessagePort.postMessage.1", "StructuredSerializeOptions.transfer"]);
+
+  function convertTransfer(value) {
+    if (!isObject(value)) throw new TypeError("The value is not a sequence.");
+    const method = iteratorMethod(value);
+    if (method === undefined) throw new TypeError("The value is not iterable.");
+    const items = [];
+    for (const item of { [Symbol.iterator]: () => method.call(value) }) {
+      if (!isObject(item)) throw new TypeError("The value is not an object.");
+      items.push(isBuffer(arrayBufferLength, item) ? { $tb: { $lazy: item } } : encodeAny(item));
+    }
+    return items;
+  }
+
+  // A brand check with a function of the language: it reads the internal
+  // slots of the value, thus it makes no operation on a Proxy.
+  function hasSlot(fn, value, ...args) {
+    try { fn.call(value, ...args); return true; } catch (_error) { return false; }
+  }
+
+  const regExpSource = Object.getOwnPropertyDescriptor(RegExp.prototype, "source").get;
+  const regExpFlags = Object.getOwnPropertyDescriptor(RegExp.prototype, "flags").get;
+  const typedArrayIncludes = Object.getPrototypeOf(Uint8Array.prototype).includes;
+  const errorNames = new Set(["Error", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError"]);
+
+  // A string with a lone surrogate goes as its code units (`$s`): the
+  // lines of the runner have only well-formed strings.
+  function serializeString(text) {
+    if (text.isWellFormed()) return text;
+    const units = [];
+    for (let i = 0; i < text.length; i++) units.push(text.charCodeAt(i));
+    return { $s: units };
+  }
+
+  // The parts of a value, as the steps StructuredSerializeInternal of the
+  // HTML Standard read them: the parts of JavaScript. The library makes the
+  // record and the copy. `memory` gives a number to each object: an object
+  // that comes again, also in a cycle, is a reference (`$r`) to that
+  // number.
+  //
+  // The steps stop at a value that they refuse (a symbol, a function, a
+  // shared buffer, a view out of bounds, or an object with other internal
+  // slots): a getter after it does not run. The value then goes as a value
+  // that the library cannot clone (`$nc`): the library throws the
+  // DataCloneError in the sequence of its own steps. For example,
+  // `postMessage()` of a closed `BroadcastChannel` throws
+  // InvalidStateError first.
+  class NotCloneable {
+    constructor(kind) { this.kind = kind; }
+  }
+
+  function serializeValue(value) {
+    try {
+      return { $sd: serialize(value, new Map()) };
+    } catch (error) {
+      if (error instanceof NotCloneable) return { $sd: { $nc: error.kind } };
+      throw error;
+    }
+  }
+
+  function serialize(value, memory) {
+    switch (typeof value) {
+      case "undefined": return { $u: 1 };
+      case "boolean": return value;
+      case "number": return encodeNumber(value);
+      case "string": return serializeString(value);
+      case "bigint": return { $bi: value.toString() };
+      case "symbol": throw new NotCloneable("symbol");
+      case "function": throw new NotCloneable("function");
+    }
+    if (value === null) return { $null: 1 };
+    if (platform.has(value)) return { $h: platform.get(value).handle };
+    if (memory.has(value)) return { $r: memory.get(value) };
+    const i = memory.size;
+    memory.set(value, i);
+
+    if (hasSlot(Boolean.prototype.valueOf, value)) return { t: "B", i, v: Boolean.prototype.valueOf.call(value) };
+    if (hasSlot(Number.prototype.valueOf, value)) return { t: "N", i, v: encodeNumber(Number.prototype.valueOf.call(value)) };
+    if (hasSlot(BigInt.prototype.valueOf, value)) return { t: "I", i, v: BigInt.prototype.valueOf.call(value).toString() };
+    if (hasSlot(String.prototype.valueOf, value)) return { t: "S", i, v: serializeString(String.prototype.valueOf.call(value)) };
+    if (hasSlot(Symbol.prototype.valueOf, value)) throw new NotCloneable("symbol");
+    if (hasSlot(Date.prototype.getTime, value)) return { t: "d", i, v: encodeNumber(Date.prototype.getTime.call(value)) };
+    if (value !== RegExp.prototype && hasSlot(regExpSource, value)) {
+      return { t: "r", i, s: serializeString(regExpSource.call(value)), f: regExpFlags.call(value) };
+    }
+    if (isShared(value)) throw new NotCloneable("shared");
+    if (isBuffer(arrayBufferLength, value)) return { t: "ab", i, v: { $lazy: value } };
+    if (ArrayBuffer.isView(value)) {
+      const dataView = isBuffer(dataViewLength, value);
+      // A view out of bounds of its resizable buffer.
+      if (dataView ? !hasSlot(dataViewLength, value) : !hasSlot(typedArrayIncludes, value, 0, Infinity)) {
+        if (!value.buffer.detached) throw new NotCloneable("view");
+      }
+      return { t: "v", i, y: dataView ? "DataView" : typedArrayTag.call(value), v: { $lazy: value } };
+    }
+    if (hasSlot(Map.prototype.has, value)) {
+      const entries = [];
+      Map.prototype.forEach.call(value, (v, k) => entries.push([k, v]));
+      return { t: "m", i, e: entries.map(([k, v]) => [serialize(k, memory), serialize(v, memory)]) };
+    }
+    if (hasSlot(Set.prototype.has, value)) {
+      const entries = [];
+      Set.prototype.forEach.call(value, (v) => entries.push(v));
+      return { t: "s", i, e: entries.map((v) => serialize(v, memory)) };
+    }
+    if (domExceptions.has(value)) {
+      const state = domExceptions.get(value);
+      return { t: "dx", i, n: serializeString(state.name), m: serializeString(state.message) };
+    }
+    if (Error.isError(value)) return serializeError(value, i, memory);
+    if (Array.isArray(value)) return { t: "a", i, n: value.length, p: serializeProperties(value, memory) };
+    if (value === globalThis || [WeakMap.prototype.has, WeakSet.prototype.has, WeakRef.prototype.deref].some((fn) => hasSlot(fn, value))) {
+      throw new NotCloneable("object");
+    }
+    return { t: "o", i, p: serializeProperties(value, memory) };
+  }
+
+  // The own enumerable properties with a string key, in their sequence. A
+  // getter runs, and its exception goes to the caller.
+  function serializeProperties(value, memory) {
+    const properties = [];
+    for (const key of Object.keys(value)) {
+      if (Object.prototype.hasOwnProperty.call(value, key)) {
+        properties.push([serializeString(key), serialize(value[key], memory)]);
+      }
+    }
+    return properties;
+  }
+
+  // The name, the message, and the cause of an error, as the HTML Standard
+  // specifies, and its stack.
+  function serializeError(value, i, memory) {
+    const name = value.name;
+    const node = { t: "e", i, n: errorNames.has(name) ? name : "Error" };
+    for (const [key, field] of [["message", "m"], ["cause", "c"], ["stack", "st"]]) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (descriptor !== undefined && "value" in descriptor) {
+        node[field] = key === "cause" ? serialize(descriptor.value, memory) : serializeString(toString(descriptor.value));
+      }
+    }
+    return node;
+  }
+
   // A JavaScript function that the library can call. The same function, with
   // the same `this`, gives the same function to the library: for example,
   // `removeEventListener` finds the listener that `addEventListener` added.
@@ -732,7 +904,12 @@
   function convertMember(d, member, value, result) {
     {
       const memberValue = value === undefined || value === null ? undefined : value[member.name];
-      if (memberValue !== undefined) {
+      const key = d.name + "." + member.name;
+      if (memberValue !== undefined && serializedValues.has(key)) {
+        result[member.name] = serializeValue(memberValue);
+      } else if (memberValue !== undefined && transferLists.has(key)) {
+        result[member.name] = convertTransfer(memberValue);
+      } else if (memberValue !== undefined) {
         callbackMember = member.name;
         try {
           result[member.name] = convert(member.idlType, memberValue, member.extAttrs || []);
@@ -848,6 +1025,95 @@
     return text;
   }
 
+  // A value that the library cloned (`$sd`): new objects from the parts
+  // that the bridge gives. See `serialize`. The value of an attribute, such
+  // as `data` of an event, has a key (`ck`): the attribute gives the same
+  // object each time.
+  const structuredObjects = new Map();
+
+  const viewConstructors = {
+    Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array,
+    Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array, DataView,
+  };
+  if (typeof Float16Array === "function") viewConstructors.Float16Array = Float16Array;
+  const errorConstructors = { Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };
+
+  function structuredValue(value) {
+    if (value.ck !== undefined && structuredObjects.has(value.ck)) return structuredObjects.get(value.ck);
+    const result = deserialize(value.$sd, new Map());
+    if (value.ck !== undefined) structuredObjects.set(value.ck, result);
+    return result;
+  }
+
+  function defineData(object, key, value, enumerable = true) {
+    Object.defineProperty(object, key, { value, writable: true, enumerable, configurable: true });
+  }
+
+  function deserializeString(node) {
+    if (typeof node === "string") return node;
+    let text = "";
+    for (let start = 0; start < node.$s.length; start += 8192) {
+      text += String.fromCharCode.apply(null, node.$s.slice(start, start + 8192));
+    }
+    return text;
+  }
+
+  // The new value of a node, as the steps StructuredDeserialize of the HTML
+  // Standard make it. A platform object of the library is a handle.
+  function deserialize(node, memory) {
+    if (node === null || typeof node !== "object") return decodeAny(node);
+    if ("$bi" in node) return BigInt(node.$bi);
+    if ("$s" in node) return deserializeString(node);
+    if ("$r" in node) return memory.get(node.$r);
+    if (!("t" in node)) return decodeAny(node);
+    const keep = (object) => { memory.set(node.i, object); return object; };
+    switch (node.t) {
+      case "B": return keep(new Boolean(node.v));
+      case "N": return keep(new Number(decodeAny(node.v)));
+      case "I": return keep(Object(BigInt(node.v)));
+      case "S": return keep(new String(deserializeString(node.v)));
+      case "d": return keep(new Date(decodeAny(node.v)));
+      case "r": return keep(new RegExp(deserializeString(node.s), node.f));
+      case "dx": return keep(new DOMException(deserializeString(node.m), deserializeString(node.n)));
+      case "ab": {
+        const buffer = new ArrayBuffer(node.d ? 0 : node.b.length);
+        if (node.d) buffer.transfer();
+        else new Uint8Array(buffer).set(node.b);
+        return keep(buffer);
+      }
+      case "v": {
+        const buffer = deserialize(node.ab, memory);
+        const C = viewConstructors[node.y];
+        const length = node.y === "DataView" ? node.l : node.l / C.BYTES_PER_ELEMENT;
+        return keep(new C(buffer, node.o, length));
+      }
+      case "m": {
+        const map = keep(new Map());
+        for (const [k, v] of node.e) map.set(deserialize(k, memory), deserialize(v, memory));
+        return map;
+      }
+      case "s": {
+        const set = keep(new Set());
+        for (const v of node.e) set.add(deserialize(v, memory));
+        return set;
+      }
+      case "e": {
+        const error = keep(new errorConstructors[node.n]());
+        if ("m" in node) defineData(error, "message", deserializeString(node.m), false);
+        if ("c" in node) defineData(error, "cause", deserialize(node.c, memory), false);
+        if ("st" in node) defineData(error, "stack", deserializeString(node.st), false);
+        return error;
+      }
+      case "a":
+      case "o": {
+        const object = keep(node.t === "a" ? new Array(node.n) : {});
+        for (const [k, v] of node.p) defineData(object, deserializeString(k), deserialize(v, memory));
+        return object;
+      }
+    }
+    throw new Error("The bridge gave a structured value that the layer does not know.");
+  }
+
   // The bridge gives the same handle again only for a struct that refers to
   // a process (`interned`): the layer keeps only those objects.
   // The attributes with [LegacyUnforgeable] of each interface.
@@ -895,7 +1161,12 @@
 
   function dispatch(message) {
     detachBuffers(message.det);
-    if (message.t === "invoke" && deferred(message)) {
+    if (message.t === "invoke" && message.task) {
+      // An event that a port or a channel fires is a task of the event
+      // loop: it runs after the task that runs now. See "Tasks" in the
+      // bridge.
+      io.task(() => invoke(message));
+    } else if (message.t === "invoke" && deferred(message)) {
       io.send({ t: "deferred", ref: message.ref });
       queueMicrotask(() => invoke(message));
     } else if (message.t === "settle") {
@@ -958,6 +1229,7 @@
       return "ok" in value.$pv ? Promise.resolve(decodeAny(value.$pv.ok)) : Promise.reject(decodeAny(value.$pv.error));
     }
     if ("$err" in value) return makeError(value.$err);
+    if ("$sd" in value) return structuredValue(value);
     if ("$n" in value) return Number(value.$n);
     if ("$ab" in value) return libraryBuffer(value.$ab);
     if ("$b" in value) return new Uint8Array(value.$b);
@@ -989,7 +1261,8 @@
     if (t.generic === "Promise") return decodeAny(value);
     if (value === null && t.nullable) return null;
     if (t.idlType === "any") return decodeAny(value);
-    if (t.generic === "sequence" || t.generic === "FrozenArray") return value.map((item) => fromLibrary(t.idlType[0], item));
+    if (t.generic === "sequence") return value.map((item) => fromLibrary(t.idlType[0], item));
+    if (t.generic === "FrozenArray") return Object.freeze(value.map((item) => fromLibrary(t.idlType[0], item)));
     if (t.generic === "record") {
       // A list of pairs, or a map of the library.
       const pairs = value !== null && typeof value === "object" && "$o" in value ? Object.entries(value.$o) : value;
@@ -1068,6 +1341,16 @@
     argumentDefinitions.forEach((a, index) => {
       if (a.variadic) {
         for (const v of values.slice(index)) result.push(convert(a.idlType, v, a.extAttrs || []));
+      } else if (serializedValues.has(name + "." + member + "." + index) && index < values.length) {
+        // The steps of the operation serialize the value after the
+        // conversion of the other arguments, for example the transfer list.
+        later.push([result.length, a, index, true]);
+        result.push(null);
+      } else if (transferLists.has(name + "." + member + "." + index) && index < values.length &&
+          resolve(a.idlType).generic === "sequence") {
+        // The overload with the sequence: the other overload has a
+        // dictionary at this index.
+        result.push(convertTransfer(values[index]));
       } else if (objectDictionaries[name + "." + member + "." + index]) {
         // The argument is an `object`, as the WebIDL file specifies. The
         // steps of the constructor convert it to a dictionary later, after
@@ -1090,8 +1373,10 @@
         result.push({ $u: 1 });
       }
     });
-    for (const [place, a, index] of later) {
-      result[place] = convert(argumentType(name, member, index, a), values[index] === undefined ? null : values[index]);
+    for (const [place, a, index, serialized] of later) {
+      result[place] = serialized
+        ? serializeValue(values[index])
+        : convert(argumentType(name, member, index, a), values[index] === undefined ? null : values[index]);
     }
     while (result.length > 0 && result[result.length - 1] && result[result.length - 1].$u === 1) result.pop();
     return result;

@@ -1,0 +1,7 @@
+{
+  "harness": "OK",
+  "failures": {
+    "SharedArrayBuffer cloning via IndexedDB: basic case": "runner: no indexedDB",
+    "SharedArrayBuffer cloning via the IndexedDB: is interleaved correctly": "runner: no indexedDB"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Test Description: Messages can contain Blobs.": "scope: the library has no FileReader"
+  }
+}

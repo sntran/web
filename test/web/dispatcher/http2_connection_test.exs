@@ -9,6 +9,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
   import Bitwise
 
   alias Web.Dispatcher.HTTP
+  alias Web.Dispatcher.HTTP.Conn
   alias Web.Dispatcher.HTTP.Exchange
   alias Web.Dispatcher.HTTP.HPACK
   alias Web.Dispatcher.HTTP.HTTP2
@@ -3083,6 +3084,23 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
       conn = HTTP2.put_private(conn, :key, :value)
       assert HTTP2.get_private(conn, :key) == :value
       assert HTTP2.get_private(conn, :key, :default) == :value
+    end
+
+    # The functions of `Conn` are the same for the two versions. A
+    # connection of the pool is of HTTP/1.1, thus this test is the only
+    # user of these functions with a connection of HTTP/2.
+    test "works through the functions of Conn", context do
+      {conn, server} = ready(context)
+      assert Conn.open?(conn)
+      assert {:ok, conn, ref} = Conn.request(conn, "GET", "/", [], nil)
+      assert [{:headers, 1, _block, true, true, nil, nil}] = sent(server, 1)
+
+      assert {:ok, conn, [{:status, ^ref, 200}, {:headers, ^ref, []}, {:done, ^ref}]} =
+               Conn.stream(conn, {:tcp, conn.socket, wire([ok(1, [], true)])})
+
+      assert Conn.stream(conn, :other) == :unknown
+      assert {:ok, conn} = Conn.set_mode(conn, :active)
+      assert conn.mode == :active
     end
   end
 end

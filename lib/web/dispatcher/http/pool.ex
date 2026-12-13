@@ -3,6 +3,10 @@ defmodule Web.Dispatcher.HTTP.Pool do
 
   # The connections of one origin, for the settings `[:http1]` and
   # `[:http1, :http2]`. An origin is the scheme, the host, and the port.
+  # The pool has only connections of HTTP/1.1: with `[:http1, :http2]`, a
+  # new connection that selects HTTP/2 becomes the shared connection of
+  # the origin, and its slot comes back as `:closed`. See
+  # `Web.Dispatcher.HTTP.Multiplex.share/2`.
   #
   # The pool gives each connection to one request at a time. It gives the
   # socket to the process of the request, and that process gives the socket
@@ -116,11 +120,8 @@ defmodule Web.Dispatcher.HTTP.Pool do
       :unknown ->
         idle_message(rest, message, [conn | checked])
 
-      {:ok, conn, _responses} ->
-        if Conn.open?(conn),
-          do: :lists.reverse(checked, [conn | rest]),
-          else: close_and_join(conn, checked, rest)
-
+      # An idle connection of HTTP/1.1 has no request: each message of its
+      # socket ends it.
       {:error, conn, _reason, _responses} ->
         close_and_join(conn, checked, rest)
     end

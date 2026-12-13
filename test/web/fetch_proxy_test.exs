@@ -221,6 +221,21 @@ defmodule Web.FetchProxyTest do
       assert TestProxy.heads(proxy) == [connect_head("localhost:#{tls_port}")]
     end
 
+    # The connection through the proxy becomes the shared connection of
+    # the origin, as a direct connection does.
+    test "https: with HTTP/2 from ALPN, the requests to an origin share the first tunnel",
+         %{tls_port: tls_port} do
+      use_protocols([:http1, :http2])
+      proxy = TestProxy.start()
+      set_env(:proxy, proxy.url)
+      url = "https://localhost:#{tls_port}/"
+
+      assert {"GET /1? ", "HTTP/2", _entry} = fetch_text(url <> "1")
+      responses = [fetch(url <> "2"), fetch(url <> "3")] |> Promise.all() |> await()
+      assert Enum.map(responses, &await(Response.text(&1))) == ["GET /2? ", "GET /3? "]
+      assert TestProxy.heads(proxy) == [connect_head("localhost:#{tls_port}")]
+    end
+
     test "the shared HTTP/2 connection has one tunnel for the requests to an origin",
          %{tls_port: tls_port} do
       use_protocols([:http2])

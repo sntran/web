@@ -621,21 +621,16 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       assert {response.status_text, await(Response.text(response))} == {"", "200000"}
     end
 
-    test "keeps an idle connection that gets a frame from the server", context do
+    # The connection does not go back to the pool: it is the shared
+    # connection of the origin, and the next request uses it.
+    test "is the shared connection of the origin", context do
       assert await(fetch(context.base <> "/")).status == 200
-      pool = Pool.get(origin(context.port, :https))
-      eventually(fn -> length(idle(pool)) == 1 end)
+      mux = Multiplex.lookup(origin(context.port, :https))
+      assert %{conn: %HTTP2{}} = :sys.get_state(mux)
+      assert idle(Pool.get(origin(context.port, :https))) == []
 
-      # The pool sends a ping on the idle connection. The answer of the
-      # server comes to the pool.
-      :sys.replace_state(pool, fn state ->
-        [conn] = state.idle
-        {:ok, conn, _ref} = HTTP2.ping(conn)
-        %{state | idle: [conn]}
-      end)
-
-      eventually(fn -> match?([%HTTP2{pings: {[], []}}], idle(pool)) end)
       assert await(fetch(context.base <> "/")).status == 200
+      assert Multiplex.lookup(origin(context.port, :https)) == mux
     end
 
     test "sends a body from a stream that is larger than the window", context do

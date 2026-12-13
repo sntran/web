@@ -1,8 +1,9 @@
 defmodule Web.FetchHTTP2SettingsTimeoutTest do
   # The time limit for the acknowledgement of SETTINGS (RFC 9113, section
-  # 6.5.3) in a fetch, on the shared connection and on a pooled connection
-  # of HTTP/2. The test process is the server: it reads the frames of the
-  # client, and it sends frames with no acknowledgement of SETTINGS.
+  # 6.5.3) in a fetch, on the shared connection, also when the shared
+  # connection is a new connection of the pool. The test process is the
+  # server: it reads the frames of the client, and it sends frames with no
+  # acknowledgement of SETTINGS.
   #
   # The tests do not wait for a time limit. The limit of a connection is in
   # the future, and a test moves it to the time of the clock: see
@@ -213,10 +214,13 @@ defmodule Web.FetchHTTP2SettingsTimeoutTest do
   end
 
   # ---------------------------------------------------------------------------
-  # A pooled connection
+  # A connection of the pool
   # ---------------------------------------------------------------------------
 
-  describe "a pooled HTTP/2 connection" do
+  # With the two versions, a new connection of the pool that selects HTTP/2
+  # becomes the shared connection of the origin. Its time limit comes from
+  # the connect of the pool.
+  describe "a connection of the pool that selects HTTP/2" do
     setup do
       use_protocols([:http1, :http2])
       context = listen(:ssl)
@@ -224,9 +228,9 @@ defmodule Web.FetchHTTP2SettingsTimeoutTest do
     end
 
     # A request and its response on a new connection, whose server does
-    # not acknowledge. The connection is idle in the pool at the end: the
-    # pool got it back.
-    defp idle_connection(context) do
+    # not acknowledge. At the end, the connection is the shared connection
+    # of the origin, and its slot went back to the pool.
+    defp shared_connection(context) do
       pool = Pool.get(context.origin)
       :erlang.trace(pool, true, [:receive])
       promise = fetch(context.base <> "/first")
@@ -235,24 +239,25 @@ defmodule Web.FetchHTTP2SettingsTimeoutTest do
       write(server, [{:settings, []}, {:headers, 1, @ok, true, true, nil, nil}])
       assert read(server, 1) == [:settings_ack]
       assert await(promise).status == 200
-      assert_receive {:trace, ^pool, :receive, {:checkin, _slot, %HTTP2{}}}, 5_000
+      assert_receive {:trace, ^pool, :receive, {:checkin, _slot, :closed}}, 5_000
       :erlang.trace(pool, false, [:receive])
-      assert [%HTTP2{settings_deadline: deadline}] = :sys.get_state(pool).idle
-      assert is_integer(deadline)
-      {pool, server}
-    end
+      assert %{idle: [], slots: slots} = :sys.get_state(pool)
+      assert slots == %{}
 
-    defp expire_idle(pool) do
-      :sys.replace_state(pool, fn %{idle: [conn]} = state -> %{state | idle: [expire(conn)]} end)
+      mux = Multiplex.lookup(context.origin)
+      assert %HTTP2{settings_deadline: deadline} = :sys.get_state(mux).conn
+      assert is_integer(deadline)
+      {mux, server}
     end
 
     test "gives the error to its request, and the next request uses a new connection",
          context do
-      {pool, server} = idle_connection(context)
-      expire_idle(pool)
+      {mux, server} = shared_connection(context)
+      monitor = Process.monitor(mux)
+      :sys.replace_state(mux, &%{&1 | conn: expire(&1.conn)})
 
-      # The request goes on the connection that was idle. The message of
-      # the server has no acknowledgement, and no response.
+      # The request goes on the shared connection. The message of the
+      # server has no acknowledgement, and no response.
       promise = fetch(context.base <> "/second")
       assert [{:headers, 3, _block, true, true, nil, nil}] = read(server, 1)
       write(server, [{:ping, false, "12345678"}])
@@ -262,6 +267,7 @@ defmodule Web.FetchHTTP2SettingsTimeoutTest do
 
       assert closed?(server)
       assert %TypeError{cause: {:http2, {:settings_timeout, ^text}}} = catch_exit(await(promise))
+      assert_receive {:DOWN, ^monitor, :process, ^mux, :normal}, 5_000
 
       # The next request: a new connection, whose server acknowledges.
       promise = fetch(context.base <> "/third")
@@ -269,11 +275,13 @@ defmodule Web.FetchHTTP2SettingsTimeoutTest do
       assert [{:headers, 1, _block, true, true, nil, nil}] = read(server, 1)
       write(server, [{:settings, []}, :settings_ack, {:headers, 1, @ok, true, true, nil, nil}])
       assert await(promise).status == 200
+      assert Multiplex.lookup(context.origin) not in [nil, mux]
     end
 
-    test "closes when a message with no acknowledgement comes while it is idle", context do
-      {pool, server} = idle_connection(context)
-      expire_idle(pool)
+    test "closes when a message with no acknowledgement comes while it has no stream", context do
+      {mux, server} = shared_connection(context)
+      monitor = Process.monitor(mux)
+      :sys.replace_state(mux, &%{&1 | conn: expire(&1.conn)})
 
       write(server, [{:ping, false, "12345678"}])
 
@@ -281,14 +289,15 @@ defmodule Web.FetchHTTP2SettingsTimeoutTest do
                read(server, 2)
 
       assert closed?(server)
-      assert :sys.get_state(pool).idle == []
+      assert_receive {:DOWN, ^monitor, :process, ^mux, :normal}, 5_000
+      assert Multiplex.lookup(context.origin) == nil
     end
 
-    test "stays in the pool after an acknowledgement that comes while it is idle", context do
-      {pool, server} = idle_connection(context)
+    test "stays after an acknowledgement that comes while it has no stream", context do
+      {mux, server} = shared_connection(context)
       write(server, [:settings_ack, {:ping, false, "12345678"}])
       assert read(server, 1) == [{:ping, true, "12345678"}]
-      assert [%HTTP2{settings_deadline: nil}] = :sys.get_state(pool).idle
+      assert %HTTP2{settings_deadline: nil} = :sys.get_state(mux).conn
 
       # The next request uses the connection.
       promise = fetch(context.base <> "/second")

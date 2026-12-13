@@ -122,6 +122,12 @@ defmodule Web.WebSocketNghttp2Test do
 
   defp json(url), do: url |> fetch() |> await() |> Response.json() |> await()
 
+  # The status, and the protocol of the connection as the server sees it.
+  defp protocol(url) do
+    response = url |> fetch() |> await()
+    {response.status, response |> Response.text() |> await()}
+  end
+
   defp listen(socket) do
     test = self()
 
@@ -227,6 +233,23 @@ defmodule Web.WebSocketNghttp2Test do
         assert_receive {:event, "error", _error}, 10_000
         assert_receive {:event, "close", %{was_clean: false, code: 1006}}, 10_000
       end
+    end
+
+    # A browser uses an HTTP/2 connection of the origin that is open: the
+    # first fetch makes the shared connection, and the WebSocket after it
+    # uses a tunnel on it.
+    test "[:http1, :http2]: wss: uses a tunnel after a fetch of the origin", context do
+      use_protocols([:http1, :http2])
+      {first, "http/1.1"} = open("#{context.h2}/ws/echo?hello")
+      WebSocket.close(first, 1000)
+      assert_receive {:event, "close", %{was_clean: true, code: 1000}}, 10_000
+
+      https = String.replace(context.h2, "wss:", "https:")
+      assert {200, "h2"} = protocol(https <> "/protocol")
+      {socket, "h2"} = open("#{context.h2}/ws/echo?hello")
+      assert echo(socket, "mixed") == "mixed"
+      WebSocket.close(socket, 1000)
+      assert_receive {:event, "close", %{was_clean: true, code: 1000}}, 10_000
     end
 
     test "wss: a server with no extended CONNECT gets HTTP/1.1", context do

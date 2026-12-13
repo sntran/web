@@ -47,6 +47,15 @@ defmodule Web.Internal.WebSocket.Connection do
   # refusal fails the connection: the library does not open tunnels with
   # no limit (see `Web.Dispatcher.HTTP.Tunnel`).
   #
+  # ## The bad ports
+  #
+  # The opening handshake is a fetch (the WebSockets Standard, "establish
+  # a WebSocket connection"): a URL with a bad port of the Fetch Standard
+  # (`Web.Dispatcher.HTTP.bad_port?/1`) fails the connection with the
+  # error `:bad_port`, with no connect. The check is for the port of the
+  # URL, also through a proxy. The connector gives the error, thus the
+  # engine gets it as a message, as each other error of the handshake.
+  #
   # ## The tunnel
   #
   # The engine is the owner of the tunnel: it gets the messages of the
@@ -90,6 +99,7 @@ defmodule Web.Internal.WebSocket.Connection do
   # response: it starts at the start of the tunnel, and the new attempt
   # keeps it. An open connection has no time limit.
 
+  alias Web.Dispatcher.HTTP
   alias Web.Dispatcher.HTTP.HTTP1.Response
   alias Web.Dispatcher.HTTP.Multiplex
   alias Web.Dispatcher.HTTP.Tunnel
@@ -166,11 +176,14 @@ defmodule Web.Internal.WebSocket.Connection do
     %{pid: pid, ref: ref, socket: nil}
   end
 
-  # The choice of the transport: see above.
+  # The choice of the transport: see above. The connector gives the error
+  # of a bad port.
   defp transport(url) do
     origin = Handshake.target(url)
+    bad_port? = HTTP.bad_port?(url)
 
     case Web.Application.http_protocols() do
+      _protocols when bad_port? -> :http1
       [:http2] -> {:tunnel, origin}
       [:http1, :http2] -> if pid = Multiplex.lookup(origin), do: {:tunnel, pid}, else: :http1
       [:http1] -> :http1
@@ -364,12 +377,17 @@ defmodule Web.Internal.WebSocket.Connection do
     end
   end
 
+  # A bad port fails with no connect: see above.
+  defp handshake(engine, url, protocols) do
+    if HTTP.bad_port?(url), do: {:error, :bad_port}, else: attempt(engine, url, protocols)
+  end
+
   # The steps "obtain a WebSocket connection" and "establish a WebSocket
   # connection". A TLS connection offers only HTTP/1.1 with ALPN. The proxy
   # of `ws:` is the proxy of `http:`, and the proxy of `wss:` the proxy of
   # `https:`: the connection through a proxy is always a tunnel (RFC
   # 6455, section 4.1). At the end, the engine owns the socket.
-  defp handshake(engine, url, protocols) do
+  defp attempt(engine, url, protocols) do
     {scheme, host, port} = Handshake.target(url)
     key = Handshake.key()
     options = if scheme == :https, do: [tls: true, host: host, alpn: ["http/1.1"]], else: []

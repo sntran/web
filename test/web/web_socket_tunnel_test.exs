@@ -2,8 +2,8 @@ defmodule Web.WebSocketTunnelTest do
   # A WebSocket on a tunnel of the extended CONNECT (RFC 8441): the setting
   # `:http_protocols` selects the transport, a server with no extended
   # CONNECT gets HTTP/1.1, and a tunnel that the server did not process
-  # gets one new attempt. See `Web.Internal.WebSocket.Connection` and
-  # `tla/WebSocketTunnel.tla`.
+  # gets one new attempt. A bad port gives no tunnel. See
+  # `Web.Internal.WebSocket.Connection` and `tla/WebSocketTunnel.tla`.
   #
   # The server is the test: see `Web.Test.HTTP2ScriptServer`. The test
   # gets each frame of the client, and sends each frame of the server. The
@@ -457,6 +457,32 @@ defmodule Web.WebSocketTunnelTest do
       {conn, head} = http1_request()
       :ok = :gen_tcp.send(conn, WebSocketServer.response(head))
       assert_receive {:event, "open", _open}, 5_000
+    end
+  end
+
+  describe "a bad port" do
+    test "fails the connection with no tunnel and no connect" do
+      {listener, port} = WebSocketServer.bad_port_listener()
+      socket = WebSocket.new("ws://127.0.0.1:#{port}/chat") |> listen()
+      ref = Process.monitor(socket.address)
+
+      # The failure comes at once: the events can come before `listen/1`
+      # adds the listeners.
+      if WebSocket.ready_state(socket) == WebSocket.connecting(), do: assert_failed()
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}, 5_000
+      assert WebSocket.ready_state(socket) == WebSocket.closed()
+      assert Multiplex.lookup({:http, "127.0.0.1", port}) == nil
+      assert :gen_tcp.accept(listener, 0) == {:error, :timeout}
+    end
+
+    test "the connector gives the error :bad_port, also for [:http1, :http2]" do
+      for protocols <- [[:http2], [:http1, :http2], [:http1]] do
+        set_env(:http_protocols, protocols)
+        conn = Connection.start(Handshake.url!("wss://localhost:10080/"), [])
+        assert %{ref: ref, socket: nil} = conn
+        assert_receive {^ref, {:error, :bad_port}}, 5_000
+        :ok = Connection.close(conn)
+      end
     end
   end
 

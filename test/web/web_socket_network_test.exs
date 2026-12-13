@@ -1,13 +1,15 @@
 defmodule Web.WebSocketNetworkTest do
-  # The connection of `Web.WebSocket`: TLS, the proxy tunnel, and the time
-  # limits. The tests change the settings `:tls_options`, `:proxy`,
-  # `:connect_timeout`, and `:receive_timeout`, thus they do not run at
-  # the same time as other tests.
+  # The connection of `Web.WebSocket`: TLS, the proxy tunnel, the time
+  # limits, and the bad ports. The tests change the settings
+  # `:tls_options`, `:proxy`, `:connect_timeout`, and `:receive_timeout`,
+  # thus they do not run at the same time as other tests.
   use ExUnit.Case, async: false
 
   alias Web.TestProxy
   alias Web.TestWebSocketServer, as: Server
   alias Web.WebSocket
+  alias Web.WebSocketError
+  alias Web.WebSocketStream
 
   @ssl_directory Path.expand("../support/ssl", __DIR__)
   @tls [
@@ -44,6 +46,17 @@ defmodule Web.WebSocketNetworkTest do
   defp assert_failed do
     assert_receive {:event, "error", _error}
     assert_receive {:event, "close", %{was_clean: false, code: 1006}}
+  end
+
+  # A socket that fails at once: the events can come before `listen/1`
+  # adds the listeners. A socket that is CONNECTING after `listen/1` fires
+  # the events later. At the end, the process of the socket stopped.
+  defp assert_failed_at_once(socket) do
+    ref = Process.monitor(socket.address)
+    if WebSocket.ready_state(socket) == WebSocket.connecting(), do: assert_failed()
+    assert_receive {:DOWN, ^ref, :process, _pid, _reason}
+    assert WebSocket.ready_state(socket) == WebSocket.closed()
+    refute_received {:event, "open", _open}
   end
 
   describe "TLS" do
@@ -190,6 +203,51 @@ defmodule Web.WebSocketNetworkTest do
       set_env(:proxy, proxy.url)
       _socket = WebSocket.new("ws://origin.test/") |> listen()
       assert_failed()
+    end
+  end
+
+  describe "a bad port" do
+    test "fails the connection with no connect; the constructor does not raise" do
+      {listener, port} = Server.bad_port_listener()
+      socket = WebSocket.new("ws://127.0.0.1:#{port}/") |> listen()
+      assert_failed_at_once(socket)
+      assert :gen_tcp.accept(listener, 0) == {:error, :timeout}
+    end
+
+    test "rejects opened and closed of a WebSocketStream, with no connect" do
+      {listener, port} = Server.bad_port_listener()
+      stream = WebSocketStream.new("wss://127.0.0.1:#{port}/")
+
+      assert {:rejected, %WebSocketError{close_code: nil, reason: ""}} =
+               Web.Promise.wait(stream.opened)
+
+      assert {:rejected, %WebSocketError{close_code: 1006, reason: ""}} =
+               Web.Promise.wait(stream.closed)
+
+      assert :gen_tcp.accept(listener, 0) == {:error, :timeout}
+    end
+
+    test "a proxy: the check is for the port of the URL" do
+      proxy = TestProxy.start()
+      set_env(:proxy, proxy.url)
+      socket = WebSocket.new("ws://origin.test:6000/") |> listen()
+      assert_failed_at_once(socket)
+      assert TestProxy.heads(proxy) == []
+    end
+
+    test "a proxy: the check is not for the port of the proxy" do
+      {listener, port} = Server.bad_port_listener()
+      :ok = :gen_tcp.close(listener)
+      server = Server.start()
+      authority = "origin.test:#{server.port}"
+      proxy = TestProxy.start(port: port, routes: %{authority => {{127, 0, 0, 1}, server.port}})
+      set_env(:proxy, proxy.url)
+
+      _socket = WebSocket.new("ws://#{authority}/") |> listen()
+      assert_receive {:web_socket_request, conn, head}
+      :ok = Server.send_bytes(conn, Server.response(head))
+      assert_receive {:event, "open", _open}
+      assert [_connect] = TestProxy.heads(proxy)
     end
   end
 end

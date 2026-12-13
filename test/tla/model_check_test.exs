@@ -1197,6 +1197,32 @@ defmodule Web.TLA.ModelCheckTest do
         "ErrorOnlyAfterFailure"
       )
     end
+
+    # The wait comes before the second new attempt: the model needs 2
+    # refusals before the limit.
+    test "a request that goes again with no wait after its second refusal is found" do
+      assert_violates(
+        SpecModel.check("SharedConnection", [
+          @one_request,
+          {"MaxConns = 2", "MaxConns = 3"},
+          {"MaxRefusals = 1", "MaxRefusals = 2"},
+          bug("no_wait")
+        ]),
+        "WaitBeforeAgain"
+      )
+    end
+
+    test "an abort that does not stop the wait is found" do
+      assert_violates(
+        SpecModel.check("SharedConnection", [
+          @one_request,
+          {"MaxConns = 2", "MaxConns = 3"},
+          {"MaxRefusals = 1", "MaxRefusals = 2"},
+          bug("abort_keeps_wait")
+        ]),
+        "AbortEndsRequest"
+      )
+    end
   end
 
   describe "Http2Flow" do

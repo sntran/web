@@ -18,6 +18,13 @@ defmodule Web.Test.HTTP2ScriptServer do
   # PING frame after each frame that came before it. The answer comes to
   # the test after each frame that the client sent before it. `settle/3`
   # shows that the requests are up to date also: no test waits for a time.
+  #
+  # With the option `connections: n`, the server accepts `n` connections.
+  # A connection of HTTP/2 waits until the connection before it closed:
+  # then it gets the same first frames, and the messages of `head/4` and
+  # `frames/2`. A connection that does not start with the preface of
+  # HTTP/2 goes to the test as the message `{:http1, socket, bytes}`: the
+  # test owns the socket, and `bytes` are its first 24 bytes.
 
   import ExUnit.Assertions
 
@@ -43,17 +50,45 @@ defmodule Web.Test.HTTP2ScriptServer do
   frame at the start: the test sends the SETTINGS frame and its
   acknowledgement with `frames/2`.
   """
-  @spec start(keyword() | :later) :: {pid(), :inet.port_number()}
-  def start(settings \\ []) do
+  @spec start(keyword() | :later, keyword()) :: {pid(), :inet.port_number()}
+  def start(settings \\ [], options \\ []) do
     owner = self()
     {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
     {:ok, port} = :inet.port(listener)
+    connections = Keyword.get(options, :connections, 1)
 
     pid =
       spawn_link(fn ->
-        {:ok, socket} = :gen_tcp.accept(listener)
-        {:ok, @preface} = :gen_tcp.recv(socket, byte_size(@preface))
+        server = self()
+        spawn_link(fn -> accept(listener, server, owner, connections) end)
+        next(owner, settings)
+      end)
 
+    {pid, port}
+  end
+
+  defp accept(_listener, _server, _owner, 0), do: :ok
+
+  defp accept(listener, server, owner, count) do
+    {:ok, socket} = :gen_tcp.accept(listener)
+
+    case :gen_tcp.recv(socket, byte_size(@preface)) do
+      {:ok, @preface} ->
+        :ok = :gen_tcp.controlling_process(socket, server)
+        send(server, {:http2, socket})
+
+      {:ok, bytes} ->
+        :ok = :gen_tcp.controlling_process(socket, owner)
+        send(owner, {:http1, socket, bytes})
+    end
+
+    accept(listener, server, owner, count - 1)
+  end
+
+  # The next connection of HTTP/2.
+  defp next(owner, settings) do
+    receive do
+      {:http2, socket} ->
         if settings != :later do
           :ok = :gen_tcp.send(socket, Frame.encode({:settings, settings}))
           # The client sent its SETTINGS frame after the preface. The
@@ -64,9 +99,8 @@ defmodule Web.Test.HTTP2ScriptServer do
 
         :ok = :inet.setopts(socket, active: true)
         serve(socket, owner, "", HPACK.encoder())
-      end)
-
-    {pid, port}
+        next(owner, settings)
+    end
   end
 
   @doc """

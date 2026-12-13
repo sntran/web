@@ -81,13 +81,18 @@ defmodule Web.Dispatcher.HTTP.Tunnel do
   with the pseudo-header fields `:method` (CONNECT), `:protocol`,
   `:scheme`, `:path`, and `:authority`. `path` is the path and the query,
   and `headers` are the other fields, with names in lower case. The
-  calling process is the owner.
+  calling process is the owner. In place of the origin, the argument can
+  be the process of a connection that exists: see
+  `Web.Dispatcher.HTTP.Multiplex.lookup/1`.
   """
-  @spec open({:http | :https, String.t(), :inet.port_number()}, String.t(), String.t(), [
-          {String.t(), String.t()}
-        ]) :: t()
+  @spec open(
+          {:http | :https, String.t(), :inet.port_number()} | pid(),
+          String.t(),
+          String.t(),
+          [{String.t(), String.t()}]
+        ) :: t()
   def open(origin, path, protocol, headers) do
-    pid = Multiplex.get(origin)
+    pid = if is_pid(origin), do: origin, else: Multiplex.get(origin)
     tag = Process.monitor(pid, alias: :demonitor)
     send(pid, {:tunnel, self(), tag, {protocol, path, headers}})
     %__MODULE__{pid: pid, tag: tag}

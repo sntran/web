@@ -22,6 +22,11 @@
 // extended CONNECT of RFC 8441: see `tunnels`, and
 // `test/web/tunnel_nghttp2_test.exs`.
 //
+// The route `/ws/echo` is a WebSocket server (RFC 6455): on a tunnel of
+// the extended CONNECT (RFC 8441), and on HTTP/1.1 with the opening
+// handshake on the port with TLS. See `webSocket`, and
+// `test/web/web_socket_nghttp2_test.exs`.
+//
 // The server needs Node.js 14 or later. An earlier version can refuse a
 // new stream with ENHANCE_YOUR_CALM immediately after a stream ended,
 // while the client has no more streams than the server permits: see
@@ -473,6 +478,175 @@ routes["/tunnel/closed"] = (stream, _fields, url) => {
   }
 };
 
+// ---------------------------------------------------------------------------
+// WebSocket (RFC 6455)
+// ---------------------------------------------------------------------------
+
+// A frame of the server: it has no mask (RFC 6455, section 5.1).
+function webSocketFrame(fin, opcode, payload) {
+  const size = payload.length;
+  let head;
+
+  if (size < 126) {
+    head = Buffer.from([(fin ? 0x80 : 0) | opcode, size]);
+  } else if (size < 65536) {
+    head = Buffer.alloc(4);
+    head.writeUInt16BE(size, 2);
+    head[1] = 126;
+  } else {
+    head = Buffer.alloc(10);
+    head.writeBigUInt64BE(BigInt(size), 2);
+    head[1] = 127;
+  }
+
+  head[0] = (fin ? 0x80 : 0) | opcode;
+  return Buffer.concat([head, payload]);
+}
+
+// The frame at the start of `buffer`, or the number of bytes that the
+// frame needs.
+function parseFrame(buffer) {
+  if (buffer.length < 2) return 2;
+  let size = buffer[1] & 0x7f;
+  let offset = 2;
+
+  if (size === 126) {
+    if (buffer.length < 4) return 4;
+    size = buffer.readUInt16BE(2);
+    offset = 4;
+  } else if (size === 127) {
+    if (buffer.length < 10) return 10;
+    size = Number(buffer.readBigUInt64BE(2));
+    offset = 10;
+  }
+
+  const masked = (buffer[1] & 0x80) !== 0;
+  const start = offset + (masked ? 4 : 0);
+  const end = start + size;
+  if (buffer.length < end) return end;
+  const payload = Buffer.from(buffer.subarray(start, end));
+
+  if (masked) {
+    const key = buffer.subarray(offset, start);
+    for (let i = 0; i < size; i++) payload[i] ^= key[i & 3];
+  }
+
+  return {
+    fin: (buffer[0] & 0x80) !== 0,
+    rsv: (buffer[0] >> 4) & 7,
+    opcode: buffer[0] & 0x0f,
+    masked,
+    payload,
+    end,
+  };
+}
+
+// The echo of a WebSocket on `stream`: a tunnel, or a socket after the
+// opening handshake. `transport` is the name of the transport. The
+// server:
+//
+//   * sends back each frame of a message, with the same opcode;
+//   * answers a ping with a pong;
+//   * sends back the close frame of the client (the status code and the
+//     reason), and then ends its side;
+//   * with `hello`, sends first a text message with the transport;
+//   * with `ping`, sends first a ping with that payload, and then a text
+//     message "pong <payload>" for each pong of the client;
+//   * with `close`, sends first a close frame with that status code and
+//     the reason `reason`.
+//
+// A frame with no mask, or with an RSV bit, is an error of the protocol
+// (no extension): the log gets it, and the server sends a close frame
+// with 1002.
+function webSocket(stream, transport, url) {
+  const send = (opcode, payload) => stream.write(webSocketFrame(true, opcode, payload));
+  let closed = false;
+
+  const close = (payload) => {
+    if (!closed) send(0x8, payload);
+    closed = true;
+    stream.end();
+  };
+
+  const params = url.searchParams;
+  if (params.has("hello")) send(0x1, Buffer.from(transport));
+  if (params.has("ping")) send(0x9, Buffer.from(params.get("ping")));
+
+  if (params.has("close")) {
+    const reason = Buffer.from(params.get("reason") ?? "");
+    const code = Buffer.alloc(2);
+    code.writeUInt16BE(Number(params.get("close")));
+    send(0x8, Buffer.concat([code, reason]));
+    closed = true;
+  }
+
+  let chunks = [];
+  let length = 0;
+  let need = 2;
+
+  stream.on("data", (chunk) => {
+    chunks.push(chunk);
+    length += chunk.length;
+    if (length < need) return;
+    let buffer = Buffer.concat(chunks, length);
+
+    for (;;) {
+      const frame = parseFrame(buffer);
+
+      if (typeof frame === "number") {
+        need = frame;
+        break;
+      }
+
+      buffer = buffer.subarray(frame.end);
+
+      if (!frame.masked || frame.rsv !== 0) {
+        log.push(`websocket ${url.pathname}: a frame with no mask, or with RSV bits`);
+        close(Buffer.from([0x03, 0xea]));
+      } else if (frame.opcode === 0x8) {
+        close(frame.payload);
+      } else if (frame.opcode === 0x9) {
+        send(0xa, frame.payload);
+      } else if (frame.opcode === 0xa) {
+        send(0x1, Buffer.concat([Buffer.from("pong "), frame.payload]));
+      } else if (!closed) {
+        stream.write(webSocketFrame(frame.fin, frame.opcode, frame.payload));
+      }
+    }
+
+    chunks = [buffer];
+    length = buffer.length;
+  });
+}
+
+// The response of the extended CONNECT of a WebSocket: the first
+// subprotocol of the client. With `name`, the server records the end of
+// the stream: see `/tunnel/closed`.
+tunnels["/ws/echo"] = (stream, fields, url) => {
+  const name = url.searchParams.get("name");
+
+  if (name !== null) {
+    const record = tunnelEntry(name);
+    const session = stream.session;
+
+    stream.on("close", () => {
+      record.end = { code: stream.rstCode, open: !session.closed && !session.destroyed };
+      for (const waiter of record.waiting.splice(0)) json(waiter, record.end);
+    });
+  }
+
+  if (fields[":protocol"] !== "websocket" || fields["sec-websocket-version"] !== "13") {
+    stream.respond({ ":status": 400 }, { endStream: true });
+    return;
+  }
+
+  const head = { ":status": 200 };
+  const protocol = fields["sec-websocket-protocol"];
+  if (protocol) head["sec-websocket-protocol"] = protocol.split(",")[0].trim();
+  stream.respond(head);
+  webSocket(stream, stream.session.alpnProtocol, url);
+};
+
 // The routes where the server or the client stops the stream on purpose.
 const stops = [
   "/reset",
@@ -530,6 +704,36 @@ h2.on("sessionError", (error) => {
 const http1 = http.createServer((request, response) => {
   response.writeHead(200, { "content-type": "text/plain" });
   response.end(`http/${request.httpVersion}`);
+});
+
+// The opening handshake of a WebSocket on HTTP/1.1 (RFC 6455, section 4).
+http1.on("upgrade", (request, socket, head) => {
+  const url = new URL(request.url, "http://localhost");
+  const key = request.headers["sec-websocket-key"];
+
+  if (url.pathname !== "/ws/echo" || !key) {
+    socket.end("HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n");
+    return;
+  }
+
+  const accept = crypto
+    .createHash("sha1")
+    .update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    .digest("base64");
+
+  const protocol = request.headers["sec-websocket-protocol"];
+  const fields = [
+    "HTTP/1.1 101 Switching Protocols",
+    "upgrade: websocket",
+    "connection: Upgrade",
+    `sec-websocket-accept: ${accept}`,
+  ];
+
+  if (protocol) fields.push(`sec-websocket-protocol: ${protocol.split(",")[0].trim()}`);
+  socket.write(fields.join("\r\n") + "\r\n\r\n");
+  socket.on("error", (error) => log.push(`websocket http/1.1: ${error.code}`));
+  if (head.length > 0) socket.unshift(head);
+  webSocket(socket, `http/${request.httpVersion}`, url);
 });
 
 const directory = path.join(__dirname, "..", "ssl");

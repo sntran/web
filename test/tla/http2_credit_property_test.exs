@@ -226,10 +226,12 @@ defmodule Web.TLA.Http2CreditPropertyTest do
 
   # No reader took a byte: the request holds each byte that the server
   # sent, and the server has the other bytes of the window. The padding
-  # came back. A compressed body is in the decoder.
+  # came back. A compressed body is in the decoder. The test does not count
+  # the window of a stream that ended (see `window_update/4`): the padding
+  # of its frames can come back after its end.
   defp assert_holds_each_byte(stream) do
     assert Server.held(stream.promise) == stream.sent
-    assert stream.window + stream.sent == @window
+    if stream.left != :done, do: assert(stream.window + stream.sent == @window)
   end
 
   defp replace(streams, stream),

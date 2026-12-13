@@ -363,24 +363,25 @@ defmodule Web.WebSocketNetworkTest do
     end
 
     test "receive_timeout: one time limit for the two requests" do
-      set_env(:receive_timeout, 500)
+      set_env(:receive_timeout, 1_000)
       server = Server.start()
       _socket = WebSocket.new(url(server, "foo:bar")) |> listen()
       assert_receive {:web_socket_request, first, _head}
       start = System.monotonic_time(:millisecond)
 
-      # The 401 comes 350 ms after the first request: the time limit is
+      # The 401 comes 700 ms after the first request: the time limit is
       # not a wait for a different process.
-      Process.send_after(self(), :late, 350)
-      assert_receive :late, 1_000
+      Process.send_after(self(), :late, 700)
+      assert_receive :late, 2_000
       :ok = Server.send_bytes(first, @unauthorized)
       assert_receive {:web_socket_request, _second, _head}
       assert_failed()
 
-      # The time limit ends 500 ms after the first request. With a new
-      # time limit for the second request, it ends 850 ms after the first
-      # request at the earliest.
-      assert System.monotonic_time(:millisecond) - start < 800
+      # The time limit ends 1000 ms after the first request. With a new
+      # time limit for the second request, it ends 1700 ms after the first
+      # request at the earliest. The bound leaves 500 ms for a busy
+      # machine.
+      assert System.monotonic_time(:millisecond) - start < 1_500
     end
 
     test "no log and no error has the password" do

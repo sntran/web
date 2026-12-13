@@ -16,14 +16,20 @@ defmodule Web.TestWebSocketServer do
   # started it):
   #
   #   * `{:web_socket_request, conn, head}` - a new connection, with the
-  #     head of the request (the request line and the header fields);
+  #     head of the request (the request line and the header fields). After
+  #     `respond/2`, the same message comes for the next request on the
+  #     connection;
   #   * `{:client_frame, conn, frame}` - a frame of the client, as a map
   #     with `:fin`, `:rsv`, `:opcode`, `:masked`, `:key`, and `:payload`
   #     (with no mask);
   #   * `{:client_closed, conn}` - the client closed the connection;
   #   * `{:web_socket_alpn, conn, result}` - for TLS, before the request:
   #     the result of `:ssl.negotiated_protocol/1`;
-  #   * `{:web_socket_tls_error, conn, reason}` - the TLS handshake failed.
+  #   * `{:web_socket_tls_error, conn, reason}` - the TLS handshake failed;
+  #   * `{:web_socket_accept, port}` - with the option `accepts: true`, a new
+  #     connection, before its request: `port` is the port of the client.
+  #     The server accepts the connections in their sequence, thus these
+  #     messages come in the sequence of the connects.
 
   import Bitwise
 
@@ -37,31 +43,43 @@ defmodule Web.TestWebSocketServer do
 
   @doc """
   Starts a scripted server on 127.0.0.1, linked to the caller. The option
-  `:tls` gives the `:ssl` options of a TLS server.
+  `:tls` gives the `:ssl` options of a TLS server. With `accepts: true`,
+  the owner gets `{:web_socket_accept, port}` for each new connection.
   """
   @spec start(keyword()) :: %{pid: pid(), port: :inet.port_number(), url: String.t()}
   def start(options \\ []) do
     owner = self()
     tls = Keyword.get(options, :tls)
+    accepts? = Keyword.get(options, :accepts, false)
     listen = [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}, backlog: 64]
     {:ok, listener} = :gen_tcp.listen(0, listen)
     {:ok, port} = :inet.port(listener)
-    pid = spawn_link(fn -> accept(listener, owner, tls) end)
+    pid = spawn_link(fn -> accept(listener, owner, tls, accepts?) end)
     :ok = :gen_tcp.controlling_process(listener, pid)
     scheme = if tls, do: "wss", else: "ws"
     %{pid: pid, port: port, url: "#{scheme}://127.0.0.1:#{port}"}
   end
 
-  defp accept(listener, owner, tls) do
+  defp accept(listener, owner, tls, accepts?) do
     case :gen_tcp.accept(listener) do
       {:ok, socket} ->
+        if accepts?, do: send(owner, {:web_socket_accept, peer_port(socket)})
         handler = spawn(fn -> serve(owner, tls) end)
         :ok = :gen_tcp.controlling_process(socket, handler)
         send(handler, {:socket, socket})
-        accept(listener, owner, tls)
+        accept(listener, owner, tls, accepts?)
 
       {:error, _closed} ->
         :ok
+    end
+  end
+
+  # The port of the client, or `nil` when the client closed the
+  # connection already.
+  defp peer_port(socket) do
+    case :inet.peername(socket) do
+      {:ok, {_address, port}} -> port
+      {:error, _reason} -> nil
     end
   end
 
@@ -90,7 +108,15 @@ defmodule Web.TestWebSocketServer do
         send(owner, {:web_socket_request, conn, head})
         owner_ref = Process.monitor(owner)
         setopts(socket, active: :once)
-        loop(%{socket: socket, owner: owner, conn: conn, buffer: rest, owner_ref: owner_ref})
+
+        loop(%{
+          socket: socket,
+          owner: owner,
+          conn: conn,
+          buffer: rest,
+          owner_ref: owner_ref,
+          head?: false
+        })
 
       # The client closed the connection before the end of its request: for
       # example, the test stopped during the connect.
@@ -115,6 +141,13 @@ defmodule Web.TestWebSocketServer do
         _result = transport_send(state.socket, data)
         loop(state)
 
+      # A response that is not 101: the next bytes of the client are a new
+      # request.
+      {:respond, data} ->
+        state = %{state | head?: true}
+        _result = transport_send(state.socket, data)
+        loop(state)
+
       :close ->
         close(state.socket)
 
@@ -122,14 +155,28 @@ defmodule Web.TestWebSocketServer do
         close(state.socket)
 
       {kind, _socket, data} when kind in [:tcp, :ssl] ->
-        buffer = client_frames(state, state.buffer <> data)
+        state = client_bytes(%{state | buffer: state.buffer <> data})
         setopts(state.socket, active: :once)
-        loop(%{state | buffer: buffer})
+        loop(state)
 
       {kind, _socket} when kind in [:tcp_closed, :ssl_closed] ->
         send(state.owner, {:client_closed, state.conn})
     end
   end
+
+  # The head of a request after `respond/2`, then the frames.
+  defp client_bytes(%{head?: true} = state) do
+    case :binary.split(state.buffer, "\r\n\r\n") do
+      [head, rest] ->
+        send(state.owner, {:web_socket_request, state.conn, head})
+        client_bytes(%{state | head?: false, buffer: rest})
+
+      [_partial] ->
+        state
+    end
+  end
+
+  defp client_bytes(state), do: %{state | buffer: client_frames(state, state.buffer)}
 
   # The frames of the client: each one goes to the owner.
   defp client_frames(state, buffer) do
@@ -220,6 +267,17 @@ defmodule Web.TestWebSocketServer do
   @spec send_bytes(%{pid: pid()}, iodata()) :: :ok
   def send_bytes(%{pid: pid}, data) do
     send(pid, {:send, data})
+    :ok
+  end
+
+  @doc """
+  Sends a response that is not the status 101, for example a 401. The
+  next bytes of the client are a new request on the same connection: its
+  head comes as `{:web_socket_request, conn, head}`.
+  """
+  @spec respond(%{pid: pid()}, iodata()) :: :ok
+  def respond(%{pid: pid}, data) do
+    send(pid, {:respond, data})
     :ok
   end
 

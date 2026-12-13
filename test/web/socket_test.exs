@@ -9,6 +9,13 @@ defmodule Web.SocketTest do
   alias Web.TypeError
   alias Web.WritableStreamDefaultWriter
 
+  # The time that a server of a test waits for the client. A TLS 1.3 client
+  # completes its handshake before the server gets its last message. Thus,
+  # when the handshake of the server stops at its time limit, the client
+  # can see an open socket that the server then closes. With cover and a
+  # high load, a handshake can take more than 5 seconds.
+  @peer_timeout 30_000
+
   # A socket with the options of the library for its tests: see
   # `Web.Socket.start_socket/3`. `Web.connect/2` has only the options of the
   # Sockets API.
@@ -323,8 +330,8 @@ defmodule Web.SocketTest do
       start_tcp_server(fn peer ->
         # The peer reads until the end of the data of the client. It
         # answers when the test tells it, then it closes.
-        assert {:ok, "request"} = :gen_tcp.recv(peer, 0, 5_000)
-        assert {:error, :closed} = :gen_tcp.recv(peer, 0, 5_000)
+        assert {:ok, "request"} = :gen_tcp.recv(peer, 0, @peer_timeout)
+        assert {:error, :closed} = :gen_tcp.recv(peer, 0, @peer_timeout)
         send(parent, {:peer_saw_end, self()})
 
         receive do
@@ -428,11 +435,14 @@ defmodule Web.SocketTest do
     {port, _task} =
       start_tcp_server(fn socket ->
         :ok = :gen_tcp.send(socket, "220 localhost ESMTP ready\r\n")
-        assert {:ok, "STARTTLS\r\n"} = :gen_tcp.recv(socket, 0, 5_000)
+        assert {:ok, "STARTTLS\r\n"} = :gen_tcp.recv(socket, 0, @peer_timeout)
         send(parent, :saw_starttls)
         :ok = :gen_tcp.send(socket, "220 Ready to start TLS\r\n")
-        {:ok, ssl_socket} = :ssl.handshake(socket, server_ssl_options(certfile, keyfile), 5_000)
-        assert {:ok, "EHLO secure.example\r\n"} = :ssl.recv(ssl_socket, 0, 5_000)
+
+        {:ok, ssl_socket} =
+          :ssl.handshake(socket, server_ssl_options(certfile, keyfile), @peer_timeout)
+
+        assert {:ok, "EHLO secure.example\r\n"} = :ssl.recv(ssl_socket, 0, @peer_timeout)
         send(parent, :saw_secure_ehlo)
         :ok = :ssl.send(ssl_socket, "250 encrypted\r\n")
         :ssl.close(ssl_socket)
@@ -495,7 +505,7 @@ defmodule Web.SocketTest do
     {port, _task} =
       start_tcp_server(fn socket ->
         :ok = :gen_tcp.send(socket, "220 localhost ESMTP ready\r\n")
-        assert {:ok, "STARTTLS\r\n"} = :gen_tcp.recv(socket, 0, 5_000)
+        assert {:ok, "STARTTLS\r\n"} = :gen_tcp.recv(socket, 0, @peer_timeout)
         :ok = :gen_tcp.send(socket, "220 Ready to start TLS\r\n")
 
         case :gen_tcp.recv(socket, 0, 5_000) do
@@ -551,8 +561,8 @@ defmodule Web.SocketTest do
           {:ok, {_address, port}} = :ssl.sockname(listen_socket)
           send(parent, {:verified_server_port, port})
 
-          with {:ok, transport_socket} <- :ssl.transport_accept(listen_socket, 5_000),
-               {:ok, socket} <- :ssl.handshake(transport_socket, 5_000) do
+          with {:ok, transport_socket} <- :ssl.transport_accept(listen_socket, @peer_timeout),
+               {:ok, socket} <- :ssl.handshake(transport_socket, @peer_timeout) do
             :ssl.send(socket, "verified")
             :ssl.close(socket)
           end
@@ -744,7 +754,9 @@ defmodule Web.SocketTest do
 
     {port, _task} =
       start_tcp_server(fn socket ->
-        {:ok, ssl_socket} = :ssl.handshake(socket, server_ssl_options(certfile, keyfile), 5_000)
+        {:ok, ssl_socket} =
+          :ssl.handshake(socket, server_ssl_options(certfile, keyfile), @peer_timeout)
+
         :ok = :ssl.send(ssl_socket, "secure")
         wait_for_ssl_stop_or_close(ssl_socket)
       end)
@@ -766,7 +778,9 @@ defmodule Web.SocketTest do
 
     {port, _task} =
       start_tcp_server(fn socket ->
-        {:ok, ssl_socket} = :ssl.handshake(socket, server_ssl_options(certfile, keyfile), 5_000)
+        {:ok, ssl_socket} =
+          :ssl.handshake(socket, server_ssl_options(certfile, keyfile), @peer_timeout)
+
         :ok = :ssl.send(ssl_socket, "secure")
         wait_for_ssl_stop_or_close(ssl_socket)
       end)
@@ -807,9 +821,12 @@ defmodule Web.SocketTest do
     {port, _task} =
       start_tcp_server(fn socket ->
         :ok = :gen_tcp.send(socket, "220 localhost ESMTP ready\r\n")
-        assert {:ok, "STARTTLS\r\n"} = :gen_tcp.recv(socket, 0, 5_000)
+        assert {:ok, "STARTTLS\r\n"} = :gen_tcp.recv(socket, 0, @peer_timeout)
         :ok = :gen_tcp.send(socket, "220 Ready to start TLS\r\n")
-        {:ok, ssl_socket} = :ssl.handshake(socket, server_ssl_options(certfile, keyfile), 5_000)
+
+        {:ok, ssl_socket} =
+          :ssl.handshake(socket, server_ssl_options(certfile, keyfile), @peer_timeout)
+
         send(parent, :tls_upgrade_complete)
         wait_for_ssl_stop_or_close(ssl_socket)
       end)
@@ -1285,8 +1302,8 @@ defmodule Web.SocketTest do
         send(parent, {:ssl_server_port, self(), port})
 
         try do
-          {:ok, transport_socket} = :ssl.transport_accept(listen_socket, 5_000)
-          {:ok, socket} = :ssl.handshake(transport_socket, 5_000)
+          {:ok, transport_socket} = :ssl.transport_accept(listen_socket, @peer_timeout)
+          {:ok, socket} = :ssl.handshake(transport_socket, @peer_timeout)
           handler.(socket)
         after
           :ssl.close(listen_socket)

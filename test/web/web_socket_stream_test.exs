@@ -154,7 +154,7 @@ defmodule Web.WebSocketStreamTest do
 
       # The stream keeps one message, and the process has no pull: the other
       # frames stay in the decoder or in the socket.
-      state = wait_idle(stream)
+      state = wait_full(stream, info.readable)
       assert state.stream.pull == nil
       assert ReadableStream.get_desired_size(state.stream.readable) == 0
 
@@ -185,8 +185,15 @@ defmodule Web.WebSocketStreamTest do
     end
   end
 
-  # The state of the process after it handled its messages, and the stream
-  # stopped to pull.
+  # The queue of the readable side is full: the stream does not pull. Then
+  # the state of the process after it handled its messages: no pull, and no
+  # read.
+  defp wait_full(stream, readable) do
+    if ReadableStream.get_desired_size(readable.controller_pid) > 0,
+      do: wait_full(stream, readable),
+      else: wait_idle(stream)
+  end
+
   defp wait_idle(stream) do
     state = :sys.get_state(stream.address)
     if state.stream.pull == nil and state.active == false, do: state, else: wait_idle(stream)
@@ -299,7 +306,7 @@ defmodule Web.WebSocketStreamTest do
       :ok = Server.send_bytes(conn, Server.frame(0x1, "queued"))
       # The queue is full: the stream does not pull, and the process reads
       # no frame. The close makes the process read again.
-      _state = wait_idle(stream)
+      _state = wait_full(stream, info.readable)
       :ok = WebSocketStream.close(stream)
       assert_receive {:client_frame, ^conn, %{opcode: 0x8}}
       :ok = Server.send_bytes(conn, [Server.frame(0x1, "dropped"), close_frame(1000)])

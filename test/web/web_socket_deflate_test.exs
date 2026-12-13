@@ -194,10 +194,12 @@ defmodule Web.WebSocketDeflateTest do
 
     # Bandit answers at once: the event open can fire before `listen/1`
     # adds the listener (see "Listeners" in `Web.WebSocket`). A socket that
-    # is CONNECTING after `listen/1` fires the event later.
+    # is CONNECTING after `listen/1` fires the event later. The event of an
+    # earlier socket of the test can stay in the mailbox: the target tells
+    # the socket.
     defp wait_open(socket) do
       if WebSocket.ready_state(socket) == WebSocket.connecting(),
-        do: assert_receive({:event, "open", _open}, 5_000)
+        do: assert_receive({:event, "open", %{target: ^socket}}, 5_000)
 
       assert WebSocket.ready_state(socket) == WebSocket.open()
     end

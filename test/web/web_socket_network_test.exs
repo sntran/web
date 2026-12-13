@@ -80,7 +80,7 @@ defmodule Web.WebSocketNetworkTest do
       # adds the listener. A socket that is CONNECTING after `listen/1`
       # fires the event later.
       if WebSocket.ready_state(socket) == WebSocket.connecting(),
-        do: assert_receive({:event, "open", _open}, 5_000)
+        do: assert_receive({:event, "open", %{target: ^socket}}, 5_000)
 
       assert WebSocket.ready_state(socket) == WebSocket.open()
       assert WebSocket.extensions(socket) =~ "permessage-deflate"

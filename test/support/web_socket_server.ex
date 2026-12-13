@@ -79,21 +79,28 @@ defmodule Web.TestWebSocketServer do
 
   defp serve(owner, conn, socket, tls) do
     if tls, do: send(owner, {:web_socket_alpn, conn, :ssl.negotiated_protocol(socket)})
-    {head, rest} = read_head(socket, "")
-    send(owner, {:web_socket_request, conn, head})
-    owner_ref = Process.monitor(owner)
-    setopts(socket, active: :once)
-    loop(%{socket: socket, owner: owner, conn: conn, buffer: rest, owner_ref: owner_ref})
+
+    case read_head(socket, "") do
+      {:ok, head, rest} ->
+        send(owner, {:web_socket_request, conn, head})
+        owner_ref = Process.monitor(owner)
+        setopts(socket, active: :once)
+        loop(%{socket: socket, owner: owner, conn: conn, buffer: rest, owner_ref: owner_ref})
+
+      # The client closed the connection before the end of its request: for
+      # example, the test stopped during the connect.
+      :closed ->
+        send(owner, {:client_closed, conn})
+    end
   end
 
   defp read_head(socket, buffer) do
-    case :binary.split(buffer, "\r\n\r\n") do
-      [head, rest] ->
-        {head, rest}
-
-      [_partial] ->
-        {:ok, data} = recv(socket)
-        read_head(socket, buffer <> data)
+    with [_partial] <- :binary.split(buffer, "\r\n\r\n"),
+         {:ok, data} <- recv(socket) do
+      read_head(socket, buffer <> data)
+    else
+      [head, rest] -> {:ok, head, rest}
+      {:error, _closed} -> :closed
     end
   end
 

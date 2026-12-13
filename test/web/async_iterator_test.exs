@@ -22,8 +22,20 @@ defmodule Web.AsyncIteratorTest do
 
     def acquire(%__MODULE__{test: test}) do
       {promise, resolve, reject} = Promise.with_resolvers()
-      send(test, {:acquire, resolve, reject})
+      send(test, {:acquire, at_rest(resolve, promise), at_rest(reject, promise)})
       promise
+    end
+
+    # The process of the promise gives the outcome to the helper, and the
+    # helper is not linked to that process: thus `Script.settle/1` of the
+    # helper does not wait for it. The resolver returns when the process of
+    # the promise is at rest: then the outcome is in the mailbox of the
+    # helper.
+    def at_rest(resolver, %Promise{pid: pid}) do
+      fn value ->
+        resolver.(value)
+        Script.settle([pid])
+      end
     end
 
     def release_token(%__MODULE__{test: test}, ref) do
@@ -41,6 +53,8 @@ defmodule Web.AsyncIteratorTest do
 
     def acquire_abortable(%__MODULE__{test: test}) do
       {promise, resolve, reject} = Promise.with_resolvers()
+      resolve = ManualGovernor.at_rest(resolve, promise)
+      reject = ManualGovernor.at_rest(reject, promise)
       send(test, {:acquire, resolve, reject})
 
       abort = fn ->

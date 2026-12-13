@@ -5,6 +5,9 @@ defmodule Web.WPT.QuickJS.WebSocketTest do
   # request whatwg/websockets#48). The library connects to the WebSocket
   # ports of the server of the run: see `Web.Test.QuickJS.Server.WebSocket`.
   #
+  # The files of `stream/tentative/` with the variant `?default` are in
+  # `Web.WPT.QuickJS.WebSocketStreamTest`: they need a longer linger time.
+  #
   # A file with the lines `// META: variant=...` runs one time for each
   # variant that the server can run. This module has the variant `?default`
   # (the port `ws`) and the files with no variant. The variant `?wss` (the
@@ -92,12 +95,7 @@ defmodule Web.WPT.QuickJS.WebSocketTest do
     "websockets/interfaces/WebSocket/close/close-connecting-async.any.js?default",
     "websockets/mixed-content.https.any.js",
     "websockets/referrer.any.js",
-    "websockets/send-many-64K-messages-with-backpressure.any.js?default",
-    "websockets/stream/tentative/close.any.js?default",
-    "websockets/stream/tentative/read.any.js?default",
-    "websockets/stream/tentative/remote-close.any.js?default",
-    "websockets/stream/tentative/websocket-error.any.js",
-    "websockets/stream/tentative/write.any.js?default"
+    "websockets/send-many-64K-messages-with-backpressure.any.js?default"
   ]
 
   for path <- @files do

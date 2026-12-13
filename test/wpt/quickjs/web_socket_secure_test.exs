@@ -8,6 +8,13 @@ defmodule Web.WPT.QuickJS.WebSocketSecureTest do
   # the library has the options of `Web.Test.QuickJS.Server.Certificate`
   # for the time of this module. The setting is global: the module is not
   # async, thus no other test runs at the same time.
+  #
+  # A stream of the library stops when the linger time goes by after its
+  # end. A test of `stream/tentative/` reads the error of a stream after the
+  # close of the connection: on a busy machine, more than the default
+  # linger time of 5 s can go by before that read. Thus this module also
+  # sets the linger time to the time limit of a run, as
+  # `Web.WPT.QuickJS.WebSocketStreamTest`.
   use ExUnit.Case, async: false
 
   import ExUnit.CaptureLog
@@ -95,15 +102,18 @@ defmodule Web.WPT.QuickJS.WebSocketSecureTest do
 
   setup_all do
     previous = Application.fetch_env(:web, :tls_options)
+    previous_linger = Application.fetch_env(:web, :linger)
     Application.put_env(:web, :tls_options, Certificate.tls_options())
+    Application.put_env(:web, :linger, 300_000)
 
     on_exit(fn ->
-      case previous do
-        {:ok, options} -> Application.put_env(:web, :tls_options, options)
-        :error -> Application.delete_env(:web, :tls_options)
-      end
+      restore(:tls_options, previous)
+      restore(:linger, previous_linger)
     end)
   end
+
+  defp restore(key, {:ok, value}), do: Application.put_env(:web, key, value)
+  defp restore(key, :error), do: Application.delete_env(:web, key)
 
   for path <- @files do
     test path do

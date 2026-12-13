@@ -708,6 +708,13 @@ All notable changes to this project are documented in this file.
   the closing handshake, and `permessage-deflate`, as `pywebsocket3` at
   the pinned commit. 26 handlers of `websockets/handlers/*_wsh.py` are in
   Elixir.
+- The WPT files of `websockets/` run in QuickJS: the `.any.js` files,
+  `constructor/`, `interfaces/`, and `stream/tentative/`, in the variants
+  `?default` and `?wss`. 307 of 427 tests pass (a test counts one time for
+  each variant). The runner gives the variant of a file to its page as the
+  query of the URL, and each variant has its own list of failures. The
+  variants `?wpt_flags=h2` and `?wpt_flags=websocket-h3` do not run: the
+  WPT server has no HTTP/2 port and no HTTP/3 port.
 
 ### Changed
 

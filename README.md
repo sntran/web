@@ -1266,7 +1266,15 @@ server. The other files start no server: their `fetch` reads a file of WPT
 next to the test. A file of the suite of `EventSource` that makes an
 `EventSource` also starts a server. The server holds the request of a new
 `EventSource` until the JavaScript task that made it ends. A file of the
-suite of WebSockets uses the WebSocket ports of the server. The host names of WPT (`web-platform.test` and
+suite of WebSockets uses the WebSocket ports of the server. The server
+holds the opening handshake of a new `WebSocket` or `WebSocketStream` until
+the JavaScript task that made it ends. A file with `META: variant` lines
+runs one time for each variant that the server can run, with the variant as
+the query of the page: `?default` on the port `ws`, and `?wss` on the port
+`wss`, with the authority of the test certificate in the setting
+`:tls_options`. The variants `?wpt_flags=h2` and `?wpt_flags=websocket-h3`
+do not run: the server has no HTTP/2 port and no HTTP/3 port. The host
+names of WPT (`web-platform.test` and
 `not-web-platform.test`, with the subdomains `www`, `www1`, `www2`, and two
 IDN subdomains) resolve to 127.0.0.1: the test support adds them to the
 host table of `inet_db`, and puts the lookup in that table first. The
@@ -1294,13 +1302,18 @@ when the server also has no request in progress. For a file that loads
 | `performance`, its marks and measures, and `PerformanceObserver` | 218 | 202 | 16 | 0 | 0 | 0 |
 | The "resource" entries of Resource Timing | 89 | 86 | 0 | 0 | 0 | 3 |
 | `EventSource` | 84 | 66 | 1 | 4 | 0 | 13 |
+| `WebSocket` | 306 | 199 | 87 | 1 | 4 | 15 |
+| `CloseEvent` | 14 | 14 | 0 | 0 | 0 | 0 |
+| `WebSocketStream` | 97 | 84 | 11 | 0 | 2 | 0 |
+| `WebSocketError` | 10 | 10 | 0 | 0 | 0 | 0 |
 
-20380 of 21149 tests pass. The tests that are not in the scope of the library
+20687 of 21576 tests pass. The tests that are not in the scope of the library
 use `XMLHttpRequest` or `FileReader`, the guard of the forbidden headers of a
 browser, an HTTP cache, the `FileList` of HTML, the shared memory of
 JavaScript, the conversion of JavaScript of a value to a string, the origin
-of a document and the header `Origin`, the CORS check, or a cookie store. The
-library will not have them: `Web.fetch/2` and the
+of a document and the header `Origin`, the CORS check, Local Network Access
+(`targetAddressSpace`), the mixed content check of a secure context, or a
+cookie store. The library will not have them: `Web.fetch/2` and the
 functions of `Web.Blob` replace `XMLHttpRequest` and `FileReader`, and a
 server runtime, such as Node.js and Deno, sends each header that the caller
 gives. A library has no document, thus a blob URL has an opaque origin:

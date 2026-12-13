@@ -113,7 +113,17 @@ defmodule Web.WebSocket do
     * `config :web, proxy: ...` - the HTTP proxy, as for `Web.fetch/2`. A
       `ws:` connection uses the proxy of `http:`, and a `wss:` connection
       the proxy of `https:`. A connection through a proxy is always a
-      tunnel (the method `CONNECT`).
+      tunnel (the method `CONNECT`);
+    * `config :web, web_socket_max_message_size: bytes` - the largest size
+      of a message from the server: a positive integer, or `:infinity`.
+      The default is 67108864 (64 MiB). The size is the size of the bytes
+      after the reassembly of the fragments and after the decompression
+      (for a text, its UTF-8 bytes). A larger message fails the connection
+      with the status code 1009 ("Message Too Big"): the events `error`
+      and `close` (with the code 1006). The socket does not keep the bytes
+      of such a message: it refuses a frame at its header, and it stops
+      the decompression at the limit. The socket reads the setting when it
+      starts. The messages that the client sends have no limit.
   """
 
   import Kernel, except: [send: 2]
@@ -155,6 +165,8 @@ defmodule Web.WebSocket do
   not valid, for a scheme that is not `ws:` or `wss:`, for a URL with a
   fragment, and for a subprotocol that is not a token or that occurs two
   times. Raises `Web.TypeError` for subprotocols that are not strings.
+  Raises `ArgumentError` for a value of the setting
+  `web_socket_max_message_size` that is not valid.
 
   ## Examples
 

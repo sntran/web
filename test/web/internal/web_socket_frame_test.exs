@@ -101,6 +101,85 @@ defmodule Web.Internal.WebSocket.FrameTest do
     end
   end
 
+  describe "the size limit of the decoder" do
+    # The result of `Frame.next/3` for the bytes.
+    defp next(bytes, limit, size), do: Frame.next(Frame.feed(Frame.new(), bytes), limit, size)
+
+    test "refuses a data frame larger than the limit at its header, with no payload" do
+      for {header, length} <- [
+            {<<0x82, 11>>, 11},
+            {<<0x81, 126, 201::16>>, 201},
+            {<<0x82, 127, 70_001::64>>, 70_001},
+            {<<0x81, 127, 0::1, 2 ** 62::63>>, 2 ** 62}
+          ] do
+        assert next(header, length - 1, 0) == {:error, 1009}, inspect(header)
+        assert {:more, _decoder} = next(header, length, 0)
+      end
+
+      assert next(<<0x81, 127, 0::1, 2 ** 62::63>>, 67_108_864, 0) == {:error, 1009}
+    end
+
+    test "a frame of exactly the limit is a frame" do
+      for size <- [10, 200, 70_000] do
+        payload = :binary.copy("a", size)
+
+        assert {:ok, {true, false, 0x2, ^payload}, _decoder} =
+                 next(Server.frame(0x2, payload), size, 0)
+      end
+    end
+
+    test "a continuation adds to the message, and a text or binary frame starts a message" do
+      assert {:ok, {true, false, 0x0, "abcd"}, _decoder} = next(Server.frame(0x0, "abcd"), 10, 6)
+      assert next(<<0x00, 5>>, 10, 6) == {:error, 1009}
+      assert next(<<0x80, 1>>, 10, 10) == {:error, 1009}
+      assert {:ok, {true, false, 0x0, ""}, _decoder} = next(Server.frame(0x0, ""), 10, 10)
+      payload = :binary.copy("t", 10)
+
+      assert {:ok, {true, false, 0x1, ^payload}, _decoder} =
+               next(Server.frame(0x1, payload), 10, 6)
+
+      assert {:ok, {true, false, 0x2, ^payload}, _decoder} =
+               next(Server.frame(0x2, payload), 10, 9)
+    end
+
+    test "a control frame has no limit" do
+      ping = :binary.copy("p", 125)
+      assert {:ok, {true, false, 0x9, ^ping}, _decoder} = next(Server.frame(0x9, ping), 1, 1)
+      assert {:ok, {true, false, 0xA, ^ping}, _decoder} = next(Server.frame(0xA, ping), 1, 0)
+
+      assert {:ok, {true, false, 0x8, <<1000::16>>}, _decoder} =
+               next(Server.frame(0x8, <<1000::16>>), 1, 1)
+    end
+
+    test ":infinity waits for each payload" do
+      assert {:more, decoder} = next(<<0x82, 127, 0::1, 2 ** 62::63>>, :infinity, 0)
+      assert decoder.need == 2 ** 62 + 10
+    end
+
+    property "gives 1009 only for a payload larger than the room, before the payload" do
+      check all(
+              limit <- integer(1..300),
+              size <- integer(0..limit),
+              opcode <- member_of([0x0, 0x1, 0x2]),
+              delta <- one_of([integer(-2..2), integer(-300..300)]),
+              long <- boolean()
+            ) do
+        # The length is often near the room.
+        room = if opcode == 0x0, do: limit - size, else: limit
+        length = max(room + delta, 0)
+        options = if long, do: [length: :long], else: []
+        frame = Server.frame(opcode, :binary.copy("x", length), options)
+        header = binary_part(frame, 0, byte_size(frame) - length)
+
+        case next(header, limit, size) do
+          {:error, 1009} -> assert length > room
+          {:more, _decoder} -> assert length > 0 and length <= room
+          {:ok, {true, false, ^opcode, ""}, _decoder} -> assert length == 0
+        end
+      end
+    end
+  end
+
   describe "the encoder" do
     property "the mask of the mask gives the payload" do
       check all(payload <- binary(max_length: 20_000), key <- binary(length: 4)) do
@@ -366,8 +445,9 @@ defmodule Web.Internal.WebSocket.FrameTest do
         contexts = Deflate.new(params())
         chunks = split(Server.deflate(text), cuts)
         {first, [last]} = Enum.split(chunks, -1)
-        output = Enum.map(first, &Deflate.decompress(contexts, &1, false))
-        assert IO.iodata_to_binary([output, Deflate.decompress(contexts, last, true)]) == text
+        output = for chunk <- first, do: elem(Deflate.decompress(contexts, chunk, false), 1)
+        assert {:ok, tail} = Deflate.decompress(contexts, last, true)
+        assert IO.iodata_to_binary([output, tail]) == text
         Deflate.close(contexts)
       end
     end
@@ -376,6 +456,62 @@ defmodule Web.Internal.WebSocket.FrameTest do
       contexts = Deflate.new(params())
       assert_raise ErlangError, fn -> Deflate.decompress(contexts, <<0xFF, 0xFF, 0xFF>>, true) end
       Deflate.close(contexts)
+    end
+
+    test "the output has the room at most" do
+      text = for _index <- 1..10_000, into: "", do: Enum.random(["abc ", "de ", "fgh "])
+      data = Server.deflate(text)
+      size = byte_size(text)
+      assert size > 30_000
+
+      for {room, result} <- [
+            {size, {:ok, text}},
+            {:infinity, {:ok, text}},
+            {size - 1, :too_large},
+            {0, :too_large}
+          ] do
+        contexts = Deflate.new(params())
+        assert Deflate.decompress(contexts, data, true, room) == result
+        Deflate.close(contexts)
+      end
+
+      # A part of a message: the room is for the output of this part.
+      contexts = Deflate.new(params())
+      half = div(byte_size(data), 2)
+      first = binary_part(data, 0, half)
+      last = binary_part(data, half, byte_size(data) - half)
+      assert {:ok, start} = Deflate.decompress(contexts, first, false, size)
+      assert Deflate.decompress(contexts, last, true, size - byte_size(start) - 1) == :too_large
+      Deflate.close(contexts)
+    end
+
+    test "a payload of 1 MiB that inflates to 1 GiB keeps the room and one part at most" do
+      data = Server.deflate_zeros(64)
+      assert byte_size(data) < 1_100_000
+      test = self()
+
+      # The process stops when its heap and its binaries are larger than
+      # 32 MiB: the output of 1 GiB cannot stay in it.
+      {pid, ref} =
+        :erlang.spawn_opt(
+          fn ->
+            contexts = Deflate.new(params())
+            send(test, {:result, Deflate.decompress(contexts, data, true, 1_048_576)})
+            Deflate.close(contexts)
+          end,
+          [
+            :monitor,
+            max_heap_size: %{
+              size: 4_194_304,
+              kill: true,
+              error_logger: false,
+              include_shared_binaries: true
+            }
+          ]
+        )
+
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 10_000
+      assert_received {:result, :too_large}
     end
   end
 

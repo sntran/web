@@ -20,6 +20,7 @@
 * **Messaging**: `MessageChannel` and `MessagePort` of the HTML Standard, with the port message queue and transferable ports.
 * **Cluster Coordination**: `BroadcastChannel` to the channels of all the connected BEAM nodes.
 * **Server-Sent Events**: `EventSource` of the HTML Standard, with one process for each event source.
+* **WebSockets**: `WebSocket` of the WHATWG WebSockets Standard, and `WebSocketStream` with backpressure, with `permessage-deflate`.
 * **Developer Tools**: `Console` for `Logger`, `Performance` for times, marks, and measures, and `PerformanceObserver` to get the entries when a process makes them.
 * **Capability Sockets**: WINTERCG-style `Socket` handles with readable/writable streams and `STARTTLS` upgrades.
 * **Resource Disposal**: `Symbol.dispose` and a `using` macro with the rules of ECMAScript.
@@ -782,6 +783,85 @@ call to `Web.connect/2`. The proxy connects to the host, so the socket does
 not know the address of the host. The `local_address` is the local address
 of the connection to the proxy.
 
+### 📡 WebSockets
+
+`Web.WebSocket` and `Web.WebSocketStream` are clients of the WebSocket
+protocol (RFC 6455), as the WHATWG WebSockets Standard specifies them.
+`Web.WebSocket` gives events. `Web.WebSocketStream` gives a
+`ReadableStream` and a `WritableStream` with backpressure.
+
+```elixir
+use Web
+
+socket = WebSocket.new("wss://example.com/chat", ["chat.v1"])
+
+WebSocket.onopen(socket, fn _event -> WebSocket.send(socket, "hello") end)
+
+WebSocket.onmessage(socket, fn event ->
+  IO.inspect(event.data)
+  WebSocket.close(socket, 1000, "done")
+end)
+
+WebSocket.onclose(socket, fn event ->
+  IO.puts("closed: #{event.code} (clean: #{event.was_clean})")
+end)
+```
+
+The socket fires its events in its process, one event at a time. It reads
+the next bytes of the network only after the listeners of the earlier
+message returned. `send/2` does not wait: a different process sends the
+bytes, and `WebSocket.buffered_amount/1` gives the bytes that did not leave
+the process yet. A binary message is a `Web.Blob`, or a `Web.ArrayBuffer`
+after `WebSocket.binary_type(socket, "arraybuffer")`.
+
+`Web.WebSocketStream` and `Web.WebSocketError` are in the pull request
+whatwg/websockets#48 of the Standard. The pull request is not merged: the
+interface can change.
+
+```elixir
+use Web
+
+stream = WebSocketStream.new("wss://example.com/chat")
+%{readable: readable, writable: writable} = await(stream.opened)
+
+writer = WritableStream.get_writer(writable)
+await(WritableStreamDefaultWriter.write(writer, "hello"))
+
+reader = ReadableStream.get_reader(readable)
+%{value: message} = await(ReadableStreamDefaultReader.read(reader))
+
+WebSocketStream.close(stream, close_code: 1000, reason: "done")
+# The close code and the reason of the close frame of the server:
+%{close_code: _code, reason: _reason} = await(stream.closed)
+```
+
+The readable side gives one chunk for each message: a string for a text
+message, and a `Web.Uint8Array` for a binary message. The socket reads the
+next message of the network only when the readable side wants a chunk, thus
+a slow reader slows the server. A write is complete when the bytes left the
+process. A cancel of the readable side or an abort of the writable side
+with a `Web.WebSocketError` sends its close code and its reason. The option
+`:signal` (a `Web.AbortSignal`) aborts the opening handshake. When the
+connection does not close cleanly, `closed` rejects with a
+`Web.WebSocketError`.
+
+The two interfaces offer the extension `permessage-deflate` (RFC 7692). A
+`wss:` connection uses the TLS client of `fetch`, with the setting
+`:tls_options`, and offers only HTTP/1.1 with ALPN. The setting `:proxy`
+sends the connection through a `CONNECT` tunnel: a `ws:` URL uses the proxy
+of `http:`, and a `wss:` URL the proxy of `https:`. The settings
+`:connect_timeout` and `:receive_timeout` limit the connect and the
+response of the opening handshake.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `config :web, web_socket_max_message_size: bytes` | 67108864 (64 MiB) | The largest message from the server, after the reassembly of its fragments and after the decompression (a text counts its UTF-8 bytes). A larger message fails the connection with the status code 1009, and the socket does not keep its bytes. `:infinity` gives no limit. The messages that the client sends have no limit. |
+
+A socket stays until its connection closed, or until its holder (the
+process that made it) stops. When the holder stops, an open socket starts
+the closing handshake, and then stops. Close a socket when the work is
+complete, or use `Web.using/2`.
+
 ### 🌍 Data & Metadata
 
 `structured_clone/2` is the structured clone of the HTML Standard. All
@@ -1170,12 +1250,14 @@ file goes to `Web.fetch/2`, which sends each request over HTTP to the
 server. The other files start no server: their `fetch` reads a file of WPT
 next to the test. A file of the suite of `EventSource` that makes an
 `EventSource` also starts a server. The server holds the request of a new
-`EventSource` until the JavaScript task that made it ends. The host names of WPT (`web-platform.test` and
+`EventSource` until the JavaScript task that made it ends. A file of the
+suite of WebSockets uses the WebSocket ports of the server. The host names of WPT (`web-platform.test` and
 `not-web-platform.test`, with the subdomains `www`, `www1`, `www2`, and two
 IDN subdomains) resolve to 127.0.0.1: the test support adds them to the
 host table of `inet_db`, and puts the lookup in that table first. The
-server has two HTTP ports, and an HTTPS port that closes each connection:
-it has no TLS and no HTTP/2. It gives the files of WPT with their
+server has two HTTP ports, two WebSocket ports (`ws`, and `wss` with TLS and
+a certificate that the runner makes), and an HTTPS port that closes each
+connection: it has no HTTPS and no HTTP/2. It gives the files of WPT with their
 `.headers` files, does the substitutions of a `.sub.` file and the pipes of
 the query (`sub`, `status`, `header`, `slice`, `trickle`, and `gzip`), and
 has the Python handlers that the tests use, written again in Elixir, with
@@ -1312,10 +1394,12 @@ easy to make and hard to find with an example test:
 | `SharedConnection.tla` | HTTP/2 streams: one run of each request, the limit, GOAWAY, the limit of the refusals. |
 | `Http2Flow.tla`      | The flow control of an HTTP/2 connection: no DATA frame of the client above a window, no window above 2^31-1, and each byte that the client took back to the server as window. |
 | `Http2Credit.tla`    | The flow control by credit of a shared HTTP/2 connection: one window of data at most for a request, the windows of the two ends agree, no time limit while the server waits for the reader, and each reader gets its body. |
+| `Http2Tunnel.tla`    | The tunnels of the extended `CONNECT` on the shared HTTP/2 connection: the setting, the windows in the two directions, the half closes, the cancel, the stop of the owner, GOAWAY, and the connection errors. |
 | `Http2Settings.tla`  | The SETTINGS rules of an HTTP/2 connection: the time limit for the acknowledgement with no timer, the first value of SETTINGS_NO_RFC7540_PRIORITIES, and PRIORITY_UPDATE as an error. |
 | `MessagePort.tla`    | The port message queue, the start, the transfer, and the close. |
 | `BroadcastChannel.tla` | The channels of one name, with a channel that is slow.   |
 | `EventSource.tla`    | The processing model of an event source: one fetch at a time, the ready state, the last event ID in each request, no event or fetch after the close, no new connection after a failure, and the stop. |
+| `WebSocket.tla`      | The life of a `WebSocket` and of a `WebSocketStream`: the ready state, one close frame from each side, no frame after the close frame, the closing timers, `bufferedAmount`, the events, the backpressure of the readable side, and the stop of the holder. |
 | `Disposal.tla`       | The blocks of `using`: each resource is released one time. |
 | `Console.tla`        | The groups, the timers, and the counters of the console.   |
 | `Performance.tla`    | The marks and the measures of a process.                   |

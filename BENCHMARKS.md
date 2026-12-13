@@ -530,7 +530,18 @@ row is the time of the server: the library adds approximately 10 µs. The
 server of Bandit with no TLS is slower than with TLS for a small message.
 
 On the same server of Node.js, a tunnel of HTTP/2 with TLS adds
-approximately 10 µs to a small message, and 15–35 % to a message of 1 MiB:
-the frames of HTTP/2 and the flow control of the stream are on the path of
-each message. Each row includes the mask of each frame of the client, as
-RFC 6455 specifies.
+approximately 10 µs to a small message, and 15–35 % to a message of 1 MiB.
+The time goes to the flow control of the server. Node.js gives each stream
+and the connection a window of 65,535 bytes: the client sends 64 KiB, and
+then waits for a WINDOW_UPDATE frame for each 32–48 KiB, 19–30 waits for
+1 MiB. In a probe with a window of 4 MiB in the server, the tunnel with TLS
+took 5.67–6.87 ms for 1 MiB (7.06–7.94 ms with the default window), and
+HTTP/1.1 with TLS took 4.99–6.68 ms. The data of the server comes faster
+in the tunnel: 0.38–0.55 ms for 1 MiB, against 0.98–1.21 ms on HTTP/1.1
+with TLS. Five changes of the client did not give a gain that the noise
+of the machine does not hide: one message for all DATA frames of a message
+of the socket, a larger SETTINGS_MAX_FRAME_SIZE (Node.js sends frames of
+16,384 bytes all the same), a smaller socket buffer, a later read of the
+socket, and a mask and write in parts of 64 KiB. Each row includes the
+mask of each frame of the client, as RFC 6455 specifies: 0.8–0.9 ms for
+1 MiB.

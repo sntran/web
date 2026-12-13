@@ -338,6 +338,15 @@ All notable changes to this project are documented in this file.
   server that refused each stream, and a server that sent a GOAWAY frame
   for the first stream of each connection (6,403 connections in 3
   seconds).
+- The second attempt of a refused request goes at once. The third attempt
+  waits for the time of the setting `config :web, refused_retry_delay: ms`
+  (1000 ms by default) and a random time of up to 10 % of that time, as
+  the HTTP/2 client of Go. Thus a server that refuses for a short time,
+  for example while it opens a new connection, can accept the request. The
+  signal of the request and the end of the caller stop the wait. The
+  receive timeout does not apply in the wait. The value `0` gives no wait.
+  `tla/SharedConnection.tla` specifies the wait and an abort in it (the
+  invariants `WaitBeforeAgain` and `AbortEndsRequest`).
 - With `[:http2]`, the process of a shared connection that takes no new
   request leaves the registry of the connections before it tells the
   requests: a request that goes again does not find that connection.
@@ -643,10 +652,17 @@ All notable changes to this project are documented in this file.
     go in the "authentication fetch" of the Fetch Standard: the first
     request has no `Authorization`, and a response with the status 401
     gives one new request with `Authorization: Basic` and the
-    percent-decoded user and password, on a new connection or on a new
-    tunnel of HTTP/2. A second 401 fails the connection. The setting
-    `:receive_timeout` is one time limit for the two responses. No error
-    and no log has the password.
+    percent-decoded user and password. A second 401 fails the connection.
+    The setting `:receive_timeout` is one time limit for the two
+    responses. No error and no log has the password.
+  - On HTTP/1.1, the new request goes on the connection of the 401 when
+    the connection can take it, as in a browser: the 401 is persistent,
+    its body has a `Content-Length` or the chunked coding of 64 KiB at
+    most, and all of the body comes with no byte after it. Else the new
+    request goes on a new connection. If the server closes the kept
+    connection before the first byte of the response, the request goes
+    on a new connection one time. On HTTP/2, the new request goes on a
+    new tunnel. `tla/WebSocketAuth.tla` specifies these rules.
   - A socket stays until its connection closed, or until the process that
     made it stops. Then an open socket starts the closing handshake with
     no status code. `Web.using/2` closes it, and `use Web` aliases
@@ -1947,6 +1963,20 @@ All notable changes to this project are documented in this file.
   as RFC 8441 specifies.
 - The password of a proxy is never in a cause, an `inspect`, or a log
   line.
+- The crash report and `:sys.get_status/1` of the processes of the library
+  do not show the password of a URL or the value of the header fields
+  `Authorization`, `Proxy-Authorization`, `Cookie`, and `Set-Cookie`. The
+  text `"[REDACTED]"` takes their place, and the user name stays. The
+  processes are the engines of `Web.WebSocket`, `Web.WebSocketStream`,
+  and `Web.EventSource`, the shared HTTP/2 connection of an origin (the
+  header fields of its requests and tunnels, and `set-cookie` in its
+  dynamic table of HPACK), and the connection pool of an origin.
+  `Web.WebSocket.url/1` does not change: the URL serializer of the
+  Standard keeps the password.
+- The error for a URL that is not valid does not show its password:
+  `Web.WebSocket.new/2`, `Web.WebSocketStream.new/2` (also the errors for
+  a different scheme and for a fragment), `Web.EventSource.new/2`,
+  `Web.Request.new/2`, and `Web.Response.redirect/2`.
 - The library does not read `HTTP_PROXY` in upper case ("httpoxy").
 - A proxy URL that is not valid, or that has a scheme that is not `http:`,
   makes the connection fail. The connection does not go direct.

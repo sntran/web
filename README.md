@@ -420,8 +420,17 @@ not process, go again on a new connection. A request with a body from a
 stream does not go again. An HTTP/2 server that refuses a request (a
 RST_STREAM frame with REFUSED_STREAM, or a connection that ends before the
 server accepted one of its streams) gets the request 3 times at most: then
-the fetch rejects. A connection that closes for new streams after the
-server accepted a stream does not count.
+the fetch rejects with the error of the last attempt. The second attempt
+goes at once. The third attempt waits, as in the HTTP/2 client of Go: a
+server that refuses for a short time, for example while it opens a new
+connection, can then accept the request. The signal of the request stops
+the wait, and the receive timeout does not apply in the wait. A
+connection that closes for new streams after the server accepted a stream
+does not count.
+
+| Setting                                | Default | Time                                                                                                                           |
+| -------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `config :web, refused_retry_delay: ms` | 1000 ms | Before the third attempt of a request that an HTTP/2 server refused, with a random time of up to 10 % more. `0` gives no wait. |
 
 The option `:priority` of `fetch` and of `Request.new/2` (`"high"`,
 `"low"`, or `"auto"`) is the header field `priority` of RFC 9218 on an
@@ -776,7 +785,12 @@ field `cause` is `{:proxy, reason}`:
 | `{:proxy, {:http_error, line}}` | The answer is not HTTP. |
 | `{:proxy, {:unsupported_scheme, "socks5"}}`, `{:proxy, :invalid_url}`, `{:proxy, :invalid_setting}` | The setting is not correct. |
 
-No cause and no log line has the password of the proxy.
+No cause and no log line has the password of the proxy. The crash report
+and `:sys.get_status/1` of a process of the library (the engine of a
+WebSocket or of an event source, a shared HTTP/2 connection, a connection
+pool) show `"[REDACTED]"` in the place of the password of a URL and of the
+value of `Authorization`, `Proxy-Authorization`, `Cookie`, and
+`Set-Cookie`.
 
 Through a proxy, the `remote_address` of `opened` is the address of the
 call to `Web.connect/2`. The proxy connects to the host, so the socket does
@@ -858,6 +872,10 @@ Standard fails the connection with no connect, as for `fetch`. The user and
 the password of a URL (`wss://user:password@host/`) go in the header
 `Authorization: Basic` only after the server answers with the status 401,
 as the "authentication fetch" of the Fetch Standard specifies.
+On HTTP/1.1, that request goes on the connection of the 401 when the 401
+is persistent and its body (a `Content-Length` or the chunked coding, of
+64 KiB at most) came completely, as in a browser. Else it goes on a new
+connection.
 
 With the setting `:http_protocols`, a WebSocket can use HTTP/2 (RFC 8441):
 
@@ -1426,11 +1444,12 @@ easy to make and hard to find with an example test:
 | `ConnectionPool.tla` | The connections of an origin, and the slots of a counting governor: the limit, the queue, and the stops. |
 | `SocketFlow.tla`     | A request reads its socket one message at a time, at the limit. |
 | `SocketClose.tla`    | The close of a socket, the half close, and `startTls()`, as the Sockets API specifies. |
-| `SharedConnection.tla` | HTTP/2 streams: one run of each request, the limit, GOAWAY, the limit of the refusals. |
+| `SharedConnection.tla` | HTTP/2 streams: one run of each request, the limit, GOAWAY, the limit of the refusals, and the wait before the third attempt of a refused request, which an abort stops. |
 | `Http2Flow.tla`      | The flow control of an HTTP/2 connection: no DATA frame of the client above a window, no window above 2^31-1, and each byte that the client took back to the server as window. |
 | `Http2Credit.tla`    | The flow control by credit of a shared HTTP/2 connection: one window of data at most for a request, the windows of the two ends agree, no time limit while the server waits for the reader, and each reader gets its body. |
 | `Http2Tunnel.tla`    | The tunnels of the extended `CONNECT` on the shared HTTP/2 connection: the setting, the windows in the two directions, the half closes, the cancel, the stop of the owner, GOAWAY, and the connection errors. |
 | `WebSocketTunnel.tla` | The transport of a WebSocket handshake: the choice of HTTP/1.1 or a tunnel by the setting, the change to HTTP/1.1 when the server does not permit the extended `CONNECT`, one new attempt for a tunnel that the server did not process, and one time limit for all the attempts. |
+| `WebSocketAuth.tla`  | The authentication fetch of a WebSocket handshake on HTTP/1.1: the request with `Authorization` goes on the connection of the 401 only when the 401 is persistent and its body is complete and small, and goes on a new connection one time when the server closes the kept connection before it answers. |
 | `Http2Settings.tla`  | The SETTINGS rules of an HTTP/2 connection: the time limit for the acknowledgement with no timer, the first value of SETTINGS_NO_RFC7540_PRIORITIES, and PRIORITY_UPDATE as an error. |
 | `MessagePort.tla`    | The port message queue, the start, the transfer, and the close. |
 | `BroadcastChannel.tla` | The channels of one name, with a channel that is slow.   |

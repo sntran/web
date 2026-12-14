@@ -4,12 +4,16 @@ defmodule Web.Application do
   use Application
 
   alias Web.Internal.Ascii
+  alias Web.Internal.Crypto.Algorithm
   alias Web.Internal.LazyStream
 
   @impl true
   def start(_type, _args) do
     Web.Performance.put_time_origin()
     put_user_agent()
+    # The algorithms of the Web Cryptography API that `:crypto` of this
+    # node has, for example ML-KEM only with OpenSSL 3.5 or later.
+    Algorithm.put_registry()
 
     children = [
       # The groups of the broadcast channels. The scope has its own name,

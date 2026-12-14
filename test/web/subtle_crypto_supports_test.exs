@@ -234,11 +234,11 @@ defmodule Web.SubtleCryptoSupportsTest do
   end
 
   describe "supports/3 gives false" do
-    test "for encapsulation and decapsulation: the library has no ML-KEM" do
+    test "for encapsulation and decapsulation with an algorithm that is not a KEM of the library" do
       operations = ["encapsulateKey", "encapsulateBits", "decapsulateKey", "decapsulateBits"]
 
       for operation <- operations,
-          name <- ["ML-KEM-768", "MLKEM768-X25519", "AES-GCM", "X25519"],
+          name <- ["MLKEM768-X25519", "AES-GCM", "X25519"],
           third <- [nil, %{name: "HMAC", hash: "SHA-256", length: 256}] do
         refute SubtleCrypto.supports(operation, name, third)
       end
@@ -246,11 +246,7 @@ defmodule Web.SubtleCryptoSupportsTest do
 
     test "for each algorithm that the library does not have" do
       cases = [
-        {"generateKey", "ML-KEM-512"},
-        {"getPublicKey", "ML-KEM-1024"},
-        {"generateKey", "ML-DSA-44"},
-        {"sign", %{name: "ML-DSA-65", context: ""}},
-        {"getPublicKey", "ML-DSA-87"},
+        {"generateKey", "MLKEM768-X25519"},
         {"encrypt", %{name: "AES-OCB", iv: iv(12)}},
         {"generateKey", %{name: "AES-OCB", length: 128}},
         {"sign", %{name: "KMAC128", output_length: 256}},

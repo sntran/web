@@ -8,7 +8,9 @@ defmodule Web.SubtleCryptoTest do
   alias Web.TypeError
   alias Web.Uint8Array
 
-  doctest Web.SubtleCrypto
+  # The examples of ML-KEM run in `Web.SubtleCryptoMLKEMTest`: `:crypto`
+  # has ML-KEM only with OpenSSL 3.5 or later.
+  doctest Web.SubtleCrypto, except: [encapsulate_key: 5, encapsulate_bits: 2]
 
   @key128 "0123456789abcdef"
   @iv :binary.copy(<<1>>, 16)

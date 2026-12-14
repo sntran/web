@@ -2,8 +2,8 @@ defmodule Web.SubtleCrypto do
   @moduledoc """
   The operations of the Web Cryptography API, as the interface
   `SubtleCrypto` that `crypto.subtle` gives: encryption, signatures,
-  digests, the derivation of keys, and the import, export, and wrap of
-  keys.
+  digests, the derivation of keys, the encapsulation of keys, and the
+  import, export, and wrap of keys.
 
   Each function returns a `Web.Promise`, as the Standard specifies. Only
   `supports/3` returns a boolean. The operation runs in the calling
@@ -41,13 +41,15 @@ defmodule Web.SubtleCrypto do
       `:public_key` and `:private_key`, as the dictionary `CryptoKeyPair`.
     * A key usage is a string of the enumeration `KeyUsage`: `"encrypt"`,
       `"decrypt"`, `"sign"`, `"verify"`, `"deriveKey"`, `"deriveBits"`,
-      `"wrapKey"`, or `"unwrapKey"`.
+      `"wrapKey"`, or `"unwrapKey"`, and `"encapsulateKey"`,
+      `"encapsulateBits"`, `"decapsulateKey"`, or `"decapsulateBits"` of
+      the Modern Algorithms.
     * A format is `"raw"`, `"spki"`, `"pkcs8"`, or `"jwk"`, and the
-      formats `"raw-public"` and `"raw-secret"` of the Modern Algorithms.
-      A JSON Web Key is a map with the atom keys of the dictionary
-      `JsonWebKey`: `:kty`, `:use`, `:key_ops`, `:alg`, `:ext`, `:crv`,
-      `:x`, `:y`, `:d`, `:n`, `:e`, `:p`, `:q`, `:dp`, `:dq`, `:qi`, `:oth`,
-      and `:k`.
+      formats `"raw-public"`, `"raw-seed"`, and `"raw-secret"` of the
+      Modern Algorithms. A JSON Web Key is a map with the atom keys of the
+      dictionary `JsonWebKey`: `:kty`, `:use`, `:key_ops`, `:alg`, `:ext`,
+      `:crv`, `:x`, `:y`, `:d`, `:n`, `:e`, `:p`, `:q`, `:dp`, `:dq`, `:qi`,
+      `:oth`, and `:k`, and `:pub` and `:priv` of the key type `"AKP"`.
 
   ## Algorithms
 
@@ -64,18 +66,35 @@ defmodule Web.SubtleCrypto do
   | HMAC | sign, verify | raw, jwk |
   | HKDF, PBKDF2 | derive | raw |
   | ChaCha20-Poly1305 | encrypt, decrypt, wrap, unwrap | raw-secret, jwk |
+  | ML-KEM-512, ML-KEM-768, ML-KEM-1024 | encapsulate, decapsulate | raw-public, spki, jwk |
+  | ML-DSA-44, ML-DSA-65, ML-DSA-87 | sign, verify | raw-public, raw-seed, spki, pkcs8, jwk |
   | SHA-1, SHA-256, SHA-384, SHA-512 | digest | |
   | SHA3-256, SHA3-384, SHA3-512 | digest | |
 
   `get_public_key/2` gives the public key of a private key of RSA, ECDSA,
-  ECDH, Ed25519, Ed448, X25519, and X448. `supports/3` tells if the
-  library can do an operation with an algorithm and its parameters.
+  ECDH, Ed25519, Ed448, X25519, X448, ML-KEM, and ML-DSA. `supports/3`
+  tells if the library can do an operation with an algorithm and its
+  parameters.
 
-  The functions use `:crypto` and `:public_key` of Erlang/OTP. These are
-  the limits of `:crypto` and of the library:
+  The functions use `:crypto` and `:public_key` of Erlang/OTP. `:crypto`
+  has ML-KEM and ML-DSA only with OpenSSL 3.5 or later. On a node with an
+  older OpenSSL, these names give a `NotSupportedError`, and `supports/3`
+  gives `false`. The application reads the algorithms of `:crypto` when it
+  starts. These are the limits of `:crypto` and of the library:
 
-    * an Ed448 signature with a `context` that is not empty is a
-      `NotSupportedError`;
+    * an Ed448 or ML-DSA signature with a `context` that is not empty is
+      a `NotSupportedError`;
+    * `:crypto` cannot make an ML-KEM key from its seed: the import of an
+      ML-KEM private key is a `NotSupportedError`;
+    * `:crypto` does not give the seed of an ML-KEM or ML-DSA key that it
+      generates: the export of such a private key is an `OperationError`;
+    * `:crypto` cannot give the public key of an ML-DSA seed: for a
+      private key from the format `"raw-seed"` or `"pkcs8"`,
+      `get_public_key/2` and the export as `"jwk"` are an
+      `OperationError`;
+    * a PKCS #8 private key of ML-KEM or ML-DSA in the expanded form only
+      is a `NotSupportedError`, as the Modern Algorithms allow, and an
+      ML-KEM private key in the form "both" is a `NotSupportedError`;
     * an AES-GCM IV of more than 128 bytes is an `OperationError`;
     * an RSA key generation needs a modulus from 512 to 16384 bits, in
       whole bytes;
@@ -101,6 +120,7 @@ defmodule Web.SubtleCrypto do
   alias Web.DOMException
   alias Web.Internal.Crypto
   alias Web.Internal.Crypto.Algorithm
+  alias Web.Internal.Crypto.KEM
   alias Web.Promise
   alias Web.TypeError
 
@@ -407,6 +427,112 @@ defmodule Web.SubtleCrypto do
   end
 
   # ---------------------------------------------------------------------------
+  # Encapsulation
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  Makes a new shared secret and its ciphertext with the public key
+  `encapsulation_key`, and imports the secret as a key of the algorithm
+  `shared_key_algorithm`, as `encapsulateKey()` of the Modern Algorithms
+  in the Web Cryptography API. The promise gives a map, as the dictionary
+  `EncapsulatedKey`: `:shared_key`, a `Web.CryptoKey`, and `:ciphertext`,
+  a `Web.ArrayBuffer`.
+
+  The algorithm is ML-KEM-512, ML-KEM-768, or ML-KEM-1024. The holder of
+  the private key gets the same key from the ciphertext with
+  `decapsulate_key/6`.
+
+  ## Examples
+
+      iex> pair = Web.await(Web.SubtleCrypto.generate_key("ML-KEM-768", false, ["encapsulateKey", "decapsulateKey"]))
+      iex> aes = %{name: "AES-GCM", length: 256}
+      iex> encapsulated = Web.await(Web.SubtleCrypto.encapsulate_key("ML-KEM-768", pair.public_key, aes, true, ["encrypt"]))
+      iex> Web.ArrayBuffer.byte_length(encapsulated.ciphertext)
+      1088
+      iex> key = Web.await(Web.SubtleCrypto.decapsulate_key("ML-KEM-768", pair.private_key, encapsulated.ciphertext, aes, true, ["encrypt"]))
+      iex> to_string(Web.await(Web.SubtleCrypto.export_key("raw", key))) == to_string(Web.await(Web.SubtleCrypto.export_key("raw", encapsulated.shared_key)))
+      true
+  """
+  @spec encapsulate_key(algorithm(), CryptoKey.t(), algorithm(), boolean(), [String.t()]) ::
+          Promise.t()
+  def encapsulate_key(algorithm, encapsulation_key, shared_key_algorithm, extractable, usages) do
+    key = key!(encapsulation_key, "The encapsulation key")
+    extractable = extractable!(extractable)
+    usages = Crypto.usages!(usages)
+
+    settle(fn ->
+      KEM.encapsulate_key(algorithm, key, shared_key_algorithm, extractable, usages)
+    end)
+  end
+
+  @doc """
+  Makes a new shared secret and its ciphertext with the public key
+  `encapsulation_key`, as `encapsulateBits()`. The promise gives a map, as
+  the dictionary `EncapsulatedBits`: `:shared_key` and `:ciphertext`, two
+  `Web.ArrayBuffer` values. See `encapsulate_key/5`.
+
+  ## Examples
+
+      iex> pair = Web.await(Web.SubtleCrypto.generate_key("ML-KEM-512", false, ["encapsulateBits", "decapsulateBits"]))
+      iex> encapsulated = Web.await(Web.SubtleCrypto.encapsulate_bits("ML-KEM-512", pair.public_key))
+      iex> secret = Web.await(Web.SubtleCrypto.decapsulate_bits("ML-KEM-512", pair.private_key, encapsulated.ciphertext))
+      iex> to_string(secret) == to_string(encapsulated.shared_key)
+      true
+  """
+  @spec encapsulate_bits(algorithm(), CryptoKey.t()) :: Promise.t()
+  def encapsulate_bits(algorithm, encapsulation_key) do
+    key = key!(encapsulation_key, "The encapsulation key")
+    settle(fn -> KEM.encapsulate_bits(algorithm, key) end)
+  end
+
+  @doc """
+  Gets the shared secret of `ciphertext` with the private key
+  `decapsulation_key`, and imports it as a key of the algorithm
+  `shared_key_algorithm`, as `decapsulateKey()`. The promise gives a
+  `Web.CryptoKey`. See `encapsulate_key/5`.
+
+  A changed ciphertext of the correct size gives a different key, with no
+  error (the implicit rejection of ML-KEM).
+  """
+  @spec decapsulate_key(
+          algorithm(),
+          CryptoKey.t(),
+          buffer_source(),
+          algorithm(),
+          boolean(),
+          [String.t()]
+        ) :: Promise.t()
+  def decapsulate_key(
+        algorithm,
+        decapsulation_key,
+        ciphertext,
+        shared_key_algorithm,
+        extractable,
+        usages
+      ) do
+    key = key!(decapsulation_key, "The decapsulation key")
+    ciphertext = Algorithm.bytes!(ciphertext, "The ciphertext")
+    extractable = extractable!(extractable)
+    usages = Crypto.usages!(usages)
+
+    settle(fn ->
+      KEM.decapsulate_key(algorithm, key, ciphertext, shared_key_algorithm, extractable, usages)
+    end)
+  end
+
+  @doc """
+  Gets the shared secret of `ciphertext` with the private key
+  `decapsulation_key`, as `decapsulateBits()`. The promise gives a
+  `Web.ArrayBuffer`. See `encapsulate_bits/2`.
+  """
+  @spec decapsulate_bits(algorithm(), CryptoKey.t(), buffer_source()) :: Promise.t()
+  def decapsulate_bits(algorithm, decapsulation_key, ciphertext) do
+    key = key!(decapsulation_key, "The decapsulation key")
+    ciphertext = Algorithm.bytes!(ciphertext, "The ciphertext")
+    settle(fn -> KEM.decapsulate_bits(algorithm, key, ciphertext) end)
+  end
+
+  # ---------------------------------------------------------------------------
   # Wrap
   # ---------------------------------------------------------------------------
 
@@ -507,7 +633,7 @@ defmodule Web.SubtleCrypto do
     end
   end
 
-  @jwk_members ~w(kty use key_ops alg ext crv x y d n e p q dp dq qi oth k)
+  @jwk_members ~w(kty use key_ops alg ext crv x y d n e p q dp dq qi oth k pub priv)
   @prime_members ~w(r d t)
 
   defp to_jwk(json) do
@@ -549,14 +675,15 @@ defmodule Web.SubtleCrypto do
   the operation, and run the checks of its parameters that need no key and
   no data. An unknown operation, an unknown algorithm, a member with a
   wrong value, and a limit of the library give `false`, with no error.
-  The library has no ML-KEM: `"encapsulateKey"`, `"encapsulateBits"`,
-  `"decapsulateKey"`, and `"decapsulateBits"` give `false`.
+  An algorithm that `:crypto` of the node does not have, for example
+  ML-KEM with OpenSSL 3.0, gives `false`.
 
   The third argument is one of the two overloads of the Standard:
 
     * `nil` or a length in bits: the length of `"deriveBits"`;
     * an algorithm: the algorithm of the key that `"deriveKey"` derives and
-      `"unwrapKey"` imports, or of the key that `"wrapKey"` exports.
+      `"unwrapKey"` imports, of the key that `"wrapKey"` exports, or of the
+      shared key that `"encapsulateKey"` and `"decapsulateKey"` import.
 
   Raises `Web.TypeError` for an argument of a wrong type, as the conversion
   of WebIDL does: an operation that is not a string, an algorithm that is
@@ -611,10 +738,8 @@ defmodule Web.SubtleCrypto do
 
   # The steps for the additional algorithm: the key that "deriveKey" and
   # "unwrapKey" import, and the key that "wrapKey" exports.
-  # "encapsulateKey" and "decapsulateKey" normalize the algorithm for "get
-  # shared key length" first. The library has no algorithm with that
-  # operation (ML-KEM): the normalization fails, and the steps after it do
-  # not run.
+  # "encapsulateKey" and "decapsulateKey" import the shared secret: see
+  # `Web.Internal.Crypto.KEM.additional_support?/2`.
   defp additional_support?(operation, _algorithm, additional)
        when operation in ["deriveKey", "unwrapKey"],
        do: Algorithm.check_support("importKey", additional, nil)
@@ -622,9 +747,9 @@ defmodule Web.SubtleCrypto do
   defp additional_support?("wrapKey", _algorithm, additional),
     do: Algorithm.check_support("exportKey", additional, nil)
 
-  defp additional_support?(operation, algorithm, _additional)
+  defp additional_support?(operation, algorithm, additional)
        when operation in ["encapsulateKey", "decapsulateKey"],
-       do: match?({:ok, _normalized}, Algorithm.normalize("get shared key length", algorithm))
+       do: KEM.additional_support?(algorithm, additional)
 
   defp additional_support?(_operation, _algorithm, _additional), do: true
 
@@ -667,17 +792,7 @@ defmodule Web.SubtleCrypto do
 
   # The checks of the key: the algorithm of the key is the algorithm of
   # the operation, and the key has the usage.
-  defp check_key!(%{name: name}, %CryptoKey{} = key, usage) do
-    if key.algorithm.name != name do
-      Crypto.error!("InvalidAccessError", "The key is not a key of the algorithm #{name}.")
-    end
-
-    if usage not in key.usages do
-      Crypto.error!("InvalidAccessError", "The key does not have the usage #{usage}.")
-    end
-
-    :ok
-  end
+  defp check_key!(normalized, key, usage), do: Crypto.check_key!(normalized, key, usage)
 
   # A secret key or a private key must have a usage.
   defp check_usages!(%CryptoKey{type: type, usages: []}) when type in ["secret", "private"] do

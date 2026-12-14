@@ -88,6 +88,24 @@ defmodule Web.Internal.Crypto do
     key("public", true, algorithm, normalize_usages(usages), material)
   end
 
+  @doc """
+  The checks of the key of an operation: the algorithm of `key` is the
+  algorithm `normalized`, and `key` has the usage `usage`. Raises
+  `InvalidAccessError`.
+  """
+  @spec check_key!(map(), CryptoKey.t(), String.t()) :: :ok
+  def check_key!(%{name: name}, %CryptoKey{} = key, usage) do
+    if key.algorithm.name != name do
+      error!("InvalidAccessError", "The key is not a key of the algorithm #{name}.")
+    end
+
+    if usage not in key.usages do
+      error!("InvalidAccessError", "The key does not have the usage #{usage}.")
+    end
+
+    :ok
+  end
+
   @doc "Raises the `DOMException` with `name`."
   @spec error!(String.t(), String.t()) :: no_return()
   def error!(name, message), do: raise(DOMException, name: name, message: message)
@@ -127,7 +145,8 @@ defmodule Web.Internal.Crypto do
   # JSON Web Key
   # ---------------------------------------------------------------------------
 
-  @string_members [:kty, :use, :alg, :crv, :x, :y, :d, :n, :e, :p, :q, :dp, :dq, :qi, :k]
+  @string_members [:kty, :use, :alg, :crv, :x, :y, :d, :n, :e, :p, :q, :dp, :dq, :qi, :k] ++
+                    [:pub, :priv]
 
   @doc """
   The conversion of WebIDL to the dictionary `JsonWebKey`: each member

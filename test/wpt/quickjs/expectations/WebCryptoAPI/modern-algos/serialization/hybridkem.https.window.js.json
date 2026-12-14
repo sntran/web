@@ -1,11 +1,11 @@
 {
   "harness": "OK",
   "failures": {
-    "serialization test MLKEM1024-P384": "library: no ML-KEM and no hybrid KEM: :crypto has ML-KEM only with OpenSSL 3.5 or later",
-    "serialization test MLKEM768-P256": "library: no ML-KEM and no hybrid KEM: :crypto has ML-KEM only with OpenSSL 3.5 or later",
-    "serialization test MLKEM768-X25519": "library: no ML-KEM and no hybrid KEM: :crypto has ML-KEM only with OpenSSL 3.5 or later",
-    "serialization test {name: MLKEM1024-P384}": "library: no ML-KEM and no hybrid KEM: :crypto has ML-KEM only with OpenSSL 3.5 or later",
-    "serialization test {name: MLKEM768-P256}": "library: no ML-KEM and no hybrid KEM: :crypto has ML-KEM only with OpenSSL 3.5 or later",
-    "serialization test {name: MLKEM768-X25519}": "library: no ML-KEM and no hybrid KEM: :crypto has ML-KEM only with OpenSSL 3.5 or later"
+    "serialization test MLKEM1024-P384": "library: no hybrid KEM, because :crypto cannot make an ML-KEM key from a seed",
+    "serialization test MLKEM768-P256": "library: no hybrid KEM, because :crypto cannot make an ML-KEM key from a seed",
+    "serialization test MLKEM768-X25519": "library: no hybrid KEM, because :crypto cannot make an ML-KEM key from a seed",
+    "serialization test {name: MLKEM1024-P384}": "library: no hybrid KEM, because :crypto cannot make an ML-KEM key from a seed",
+    "serialization test {name: MLKEM768-P256}": "library: no hybrid KEM, because :crypto cannot make an ML-KEM key from a seed",
+    "serialization test {name: MLKEM768-X25519}": "library: no hybrid KEM, because :crypto cannot make an ML-KEM key from a seed"
   }
 }

@@ -24,6 +24,39 @@ defmodule Web.Internal.Crypto.OKP do
   defp usages(:eddh), do: {[], ["deriveKey", "deriveBits"]}
 
   # ---------------------------------------------------------------------------
+  # The checks of the parameters
+  # ---------------------------------------------------------------------------
+
+  # The steps of each operation that need no key and no data. The
+  # operation runs them, and `supports()` runs them alone: see
+  # `Web.Internal.Crypto.Algorithm.check_support/3`. The signature and the
+  # verification check the context with `context!/1` at the same step.
+  def check!(operation, algorithm, _length) when operation in ["sign", "verify"],
+    do: context!(algorithm)
+
+  # The steps of X25519 and X448 before the private key: the public key,
+  # and the length of the shared secret.
+  def check!("deriveBits", %{name: name, public: public}, length) do
+    if public.type != "public" do
+      Crypto.error!("InvalidAccessError", "The member public must be a public key.")
+    end
+
+    if public.algorithm.name != name do
+      Crypto.error!("InvalidAccessError", "The member public is not a key of #{name}.")
+    end
+
+    {:eddh, _curve, _oid, size} = Map.fetch!(@curves, name)
+
+    if length != nil and length > size * 8 do
+      Crypto.error!("OperationError", "The length is greater than the length of the secret.")
+    end
+
+    :ok
+  end
+
+  def check!(_operation, _algorithm, _length), do: :ok
+
+  # ---------------------------------------------------------------------------
   # Keys
   # ---------------------------------------------------------------------------
 
@@ -177,6 +210,12 @@ defmodule Web.Internal.Crypto.OKP do
 
   def export_key(format, %{algorithm: %{name: name}}), do: Crypto.format_error!(format, name)
 
+  def get_public_key(%{algorithm: %{name: name}, material: %{public: public}} = key, usages) do
+    {kind, _curve, _oid, _size} = Map.fetch!(@curves, name)
+    {public_usages, _private_usages} = usages(kind)
+    Crypto.public_key(key, usages, public_usages, %{public: public})
+  end
+
   # ---------------------------------------------------------------------------
   # Ed25519 and Ed448
   # ---------------------------------------------------------------------------
@@ -242,20 +281,19 @@ defmodule Web.Internal.Crypto.OKP do
   # X25519 and X448
   # ---------------------------------------------------------------------------
 
-  def derive_bits(%{public: public}, %{type: "private"} = key, length) do
-    if public.type != "public" do
-      Crypto.error!("InvalidAccessError", "The member public must be a public key.")
-    end
+  # The name of the public key is the name of the algorithm (see
+  # `check!/3`), and the name of the key is that name too (see
+  # `Web.SubtleCrypto`).
+  def derive_bits(%{public: public} = algorithm, key, length) do
+    check!("deriveBits", algorithm, length)
 
-    if public.algorithm.name != key.algorithm.name do
-      Crypto.error!("InvalidAccessError", "The public key does not match the private key.")
+    if key.type != "private" do
+      type_error!()
     end
 
     {:eddh, curve, _oid, _size} = Map.fetch!(@curves, key.algorithm.name)
     Crypto.take_bits(shared_secret(public.material.public, key.material.private, curve), length)
   end
-
-  def derive_bits(_algorithm, _key, _length), do: type_error!()
 
   # RFC 7748, section 6: a public key of small order gives the value zero.
   # OpenSSL refuses to give that value.

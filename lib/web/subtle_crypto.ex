@@ -5,14 +5,15 @@ defmodule Web.SubtleCrypto do
   digests, the derivation of keys, and the import, export, and wrap of
   keys.
 
-  Each function returns a `Web.Promise`, as the Standard specifies. The
-  operation runs in the calling process, and the promise is settled when
-  the function returns: the promise has no process. `Web.await/1` gives the
-  result. An error of the Standard rejects the promise with a
-  `Web.DOMException` (`NotSupportedError`, `SyntaxError`,
-  `InvalidAccessError`, `DataError`, or `OperationError`) or with a
-  `Web.TypeError`. Only an argument of a wrong type raises a
-  `Web.TypeError` at once, as the conversion of WebIDL does.
+  Each function returns a `Web.Promise`, as the Standard specifies. Only
+  `supports/3` returns a boolean. The operation runs in the calling
+  process, and the promise is settled when the function returns: the
+  promise has no process. `Web.await/1` gives the result. An error of the
+  Standard rejects the promise with a `Web.DOMException`
+  (`NotSupportedError`, `SyntaxError`, `InvalidAccessError`, `DataError`,
+  or `OperationError`) or with a `Web.TypeError`. Only an argument of a
+  wrong type raises a `Web.TypeError` at once, as the conversion of WebIDL
+  does.
 
       iex> digest = Web.await(Web.SubtleCrypto.digest("SHA-256", "abc"))
       iex> Base.encode16(to_string(digest), case: :lower)
@@ -66,12 +67,22 @@ defmodule Web.SubtleCrypto do
   | SHA-1, SHA-256, SHA-384, SHA-512 | digest | |
   | SHA3-256, SHA3-384, SHA3-512 | digest | |
 
+  `get_public_key/2` gives the public key of a private key of RSA, ECDSA,
+  ECDH, Ed25519, Ed448, X25519, and X448. `supports/3` tells if the
+  library can do an operation with an algorithm and its parameters.
+
   The functions use `:crypto` and `:public_key` of Erlang/OTP. These are
-  the limits of `:crypto`:
+  the limits of `:crypto` and of the library:
 
     * an Ed448 signature with a `context` that is not empty is a
       `NotSupportedError`;
-    * an AES-GCM IV of more than 128 bytes is an `OperationError`.
+    * an AES-GCM IV of more than 128 bytes is an `OperationError`;
+    * an RSA key generation needs a modulus from 512 to 16384 bits, in
+      whole bytes;
+    * RSA, ECDSA, HMAC, HKDF, and PBKDF2 accept only the hashes SHA-1,
+      SHA-256, SHA-384, and SHA-512.
+
+  For these limits, `supports/3` returns `false`.
 
   ## Security
 
@@ -291,6 +302,50 @@ defmodule Web.SubtleCrypto do
     Algorithm.call(name, :export_key, [format, key])
   end
 
+  @doc """
+  Gives the public key of the private key `key`, as `getPublicKey()` of
+  the Modern Algorithms in the Web Cryptography API. The promise gives a
+  `Web.CryptoKey` with the algorithm of `key`, the usages `usages`, and
+  `extractable` true.
+
+  The promise rejects with a `Web.DOMException`:
+
+    * `NotSupportedError` when the algorithm of `key` has no public key,
+      for example AES-GCM or HMAC;
+    * `InvalidAccessError` when `key` is not a private key;
+    * `SyntaxError` when a usage of `usages` is not a usage of a public key
+      of the algorithm, for example `"sign"` for ECDSA.
+
+  ## Examples
+
+      iex> pair = Web.await(Web.SubtleCrypto.generate_key("Ed25519", false, ["sign", "verify"]))
+      iex> public_key = Web.await(Web.SubtleCrypto.get_public_key(pair.private_key, ["verify"]))
+      iex> {public_key.type, public_key.extractable, public_key.usages}
+      {"public", true, ["verify"]}
+      iex> raw = Web.await(Web.SubtleCrypto.export_key("raw", public_key))
+      iex> to_string(raw) == to_string(Web.await(Web.SubtleCrypto.export_key("raw", pair.public_key)))
+      true
+  """
+  @spec get_public_key(CryptoKey.t(), [String.t()]) :: Promise.t()
+  def get_public_key(key, usages) do
+    key = key!(key, "The key")
+    usages = Crypto.usages!(usages)
+
+    settle(fn ->
+      %CryptoKey{algorithm: %{name: name}} = key
+
+      if not Algorithm.supports?(name, "get public key") do
+        Crypto.error!("NotSupportedError", "The algorithm #{name} has no public key.")
+      end
+
+      if key.type != "private" do
+        Crypto.error!("InvalidAccessError", "The key is not a private key.")
+      end
+
+      Algorithm.call(name, :get_public_key, [key, usages])
+    end)
+  end
+
   # ---------------------------------------------------------------------------
   # Derivation
   # ---------------------------------------------------------------------------
@@ -476,6 +531,116 @@ defmodule Web.SubtleCrypto do
   defp other_primes(other), do: other
 
   # ---------------------------------------------------------------------------
+  # Support
+  # ---------------------------------------------------------------------------
+
+  # The operations of `supports()`.
+  @operations ~w(encrypt decrypt sign verify digest generateKey deriveKey deriveBits importKey
+                 exportKey wrapKey unwrapKey encapsulateKey encapsulateBits decapsulateKey
+                 decapsulateBits getPublicKey)
+
+  @doc """
+  Returns `true` when the library can do `operation` with `algorithm`, as
+  the static method `SubtleCrypto.supports()` of the Modern Algorithms in
+  the Web Cryptography API. The function returns a boolean, not a promise.
+
+  `operation` is the name of a method, for example `"encrypt"`,
+  `"deriveBits"`, or `"getPublicKey"`. The steps normalize `algorithm` for
+  the operation, and run the checks of its parameters that need no key and
+  no data. An unknown operation, an unknown algorithm, a member with a
+  wrong value, and a limit of the library give `false`, with no error.
+  The library has no ML-KEM: `"encapsulateKey"`, `"encapsulateBits"`,
+  `"decapsulateKey"`, and `"decapsulateBits"` give `false`.
+
+  The third argument is one of the two overloads of the Standard:
+
+    * `nil` or a length in bits: the length of `"deriveBits"`;
+    * an algorithm: the algorithm of the key that `"deriveKey"` derives and
+      `"unwrapKey"` imports, or of the key that `"wrapKey"` exports.
+
+  Raises `Web.TypeError` for an argument of a wrong type, as the conversion
+  of WebIDL does: an operation that is not a string, an algorithm that is
+  not a string or a map, and a third argument that is not `nil`, an
+  integer from 0 to 4294967295, or an algorithm.
+
+  ## Examples
+
+      iex> Web.SubtleCrypto.supports("encrypt", %{name: "AES-GCM", iv: :binary.copy(<<0>>, 12)})
+      true
+      iex> Web.SubtleCrypto.supports("generateKey", %{name: "AES-GCM", length: 100})
+      false
+      iex> Web.SubtleCrypto.supports("sign", "AES-GCM")
+      false
+      iex> algorithm = %{name: "HKDF", hash: "SHA-256", salt: "", info: ""}
+      iex> Web.SubtleCrypto.supports("deriveBits", algorithm, 256)
+      true
+      iex> Web.SubtleCrypto.supports("deriveBits", algorithm)
+      false
+      iex> Web.SubtleCrypto.supports("deriveKey", algorithm, %{name: "AES-GCM", length: 256})
+      true
+      iex> Web.SubtleCrypto.supports("getPublicKey", "Ed25519")
+      true
+  """
+  @spec supports(String.t(), algorithm(), non_neg_integer() | algorithm() | nil) :: boolean()
+  def supports(operation, algorithm, length_or_additional_algorithm \\ nil) do
+    if not is_binary(operation), do: raise(TypeError, "The operation must be a string.")
+    algorithm!(algorithm, "The algorithm")
+    overload = overload!(length_or_additional_algorithm)
+    operation in @operations and support?(operation, algorithm, overload)
+  end
+
+  # The conversion of the third argument selects the overload. It comes
+  # before the steps, also for an unknown operation.
+  defp overload!(nil), do: {:length, nil}
+  defp overload!(length) when is_integer(length), do: {:length, length!(length)}
+
+  defp overload!(additional)
+       when is_binary(additional) or (is_map(additional) and not is_struct(additional)),
+       do: {:additional, additional}
+
+  defp overload!(_other),
+    do: raise(TypeError, "The third argument must be nil, a length, or an algorithm.")
+
+  defp support?(operation, algorithm, {:length, length}),
+    do: Algorithm.check_support(operation, algorithm, length)
+
+  defp support?(operation, algorithm, {:additional, additional}) do
+    additional_support?(operation, algorithm, additional) and
+      operation_support?(operation, algorithm, additional)
+  end
+
+  # The steps for the additional algorithm: the key that "deriveKey" and
+  # "unwrapKey" import, and the key that "wrapKey" exports.
+  # "encapsulateKey" and "decapsulateKey" normalize the algorithm for "get
+  # shared key length" first. The library has no algorithm with that
+  # operation (ML-KEM): the normalization fails, and the steps after it do
+  # not run.
+  defp additional_support?(operation, _algorithm, additional)
+       when operation in ["deriveKey", "unwrapKey"],
+       do: Algorithm.check_support("importKey", additional, nil)
+
+  defp additional_support?("wrapKey", _algorithm, additional),
+    do: Algorithm.check_support("exportKey", additional, nil)
+
+  defp additional_support?(operation, algorithm, _additional)
+       when operation in ["encapsulateKey", "decapsulateKey"],
+       do: match?({:ok, _normalized}, Algorithm.normalize("get shared key length", algorithm))
+
+  defp additional_support?(_operation, _algorithm, _additional), do: true
+
+  # "deriveKey" is "deriveBits" with the length of the derived key.
+  defp operation_support?("deriveKey", algorithm, additional) do
+    with true <- Algorithm.check_support("get key length", additional, nil) do
+      {:ok, normalized} = Algorithm.normalize("get key length", additional)
+      length = Algorithm.call(normalized.name, :get_key_length, [normalized])
+      Algorithm.check_support("deriveBits", algorithm, length)
+    end
+  end
+
+  defp operation_support?(operation, algorithm, _additional),
+    do: Algorithm.check_support(operation, algorithm, nil)
+
+  # ---------------------------------------------------------------------------
   # The steps that the operations share
   # ---------------------------------------------------------------------------
 
@@ -525,6 +690,11 @@ defmodule Web.SubtleCrypto do
 
   defp key!(%CryptoKey{} = key, _what), do: key
   defp key!(_value, what), do: raise(TypeError, "#{what} must be a Web.CryptoKey.")
+
+  # An `AlgorithmIdentifier`: a string, or a map (an object).
+  defp algorithm!(algorithm, _what) when is_binary(algorithm), do: algorithm
+  defp algorithm!(%{} = algorithm, _what) when not is_struct(algorithm), do: algorithm
+  defp algorithm!(_algorithm, what), do: raise(TypeError, "#{what} must be a string or a map.")
 
   defp extractable!(value) when is_boolean(value), do: value
   defp extractable!(_value), do: raise(TypeError, "The argument extractable must be a boolean.")

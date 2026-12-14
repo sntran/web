@@ -10,6 +10,24 @@ defmodule Web.Internal.Crypto.ChaCha20Poly1305 do
   @name "ChaCha20-Poly1305"
   @usages ["encrypt", "decrypt", "wrapKey", "unwrapKey"]
 
+  # The steps of each operation that need no key and no data. The
+  # operation runs them, and `supports()` runs them alone: see
+  # `Web.Internal.Crypto.Algorithm.check_support/3`.
+  def check!(operation, %{iv: iv, tag_length: tag_length}, _length)
+      when operation in ["encrypt", "decrypt"] do
+    if byte_size(iv) != 12 do
+      Crypto.error!("OperationError", "The iv of ChaCha20-Poly1305 must have 96 bits.")
+    end
+
+    if tag_length not in [nil, 128] do
+      Crypto.error!("OperationError", "The tag of ChaCha20-Poly1305 must have 128 bits.")
+    end
+
+    :ok
+  end
+
+  def check!(_operation, _algorithm, _length), do: :ok
+
   def generate_key(_algorithm, extractable, usages) do
     Crypto.allow_usages!(usages, @usages)
     key(:crypto.strong_rand_bytes(32), extractable, usages)
@@ -59,8 +77,9 @@ defmodule Web.Internal.Crypto.ChaCha20Poly1305 do
 
   def get_key_length(_algorithm), do: 256
 
-  def encrypt(algorithm, %{material: key}, data) do
-    {iv, aad} = params!(algorithm)
+  def encrypt(%{iv: iv, additional_data: aad} = algorithm, %{material: key}, data) do
+    check!("encrypt", algorithm, nil)
+    aad = aad || <<>>
 
     {ciphertext, tag} =
       :crypto.crypto_one_time_aead(:chacha20_poly1305, key, iv, data, aad, 16, true)
@@ -68,8 +87,9 @@ defmodule Web.Internal.Crypto.ChaCha20Poly1305 do
     ciphertext <> tag
   end
 
-  def decrypt(algorithm, %{material: key}, data) do
-    {iv, aad} = params!(algorithm)
+  def decrypt(%{iv: iv, additional_data: aad} = algorithm, %{material: key}, data) do
+    check!("decrypt", algorithm, nil)
+    aad = aad || <<>>
 
     if byte_size(data) < 16 do
       Crypto.error!("OperationError", "The data cannot be decrypted.")
@@ -82,17 +102,5 @@ defmodule Web.Internal.Crypto.ChaCha20Poly1305 do
       plaintext when is_binary(plaintext) -> plaintext
       :error -> Crypto.error!("OperationError", "The data cannot be decrypted.")
     end
-  end
-
-  defp params!(%{iv: iv, additional_data: aad, tag_length: tag_length}) do
-    if byte_size(iv) != 12 do
-      Crypto.error!("OperationError", "The iv of ChaCha20-Poly1305 must have 96 bits.")
-    end
-
-    if tag_length not in [nil, 128] do
-      Crypto.error!("OperationError", "The tag of ChaCha20-Poly1305 must have 128 bits.")
-    end
-
-    {iv, aad || <<>>}
   end
 end

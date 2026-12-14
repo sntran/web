@@ -7,5 +7,9 @@ defmodule Web.Internal.Crypto.Digest do
 
   alias Web.Internal.Crypto
 
+  # A digest has no parameter to check: see
+  # `Web.Internal.Crypto.Algorithm.check_support/3`.
+  def check!(_operation, _algorithm, _length), do: :ok
+
   def digest(%{name: name}, data), do: :crypto.hash(Crypto.hash_type(name), data)
 end

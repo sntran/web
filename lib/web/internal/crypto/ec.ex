@@ -32,6 +32,48 @@ defmodule Web.Internal.Crypto.EC do
   defp usages("ECDH"), do: {[], ["deriveKey", "deriveBits"]}
 
   # ---------------------------------------------------------------------------
+  # The checks of the parameters
+  # ---------------------------------------------------------------------------
+
+  # The steps of each operation that need no key and no data. The
+  # operation runs them, and `supports()` runs them alone: see
+  # `Web.Internal.Crypto.Algorithm.check_support/3`. The generation and the
+  # import check the curve with `curve!/1`, and the signature and the
+  # verification check the hash with `hash_type!/1`, at the same step.
+  def check!(operation, %{named_curve: named_curve}, _length)
+      when operation in ["generateKey", "importKey"] do
+    curve!(named_curve)
+    :ok
+  end
+
+  def check!(operation, %{hash: hash}, _length) when operation in ["sign", "verify"] do
+    _type = hash_type!(hash)
+    :ok
+  end
+
+  # The steps of ECDH before the private key: the public key, and the
+  # largest length of its curve.
+  def check!("deriveBits", %{name: name, public: public}, length) do
+    if public.type != "public" do
+      Crypto.error!("InvalidAccessError", "The member public must be a public key.")
+    end
+
+    if public.algorithm.name != name do
+      Crypto.error!("InvalidAccessError", "The member public is not a key of #{name}.")
+    end
+
+    {_curve, _oid, size} = curve!(public.algorithm.named_curve)
+
+    if length != nil and length > size * 8 do
+      Crypto.error!("OperationError", "The length is greater than the length of the secret.")
+    end
+
+    :ok
+  end
+
+  def check!(_operation, _algorithm, _length), do: :ok
+
+  # ---------------------------------------------------------------------------
   # Keys
   # ---------------------------------------------------------------------------
 
@@ -324,6 +366,11 @@ defmodule Web.Internal.Crypto.EC do
 
   def export_key(format, %{algorithm: %{name: name}}), do: Crypto.format_error!(format, name)
 
+  def get_public_key(%{algorithm: %{name: name}, material: %{point: point}} = key, usages) do
+    {public_usages, _private_usages} = usages(name)
+    Crypto.public_key(key, usages, public_usages, %{point: point})
+  end
+
   # ---------------------------------------------------------------------------
   # ECDSA
   # ---------------------------------------------------------------------------
@@ -375,13 +422,17 @@ defmodule Web.Internal.Crypto.EC do
   # ECDH
   # ---------------------------------------------------------------------------
 
-  def derive_bits(%{public: public}, %{type: "private"} = key, length) do
-    if public.type != "public" do
-      Crypto.error!("InvalidAccessError", "The member public must be a public key.")
+  def derive_bits(%{public: public} = params, key, length) do
+    check!("deriveBits", params, length)
+
+    if key.type != "private" do
+      type_error!()
     end
 
-    if public.algorithm.name != key.algorithm.name or
-         public.algorithm[:named_curve] != key.algorithm.named_curve do
+    # The name of the public key is the name of the algorithm (see
+    # `check!/3`), and the name of the key is that name too (see
+    # `Web.SubtleCrypto`): only the curves can differ.
+    if public.algorithm.named_curve != key.algorithm.named_curve do
       Crypto.error!("InvalidAccessError", "The public key does not match the private key.")
     end
 
@@ -393,8 +444,6 @@ defmodule Web.Internal.Crypto.EC do
 
     Crypto.take_bits(secret, length)
   end
-
-  def derive_bits(_algorithm, _key, _length), do: type_error!()
 
   defp type_error! do
     Crypto.error!("InvalidAccessError", "The key type does not match the operation.")

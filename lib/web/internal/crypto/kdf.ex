@@ -9,6 +9,34 @@ defmodule Web.Internal.Crypto.KDF do
 
   @usages ["deriveKey", "deriveBits"]
 
+  # The steps of "deriveBits" that need no key: the checks of the length
+  # and of the parameters. The operation runs them, and `supports()` runs
+  # them alone: see `Web.Internal.Crypto.Algorithm.check_support/3`.
+  def check!("deriveBits", _algorithm, length) when is_nil(length) or rem(length, 8) != 0 do
+    Crypto.error!("OperationError", "The length must be a multiple of 8.")
+  end
+
+  def check!("deriveBits", %{name: "HKDF", hash: hash}, length) do
+    hash!(hash)
+
+    if length > 255 * Crypto.hash_size(hash.name) * 8 do
+      Crypto.error!("OperationError", "The length is too large for HKDF.")
+    end
+
+    :ok
+  end
+
+  def check!("deriveBits", %{name: "PBKDF2", iterations: 0}, _length) do
+    Crypto.error!("OperationError", "The iterations of PBKDF2 cannot be zero.")
+  end
+
+  def check!("deriveBits", %{name: "PBKDF2", hash: hash}, _length) do
+    hash!(hash)
+    :ok
+  end
+
+  def check!(_operation, _algorithm, _length), do: :ok
+
   def import_key(format, data, %{name: name}, extractable, usages)
       when format in ["raw", "raw-secret"] do
     Crypto.allow_usages!(usages, @usages)
@@ -25,35 +53,29 @@ defmodule Web.Internal.Crypto.KDF do
 
   def get_key_length(_algorithm), do: nil
 
-  def derive_bits(_algorithm, _key, length) when is_nil(length) or rem(length, 8) != 0 do
-    Crypto.error!("OperationError", "The length must be a multiple of 8.")
+  def derive_bits(%{name: "HKDF", hash: hash, salt: salt, info: info} = algorithm, key, length) do
+    check!("deriveBits", algorithm, length)
+    type = Crypto.hash_type(hash.name)
+    prk = :crypto.mac(:hmac, type, salt, key.material)
+    expand(type, prk, info, div(length, 8), <<>>, [], 1)
   end
 
-  def derive_bits(%{name: "HKDF", hash: hash, salt: salt, info: info}, %{material: ikm}, length) do
-    type = hash_type!(hash)
-    size = Crypto.hash_size(hash.name)
-    bytes = div(length, 8)
+  def derive_bits(%{name: "PBKDF2"} = algorithm, key, length) do
+    check!("deriveBits", algorithm, length)
 
-    if bytes > 255 * size do
-      Crypto.error!("OperationError", "The length is too large for HKDF.")
+    if length == 0 do
+      <<>>
+    else
+      type = Crypto.hash_type(algorithm.hash.name)
+
+      :crypto.pbkdf2_hmac(
+        type,
+        key.material,
+        algorithm.salt,
+        algorithm.iterations,
+        div(length, 8)
+      )
     end
-
-    prk = :crypto.mac(:hmac, type, salt, ikm)
-    expand(type, prk, info, bytes, <<>>, [], 1)
-  end
-
-  def derive_bits(%{name: "PBKDF2", iterations: 0}, _key, _length) do
-    Crypto.error!("OperationError", "The iterations of PBKDF2 cannot be zero.")
-  end
-
-  def derive_bits(%{name: "PBKDF2", hash: hash}, _key, 0) do
-    _type = hash_type!(hash)
-    <<>>
-  end
-
-  def derive_bits(%{name: "PBKDF2"} = algorithm, %{material: password}, length) do
-    type = hash_type!(algorithm.hash)
-    :crypto.pbkdf2_hmac(type, password, algorithm.salt, algorithm.iterations, div(length, 8))
   end
 
   # RFC 5869, section 2.3: T(i) = HMAC(PRK, T(i - 1) | info | i).
@@ -67,9 +89,8 @@ defmodule Web.Internal.Crypto.KDF do
     expand(type, prk, info, bytes - take, block, [binary_part(block, 0, take) | acc], counter + 1)
   end
 
-  defp hash_type!(%{name: name}) do
-    if Crypto.sha?(name),
-      do: Crypto.hash_type(name),
-      else: Crypto.error!("NotSupportedError", "The hash #{name} is not supported here.")
+  defp hash!(%{name: name}) do
+    if not Crypto.sha?(name),
+      do: Crypto.error!("NotSupportedError", "The hash #{name} is not supported here.")
   end
 end

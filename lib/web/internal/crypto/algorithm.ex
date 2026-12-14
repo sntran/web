@@ -139,7 +139,11 @@ defmodule Web.Internal.Crypto.Algorithm do
           {"HKDF", :algorithm},
           {"PBKDF2", :algorithm},
           {"ChaCha20-Poly1305", :algorithm}
-        ]
+        ],
+    # The algorithms that can derive the public key of a private key, for
+    # `getPublicKey()`. The Standard has no registration of this
+    # operation: no normalization uses it.
+    "get public key" => Enum.map(@rsa ++ @ec ++ @okp, &{&1, :algorithm})
   }
 
   # The registered names of each operation, by their name in upper case.
@@ -186,7 +190,9 @@ defmodule Web.Internal.Crypto.Algorithm do
         :error -> raise TypeError, "The algorithm has no member name."
       end
 
-    case Map.fetch(Map.fetch!(@names, operation), String.upcase(name, :ascii)) do
+    # An operation with no registered algorithm, such as "encapsulate", has
+    # an empty registry.
+    case Map.fetch(Map.get(@names, operation, %{}), String.upcase(name, :ascii)) do
       {:ok, {registered, type}} ->
         @dictionaries
         |> Map.fetch!(type)
@@ -297,5 +303,47 @@ defmodule Web.Internal.Crypto.Algorithm do
   @spec supports?(String.t(), String.t()) :: boolean()
   def supports?(name, operation) do
     Map.has_key?(Map.fetch!(@names, operation), String.upcase(name, :ascii))
+  end
+
+  @doc """
+  The steps "check support for an algorithm" of the Modern Algorithms in
+  the Web Cryptography API: true when the library can do `operation` with
+  `algorithm`. `length` is the length of "deriveBits", or `nil`.
+  """
+  @spec check_support(String.t(), term(), non_neg_integer() | nil) :: boolean()
+  def check_support(operation, algorithm, length)
+      when operation in ["encapsulateKey", "encapsulateBits"],
+      do: check_support("encapsulate", algorithm, length)
+
+  def check_support(operation, algorithm, length)
+      when operation in ["decapsulateKey", "decapsulateBits"],
+      do: check_support("decapsulate", algorithm, length)
+
+  def check_support("getPublicKey", algorithm, _length) do
+    case normalize("exportKey", algorithm) do
+      {:ok, %{name: name}} -> supports?(name, "get public key")
+      {:error, _error} -> false
+    end
+  end
+
+  def check_support(operation, algorithm, length) do
+    case normalize(operation, algorithm) do
+      {:ok, normalized} -> determine_support(operation, normalized, length)
+      {:error, _error} when operation == "wrapKey" -> check_support("encrypt", algorithm, nil)
+      {:error, _error} when operation == "unwrapKey" -> check_support("decrypt", algorithm, nil)
+      {:error, _error} -> false
+    end
+  end
+
+  # The steps "determine support from operation steps": the steps of the
+  # operation before the first step that needs a key or data. These are
+  # the checks of the parameters, `check!/3` of the module of the
+  # algorithm, which the operation also runs. The usages of "generateKey"
+  # and "importKey" are the empty list: their check cannot fail.
+  defp determine_support(operation, normalized, length) do
+    call(normalized.name, :check!, [operation, normalized, length])
+    true
+  rescue
+    _error in [TypeError, DOMException] -> false
   end
 end

@@ -8,24 +8,47 @@ defmodule Web.Internal.Crypto.HMAC do
 
   @usages ["sign", "verify"]
 
-  def generate_key(%{hash: hash, length: length}, extractable, usages) do
-    Crypto.allow_usages!(usages, @usages)
-    hash_name = hash!(hash)
+  # The steps of each operation that need no key and no data. The
+  # operation runs them, and `supports()` runs them alone: see
+  # `Web.Internal.Crypto.Algorithm.check_support/3`. Each length of zero
+  # is an error, with a different kind in each operation.
+  def check!("generateKey", %{hash: hash, length: length}, _length) do
+    hash!(hash)
 
-    length =
-      case length do
-        nil -> block_size(hash_name)
-        0 -> Crypto.error!("OperationError", "The length of an HMAC key cannot be zero.")
-        length -> length
-      end
+    if length == 0,
+      do: Crypto.error!("OperationError", "The length of an HMAC key cannot be zero.")
+
+    :ok
+  end
+
+  def check!("importKey", %{hash: hash, length: length}, _length) do
+    if length == 0, do: Crypto.error!("DataError", "The length of an HMAC key cannot be zero.")
+    hash!(hash)
+    :ok
+  end
+
+  def check!("get key length", %{hash: hash, length: length}, _length) do
+    hash!(hash)
+    if length == 0, do: raise(Web.TypeError, "The length of an HMAC key cannot be zero.")
+    :ok
+  end
+
+  def check!(_operation, _algorithm, _length), do: :ok
+
+  def generate_key(%{hash: hash, length: length} = algorithm, extractable, usages) do
+    Crypto.allow_usages!(usages, @usages)
+    check!("generateKey", algorithm, nil)
+    hash_name = hash.name
+    length = length || block_size(hash_name)
 
     bytes = Crypto.take_bits(:crypto.strong_rand_bytes(div(length + 7, 8)), length)
     key(hash_name, length, bytes, extractable, usages)
   end
 
-  def import_key(format, data, %{hash: hash, length: wanted}, extractable, usages) do
+  def import_key(format, data, %{hash: hash, length: wanted} = algorithm, extractable, usages) do
+    check!("importKey", algorithm, nil)
     Crypto.allow_usages!(usages, @usages)
-    hash_name = hash!(hash)
+    hash_name = hash.name
 
     bytes =
       case format do
@@ -90,11 +113,9 @@ defmodule Web.Internal.Crypto.HMAC do
 
   def export_key(format, _key), do: Crypto.format_error!(format, "HMAC")
 
-  def get_key_length(%{hash: hash, length: nil}), do: block_size(hash!(hash))
-  def get_key_length(%{length: length}) when length > 0, do: length
-
-  def get_key_length(_algorithm) do
-    raise Web.TypeError, "The length of an HMAC key cannot be zero."
+  def get_key_length(%{hash: hash, length: length} = algorithm) do
+    check!("get key length", algorithm, nil)
+    length || block_size(hash.name)
   end
 
   def sign(_algorithm, %{material: bytes, algorithm: %{hash: %{name: hash}}}, data) do

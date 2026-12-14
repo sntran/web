@@ -165,6 +165,134 @@ defmodule Web.SubtleCryptoMLDSATest do
   """
   @message "ML-DSA test message for signing and verification. This is a test of ML-DSA implementation."
 
+  # The public key of `ML_DSA_44_1` of Wycheproof (C2SP), and its
+  # signatures of the message "Hello world" with the context "Context" and
+  # with a context of 255 bytes "A": the vectors 3 and 4 of
+  # `testvectors_v1/mldsa_44_standard_verify_test.json`.
+  @wycheproof_public """
+  25rGdwjyug+sH5K9gC+b6J7KuWb+71mHKhqayQsRERcKVhKQroaxOWjyUGAjwBS6CfpEmibk
+  6dNVlec5hlBsyHkOTQepTWxzb3rnjMXj488CXOBqCSUr75f+kulMvRB7GETRp8aQ2Iv/npM2
+  +PWOC9XuOE3px/+7FJpvzYfHcohgHYhD4o4MemAUnQLrxXsYPDmIjZi2HNitSBNd24oWZnQ7
+  ton0TBqS1SAXtqj6ST7rg53/sIappsOZsZSlLw5BZMlv+KKlQzfeJDUKhmtf5BlSV3eOclES
+  IXePHq5fqT7TUy9pa5sHZ63thfYuoxECfH9fxBgtzShkscJr1tz3Lr3t9wRxMnvg6hwq5T5G
+  SJxtvvpRKnj9174K062han97Hs5JgXtEhooswjS/26VWwyzJLsLF6KXSBvLk7jctQWgeZ9G3
+  57AGGHDFf2APr8qF+YrtjOS6drupYfntVuVjIg087YU7ayjnUn2g4JEryTKiPIurgRQpu7TU
+  mydwvNpEq7kysRwKWGZAn845/tK0Wchsj24asK78WHlQP0shpJtLLeZ2DJtqrwQRRKZWomrz
+  n0V44dSC3cE2DvdR2XhLhg7Dc9QVNg/pnzLhJqKsEkNDDovtG8kLGbPSGcJxLtz4HES0Mx9k
+  IQiOZitpXh/Y+lCR9harYK9w8Vm2M2jxrGDXeyee1H738k7CBEu2wrx22TPs1Wj35mM5Kvwd
+  M1q6xsA2cK34d0fd6QBS9c1F99MPQ6TcPFAM62WPziNcFxJAusobWhRzPXdLlBbFQPU+uDSB
+  r8mDRLEqQwnmIisI2XhDBGdJcBAxTG9rjK9lNhwhYQY5UnWmfXUA28Eg95GMb423qmP6lltK
+  IscNyI9yfXaM4r/HWX/UcBhOHFmmsuEgTMjD0FLFlNV3HgzMjPsZH0cDixwGcvB8r0dHVi09
+  dqmBb7He8Tkc8PBfzb8qDrbCGsJLJudO5AMTPoCnkxPdsCwfo4bG3R1CAZU0PjoQSv9tYIh/
+  cwT6nju1m7Vfgg3YWxRFxU6aONwcfzuI6zap9I0TRV5RyTSCX/PNi+2ytUIjRBIDme74OjYL
+  g0QOvdjqbgHJUVnjc1u0QIUAyqeFykBJiRxzMcTqMa2QYOznaP0znmkE+I4nutOyiEVoe+LM
+  kxTzAP2lb+P/JQjlTFkSOwaPhv4AIT1a+NobFzVCPtaI8JfDBtvBIbgfUy/K+HLZ+AWWZCKV
+  1uS+rUeGRAgWGKuQOznptefMC18nQtgzexjUrUeI23RD6UbK/BdipdqEBw6ML9htbGM/C0Tu
+  I0uhG54UQMlKCNBDcBUnlpBAU1MFkCD9L1jxXasYdUF3JErfuBzqt5x4QL84hKPTZK/IxFOk
+  Jf2MU3jqp0RfjGJWv70DpmxT6M8n4sUvFO8ylK/nnNpAj13/kzygIRp4pOO+PZqTJVjtce0Z
+  u7V/h5N/o9SngShJH/CWomEEW90YYyXELKqMdWQZWk0kmaHBfSGlLRqs0iHZyKGGaWOiA5Dy
+  /UPc9WswihwBw4CR/T4EwStpXeSX1IvMJo1QywvteTuOaTfo1TOv1WhSHxyTd6OATTjnhWdN
+  fOho0omTjjPdpu3HbSWxX8s4hSt4A8/mLwjZ+9BwlXxObxNJc5ZMncAJmFyFAefY9y5+woXV
+  KJ/dB/ZNYqyqlzewOe+nqdHRdVd8a8+d3c9pKHevOOdSY76+JFMVW+YfByPCdDiKUyq+Kd1w
+  I+MnCF9MndpBg5t7M1ernQ==
+  """
+
+  @wycheproof_context """
+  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
+  """
+
+  @wycheproof_longest_context """
+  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
+  """
+
   setup_all do
     pairs = Map.new(@names, &{&1, await(SubtleCrypto.generate_key(&1, true, ["sign", "verify"]))})
     %{pairs: pairs}
@@ -237,6 +365,8 @@ defmodule Web.SubtleCryptoMLDSATest do
       end
     end
 
+    # Crypto 5.10 and earlier.
+    @tag :no_ml_dsa_context
     test "a context that is not empty is a NotSupportedError: :crypto has no context string",
          %{pairs: pairs} do
       %{public_key: public, private_key: private} = pairs["ML-DSA-44"]
@@ -249,6 +379,76 @@ defmodule Web.SubtleCryptoMLDSATest do
 
         assert message == "The library does not support a context of ML-DSA."
         assert_reject("NotSupportedError", SubtleCrypto.verify(algorithm, public, "", "data"))
+      end
+    end
+
+    @tag :ml_dsa_context
+    test "a signature with a context verifies only with the same context", %{pairs: pairs} do
+      for name <- @names, context <- ["c", Web.Uint8Array.new(ArrayBuffer.new(<<0::2040>>))] do
+        %{public_key: public, private_key: private} = pairs[name]
+        algorithm = %{name: name, context: context}
+        signature = await(SubtleCrypto.sign(algorithm, private, "data"))
+
+        assert await(SubtleCrypto.verify(algorithm, public, signature, "data"))
+        refute await(SubtleCrypto.verify(name, public, signature, "data"))
+        refute await(SubtleCrypto.verify(%{name: name, context: "d"}, public, signature, "data"))
+        refute await(SubtleCrypto.verify(algorithm, public, signature, "other"))
+
+        # A signature with no context does not verify with a context.
+        signature = await(SubtleCrypto.sign(name, private, "data"))
+        refute await(SubtleCrypto.verify(algorithm, public, signature, "data"))
+      end
+    end
+
+    # The vectors 3 and 4 of `mldsa_44_standard_verify_test.json` of
+    # Wycheproof (C2SP): the context "Context", and a context of 255 bytes.
+    @tag :ml_dsa_context
+    test "verify the signatures of Wycheproof with a context" do
+      key = await(import("raw-public", wycheproof(:public), "ML-DSA-44", ["verify"]))
+
+      for {context, signature} <- [
+            {"Context", wycheproof(:context)},
+            {:binary.copy("A", 255), wycheproof(:longest_context)}
+          ] do
+        algorithm = %{name: "ML-DSA-44", context: context}
+        assert await(SubtleCrypto.verify(algorithm, key, signature, "Hello world"))
+        refute await(SubtleCrypto.verify("ML-DSA-44", key, signature, "Hello world"))
+
+        refute await(
+                 SubtleCrypto.verify(
+                   %{algorithm | context: "context"},
+                   key,
+                   signature,
+                   "Hello world"
+                 )
+               )
+      end
+    end
+
+    # A key from the form "both" has the seed and the expanded private key.
+    # A signature with the expanded key costs less: see
+    # `Web.Internal.Crypto.MLDSA`.
+    test "sign/3 signs with the expanded private key when the key has it" do
+      data = pkcs8("ML-DSA-44", both(seed("ML-DSA-44"), expanded_44()))
+      key = await(import("pkcs8", data, "ML-DSA-44", ["sign"]))
+      # A process does not get the trace messages of its own calls: a
+      # second process gets them, and sends them to the test.
+      test = self()
+      tracer = spawn_link(fn -> forward(test) end)
+      session = :trace.session_create(__MODULE__, tracer, [])
+
+      try do
+        1 = :trace.process(session, self(), true, [:call])
+        1 = :trace.function(session, {:crypto, :sign, 5}, true, [:local])
+        signature = await(SubtleCrypto.sign("ML-DSA-44", key, "data"))
+
+        assert_receive {:trace, _pid, :call, {:crypto, :sign, [:mldsa44, :none, _, private, []]}}
+        assert private == expanded_44()
+        assert await(SubtleCrypto.verify("ML-DSA-44", public_key(public_44()), signature, "data"))
+      after
+        :trace.session_destroy(session)
+        Process.unlink(tracer)
+        Process.exit(tracer, :kill)
       end
     end
 
@@ -309,6 +509,8 @@ defmodule Web.SubtleCryptoMLDSATest do
       end
     end
 
+    # Crypto 5.10 and earlier.
+    @tag :no_ml_dsa_seed
     test "an export of a generated private key is an OperationError: :crypto does not give its seed",
          %{pairs: pairs} do
       private = pairs["ML-DSA-44"].private_key
@@ -318,6 +520,31 @@ defmodule Web.SubtleCryptoMLDSATest do
                  reason(SubtleCrypto.export_key(format, private))
 
         assert message == "The library does not know the seed of the ML-DSA key."
+      end
+    end
+
+    @tag :ml_dsa_seed
+    test "a generated private key exports its seed in each format, and the seed gives the same key",
+         %{pairs: pairs} do
+      for {name, _size, _signature, _spki, pkcs8_head, _seed} <- @sets do
+        %{public_key: public, private_key: private} = pairs[name]
+        seed = bytes(SubtleCrypto.export_key("raw-seed", private))
+        raw_public = bytes(SubtleCrypto.export_key("raw-public", public))
+
+        assert byte_size(seed) == 32
+        assert bytes(SubtleCrypto.export_key("pkcs8", private)) == hex(pkcs8_head) <> seed
+
+        assert await(SubtleCrypto.export_key("jwk", private)) == %{
+                 kty: "AKP",
+                 alg: name,
+                 pub: Base.url_encode64(raw_public, padding: false),
+                 priv: Base.url_encode64(seed, padding: false),
+                 key_ops: ["sign"],
+                 ext: true
+               }
+
+        imported = await(import("raw-seed", seed, name, ["sign"]))
+        assert imported.material == private.material
       end
     end
 
@@ -447,6 +674,32 @@ defmodule Web.SubtleCryptoMLDSATest do
       end
     end
 
+    @tag :ml_dsa_seed
+    test "a key from the seed of WPT has the public key of WPT" do
+      seed = seed("ML-DSA-44")
+
+      for {format, data} <- [
+            {"raw-seed", seed},
+            {"pkcs8", pkcs8("ML-DSA-44", <<0x80, 32>> <> seed)}
+          ] do
+        key = await(import(format, data, "ML-DSA-44", ["sign"]))
+        public = await(SubtleCrypto.get_public_key(key, ["verify"]))
+
+        assert bytes(SubtleCrypto.export_key("raw-public", public)) == public_44()
+
+        assert await(SubtleCrypto.export_key("jwk", key)) ==
+                 Map.merge(jwk_44(:private), %{key_ops: ["sign"], ext: true})
+
+        # The expanded private key of OpenSSL 3.6 for the same seed.
+        assert key.material.private == expanded_44()
+
+        signature = await(SubtleCrypto.sign("ML-DSA-44", key, "data"))
+        assert await(SubtleCrypto.verify("ML-DSA-44", public, signature, "data"))
+      end
+    end
+
+    # Crypto 5.10 and earlier.
+    @tag :no_ml_dsa_seed
     test "a key from a seed alone has no public key: :crypto cannot make it" do
       key = await(import("raw-seed", seed("ML-DSA-65"), "ML-DSA-65", ["sign"]))
 
@@ -584,6 +837,25 @@ defmodule Web.SubtleCryptoMLDSATest do
       assert bytes(SubtleCrypto.export_key("raw-public", public)) == public_44()
     end
 
+    # The check of the seed of RFC 9881: the expanded key of the seed must
+    # be the expanded key of the data. The value K of the expanded key
+    # (after rho) is a key of the signature, and the public key does not
+    # depend on it: only the check of the seed finds a changed K.
+    @tag :ml_dsa_seed
+    test "a PrivateKeyInfo in the form both whose expanded key is not the key of the seed is a DataError" do
+      seed = seed("ML-DSA-44")
+      <<rho::binary-size(32), k, rest::binary>> = expanded_44()
+
+      for expanded <- [<<rho::binary, Bitwise.bxor(k, 1), rest::binary>>, expanded_44() <> <<0>>] do
+        assert %DOMException{name: "DataError", message: message} =
+                 reason(
+                   import("pkcs8", pkcs8("ML-DSA-44", both(seed, expanded)), "ML-DSA-44", ["sign"])
+                 )
+
+        assert message == "The expanded private key does not match the seed."
+      end
+    end
+
     test "a PrivateKeyInfo in the form both with keys that do not match is a DataError" do
       seed = seed("ML-DSA-44")
       expanded = expanded_44()
@@ -625,11 +897,23 @@ defmodule Web.SubtleCryptoMLDSATest do
       refute SubtleCrypto.supports("deriveBits", "ML-DSA-44")
     end
 
+    # Crypto 5.10 and earlier.
+    @tag :no_ml_dsa_context
     test "gives false for a context that is not empty" do
       assert SubtleCrypto.supports("sign", %{name: "ML-DSA-44", context: ""})
       refute SubtleCrypto.supports("sign", %{name: "ML-DSA-44", context: "c"})
 
       refute SubtleCrypto.supports("verify", %{name: "ML-DSA-65", context: :binary.copy("c", 256)})
+    end
+
+    @tag :ml_dsa_context
+    test "gives true for a context of at most 255 bytes" do
+      for name <- @names, operation <- ["sign", "verify"] do
+        assert SubtleCrypto.supports(operation, %{name: name, context: ""})
+        assert SubtleCrypto.supports(operation, %{name: name, context: "c"})
+        assert SubtleCrypto.supports(operation, %{name: name, context: :binary.copy("c", 255)})
+        refute SubtleCrypto.supports(operation, %{name: name, context: :binary.copy("c", 256)})
+      end
     end
   end
 
@@ -668,6 +952,47 @@ defmodule Web.SubtleCryptoMLDSATest do
         assert await(import(format, data, name, ["sign"])).material == key.material
       end
     end
+
+    @tag :ml_dsa_seed
+    property "a generated key exports its seed, and the import of the seed gives the same key" do
+      check all(
+              name <- member_of(@names),
+              format <- member_of(["raw-seed", "pkcs8", "jwk"]),
+              max_runs: 9
+            ) do
+        pair = await(SubtleCrypto.generate_key(name, true, ["sign", "verify"]))
+        data = await(SubtleCrypto.export_key(format, pair.private_key))
+        key = await(import(format, data, name, ["sign"]))
+
+        public = await(SubtleCrypto.get_public_key(key, ["verify"]))
+        assert public.material == pair.public_key.material
+
+        signature = await(SubtleCrypto.sign(name, key, "data"))
+        assert await(SubtleCrypto.verify(name, pair.public_key, signature, "data"))
+      end
+    end
+
+    @tag :ml_dsa_context
+    property "a signature with a context verifies only with the same context", %{pairs: pairs} do
+      check all(
+              name <- member_of(@names),
+              context <- binary(max_length: 255),
+              other <- binary(max_length: 255),
+              context != other,
+              max_runs: 15
+            ) do
+        %{public_key: public, private_key: private} = pairs[name]
+        signature = bytes(SubtleCrypto.sign(%{name: name, context: context}, private, "data"))
+
+        assert await(
+                 SubtleCrypto.verify(%{name: name, context: context}, public, signature, "data")
+               )
+
+        refute await(
+                 SubtleCrypto.verify(%{name: name, context: other}, public, signature, "data")
+               )
+      end
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -675,6 +1000,23 @@ defmodule Web.SubtleCryptoMLDSATest do
   # ---------------------------------------------------------------------------
 
   defp public_44, do: Base.decode64!(@public, ignore: :whitespace)
+  defp public_key(raw), do: await(import("raw-public", raw, "ML-DSA-44", ["verify"]))
+  defp hex(text), do: Base.decode16!(text, case: :lower)
+
+  defp forward(pid) do
+    receive do
+      message ->
+        send(pid, message)
+        forward(pid)
+    end
+  end
+
+  defp wycheproof(:public), do: Base.decode64!(@wycheproof_public, ignore: :whitespace)
+  defp wycheproof(:context), do: Base.decode64!(@wycheproof_context, ignore: :whitespace)
+
+  defp wycheproof(:longest_context),
+    do: Base.decode64!(@wycheproof_longest_context, ignore: :whitespace)
+
   defp signature_44, do: Base.decode64!(@signature, ignore: :whitespace)
   defp expanded_44, do: Base.decode64!(@expanded, ignore: :whitespace)
 

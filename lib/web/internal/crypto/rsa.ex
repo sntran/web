@@ -88,7 +88,19 @@ defmodule Web.Internal.Crypto.RSA do
       Crypto.error!("SyntaxError", "The private key must have a usage.")
     end
 
-    {_public, [_e, n, d, p, q, dp, dq, qi]} = :crypto.generate_key(:rsa, {bits, e})
+    {_public, [made_e, n, d, p, q, dp, dq, qi]} = :crypto.generate_key(:rsa, {bits, e})
+
+    # With OpenSSL 3, Crypto 5.10 (Erlang/OTP 29.1) and earlier can make a
+    # key with a different public exponent when the exponent has more than
+    # 32 bits (OTP-20515: fixed in Crypto 5.8.3.4, 5.10.1, and 5.11). The
+    # private key then does not match the exponent of the request.
+    if :binary.decode_unsigned(made_e) != e do
+      Crypto.error!(
+        "OperationError",
+        "The library cannot generate an RSA key with this public exponent."
+      )
+    end
+
     [n, d, p, q, dp, dq, qi] = Enum.map([n, d, p, q, dp, dq, qi], &:binary.decode_unsigned/1)
 
     algorithm = %{

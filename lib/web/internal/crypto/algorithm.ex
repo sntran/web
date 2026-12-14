@@ -197,6 +197,9 @@ defmodule Web.Internal.Crypto.Algorithm do
   does not have. The application calls this function at its start: a
   release can start on a node with a different OpenSSL from the node that
   compiled it. A read of `:persistent_term` does not copy the value.
+
+  It also keeps the functions of `:crypto` that only some versions have:
+  see `Web.Internal.Crypto.MLDSA.put_functions/0`.
   """
   @spec put_registry() :: :ok
   def put_registry do
@@ -208,6 +211,7 @@ defmodule Web.Internal.Crypto.Algorithm do
       end)
 
     :persistent_term.put(@registry_key, names)
+    Crypto.MLDSA.put_functions()
   end
 
   defp names, do: :persistent_term.get(@registry_key)

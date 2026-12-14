@@ -15,9 +15,17 @@ defmodule Web.Test.QuickJS.WPT do
   # change from run to run, thus it can pass or fail, and it stays in the
   # list.
   #
+  # The lists are the same for each toolchain. A group of a limit of
+  # `:crypto` that a later version of `:crypto` removes is an expected
+  # failure only on a node that does not have the function: on a node that
+  # has it, the test must pass. See `crypto_functions/0`.
+  #
   # With the environment variable `WPT_UPDATE=1`, a run writes the lists
-  # again from its results.
+  # again from its results. It keeps the entries of the tests that pass
+  # only because the node has a function of `:crypto`: a node without the
+  # function needs them.
 
+  alias Web.Internal.Crypto.MLDSA
   alias Web.Test.QuickJS.Bridge
 
   @root Path.expand("../../wpt/quickjs/expectations", __DIR__)
@@ -71,12 +79,13 @@ defmodule Web.Test.QuickJS.WPT do
 
   defp compare!(path, run) do
     expected = read(path)
+    failures = Map.reject(expected["failures"], fn {_name, cause} -> has_function?(cause) end)
 
     problems =
       harness_problem(expected, run) ++
         for name <- run.order,
             {status, message} = run.results[name],
-            problem = problem(name, status, message, expected["failures"]),
+            problem = problem(name, status, message, failures),
             do: problem
 
     if problems != [] do
@@ -129,6 +138,15 @@ defmodule Web.Test.QuickJS.WPT do
         {name, cause}
       end
 
+    # The entries that a node without a function of `:crypto` needs. A
+    # failure of the run comes first.
+    kept =
+      for {name, cause} <- read(path)["failures"],
+          has_function?(cause),
+          Map.has_key?(run.results, name),
+          do: {name, cause}
+
+    failures = failures ++ kept
     target = file(path)
 
     if failures == [] and run.status == "OK" do
@@ -238,6 +256,24 @@ defmodule Web.Test.QuickJS.WPT do
     ]
   end
 
+  # The groups of the limits of `:crypto` that Crypto 5.11 (Erlang/OTP
+  # 29.2) removes, each with its function in
+  # `Web.Internal.Crypto.MLDSA.functions/0`. A test of such a group is an
+  # expected failure only on a node that does not have the function.
+  @no_ml_dsa_seed "library: :crypto does not give the seed of an ML-DSA key that it generates"
+  @no_ml_dsa_context "library: :crypto has no context string for ML-DSA"
+
+  defp crypto_functions, do: %{@no_ml_dsa_seed => :seed, @no_ml_dsa_context => :context}
+
+  # True when the node has the function of `:crypto` that removes the
+  # limit of the group `cause`.
+  defp has_function?(cause) do
+    case Map.fetch(crypto_functions(), cause) do
+      {:ok, function} -> Map.fetch!(MLDSA.functions(), function)
+      :error -> false
+    end
+  end
+
   # The rules of the files of the Web Cryptography API.
   defp crypto_causes do
     random = "WebCryptoAPI/getRandomValues.any.js"
@@ -281,19 +317,19 @@ defmodule Web.Test.QuickJS.WPT do
       {:test, modern <> "encap_decap/encap_decap_keys.https.any.js", ~r/^MLKEM\d+-/, hybrid},
       {:test, modern <> "getPublicKey.https.any.js", ~r/MLKEM\d+-/, hybrid},
       {:test, modern <> "supports-modern.https.any.js", ~r/MLKEM\d+-/, hybrid},
-      # `:crypto` signs and verifies with no context string: a context that
-      # is not empty is a `NotSupportedError`.
+      # Crypto 5.10 and earlier sign and verify with no context string: a
+      # context that is not empty is a `NotSupportedError`.
       {:test, modern <> "supports-modern.https.any.js", ~r/^supports validates ML-DSA-\d+ /,
-       "library: :crypto has no context string for ML-DSA"},
+       @no_ml_dsa_context},
       # An import of a private key (the formats "raw-seed", "pkcs8", and
       # "jwk" all give the seed), and the vectors of the decapsulation.
       {:text, ["The library cannot make an ML-KEM key from a seed"],
        "library: :crypto cannot make an ML-KEM key from a seed"},
-      # The tests export a private key that `generateKey()` gives.
+      # The tests export a private key that `generateKey()` gives. Crypto
+      # 5.11 gives the seed of an ML-DSA key.
       {:text, ["The library does not know the seed of the ML-KEM key"],
        "library: :crypto does not give the seed of an ML-KEM key that it generates"},
-      {:text, ["The library does not know the seed of the ML-DSA key"],
-       "library: :crypto does not give the seed of an ML-DSA key that it generates"}
+      {:text, ["The library does not know the seed of the ML-DSA key"], @no_ml_dsa_seed}
     ] ++
       for {group, prefixes} <- missing, prefix <- prefixes, do: {:path, modern <> prefix, group}
   end

@@ -87,14 +87,23 @@ defmodule Web.TLA.ConnectionPoolConformanceTest do
   # then it stops normally, with no crash report.
   defp accept(listener, server) do
     case :gen_tcp.accept(listener) do
-      {:ok, socket} ->
-        :ok = :gen_tcp.controlling_process(socket, server)
+      {:ok, socket} -> give(listener, server, socket)
+      {:error, :closed} -> :ok
+    end
+  end
+
+  # The test can kill the server after the accept: the server cannot then
+  # get the socket (`{:error, :badarg}`), and the acceptor stops normally
+  # before the exit signal of its link comes.
+  defp give(listener, server, socket) do
+    case :gen_tcp.controlling_process(socket, server) do
+      :ok ->
         {:ok, {_address, port}} = :inet.peername(socket)
         send(server, {:accepted, port, socket})
         accept(listener, server)
 
-      {:error, :closed} ->
-        :ok
+      {:error, :badarg} ->
+        :gen_tcp.close(socket)
     end
   end
 

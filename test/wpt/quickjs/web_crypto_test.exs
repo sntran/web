@@ -235,6 +235,14 @@ groups = [
    ]}
 ]
 
+# The lists of the files of ML-KEM and ML-DSA are the results of a node
+# whose `:crypto` has these algorithms (OpenSSL 3.5 or later). With the tag,
+# the files do not run on another node: see `test/test_helper.exs`.
+ml_tags = [
+  ml_kem: ~r/ML-KEM|mlkem|encap_decap|getPublicKey|supports-modern/,
+  ml_dsa: ~r/ML-DSA|mldsa|getPublicKey|supports-modern/
+]
+
 for {module, files} <- groups do
   defmodule module do
     use ExUnit.Case, async: true
@@ -246,6 +254,7 @@ for {module, files} <- groups do
     alias Web.Test.QuickJS.WPT
 
     for path <- files do
+      @tag for {tag, regex} <- ml_tags, path =~ regex, do: {tag, true}
       test path do
         WPT.check!(unquote(path))
       end

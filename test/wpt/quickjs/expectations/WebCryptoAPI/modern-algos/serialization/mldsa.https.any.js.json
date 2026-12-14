@@ -1,11 +1,11 @@
 {
   "harness": "OK",
   "failures": {
-    "serialization test ML-DSA-44": "library: no ML-DSA: :crypto has ML-DSA only with OpenSSL 3.5 or later",
-    "serialization test ML-DSA-65": "library: no ML-DSA: :crypto has ML-DSA only with OpenSSL 3.5 or later",
-    "serialization test ML-DSA-87": "library: no ML-DSA: :crypto has ML-DSA only with OpenSSL 3.5 or later",
-    "serialization test {name: ML-DSA-44}": "library: no ML-DSA: :crypto has ML-DSA only with OpenSSL 3.5 or later",
-    "serialization test {name: ML-DSA-65}": "library: no ML-DSA: :crypto has ML-DSA only with OpenSSL 3.5 or later",
-    "serialization test {name: ML-DSA-87}": "library: no ML-DSA: :crypto has ML-DSA only with OpenSSL 3.5 or later"
+    "serialization test ML-DSA-44": "library: :crypto does not give the seed of an ML-DSA key that it generates",
+    "serialization test ML-DSA-65": "library: :crypto does not give the seed of an ML-DSA key that it generates",
+    "serialization test ML-DSA-87": "library: :crypto does not give the seed of an ML-DSA key that it generates",
+    "serialization test {name: ML-DSA-44}": "library: :crypto does not give the seed of an ML-DSA key that it generates",
+    "serialization test {name: ML-DSA-65}": "library: :crypto does not give the seed of an ML-DSA key that it generates",
+    "serialization test {name: ML-DSA-87}": "library: :crypto does not give the seed of an ML-DSA key that it generates"
   }
 }

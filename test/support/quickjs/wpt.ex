@@ -254,26 +254,17 @@ defmodule Web.Test.QuickJS.WPT do
     random = "WebCryptoAPI/getRandomValues.any.js"
     modern = "WebCryptoAPI/modern-algos/"
 
-    ml_kem =
-      "library: no ML-KEM and no hybrid KEM: :crypto has ML-KEM only with OpenSSL 3.5 or later"
-
-    ml_dsa = "library: no ML-DSA: :crypto has ML-DSA only with OpenSSL 3.5 or later"
+    # A hybrid KEM of the draft makes its ML-KEM key from a seed.
+    hybrid = "library: no hybrid KEM, because :crypto cannot make an ML-KEM key from a seed"
 
     # The algorithms of "Modern Algorithms in the Web Cryptography API" that
     # `:crypto` (OTP 28 and 29) does not give, with the files of each.
-    # `:crypto` gives ML-KEM and ML-DSA only with OpenSSL 3.5 or later, and
-    # the test VM has OpenSSL 3.0: the library cannot test them.
     missing = [
       {"library: no AES-OCB, because :crypto has no OCB mode",
        ~w(encrypt_decrypt/aes_ocb generateKey/failures_AES-OCB generateKey/successes_AES-OCB
           import_export/AES-OCB_importKey serialization/aes-ocb)},
-      {ml_kem, ~w(encap_decap/ generateKey/failures_ML-KEM generateKey/successes_ML-KEM
-          generateKey/failures_Hybrid-KEM generateKey/successes_Hybrid-KEM
-          import_export/ML-KEM_importKey import_export/Hybrid-KEM_importKey serialization/mlkem
-          serialization/hybridkem)},
-      {ml_dsa,
-       ~w(generateKey/failures_ML-DSA generateKey/successes_ML-DSA import_export/ML-DSA_importKey
-          serialization/mldsa sign_verify/mldsa)},
+      {hybrid, ~w(generateKey/failures_Hybrid-KEM generateKey/successes_Hybrid-KEM
+          import_export/Hybrid-KEM_importKey serialization/hybridkem)},
       {"library: no KMAC, because :crypto has no KMAC",
        ~w(generateKey/failures_kmac generateKey/successes_kmac import_export/KMAC_importKey
           serialization/kmac sign_verify/kmac)},
@@ -296,14 +287,24 @@ defmodule Web.Test.QuickJS.WPT do
       {:test, "WebCryptoAPI/idlharness.https.any.js",
        "WorkerGlobalScope interface: attribute crypto",
        "runner: the global object has no interface WorkerGlobalScope"},
-      # The tests of `getPublicKey()` and of `supports()` for ML-KEM, the
-      # hybrid KEMs, and ML-DSA. A test of `supports()` with an additional
-      # algorithm for `encapsulateKey` or `decapsulateKey` uses ML-KEM-768,
-      # but its name does not tell it.
-      {:test, modern <> "getPublicKey.https.any.js", ~r/ML-DSA/, ml_dsa},
-      {:test, modern <> "getPublicKey.https.any.js", ~r/ML-?KEM/, ml_kem},
-      {:test, modern <> "supports-modern.https.any.js", ~r/ML-DSA/, ml_dsa},
-      {:test, modern <> "supports-modern.https.any.js", ~r/ML-?KEM|capsulateKey with /, ml_kem}
+      # The tests of the hybrid KEMs in the files of all the KEMs.
+      {:test, modern <> "encap_decap/encap_decap_bits.https.any.js", ~r/^MLKEM\d+-/, hybrid},
+      {:test, modern <> "encap_decap/encap_decap_keys.https.any.js", ~r/^MLKEM\d+-/, hybrid},
+      {:test, modern <> "getPublicKey.https.any.js", ~r/MLKEM\d+-/, hybrid},
+      {:test, modern <> "supports-modern.https.any.js", ~r/MLKEM\d+-/, hybrid},
+      # `:crypto` signs and verifies with no context string: a context that
+      # is not empty is a `NotSupportedError`.
+      {:test, modern <> "supports-modern.https.any.js", ~r/^supports validates ML-DSA-\d+ /,
+       "library: :crypto has no context string for ML-DSA"},
+      # An import of a private key (the formats "raw-seed", "pkcs8", and
+      # "jwk" all give the seed), and the vectors of the decapsulation.
+      {:text, ["The library cannot make an ML-KEM key from a seed"],
+       "library: :crypto cannot make an ML-KEM key from a seed"},
+      # The tests export a private key that `generateKey()` gives.
+      {:text, ["The library does not know the seed of the ML-KEM key"],
+       "library: :crypto does not give the seed of an ML-KEM key that it generates"},
+      {:text, ["The library does not know the seed of the ML-DSA key"],
+       "library: :crypto does not give the seed of an ML-DSA key that it generates"}
     ] ++
       for {group, prefixes} <- missing, prefix <- prefixes, do: {:path, modern <> prefix, group}
   end

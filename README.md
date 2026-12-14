@@ -1330,6 +1330,21 @@ promise that no code handled is reported when the promise stops: at the
 stop of its owner, or at the end of the linger time. Until then, code can
 await it. A promise of `Promise.reject/1` is data, and has no report.
 
+The library has no `queue_microtask/1`, although the WinterTC Minimum Common
+API lists `queueMicrotask()`. In JavaScript, a microtask runs after the
+current script, and before the event loop does other work. A BEAM process
+has no such point: its code runs until it waits in a `receive`. A function
+that starts a new process would have the name of the Standard, but not its
+sequence: the callback could run before the next line of the caller. Use the
+tools of OTP:
+
+- `{:continue, term}` and `handle_continue/2` of a `GenServer` run a step
+  after the current callback, before the next message. This is the nearest
+  equivalent of a microtask.
+- `send(self(), message)` keeps a step until the next `receive` of the
+  process.
+- `Task.start/1` runs a step at the same time as the caller.
+
 The Web Locks API coordinates the processes of the node: all of them share
 one lock manager. The callback runs in a new process, and the lock is held
 until the result of the callback settles. The lock of a process that stops

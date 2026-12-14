@@ -84,13 +84,16 @@ defmodule Web.TLA.StreamTransferConformanceTest do
         system = start_readable(system)
         model = settle(SpecModel.start("StreamTransfer", @readable), system)
 
-        Enum.reduce(commands, {model, system}, fn command, {model, system} ->
-          {model, system} = readable(command, model, system)
-          model = settle(model, system)
-          system = collect(system)
-          assert_readable(model, system, command)
-          {model, system}
-        end)
+        {_model, system} =
+          Enum.reduce(commands, {model, system}, fn command, {model, system} ->
+            {model, system} = readable(command, model, system)
+            model = settle(model, system)
+            system = collect(system)
+            assert_readable(model, system, command)
+            {model, system}
+          end)
+
+        await_rejections(system)
       end)
     end
   end
@@ -101,13 +104,16 @@ defmodule Web.TLA.StreamTransferConformanceTest do
         system = start_writable(system)
         model = settle(SpecModel.start("StreamTransfer", @writable), system)
 
-        Enum.reduce(commands, {model, system}, fn command, {model, system} ->
-          {model, system} = writable(command, model, system)
-          model = settle(model, system)
-          system = collect(system)
-          assert_writable(model, system, command)
-          {model, system}
-        end)
+        {_model, system} =
+          Enum.reduce(commands, {model, system}, fn command, {model, system} ->
+            {model, system} = writable(command, model, system)
+            model = settle(model, system)
+            system = collect(system)
+            assert_writable(model, system, command)
+            {model, system}
+          end)
+
+        await_rejections(system)
       end)
     end
   end
@@ -164,7 +170,8 @@ defmodule Web.TLA.StreamTransferConformanceTest do
       next: 1,
       read: nil,
       got: [],
-      cancel: "none"
+      cancel: "none",
+      promises: []
     })
   end
 
@@ -194,7 +201,8 @@ defmodule Web.TLA.StreamTransferConformanceTest do
       next: 1,
       writing: nil,
       sink_got: [],
-      ended: "none"
+      ended: "none",
+      promises: []
     })
   end
 
@@ -248,7 +256,7 @@ defmodule Web.TLA.StreamTransferConformanceTest do
 
   defp readable(:cancel, model, system) do
     if SpecModel.enabled?(model, "Cancel") do
-      _promise = Reader.cancel(system.reader, "stop")
+      system = keep(system, Reader.cancel(system.reader, "stop"))
       {SpecModel.step!(model, "Cancel"), system}
     else
       {model, system}
@@ -258,13 +266,49 @@ defmodule Web.TLA.StreamTransferConformanceTest do
   defp readable(:stop_original, model, system), do: stop(model, system, "OStops", :original)
   defp readable(:stop_new, model, system), do: stop(model, system, "NStops", :new)
 
+  # The VM sends the DOWN messages of a process after the process left the
+  # process list: a look of `await_rest/1` can come before them. Thus the
+  # test waits until each process that monitors the stopped process has its
+  # DOWN message.
   defp stop(model, system, action, name) do
     if SpecModel.enabled?(model, action) do
-      Process.exit(Map.fetch!(system, name), :kill)
+      pid = Map.fetch!(system, name)
+      {:monitored_by, watchers} = Process.info(pid, :monitored_by)
+      Process.exit(pid, :kill)
+      for watcher <- watchers, is_pid(watcher), do: await_down(watcher, pid)
       {SpecModel.step!(model, action), system}
     else
       {model, system}
     end
+  end
+
+  # The monitor goes away when the watcher takes the DOWN message. A watcher
+  # that stops has no information.
+  defp await_down(watcher, pid) do
+    case Process.info(watcher, :monitors) do
+      {:monitors, monitors} ->
+        if {:process, pid} in monitors do
+          :erlang.yield()
+          await_down(watcher, pid)
+        end
+
+      nil ->
+        :ok
+    end
+  end
+
+  # The promise of an operation that the test does not watch. At the end of
+  # a run, the test awaits each one that rejected: see
+  # `await_rejections/1`.
+  defp keep(system, promise), do: %{system | promises: [promise | system.promises]}
+
+  # The processes of the system are at rest: a promise that did not reject
+  # yet waits for a stream process that stays. The owner of the promises is
+  # the test process: when it stops, a later rejection has no report.
+  defp await_rejections(system) do
+    for promise <- system.promises,
+        match?({:rejected, _reason}, Web.Promise.peek(promise)),
+        do: Web.Promise.wait(promise)
   end
 
   # A process of the system waits for the outcome of the read, and gives it
@@ -282,7 +326,7 @@ defmodule Web.TLA.StreamTransferConformanceTest do
 
   defp writable(:write, model, system) do
     if SpecModel.enabled?(model, "Write") do
-      _promise = Writer.write(system.writer, system.next)
+      system = keep(system, Writer.write(system.writer, system.next))
       {SpecModel.step!(model, "Write"), %{system | next: system.next + 1}}
     else
       {model, system}
@@ -291,7 +335,7 @@ defmodule Web.TLA.StreamTransferConformanceTest do
 
   defp writable(:write_bad, model, system) do
     if SpecModel.enabled?(model, "WriteBad") do
-      _promise = Writer.write(system.writer, self())
+      system = keep(system, Writer.write(system.writer, self()))
       {SpecModel.step!(model, "WriteBad"), system}
     else
       {model, system}
@@ -300,7 +344,7 @@ defmodule Web.TLA.StreamTransferConformanceTest do
 
   defp writable(:close, model, system) do
     if SpecModel.enabled?(model, "WriterClose") do
-      _promise = Writer.close(system.writer)
+      system = keep(system, Writer.close(system.writer))
       {SpecModel.step!(model, "WriterClose"), system}
     else
       {model, system}
@@ -309,7 +353,7 @@ defmodule Web.TLA.StreamTransferConformanceTest do
 
   defp writable(:abort, model, system) do
     if SpecModel.enabled?(model, "WriterAbort") do
-      _promise = Writer.abort(system.writer, "abort")
+      system = keep(system, Writer.abort(system.writer, "abort"))
       {SpecModel.step!(model, "WriterAbort"), system}
     else
       {model, system}
@@ -496,6 +540,11 @@ defmodule Web.TLA.StreamTransferConformanceTest do
   # of messages: no process ran between the two looks. A process that waits
   # with messages has no message for its receive, for example the worker of
   # a sink in its write. The test process is not in the look.
+  #
+  # A process that stops is in the process list, with no information, until
+  # it is gone: the system is not at rest. The look does not ask for the
+  # monitors of a process: that request is a signal that the process
+  # handles, thus its reductions change.
   defp await_rest(group), do: await_rest(group, nil)
 
   defp await_rest(group, previous) do
@@ -522,6 +571,9 @@ defmodule Web.TLA.StreamTransferConformanceTest do
             {:cont, Map.put(snapshot, pid, {count, length})}
 
           [{:group_leader, ^group} | _busy] ->
+            {:halt, nil}
+
+          nil ->
             {:halt, nil}
 
           _other ->

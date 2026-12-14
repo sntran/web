@@ -20,6 +20,7 @@ defmodule Web.Crypto do
 
   alias Web.ArrayBuffer
   alias Web.DOMException
+  alias Web.QuotaExceededError
   alias Web.TypeError
   alias Web.Uint8Array
 
@@ -42,11 +43,13 @@ defmodule Web.Crypto do
   conversion of WebIDL refuses it, because the argument has no
   `[AllowResizable]`.
 
-  Raises a `Web.DOMException`:
+  Raises a `Web.DOMException` with the name `TypeMismatchError` when
+  `view` is not a `Web.Uint8Array`: the Standard accepts only an array of
+  integers.
 
-    * `TypeMismatchError` when `view` is not a `Web.Uint8Array`: the
-      Standard accepts only an array of integers;
-    * `QuotaExceededError` when `view` has more than 65536 bytes.
+  Raises a `Web.QuotaExceededError` when `view` has more than 65536 bytes.
+  The Standard gives no quota and no requested amount to this error: the
+  fields `quota` and `requested` are `nil`.
 
   ## Examples
 
@@ -66,8 +69,7 @@ defmodule Web.Crypto do
         view
 
       view.byte_length > @quota ->
-        raise DOMException,
-          name: "QuotaExceededError",
+        raise QuotaExceededError,
           message: "The view has #{view.byte_length} bytes: the limit is #{@quota} bytes."
 
       true ->

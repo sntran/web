@@ -5,6 +5,7 @@ defmodule Web.CryptoTest do
   alias Web.ArrayBuffer
   alias Web.Crypto
   alias Web.DOMException
+  alias Web.QuotaExceededError
   alias Web.Uint8Array
 
   doctest Web.Crypto
@@ -42,11 +43,15 @@ defmodule Web.CryptoTest do
       assert view.byte_length == 65_536
 
       error =
-        assert_raise DOMException, fn ->
+        assert_raise QuotaExceededError, fn ->
           Crypto.get_random_values(Uint8Array.new(ArrayBuffer.new(65_537)))
         end
 
       assert error.name == "QuotaExceededError"
+      assert error.code == 22
+      assert error.quota == nil
+      assert error.requested == nil
+      assert error.message == "The view has 65537 bytes: the limit is 65536 bytes."
     end
 
     test "gives an empty view and a view of a detached buffer back" do

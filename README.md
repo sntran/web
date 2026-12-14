@@ -1510,7 +1510,7 @@ of the event loop of the run.
 | `TextEncoder`, `TextDecoder`, and their streams | 12101 | 11888 | 13 | 0 | 2 | 198 |
 | `URL` and `URLSearchParams` | 4869 | 4869 | 0 | 0 | 0 | 0 |
 | `URLPattern` | 373 | 373 | 0 | 0 | 0 | 0 |
-| The streams, the readers, the writers, and the strategies | 1226 | 1095 | 113 | 1 | 0 | 17 |
+| The streams, the readers, the writers, and the strategies | 1226 | 1184 | 20 | 5 | 0 | 17 |
 | `CompressionStream` and `DecompressionStream` | 318 | 309 | 1 | 0 | 0 | 8 |
 | `Request`, `Response`, the body, and `data:` URLs | 930 | 837 | 7 | 6 | 3 | 77 |
 | `Blob`, `File`, and `FormData` | 647 | 506 | 0 | 3 | 0 | 138 |
@@ -1528,7 +1528,7 @@ of the event loop of the run.
 | `navigator.locks`: `LockManager` and `Lock` | 134 | 112 | 7 | 0 | 0 | 15 |
 | `crypto`, `Crypto`, `SubtleCrypto`, and `CryptoKey` | 35487 | 31075 | 14 | 4395 | 0 | 3 |
 
-52560 of 57851 tests pass. The tests that are not in the scope of the library
+52649 of 57851 tests pass. The tests that are not in the scope of the library
 use `XMLHttpRequest` or `FileReader`, the guard of the forbidden headers of a
 browser, an HTTP cache, the `FileList` of HTML, the shared memory of
 JavaScript, the conversion of JavaScript of a value to a string, the origin
@@ -1551,12 +1551,11 @@ is relative to the page of the test: the runner gives the URL of the page,
 as a browser gives the base URL of a document.
 
 A test that the runner cannot run needs a feature that the runner does not
-have yet: the conversion to an async sequence of `ReadableStream.from()`,
-a `Worker`, a `WorkerNavigator`, or the interface `WorkerGlobalScope`, the elements and the frames of a document, or the event `load` and `window.stop()` (1 test). A
+have yet: a `Worker`, a `WorkerNavigator`, or the interface `WorkerGlobalScope`, the elements and the frames of a document, or the event `load` and `window.stop()` (1 test). A
 string of Elixir is UTF-8, thus a lone surrogate of JavaScript cannot come to
 the library. The runner answers a call when the library is at rest. Thus the
 library can do a step before the call returns, where JavaScript does it in a
-later microtask (55 stream tests), or in a later task (2 tests of a
+later microtask (4 stream tests), or in a later task (2 tests of a
 transferred stream), and the task of a `PerformanceObserver`
 runs before the call that made the entry returns, where a browser runs it
 after the script (4 tests). A call of `fetch` returns when the server gave
@@ -1590,6 +1589,13 @@ and 2 ms (1 test) can change from run to run. The differences of the library are
   `DataView` (18 tests).
 * `TextEncoderStream` converts a chunk with `String.Chars`, not with the
   rules of JavaScript: `nil` becomes `""`, not `"undefined"`.
+* Each `abort()` of a `WritableStream` gives a new promise. The Streams
+  Standard gives the promise of the pending abort (2 tests).
+* The branches of a `tee()` in the size function of a stream get no chunk
+  (1 test).
+* A `WritableStream` with no write in its queue has the high water mark as
+  its desired size. The Streams Standard keeps the remainder of the
+  floating-point total of the queue (1 test).
 * With TLS, the `ssl` application of Erlang/OTP ends the connection when the
   peer closes it. Thus `allow_half_open: true` of `Web.connect/2` keeps the
   writable side open only for a TCP socket, not for a TLS socket.

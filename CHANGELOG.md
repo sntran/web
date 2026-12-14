@@ -931,8 +931,22 @@ All notable changes to this project are documented in this file.
   the lists of processes for the rest checks of all the runs: the full
   test run takes half the time that it took with the files of the Web
   Cryptography API before these changes.
+- `Web.ReadableStream.from/1` takes a `Web.ReadableStreamAsyncIterator`,
+  as an async iterable of the Streams Standard. Before, it raised
+  `Web.TypeError`.
 
 ### Changed
+- The QuickJS runner of WPT converts the WebIDL type
+  `async_sequence<T>`, the argument of `ReadableStream.from()`. It calls
+  the functions of a test with the `Reflect.apply` that it saves when it
+  loads, and the size functions of the queuing strategies have the form of
+  built-in functions. A raised error is the same JavaScript object as the
+  same error in a promise. A callback with a promise type, and the
+  function `start` of a stream, give their results to the library in a
+  microtask, as WebIDL and the Streams Standard react to "a promise
+  resolved with" the result. A stream dictionary with no `start`,
+  `write`, `close`, `abort`, `flush`, or `cancel` gets a function that
+  returns `undefined`. 1184 of 1226 stream tests pass (89 more).
 
 - **Breaking:** `use Web` imports `report_error/1`, `set_timeout/1,2,3`,
   `set_interval/1,2,3`, `clear_timeout/1`, and `clear_interval/1`, and
@@ -2232,7 +2246,13 @@ All notable changes to this project are documented in this file.
   `verify: :verify_none` in that setting.
 
 ### Fixed
-
+- `Web.ReadableStream.from/1` of a `Web.AsyncIterator` does the steps of
+  ReadableStreamFromIterable: each pull calls `next/1` one time, and a
+  result of `next/1` that is not a map puts the stream in the errored
+  state with `Web.TypeError`. A cancel calls `return/2` with the reason of
+  the cancel and waits for it: the cancel rejects with the reason of a
+  `return/2` that rejects, and with `Web.TypeError` for a result that is
+  not a map. Before, a cancel called `return/2` with `nil`.
 - `Web.Blob.new/2` and `Web.File.new/3`: a detached `Web.ArrayBuffer`, or a
   view of it, gives no bytes, as WebIDL specifies. Before, they raised
   `Web.TypeError`.

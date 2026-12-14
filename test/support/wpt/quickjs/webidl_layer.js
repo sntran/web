@@ -684,16 +684,26 @@
   // The `this` value of an event listener and of an event handler is the
   // current target of the event (`event`): the bridge gives it with the
   // call (`c`).
+  //
+  // A callback function with a promise type as its return type, such as
+  // the `pull` of a source, gives a promise (`promise`). The function
+  // `start` of a stream gives a promise too (`start`): see `invoke`.
   const callbackIds = new Map();
 
-  function callback(fn, thisArg, arity, event = false) {
-    const start = callbackMember === "start";
+  // The functions `start` of the streams, and the number of times that the
+  // Streams Standard takes "a promise resolved with" the result before the
+  // stream starts. The `TransformStream` resolves its promise with the
+  // result, and the start algorithm of each side gives that promise.
+  const startCallbacks = { "UnderlyingSource.start": 1, "UnderlyingSink.start": 1, "Transformer.start": 2 };
+
+  function callback(fn, thisArg, arity, event = false, promise = false) {
+    const start = startCallbacks[callbackMember] || 0;
     const known = callbackIds.get(fn) || [];
     const found = known.find((e) =>
-      e.thisArg === thisArg && e.start === start && e.arity === arity && e.event === event);
+      e.thisArg === thisArg && e.start === start && e.arity === arity && e.event === event && e.promise === promise);
     if (found) return { $f: found.id, n: arity };
-    callbacks.push({ fn, thisArg, start, event });
-    known.push({ thisArg, start, arity, event, id: callbacks.length - 1 });
+    callbacks.push({ fn, thisArg, start, event, promise });
+    known.push({ thisArg, start, arity, event, promise, id: callbacks.length - 1 });
     callbackIds.set(fn, known);
     return { $f: callbacks.length - 1, n: arity };
   }
@@ -722,7 +732,8 @@
   }
 
   // The `this` value of the callbacks of a dictionary, for example the
-  // underlying source of a stream, and the name of the member.
+  // underlying source of a stream, and the name of the dictionary and the
+  // member, such as `UnderlyingSource.start`.
   let callbackThis = undefined;
   let callbackMember = undefined;
 
@@ -874,7 +885,7 @@
     const d = definitions.get(name);
     if (d && d.type === "callback") {
       if (typeof value !== "function") throw new TypeError("The value is not a function: " + name + ".");
-      return callback(value, callbackThis, d.arguments.length, eventCallbacks.has(name));
+      return callback(value, callbackThis, d.arguments.length, eventCallbacks.has(name), resolve(d.idlType).generic === "Promise");
     }
     if (d && d.type === "callback interface") return callbackInterface(d, value);
     if (name === "Function") {
@@ -1043,7 +1054,7 @@
   // A JavaScript function that the library calls, and whose promise gives
   // a value of the lines of the bridge: see `encode` in `invoke`.
   function encodedCallback(fn, arity) {
-    callbacks.push({ fn, thisArg: undefined, start: false, event: false, encode: (value) => value });
+    callbacks.push({ fn, thisArg: undefined, start: 0, event: false, encode: (value) => value });
     return { $f: callbacks.length - 1, n: arity };
   }
 
@@ -1173,7 +1184,7 @@
       } else if (memberValue !== undefined && transferLists.has(key)) {
         result[member.name] = convertTransfer(memberValue);
       } else if (memberValue !== undefined) {
-        callbackMember = member.name;
+        callbackMember = key;
         try {
           result[member.name] = convert(member.idlType, memberValue, member.extAttrs || []);
         } finally {
@@ -1460,20 +1471,38 @@
   // promise of JavaScript would do: the line `jsSettled` is a request.
   // A function of the layer can give the value of the lines (`encode`):
   // see `encodedCallback`.
+  //
+  // WebIDL converts the result of a callback function with a promise type
+  // to a promise, and an exception to a rejected promise. The Standard
+  // reacts to that promise in a later microtask: for example, a stream
+  // calls `pull` again only after the promise of `pull` is fulfilled. Thus
+  // the library gets such a result in the line `jsSettled`, in a
+  // microtask, also when the function returns a value that is not a
+  // promise. The function `start` of a stream returns `any`, but the
+  // Streams Standard reacts to "a promise resolved with" its result: the
+  // stream starts in a microtask too. An exception of `start` is an
+  // exception of the constructor.
   function invoke(message) {
     const entry = callbacks[message.f];
     const encode = entry.encode || encodeAny;
     let result;
+    let threw = false;
     running.push(message.ref);
     try {
       const thisArg = entry.event && "c" in message ? decodeAny(message.c) : entry.thisArg;
       result = apply(entry.fn, thisArg, message.a.map(decodeAny));
+      if (entry.promise) result = resolvedWith(result);
+      for (let i = 0; i < entry.start; i++) result = resolvedWith(result);
     } catch (error) {
-      running.pop();
-      io.send(withBufferChanges({ t: "return", ref: message.ref, throw: readBuffers(encodeAny(error)) }));
-      return;
+      threw = true;
+      result = error;
     }
     running.pop();
+    if (threw && !entry.promise) {
+      io.send(withBufferChanges({ t: "return", ref: message.ref, throw: readBuffers(encodeAny(result)) }));
+      return;
+    }
+    if (threw) result = Promise.reject(result);
     if (result !== null && (typeof result === "object" || typeof result === "function") && typeof result.then === "function") {
       const id = reference(result);
       io.send(withBufferChanges({ t: "return", ref: message.ref, jp: id }));
@@ -1601,6 +1630,33 @@
     "TransformStream.constructor.0": "Transformer",
   };
 
+  // The default steps of a stream also react to "a promise resolved with"
+  // `undefined`: a stream with no function `start` starts in a microtask.
+  // The write, the close, or the abort of a sink with no such function,
+  // and the flush or the cancel of a transformer with no such function,
+  // are complete in a microtask. The library does these steps at once.
+  // Thus the dictionary gets functions that return `undefined`: see
+  // `invoke`.
+  const noValue = () => undefined;
+  const defaultCallbacks = {
+    UnderlyingSource: [["start", 1]],
+    UnderlyingSink: [["start", 1], ["write", 2], ["close", 0], ["abort", 1]],
+    Transformer: [["start", 1], ["flush", 1], ["cancel", 1]],
+  };
+
+  function withDefaults(name, dictionary) {
+    for (const [member, arity] of defaultCallbacks[name]) {
+      if (member in dictionary.$d) continue;
+      callbackMember = name + "." + member;
+      try {
+        dictionary.$d[member] = callback(noValue, undefined, arity, false, member !== "start");
+      } finally {
+        callbackMember = undefined;
+      }
+    }
+    return dictionary;
+  }
+
   function argumentType(name, member, index, a) {
     const dictionary = objectDictionaries[name + "." + member + "." + index];
     return dictionary ? { idlType: dictionary, nullable: false, union: false, generic: "", extAttrs: [] } : a.idlType;
@@ -1655,7 +1711,8 @@
     for (const [place, a, index, serialized] of later) {
       result[place] = serialized
         ? serializeValue(values[index])
-        : convert(argumentType(name, member, index, a), values[index] === undefined ? null : values[index]);
+        : withDefaults(objectDictionaries[name + "." + member + "." + index],
+          convert(argumentType(name, member, index, a), values[index] === undefined ? null : values[index]));
     }
     while (result.length > 0 && result[result.length - 1] && result[result.length - 1].$u === 1) result.pop();
     return result;

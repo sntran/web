@@ -1,8 +1,6 @@
 {
   "harness": "OK",
   "failures": {
-    "cancel should abort a pending read()": "runner: the library does the steps of a later microtask before the call returns",
-    "cancel should be propagated to the original": "runner: the library does the steps of a later microtask before the call returns",
     "race between cancel() and close() should be benign": "runner: the library does the steps of a later task before the call returns",
     "race between cancel() and enqueue() should be benign": "runner: the library does the steps of a later task before the call returns"
   }

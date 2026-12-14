@@ -1,6 +1,0 @@
-{
-  "harness": "OK",
-  "failures": {
-    "terminate() should abort writable immediately after readable.cancel()": "runner: the library does the steps of a later microtask before the call returns"
-  }
-}

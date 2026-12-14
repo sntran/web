@@ -1234,12 +1234,15 @@ defmodule Web.Test.QuickJS.Bridge do
   # or has a message. A process that waits for the return of a JavaScript
   # function (`invoking`) is at rest also with messages: it reads them only
   # after the return. For example, `close()` of an `EventSource` in its own
-  # listener sends a message to the process of the event source.
+  # listener sends a message to the process of the event source. While a
+  # promise of JavaScript is pending, a process that waits with messages is
+  # held (`{:held, reductions}`): see `held_by_javascript?/1`.
   #
   # The lock manager of the node does the work of the locks of a run with
   # `navigator.locks` (`manager`): it is a process of the run for the check.
   defp snapshot(group, invoking) do
     manager = get(:manager)
+    js_promise? = get(:js_promises) != %{}
 
     Enum.reduce_while(processes(), %{}, fn pid, snapshot ->
       case Process.info(pid, @at_rest) do
@@ -1261,6 +1264,15 @@ defmodule Web.Test.QuickJS.Bridge do
         ]
         when is_map_key(invoking, pid) ->
           {:cont, Map.put(snapshot, pid, reductions)}
+
+        [
+          group_leader: ^group,
+          status: :waiting,
+          message_queue_len: _count,
+          reductions: reductions
+        ]
+        when js_promise? ->
+          {:cont, Map.put(snapshot, pid, {:held, reductions})}
 
         [{:group_leader, ^group} | _busy] ->
           {:halt, nil}
@@ -1380,7 +1392,7 @@ defmodule Web.Test.QuickJS.Bridge do
         snapshot = snapshot(get(:group), invoking())
         previous = get(:snapshot)
         put(:snapshot, snapshot)
-        snapshot != nil and snapshot == previous
+        snapshot == previous and held_by_javascript?(snapshot)
       else
         false
       end
@@ -1402,6 +1414,46 @@ defmodule Web.Test.QuickJS.Bridge do
   # event comes before the timers.
   defp send_task(pending) do
     if next_task(), do: Enum.map(pending, &%{&1 | lines: true}), else: pending
+  end
+
+  # A held process is at rest when it waits for a pending promise of
+  # JavaScript: that promise settles only after the answer. For example,
+  # the process of a tee waits for the cancel of its source, and the source
+  # waits for the promise of its function `cancel`. A process waits for the
+  # promise when it monitors the process of the promise, or a process of the
+  # run that waits for it: a process of the library monitors the process
+  # that it waits for. A held process that waits for an other process is
+  # not at rest: that process has work.
+  #
+  # `process_info/2` of `:monitors` is a signal that the process handles,
+  # thus it changes the reductions of the process: the check comes after
+  # the two looks.
+  defp held_by_javascript?(nil), do: false
+
+  defp held_by_javascript?(snapshot) do
+    promises = MapSet.new(Map.values(get(:js_promises)), fn {_resolve, _reject, pid} -> pid end)
+
+    Enum.all?(snapshot, fn
+      {pid, {:held, _reductions}} -> waits_for?([pid], promises, snapshot, MapSet.new([pid]))
+      _at_rest -> true
+    end)
+  end
+
+  defp waits_for?([], _promises, _snapshot, _seen), do: false
+
+  defp waits_for?([pid | rest], promises, snapshot, seen) do
+    monitored =
+      case Process.info(pid, :monitors) do
+        {:monitors, monitors} -> for {:process, other} when is_pid(other) <- monitors, do: other
+        nil -> []
+      end
+
+    if Enum.any?(monitored, &MapSet.member?(promises, &1)) do
+      true
+    else
+      next = Enum.filter(monitored, &(is_map_key(snapshot, &1) and not MapSet.member?(seen, &1)))
+      waits_for?(rest ++ next, promises, snapshot, MapSet.union(seen, MapSet.new(next)))
+    end
   end
 
   # The processes that wait for the return of a JavaScript function. A
@@ -2567,12 +2619,12 @@ defmodule Web.Test.QuickJS.Bridge do
   defp js_promise(id) do
     {promise, resolve, reject} = Web.Promise.with_resolvers()
     Process.group_leader(promise.pid, get(:group))
-    put(:js_promises, Map.put(get(:js_promises), id, {resolve, reject}))
+    put(:js_promises, Map.put(get(:js_promises), id, {resolve, reject, promise.pid}))
     promise
   end
 
   defp js_settled(%{"p" => id} = message) do
-    {{resolve, reject}, promises} = Map.pop(get(:js_promises), id)
+    {{resolve, reject, _pid}, promises} = Map.pop(get(:js_promises), id)
     put(:js_promises, promises)
     sync_buffers(message["bs"])
 

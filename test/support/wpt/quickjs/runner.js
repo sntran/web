@@ -196,6 +196,10 @@ const pagePath = page.slice(pageOrigin.length).split("?")[0];
 const pageQuery = page.slice(pageOrigin.length + pagePath.length);
 // The page has no headers COOP and COEP: it is not cross-origin isolated.
 globalThis.crossOriginIsolated = false;
+// A file with `.https.` in its name is in a secure context, as WPT serves
+// it on HTTPS. In a context that is not secure, the layer has no
+// definition with [SecureContext].
+globalThis.isSecureContext = start.secure;
 globalThis.location = {
   href: page, origin: pageOrigin, protocol: "http:",
   host: pageHost, hostname: pageHost.split(":")[0], port: pageHost.split(":")[1] || "",

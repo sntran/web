@@ -574,6 +574,99 @@ defmodule Web.StreamLifetimeTest do
     end
   end
 
+  describe "a transferred stream" do
+    # The original stream belongs to the test. The new stream belongs to the
+    # process that calls `structured_clone/2`.
+    defp transfer_in_short_process(stream) do
+      in_short_process(fn -> Web.structured_clone(stream, transfer: [stream]) end)
+    end
+
+    test "cancels the original readable stream when its owner stops" do
+      parent = self()
+
+      original =
+        ReadableStream.new(%{cancel: fn reason -> send(parent, {:cancelled, reason}) end})
+
+      stream = transfer_in_short_process(original)
+
+      assert_receive {:cancelled, {:owner_down, :normal}}, 2_000
+      assert_down(stream.controller_pid)
+    end
+
+    test "aborts the original writable stream when its owner stops" do
+      parent = self()
+      original = WritableStream.new(%{abort: fn reason -> send(parent, {:aborted, reason}) end})
+      stream = transfer_in_short_process(original)
+
+      assert_receive {:aborted, {:owner_down, :normal}}, 2_000
+      assert_down(stream.controller_pid)
+    end
+
+    test "that stops sends the abort that waits for a write of the original stream" do
+      parent = self()
+
+      original =
+        WritableStream.new(%{
+          write: fn _chunk, _controller ->
+            send(parent, {:write, self()})
+            receive(do: (:go -> :ok))
+          end,
+          abort: fn reason -> send(parent, {:aborted, reason}) end
+        })
+
+      stream =
+        in_short_process(fn ->
+          stream = Web.structured_clone(original, transfer: [original])
+          writer = WritableStream.get_writer(stream)
+          await(WritableStreamDefaultWriter.write(writer, "slow"))
+          WritableStreamDefaultWriter.abort(writer, "stop")
+          WritableStreamDefaultWriter.release_lock(writer)
+          stream
+        end)
+
+      assert_receive {:write, sink}
+      assert_down(stream.controller_pid)
+      refute_receive {:aborted, _reason}, 2 * @linger
+
+      send(sink, :go)
+      assert_receive {:aborted, "stop"}, 2_000
+    end
+
+    test "that a message port gives to a different process belongs to that process" do
+      %{port1: port1, port2: port2} = MessageChannel.new()
+      parent = self()
+      MessagePort.onmessage(port2, fn event -> send(parent, {:stream, event.data}) end)
+
+      original = ReadableStream.from(["kept"])
+      writable = WritableStream.new()
+      transform = TransformStream.new()
+      message = [original, writable, transform]
+
+      sender =
+        spawn(fn ->
+          %{port1: moved} = Web.structured_clone(%{port1: port1}, transfer: [port1])
+          :ok = MessagePort.post_message(moved, message, message)
+        end)
+
+      assert_down(sender)
+      assert_receive {:stream, [stream, new_writable, new_transform]}, 2_000
+      # The server of the port keeps the streams until the delivery.
+      MessagePort.close(port2)
+      assert_down(port2.address)
+
+      for pid <- [
+            stream.controller_pid,
+            new_writable.controller_pid,
+            new_transform.readable.controller_pid,
+            new_transform.writable.controller_pid
+          ] do
+        refute_down(pid, 4 * @linger)
+      end
+
+      assert Enum.to_list(stream) == ["kept"]
+    end
+  end
+
   describe "a callback of a stream" do
     test "gives its thrown value to the cancel promise, and the stream closes" do
       stream = ReadableStream.new(%{cancel: fn _reason -> raise "no cancel" end})

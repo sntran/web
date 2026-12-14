@@ -429,11 +429,18 @@ defmodule Web.Internal.WebSocket do
   def write(pid, chunk) do
     case chunk do
       text when is_binary(text) -> write(pid, @text, String.replace_invalid(text, "�"))
+      # The conversion of WebIDL refuses a resizable buffer, and a view of
+      # one.
+      %Web.Uint8Array{buffer: %Web.ArrayBuffer{id: {_flag, _max}}} -> resizable()
+      %Web.ArrayBuffer{id: {_flag, _max}} -> resizable()
       %Web.Uint8Array{} -> write(pid, @binary, Web.Uint8Array.to_binary(chunk))
       %Web.ArrayBuffer{} -> write(pid, @binary, Web.ArrayBuffer.data(chunk))
       _other -> Promise.reject(Web.TypeError.exception("The chunk must be a string or bytes."))
     end
   end
+
+  defp resizable,
+    do: Promise.reject(Web.TypeError.exception("The chunk cannot be a resizable ArrayBuffer."))
 
   defp write(pid, opcode, bytes) do
     GenServer.call(pid, {:write, opcode, bytes}, :infinity)

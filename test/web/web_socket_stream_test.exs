@@ -223,6 +223,20 @@ defmodule Web.WebSocketStreamTest do
       assert {:rejected, %Web.TypeError{}} = Web.Promise.wait(Writer.write(writer, 42))
     end
 
+    test "rejects a resizable buffer and a view of one", %{url: url} do
+      buffer = Web.ArrayBuffer.new("ab", max_byte_length: 4)
+
+      # The rejection errors the writable side: each chunk has its own socket.
+      for chunk <- [buffer, Web.Uint8Array.new(buffer)] do
+        {_stream, _conn, info} = open(url)
+        writer = WritableStream.get_writer(info.writable)
+
+        assert {:rejected,
+                %Web.TypeError{message: "The chunk cannot be a resizable ArrayBuffer."}} =
+                 Web.Promise.wait(Writer.write(writer, chunk))
+      end
+    end
+
     test "a close of the writable side closes the socket", %{url: url} do
       {stream, conn, info} = open(url)
       writer = WritableStream.get_writer(info.writable)

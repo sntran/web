@@ -73,14 +73,15 @@ defmodule Web.Test.QuickJS.Bridge do
   #
   # ## Tasks
   #
-  # A port, a channel, and the window fire their events in their own
-  # processes, at the same time as JavaScript runs. In a browser, each event
-  # is a task of the event loop: it runs after the task that runs now. Thus
-  # the bridge holds the call of a listener for such an event, and gives
-  # it to JavaScript when the processes of the run are at rest, one event at
-  # a time. See `hold_task/4`. A timer of the runner does not fire while the
-  # bridge holds such a call: the events of the posts before the timer come
-  # first.
+  # A port and a channel fire their events in their own processes, at the
+  # same time as JavaScript runs. In a browser, each event is a task of the
+  # event loop: it runs after the task that runs now. Thus the bridge holds
+  # the call of a listener for such an event, and gives it to JavaScript
+  # when the processes of the run are at rest, one event at a time. See
+  # `hold_task/4`. A timer of the runner does not fire while the bridge
+  # holds such a call: the events of the posts before the timer come first.
+  # The window gives its events to the event loop of the run, as a socket
+  # does: see "The event loop of the run".
   #
   # ## Names
   #
@@ -647,7 +648,8 @@ defmodule Web.Test.QuickJS.Bridge do
     target = Web.EventTarget.new()
     Process.group_leader(target.pid, get(:group))
     origin = Web.URL.origin(Web.URL.parse(start.page))
-    put(:window, spawn_in_group(fn -> window_loop(target, origin) end))
+    bridge = self()
+    put(:window, spawn_in_group(fn -> window_loop(target, origin, bridge, :queue.new()) end))
     put(:global, target)
     start |> Map.put(:global, nil) |> Map.put(:window, new_handle(target))
   end
@@ -711,12 +713,21 @@ defmodule Web.Test.QuickJS.Bridge do
   defp clear_timer(_clear, _args), do: {:ok, :ok}
 
   # The steps of the task of the window post message steps, after the check
-  # of the target origin. The event is a task of JavaScript: see
-  # `task_event/1`. The record of a `JSData` is always correct, thus the
-  # window fires no event `messageerror`.
-  defp window_loop(target, origin) do
+  # of the target origin. The window queues the task on the event loop of
+  # the run (see "The event loop of the run"), and fires the event when the
+  # bridge runs the task. Thus a listener that the script adds after
+  # `postMessage()` gets the event. Message 1 of the protocol also has the
+  # number of the call (`seq` of `JSData`): the task comes in the sequence
+  # of the posts, with the events of the ports. The record of a `JSData` is
+  # always correct, thus the window fires no event `messageerror`.
+  defp window_loop(target, origin, bridge, queue) do
     receive do
-      {:message, record} ->
+      {:message, record, seq} ->
+        send(bridge, {:web_task, self(), seq})
+        window_loop(target, origin, bridge, :queue.in(record, queue))
+
+      {:web_run_task, ref} ->
+        {{:value, record}, queue} = :queue.out(queue)
         {data, ports} = StructuredData.deserialize_with_ports(record)
 
         event =
@@ -728,7 +739,8 @@ defmodule Web.Test.QuickJS.Bridge do
           )
 
         Dispatch.dispatch(target, event, target.pid, trusted: true)
-        window_loop(target, origin)
+        send(bridge, {:web_task_done, ref, 0})
+        window_loop(target, origin, bridge, queue)
     end
   end
 
@@ -954,6 +966,7 @@ defmodule Web.Test.QuickJS.Bridge do
       {:invoke, pid, ref, function, args} -> js_invoke(pid, ref, function, args)
       {:settled, id, outcome} -> put(:settles, Map.put(get(:settles), id, outcome))
       {:web_task, engine} -> hold_loop_tasks(engine, 1)
+      {:web_task, window, seq} -> hold_window_task(window, seq)
       {:web_task_done, ref, count} -> loop_task_done(ref, count)
       {:DOWN, ref, :process, _pid, _reason} -> loop_task_done(ref, 0)
       _other -> :ok
@@ -1950,7 +1963,8 @@ defmodule Web.Test.QuickJS.Bridge do
     target_origin = target_origin(target_origin, origin)
     window = Process.get(@window)
     record = StructuredData.serialize(message, transfer: transfer, port_holder: window)
-    if target_origin in ["*", origin], do: send(window, {:message, record})
+    seq = if is_struct(message, JSData), do: message.seq, else: :none
+    if target_origin in ["*", origin], do: send(window, {:message, record, seq})
     {:ok, :ok}
   end
 
@@ -2194,12 +2208,12 @@ defmodule Web.Test.QuickJS.Bridge do
     end
   end
 
-  # The flags of an event that a port, a channel, or the window fires: the
-  # identity of the event. In a run, only the window is a `Web.EventTarget`
-  # that gets a trusted `MessageEvent`. The event `error` of the global
-  # object is not a task: it fires before the call returns.
+  # The flags of an event that a port or a channel fires: the identity of
+  # the event. The window gives its events to the event loop of the run.
+  # The event `error` of the global object is not a task: it fires before
+  # the call returns.
   defp task_event([%Web.MessageEvent{is_trusted: true, target: %module{}, flags: flags} | _rest])
-       when module in [Web.MessagePort, Web.BroadcastChannel, Web.EventTarget],
+       when module in [Web.MessagePort, Web.BroadcastChannel],
        do: flags
 
   defp task_event(_args), do: nil
@@ -2284,6 +2298,14 @@ defmodule Web.Test.QuickJS.Bridge do
       put(:next_task, order + 1)
       put(:tasks, [%{engine: engine, key: {:none, :loop, order}} | get(:tasks)])
     end
+  end
+
+  # A task of the window: its key has the number of the call of
+  # `postMessage()`, as the key of an event of a port. See `window_loop/4`.
+  defp hold_window_task(window, seq) do
+    order = get(:next_task)
+    put(:next_task, order + 1)
+    put(:tasks, [%{engine: window, key: {seq, :loop, order}} | get(:tasks)])
   end
 
   defp loop_task?(task), do: Map.has_key?(task, :engine)
@@ -2447,6 +2469,8 @@ defmodule Web.Test.QuickJS.Bridge do
   #   * Each other buffer of the library is a new JavaScript buffer.
   #
   # The keys of the layer are above 0, and the keys of the bridge below 0.
+  # A resizable buffer has its maximum length (`m`), and a view that tracks
+  # the length of its buffer has `tr` and no length.
   # ---------------------------------------------------------------------------
 
   defp init_buffers do
@@ -2470,11 +2494,21 @@ defmodule Web.Test.QuickJS.Bridge do
           forget_buffer(key)
 
         bytes ->
-          put_buffer(key, %{buffer | data: :erlang.list_to_binary(bytes)})
+          put_buffer(key, with_bytes(buffer, bytes))
       end
     end
 
     :ok
+  end
+
+  # The struct with the bytes that JavaScript has. A resizable buffer takes
+  # their length too.
+  defp with_bytes(buffer, bytes) do
+    data = :erlang.list_to_binary(bytes)
+
+    if Web.ArrayBuffer.resizable?(buffer),
+      do: %{Web.ArrayBuffer.resize(buffer, byte_size(data)) | data: data},
+      else: %{buffer | data: data}
   end
 
   defp decode_buffer(%{"k" => key} = entry) do
@@ -2484,7 +2518,7 @@ defmodule Web.Test.QuickJS.Bridge do
           Web.ArrayBuffer.detach(known)
 
         {{:ok, known}, %{"b" => bytes}} ->
-          known = %{known | data: :erlang.list_to_binary(bytes)}
+          known = with_bytes(known, bytes)
           put_buffer(key, known)
           known
 
@@ -2496,11 +2530,20 @@ defmodule Web.Test.QuickJS.Bridge do
       end
 
     offset = Map.get(entry, "o", 0)
-    length = Map.get(entry, "l", Web.ArrayBuffer.byte_length(buffer))
+
+    length =
+      if entry["tr"] == 1,
+        do: :auto,
+        else: Map.get(entry, "l", Web.ArrayBuffer.byte_length(buffer))
+
     %Web.Uint8Array{id: make_ref(), buffer: buffer, byte_offset: offset, byte_length: length}
   end
 
   defp new_buffer(%{"d" => 1}), do: Web.ArrayBuffer.detach(Web.ArrayBuffer.new(0))
+
+  defp new_buffer(%{"b" => bytes, "m" => max}),
+    do: Web.ArrayBuffer.new(:erlang.list_to_binary(bytes), max_byte_length: max)
+
   defp new_buffer(%{"b" => bytes}), do: Web.ArrayBuffer.new(:erlang.list_to_binary(bytes))
 
   defp put_buffer(key, buffer), do: put(:buffers, Map.put(get(:buffers), key, buffer))
@@ -2567,19 +2610,37 @@ defmodule Web.Test.QuickJS.Bridge do
   defp buffer_ids(_value), do: []
 
   defp encode_buffer(%Web.ArrayBuffer{} = buffer, view) do
-    bytes =
-      if Web.ArrayBuffer.detached?(buffer),
-        do: %{"d" => 1},
-        else: %{"b" => :binary.bin_to_list(buffer.data)}
-
     bounds =
       case view do
         nil -> %{"a" => 1}
-        %Web.Uint8Array{} -> %{"o" => view.byte_offset, "l" => view.byte_length}
+        %Web.Uint8Array{} -> view_bounds(view)
       end
 
-    bytes |> Map.merge(bounds) |> Map.merge(watch_buffer(buffer, view))
+    buffer |> buffer_fields() |> Map.merge(bounds) |> Map.merge(watch_buffer(buffer, view))
   end
+
+  # The bytes of a buffer, and the maximum length of a resizable buffer.
+  defp buffer_fields(buffer) do
+    cond do
+      Web.ArrayBuffer.detached?(buffer) ->
+        %{"d" => 1}
+
+      Web.ArrayBuffer.resizable?(buffer) ->
+        %{
+          "b" => :binary.bin_to_list(to_string(buffer)),
+          "m" => Web.ArrayBuffer.max_byte_length(buffer)
+        }
+
+      true ->
+        %{"b" => :binary.bin_to_list(buffer.data)}
+    end
+  end
+
+  defp view_bounds(%Web.Uint8Array{byte_offset: offset, byte_length: :auto}),
+    do: %{"o" => offset, "tr" => 1}
+
+  defp view_bounds(%Web.Uint8Array{byte_offset: offset, byte_length: length}),
+    do: %{"o" => offset, "l" => length}
 
   defp watch_buffer(%Web.ArrayBuffer{id: id} = buffer, view) do
     if MapSet.member?(get(:held), id) and not Web.ArrayBuffer.detached?(buffer) do
@@ -2807,13 +2868,7 @@ defmodule Web.Test.QuickJS.Bridge do
 
       :error ->
         {i, ids} = new_id(ids, {:buffer, Web.ArrayBuffer.identity(buffer)})
-
-        bytes =
-          if Web.ArrayBuffer.detached?(buffer),
-            do: %{"d" => 1},
-            else: %{"b" => :binary.bin_to_list(buffer.data)}
-
-        {Map.merge(%{"t" => "ab", "i" => i}, bytes), ids}
+        {Map.merge(%{"t" => "ab", "i" => i}, buffer_fields(buffer)), ids}
     end
   end
 
@@ -2898,9 +2953,7 @@ defmodule Web.Test.QuickJS.Bridge do
 
   defp node_fields(:view, {type, view}, ids) do
     {buffer, ids} = to_node(view.buffer, ids)
-
-    {%{"t" => "v", "y" => type, "ab" => buffer, "o" => view.byte_offset, "l" => view.byte_length},
-     ids}
+    {Map.merge(%{"t" => "v", "y" => type, "ab" => buffer}, view_bounds(view)), ids}
   end
 
   defp pair_nodes(pairs, ids) do

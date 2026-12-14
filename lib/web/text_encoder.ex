@@ -87,6 +87,13 @@ defmodule Web.TextEncoder do
           {%{read: non_neg_integer(), written: non_neg_integer()}, Uint8Array.t()}
   def encode_into(%__MODULE__{encoding: "utf-8"}, source, %Uint8Array{} = destination)
       when is_binary(source) do
+    # WebIDL refuses a view of a resizable buffer: the argument has no
+    # [AllowResizable].
+    if ArrayBuffer.resizable?(destination.buffer) do
+      raise TypeError,
+            "TextEncoder.encodeInto destination cannot be a view of a resizable ArrayBuffer"
+    end
+
     # Bytes that are not valid UTF-8 become U+FFFD, as in `encode/2`.
     source = String.replace_invalid(source)
     %Uint8Array{buffer: buffer, byte_offset: offset, byte_length: length} = destination

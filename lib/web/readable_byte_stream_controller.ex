@@ -54,6 +54,12 @@ defmodule Web.ReadableByteStreamController do
   end
 
   def enqueue(%__MODULE__{pid: pid}, %Uint8Array{} = chunk) do
+    # WebIDL refuses a view of a resizable buffer: the argument has no
+    # [AllowResizable].
+    if Web.ArrayBuffer.resizable?(chunk.buffer) do
+      raise TypeError, "The chunk of a byte stream cannot be a view of a resizable ArrayBuffer."
+    end
+
     pid |> request({:enqueue_bytes, chunk}) |> result()
   end
 

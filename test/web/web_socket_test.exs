@@ -669,6 +669,22 @@ defmodule Web.WebSocketTest do
       assert_raise Web.TypeError, fn -> WebSocket.send(socket, Process.get(:no_key, 42)) end
     end
 
+    test "raises a TypeError for a resizable buffer and a view of one", %{url: url} do
+      {socket, conn} = open(url)
+      buffer = Web.ArrayBuffer.new("ab", max_byte_length: 4)
+
+      for data <- [buffer, Web.Uint8Array.new(buffer)] do
+        assert_raise Web.TypeError,
+                     "The data cannot be a resizable ArrayBuffer, or a view of one.",
+                     fn ->
+                       WebSocket.send(socket, data)
+                     end
+      end
+
+      :ok = WebSocket.send(socket, Web.ArrayBuffer.transfer_to_fixed_length(buffer))
+      assert_receive {:client_frame, ^conn, %{opcode: 0x2, payload: "ab"}}
+    end
+
     test "counts the bytes until they left the process", %{url: url} do
       {socket, conn} = open(url)
       :ok = WebSocket.send(socket, "héllo")

@@ -31,6 +31,14 @@ defmodule Web.TransformStream do
   then the function `cancel` runs. Only one of `flush` and `cancel` runs,
   also when a close, an abort, and a cancel come at the same time.
 
+  ## Transfer
+
+  A transform stream moves with `Web.structured_clone/2` and
+  `Web.MessagePort.post_message/3`: its two sides move as a readable stream
+  and a writable stream do (see "Transfer" in `Web.ReadableStream` and in
+  `Web.WritableStream`). A side that is locked stops the transfer, and a
+  transfer list cannot have a transform stream and one of its sides.
+
   ## Usage
 
       iex> ts = Web.TransformStream.new(%{

@@ -540,6 +540,18 @@ defmodule Web.TextEncodingTest do
       assert to_string(changed) == <<"a\uFFFDb", 0>>
     end
 
+    test "raises TypeError for a view of a resizable buffer: WebIDL has no [AllowResizable]" do
+      buffer = ArrayBuffer.new(4, max_byte_length: 8)
+
+      for destination <- [Uint8Array.new(buffer), Uint8Array.new(buffer, 0, 4)] do
+        assert_raise Web.TypeError, ~r/cannot be a view of a resizable ArrayBuffer/, fn ->
+          TextEncoder.encode_into(TextEncoder.new(), "a", destination)
+        end
+      end
+
+      assert to_string(buffer) == <<0, 0, 0, 0>>
+    end
+
     test "writes no byte into a detached destination" do
       buffer = ArrayBuffer.new("abc")
       destination = Uint8Array.new(buffer)

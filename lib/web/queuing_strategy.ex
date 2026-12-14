@@ -8,8 +8,8 @@ defmodule Web.ByteLengthQueuingStrategy do
     * `high_water_mark` - the attribute `highWaterMark`.
     * `size` - the attribute `size`: a function that gives the byte length
       of a chunk, as the attribute `byteLength`. It is the size of a binary,
-      or the field `:byte_length` of a map, for example of a
-      `Web.Uint8Array`. A `Web.ArrayBuffer` gives its length. A chunk with
+      or the field `:byte_length` of a map. A `Web.ArrayBuffer` and a
+      `Web.Uint8Array` give their current length. A chunk with
       no byte length gives `nil`, as `undefined` in the Standard. The
       function raises `Web.TypeError` for `nil`. Each strategy has the same
       function, as in the Standard.
@@ -63,6 +63,7 @@ defmodule Web.ByteLengthQueuingStrategy do
   # The function of the attribute `size`: see the field `size`.
   def __size__(chunk) when is_binary(chunk), do: byte_size(chunk)
   def __size__(%Web.ArrayBuffer{} = buffer), do: Web.ArrayBuffer.byte_length(buffer)
+  def __size__(%Web.Uint8Array{} = view), do: Web.Uint8Array.byte_length(view)
   def __size__(%{byte_length: byte_length}), do: byte_length
 
   def __size__(nil) do

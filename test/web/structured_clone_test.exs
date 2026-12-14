@@ -473,6 +473,76 @@ defmodule Web.StructuredCloneTest do
     end
   end
 
+  describe "a resizable ArrayBuffer" do
+    test "clones as a resizable buffer with the same maximum length, with its views" do
+      buffer = ArrayBuffer.new("abcd", max_byte_length: 8)
+      tracking = Uint8Array.new(buffer, 1)
+      fixed = Uint8Array.new(buffer, 0, 2)
+
+      clone =
+        Web.structured_clone(%{"buffer" => buffer, "tracking" => tracking, "fixed" => fixed})
+
+      assert ArrayBuffer.resizable?(clone["buffer"])
+      assert ArrayBuffer.max_byte_length(clone["buffer"]) == 8
+      assert to_string(clone["buffer"]) == "abcd"
+      assert clone["tracking"].byte_length == :auto
+      assert clone["tracking"].buffer.id == clone["buffer"].id
+      refute clone["buffer"].id == buffer.id
+
+      _grown = ArrayBuffer.resize(clone["buffer"], 6)
+      assert to_string(clone["tracking"]) == <<"bcd", 0, 0>>
+      assert to_string(clone["fixed"]) == "ab"
+      assert ArrayBuffer.byte_length(buffer) == 4
+    end
+
+    test "transfers as a resizable buffer with its length now" do
+      buffer = ArrayBuffer.new("abcd", max_byte_length: 8)
+      _grown = ArrayBuffer.resize(buffer, 6)
+
+      clone = Web.structured_clone(buffer, transfer: [buffer])
+
+      assert ArrayBuffer.detached?(buffer)
+      assert ArrayBuffer.resizable?(clone)
+      assert ArrayBuffer.max_byte_length(clone) == 8
+      assert to_string(clone) == <<"abcd", 0, 0>>
+    end
+
+    test "goes through a message port as a resizable buffer" do
+      %{port1: port1, port2: port2} = MessageChannel.new()
+      test = self()
+      MessagePort.onmessage(port2, fn event -> send(test, {:port2, event.data}) end)
+
+      buffer = ArrayBuffer.new("ab", max_byte_length: 4)
+      :ok = MessagePort.post_message(port1, [buffer, Uint8Array.new(buffer)])
+
+      assert_receive {:port2, [clone, view]}
+      assert {ArrayBuffer.resizable?(clone), ArrayBuffer.max_byte_length(clone)} == {true, 4}
+      assert view.byte_length == :auto
+
+      MessagePort.close(port1)
+      MessagePort.close(port2)
+    end
+
+    test "a view out of the bounds of its buffer cannot be cloned or transferred" do
+      buffer = ArrayBuffer.new("abcd", max_byte_length: 8)
+      view = Uint8Array.new(buffer, 2, 2)
+      _shrunk = ArrayBuffer.resize(buffer, 3)
+
+      assert data_clone_error(fn -> Web.structured_clone(view) end) ==
+               "A Uint8Array out of the bounds of its ArrayBuffer cannot be cloned."
+
+      # The check comes before the transfer: the buffer stays attached.
+      data_clone_error(fn -> Web.structured_clone([view], transfer: [buffer]) end)
+      refute ArrayBuffer.detached?(buffer)
+
+      # A view of a detached buffer gives the error of the detached buffer.
+      _moved = ArrayBuffer.transfer(buffer)
+
+      assert data_clone_error(fn -> Web.structured_clone(view) end) ==
+               "A detached ArrayBuffer cannot be cloned."
+    end
+  end
+
   describe "options" do
     test "use Web imports structured_clone/1 and structured_clone/2" do
       assert UsingWeb.clone(%{"ok" => true}) == %{"ok" => true}
@@ -680,16 +750,20 @@ defmodule Web.StructuredCloneTest do
     end)
   end
 
+  # A buffer with a fixed length, or a resizable buffer.
   defp array_buffer_gen do
-    StreamData.map(StreamData.binary(max_length: 16), &ArrayBuffer.new/1)
+    StreamData.one_of([
+      StreamData.map(StreamData.binary(max_length: 16), &ArrayBuffer.new/1),
+      StreamData.map(
+        {StreamData.binary(max_length: 16), StreamData.integer(0..8)},
+        fn {data, extra} -> ArrayBuffer.new(data, max_byte_length: byte_size(data) + extra) end
+      )
+    ])
   end
 
   defp uint8_array_gen do
-    StreamData.bind(StreamData.binary(max_length: 16), fn data ->
-      buffer = ArrayBuffer.new(data)
-      max_length = byte_size(data)
-
-      uint8_array_for_buffer(buffer, max_length)
+    StreamData.bind(array_buffer_gen(), fn buffer ->
+      uint8_array_for_buffer(buffer, ArrayBuffer.byte_length(buffer))
     end)
   end
 
@@ -720,9 +794,13 @@ defmodule Web.StructuredCloneTest do
     )
   end
 
+  # A view with a length, or with no length: a view of a resizable buffer
+  # with no length tracks the length of the buffer.
   defp uint8_array_for_buffer(buffer, max_length) do
     StreamData.bind(StreamData.integer(0..max_length), fn offset ->
-      StreamData.map(StreamData.integer(0..(max_length - offset)), fn length ->
+      length = StreamData.integer(0..(max_length - offset))
+
+      StreamData.map(StreamData.one_of([length, StreamData.constant(nil)]), fn length ->
         Uint8Array.new(buffer, offset, length)
       end)
     end)
@@ -787,7 +865,8 @@ defmodule Web.StructuredCloneTest do
   end
 
   defp canonicalize(%ArrayBuffer{} = value) do
-    {:array_buffer, to_string(value), ArrayBuffer.byte_length(value)}
+    {:array_buffer, to_string(value), ArrayBuffer.byte_length(value),
+     ArrayBuffer.resizable?(value), ArrayBuffer.max_byte_length(value)}
   end
 
   defp canonicalize(%Uint8Array{} = value) do

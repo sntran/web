@@ -416,6 +416,13 @@ defmodule Web.WebSocket do
   defp message!(data) when is_binary(data),
     do: {Frame.opcode(:text), String.replace_invalid(data, "�")}
 
+  # WebIDL refuses a resizable buffer, and a view of one: the argument has
+  # no [AllowResizable].
+  defp message!(%Web.Uint8Array{buffer: %Web.ArrayBuffer{id: {_flag, _max}}}),
+    do: resizable!()
+
+  defp message!(%Web.ArrayBuffer{id: {_flag, _max}}), do: resizable!()
+
   defp message!(%Web.Uint8Array{} = data),
     do: {Frame.opcode(:binary), Web.Uint8Array.to_binary(data)}
 
@@ -429,6 +436,10 @@ defmodule Web.WebSocket do
     raise Web.TypeError,
           "The data must be a string, a Uint8Array, an ArrayBuffer, or a Blob, got: " <>
             inspect(data)
+  end
+
+  defp resizable! do
+    raise Web.TypeError, "The data cannot be a resizable ArrayBuffer, or a view of one."
   end
 
   @doc """

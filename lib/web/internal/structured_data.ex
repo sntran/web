@@ -222,7 +222,14 @@ defmodule Web.Internal.StructuredData do
     true
   end
 
-  defp scan(%Uint8Array{buffer: buffer}, special?, env), do: scan(buffer, special?, env)
+  # The steps throw for a view out of the bounds of its resizable buffer.
+  defp scan(%Uint8Array{buffer: buffer} = view, special?, env) do
+    if not ArrayBuffer.detached?(buffer) and Uint8Array.__out_of_bounds__(view) do
+      data_clone_error!("A Uint8Array out of the bounds of its ArrayBuffer cannot be cloned.")
+    end
+
+    scan(buffer, special?, env)
+  end
 
   defp scan(%Blob{parts: parts}, special?, env) do
     _special? = scan(parts, special?, %{env | inside: Blob})
@@ -345,9 +352,16 @@ defmodule Web.Internal.StructuredData do
     {List.to_tuple(items), ctx}
   end
 
+  # A resizable buffer keeps its maximum length: the type
+  # "ResizableArrayBuffer" of the HTML Standard.
   defp build(%ArrayBuffer{} = buffer, ctx) do
     node(ArrayBuffer, ArrayBuffer.identity(buffer), ctx, fn key, ctx ->
-      {%Node{type: :array_buffer, key: key, data: buffer.data}, ctx}
+      data =
+        if ArrayBuffer.resizable?(buffer),
+          do: {ArrayBuffer.data(buffer), ArrayBuffer.max_byte_length(buffer)},
+          else: buffer.data
+
+      {%Node{type: :array_buffer, key: key, data: data}, ctx}
     end)
   end
 
@@ -471,11 +485,16 @@ defmodule Web.Internal.StructuredData do
     {:maps.from_list(pairs), memo}
   end
 
+  defp make(%Node{type: :array_buffer, data: {data, max}}, memo),
+    do: {ArrayBuffer.new(data, max_byte_length: max), memo}
+
   defp make(%Node{type: :array_buffer, data: data}, memo), do: {ArrayBuffer.new(data), memo}
 
+  # A view that tracks the length of its buffer (`:auto`) tracks the length
+  # of the new buffer.
   defp make(%Node{type: :uint8_array, data: {buffer, offset, length}}, memo) do
     {buffer, memo} = revive(buffer, memo)
-    {Uint8Array.new(buffer, offset, length), memo}
+    {Uint8Array.new(buffer, offset, if(length == :auto, do: nil, else: length)), memo}
   end
 
   defp make(%Node{type: :blob, data: {parts, type}}, memo) do

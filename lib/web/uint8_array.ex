@@ -25,6 +25,31 @@ defmodule Web.Uint8Array do
   Each consumer of bytes of this library accepts a binary, a
   `Web.Uint8Array`, or a `Web.ArrayBuffer`.
 
+  ## Views of a resizable buffer
+
+  A view of a resizable `Web.ArrayBuffer` with no length tracks the length
+  of its buffer, as in ECMAScript 2024: its field `:byte_length` is `:auto`.
+  A view with a length goes out of bounds when the buffer becomes shorter
+  than the end of the view. Use `byte_length/1`, `byte_offset/1`, and
+  `length/1`: a view that is out of bounds, or of a detached buffer, has
+  the length 0 and the offset 0. `to_string/1` raises `Web.TypeError` for
+  such a view.
+
+      iex> buffer = Web.ArrayBuffer.new("abcd", max_byte_length: 8)
+      iex> tracking = Web.Uint8Array.new(buffer, 1)
+      iex> fixed = Web.Uint8Array.new(buffer, 1, 3)
+      iex> _shorter = Web.ArrayBuffer.resize(buffer, 2)
+      iex> {to_string(tracking), Web.Uint8Array.length(fixed)}
+      {"b", 0}
+
+  The consumers of the Web standards that WebIDL gives no
+  `[AllowResizable]` refuse a view of a resizable buffer with
+  `Web.TypeError`: `Web.ReadableByteStreamController.enqueue/2`, a read of
+  `Web.ReadableStreamBYOBReader`,
+  `Web.ReadableStreamBYOBRequest.respond_with_new_view/2`,
+  `Web.TextEncoder.encode_into/3`, `Web.WebSocket.send/2`, and a write of
+  `Web.WebSocketStream`.
+
   ## Examples
 
       iex> buffer = Web.ArrayBuffer.new("hello")
@@ -83,21 +108,82 @@ defmodule Web.Uint8Array do
           id: reference() | nil,
           buffer: ArrayBuffer.t(),
           byte_offset: non_neg_integer(),
-          byte_length: non_neg_integer()
+          byte_length: non_neg_integer() | :auto
         }
 
   @doc """
   Creates a new Uint8Array view over the given ArrayBuffer.
+
+  With no length, a view of a resizable buffer tracks the length of the
+  buffer: see "Views of a resizable buffer" above.
   """
   @spec new(ArrayBuffer.t(), non_neg_integer(), non_neg_integer() | nil) :: t()
   def new(%ArrayBuffer{} = buffer, offset \\ 0, length \\ nil) do
     ensure_attached!(buffer)
     max_length = ArrayBuffer.byte_length(buffer)
     validate_offset!(offset, max_length)
-    byte_length = resolve_length(offset, length, max_length)
+
+    byte_length =
+      if is_nil(length) and ArrayBuffer.resizable?(buffer),
+        do: :auto,
+        else: resolve_length(offset, length, max_length)
 
     build_view(buffer, offset, byte_length)
   end
+
+  @doc """
+  Returns the length of the view in bytes, as the getter `byteLength`.
+
+  A view that tracks the length of its buffer has the length of the buffer
+  after its offset. A view that is out of bounds, or of a detached buffer,
+  has the length 0.
+  """
+  @spec byte_length(t()) :: non_neg_integer()
+  def byte_length(%__MODULE__{} = view) do
+    case bounds(view) do
+      {_offset, length} -> length
+      :out_of_bounds -> 0
+    end
+  end
+
+  @doc """
+  Returns the offset of the view in its buffer, as the getter
+  `byteOffset`. A view that is out of bounds, or of a detached buffer, has
+  the offset 0.
+  """
+  @spec byte_offset(t()) :: non_neg_integer()
+  def byte_offset(%__MODULE__{} = view) do
+    case bounds(view) do
+      {offset, _length} -> offset
+      :out_of_bounds -> 0
+    end
+  end
+
+  @doc """
+  Returns the count of elements of the view, as the getter `length`. An
+  element of a `Uint8Array` is one byte: see `bytes_per_element/0`.
+  """
+  @spec length(t()) :: non_neg_integer()
+  def length(%__MODULE__{} = view), do: byte_length(view)
+
+  # The offset and the length of the view now, or `:out_of_bounds`, as
+  # IsTypedArrayOutOfBounds and TypedArrayLength of ECMAScript. A detached
+  # buffer has the length 0: a view of it is out of bounds, or has the
+  # offset 0 and the length 0, as the getters give for a view out of bounds.
+  defp bounds(%__MODULE__{buffer: buffer, byte_offset: offset, byte_length: length}) do
+    size = ArrayBuffer.byte_length(buffer)
+
+    cond do
+      length == :auto and offset <= size -> {offset, size - offset}
+      is_integer(length) and offset + length <= size -> {offset, length}
+      true -> :out_of_bounds
+    end
+  end
+
+  @doc false
+  # True when the view is out of the bounds of its buffer.
+  @spec __out_of_bounds__(t()) :: boolean()
+  def __out_of_bounds__(%__MODULE__{} = view), do: bounds(view) == :out_of_bounds
 
   @doc """
   The constant `Uint8Array.BYTES_PER_ELEMENT` of ECMAScript (1): the size
@@ -381,9 +467,17 @@ defmodule Web.Uint8Array do
   end
 
   # The count of bytes that a decoder can write into the view.
-  defp writable_length!(%__MODULE__{buffer: buffer, byte_length: length}) do
+  defp writable_length!(%__MODULE__{buffer: buffer} = view) do
     ensure_attached!(buffer)
-    length
+
+    case bounds(view) do
+      {_offset, length} -> length
+      :out_of_bounds -> out_of_bounds!()
+    end
+  end
+
+  defp out_of_bounds! do
+    raise TypeError, "The Uint8Array is out of the bounds of its ArrayBuffer"
   end
 
   defp write(view, read, <<>>), do: {%{read: read, written: 0}, view}
@@ -410,6 +504,22 @@ defmodule Web.Uint8Array do
   # The bytes of the view. A caller of the library uses `to_string/1`: see
   # the implementation of `String.Chars`.
   @spec to_binary(t()) :: binary()
+  def to_binary(%__MODULE__{buffer: %ArrayBuffer{id: {_flag, _max}} = buffer} = view) do
+    data = ArrayBuffer.data(buffer)
+
+    case view do
+      %{byte_offset: offset, byte_length: :auto} when offset <= byte_size(data) ->
+        binary_part(data, offset, byte_size(data) - offset)
+
+      %{byte_offset: offset, byte_length: len}
+      when is_integer(len) and offset + len <= byte_size(data) ->
+        binary_part(data, offset, len)
+
+      _out_of_bounds ->
+        out_of_bounds!()
+    end
+  end
+
   def to_binary(%__MODULE__{buffer: buffer, byte_offset: offset, byte_length: len}) do
     data = ArrayBuffer.data(buffer)
     binary_part(data, offset, len)
@@ -430,9 +540,11 @@ defimpl Inspect, for: Web.Uint8Array do
   # bytes.
   def inspect(%Web.Uint8Array{buffer: buffer} = view, opts) do
     bytes =
-      if Web.ArrayBuffer.detached?(buffer),
-        do: "detached",
-        else: to_doc(Web.Uint8Array.to_binary(view), opts)
+      cond do
+        Web.ArrayBuffer.detached?(buffer) -> "detached"
+        Web.Uint8Array.__out_of_bounds__(view) -> "out of bounds"
+        true -> to_doc(Web.Uint8Array.to_binary(view), opts)
+      end
 
     concat(["#Web.Uint8Array<", bytes, ">"])
   end

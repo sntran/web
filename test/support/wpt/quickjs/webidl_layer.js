@@ -12,6 +12,20 @@
 (function () {
   "use strict";
 
+  // The layer calls a function of a test with the `Reflect.apply` of the
+  // time when it loads: a test can change `apply` and `call` of its
+  // function, and `Function.prototype`.
+  const apply = Reflect.apply;
+
+  // The steps "react to" a promise: a test can change `then` of
+  // `Promise.prototype`.
+  const promiseThen = Promise.prototype.then;
+  const react = (promise, onFulfilled, onRejected) => apply(promiseThen, promise, [onFulfilled, onRejected]);
+
+  // "A promise resolved with" a value of WebIDL: a new promise, also for a
+  // promise. A promise takes two more microtasks.
+  const resolvedWith = (value) => new Promise((resolve) => resolve(value));
+
   // The handle and the interface of each object of the library. A WeakMap
   // makes no operation on the object, thus a Proxy sees no extra trap.
   const platform = new WeakMap();
@@ -527,7 +541,7 @@
     const method = iteratorMethod(value);
     if (method === undefined) throw new TypeError("The value is not iterable.");
     const items = [];
-    for (const item of { [Symbol.iterator]: () => method.call(value) }) {
+    for (const item of { [Symbol.iterator]: () => apply(method, value, []) }) {
       if (!isObject(item)) throw new TypeError("The value is not an object.");
       items.push(isBuffer(arrayBufferLength, item) ? { $tb: { $lazy: item } } : encodeAny(item));
     }
@@ -670,16 +684,26 @@
   // The `this` value of an event listener and of an event handler is the
   // current target of the event (`event`): the bridge gives it with the
   // call (`c`).
+  //
+  // A callback function with a promise type as its return type, such as
+  // the `pull` of a source, gives a promise (`promise`). The function
+  // `start` of a stream gives a promise too (`start`): see `invoke`.
   const callbackIds = new Map();
 
-  function callback(fn, thisArg, arity, event = false) {
-    const start = callbackMember === "start";
+  // The functions `start` of the streams, and the number of times that the
+  // Streams Standard takes "a promise resolved with" the result before the
+  // stream starts. The `TransformStream` resolves its promise with the
+  // result, and the start algorithm of each side gives that promise.
+  const startCallbacks = { "UnderlyingSource.start": 1, "UnderlyingSink.start": 1, "Transformer.start": 2 };
+
+  function callback(fn, thisArg, arity, event = false, promise = false) {
+    const start = startCallbacks[callbackMember] || 0;
     const known = callbackIds.get(fn) || [];
     const found = known.find((e) =>
-      e.thisArg === thisArg && e.start === start && e.arity === arity && e.event === event);
+      e.thisArg === thisArg && e.start === start && e.arity === arity && e.event === event && e.promise === promise);
     if (found) return { $f: found.id, n: arity };
-    callbacks.push({ fn, thisArg, start, event });
-    known.push({ thisArg, start, arity, event, id: callbacks.length - 1 });
+    callbacks.push({ fn, thisArg, start, event, promise });
+    known.push({ thisArg, start, arity, event, promise, id: callbacks.length - 1 });
     callbackIds.set(fn, known);
     return { $f: callbacks.length - 1, n: arity };
   }
@@ -701,14 +725,15 @@
       userObjects.set(value, function (...args) {
         const method = value[operation.name];
         if (typeof method !== "function") throw new TypeError("The object has no function " + operation.name + ".");
-        return method.apply(value, args);
+        return apply(method, value, args);
       });
     }
     return callback(userObjects.get(value), undefined, arity);
   }
 
   // The `this` value of the callbacks of a dictionary, for example the
-  // underlying source of a stream, and the name of the member.
+  // underlying source of a stream, and the name of the dictionary and the
+  // member, such as `UnderlyingSource.start`.
   let callbackThis = undefined;
   let callbackMember = undefined;
 
@@ -820,6 +845,7 @@
     if (t.union) return convertUnion(t, value, attributes);
     if (t.generic === "sequence" || t.generic === "FrozenArray") return convertSequence(t.idlType[0], value);
     if (t.generic === "record") return convertRecord(t.idlType[0], t.idlType[1], value);
+    if (t.generic === "async_sequence") return convertAsyncSequence(t.idlType[0], value);
     if (t.generic) throw new TypeError("The type " + t.generic + " is not in the layer yet.");
     return convertNamed(t.idlType, value, attributes);
   }
@@ -859,7 +885,7 @@
     const d = definitions.get(name);
     if (d && d.type === "callback") {
       if (typeof value !== "function") throw new TypeError("The value is not a function: " + name + ".");
-      return callback(value, callbackThis, d.arguments.length, eventCallbacks.has(name));
+      return callback(value, callbackThis, d.arguments.length, eventCallbacks.has(name), resolve(d.idlType).generic === "Promise");
     }
     if (d && d.type === "callback interface") return callbackInterface(d, value);
     if (name === "Function") {
@@ -936,9 +962,151 @@
     const method = iteratorMethod(value);
     if (method === undefined) throw new TypeError("The value is not iterable.");
     const items = [];
-    for (const item of { [Symbol.iterator]: () => method.call(value) }) items.push(convert(elementType, item));
+    for (const item of { [Symbol.iterator]: () => apply(method, value, []) }) items.push(convert(elementType, item));
     const inner = resolve(elementType);
     return inner.generic === "sequence" ? { $p: items } : items;
+  }
+
+  // ---------------------------------------------------------------------
+  // Async sequences: see "Async iterators of JavaScript" in the bridge
+  // ---------------------------------------------------------------------
+
+  // GetMethod of ECMAScript.
+  function getMethod(value, key) {
+    const method = value[key];
+    if (method === undefined || method === null) return undefined;
+    if (typeof method !== "function") throw new TypeError("The property " + String(key) + " is not a function.");
+    return method;
+  }
+
+  // GetIteratorFromMethod of ECMAScript: the Iterator Record.
+  function iteratorFromMethod(object, method) {
+    const iterator = apply(method, object, []);
+    if (!isObject(iterator)) throw new TypeError("The iterator is not an object.");
+    return { iterator, next: iterator.next };
+  }
+
+  // IteratorNext of ECMAScript.
+  function iteratorNext(record) {
+    const result = apply(record.next, record.iterator, []);
+    if (!isObject(result)) throw new TypeError("The result of next() is not an object.");
+    return result;
+  }
+
+  // IteratorClose of ECMAScript with a throw completion: the error of
+  // return() is lost, and the caller throws its own error.
+  function closeAfterError(record) {
+    try {
+      const method = getMethod(record.iterator, "return");
+      if (method !== undefined) apply(method, record.iterator, []);
+    } catch (_error) {
+      // The completion of the caller is a throw completion.
+    }
+  }
+
+  // CreateAsyncFromSyncIterator of ECMAScript: the methods of
+  // %AsyncFromSyncIteratorPrototype% for the Iterator Record of a sync
+  // iterator. The object is not visible to a test.
+  function asyncFromSyncIterator(record) {
+    // AsyncFromSyncIteratorContinuation.
+    const continuation = (result, closeOnRejection) => {
+      let done, valueWrapper;
+      try {
+        done = Boolean(result.done);
+        const value = result.value;
+        try {
+          valueWrapper = Promise.resolve(value);
+        } catch (error) {
+          if (!done && closeOnRejection) closeAfterError(record);
+          throw error;
+        }
+      } catch (error) {
+        return Promise.reject(error);
+      }
+      const onRejected = done || !closeOnRejection ? undefined : (error) => {
+        closeAfterError(record);
+        throw error;
+      };
+      return react(valueWrapper, (value) => ({ value, done }), onRejected);
+    };
+    const iterator = {
+      next() {
+        let result;
+        try { result = iteratorNext(record); } catch (error) { return Promise.reject(error); }
+        return continuation(result, true);
+      },
+      return(value) {
+        let result;
+        try {
+          const method = getMethod(record.iterator, "return");
+          if (method === undefined) return Promise.resolve({ value, done: true });
+          result = apply(method, record.iterator, [value]);
+        } catch (error) {
+          return Promise.reject(error);
+        }
+        if (!isObject(result)) return Promise.reject(new TypeError("The result of return() is not an object."));
+        return continuation(result, false);
+      },
+    };
+    return { iterator, next: iterator.next };
+  }
+
+  // A JavaScript function that the library calls, and whose promise gives
+  // a value of the lines of the bridge: see `encode` in `invoke`.
+  function encodedCallback(fn, arity) {
+    callbacks.push({ fn, thisArg: undefined, start: 0, event: false, encode: (value) => value });
+    return { $f: callbacks.length - 1, n: arity };
+  }
+
+  // The conversion of WebIDL to `async_sequence<T>`, and then the steps
+  // "open": the library takes an async iterator of its own, not an
+  // iterable. `ReadableStream.from()`, the only operation with this type,
+  // opens the sequence at its first step: thus the sequence of the steps
+  // is the same.
+  //
+  // The library gets a `Web.AsyncIterator` whose `next` and `return` call
+  // two functions of the layer (`$as`):
+  //
+  //   * `next` does IteratorNext, and gives the iterator result as a map
+  //     with `value` and `done`. It reads `done`, and `value` only when
+  //     `done` is false, as IteratorComplete and IteratorValue do. A result
+  //     that is not an object goes with no change: the library refuses it.
+  //   * `return` calls the method `return` with the reason. A missing
+  //     method gives `{ value: reason, done: true }`, as for an iterator of
+  //     the library. The result goes as a value: the library checks that it
+  //     is an object.
+  function convertAsyncSequence(elementType, value) {
+    if (!isObject(value)) throw new TypeError("The value is not an async sequence: it is not an object.");
+    let method = getMethod(value, Symbol.asyncIterator);
+    let sync = false;
+    if (method === undefined) {
+      method = getMethod(value, Symbol.iterator);
+      if (method === undefined) throw new TypeError("The value is not an async sequence: it has no @@asyncIterator and no @@iterator.");
+      sync = true;
+    }
+    let record = iteratorFromMethod(value, method);
+    if (sync) record = asyncFromSyncIterator(record);
+    const next = () => {
+      let result;
+      try { result = iteratorNext(record); } catch (error) { return Promise.reject(error); }
+      return react(resolvedWith(result), (iterResult) => {
+        if (!isObject(iterResult)) return encodeAny(iterResult);
+        if (iterResult.done) return { $d: { value: { $u: 1 }, done: true } };
+        return { $d: { value: convert(elementType, iterResult.value), done: false } };
+      });
+    };
+    const close = (reason) => {
+      let result;
+      try {
+        const method = getMethod(record.iterator, "return");
+        if (method === undefined) return Promise.resolve({ $d: { value: encodeAny(reason), done: true } });
+        result = apply(method, record.iterator, [reason]);
+      } catch (error) {
+        return Promise.reject(error);
+      }
+      return react(resolvedWith(result), encodeAny);
+    };
+    return { $as: { n: encodedCallback(next, 0), r: encodedCallback(close, 1) } };
   }
 
   // A record keeps the sequence of its keys: the bridge gives a list of
@@ -1016,7 +1184,7 @@
       } else if (memberValue !== undefined && transferLists.has(key)) {
         result[member.name] = convertTransfer(memberValue);
       } else if (memberValue !== undefined) {
-        callbackMember = member.name;
+        callbackMember = key;
         try {
           result[member.name] = convert(member.idlType, memberValue, member.extAttrs || []);
         } finally {
@@ -1301,25 +1469,49 @@
   // A promise that the function returns settles a promise of the library.
   // The library reacts before the next reaction of JavaScript, as a
   // promise of JavaScript would do: the line `jsSettled` is a request.
+  // A function of the layer can give the value of the lines (`encode`):
+  // see `encodedCallback`.
+  //
+  // WebIDL converts the result of a callback function with a promise type
+  // to a promise, and an exception to a rejected promise. The Standard
+  // reacts to that promise in a later microtask: for example, a stream
+  // calls `pull` again only after the promise of `pull` is fulfilled. Thus
+  // the library gets such a result in the line `jsSettled`, in a
+  // microtask, also when the function returns a value that is not a
+  // promise. The function `start` of a stream returns `any`, but the
+  // Streams Standard reacts to "a promise resolved with" its result: the
+  // stream starts in a microtask too. An exception of `start` is an
+  // exception of the constructor.
   function invoke(message) {
     const entry = callbacks[message.f];
+    const encode = entry.encode || encodeAny;
     let result;
+    let threw = false;
     running.push(message.ref);
     try {
       const thisArg = entry.event && "c" in message ? decodeAny(message.c) : entry.thisArg;
-      result = entry.fn.apply(thisArg, message.a.map(decodeAny));
+      result = apply(entry.fn, thisArg, message.a.map(decodeAny));
+      if (entry.promise) result = resolvedWith(result);
+      for (let i = 0; i < entry.start; i++) result = resolvedWith(result);
     } catch (error) {
-      running.pop();
-      io.send(withBufferChanges({ t: "return", ref: message.ref, throw: readBuffers(encodeAny(error)) }));
-      return;
+      threw = true;
+      result = error;
     }
     running.pop();
+    if (threw && !entry.promise) {
+      io.send(withBufferChanges({ t: "return", ref: message.ref, throw: readBuffers(encodeAny(result)) }));
+      return;
+    }
+    if (threw) result = Promise.reject(result);
     if (result !== null && (typeof result === "object" || typeof result === "function") && typeof result.then === "function") {
       const id = reference(result);
       io.send(withBufferChanges({ t: "return", ref: message.ref, jp: id }));
-      Promise.resolve(result).then(
-        (value) => io.request(withBufferChanges({ t: "jsSettled", p: id, w: running.slice(), ok: readBuffers(encodeAny(value)) })),
-        (error) => io.request(withBufferChanges({ t: "jsSettled", p: id, w: running.slice(), error: readBuffers(encodeAny(error)) })),
+      // A reaction returns no object: a getter `then` of a test on
+      // `Object.prototype` does not see the answer.
+      react(
+        Promise.resolve(result),
+        (value) => { io.request(withBufferChanges({ t: "jsSettled", p: id, w: running.slice(), ok: readBuffers(encode(value)) })); },
+        (error) => { io.request(withBufferChanges({ t: "jsSettled", p: id, w: running.slice(), error: readBuffers(encodeAny(error)) })); },
       );
     } else {
       io.send(withBufferChanges({ t: "return", ref: message.ref, ok: readBuffers(encodeAny(result)) }));
@@ -1438,6 +1630,33 @@
     "TransformStream.constructor.0": "Transformer",
   };
 
+  // The default steps of a stream also react to "a promise resolved with"
+  // `undefined`: a stream with no function `start` starts in a microtask.
+  // The write, the close, or the abort of a sink with no such function,
+  // and the flush or the cancel of a transformer with no such function,
+  // are complete in a microtask. The library does these steps at once.
+  // Thus the dictionary gets functions that return `undefined`: see
+  // `invoke`.
+  const noValue = () => undefined;
+  const defaultCallbacks = {
+    UnderlyingSource: [["start", 1]],
+    UnderlyingSink: [["start", 1], ["write", 2], ["close", 0], ["abort", 1]],
+    Transformer: [["start", 1], ["flush", 1], ["cancel", 1]],
+  };
+
+  function withDefaults(name, dictionary) {
+    for (const [member, arity] of defaultCallbacks[name]) {
+      if (member in dictionary.$d) continue;
+      callbackMember = name + "." + member;
+      try {
+        dictionary.$d[member] = callback(noValue, undefined, arity, false, member !== "start");
+      } finally {
+        callbackMember = undefined;
+      }
+    }
+    return dictionary;
+  }
+
   function argumentType(name, member, index, a) {
     const dictionary = objectDictionaries[name + "." + member + "." + index];
     return dictionary ? { idlType: dictionary, nullable: false, union: false, generic: "", extAttrs: [] } : a.idlType;
@@ -1492,7 +1711,8 @@
     for (const [place, a, index, serialized] of later) {
       result[place] = serialized
         ? serializeValue(values[index])
-        : convert(argumentType(name, member, index, a), values[index] === undefined ? null : values[index]);
+        : withDefaults(objectDictionaries[name + "." + member + "." + index],
+          convert(argumentType(name, member, index, a), values[index] === undefined ? null : values[index]));
     }
     while (result.length > 0 && result[result.length - 1] && result[result.length - 1].$u === 1) result.pop();
     return result;
@@ -1721,6 +1941,10 @@
     Object.defineProperty(target, key, { value: fn, writable: true, enumerable: typeof key === "string", configurable: true });
   }
 
+  // The length of a built-in function of a Standard that the WebIDL files
+  // do not give: the size functions of the Streams Standard.
+  const builtinLengths = { "CountQueuingStrategy.size": 0, "ByteLengthQueuingStrategy.size": 1 };
+
   function makeInterface(name) {
     const d = definitions.get(name);
     if (!d) throw new Error("The WebIDL files have no interface " + name + ".");
@@ -1804,12 +2028,14 @@
       if (m.type === "attribute" && resolve(m.idlType).idlType === "Function") {
         // One function for the interface, as the Standard of the queuing
         // strategies specifies: it calls the function of the attribute in
-        // the library (see `adapt/5` in the bridge).
-        const fn = function (...values) {
+        // the library (see `adapt/5` in the bridge). The Standard makes it
+        // with CreateBuiltinFunction: a method has no `prototype`, and is
+        // not a constructor, as a built-in function.
+        const fn = { [m.name](...values) {
           return decodeAny(call({ i: name, k: "static", m: m.name, a: values.map(encodeAny) }));
-        };
+        } }[m.name];
         Object.defineProperty(fn, "name", { value: m.name });
-        Object.defineProperty(fn, "length", { value: 1 });
+        Object.defineProperty(fn, "length", { value: builtinLengths[name + "." + m.name] ?? 1 });
         Object.defineProperty(cls.prototype, m.name, {
           get: function () { handleOf(this, name, m.name); return fn; },
           enumerable: true,
@@ -1871,7 +2097,7 @@
           if (typeof callback !== "function") throw new TypeError("The callback of forEach is not a function.");
           const iterator = makeIterator(this, name, keyType, valueType, "entries");
           for (let step = iterator.next(); !step.done; step = iterator.next()) {
-            callback.call(thisArg, step.value[1], step.value[0], this);
+            apply(callback, thisArg, [step.value[1], step.value[0], this]);
           }
         });
         Object.defineProperty(cls.prototype, Symbol.iterator, {

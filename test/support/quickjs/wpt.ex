@@ -24,20 +24,17 @@ defmodule Web.Test.QuickJS.WPT do
   @newer_standard "standard: the current Standard changed this test"
   @microtask "runner: the library does the steps of a later microtask before the call returns"
   @creation_order "runner: the promises settle in the sequence of their creation"
-  @new_error "runner: an error of the library is a new object each time"
   @no_images "scope: the library has no canvas and no images of HTML"
 
   # The groups of the tests whose result can change from run to run, for a
   # cause that the runner cannot remove. Such a test can pass or fail.
   @slow_calls "runner: each call waits until the library is at rest, and the test allows 200 ms for some calls"
-  @deferred_race "runner: a deferred call of the layer and the next statement of JavaScript race"
   @slow_marks "runner: each call waits until the library is at rest, and the test allows 20 ms between two calls"
   @fast_send "runner: on a busy machine, the server of the run can send the messages of the test in less than the 2 seconds of the test"
   @slow_reconnect "runner: on a busy machine, a reconnection can take more than the 250 ms over the reconnection time that the test allows"
   @slow_timer_calls "runner: each call takes some milliseconds, thus a short timer can end before the next statement starts the next timer"
   @unstable [
     @slow_calls,
-    @deferred_race,
     @slow_marks,
     @fast_send,
     @slow_reconnect,
@@ -185,14 +182,6 @@ defmodule Web.Test.QuickJS.WPT do
   # The rules, in their sequence: the first rule that gives a group wins.
   defp causes do
     [
-      # The read of next() makes the stream pull again. In JavaScript the
-      # pull runs before read() returns. In the runner, the call of that
-      # pull is deferred, and does not hold the answer of the read: the
-      # cancel of return() can come first. On a busy machine, the pull
-      # sometimes comes first (2 to 3 runs of 40, also before round 5). The
-      # same race is in the variant with no await.
-      {:test, "streams/readable-streams/async-iterator.any.js",
-       ~r/^next\(\) that succeeds; return\(\)( \[no awaiting\])?$/, @deferred_race},
       # The views of the library are `Web.Uint8Array` values. A BYOB read
       # into a view with elements of more than one byte, or into a
       # `DataView`, needs a view type of that kind.
@@ -481,12 +470,6 @@ defmodule Web.Test.QuickJS.WPT do
     reason = "local/transferable-reason.window.js"
 
     [
-      # The start of the original stream is complete, and the stream pulled,
-      # before `postMessage()` returns. In JavaScript the start is complete
-      # in a later microtask, after the read of the transfer: then one pull
-      # serves the two. The test expects one pull.
-      {:test, readable,
-       ~r/^cancel should (be propagated to the original|abort a pending read\(\))$/, @microtask},
       # The cancel of the transferred stream comes to the original stream
       # before the call returns, thus before the next statement closes the
       # original stream or enqueues a chunk: that statement throws. In a
@@ -634,52 +617,29 @@ defmodule Web.Test.QuickJS.WPT do
   end
 
   # The Streams Standard reacts to the end of `start` and of `pull`, and to
-  # a chunk of a tee, in a microtask. The library reacts at once, and the
-  # bridge answers when the library is at rest. Thus in these tests the
-  # library pulls before the next statement of JavaScript, or a cancel of
-  # JavaScript comes after a pull that the Standard does later.
+  # a chunk of a tee, in a microtask. The layer gives the library such a
+  # result in a microtask too: see `invoke` in the layer. But the library
+  # does the other steps of a call at once, and the bridge answers when the
+  # library is at rest.
   defp microtask_causes do
-    for {path, names} <- [
-          {"streams/readable-byte-streams/general.any.js",
-           [
-             "Automatic pull() after start() and read()",
-             "Automatic pull() after start() and read(view)",
-             "autoAllocateChunkSize",
-             "Respond to pull() by enqueue() asynchronously",
-             "Respond to multiple pull() by separate enqueue()",
-             "getReader(), read(view), then cancel()",
-             "read() twice, then enqueue() twice",
-             "Multiple read(view), close() and respond()",
-             "Multiple read(view), big enqueue()",
-             "Multiple read(view) and multiple enqueue()"
-           ]},
-          {"streams/readable-byte-streams/read-min.any.js",
-           [
-             "getReader(), read({ min }), then cancel()",
-             "cancel() with partially filled pending read({ min }) request"
-           ]},
-          {"streams/readable-byte-streams/tee.any.js",
-           ["respond() and close() while both branches are pulling"]}
-        ],
-        name <- names do
-      prefix =
-        if String.ends_with?(path, "tee.any.js"),
-          do: "ReadableStream teeing with byte source: ",
-          else: "ReadableStream with byte source: "
-
-      {:test, path, prefix <> name, @no_microtask}
-    end ++
-      [
-        {:test, "streams/readable-byte-streams/respond-after-enqueue.any.js",
-         "byobRequest.respond() after enqueue() with double read should not crash",
-         @no_microtask},
-        {:test, "streams/readable-streams/async-iterator.any.js",
-         ~r/^next\(\) that succeeds; return\(\)|^return\(\); next\(\) with delayed cancel\(\) \[no awaiting\]/,
-         @no_microtask},
-        # A getter `then` on `Object.prototype` runs in a reaction of the
-        # runner, during the answer of a request.
-        {:text, ["came during the request"], "runner: a request in a getter of Object.prototype"}
-      ]
+    [
+      # The two branches pull, and the test calls `respond()` and `close()`
+      # of the source. The second reads of the branches do not settle.
+      {:test, "streams/readable-byte-streams/tee.any.js",
+       "ReadableStream teeing with byte source: respond() and close() while both branches are pulling",
+       @no_microtask},
+      # The signal is aborted: `pipeTo()` aborts the writable stream and
+      # cancels the readable stream. The writable stream did not start, thus
+      # the library calls `abort` of the sink after its start, but calls
+      # `cancel` of the source at once. In JavaScript, the pipe waits for
+      # the writes in a microtask first, and the start is then complete.
+      {:test, "streams/piping/abort.any.js",
+       "a rejection from underlyingSink.abort() should be preferred to one from underlyingSource.cancel()",
+       @no_microtask},
+      # A getter `then` on `Object.prototype` runs in a reaction of the
+      # runner, during the answer of a request.
+      {:text, ["came during the request"], "runner: a request in a getter of Object.prototype"}
+    ]
   end
 
   defp base_causes do
@@ -692,34 +652,28 @@ defmodule Web.Test.QuickJS.WPT do
       {:test, "encoding/textdecoder-mistakes.any.js", "fatal stream: iso-2022-jp",
        @newer_standard},
       # The library does at once the steps that JavaScript does in a later
-      # microtask, for example the start of a stream or the end of a write.
-      # The bridge answers a call when the library is at rest: thus a test
-      # sees the end of these steps before JavaScript does them.
-      {:test, "streams/readable-streams/general.any.js",
-       ~r/^ReadableStream: should (call pull when trying to read from a started, empty stream|only call pull once on a non-empty stream read from before start fulfills)$/,
-       @microtask},
+      # microtask, for example the steps of a chunk of a tee. The bridge
+      # answers a call when the library is at rest: thus a test sees the end
+      # of these steps before JavaScript does them.
       {:test, "streams/readable-streams/tee.any.js",
        "ReadableStream teeing: errors in the source should propagate to both branches",
        @microtask},
+      # The size function of the stream calls `tee()`, and the source then
+      # enqueues a chunk and closes. The same steps in Elixir, with no
+      # JavaScript, give the same result: the branches get no chunk and do
+      # not close.
       {:test, "streams/readable-streams/reentrant-strategies.any.js",
-       "tee() inside size() should work", @microtask},
-      {:test, "streams/writable-streams/floating-point-total-queue-size.any.js", ~r//,
-       @microtask},
+       "tee() inside size() should work",
+       "library: the branches of a tee() in a size function get no chunk"},
+      # A writable stream with no write in its queue has the high water mark
+      # as its desired size. The Streams Standard keeps the remainder of the
+      # floating-point total of the queue.
+      {:test, "streams/writable-streams/floating-point-total-queue-size.any.js",
+       "Floating point arithmetic must manifest near 0 (total ends up positive, and not clamped)",
+       "library: with no write in the queue, the desired size is the high water mark"},
       # The bridge sends the settled promises in the sequence in which
       # JavaScript made them, not in the sequence in which they settled.
       {:test, "encoding/streams/backpressure.any.js", ~r//, @creation_order},
-      # The size function of a strategy object is a usual JavaScript function
-      # of the layer: it has a prototype, and its length is 1.
-      {:test, "streams/queuing-strategies.any.js",
-       ~r/size should (not have a prototype property|not be a constructor|have the right length)$/,
-       "runner: the size function of a strategy is a usual function"},
-      # An error that the library makes is a new JavaScript object each time
-      # that it goes to JavaScript.
-      {:test, "streams/readable-streams/bad-strategies.any.js",
-       ~r/^Readable stream: invalid strategy\.size return value/, @new_error},
-      {:test, "streams/writable-streams/bad-strategies.any.js",
-       "Writable stream: invalid strategy.size return value", @new_error},
-      {:text, ["apply() should not be called"], "runner: the layer calls a callback with apply"},
       # The library cannot read a property of a JavaScript object, such as
       # `byteLength`. A binary of Elixir is bytes: a string has a byte length.
       {:test, "streams/writable-streams/byte-length-queuing-strategy.any.js", ~r//,
@@ -786,58 +740,32 @@ defmodule Web.Test.QuickJS.WPT do
        ~r/encodes JSON objects correctly|propagates JSON serializer errors|with input/,
        "runner: a JavaScript value for JSON"},
       # The rules of the TransformStream, the WritableStream, and the pipe.
-      # In JavaScript, the start of a stream, the end of a write or a close,
-      # and the reaction to a cancel come in a microtask after the call. The
-      # bridge answers a call when the library is at rest, thus these steps
-      # are complete before the next statement of the test. For example, a
-      # writable stream is "errored" where JavaScript has it "erroring" (its
-      # start is not complete), and a write that JavaScript queues starts.
-      {:test, "streams/transform-streams/cancel.any.js",
-       "readable.cancel() and a parallel writable.close() should reject if a transformer.cancel() calls controller.error()",
-       @microtask},
-      {:test, "streams/transform-streams/errors.any.js",
-       ~r/^(abort should set the close reason for the writable when it happens before cancel during start|controller\.error\(\) should (do nothing the second time it is called|close writable immediately after readable\.cancel\(\)))/,
-       @microtask},
-      {:test, "streams/transform-streams/general.any.js",
-       "terminate() should abort writable immediately after readable.cancel()", @microtask},
+      # A call of the library can cause steps that JavaScript does in a
+      # microtask after the call. The bridge answers a call when the library
+      # is at rest, thus these steps are complete before the next statement
+      # of the test. For example, the pipe writes the chunk of `enqueue()`
+      # before the call returns, and the library writes a chunk that the
+      # size function of the stream writes before the write that calls it
+      # returns.
       {:test, "streams/transform-streams/reentrant-strategies.any.js",
-       ~r/^writer\.(write|close|abort)\(\) inside size\(\) should work$/, @microtask},
-      {:test, "streams/transform-streams/terminate.any.js",
-       ~r/^controller\.error\(\) after controller\.terminate\(\) with(out)? queued chunk/,
-       @microtask},
-      {:test, "streams/writable-streams/aborting.any.js",
-       ~r/^(Aborting a WritableStream (before it starts|prevents further writes after any|puts it in an errored state|causes any outstanding write)|Closing but then immediately aborting|promises returned from other writer methods should be rejected when writer abort\(\) happens during sink start|WritableStream if sink's abort throws, the promise returned by multiple writer\.abort\(\)s is the same|when calling abort\(\) twice on the same stream)/,
-       @microtask},
-      # The stream of this test has started when `getWriter()` returns: the
-      # close of the listener of the signal is in flight, and it completes.
-      # In JavaScript, the start is complete in a later microtask: the close
-      # waits, and the abort rejects it. `test/web/writable_stream_abort_listener_test.exs`
-      # has the two cases.
-      {:test, "streams/writable-streams/aborting.any.js",
-       "recursive close() call from abort() aborting signal (not started)", @microtask},
-      {:test, "streams/writable-streams/close.any.js",
-       ~r/^(when close is called on a WritableStream in writable state, ready should return a fulfilled promise|releaseLock\(\) should not change the result of sync close\(\)|close\(\) on an erroring stream should reject)$/,
-       @microtask},
-      {:test, "streams/writable-streams/general.any.js",
-       "ready promise should fire before closed on releaseLock", @microtask},
+       "writer.write() inside size() should work", @microtask},
       {:test, "streams/writable-streams/reentrant-strategy.any.js",
        "writer.write() promises should resolve in the standard order", @microtask},
-      {:test, "streams/writable-streams/start.any.js",
-       "when start() rejects, writer promises should reject in standard order", @microtask},
       {:test, "streams/piping/general-addition.any.js",
        "enqueue() must not synchronously call write algorithm", @microtask},
-      {:test, "streams/piping/multiple-propagation.any.js",
-       ~r/^Piping from an errored readable stream to (an erroring|a closing) writable stream$/,
-       @microtask},
+      # Each `abort()` of a writable stream gives a new promise of the
+      # library. The Streams Standard gives the promise of the pending abort.
+      {:test, "streams/writable-streams/aborting.any.js",
+       ~r/^(WritableStream if sink's abort throws, the promise returned by multiple writer\.abort\(\)s is the same|when calling abort\(\) twice on the same stream, both)/,
+       "library: each abort() of a writable stream gives a new promise"},
       # The promises of a write, an abort, and `closed` settle in the same
       # step of the library. The bridge sends them in the sequence of their
       # creation.
       {:test, "streams/writable-streams/aborting.any.js",
        ~r/^(writer\.abort\(\)|controller\.error\(\)), .*while there is an in-flight (write|close), and then finish|^writer\.abort\(\) while there is an in-flight write, and then finish the write with rejection$/,
        @creation_order},
-      # The conversion of WebIDL to an async sequence is not in the layer
-      # yet: `ReadableStream.from()` needs it.
-      {:text, ["async_sequence is not in the layer"], "runner: no async sequence"},
+      {:test, "streams/writable-streams/start.any.js",
+       "when start() rejects, writer promises should reject in standard order", @creation_order},
       # A string of Elixir is UTF-8: a lone surrogate of a JavaScript string
       # becomes U+FFFD before it comes to the library. These tests split a
       # character between two chunks.

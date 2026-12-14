@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "a rejection from underlyingSink.abort() should be preferred to one from underlyingSource.cancel()": "runner: the library reacts before the microtasks of JavaScript"
+  }
+}

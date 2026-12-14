@@ -113,6 +113,11 @@ defmodule Web.SubtleCrypto do
 
   For these limits, `supports/3` returns `false`.
 
+  With OpenSSL 3, some versions of `:crypto` before Crypto 5.11 can make an
+  RSA key with a different public exponent when the exponent has more than
+  32 bits (OTP-20515). Such a key generation is an `OperationError`, but
+  `supports/3` returns `true`.
+
   ## Security
 
   The verification of an HMAC compares in constant time. An error of a

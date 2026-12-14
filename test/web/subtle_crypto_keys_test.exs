@@ -569,6 +569,46 @@ defmodule Web.SubtleCryptoKeysTest do
       )
     end
 
+    # With OpenSSL 3, Crypto 5.10 and earlier can make a key with a
+    # different public exponent when the exponent has more than 32 bits.
+    # The release notes give the versions with the correction (OTP-20515).
+    # The library refuses such a key.
+    test "a generated key has the public exponent of the request, or the generation is an OperationError" do
+      version =
+        :crypto
+        |> Application.spec(:vsn)
+        |> to_string()
+        |> String.split(".")
+        |> Enum.map(&String.to_integer/1)
+
+      corrected? = version >= [5, 10, 1] or (version >= [5, 8, 3, 4] and version < [5, 9])
+
+      for exponent <- [<<3, 0, 0, 0, 1>>, <<1, 0, 1, 0, 0, 0, 0, 0, 1>>] do
+        algorithm = %{
+          name: "RSASSA-PKCS1-v1_5",
+          modulus_length: 512,
+          public_exponent: exponent,
+          hash: "SHA-256"
+        }
+
+        promise = SubtleCrypto.generate_key(algorithm, true, ["sign", "verify"])
+
+        if corrected? do
+          %{public_key: public, private_key: private} = await(promise)
+          jwk = await(SubtleCrypto.export_key("jwk", public))
+          assert Base.url_decode64!(jwk.e, padding: false) == exponent
+
+          signature = await(SubtleCrypto.sign("RSASSA-PKCS1-v1_5", private, "data"))
+          assert await(SubtleCrypto.verify("RSASSA-PKCS1-v1_5", public, signature, "data"))
+        else
+          assert %Web.DOMException{name: "OperationError", message: message} =
+                   catch_exit(await(promise))
+
+          assert message == "The library cannot generate an RSA key with this public exponent."
+        end
+      end
+    end
+
     test "generate_key takes the public exponent as a Uint8Array" do
       exponent = Web.Uint8Array.new(Web.ArrayBuffer.new(<<1, 0, 1>>))
 

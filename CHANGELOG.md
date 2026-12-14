@@ -917,15 +917,29 @@ All notable changes to this project are documented in this file.
   with the members `:pub` and `:priv`), and for ML-DSA also `"raw-seed"`
   and `"pkcs8"`. `get_public_key/2` and `supports/3` accept them.
   `:crypto` has these algorithms only with OpenSSL 3.5 or later: the
-  application reads `:crypto.supports/0` when it starts. On an older
+  application reads `:crypto.supports/1` when it starts. On an older
   OpenSSL, their names give a `NotSupportedError`, and `supports/3` gives
   `false`. The limits of `:crypto` are limits of the library: the import of
-  a private key of ML-KEM is a `NotSupportedError`, the export of a private
-  key that the library generated is an `OperationError`, an ML-DSA
-  `context` that is not empty is a `NotSupportedError`, and an ML-DSA key
-  of a seed alone has no public key.
+  a private key of ML-KEM is a `NotSupportedError`, and the export of an
+  ML-KEM private key that the library generated is an `OperationError`.
+- ML-DSA uses the two functions of Crypto 5.11 (Erlang/OTP 29.2) where the
+  node has them: the application probes for them when it starts (less than
+  1 ms). Then `generate_key/3` makes the key pair from a random seed of 32
+  bytes, thus the export of a generated private key works as `"raw-seed"`,
+  `"pkcs8"`, and `"jwk"`. The import of a private key that has only the
+  seed makes its public key, thus `get_public_key/2` and the export as
+  `"jwk"` work. `sign/3` and `verify/4` take a `context` of 1 to 255 bytes,
+  and `supports/3` gives `true` for it. With Crypto 5.10 and earlier, the
+  export of a generated private key and the public key of a seed are an
+  `OperationError`, and a `context` that is not empty is a
+  `NotSupportedError`. The import of a JSON Web Key, and of a PKCS #8 key
+  with the seed and the expanded key, checks that the parts match: with
+  Crypto 5.11, the library compares them with the keys of the seed. `sign/3`
+  signs with the expanded private key when the key has it: this takes less
+  time than with the seed.
 - The QuickJS runner of WPT runs the 137 files of `WebCryptoAPI/` in 12
-  modules: 31075 of 35487 tests pass on BEAM.com, with OpenSSL 4.0.3. With
+  modules: 31141 of 35487 tests pass with Erlang/OTP 29.2 and OpenSSL
+  3.5.10, and 31075 with Crypto 5.10 (BEAM.com, with OpenSSL 4.0.3). With
   an older OpenSSL, the files of ML-KEM and ML-DSA do not run. The bytes of a buffer go between
   QuickJS and the bridge as base64 text, and one process of the node makes
   the lists of processes for the rest checks of all the runs: the full
@@ -2250,6 +2264,12 @@ All notable changes to this project are documented in this file.
   `verify: :verify_none` in that setting.
 
 ### Fixed
+- `Web.SubtleCrypto.generate_key/3` of RSA with a public exponent of more
+  than 32 bits gave a key whose signatures did not verify: with OpenSSL 3,
+  `:crypto` of Crypto 5.10 (Erlang/OTP 29.1) and of Crypto 5.8.3.3 and
+  earlier (Erlang/OTP 28) makes a key with a different exponent
+  (OTP-20515). The library now compares the exponent of the key with the
+  exponent of the request, and gives an `OperationError` when they differ.
 - `Web.ReadableStream.from/1` of a `Web.AsyncIterator` does the steps of
   ReadableStreamFromIterable: each pull calls `next/1` one time, and a
   result of `next/1` that is not a map puts the stream in the errored

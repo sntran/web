@@ -1408,8 +1408,17 @@ library can do an operation with an algorithm and its parameters.
 ML-KEM (`encapsulate_key/5`, `encapsulate_bits/2`, `decapsulate_key/6`, and
 `decapsulate_bits/3`) and ML-DSA (`sign/3` and `verify/4`) are available
 where `:crypto` has them: with OpenSSL 3.5 or later. The application reads
-`:crypto.supports/0` when it starts. On an older OpenSSL, their names give a
+`:crypto.supports/1` when it starts. On an older OpenSSL, their names give a
 `NotSupportedError`, and `supports/3` gives `false`.
+
+Crypto 5.11 (Erlang/OTP 29.2) makes an ML-DSA key pair from its seed, and
+takes the context string of ML-DSA. The application probes for these two
+functions when it starts (less than 1 ms). Where `:crypto` has them, the
+export of a generated ML-DSA private key works, a private key from a seed
+has its public key, and a signature with a `context` works. With an
+earlier version of `:crypto`, these operations give an `OperationError` or
+a `NotSupportedError`, and `supports/3` gives `false` for a context that is
+not empty.
 
 The documentation of `Web.SubtleCrypto` has the table of the algorithms,
 their operations, and their key formats. The library has no algorithm that
@@ -1527,9 +1536,9 @@ of the event loop of the run.
 | `setTimeout()`, `setInterval()`, and `reportError()` | 18 | 16 | 1 | 0 | 0 | 1 |
 | `navigator.userAgent` | 12 | 6 | 0 | 0 | 0 | 6 |
 | `navigator.locks`: `LockManager` and `Lock` | 134 | 112 | 7 | 0 | 0 | 15 |
-| `crypto`, `Crypto`, `SubtleCrypto`, and `CryptoKey` | 35487 | 31075 | 14 | 4395 | 0 | 3 |
+| `crypto`, `Crypto`, `SubtleCrypto`, and `CryptoKey` | 35487 | 31141 | 14 | 4329 | 0 | 3 |
 
-52649 of 57851 tests pass. The tests that are not in the scope of the library
+52715 of 57851 tests pass. The tests that are not in the scope of the library
 use `XMLHttpRequest` or `FileReader`, the guard of the forbidden headers of a
 browser, an HTTP cache, the `FileList` of HTML, the shared memory of
 JavaScript, the conversion of JavaScript of a value to a string, the origin
@@ -1608,12 +1617,16 @@ and 2 ms (1 test) can change from run to run. The differences of the library are
   KMAC, Argon2, cSHAKE, TurboSHAKE, and KangarooTwelve (2382 tests).
 * `:crypto` has ML-KEM and ML-DSA only with OpenSSL 3.5 or later. The
   counts of the table for the Web Cryptography API are the counts of
-  [BEAM.com](https://github.com/sntran/BEAM.com), with OpenSSL 4.0.3. With
-  an older OpenSSL, the files of ML-KEM and ML-DSA do not run. `:crypto`
-  cannot make a key from a seed, does not give the seed of a key that it
-  generates, and has no context string for ML-DSA. Thus the library cannot
-  import a private key of ML-KEM, export a private key that it generated,
-  or sign with a context, and it has no hybrid KEM (2013 tests).
+  Erlang/OTP 29.2 with OpenSSL 3.5.10. With an older OpenSSL, the files of
+  ML-KEM and ML-DSA do not run. `:crypto` cannot make an ML-KEM key from a
+  seed, and does not give the seed of an ML-KEM key that it generates. Thus
+  the library cannot import a private key of ML-KEM, or export an ML-KEM
+  private key that it generated, and it has no hybrid KEM (1947 tests).
+  Crypto 5.10 (Erlang/OTP 29.1, and
+  [BEAM.com](https://github.com/sntran/BEAM.com) with OpenSSL 4.0.3) also
+  cannot make an ML-DSA key from a seed, and has no context string for
+  ML-DSA. There, the library cannot export an ML-DSA private key that it
+  generated, or sign with a context: 31075 tests pass (66 fewer).
 
 The library has two extensions that no Standard has. `Web.fetch/2` also
 takes the scheme `tcp:` and the rclone form `remote:path` (a remote name

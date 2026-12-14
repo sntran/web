@@ -191,6 +191,30 @@ defmodule Web.PrioritySignalingTest do
     fun |> Task.async() |> Task.await(30_000)
   end
 
+  # Runs `fun` in a different process that stays until `stop_other/1`. A
+  # pending promise that `fun` makes thus keeps a living owner: a promise
+  # whose owner stopped keeps its outcome only for the linger time, and a
+  # busy machine can await it later.
+  defp in_other_process(fun) do
+    test = self()
+
+    pid =
+      spawn_link(fn ->
+        send(test, {:other_result, self(), fun.()})
+        receive(do: (:stop -> :ok))
+      end)
+
+    receive do
+      {:other_result, ^pid, result} -> {pid, result}
+    end
+  end
+
+  defp stop_other(pid) do
+    monitor = Process.monitor(pid)
+    send(pid, :stop)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}
+  end
+
   describe "the sequence of one sender" do
     test "a write before an abort of the same process starts first, as in the Standard" do
       test = self()
@@ -266,16 +290,19 @@ defmodule Web.PrioritySignalingTest do
       writer = WritableStream.get_writer(stream)
       pid = stream.controller_pid
 
-      {write, abort} =
+      {other, write, abort} =
         while_suspended(pid, fn ->
-          write = from_other_process(fn -> WritableStreamDefaultWriter.write(writer, "a") end)
-          {write, WritableStreamDefaultWriter.abort(writer, :stop)}
+          {other, write} =
+            in_other_process(fn -> WritableStreamDefaultWriter.write(writer, "a") end)
+
+          {other, write, WritableStreamDefaultWriter.abort(writer, :stop)}
         end)
 
       assert catch_exit(await(write)) == :stop
       assert await(abort) == :ok
       assert_received {:sink_aborted, :stop}
       refute_received {:write_started, _chunk}
+      stop_other(other)
     end
 
     test "a call with no wait before a cancel of the same process: the call names its sender" do

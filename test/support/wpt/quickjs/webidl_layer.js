@@ -103,11 +103,14 @@
   }
 
   // The operations of the global object that the library does, such as
-  // `structuredClone`. `fetch` is in the runner: see `fetch` there.
+  // `structuredClone` and `reportError`. `fetch` and the timers are in the
+  // runner: see `fetch` and "The timers of the library" there.
   function installGlobalOperations() {
     const scope = definitions.get("WindowOrWorkerGlobalScope");
-    if (scope && scope.members.some((m) => m.type === "operation" && m.name === "structuredClone")) {
-      globalThis.structuredClone = globalOperation("WindowOrWorkerGlobalScope", "structuredClone");
+    for (const name of ["structuredClone", "reportError"]) {
+      if (scope && scope.members.some((m) => m.type === "operation" && m.name === name)) {
+        globalThis[name] = globalOperation("WindowOrWorkerGlobalScope", name);
+      }
     }
   }
 
@@ -956,6 +959,12 @@
       if (platform.has(value)) {
         const iface = find((m) => named(m) && inherits(platform.get(value).cls, named(m)));
         if (iface) return { $h: platform.get(value).handle };
+      }
+      // A function, for a callback function type such as `Function` of
+      // `TimerHandler`.
+      if (typeof value === "function") {
+        const fn = find((m) => named(m) === "Function" || definitions.get(named(m))?.type === "callback");
+        if (fn) return convert(fn, value, extAttrs);
       }
       if (isBufferSource(value)) {
         const buffer = find((m) => bufferTypes.has(named(m)));

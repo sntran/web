@@ -895,8 +895,22 @@ All notable changes to this project are documented in this file.
   and `:public_key` of Erlang/OTP, and return settled promises. A
   resizable buffer is refused, as WebIDL specifies with no
   `[AllowResizable]`.
+- `Web.SubtleCrypto.get_public_key/2`, `getPublicKey()` of the Modern
+  Algorithms in the Web Cryptography API: the public key of a private key
+  of RSA, ECDSA, ECDH, Ed25519, Ed448, X25519, and X448, with
+  `extractable` true.
+- `Web.SubtleCrypto.supports/2,3`, the static method
+  `SubtleCrypto.supports()`: `true` when the library can do an operation
+  with an algorithm and its parameters. It returns a boolean, and it does
+  the checks of the parameters that need no key and no data. It gives
+  `false` for an algorithm that the library does not have.
+- `Web.QuotaExceededError`, the interface `QuotaExceededError` of Web IDL:
+  a `DOMException` with the code 22 and the fields `quota` and
+  `requested`. A structured clone keeps the fields. `use Web` aliases it.
+  `Web.Crypto.get_random_values/1` raises it for a view of more than 65536
+  bytes, with `quota` and `requested` `nil`, as the Standard specifies.
 - The QuickJS runner of WPT runs the 137 files of `WebCryptoAPI/` in 12
-  modules: 28975 of 35487 tests pass. The bytes of a buffer go between
+  modules: 29288 of 35487 tests pass. The bytes of a buffer go between
   QuickJS and the bridge as base64 text, and one process of the node makes
   the lists of processes for the rest checks of all the runs: the full
   test run takes half the time that it took with the files of the Web

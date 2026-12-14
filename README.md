@@ -1390,7 +1390,19 @@ await(SubtleCrypto.verify("Ed25519", pair.public_key, signature, "message"))
 
 pair.private_key
 # => #Web.CryptoKey<type: "private", extractable: true, algorithm: %{name: "Ed25519"}, usages: ["sign"]>
+
+await(SubtleCrypto.get_public_key(pair.private_key, ["verify"])).type
+# => "public"
+
+SubtleCrypto.supports("generateKey", %{name: "AES-GCM", length: 256})
+# => true
+SubtleCrypto.supports("generateKey", %{name: "AES-GCM", length: 100})
+# => false
 ```
+
+`SubtleCrypto.supports/3` returns a boolean, not a promise: it tells if the
+library can do an operation with an algorithm and its parameters.
+`SubtleCrypto.get_public_key/2` gives the public key of a private key.
 
 The documentation of `Web.SubtleCrypto` has the table of the algorithms,
 their operations, and their key formats. The library has no algorithm that
@@ -1508,9 +1520,9 @@ of the event loop of the run.
 | `setTimeout()`, `setInterval()`, and `reportError()` | 18 | 16 | 1 | 0 | 0 | 1 |
 | `navigator.userAgent` | 12 | 6 | 0 | 0 | 0 | 6 |
 | `navigator.locks`: `LockManager` and `Lock` | 134 | 112 | 7 | 0 | 0 | 15 |
-| `crypto`, `Crypto`, `SubtleCrypto`, and `CryptoKey` | 35487 | 28975 | 14 | 6495 | 0 | 3 |
+| `crypto`, `Crypto`, `SubtleCrypto`, and `CryptoKey` | 35487 | 29288 | 14 | 6182 | 0 | 3 |
 
-50460 of 57851 tests pass. The tests that are not in the scope of the library
+50773 of 57851 tests pass. The tests that are not in the scope of the library
 use `XMLHttpRequest` or `FileReader`, the guard of the forbidden headers of a
 browser, an HTTP cache, the `FileList` of HTML, the shared memory of
 JavaScript, the conversion of JavaScript of a value to a string, the origin
@@ -1582,12 +1594,7 @@ and 2 ms (1 test) can change from run to run. The differences of the library are
   Cryptography API that `:crypto` of Erlang/OTP does not give: AES-OCB,
   KMAC, Argon2, cSHAKE, TurboSHAKE, and KangarooTwelve. `:crypto` gives
   ML-KEM and ML-DSA only with OpenSSL 3.5 or later, and the test VM has
-  OpenSSL 3.0: the library does not have them yet (6099 tests).
-  `Web.SubtleCrypto` has no `getPublicKey()` and no `supports()` (387
-  tests).
-* The `QuotaExceededError` of `Web.Crypto.get_random_values/1` is a
-  `Web.DOMException`. WebIDL now has the interface `QuotaExceededError`,
-  with the members `quota` and `requested` (9 tests).
+  OpenSSL 3.0: the library does not have them yet (6182 tests).
 
 The library has two extensions that no Standard has. `Web.fetch/2` also
 takes the scheme `tcp:` and the rclone form `remote:path` (a remote name

@@ -1,0 +1,551 @@
+defmodule Web.SubtleCrypto do
+  @moduledoc """
+  The operations of the Web Cryptography API, as the interface
+  `SubtleCrypto` that `crypto.subtle` gives: encryption, signatures,
+  digests, the derivation of keys, and the import, export, and wrap of
+  keys.
+
+  Each function returns a `Web.Promise`, as the Standard specifies. The
+  operation runs in the calling process, and the promise is settled when
+  the function returns: the promise has no process. `Web.await/1` gives the
+  result. An error of the Standard rejects the promise with a
+  `Web.DOMException` (`NotSupportedError`, `SyntaxError`,
+  `InvalidAccessError`, `DataError`, or `OperationError`) or with a
+  `Web.TypeError`. Only an argument of a wrong type raises a
+  `Web.TypeError` at once, as the conversion of WebIDL does.
+
+      iex> digest = Web.await(Web.SubtleCrypto.digest("SHA-256", "abc"))
+      iex> Base.encode16(to_string(digest), case: :lower)
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+      iex> algorithm = %{name: "HMAC", hash: "SHA-256"}
+      iex> key = Web.await(Web.SubtleCrypto.generate_key(algorithm, false, ["sign", "verify"]))
+      iex> signature = Web.await(Web.SubtleCrypto.sign("HMAC", key, "hello"))
+      iex> Web.await(Web.SubtleCrypto.verify("HMAC", key, signature, "hello"))
+      true
+      iex> Web.await(Web.SubtleCrypto.verify("HMAC", key, signature, "hullo"))
+      false
+
+  ## Arguments
+
+    * An algorithm is a string (the name) or a map with the member `:name`
+      and the other members of its dictionary as snake_case atom keys:
+      `%{name: "AES-GCM", iv: iv, tag_length: 128}`. The match of the name
+      is ASCII case-insensitive. A hash is an algorithm too: `"SHA-256"` or
+      `%{name: "SHA-256"}`.
+    * A `BufferSource` (data, a signature, an IV, a salt) is a binary, a
+      `Web.ArrayBuffer`, or a `Web.Uint8Array`. A result of bytes is a
+      `Web.ArrayBuffer`.
+    * A key is a `Web.CryptoKey`. A key pair is a map with the keys
+      `:public_key` and `:private_key`, as the dictionary `CryptoKeyPair`.
+    * A key usage is a string of the enumeration `KeyUsage`: `"encrypt"`,
+      `"decrypt"`, `"sign"`, `"verify"`, `"deriveKey"`, `"deriveBits"`,
+      `"wrapKey"`, or `"unwrapKey"`.
+    * A format is `"raw"`, `"spki"`, `"pkcs8"`, or `"jwk"`, and the
+      formats `"raw-public"` and `"raw-secret"` of the Modern Algorithms.
+      A JSON Web Key is a map with the atom keys of the dictionary
+      `JsonWebKey`: `:kty`, `:use`, `:key_ops`, `:alg`, `:ext`, `:crv`,
+      `:x`, `:y`, `:d`, `:n`, `:e`, `:p`, `:q`, `:dp`, `:dq`, `:qi`, `:oth`,
+      and `:k`.
+
+  ## Algorithms
+
+  | Algorithm | Operations | Formats |
+  | --- | --- | --- |
+  | RSASSA-PKCS1-v1_5, RSA-PSS | sign, verify | spki, pkcs8, jwk |
+  | RSA-OAEP | encrypt, decrypt, wrap, unwrap | spki, pkcs8, jwk |
+  | ECDSA (P-256, P-384, P-521) | sign, verify | raw, spki, pkcs8, jwk |
+  | ECDH (P-256, P-384, P-521) | derive | raw, spki, pkcs8, jwk |
+  | Ed25519, Ed448 | sign, verify | raw, spki, pkcs8, jwk |
+  | X25519, X448 | derive | raw, spki, pkcs8, jwk |
+  | AES-CTR, AES-CBC, AES-GCM | encrypt, decrypt, wrap, unwrap | raw, jwk |
+  | AES-KW | wrap, unwrap | raw, jwk |
+  | HMAC | sign, verify | raw, jwk |
+  | HKDF, PBKDF2 | derive | raw |
+  | ChaCha20-Poly1305 | encrypt, decrypt, wrap, unwrap | raw-secret, jwk |
+  | SHA-1, SHA-256, SHA-384, SHA-512 | digest | |
+  | SHA3-256, SHA3-384, SHA3-512 | digest | |
+
+  The functions use `:crypto` and `:public_key` of Erlang/OTP. These are
+  the limits of `:crypto`:
+
+    * an Ed448 signature with a `context` that is not empty is a
+      `NotSupportedError`;
+    * an AES-GCM IV of more than 128 bytes is an `OperationError`.
+
+  ## Security
+
+  The verification of an HMAC compares in constant time. An error of a
+  decryption is an `OperationError` with no detail of the cause. A bad
+  signature gives `false`. A verification of Ed25519 or Ed448 gives `false`
+  for a public key or a point R of small order. The key material does not
+  go to the message of an error: see `Web.CryptoKey`.
+
+  A generation of an RSA key of 4096 bits takes some seconds. The calling
+  process waits for it.
+  """
+
+  alias Web.ArrayBuffer
+  alias Web.CryptoKey
+  alias Web.DOMException
+  alias Web.Internal.Crypto
+  alias Web.Internal.Crypto.Algorithm
+  alias Web.Promise
+  alias Web.TypeError
+
+  defstruct []
+
+  @type t :: %__MODULE__{}
+
+  @typedoc "An algorithm: a name, or a map with `:name` and the members of its dictionary."
+  @type algorithm :: String.t() | map()
+
+  @typedoc "A `BufferSource`."
+  @type buffer_source :: binary() | ArrayBuffer.t() | Web.Uint8Array.t()
+
+  @typedoc "The enumeration `KeyFormat`."
+  @type key_format :: String.t()
+
+  # The enumeration `KeyFormat`, of the Standard and of the Modern
+  # Algorithms in the Web Cryptography API.
+  @formats ["raw-public", "raw-private", "raw-seed", "raw-secret", "raw", "spki", "pkcs8", "jwk"]
+
+  # ---------------------------------------------------------------------------
+  # Encryption and signatures
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  Encrypts `data` with `key`, as `encrypt()`. The promise gives a
+  `Web.ArrayBuffer`.
+
+  ## Examples
+
+      iex> key = Web.await(Web.SubtleCrypto.generate_key(%{name: "AES-GCM", length: 256}, false, ["encrypt", "decrypt"]))
+      iex> algorithm = %{name: "AES-GCM", iv: :binary.copy(<<0>>, 12)}
+      iex> ciphertext = Web.await(Web.SubtleCrypto.encrypt(algorithm, key, "hello"))
+      iex> to_string(Web.await(Web.SubtleCrypto.decrypt(algorithm, key, ciphertext)))
+      "hello"
+  """
+  @spec encrypt(algorithm(), CryptoKey.t(), buffer_source()) :: Promise.t()
+  def encrypt(algorithm, key, data), do: cipher("encrypt", algorithm, key, data)
+
+  @doc """
+  Decrypts `data` with `key`, as `decrypt()`. The promise gives a
+  `Web.ArrayBuffer`. See `encrypt/3`.
+  """
+  @spec decrypt(algorithm(), CryptoKey.t(), buffer_source()) :: Promise.t()
+  def decrypt(algorithm, key, data), do: cipher("decrypt", algorithm, key, data)
+
+  @doc """
+  Signs `data` with `key`, as `sign()`. The promise gives the signature, a
+  `Web.ArrayBuffer`.
+  """
+  @spec sign(algorithm(), CryptoKey.t(), buffer_source()) :: Promise.t()
+  def sign(algorithm, key, data), do: cipher("sign", algorithm, key, data)
+
+  defp cipher(operation, algorithm, key, data) do
+    key = key!(key, "The key")
+    data = Algorithm.bytes!(data)
+
+    settle(fn ->
+      normalized = Algorithm.normalize!(operation, algorithm)
+      check_key!(normalized, key, operation)
+      ArrayBuffer.new(run(operation, normalized, key, data))
+    end)
+  end
+
+  @doc """
+  Verifies `signature` of `data` with `key`, as `verify()`. The promise
+  gives `true` or `false`.
+  """
+  @spec verify(algorithm(), CryptoKey.t(), buffer_source(), buffer_source()) :: Promise.t()
+  def verify(algorithm, key, signature, data) do
+    key = key!(key, "The key")
+    signature = Algorithm.bytes!(signature, "The signature")
+    data = Algorithm.bytes!(data)
+
+    settle(fn ->
+      normalized = Algorithm.normalize!("verify", algorithm)
+      check_key!(normalized, key, "verify")
+      Algorithm.call(normalized.name, :verify, [normalized, key, signature, data])
+    end)
+  end
+
+  @doc """
+  The digest of `data`, as `digest()`. The promise gives a
+  `Web.ArrayBuffer`.
+  """
+  @spec digest(algorithm(), buffer_source()) :: Promise.t()
+  def digest(algorithm, data) do
+    data = Algorithm.bytes!(data)
+
+    settle(fn ->
+      normalized = Algorithm.normalize!("digest", algorithm)
+      ArrayBuffer.new(Crypto.Digest.digest(normalized, data))
+    end)
+  end
+
+  # ---------------------------------------------------------------------------
+  # Keys
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  Makes a new key or a new key pair, as `generateKey()`. The promise gives
+  a `Web.CryptoKey`, or a map with `:public_key` and `:private_key`.
+
+  The public key of a pair is always extractable.
+
+  ## Examples
+
+      iex> algorithm = %{name: "ECDSA", named_curve: "P-256"}
+      iex> pair = Web.await(Web.SubtleCrypto.generate_key(algorithm, true, ["sign", "verify"]))
+      iex> {pair.public_key.usages, pair.private_key.usages}
+      {["verify"], ["sign"]}
+  """
+  @spec generate_key(algorithm(), boolean(), [String.t()]) :: Promise.t()
+  def generate_key(algorithm, extractable, usages) do
+    extractable = extractable!(extractable)
+    usages = Crypto.usages!(usages)
+
+    settle(fn ->
+      normalized = Algorithm.normalize!("generateKey", algorithm)
+      result = Algorithm.call(normalized.name, :generate_key, [normalized, extractable, usages])
+
+      case result do
+        %CryptoKey{} = key -> check_usages!(key)
+        %{private_key: private_key} -> check_usages!(private_key)
+      end
+
+      result
+    end)
+  end
+
+  @doc """
+  Makes a key from `key_data`, as `importKey()`. The promise gives a
+  `Web.CryptoKey`.
+
+  `key_data` is a `BufferSource` for the formats of bytes, and a map (a
+  JSON Web Key) for the format `"jwk"`.
+
+  ## Examples
+
+      iex> jwk = %{kty: "oct", k: "AAECAwQFBgcICQoLDA0ODw", alg: "A128GCM"}
+      iex> key = Web.await(Web.SubtleCrypto.import_key("jwk", jwk, "AES-GCM", true, ["encrypt"]))
+      iex> key.algorithm
+      %{name: "AES-GCM", length: 128}
+  """
+  @spec import_key(key_format(), buffer_source() | map(), algorithm(), boolean(), [String.t()]) ::
+          Promise.t()
+  def import_key(format, key_data, algorithm, extractable, usages) do
+    format = format!(format)
+    extractable = extractable!(extractable)
+    usages = Crypto.usages!(usages)
+    key_data = key_data!(format, key_data)
+
+    settle(fn ->
+      normalized = Algorithm.normalize!("importKey", algorithm)
+      import!(format, key_data, normalized, extractable, usages)
+    end)
+  end
+
+  defp import!(format, key_data, normalized, extractable, usages) do
+    arguments = [format, key_data, normalized, extractable, usages]
+    check_usages!(Algorithm.call(normalized.name, :import_key, arguments))
+  end
+
+  @doc """
+  Gives the key material of `key` in `format`, as `exportKey()`. The
+  promise gives a `Web.ArrayBuffer`, or a map for the format `"jwk"`.
+
+  A key that is not extractable rejects the promise with an
+  `InvalidAccessError`.
+
+  ## Examples
+
+      iex> key = Web.await(Web.SubtleCrypto.import_key("raw", "0123456789abcdef", "AES-CBC", true, ["encrypt"]))
+      iex> Web.await(Web.SubtleCrypto.export_key("jwk", key))
+      %{alg: "A128CBC", ext: true, k: "MDEyMzQ1Njc4OWFiY2RlZg", key_ops: ["encrypt"], kty: "oct"}
+  """
+  @spec export_key(key_format(), CryptoKey.t()) :: Promise.t()
+  def export_key(format, key) do
+    format = format!(format)
+    key = key!(key, "The key")
+
+    settle(fn ->
+      case export!(format, key) do
+        bytes when is_binary(bytes) -> ArrayBuffer.new(bytes)
+        jwk -> jwk
+      end
+    end)
+  end
+
+  defp export!(format, %CryptoKey{algorithm: %{name: name}} = key) do
+    if not Algorithm.supports?(name, "exportKey") do
+      Crypto.error!("NotSupportedError", "The algorithm #{name} does not support an export.")
+    end
+
+    if not key.extractable do
+      Crypto.error!("InvalidAccessError", "The key is not extractable.")
+    end
+
+    Algorithm.call(name, :export_key, [format, key])
+  end
+
+  # ---------------------------------------------------------------------------
+  # Derivation
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  Derives `length` bits from `base_key`, as `deriveBits()`. The promise
+  gives a `Web.ArrayBuffer`. With ECDH, X25519, and X448, a `nil` length
+  gives all the bits of the shared secret.
+
+  ## Examples
+
+      iex> key = Web.await(Web.SubtleCrypto.import_key("raw", "password", "PBKDF2", false, ["deriveBits"]))
+      iex> algorithm = %{name: "PBKDF2", hash: "SHA-1", salt: "salt", iterations: 1}
+      iex> bits = Web.await(Web.SubtleCrypto.derive_bits(algorithm, key, 160))
+      iex> Base.encode16(to_string(bits), case: :lower)
+      "0c60c80f961f0e71f3a9b524af6012062fe037a6"
+  """
+  @spec derive_bits(algorithm(), CryptoKey.t(), non_neg_integer() | nil) :: Promise.t()
+  def derive_bits(algorithm, base_key, length \\ nil) do
+    base_key = key!(base_key, "The base key")
+    length = length!(length)
+
+    settle(fn ->
+      normalized = Algorithm.normalize!("deriveBits", algorithm)
+      check_key!(normalized, base_key, "deriveBits")
+      bits = Algorithm.call(normalized.name, :derive_bits, [normalized, base_key, length])
+      ArrayBuffer.new(bits)
+    end)
+  end
+
+  @doc """
+  Derives a new key of the algorithm `derived_key_type` from `base_key`,
+  as `deriveKey()`. The promise gives a `Web.CryptoKey`.
+
+  ## Examples
+
+      iex> key = Web.await(Web.SubtleCrypto.import_key("raw", "secret", "HKDF", false, ["deriveKey"]))
+      iex> algorithm = %{name: "HKDF", hash: "SHA-256", salt: "", info: ""}
+      iex> derived = Web.await(Web.SubtleCrypto.derive_key(algorithm, key, %{name: "AES-GCM", length: 128}, false, ["encrypt"]))
+      iex> derived.algorithm
+      %{name: "AES-GCM", length: 128}
+  """
+  @spec derive_key(algorithm(), CryptoKey.t(), algorithm(), boolean(), [String.t()]) ::
+          Promise.t()
+  def derive_key(algorithm, base_key, derived_key_type, extractable, usages) do
+    base_key = key!(base_key, "The base key")
+    extractable = extractable!(extractable)
+    usages = Crypto.usages!(usages)
+
+    settle(fn ->
+      normalized = Algorithm.normalize!("deriveBits", algorithm)
+      import_type = Algorithm.normalize!("importKey", derived_key_type)
+      length_type = Algorithm.normalize!("get key length", derived_key_type)
+      check_key!(normalized, base_key, "deriveKey")
+      length = Algorithm.call(length_type.name, :get_key_length, [length_type])
+      secret = Algorithm.call(normalized.name, :derive_bits, [normalized, base_key, length])
+      import!("raw-secret", secret, import_type, extractable, usages)
+    end)
+  end
+
+  # ---------------------------------------------------------------------------
+  # Wrap
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  Exports `key` in `format` and encrypts it with `wrapping_key`, as
+  `wrapKey()`. The promise gives a `Web.ArrayBuffer`. The format `"jwk"`
+  encrypts the JSON text of the key.
+
+  ## Examples
+
+      iex> kek = Web.await(Web.SubtleCrypto.generate_key(%{name: "AES-KW", length: 128}, false, ["wrapKey", "unwrapKey"]))
+      iex> key = Web.await(Web.SubtleCrypto.generate_key(%{name: "AES-GCM", length: 256}, true, ["encrypt"]))
+      iex> wrapped = Web.await(Web.SubtleCrypto.wrap_key("raw", key, kek, "AES-KW"))
+      iex> Web.ArrayBuffer.byte_length(wrapped)
+      40
+      iex> unwrapped = Web.await(Web.SubtleCrypto.unwrap_key("raw", wrapped, kek, "AES-KW", "AES-GCM", true, ["encrypt"]))
+      iex> raw = Web.await(Web.SubtleCrypto.export_key("raw", unwrapped))
+      iex> to_string(raw) == to_string(Web.await(Web.SubtleCrypto.export_key("raw", key)))
+      true
+  """
+  @spec wrap_key(key_format(), CryptoKey.t(), CryptoKey.t(), algorithm()) :: Promise.t()
+  def wrap_key(format, key, wrapping_key, wrap_algorithm) do
+    format = format!(format)
+    key = key!(key, "The key")
+    wrapping_key = key!(wrapping_key, "The wrapping key")
+
+    settle(fn ->
+      {operation, normalized} = normalize_wrap!("wrapKey", "encrypt", wrap_algorithm)
+      check_key!(normalized, wrapping_key, "wrapKey")
+
+      bytes =
+        case export!(format, key) do
+          bytes when is_binary(bytes) -> bytes
+          jwk -> JSON.encode!(jwk)
+        end
+
+      ArrayBuffer.new(run(operation, normalized, wrapping_key, bytes))
+    end)
+  end
+
+  @doc """
+  Decrypts `wrapped_key` with `unwrapping_key` and imports the result in
+  `format`, as `unwrapKey()`. The promise gives a `Web.CryptoKey`. See
+  `wrap_key/4`.
+  """
+  @spec unwrap_key(
+          key_format(),
+          buffer_source(),
+          CryptoKey.t(),
+          algorithm(),
+          algorithm(),
+          boolean(),
+          [String.t()]
+        ) :: Promise.t()
+  def unwrap_key(
+        format,
+        wrapped_key,
+        unwrapping_key,
+        unwrap_algorithm,
+        key_algorithm,
+        extractable,
+        usages
+      ) do
+    format = format!(format)
+    wrapped_key = Algorithm.bytes!(wrapped_key, "The wrapped key")
+    unwrapping_key = key!(unwrapping_key, "The unwrapping key")
+    extractable = extractable!(extractable)
+    usages = Crypto.usages!(usages)
+
+    settle(fn ->
+      {operation, normalized} = normalize_wrap!("unwrapKey", "decrypt", unwrap_algorithm)
+      import_type = Algorithm.normalize!("importKey", key_algorithm)
+      check_key!(normalized, unwrapping_key, "unwrapKey")
+      bytes = run(operation, normalized, unwrapping_key, wrapped_key)
+      key_data = if format == "jwk", do: parse_jwk!(bytes), else: bytes
+      import!(format, key_data, import_type, extractable, usages)
+    end)
+  end
+
+  # The algorithm of `wrapKey()` and `unwrapKey()`: an algorithm of the
+  # operation "wrapKey" or "unwrapKey", else of "encrypt" or "decrypt".
+  defp normalize_wrap!(operation, fallback, algorithm) do
+    case Algorithm.normalize(operation, algorithm) do
+      {:ok, normalized} -> {operation, normalized}
+      {:error, _error} -> {fallback, Algorithm.normalize!(fallback, algorithm)}
+    end
+  end
+
+  # The steps "parse a JWK": the JSON text of a `JsonWebKey`, with the
+  # member `kty`.
+  defp parse_jwk!(bytes) do
+    with {:ok, %{} = json} <- JSON.decode(bytes),
+         jwk = to_jwk(json),
+         true <- Map.has_key?(jwk, :kty) do
+      Crypto.jwk!(jwk)
+    else
+      _error -> Crypto.error!("DataError", "The unwrapped key is not a JSON Web Key.")
+    end
+  end
+
+  @jwk_members ~w(kty use key_ops alg ext crv x y d n e p q dp dq qi oth k)
+  @prime_members ~w(r d t)
+
+  defp to_jwk(json) do
+    for {name, value} <- json, name in @jwk_members, value != nil, into: %{} do
+      {String.to_existing_atom(name), if(name == "oth", do: other_primes(value), else: value)}
+    end
+  end
+
+  defp other_primes(list) when is_list(list) do
+    Enum.map(list, fn
+      %{} = info ->
+        for {name, value} <- info, name in @prime_members, into: %{} do
+          {String.to_existing_atom(name), value}
+        end
+
+      other ->
+        other
+    end)
+  end
+
+  defp other_primes(other), do: other
+
+  # ---------------------------------------------------------------------------
+  # The steps that the operations share
+  # ---------------------------------------------------------------------------
+
+  # Runs the steps of an operation and settles the promise: an error of
+  # the Standard rejects the promise.
+  defp settle(fun) do
+    Promise.resolve(fun.())
+  rescue
+    error in [DOMException, TypeError] -> Promise.reject(error)
+  end
+
+  # The function of an algorithm module for each operation on bytes.
+  @functions %{
+    "encrypt" => :encrypt,
+    "decrypt" => :decrypt,
+    "sign" => :sign,
+    "wrapKey" => :wrap_key,
+    "unwrapKey" => :unwrap_key
+  }
+
+  defp run(operation, normalized, key, bytes) do
+    Algorithm.call(normalized.name, Map.fetch!(@functions, operation), [normalized, key, bytes])
+  end
+
+  # The checks of the key: the algorithm of the key is the algorithm of
+  # the operation, and the key has the usage.
+  defp check_key!(%{name: name}, %CryptoKey{} = key, usage) do
+    if key.algorithm.name != name do
+      Crypto.error!("InvalidAccessError", "The key is not a key of the algorithm #{name}.")
+    end
+
+    if usage not in key.usages do
+      Crypto.error!("InvalidAccessError", "The key does not have the usage #{usage}.")
+    end
+
+    :ok
+  end
+
+  # A secret key or a private key must have a usage.
+  defp check_usages!(%CryptoKey{type: type, usages: []}) when type in ["secret", "private"] do
+    Crypto.error!("SyntaxError", "A #{type} key must have one or more usages.")
+  end
+
+  defp check_usages!(key), do: key
+
+  # The conversions of WebIDL.
+
+  defp key!(%CryptoKey{} = key, _what), do: key
+  defp key!(_value, what), do: raise(TypeError, "#{what} must be a Web.CryptoKey.")
+
+  defp extractable!(value) when is_boolean(value), do: value
+  defp extractable!(_value), do: raise(TypeError, "The argument extractable must be a boolean.")
+
+  defp format!(format) when format in @formats, do: format
+
+  defp format!(_format) do
+    raise TypeError, "The format must be a value of the enumeration KeyFormat."
+  end
+
+  defp key_data!("jwk", %{} = jwk) when not is_struct(jwk), do: Crypto.jwk!(jwk)
+
+  defp key_data!("jwk", _data),
+    do: raise(TypeError, "The key data of the format jwk must be a map.")
+
+  defp key_data!(_format, data), do: Algorithm.bytes!(data, "The key data")
+
+  defp length!(nil), do: nil
+  defp length!(length) when is_integer(length) and length in 0..0xFFFF_FFFF, do: length
+
+  defp length!(_length) do
+    raise TypeError, "The length must be nil or an integer from 0 to 4294967295."
+  end
+end

@@ -288,7 +288,9 @@ defmodule Web.Internal.StructuredData do
     Web.TextEncoder,
     Web.URL,
     Web.URLPattern,
-    Web.URLSearchParams
+    Web.URLSearchParams,
+    Web.Crypto,
+    Web.SubtleCrypto
   ]
 
   defp scan(%module{}, _special?, _env) when module in @platform_objects do

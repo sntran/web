@@ -101,6 +101,11 @@ defmodule Web.ReadableStreamBYOBReader do
   # check of the lock. A detached buffer has the byte length 0.
   defp view_refusal(view, min) do
     cond do
+      # WebIDL refuses a view of a resizable buffer: the argument has no
+      # [AllowResizable].
+      ArrayBuffer.resizable?(view.buffer) ->
+        TypeError.exception("A BYOB read cannot use a view of a resizable ArrayBuffer.")
+
       view.byte_length == 0 ->
         TypeError.exception("A BYOB read needs a view with a byte length above zero.")
 

@@ -1,0 +1,10 @@
+{
+  "harness": "OK",
+  "failures": {
+    "a TypeError message should be converted to a string": "runner: a JavaScript object or symbol is a reference in the library, thus its clone is the same value",
+    "a TypeError message should not be preserved if it is a getter": "runner: a JavaScript object or symbol is a reference in the library, thus its clone is the same value",
+    "other attributes of a TypeError should not be preserved": "runner: a JavaScript object or symbol is a reference in the library, thus its clone is the same value",
+    "reason with a type of 'function' should be rejected and error the stream": "runner: a JavaScript object or symbol is a reference in the library, thus its clone is the same value",
+    "reason with a type of 'symbol' should be rejected and error the stream": "runner: a JavaScript object or symbol is a reference in the library, thus its clone is the same value"
+  }
+}

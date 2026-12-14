@@ -169,6 +169,20 @@ defmodule Web.ReadableByteStreamTest do
       assert bytes(value) == "hello"
     end
 
+    test "refuse a view of a resizable buffer: WebIDL has no [AllowResizable]",
+         %{reader: reader} do
+      buffer = ArrayBuffer.new(4, max_byte_length: 8)
+
+      for view <- [Uint8Array.new(buffer), Uint8Array.new(buffer, 0, 2)] do
+        assert %TypeError{message: "A BYOB read cannot use a view of a resizable ArrayBuffer."} =
+                 catch_exit(await(BYOBReader.read(reader, view)))
+      end
+
+      refute ArrayBuffer.detached?(buffer)
+      assert %{value: value} = await(BYOBReader.read(reader, view(5)))
+      assert bytes(value) == "hello"
+    end
+
     test "lock the stream for BYOB reads only", %{reader: reader} do
       assert StreamEngine.read(reader.controller_pid) == {:error, :not_locked_by_reader}
     end
@@ -314,6 +328,14 @@ defmodule Web.ReadableByteStreamTest do
       end
 
       assert_raise TypeError, fn -> Request.respond_with_new_view(request, :view) end
+
+      resizable = Uint8Array.new(ArrayBuffer.new("abcd", max_byte_length: 4), 1, 2)
+
+      assert_raise TypeError, "The new view cannot be a view of a resizable ArrayBuffer.", fn ->
+        Request.respond_with_new_view(request, resizable)
+      end
+
+      refute ArrayBuffer.detached?(resizable.buffer)
 
       new_view = Uint8Array.new(ArrayBuffer.new("abcd"), 1, 1)
       :ok = Request.respond_with_new_view(request, new_view)
@@ -578,6 +600,14 @@ defmodule Web.ReadableByteStreamTest do
       end
 
       assert_raise TypeError, fn -> Controller.enqueue(controller, :chunk) end
+
+      resizable = Uint8Array.new(ArrayBuffer.new("abcd", max_byte_length: 4))
+
+      assert_raise TypeError,
+                   "The chunk of a byte stream cannot be a view of a resizable ArrayBuffer.",
+                   fn -> Controller.enqueue(controller, resizable) end
+
+      refute ArrayBuffer.detached?(resizable.buffer)
 
       # A default read gives a view of the buffer of the chunk.
       reader = ReadableStream.get_reader(stream)

@@ -99,6 +99,12 @@ defmodule Web.ReadableStreamBYOBRequest do
   """
   @spec respond_with_new_view(t(), Uint8Array.t() | binary()) :: :ok
   def respond_with_new_view(%__MODULE__{} = request, %Uint8Array{} = view) do
+    # WebIDL refuses a view of a resizable buffer: the argument has no
+    # [AllowResizable].
+    if ArrayBuffer.resizable?(view.buffer) do
+      raise TypeError, "The new view cannot be a view of a resizable ArrayBuffer."
+    end
+
     send_request(request, {:byob_respond_with_new_view, request.id, view})
   end
 

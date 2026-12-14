@@ -2,8 +2,8 @@
 // `page_window/1` in `Web.Test.QuickJS.Bridge`. The global object is the
 // window, with `postMessage()` of the HTML Standard. The library serializes
 // the message at the call, and a process of the run fires the event
-// `message` at the window. The bridge gives the call of the listener to
-// JavaScript as a task, as for a port.
+// `message` at the window when the bridge runs its task: after the script
+// and its microtasks, in the sequence of the posts.
 
 // The next event of a type at the window.
 function nextEvent(type = "message") {
@@ -57,6 +57,14 @@ promise_test(async () => {
   window.onmessage = null;
   assert_array_equals(log, ["script", "microtask", "message 1 at the window", "message 2 at the window"]);
 }, "The event message comes in a task after the script and its microtasks");
+
+promise_test(async () => {
+  window.postMessage("first", "*");
+  postMessage("second", "*");
+  const first = await nextEvent();
+  const second = await nextEvent();
+  assert_array_equals([first.data, second.data], ["first", "second"]);
+}, "A listener that the script adds after postMessage() gets the event");
 
 promise_test(async () => {
   const value = { list: [1, 2] };

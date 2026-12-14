@@ -317,11 +317,13 @@ defmodule Web.Internal.MessagePort do
   defp pump(state), do: state
 
   defp deliver(%{record: record, snapshot: snapshot}, number, state) do
-    # The holder of this port becomes the holder of each port in the
-    # message.
+    # The holder of this port becomes the holder of each port and of each
+    # stream in the message.
     Enum.each(record.ports, fn %{address: pid, token: token} ->
       send(pid, {:set_holder, token, state.holder})
     end)
+
+    StructuredData.hold(record, state.holder)
 
     build = {__MODULE__, :message_event, [record, handle(state)]}
     MessageTarget.run(state.target, build, snapshot, {self(), number})

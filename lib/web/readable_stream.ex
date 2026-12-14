@@ -21,6 +21,26 @@ defmodule Web.ReadableStream do
   starts one read from the source, and the chunk of that read goes to the two branches. Thus
   the faster branch sets the speed: a branch that no process reads keeps each chunk in its
   queue, and does not slow down the other branch.
+
+  ## Transfer
+
+  A stream in the option `:transfer` of `Web.structured_clone/2`, or in the transfer list of
+  `Web.MessagePort.post_message/3`, moves, as the transfer steps of the Streams Standard
+  specify. The clone has a new stream, and the stream of the list is locked: only the new
+  stream reads it. A stream that is locked cannot move: the function raises
+  `Web.DOMException` with the name `DataCloneError`.
+
+  The new stream gives a structured clone of each chunk. A chunk that cannot be cloned puts
+  the two streams in the errored state with a `DataCloneError`. The end of the stream of the
+  list, and the reason of its error, go to the new stream. A cancel of the new stream cancels
+  the stream of the list with a clone of the reason, and does not wait for it. The new stream
+  has the high water mark 0, and reads one chunk ahead.
+
+  The new stream belongs to the process that gets it: the process that calls
+  `Web.structured_clone/2`, or the process that holds the port that gets the message. Thus
+  that process can read the new stream after the process that sent it stopped. The stream of
+  the list stays while the new stream runs. When the process of the stream of the list stops,
+  the new stream gives the chunk that it has, and then it is errored with a `Web.TypeError`.
   """
 
   use Web.Stream

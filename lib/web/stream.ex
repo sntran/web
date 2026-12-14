@@ -39,6 +39,7 @@ defmodule Web.Stream do
   alias Web.Internal.ByteStreamController
   alias Web.Internal.LazyStream
   alias Web.Internal.QueuingStrategy
+  alias Web.Internal.StreamTransfer
 
   # ---------------------------------------------------------------------------
   # Behavior definition
@@ -215,7 +216,10 @@ defmodule Web.Stream do
     lazy_key: nil,
     # The copies of a stream with no process that got this process and take
     # its lock next: monitor => pid. See "Lifetime".
-    keepers: %{}
+    keepers: %{},
+    # The original stream of a stream that a transfer made, and the requests
+    # to it: see "Transferred streams".
+    transfer: nil
   ]
 
   # ---------------------------------------------------------------------------
@@ -796,7 +800,16 @@ defmodule Web.Stream do
         {type, state, actions} -> {type, state, actions}
       end
 
-    init_data(started, module, {opts, internal}, snapshot, owner, hwm, strategy)
+    # The stream that a transfer makes takes the lock of the original stream
+    # first. A stream that is locked now gives no new stream.
+    case transfer_lock(Keyword.get(internal, :transfer)) do
+      {:ok, transfer} ->
+        internal = Keyword.put(internal, :transfer, transfer)
+        init_data(started, module, {opts, internal}, snapshot, owner, hwm, strategy)
+
+      :ignore ->
+        :ignore
+    end
   end
 
   defp init_data(
@@ -839,7 +852,8 @@ defmodule Web.Stream do
       source_watch: watch_source(Keyword.get(internal, :watch_source)),
       direct_pull: Keyword.get(internal, :direct_pull),
       transform: transform_side(Keyword.get(opts, :transform)),
-      lazy_key: Keyword.get(internal, :registry_key)
+      lazy_key: Keyword.get(internal, :registry_key),
+      transfer: Keyword.get(internal, :transfer)
     }
 
     # A different stream process has the key, or the start is old: this
@@ -908,6 +922,7 @@ defmodule Web.Stream do
 
   def terminate(_reason, _state, data) do
     if data.active_task, do: kill_task(data.active_task)
+    transfer_stop(data.transfer)
 
     case Process.get(@worker_key) do
       pid when is_pid(pid) -> stop_worker(pid)
@@ -1599,6 +1614,33 @@ defmodule Web.Stream do
     {:keep_state_and_data, [{:reply, from, data.disturbed}]}
   end
 
+  # The abort callback of a transferred writable stream: see "Transferred
+  # streams".
+  defp handle_common(:cast, {:transfer_abort, reason}, _state, %{transfer: %{sink: _}} = data) do
+    {:keep_state, %{data | transfer: abort_original(data.transfer, reason)}}
+  end
+
+  # The undo of a transfer: the new stream releases the lock of the
+  # original stream, and stops with no callback. See
+  # `Web.Internal.StreamTransfer.undo/1`.
+  defp handle_common({:call, _from}, :transfer_undo, _state, %{transfer: %{} = transfer} = data) do
+    {original, side} =
+      case transfer do
+        %{source: pid} -> {pid, :reader}
+        %{sink: pid} -> {pid, :writer}
+      end
+
+    _released = call(original, {:release_lock, side, self()}, :ok)
+    {:stop, :normal, data}
+  end
+
+  # The process that holds a transferred stream: the stream gets a new
+  # owner. See "Transferred streams".
+  defp handle_common(:cast, {:adopt, pid}, _state, data) do
+    if data.owner_ref, do: Process.demonitor(data.owner_ref, [:flush])
+    {:keep_state, %{data | owner_ref: Process.monitor(pid), owner_down_reason: nil}}
+  end
+
   # A copy of a stream with no process got this process, and takes its lock
   # next. The process stays for the copy until the copy takes its lock or
   # stops: see `unread_linger/1`.
@@ -1858,6 +1900,29 @@ defmodule Web.Stream do
       :keep_state_and_data
     end
   end
+
+  # The answers of the original stream of a transferred stream: see
+  # "Transferred streams".
+  defp handle_common(:info, {ref, reply}, state, %{transfer: %{read: ref}} = data)
+       when is_reference(ref),
+       do: transfer_read_reply(reply, state, data)
+
+  defp handle_common(:info, {ref, reply}, _state, %{transfer: %{closed: ref}} = data)
+       when is_reference(ref),
+       do: transfer_sink_closed(reply, data)
+
+  defp handle_common(:info, {ref, _reply}, _state, %{transfer: %{written: ref}} = data)
+       when is_reference(ref),
+       do: transfer_written(data)
+
+  defp handle_common(
+         :info,
+         {:DOWN, ref, :process, _pid, _reason},
+         state,
+         %{transfer: %{monitor: ref}} = data
+       )
+       when is_reference(ref),
+       do: transfer_down(state, data)
 
   # The result of a callback while a public abort runs the listeners of the
   # signal: the stream handles it after the abort.
@@ -2541,6 +2606,8 @@ defmodule Web.Stream do
   defp do_trigger_pull(%{transform: %{side: :readable}} = data) do
     {:keep_state, transform_backpressure(data, false)}
   end
+
+  defp do_trigger_pull(%{transfer: %{source: _}} = data), do: transfer_pull(data)
 
   defp do_trigger_pull(%{module: module, impl_state: impl_state} = data) do
     case data.direct_pull do
@@ -3380,6 +3447,19 @@ defmodule Web.Stream do
     })
   end
 
+  # A write of a transferred stream: see "Transferred streams".
+  defp run_write_task(%{transfer: %{sink: sink}} = data, request) do
+    {from, _pid, _chunk} = request
+    ref = make_ref()
+    send(sink, {:"$gen_call", {self(), ref}, {:ready, self()}})
+    task = %{ref: ref, pid: sink, external: true, transfer: true}
+
+    data
+    |> Map.put(:pending_write_request, request)
+    |> set_active_task(task, {:write, from})
+    |> refresh_backpressure()
+  end
+
   defp run_write_task(data, request) do
     {from, _pid, chunk} = request
     module = data.module
@@ -3404,6 +3484,16 @@ defmodule Web.Stream do
     |> Map.put(:pending_write_request, request)
     |> set_active_task(task, {:write, from})
     |> refresh_backpressure()
+  end
+
+  # The close of a transferred stream closes the original stream after the
+  # writes, and does not wait for it: see "Transferred streams".
+  defp start_flush_task(%{transfer: %{sink: sink}} = data) do
+    transfer_send(sink, {:close, self()})
+    ref = make_ref()
+    send(self(), {ref, {:ok, data.impl_state}})
+    task = %{ref: ref, pid: sink, external: true}
+    {:next_state, :closing, set_active_task(data, task, {:flush, data.pending_close_request})}
   end
 
   defp start_flush_task(data) do
@@ -3496,6 +3586,15 @@ defmodule Web.Stream do
   # ---------------------------------------------------------------------------
   # Task result handling
   # ---------------------------------------------------------------------------
+
+  # The answer of the original stream to the request `ready` of a write of
+  # a transferred stream: see "Transferred streams".
+  defp handle_task_result(
+         reply,
+         state,
+         %{active_task: %{transfer: true}, active_operation: {:write, _from}} = data
+       ),
+       do: transfer_write(reply, state, data)
 
   # The transformer called `terminate`, and then its write failed. The
   # write rejects with the failure. A readable side with chunks in its queue
@@ -4898,6 +4997,256 @@ defmodule Web.Stream do
 
     Enum.reduce(updates, data, fn {key, value}, acc -> Map.put(acc, key, value) end)
   end
+
+  # ---------------------------------------------------------------------------
+  # Transferred streams
+  #
+  # A transfer of a stream (see `Web.Internal.StreamTransfer`) makes a new
+  # stream process. The Streams Standard connects the original stream and
+  # the new stream with a pipe, a message port, and a stream of the other
+  # type. Here the new stream holds the lock of the original stream, and
+  # sends its requests directly. The behavior that a caller can see is the
+  # same. See `tla/StreamTransfer.tla`.
+  #
+  # A new readable stream (`source`) has the high water mark 0. It holds the
+  # reader lock of the original stream, and always has one read of the
+  # original stream that is not complete, or one answer of a read (`held`).
+  # The first read starts with the transfer: the transfer relieves the
+  # backpressure of the original stream, as the pipe of the Standard does.
+  #
+  #   * A pull of the new stream takes the chunk that it holds, or waits
+  #     for the answer of the read. The new stream enqueues a clone of the
+  #     chunk, and starts the next read. Thus the Standard serializes a
+  #     chunk only when the other side pulls.
+  #   * The end of the original stream (a close or an error) does not wait
+  #     for a pull. It comes after the chunk that the new stream holds.
+  #   * A chunk or a reason that the clone refuses puts the new stream in the
+  #     errored state with the `DataCloneError`, and cancels the original
+  #     stream with it.
+  #   * A cancel of the new stream cancels the original stream with a clone
+  #     of the reason, and does not wait for the cancel of its source.
+  #
+  # A new writable stream (`sink`) has the high water mark 1. It holds the
+  # writer lock of the original stream:
+  #
+  #   * A write waits until the original stream is ready (the request
+  #     `ready`), and then writes a clone of the chunk. It does not wait for
+  #     the write of the original stream. Thus the original stream has the
+  #     chunks of the pipe of the Standard, and the new stream one more.
+  #   * The close closes the original stream after the writes, and does not
+  #     wait.
+  #   * An abort (or a chunk that the clone refuses) aborts the original
+  #     stream after its writes are complete, as the shutdown of a pipe.
+  #   * An error of the original stream comes in the answer to the request
+  #     `wait_closed`, and puts the new stream in the errored state with a
+  #     clone of the error.
+  #
+  # Per chunk, a readable stream costs the read of the reader (two
+  # messages) and the read of the original stream (two messages). A
+  # writable stream costs the write of the writer (two messages), the
+  # request `ready` (two messages), and the write of the original stream
+  # (two messages).
+  # ---------------------------------------------------------------------------
+
+  defp transfer_lock(nil), do: {:ok, nil}
+
+  defp transfer_lock({:source, pid}) do
+    case call(pid, {:get_reader, self()}, {:error, :released}) do
+      {:ok, _lock} ->
+        transfer = %{source: pid, monitor: Process.monitor(pid), read: nil, held: nil}
+        {:ok, read_ahead(transfer)}
+
+      {:error, _reason} ->
+        :ignore
+    end
+  end
+
+  defp transfer_lock({:sink, pid}) do
+    case call(pid, {:get_writer, self(), :writer}, {:error, :released}) do
+      {:ok, _lock} ->
+        closed = make_ref()
+        send(pid, {:"$gen_call", {self(), closed}, {:wait_closed, :writer, self()}})
+
+        {:ok,
+         %{
+           sink: pid,
+           monitor: Process.monitor(pid),
+           closed: closed,
+           # The tag of the writes of the original stream, and the number of
+           # writes that are not complete.
+           written: make_ref(),
+           writes: 0,
+           # `nil`, `{:pending, reason}` until the writes are complete, or
+           # `:sent`.
+           abort: nil
+         }}
+
+      {:error, _reason} ->
+        :ignore
+    end
+  end
+
+  # The next read of the original stream. When the original stream stopped,
+  # the answer is `:gone`.
+  defp read_ahead(%{monitor: nil} = transfer) do
+    ref = make_ref()
+    send(self(), {ref, :gone})
+    %{transfer | read: ref}
+  end
+
+  defp read_ahead(transfer) do
+    ref = make_ref()
+    send(transfer.source, {:"$gen_call", {self(), ref}, {:read, self()}})
+    %{transfer | read: ref}
+  end
+
+  defp transfer_pull(%{transfer: %{held: nil}} = data), do: {:keep_state, %{data | pulling: true}}
+
+  defp transfer_pull(%{transfer: %{held: reply} = transfer} = data),
+    do: deliver_read(reply, %{data | transfer: %{transfer | held: nil}})
+
+  # A chunk waits for a pull. The end of the original stream does not wait.
+  defp transfer_read_reply(reply, state, %{transfer: transfer} = data) do
+    data = %{data | transfer: %{transfer | read: nil}}
+
+    cond do
+      state in [:closed, :errored] ->
+        {:keep_state, data}
+
+      match?({:ok, _chunk}, reply) and not data.pulling ->
+        {:keep_state, put_in(data.transfer.held, reply)}
+
+      true ->
+        deliver_read(reply, data)
+    end
+  end
+
+  defp deliver_read({:ok, chunk}, data) do
+    case transfer_clone(chunk) do
+      {:ok, copy} ->
+        actions = [{:next_event, :cast, {:enqueue, copy}} | after_pull_actions(data)]
+        data = %{data | pulling: false, pull_again: false, transfer: read_ahead(data.transfer)}
+        {:keep_state, data, actions}
+
+      {:error, error} ->
+        terminate(data.transfer.source, :cancel, error)
+        fail_stream(error, %{data | pulling: false})
+    end
+  end
+
+  defp deliver_read(:done, data), do: {:keep_state, data, [{:next_event, :cast, :close}]}
+
+  defp deliver_read({:error, {:errored, reason}}, data) do
+    {:keep_state, data, [{:next_event, :cast, {:error, clone_or_error(reason)}}]}
+  end
+
+  defp deliver_read(_gone, data) do
+    {:keep_state, data, [{:next_event, :cast, {:error, original_gone_error()}}]}
+  end
+
+  # The original stream of a writable stream is closed or errored.
+  defp transfer_sink_closed({:error, {:errored, reason}}, data) do
+    {:keep_state, put_in(data.transfer.closed, nil),
+     [{:next_event, :cast, {:error, clone_or_error(reason)}}]}
+  end
+
+  defp transfer_sink_closed(_closed, data), do: {:keep_state, put_in(data.transfer.closed, nil)}
+
+  defp transfer_written(%{transfer: transfer} = data) do
+    transfer = %{transfer | writes: transfer.writes - 1}
+
+    case transfer do
+      %{writes: 0, abort: {:pending, reason}} ->
+        transfer_send(transfer.sink, {:abort, self(), reason})
+        {:keep_state, %{data | transfer: %{transfer | abort: :sent}}}
+
+      _other ->
+        {:keep_state, %{data | transfer: transfer}}
+    end
+  end
+
+  # The original stream stopped. A read that waits gets `:gone`. A write
+  # that waits is complete, and the new stream goes to the errored state.
+  defp transfer_down(state, %{transfer: %{source: _} = transfer} = data) do
+    data = %{data | transfer: %{transfer | monitor: nil}}
+
+    if transfer.read,
+      do: transfer_read_reply(:gone, state, data),
+      else: {:keep_state, data}
+  end
+
+  defp transfer_down(_state, data) do
+    actions =
+      case data.active_task do
+        %{transfer: true, ref: ref} -> [{:next_event, :info, {ref, :gone}}]
+        _other -> []
+      end
+
+    {:keep_state, put_in(data.transfer.monitor, nil),
+     [{:next_event, :cast, {:error, original_gone_error()}} | actions]}
+  end
+
+  # The original stream is ready: the write sends a clone of the chunk. An
+  # original stream that is not writable gets no chunk, and its error comes
+  # in the answer to `wait_closed`: the write is complete, as the write of
+  # the Standard after the message "error".
+  defp transfer_write(:ok, state, %{pending_write_request: {_from, _pid, chunk}} = data) do
+    transfer = data.transfer
+
+    case transfer_clone(chunk) do
+      {:ok, copy} ->
+        send(transfer.sink, {:"$gen_call", {self(), transfer.written}, {:write, self(), copy}})
+        data = %{data | transfer: %{transfer | writes: transfer.writes + 1}}
+        handle_task_result({:ok, data.impl_state}, state, %{data | active_task: nil})
+
+      {:error, error} ->
+        data = %{data | transfer: abort_original(transfer, error)}
+        handle_task_result({:error, error}, state, %{data | active_task: nil})
+    end
+  end
+
+  defp transfer_write(_not_writable, state, data),
+    do: handle_task_result({:ok, data.impl_state}, state, %{data | active_task: nil})
+
+  # The abort of the original stream comes after its writes. The first
+  # reason stays: an abort after the error of a chunk that cannot be cloned
+  # does not change it.
+  defp abort_original(%{abort: nil, writes: 0} = transfer, reason) do
+    transfer_send(transfer.sink, {:abort, self(), reason})
+    %{transfer | abort: :sent}
+  end
+
+  defp abort_original(%{abort: nil} = transfer, reason),
+    do: %{transfer | abort: {:pending, reason}}
+
+  defp abort_original(transfer, _reason), do: transfer
+
+  # A transferred writable stream that stops sends the abort that waits for
+  # the writes of the original stream. The original stream completes its
+  # write in flight, and rejects the writes of its queue.
+  defp transfer_stop(%{abort: {:pending, reason}, sink: sink}),
+    do: transfer_send(sink, {:abort, self(), reason})
+
+  defp transfer_stop(_transfer), do: :ok
+
+  # A call with no answer: the answer goes to an alias that is not active.
+  defp transfer_send(pid, request) do
+    alias = :erlang.alias()
+    :erlang.unalias(alias)
+    send(pid, {:"$gen_call", {self(), [:alias | alias]}, request})
+  end
+
+  defp transfer_clone(value), do: StreamTransfer.clone(value)
+
+  defp clone_or_error(value) do
+    case transfer_clone(value) do
+      {:ok, copy} -> copy
+      {:error, error} -> error
+    end
+  end
+
+  defp original_gone_error,
+    do: Web.TypeError.exception("The original stream of the transfer stopped.")
 
   # ---------------------------------------------------------------------------
   # Ambient AbortSignal binding

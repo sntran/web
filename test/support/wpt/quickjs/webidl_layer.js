@@ -297,7 +297,8 @@
   const callBuffers = [];
 
   // A buffer goes with all its bytes, and a view with its bounds. A
-  // detached buffer has no bytes (`d`).
+  // detached buffer has no bytes (`d`). A resizable buffer has its maximum
+  // length (`m`), and a view that tracks the length of its buffer has `tr`.
   function bufferValue(value) {
     const isView = ArrayBuffer.isView(value);
     const buffer = isView ? value.buffer : value;
@@ -310,11 +311,38 @@
     const entry = { k: key };
     if (buffer.detached) entry.d = 1;
     else entry.b = Array.from(new Uint8Array(buffer));
+    if (!buffer.detached && buffer.resizable) entry.m = buffer.maxByteLength;
     if (isView) {
       entry.o = value.byteOffset;
       entry.l = value.byteLength;
+      if (tracksLength(value)) entry.tr = 1;
     }
     return entry;
+  }
+
+  // JavaScript has no getter that tells if a view tracks the length of its
+  // resizable buffer. The layer changes the length by one byte, reads the
+  // end of the view, and puts the length and the bytes back. A view that
+  // cannot show the difference (at the maximum length, with no bytes) acts
+  // as a view with a length.
+  function tracksLength(view) {
+    const buffer = view.buffer;
+    if (buffer.detached || !buffer.resizable) return false;
+    const length = buffer.byteLength;
+    if (view.byteOffset + view.byteLength !== length) return false;
+    if (length < buffer.maxByteLength) {
+      buffer.resize(length + 1);
+      const tracks = view.byteOffset + view.byteLength === length + 1;
+      buffer.resize(length);
+      return tracks;
+    }
+    if (view.byteOffset === length) return false;
+    const last = new Uint8Array(buffer, length - 1, 1)[0];
+    buffer.resize(length - 1);
+    const tracks = view.byteOffset + view.byteLength === length - 1;
+    buffer.resize(length);
+    new Uint8Array(buffer, length - 1, 1)[0] = last;
+    return tracks;
   }
 
   // The changes of the watched buffers since the last request: the bytes
@@ -369,7 +397,7 @@
     if (cached !== undefined) return cached;
     let buffer = entry.k === undefined ? undefined : watched.get(entry.k)?.buffer;
     if (buffer === undefined) {
-      buffer = new ArrayBuffer(entry.d ? 0 : entry.b.length);
+      buffer = new ArrayBuffer(entry.d ? 0 : entry.b.length, bufferOptions(entry));
       if (!entry.d) new Uint8Array(buffer).set(entry.b);
       if (entry.d) buffer.transfer();
       if (entry.k !== undefined && !entry.d) {
@@ -378,9 +406,15 @@
       }
     }
     if (entry.a) return buffer;
-    const view = buffer.detached ? detachedView() : new Uint8Array(buffer, entry.o, entry.l);
+    const view = buffer.detached ? detachedView()
+      : entry.tr ? new Uint8Array(buffer, entry.o) : new Uint8Array(buffer, entry.o, entry.l);
     if (entry.v !== undefined) views.set(entry.v, view);
     return view;
+  }
+
+  // The options of a resizable buffer of the library.
+  function bufferOptions(entry) {
+    return entry.m === undefined ? undefined : { maxByteLength: entry.m };
   }
 
   const arrayBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
@@ -1143,7 +1177,7 @@
       case "r": return keep(new RegExp(deserializeString(node.s), node.f));
       case "dx": return keep(new DOMException(deserializeString(node.m), deserializeString(node.n)));
       case "ab": {
-        const buffer = new ArrayBuffer(node.d ? 0 : node.b.length);
+        const buffer = new ArrayBuffer(node.d ? 0 : node.b.length, bufferOptions(node));
         if (node.d) buffer.transfer();
         else new Uint8Array(buffer).set(node.b);
         return keep(buffer);
@@ -1151,6 +1185,7 @@
       case "v": {
         const buffer = deserialize(node.ab, memory);
         const C = viewConstructors[node.y];
+        if (node.tr) return keep(new C(buffer, node.o));
         const length = node.y === "DataView" ? node.l : node.l / C.BYTES_PER_ELEMENT;
         return keep(new C(buffer, node.o, length));
       }
@@ -1731,7 +1766,9 @@
       defineMethod(target, opName, required, promiseSteps(first.idlType, function (...values) {
         const definition = select(overloads, values);
         const returnType = definition.idlType;
-        const self = isStatic ? null : { $h: handleOf(this, name, opName) };
+        // WebIDL: an operation with no `this`, such as `postMessage()` of
+        // the window with no object, acts on the global object.
+        const self = isStatic ? null : { $h: handleOf(this ?? globalThis, name, opName) };
         const args = convertArguments(name, opName, definition.arguments, values);
         // `p`: the result is a promise. A library function can give
         // `{:ok, value}` or `{:error, reason}` in place of a promise.

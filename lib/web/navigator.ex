@@ -10,8 +10,7 @@ defmodule Web.Navigator do
 
   ## Examples
 
-      iex> Web.Navigator.user_agent() == "web/" <> to_string(Application.spec(:web, :vsn))
-      true
+      iex> "web/" <> _version = Web.Navigator.user_agent()
       iex> Web.Navigator.locks()
       %Web.LockManager{}
   """
@@ -27,6 +26,13 @@ defmodule Web.Navigator do
   Gives the default `User-Agent` value of the runtime, as
   `navigator.userAgent`: the value of the header `User-Agent` that
   `Web.fetch/2` sends when the request has no such header.
+
+  The value is the name and the version of the package, with the versions
+  of Elixir and Erlang/OTP in a comment, as RFC 9110 gives for the header
+  `User-Agent`: for example `"web/0.5.0 (Elixir 1.20.5; OTP 29)"`. The
+  setting `config :web, user_agent: "MyApp/1.0"` gives another value. The
+  application reads the setting at its start, and stops with an
+  `ArgumentError` for a value that does not follow the grammar of RFC 9110.
   """
   @spec user_agent() :: String.t()
   def user_agent, do: HTTP.user_agent()

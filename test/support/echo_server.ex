@@ -110,11 +110,10 @@ defmodule Web.Test.EchoServer do
     end
   end
 
+  # The headers are a query string: a value can have each character, also
+  # `;`, as in the default `User-Agent` value.
   defp respond(socket, method, "/echo" <> _query, headers, body) do
-    header_text =
-      headers
-      |> Enum.sort()
-      |> Enum.map_join(";", fn {name, value} -> "#{name}=#{value}" end)
+    header_text = headers |> Enum.sort() |> URI.encode_query()
 
     send_response(socket, 200, [], Enum.join([method, header_text, body], "\n"))
   end

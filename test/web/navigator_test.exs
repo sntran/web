@@ -8,7 +8,7 @@ defmodule Web.NavigatorTest do
 
   test "the user agent is the default value of the header User-Agent of fetch" do
     assert Navigator.user_agent() == HTTP.user_agent()
-    assert Navigator.user_agent() =~ ~r{\Aweb/\d+\.\d+\.\d+}
+    assert Navigator.user_agent() =~ ~r{\Aweb/\d+\.\d+\.\d+ \(Elixir [^;()]+; OTP \d+\)\z}
   end
 
   test "locks gives the LockManager object" do

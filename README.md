@@ -411,7 +411,13 @@ HTTP/1.1 (RFC 9112) and for HTTP/2 (RFC 9113, with the header compression of
 RFC 7541): the library has no dependency for HTTP. Its sockets come from the
 TCP and TLS client of `Web.connect/2`: the library has one client for
 `connect`, for `fetch`, and for a `tcp:` URL. A request with no header
-`User-Agent` gets the value `web/<version>`. A TLS connection offers the
+`User-Agent` gets the name and the version of the package, with the versions
+of Elixir and Erlang/OTP in a comment, as RFC 9110 gives for the header: for
+example `web/0.5.0 (Elixir 1.20.5; OTP 29)`. `navigator.userAgent`
+(`Web.Navigator.user_agent/0`) has the same value. The setting
+`config :web, user_agent: "MyApp/1.0"` gives another value. The application
+reads the setting at its start, and does not start with a value that does
+not follow the grammar of RFC 9110. A TLS connection offers the
 default cipher suites of Erlang/OTP, without the suites that RFC 9113
 prohibits for HTTP/2. Each origin (a scheme, a host, and a
 port) has a pool of 25 connections. A request waits for a free connection
@@ -1339,7 +1345,7 @@ await(LockManager.request("report", [mode: "shared"], fn lock -> lock.mode end))
 # => "shared"
 
 Navigator.user_agent()
-# => "web/0.5.0"
+# => "web/0.5.0 (Elixir 1.20.5; OTP 29)"
 ```
 
 ### 🔐 Web Cryptography

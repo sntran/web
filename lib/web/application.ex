@@ -3,11 +3,13 @@ defmodule Web.Application do
 
   use Application
 
+  alias Web.Internal.Ascii
   alias Web.Internal.LazyStream
 
   @impl true
   def start(_type, _args) do
     Web.Performance.put_time_origin()
+    put_user_agent()
 
     children = [
       # The groups of the broadcast channels. The scope has its own name,
@@ -97,6 +99,43 @@ defmodule Web.Application do
       raise ArgumentError,
             "The setting :http_protocols of :web must be [:http1], [:http2], or " <>
               "[:http1, :http2], got: #{inspect(protocols)}"
+    end
+  end
+
+  @user_agent_key {__MODULE__, :user_agent}
+
+  @doc false
+  # Reads the setting `:user_agent`, and keeps the value for
+  # `user_agent/0`. The application calls this function at its start.
+  # Raises `ArgumentError` for a value that does not follow the grammar of
+  # the header `User-Agent` (RFC 9110, section 10.1.5): the Minimum Common
+  # API of WinterTC requires that grammar for `navigator.userAgent`.
+  @spec put_user_agent() :: :ok
+  def put_user_agent, do: :persistent_term.put(@user_agent_key, configured_user_agent())
+
+  @doc false
+  # The default `User-Agent` value of `Web.fetch/2`, and the value of
+  # `navigator.userAgent`: the setting `:user_agent`, or the name and the
+  # version of the package, with the versions of Elixir and Erlang/OTP in a
+  # comment, for example "web/0.5.0 (Elixir 1.20.5; OTP 29)". A read of
+  # `:persistent_term` does not copy the value.
+  @spec user_agent() :: String.t()
+  def user_agent, do: :persistent_term.get(@user_agent_key)
+
+  defp configured_user_agent do
+    case Application.get_env(:web, :user_agent) do
+      nil ->
+        "web/#{Application.spec(:web, :vsn)} " <>
+          "(Elixir #{System.version()}; OTP #{System.otp_release()})"
+
+      value ->
+        if Ascii.user_agent?(value) do
+          value
+        else
+          raise ArgumentError,
+                "The setting :user_agent of :web must be a User-Agent value of RFC 9110, " <>
+                  "such as \"MyApp/1.0\", got: #{inspect(value)}"
+        end
     end
   end
 

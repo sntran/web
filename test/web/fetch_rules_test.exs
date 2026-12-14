@@ -36,12 +36,7 @@ defmodule Web.FetchRulesTest do
     [method, header_text, body] =
       response |> Response.text() |> await() |> String.split("\n", parts: 3)
 
-    headers =
-      header_text
-      |> String.split(";", trim: true)
-      |> Map.new(fn pair -> pair |> String.split("=", parts: 2) |> List.to_tuple() end)
-
-    %{method: method, headers: headers, body: body}
+    %{method: method, headers: URI.decode_query(header_text), body: body}
   end
 
   defp settle(baseline, attempts \\ 150) do

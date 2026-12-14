@@ -794,8 +794,15 @@ All notable changes to this project are documented in this file.
   `structuredClone()` pass.
 
 - `Web.Navigator`: `user_agent/0` gives `navigator.userAgent`, the same
-  value as the default header `User-Agent` of `Web.fetch/2`
-  (`"web/<version>"`). `locks/0` gives the lock manager.
+  value as the default header `User-Agent` of `Web.fetch/2`. `locks/0`
+  gives the lock manager.
+- The setting `config :web, user_agent: "MyApp/1.0"` gives the default
+  `User-Agent` value of `Web.fetch/2`, of the opening handshake of a
+  WebSocket, and of `navigator.userAgent`. The application reads the
+  setting at its start. A value that does not follow the grammar of the
+  header `User-Agent` (RFC 9110, section 10.1.5) stops the start with an
+  `ArgumentError`, because the Minimum Common API of WinterTC requires that
+  grammar.
 - The Web Locks API: `Web.LockManager.request/2,3` with the options
   `:mode` (`"exclusive"` or `"shared"`), `:if_available`, `:steal`, and
   `:signal`, `Web.LockManager.query/0`, and `Web.Lock`. All the processes
@@ -927,8 +934,10 @@ All notable changes to this project are documented in this file.
   fetch of a `Web.EventSource`, as the Resource Timing Standard specifies.
   It stays `"fetch"` for each other fetch.
 - A request of `Web.fetch/2` with no header `User-Agent` gets the default
-  value `web/<version>`, for example `web/0.5.0`, for HTTP/1.1 and HTTP/2.
-  The value was `mint/<version>`.
+  value of the library, for HTTP/1.1 and HTTP/2: the name and the version
+  of the package, with the versions of Elixir and Erlang/OTP in a comment,
+  for example `web/0.5.0 (Elixir 1.20.5; OTP 29)`. The value was
+  `mint/<version>`.
 - A TLS connection of `Web.fetch/2` offers the default cipher suites of
   Erlang/OTP, which have only AEAD ciphers. Before, it offered each suite
   of TLS 1.3 and TLS 1.2 that Erlang/OTP has, also suites with a CBC

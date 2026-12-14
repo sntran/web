@@ -1,7 +1,9 @@
 defmodule Web.FetchHTTPProtocolsTest do
-  # The setting `:http_protocols`, and the status text of a response for
-  # each HTTP version. The tests start the connection pools again, thus they
-  # do not run at the same time as other tests.
+  # The setting `:http_protocols`, the status text of a response for each
+  # HTTP version, and the header `User-Agent` with the setting `:user_agent`.
+  # The tests start the connection pools again and change the default
+  # `User-Agent` value, thus they do not run at the same time as other
+  # tests.
   use ExUnit.Case, async: false
   use Web
 
@@ -102,20 +104,58 @@ defmodule Web.FetchHTTPProtocolsTest do
 
   # "If httpRequest's header list does not contain `User-Agent`, then user
   # agents should append (`User-Agent`, default `User-Agent` value)". The
-  # default value is the name and the version of the package.
+  # default value is the name and the version of the package, with the
+  # versions of Elixir and Erlang/OTP in a comment (RFC 9110, section
+  # 10.1.5). `navigator.userAgent` has the same value.
   describe "the header User-Agent" do
     for protocols <- [[:http1], [:http2]] do
       test "has the default value of the library with #{inspect(protocols)}", %{base: base} do
         use_protocols(unquote(protocols))
         version = Mix.Project.config()[:version]
+        default = "web/#{version} (Elixir #{System.version()}; OTP #{System.otp_release()})"
 
         response = await(fetch(base <> "/"))
-        assert Headers.get(response.headers, "x-user-agent") == "web/#{version}"
+        assert Headers.get(response.headers, "x-user-agent") == default
+        assert Web.Navigator.user_agent() == default
 
         response = await(fetch(base <> "/", headers: [{"User-Agent", "caller/1"}]))
         assert Headers.get(response.headers, "x-user-agent") == "caller/1"
       end
     end
+
+    test "has the value of the setting :user_agent", %{base: base} do
+      value = "MyApp/1.0 (test; +https://example.com) web/0.5.0"
+      use_user_agent(value)
+
+      response = await(fetch(base <> "/"))
+      assert Headers.get(response.headers, "x-user-agent") == value
+      assert Web.Navigator.user_agent() == value
+    end
+
+    test "a setting that does not follow RFC 9110 is an ArgumentError" do
+      default = Web.Navigator.user_agent()
+      on_exit(&Web.Application.put_user_agent/0)
+      set_env(:user_agent, nil)
+
+      for value <- ["", " web", "web/", "web (comment", "web\r\nx-a: b", :web, ~c"web", 42] do
+        Application.put_env(:web, :user_agent, value)
+
+        assert_raise ArgumentError, ~r/The setting :user_agent of :web must be/, fn ->
+          Web.Application.put_user_agent()
+        end
+      end
+
+      # The value does not change.
+      assert Web.Navigator.user_agent() == default
+    end
+  end
+
+  # Sets the default `User-Agent` value. The value of the application comes
+  # back at the end of the test, after the setting.
+  defp use_user_agent(value) do
+    on_exit(&Web.Application.put_user_agent/0)
+    set_env(:user_agent, value)
+    Web.Application.put_user_agent()
   end
 
   describe "the setting [:http2]" do

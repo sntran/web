@@ -67,6 +67,56 @@ defmodule Web.Internal.Ascii do
   defp all_tchar?(<<>>), do: true
   defp all_tchar?(_value), do: false
 
+  # A character of the text of a comment of HTTP (RFC 9110, section 5.6.5):
+  # not `(`, `)`, or `\`.
+  defguardp ctext?(char)
+            when char in [?\t, ?\s] or char in 0x21..0x27 or char in 0x2A..0x5B or
+                   char in 0x5D..0x7E or char in 0x80..0xFF
+
+  @doc """
+  Tells if `value` follows the grammar of the header `User-Agent` (RFC 9110,
+  section 10.1.5): a product, then products and comments, with white space
+  before each one. A product is a token, with `/` and a version token or
+  with no version. A comment is in parentheses, and can have comments in
+  it.
+  """
+  @spec user_agent?(term()) :: boolean()
+  def user_agent?(value) when is_binary(value), do: product?(value)
+  def user_agent?(_value), do: false
+
+  defp product?(<<char, rest::binary>>) when tchar?(char), do: product_rest(rest)
+  defp product?(_value), do: false
+
+  defp product_rest(<<char, rest::binary>>) when tchar?(char), do: product_rest(rest)
+  defp product_rest(<<?/, char, rest::binary>>) when tchar?(char), do: version_rest(rest)
+  defp product_rest(rest), do: after_item(rest)
+
+  defp version_rest(<<char, rest::binary>>) when tchar?(char), do: version_rest(rest)
+  defp version_rest(rest), do: after_item(rest)
+
+  # After a product or a comment: the end, or white space and one more item.
+  defp after_item(<<>>), do: true
+  defp after_item(<<char, rest::binary>>) when char in [?\s, ?\t], do: item(skip_space(rest))
+  defp after_item(_value), do: false
+
+  defp skip_space(<<char, rest::binary>>) when char in [?\s, ?\t], do: skip_space(rest)
+  defp skip_space(rest), do: rest
+
+  defp item(<<?(, rest::binary>>), do: comment(rest, 1)
+  defp item(value), do: product?(value)
+
+  # The text of a comment at `depth`: a nested comment adds 1, and a
+  # quoted pair (`\` and one character) is text.
+  defp comment(<<?), rest::binary>>, 1), do: after_item(rest)
+  defp comment(<<?), rest::binary>>, depth), do: comment(rest, depth - 1)
+  defp comment(<<?(, rest::binary>>, depth), do: comment(rest, depth + 1)
+
+  defp comment(<<?\\, char, rest::binary>>, depth) when ctext?(char) or char in [?(, ?), ?\\],
+    do: comment(rest, depth)
+
+  defp comment(<<char, rest::binary>>, depth) when ctext?(char), do: comment(rest, depth)
+  defp comment(_value, _depth), do: false
+
   @doc """
   Returns the lower-case form of a token of HTTP, or `:error` when `value`
   is not a token. A token with no upper-case letter is returned with no

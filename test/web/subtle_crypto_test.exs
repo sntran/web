@@ -360,6 +360,37 @@ defmodule Web.SubtleCryptoTest do
     end
   end
 
+  # WebIDL refuses a resizable buffer, and a view of one: the arguments of
+  # the Web Cryptography API have no [AllowResizable].
+  describe "a resizable buffer" do
+    test "as an argument raises a TypeError" do
+      buffer = ArrayBuffer.new("abc", max_byte_length: 8)
+      key = import_aes("AES-KW", ["unwrapKey"])
+
+      for fun <- [
+            fn -> SubtleCrypto.digest("SHA-256", buffer) end,
+            fn -> SubtleCrypto.digest("SHA-256", Uint8Array.new(buffer)) end,
+            fn -> SubtleCrypto.digest("SHA-256", Uint8Array.new(buffer, 0, 2)) end,
+            fn -> SubtleCrypto.import_key("raw", buffer, "HKDF", false, ["deriveBits"]) end,
+            fn ->
+              SubtleCrypto.unwrap_key("raw", buffer, key, "AES-KW", "AES-CBC", true, ["encrypt"])
+            end
+          ] do
+        assert_raise TypeError, ~r/resizable/, fun
+      end
+    end
+
+    test "as a member of the algorithm is a TypeError" do
+      key = import_aes("AES-GCM", ["encrypt"])
+      iv = ArrayBuffer.new(@iv, max_byte_length: 16)
+      assert_reject(TypeError, SubtleCrypto.encrypt(%{name: "AES-GCM", iv: iv}, key, "data"))
+
+      exponent = Uint8Array.new(ArrayBuffer.new(<<1, 0, 1>>, max_byte_length: 4))
+      rsa = %{name: "RSA-PSS", modulus_length: 1024, public_exponent: exponent, hash: "SHA-256"}
+      assert_reject(TypeError, SubtleCrypto.generate_key(rsa, true, ["sign"]))
+    end
+  end
+
   # ---------------------------------------------------------------------------
   # Export
   # ---------------------------------------------------------------------------

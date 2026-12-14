@@ -20,6 +20,7 @@ defmodule Web.Crypto do
 
   alias Web.ArrayBuffer
   alias Web.DOMException
+  alias Web.TypeError
   alias Web.Uint8Array
 
   defstruct []
@@ -36,6 +37,10 @@ defmodule Web.Crypto do
   in its buffer. The buffer keeps its identity, as with
   `Web.TextEncoder.encode_into/3`. A view of a detached buffer has no
   bytes: the result is `view`.
+
+  Raises a `Web.TypeError` when `view` is a view of a resizable buffer: the
+  conversion of WebIDL refuses it, because the argument has no
+  `[AllowResizable]`.
 
   Raises a `Web.DOMException`:
 
@@ -54,6 +59,9 @@ defmodule Web.Crypto do
   @spec get_random_values(Uint8Array.t()) :: Uint8Array.t()
   def get_random_values(%Uint8Array{buffer: buffer} = view) do
     cond do
+      ArrayBuffer.resizable?(buffer) ->
+        raise TypeError, "The view cannot be a view of a resizable Web.ArrayBuffer."
+
       ArrayBuffer.detached?(buffer) ->
         view
 

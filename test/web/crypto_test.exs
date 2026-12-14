@@ -58,6 +58,16 @@ defmodule Web.CryptoTest do
       assert Crypto.get_random_values(view) == view
     end
 
+    # WebIDL refuses a view of a resizable buffer: the argument has no
+    # [AllowResizable].
+    test "refuses a view of a resizable buffer with a TypeError" do
+      buffer = ArrayBuffer.new(4, max_byte_length: 8)
+
+      for view <- [Uint8Array.new(buffer), Uint8Array.new(buffer, 0, 2)] do
+        assert_raise Web.TypeError, ~r/resizable/, fn -> Crypto.get_random_values(view) end
+      end
+    end
+
     test "refuses a value that is not an array of integers with TypeMismatchError" do
       for value <- [ArrayBuffer.new(4), "bytes", [1, 2], nil] do
         error = assert_raise DOMException, fn -> Crypto.get_random_values(value) end

@@ -229,7 +229,12 @@ defmodule Web.Internal.Crypto.Algorithm do
     raise TypeError, "The member #{key} must be an integer from 0 to #{max}."
   end
 
-  defp convert(_key, :big_integer, %Uint8Array{} = value), do: to_string(value)
+  defp convert(key, :big_integer, %Uint8Array{buffer: buffer} = value) do
+    if ArrayBuffer.resizable?(buffer),
+      do: resizable!("The member #{key}"),
+      else: to_string(value)
+  end
+
   defp convert(_key, :big_integer, value) when is_binary(value), do: value
 
   defp convert(key, :big_integer, _value) do
@@ -248,22 +253,37 @@ defmodule Web.Internal.Crypto.Algorithm do
   A copy of the bytes of a `BufferSource`: a binary, a `Web.ArrayBuffer`,
   or a `Web.Uint8Array`. A detached buffer has no bytes, as the steps "get
   a copy of the bytes held by the buffer source" of WebIDL specify.
-  Raises `Web.TypeError` for each other value.
+  Raises `Web.TypeError` for a resizable buffer, for a view of one, and for
+  each other value: the conversion of WebIDL refuses a resizable buffer,
+  because the arguments of the Web Cryptography API have no
+  `[AllowResizable]`.
   """
   @spec bytes!(term(), String.t()) :: binary()
   def bytes!(value, what \\ "The data")
   def bytes!(value, _what) when is_binary(value), do: value
 
-  def bytes!(%ArrayBuffer{} = buffer, _what) do
-    if ArrayBuffer.detached?(buffer), do: <<>>, else: :binary.copy(buffer.data)
+  def bytes!(%ArrayBuffer{} = buffer, what) do
+    cond do
+      ArrayBuffer.resizable?(buffer) -> resizable!(what)
+      ArrayBuffer.detached?(buffer) -> <<>>
+      true -> :binary.copy(buffer.data)
+    end
   end
 
-  def bytes!(%Uint8Array{buffer: buffer} = view, _what) do
-    if ArrayBuffer.detached?(buffer), do: <<>>, else: :binary.copy(to_string(view))
+  def bytes!(%Uint8Array{buffer: buffer} = view, what) do
+    cond do
+      ArrayBuffer.resizable?(buffer) -> resizable!(what)
+      ArrayBuffer.detached?(buffer) -> <<>>
+      true -> :binary.copy(to_string(view))
+    end
   end
 
   def bytes!(_value, what) do
     raise TypeError, "#{what} must be a binary, a Web.ArrayBuffer, or a Web.Uint8Array."
+  end
+
+  defp resizable!(what) do
+    raise TypeError, "#{what} cannot be a resizable Web.ArrayBuffer, or a view of one."
   end
 
   @doc """

@@ -959,8 +959,10 @@ The rules are those of a browser:
 
 * A port keeps its messages until it starts. `onmessage/2` starts the port.
   After `add_event_listener/4`, call `MessagePort.start/1`.
-* The other port gets the event `close` when a port closes, or when the
-  process that holds the port stops.
+* A port gets no event when the other port closes. The other port
+  delivers the messages that came before the close, and a later message
+  to the closed port is lost. The ports close when the process that holds
+  them stops.
 * A function on a closed port has no effect and gives no error.
 * A port fires its events in a process of that port, one at a time. A
   listener can call each function of its port, and a listener that raises
@@ -1323,6 +1325,9 @@ has the Python handlers that the tests use, written again in Elixir, with
 the stash of `wptserve`. The watchdog of the runner times out a test only
 when the server also has no request in progress. For a file that loads
 `idlharness.js`, the global object of the runner is a dedicated worker.
+For a `.window.js` file, the global object is a window: `window` and
+`self` are the global object, and `postMessage()` of the window fires the
+event `message` at the window in a later task.
 
 | Suite | WPT tests | Pass | The runner lacks a feature | The library differs | The Standard changed the test | Not in the scope of the library |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -1342,9 +1347,9 @@ when the server also has no request in progress. For a file that loads
 | `CloseEvent` | 14 | 14 | 0 | 0 | 0 | 0 |
 | `WebSocketStream` | 97 | 84 | 11 | 0 | 2 | 0 |
 | `WebSocketError` | 10 | 10 | 0 | 0 | 0 | 0 |
-| `structuredClone()`, `MessageChannel`, `MessagePort`, `MessageEvent`, and `BroadcastChannel` | 555 | 334 | 173 | 11 | 0 | 37 |
+| `structuredClone()`, `MessageChannel`, `MessagePort`, `MessageEvent`, and `BroadcastChannel` | 555 | 472 | 31 | 15 | 0 | 37 |
 
-21043 of 22131 tests pass. The tests that are not in the scope of the library
+21181 of 22131 tests pass. The tests that are not in the scope of the library
 use `XMLHttpRequest` or `FileReader`, the guard of the forbidden headers of a
 browser, an HTTP cache, the `FileList` of HTML, the shared memory of
 JavaScript, the conversion of JavaScript of a value to a string, the origin
@@ -1366,8 +1371,7 @@ as a browser gives the base URL of a document.
 
 A test that the runner cannot run needs a feature that the runner does not
 have yet: the conversion to an async sequence of `ReadableStream.from()`,
-`crypto`, a window with `postMessage()`, a `Worker`, the elements and the
-frames of a document, or the event `load` and `window.stop()` (1 test). A
+`crypto`, a `Worker`, the elements and the frames of a document, or the event `load` and `window.stop()` (1 test). A
 string of Elixir is UTF-8, thus a lone surrogate of JavaScript cannot come to
 the library. The runner answers a call when the library is at rest. Thus the
 library can do a step before the call returns, where JavaScript does it in a
@@ -1381,6 +1385,8 @@ a `FrozenArray`. The detail `nil` of an
 entry is `undefined` in JavaScript, where the Standard gives `null`. A
 value that a Standard serializes goes to the library as its parts, and the
 library makes the clone: a transfer detaches the JavaScript buffer. The
+layer reads a message, and runs its getters, before the library checks the
+transfer list (2 tests). The
 event `message` of a port or a channel is a task: the runner gives it to
 JavaScript after the script and its microtasks, before a later timer. The
 library fires the event of a `BroadcastChannel` before the call returns,
@@ -1402,10 +1408,8 @@ than the reconnection time. The differences of the library are:
   in a later task (87 tests).
 * A view of a byte stream is a `Web.Uint8Array`: the library has no other
   typed array and no `DataView` (15 tests).
-* A `Web.ArrayBuffer` is not resizable (8 tests).
-* A `Web.ReadableStream` cannot be transferred (2 tests).
-* A `Web.MessagePort` fires the event `close` at the other port when a port
-  closes, as in Node.js. The HTML Standard has no such event (1 test).
+* A `Web.ArrayBuffer` is not resizable (12 tests).
+* A `Web.ReadableStream` cannot be transferred (3 tests).
 * `TextEncoderStream` converts a chunk with `String.Chars`, not with the
   rules of JavaScript: `nil` becomes `""`, not `"undefined"`.
 * With TLS, the `ssl` application of Erlang/OTP ends the connection when the

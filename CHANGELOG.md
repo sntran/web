@@ -571,9 +571,6 @@ All notable changes to this project are documented in this file.
 
 - `Web.MessagePort.start/1`, and the port message queue of the HTML
   Standard: a port keeps its messages until `start/1` or `onmessage/2`.
-- The event `close` of a `Web.MessagePort`, with `onclose/1` and
-  `onclose/2`: a port gets it when the other port closes, or when the
-  process that holds the other port stops.
 - The event `messageerror`, with `onmessageerror/1` and `onmessageerror/2`,
   for `Web.MessagePort` and `Web.BroadcastChannel`.
 - The field `ports` of a `Web.MessageEvent` has the transferred message
@@ -780,10 +777,12 @@ All notable changes to this project are documented in this file.
 - The QuickJS runner of WPT has `structuredClone()`, `MessageChannel`,
   `MessagePort`, `MessageEvent`, and `BroadcastChannel`. A value that a
   Standard serializes goes to the library as its parts, and the library
-  makes each clone: a transfer detaches the JavaScript buffer. The event
-  `message` of a port or a channel comes to JavaScript as a task. The WPT
-  files of `webmessaging/`, `html/infrastructure/safe-passing-of-structured-data/`,
-  and `html/webappapis/structured-clone/` run: 334 of 555 tests pass. The
+  makes each clone: a transfer detaches the JavaScript buffer. For a
+  `.window.js` file, the global object is a window with `postMessage()` of
+  the HTML Standard. The event `message` of a port, of a channel, or of the
+  window comes to JavaScript as a task. The WPT files of `webmessaging/`,
+  `html/infrastructure/safe-passing-of-structured-data/`, and
+  `html/webappapis/structured-clone/` run: 472 of 555 tests pass. The
   15 tests of other suites that needed `MessageChannel` or
   `structuredClone()` pass.
 
@@ -1227,8 +1226,8 @@ All notable changes to this project are documented in this file.
     Change `{port1, port2} = MessageChannel.new()` to
     `%{port1: port1, port2: port2} = MessageChannel.new()`.
   - A `Web.MessageEvent` is an `Event`, with the fields and the functions of
-    `Web.Event`. The events `message`, `messageerror`, and `close` of a port
-    or a channel are trusted, and a listener sees the phase AT_TARGET.
+    `Web.Event`. The events `message` and `messageerror` of a port or a
+    channel are trusted, and a listener sees the phase AT_TARGET.
   - The getters `Web.Event.default_prevented/1`, `cancel_bubble/1`, and
     `return_value/1` are `default_prevented?/1`, `cancel_bubble?/1`, and
     `return_value?/1`: they are boolean attributes.

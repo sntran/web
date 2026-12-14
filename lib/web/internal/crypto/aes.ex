@@ -19,16 +19,59 @@ defmodule Web.Internal.Crypto.AES do
   defp allowed_usages(_name), do: ["encrypt", "decrypt", "wrapKey", "unwrapKey"]
 
   # ---------------------------------------------------------------------------
+  # The checks of the parameters
+  # ---------------------------------------------------------------------------
+
+  # The steps of each operation that need no key and no data. The
+  # operation runs them, and `supports()` runs them alone: see
+  # `Web.Internal.Crypto.Algorithm.check_support/3`.
+  def check!(operation, %{length: length}, _length)
+      when operation in ["generateKey", "get key length"] and length not in @lengths do
+    Crypto.error!("OperationError", "The length of an AES key must be 128, 192, or 256 bits.")
+  end
+
+  def check!(operation, %{name: "AES-CBC", iv: iv}, _length)
+      when operation in ["encrypt", "decrypt"] and byte_size(iv) != 16 do
+    Crypto.error!("OperationError", "The iv of AES-CBC must have 16 bytes.")
+  end
+
+  def check!(operation, %{name: "AES-CTR", counter: counter, length: length}, _length)
+      when operation in ["encrypt", "decrypt"] do
+    if byte_size(counter) != 16 do
+      Crypto.error!("OperationError", "The counter of AES-CTR must have 16 bytes.")
+    end
+
+    if length == 0 or length > 128 do
+      Crypto.error!("OperationError", "The length of the counter must be from 1 to 128 bits.")
+    end
+
+    :ok
+  end
+
+  # `:crypto` takes an IV from 1 to 128 bytes: an IV with no bytes, or with
+  # more bytes, is an `OperationError`.
+  def check!(operation, %{name: "AES-GCM", iv: iv, tag_length: tag_length}, _length)
+      when operation in ["encrypt", "decrypt"] do
+    if tag_length not in [nil | @tag_lengths] do
+      Crypto.error!("OperationError", "The tag length of AES-GCM is not valid.")
+    end
+
+    if byte_size(iv) not in 1..128 do
+      Crypto.error!("OperationError", "The iv of AES-GCM is not supported.")
+    end
+
+    :ok
+  end
+
+  def check!(_operation, _algorithm, _length), do: :ok
+
+  # ---------------------------------------------------------------------------
   # Keys
   # ---------------------------------------------------------------------------
 
-  def generate_key(%{name: name, length: length}, extractable, usages) do
+  def generate_key(%{name: name, length: length} = algorithm, extractable, usages) do
     Crypto.allow_usages!(usages, allowed_usages(name))
-
-    if length not in @lengths do
-      Crypto.error!("OperationError", "The length of an AES key must be 128, 192, or 256 bits.")
-    end
-
+    check!("generateKey", algorithm, nil)
     key(name, :crypto.strong_rand_bytes(div(length, 8)), extractable, usages)
   end
 
@@ -88,18 +131,17 @@ defmodule Web.Internal.Crypto.AES do
 
   def export_key(format, %{algorithm: %{name: name}}), do: Crypto.format_error!(format, name)
 
-  def get_key_length(%{length: length}) when length in @lengths, do: length
-
-  def get_key_length(_algorithm) do
-    Crypto.error!("OperationError", "The length of an AES key must be 128, 192, or 256 bits.")
+  def get_key_length(%{length: length} = algorithm) do
+    check!("get key length", algorithm, nil)
+    length
   end
 
   # ---------------------------------------------------------------------------
   # AES-CBC
   # ---------------------------------------------------------------------------
 
-  def encrypt(%{name: "AES-CBC", iv: iv}, %{material: key}, data) do
-    cbc_iv!(iv)
+  def encrypt(%{name: "AES-CBC", iv: iv} = algorithm, %{material: key}, data) do
+    check!("encrypt", algorithm, nil)
     pad = 16 - rem(byte_size(data), 16)
     padded = data <> :binary.copy(<<pad>>, pad)
     :crypto.crypto_one_time(cipher(key, "cbc"), key, iv, padded, encrypt: true, padding: :none)
@@ -109,21 +151,24 @@ defmodule Web.Internal.Crypto.AES do
   # AES-CTR
   # ---------------------------------------------------------------------------
 
-  def encrypt(%{name: "AES-CTR"} = algorithm, %{material: key}, data),
-    do: ctr(algorithm, key, data)
+  def encrypt(%{name: "AES-CTR"} = algorithm, %{material: key}, data) do
+    check!("encrypt", algorithm, nil)
+    ctr(algorithm, key, data)
+  end
 
   # ---------------------------------------------------------------------------
   # AES-GCM
   # ---------------------------------------------------------------------------
 
   def encrypt(%{name: "AES-GCM"} = algorithm, %{material: key}, data) do
-    {iv, aad, tag_length} = gcm_params!(algorithm)
+    check!("encrypt", algorithm, nil)
+    {iv, aad, tag_length} = gcm_params(algorithm)
     {ciphertext, tag} = gcm(key, iv, data, aad, div(tag_length, 8), true)
     ciphertext <> tag
   end
 
-  def decrypt(%{name: "AES-CBC", iv: iv}, %{material: key}, data) do
-    cbc_iv!(iv)
+  def decrypt(%{name: "AES-CBC", iv: iv} = algorithm, %{material: key}, data) do
+    check!("decrypt", algorithm, nil)
 
     if data == <<>> or rem(byte_size(data), 16) != 0 do
       Crypto.error!("OperationError", "The data cannot be decrypted.")
@@ -135,11 +180,14 @@ defmodule Web.Internal.Crypto.AES do
     unpad(padded)
   end
 
-  def decrypt(%{name: "AES-CTR"} = algorithm, %{material: key}, data),
-    do: ctr(algorithm, key, data)
+  def decrypt(%{name: "AES-CTR"} = algorithm, %{material: key}, data) do
+    check!("decrypt", algorithm, nil)
+    ctr(algorithm, key, data)
+  end
 
   def decrypt(%{name: "AES-GCM"} = algorithm, %{material: key}, data) do
-    {iv, aad, tag_length} = gcm_params!(algorithm)
+    check!("decrypt", algorithm, nil)
+    {iv, aad, tag_length} = gcm_params(algorithm)
     tag_size = div(tag_length, 8)
 
     if byte_size(data) < tag_size do
@@ -153,12 +201,6 @@ defmodule Web.Internal.Crypto.AES do
       plaintext when is_binary(plaintext) -> plaintext
       :error -> Crypto.error!("OperationError", "The data cannot be decrypted.")
     end
-  end
-
-  defp cbc_iv!(iv) when byte_size(iv) == 16, do: :ok
-
-  defp cbc_iv!(_iv) do
-    Crypto.error!("OperationError", "The iv of AES-CBC must have 16 bytes.")
   end
 
   # The padding of PKCS #7: the last byte gives the number of bytes of the
@@ -182,14 +224,6 @@ defmodule Web.Internal.Crypto.AES do
   # `:crypto` adds one to the full block: thus the data goes in two parts
   # when the counter wraps.
   defp ctr(%{counter: counter, length: length}, key, data) do
-    if byte_size(counter) != 16 do
-      Crypto.error!("OperationError", "The counter of AES-CTR must have 16 bytes.")
-    end
-
-    if length == 0 or length > 128 do
-      Crypto.error!("OperationError", "The length of the counter must be from 1 to 128 bits.")
-    end
-
     blocks = div(byte_size(data) + 15, 16)
     modulus = 1 <<< length
 
@@ -215,23 +249,11 @@ defmodule Web.Internal.Crypto.AES do
     end
   end
 
-  defp gcm_params!(%{iv: iv, additional_data: aad, tag_length: tag_length}) do
-    tag_length = tag_length || 128
+  defp gcm_params(%{iv: iv, additional_data: aad, tag_length: tag_length}),
+    do: {iv, aad || <<>>, tag_length || 128}
 
-    if tag_length not in @tag_lengths do
-      Crypto.error!("OperationError", "The tag length of AES-GCM is not valid.")
-    end
-
-    {iv, aad || <<>>, tag_length}
-  end
-
-  # `:crypto` takes an IV from 1 to 128 bytes. An IV with no bytes, or with
-  # more bytes, gives an `OperationError`.
-  defp gcm(key, iv, data, aad, tag, encrypt?) do
-    :crypto.crypto_one_time_aead(cipher(key, "gcm"), key, iv, data, aad, tag, encrypt?)
-  rescue
-    ErlangError -> Crypto.error!("OperationError", "The iv of AES-GCM is not supported.")
-  end
+  defp gcm(key, iv, data, aad, tag, encrypt?),
+    do: :crypto.crypto_one_time_aead(cipher(key, "gcm"), key, iv, data, aad, tag, encrypt?)
 
   # ---------------------------------------------------------------------------
   # AES-KW (RFC 3394)

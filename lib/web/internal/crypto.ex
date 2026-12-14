@@ -76,6 +76,18 @@ defmodule Web.Internal.Crypto do
     }
   end
 
+  @doc """
+  The public key of the private key `key`, as `getPublicKey()` makes it
+  after the check of the type: `public_usages` are the usages of a public
+  key of the algorithm, and `material` is the key material of the public
+  key. Raises `SyntaxError` for a usage that is not in `public_usages`.
+  """
+  @spec public_key(CryptoKey.t(), [String.t()], [String.t()], term()) :: CryptoKey.t()
+  def public_key(%CryptoKey{algorithm: algorithm}, usages, public_usages, material) do
+    allow_usages!(usages, public_usages)
+    key("public", true, algorithm, normalize_usages(usages), material)
+  end
+
   @doc "Raises the `DOMException` with `name`."
   @spec error!(String.t(), String.t()) :: no_return()
   def error!(name, message), do: raise(DOMException, name: name, message: message)
@@ -223,12 +235,14 @@ defmodule Web.Internal.Crypto do
 
   @doc """
   The first `length` bits of `bytes`. The unused bits of the last byte are
-  zero. Raises `OperationError` when `bytes` has fewer bits.
+  zero. The caller makes sure that `bytes` has `length` bits or more: for
+  ECDH, X25519, and X448, `check!/3` of the algorithm refuses a longer
+  length.
   """
   @spec take_bits(binary(), non_neg_integer() | nil) :: binary()
   def take_bits(bytes, nil), do: bytes
 
-  def take_bits(bytes, length) when length <= bit_size(bytes) do
+  def take_bits(bytes, length) do
     whole = div(length, 8)
     bits = rem(length, 8)
 
@@ -239,9 +253,5 @@ defmodule Web.Internal.Crypto do
       <<head::binary-size(^whole), last::size(^bits), _rest::bitstring>> ->
         <<head::binary, last::size(bits), 0::size(8 - bits)>>
     end
-  end
-
-  def take_bits(_bytes, _length) do
-    error!("OperationError", "The length is greater than the length of the secret.")
   end
 end

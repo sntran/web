@@ -212,9 +212,11 @@ defmodule Web.Test.QuickJS.Bridge do
     "WritableStreamDefaultWriter" => Web.WritableStreamDefaultWriter,
     # The Web Cryptography API: `crypto` is the module `Web.Crypto`, and
     # `crypto.subtle` is the module `Web.SubtleCrypto`. See `adapt/5`.
+    # `getRandomValues()` throws a `QuotaExceededError` of Web IDL.
     "Crypto" => Web.Crypto,
     "CryptoKey" => Web.CryptoKey,
-    "SubtleCrypto" => Web.SubtleCrypto
+    "SubtleCrypto" => Web.SubtleCrypto,
+    "QuotaExceededError" => Web.QuotaExceededError
   }
 
   # The operations of the global object that the runner gives to the
@@ -281,6 +283,7 @@ defmodule Web.Test.QuickJS.Bridge do
     "Crypto" => ["WebCryptoAPI/"],
     "CryptoKey" => ["WebCryptoAPI/"],
     "SubtleCrypto" => ["WebCryptoAPI/"],
+    "QuotaExceededError" => ["WebCryptoAPI/"],
     # `navigator`, and the Web Locks API. The definitions come from
     # `html.idl` and `web-locks.idl`: see `extra_idls/1`.
     "Navigator" => @navigator_paths,
@@ -776,6 +779,9 @@ defmodule Web.Test.QuickJS.Bridge do
   # Algorithms. The file of the Modern Algorithms has the enumerations
   # `KeyFormat` and `KeyUsage` of `SubtleCrypto`. The helpers of the tests
   # make the base64url text of a JSON Web Key with `btoa()` of `html.idl`.
+  # `getRandomValues()` throws a `QuotaExceededError`: the runner reads only
+  # its interface and its dictionary in `webidl.idl`, because the typedefs
+  # of that file change the conversions of the layer.
   defp extra_idls("WebCryptoAPI/" <> _rest) do
     files = ["webcrypto", "webcrypto-secure-curves", "webcrypto-modern-algos"]
 
@@ -785,8 +791,16 @@ defmodule Web.Test.QuickJS.Bridge do
         File.read!(WPT.tree_file!("interfaces/html.idl"))
       )
 
+    [quota] =
+      Regex.run(
+        ~r/^\[[^\]]*\]\ninterface QuotaExceededError .*?^dictionary QuotaExceededErrorOptions \{.*?^\};$/ms,
+        File.read!(WPT.tree_file!("interfaces/webidl.idl"))
+      )
+
     btoa = %{text: "partial interface mixin WindowOrWorkerGlobalScope {\n" <> btoa <> "\n};"}
-    html_definitions() ++ [btoa | Enum.map(files, &WPT.tree_file!("interfaces/#{&1}.idl"))]
+
+    html_definitions() ++
+      [btoa, %{text: quota} | Enum.map(files, &WPT.tree_file!("interfaces/#{&1}.idl"))]
   end
 
   defp extra_idls("web-locks/" <> _rest),
@@ -3266,17 +3280,19 @@ defmodule Web.Test.QuickJS.Bridge do
   defp encode_error(%Web.SyntaxError{message: message}),
     do: %{"$err" => %{"name" => "SyntaxError", "message" => text(message)}}
 
-  # A `WebSocketError` is a `DOMException` and an object of its interface:
-  # its handle (`h`) gives the struct to the getters `closeCode` and
-  # `reason`, and to the library when JavaScript gives the error back.
-  defp encode_error(%Web.WebSocketError{} = error) do
+  # A `WebSocketError` and a `QuotaExceededError` are a `DOMException` and
+  # an object of their interface: the handle (`h`) gives the struct to the
+  # getters of the interface (`closeCode` and `reason`, `quota` and
+  # `requested`), and to the library when JavaScript gives the error back.
+  defp encode_error(%module{} = error)
+       when module in [Web.WebSocketError, Web.QuotaExceededError] do
     %{
       "$err" => %{
         "name" => "DOMException",
         "domName" => error.name,
         "message" => text(error.message),
         "h" => new_handle(error),
-        "c" => "WebSocketError"
+        "c" => Map.fetch!(@classes, module)
       }
     }
   end

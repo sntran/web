@@ -34,6 +34,40 @@ defmodule Web.Internal.Crypto.RSA do
   defp jwk_alg("RSA-OAEP", "SHA-" <> bits), do: "RSA-OAEP-" <> bits
 
   # ---------------------------------------------------------------------------
+  # The checks of the parameters
+  # ---------------------------------------------------------------------------
+
+  # The steps of each operation that need no key and no data. The
+  # operation runs them, and `supports()` runs them alone: see
+  # `Web.Internal.Crypto.Algorithm.check_support/3`.
+  #
+  # The generation follows the steps "validate RSA key generation
+  # parameters" of the Standard, with the limits of the library: a
+  # modulus from 512 to 16384 bits, in whole bytes.
+  def check!("generateKey", %{modulus_length: bits, public_exponent: exponent} = algorithm, _) do
+    hash!(algorithm.hash)
+    e = :binary.decode_unsigned(exponent)
+
+    # The check of the size comes first: `1 <<< bits` needs a small `bits`.
+    if bits < 512 or bits > @max_modulus or rem(bits, 8) != 0 or e < 3 or (e &&& 1) == 0 or
+         e >= (1 <<< bits) - 1 do
+      Crypto.error!(
+        "OperationError",
+        "The library cannot generate an RSA key with these parameters."
+      )
+    end
+
+    :ok
+  end
+
+  def check!("importKey", %{hash: hash}, _length) do
+    hash!(hash)
+    :ok
+  end
+
+  def check!(_operation, _algorithm, _length), do: :ok
+
+  # ---------------------------------------------------------------------------
   # Keys
   # ---------------------------------------------------------------------------
 
@@ -41,15 +75,9 @@ defmodule Web.Internal.Crypto.RSA do
     %{name: name, modulus_length: bits, public_exponent: exponent, hash: hash} = algorithm
     {public_usages, private_usages} = usages(name)
     Crypto.allow_usages!(usages, public_usages ++ private_usages)
-    hash_name = hash!(hash)
+    check!("generateKey", algorithm, nil)
+    hash_name = hash.name
     e = :binary.decode_unsigned(exponent)
-
-    if e < 3 or (e &&& 1) == 0 or bits < 512 or bits > @max_modulus or rem(bits, 8) != 0 do
-      Crypto.error!(
-        "OperationError",
-        "The library cannot generate an RSA key with these parameters."
-      )
-    end
 
     # The library checks the usages of the private key before the work of
     # the generation: the result is the same as the check of the Standard
@@ -91,9 +119,10 @@ defmodule Web.Internal.Crypto.RSA do
       else: Crypto.error!("NotSupportedError", "RSA does not support #{name}.")
   end
 
-  def import_key(format, data, %{name: name, hash: hash}, extractable, usages) do
+  def import_key(format, data, %{name: name, hash: hash} = algorithm, extractable, usages) do
     {public_usages, private_usages} = usages(name)
-    hash_name = hash!(hash)
+    check!("importKey", algorithm, nil)
+    hash_name = hash.name
 
     {type, material} =
       case format do
@@ -240,6 +269,11 @@ defmodule Web.Internal.Crypto.RSA do
   end
 
   def export_key(format, %{algorithm: %{name: name}}), do: Crypto.format_error!(format, name)
+
+  def get_public_key(%{algorithm: %{name: name}, material: material} = key, usages) do
+    {public_usages, _private_usages} = usages(name)
+    Crypto.public_key(key, usages, public_usages, Map.take(material, [:n, :e]))
+  end
 
   defp public_der(%{n: n, e: e}),
     do: DER.sequence_of([DER.encode_integer(n), DER.encode_integer(e)])

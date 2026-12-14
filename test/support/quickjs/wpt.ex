@@ -255,19 +255,21 @@ defmodule Web.Test.QuickJS.WPT do
     modern = "WebCryptoAPI/modern-algos/"
 
     # The algorithms of "Modern Algorithms in the Web Cryptography API" that
-    # the OpenSSL 3.0 of `:crypto` (OTP 28 and 29) does not give, with the
-    # files of each. `getPublicKey()` and `supports()` are not functions of
+    # `:crypto` (OTP 28 and 29) does not give, with the files of each.
+    # `:crypto` gives ML-KEM and ML-DSA only with OpenSSL 3.5 or later, and
+    # the test VM has OpenSSL 3.0: the library cannot test them.
+    # `getPublicKey()` and `supports()` are not functions of
     # `Web.SubtleCrypto`.
     missing = [
       {"library: no AES-OCB, because :crypto has no OCB mode",
        ~w(encrypt_decrypt/aes_ocb generateKey/failures_AES-OCB generateKey/successes_AES-OCB
           import_export/AES-OCB_importKey serialization/aes-ocb)},
-      {"library: no ML-KEM and no hybrid KEM, because :crypto has no ML-KEM",
+      {"library: no ML-KEM and no hybrid KEM: :crypto has ML-KEM only with OpenSSL 3.5 or later",
        ~w(encap_decap/ generateKey/failures_ML-KEM generateKey/successes_ML-KEM
           generateKey/failures_Hybrid-KEM generateKey/successes_Hybrid-KEM
           import_export/ML-KEM_importKey import_export/Hybrid-KEM_importKey serialization/mlkem
           serialization/hybridkem)},
-      {"library: no ML-DSA, because :crypto has no ML-DSA",
+      {"library: no ML-DSA: :crypto has ML-DSA only with OpenSSL 3.5 or later",
        ~w(generateKey/failures_ML-DSA generateKey/successes_ML-DSA import_export/ML-DSA_importKey
           serialization/mldsa sign_verify/mldsa)},
       {"library: no KMAC, because :crypto has no KMAC",

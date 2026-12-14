@@ -2,7 +2,9 @@ defmodule Web.WPT.QuickJS.BridgeRestTest do
   # The rest check of the bridge cannot see a process that waits for the
   # code server: see `Web.Test.QuickJS.Bridge.__load_code__/0`. The rest
   # check sees the process of a constructor when the process joins the run:
-  # see `Web.Test.QuickJS.Bridge.join_run/1`.
+  # see `Web.Test.QuickJS.Bridge.join_run/1`. The rest check of each run
+  # gets a list of the processes of the node that is not older than its
+  # request: see `Web.Test.QuickJS.Bridge.processes/0`.
   use ExUnit.Case, async: true
 
   alias Web.Test.QuickJS.Bridge
@@ -38,5 +40,20 @@ defmodule Web.WPT.QuickJS.BridgeRestTest do
       end)
 
     Task.await(task)
+  end
+
+  test "a list of the processes is not older than its request, also with runs at the same time" do
+    tasks =
+      for _task <- 1..8 do
+        Task.async(fn ->
+          for _request <- 1..50 do
+            pid = spawn(fn -> receive(do: (:stop -> :ok)) end)
+            assert pid in Bridge.processes()
+            send(pid, :stop)
+          end
+        end)
+      end
+
+    Task.await_many(tasks)
   end
 end

@@ -1240,7 +1240,7 @@ defmodule Web.Test.QuickJS.Bridge do
   defp snapshot(group, invoking) do
     manager = get(:manager)
 
-    Enum.reduce_while(Process.list(), %{}, fn pid, snapshot ->
+    Enum.reduce_while(processes(), %{}, fn pid, snapshot ->
       case Process.info(pid, @at_rest) do
         [group_leader: ^group, status: :waiting, message_queue_len: 0, reductions: reductions] ->
           {:cont, Map.put(snapshot, pid, reductions)}
@@ -1268,6 +1268,68 @@ defmodule Web.Test.QuickJS.Bridge do
           {:cont, snapshot}
       end
     end)
+  end
+
+  @lister Module.concat(__MODULE__, Lister)
+
+  @doc false
+  # The processes of the node, as `Process.list/0` gives them. That
+  # function reads the full table of processes (about 0.7 ms), and two
+  # calls at the same time wait for each other: with eight runs at the same
+  # time, each call takes some tens of milliseconds. Thus one process of
+  # the node (the lister) makes the lists for all the runs. It makes one
+  # list for all the requests that it has, and it starts the list after it
+  # received them: the list of a run is not older than its request, as a
+  # call of `Process.list/0` at the time of the request. Public for its
+  # test.
+  def processes do
+    lister = Process.whereis(@lister) || start_lister()
+    ref = Process.monitor(lister)
+    send(lister, {:list, self(), ref})
+
+    receive do
+      {^ref, pids} ->
+        Process.demonitor(ref, [:flush])
+        pids
+
+      {:DOWN, ^ref, :process, _pid, _reason} ->
+        Process.list()
+    end
+  end
+
+  # The lister is not a process of a run: its group leader is the group
+  # leader of the node. Two runs can start it at the same time: the second
+  # one stops its own lister, and uses the first one.
+  defp start_lister do
+    pid = spawn(&list_loop/0)
+    Process.group_leader(pid, Process.whereis(:user))
+
+    try do
+      Process.register(pid, @lister)
+      pid
+    rescue
+      ArgumentError ->
+        Process.exit(pid, :kill)
+        Process.whereis(@lister) || start_lister()
+    end
+  end
+
+  defp list_loop do
+    receive do
+      {:list, _pid, _ref} = request ->
+        requests = more_requests([request])
+        pids = Process.list()
+        for {:list, pid, ref} <- requests, do: send(pid, {ref, pids})
+        list_loop()
+    end
+  end
+
+  defp more_requests(requests) do
+    receive do
+      {:list, _pid, _ref} = request -> more_requests([request | requests])
+    after
+      0 -> requests
+    end
   end
 
   defp lock_manager(exposed),

@@ -45,6 +45,30 @@ defmodule Web.TLA.ModelCheckTest do
     test "an outcome that is released before a client gets it is found" do
       assert_violates(SpecModel.check("Promise", bug("expire_before_delivery")), "KeptForOwner")
     end
+
+    test "a report at the rejection, before code can handle the promise, is found" do
+      assert_violates(SpecModel.check("Promise", bug("report_at_reject")), "NoFalseReport")
+    end
+
+    test "a rejection with no report is found" do
+      assert_violates(SpecModel.check("Promise", bug("no_report")), "ReportsUnhandled")
+    end
+
+    test "a report of a handled promise is found" do
+      assert_violates(SpecModel.check("Promise", bug("report_handled")), "NoFalseReport")
+    end
+
+    test "an await of a settled promise that does not handle it is found" do
+      assert_violates(SpecModel.check("Promise", bug("await_not_handled")), "NoFalseReport")
+    end
+
+    test "a combinator that does not mark the promise as handled is found" do
+      assert_violates(SpecModel.check("Promise", bug("no_mark")), "NoFalseReport")
+    end
+
+    test "a report of a rejection after the stop of the owner is found" do
+      assert_violates(SpecModel.check("Promise", bug("report_late")), "NoFalseReport")
+    end
   end
 
   describe "ByteTee" do
@@ -2523,6 +2547,32 @@ defmodule Web.TLA.ModelCheckTest do
 
     test "a callback that runs after an abort before its task is found" do
       assert_violates(web_locks([bug("no_abort_check") | @locks_loop]), "NoCallbackAfterAbort")
+    end
+  end
+
+  describe "Timers" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("Timers"))
+    end
+
+    test "a callback that does not read the gate is found" do
+      assert_violates(SpecModel.check("Timers", bug("no_gate")), "NoLateCallback")
+    end
+
+    test "a callback that runs after the stop of the holder is found" do
+      assert_violates(SpecModel.check("Timers", bug("no_holder_check")), "NoLateCallback")
+    end
+
+    test "an interval that starts its next timer before its callback is found" do
+      assert_violates(SpecModel.check("Timers", bug("rearm_at_start")), "OneAtATime")
+    end
+
+    test "an interval that does not start its next timer is found" do
+      assert_violates(SpecModel.check("Timers", bug("no_rearm")), "Repeats")
+    end
+
+    test "an interval that starts its next timer after a clear is found" do
+      assert_violates(SpecModel.check("Timers", bug("skip_rearms")), "Quiet")
     end
   end
 end

@@ -335,7 +335,7 @@ function watchdog() {
   const seen = activity;
   os.setTimeout(() => {
     if (finished) return;
-    if (activity === seen && timers.size === 0 && idle() && activity === seen) {
+    if (activity === seen && timers.size === 0 && libraryTimers.size === 0 && idle() && activity === seen) {
       idleChecks++;
       if (!start.server || idleChecks >= 2) {
         idleChecks = 0;
@@ -414,6 +414,79 @@ if (start.window) {
   };
   globalThis.__webidl.adopt(globalThis, start.window, "Window");
   globalThis.window = globalThis;
+}
+
+// The global object of a different file is an `EventTarget` of the
+// library (`start.global` is its handle): the library fires the event
+// `error` of `reportError()` at it. The harness made its environment
+// before this change: it has no listener of `error`.
+if (start.global) globalThis.__webidl.adopt(globalThis, start.global, "EventTarget");
+
+// The event `error` of `reportError()` has the place of the call: the
+// first frame of the stack that is not in the runner. The bridge gives it
+// to the library before the call.
+const scriptUrl = pageOrigin + pagePath.replace(/\.html$/, ".js");
+
+function callLocation() {
+  for (const line of String(new Error().stack).split("\n")) {
+    const frame = line.match(/\((.*):(\d+):(\d+)\)$/);
+    if (frame && !frame[1].endsWith("/runner.js")) {
+      return { file: frame[1] === start.test ? scriptUrl : frame[1], line: Number(frame[2]), col: Number(frame[3]) };
+    }
+  }
+  return { file: scriptUrl, line: 0, col: 0 };
+}
+
+if (typeof globalThis.reportError === "function") {
+  const libraryReportError = globalThis.reportError;
+  globalThis.reportError = function reportError(e) {
+    request(Object.assign({ t: "location" }, callLocation()));
+    return libraryReportError.apply(this, arguments);
+  };
+}
+
+// The timers of the library: the files of `html/webappapis/timers/` test
+// them (`start.timers`). Each callback is a task of the event loop of the
+// run. The handler gets the arguments from the library: a function of
+// JavaScript with their number as its length, as the arity of the
+// function of Elixir. The bridge gives the handle of the library a number.
+// The watchdog waits while a timer of the library is active.
+const libraryTimers = new Set();
+
+if (start.timers) {
+  const operation = (name) => globalThis.__webidl.globalOperation("WindowOrWorkerGlobalScope", name);
+
+  const handler = (callback, count, done) => {
+    if (typeof callback !== "function") return callback;
+    const fn = function (...args) {
+      done();
+      return callback.apply(globalThis, args);
+    };
+    Object.defineProperty(fn, "length", { value: count });
+    return fn;
+  };
+
+  for (const [name, repeat] of [["setTimeout", false], ["setInterval", true]]) {
+    const set = operation(name);
+    globalThis[name] = {
+      [name](callback, ...rest) {
+        let id = null;
+        const done = () => { if (!repeat) libraryTimers.delete(id); };
+        id = set(handler(callback, Math.max(0, rest.length - 1), done), ...rest);
+        libraryTimers.add(id);
+        return id;
+      },
+    }[name];
+  }
+  for (const name of ["clearTimeout", "clearInterval"]) {
+    const clear = operation(name);
+    globalThis[name] = {
+      [name](...args) {
+        libraryTimers.delete(args[0]);
+        return clear(...args);
+      },
+    }[name];
+  }
 }
 
 // A helper script that the server of WPT changes (`.sub.` in its name)

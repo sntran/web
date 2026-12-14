@@ -115,7 +115,7 @@ defmodule Web.Internal.LockManager do
           callback: fun(),
           owner: pid(),
           group_leader: pid(),
-          loop: pid() | nil,
+          loop: EventLoop.host() | nil,
           client: pid(),
           snapshot: Snapshot.t(),
           resolve: (term() -> :ok),
@@ -141,7 +141,7 @@ defmodule Web.Internal.LockManager do
   def request(name, mode, if_available, steal, signal, callback) do
     {promise, resolve, reject} = Web.Promise.__with_resolvers__([])
     owner = Web.Promise.owner()
-    loop = EventLoop.current()
+    host = EventLoop.host()
 
     send(__MODULE__, {
       :request,
@@ -156,8 +156,8 @@ defmodule Web.Internal.LockManager do
         callback: callback,
         owner: owner,
         group_leader: Process.group_leader(),
-        loop: loop,
-        client: loop || owner,
+        loop: host,
+        client: client(host, owner),
         snapshot: Snapshot.new(),
         resolve: resolve,
         reject: reject,
@@ -169,6 +169,11 @@ defmodule Web.Internal.LockManager do
 
     promise
   end
+
+  # The client of a request: the event loop of the host, or the owner of
+  # the promises of the calling process.
+  defp client({loop, _fire}, _owner), do: loop
+  defp client(nil, owner), do: owner
 
   @doc """
   The steps "snapshot the lock state": the held locks in the sequence of

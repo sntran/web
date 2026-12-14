@@ -943,8 +943,10 @@ defmodule Web.Socket do
 
   defp deferred_promise do
     # The `opened` and `closed` promises are attributes of the socket. A
-    # caller can await them at any time, thus they do not expire.
-    {promise, resolve, reject} = Promise.__with_resolvers__(linger: :infinity)
+    # caller can await them at any time, thus they do not expire. A caller
+    # that uses only the streams does not await them: their rejection has
+    # no report, as the promises of the streams of a reader.
+    {promise, resolve, reject} = Promise.__with_resolvers__(linger: :infinity, handled: true)
     {promise, %{resolve: resolve, reject: reject}}
   end
 

@@ -3,11 +3,16 @@ defmodule Web.TLA.PromiseConformanceTest do
   #
   # The test makes a random list of operations. It does each operation on a
   # real promise and on the specification, and it compares what the clients
-  # see. A difference shows that the code and the specification do not agree.
+  # see, and the reports of a rejection that no code handled. A difference
+  # shows that the code and the specification do not agree.
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  import ExUnit.CaptureLog
+
   alias Web.Promise
+  alias Web.PromiseRejectionEvent
+  alias Web.Test.ReportForwarder
   alias Web.Test.SpecModel
 
   @clients [:c1, :c2, :c3]
@@ -17,24 +22,34 @@ defmodule Web.TLA.PromiseConformanceTest do
     frequency([
       {3, tuple({constant(:settle), member_of(["fulfilled", "rejected"])})},
       {6, tuple({constant(:await), member_of(@clients)})},
+      {1, constant(:mark_handled)},
       {1, constant(:owner_stop)},
       {1, constant(:pause)}
     ])
   end
 
+  setup do
+    id = ReportForwarder.attach(self())
+    on_exit(fn -> ReportForwarder.detach(id) end)
+  end
+
+  # The run ends with the stop of the owner: a rejection that no code
+  # handled then has its report.
   property "the promise does each step as the specification permits" do
     check all(commands <- list_of(command(), max_length: 14), max_runs: 120) do
       system = start_system()
 
-      try do
-        Enum.reduce(commands, SpecModel.start("Promise"), fn command, model ->
-          model = run(command, model, system)
-          assert_same_state(model, system)
-          model
-        end)
-      after
-        stop_system(system)
-      end
+      capture_log(fn ->
+        try do
+          Enum.reduce(commands ++ [:owner_stop], SpecModel.start("Promise"), fn command, model ->
+            model = run(command, model, system)
+            assert_same_state(model, system)
+            model
+          end)
+        after
+          stop_system(system)
+        end
+      end)
     end
   end
 
@@ -128,6 +143,18 @@ defmodule Web.TLA.PromiseConformanceTest do
     end
   end
 
+  # A combinator with a settled input does not wait for the promise: it
+  # marks the promise as handled. The inspect comes after the mark, thus the
+  # promise read the mark when the inspect returns.
+  defp run(:mark_handled, model, system) do
+    _race = Promise.race([Promise.resolve(:settled), system.promise])
+    _status = Promise.peek(system.promise)
+
+    if SpecModel.enabled?(model, "MarkHandled"),
+      do: SpecModel.step!(model, "MarkHandled"),
+      else: model
+  end
+
   defp run(:owner_stop, model, system) do
     if SpecModel.enabled?(model, "OwnerStop") do
       waiting = SpecModel.get(model, "waiting")
@@ -138,7 +165,12 @@ defmodule Web.TLA.PromiseConformanceTest do
         assert_seen(system, client, "released")
       end
 
-      SpecModel.step!(model, "OwnerStop")
+      # The promise gets the message DOWN, if it did not stop before.
+      model = SpecModel.step!(model, "OwnerStop")
+
+      if SpecModel.enabled?(model, "OwnerDown"),
+        do: SpecModel.step!(model, "OwnerDown"),
+        else: model
     else
       model
     end
@@ -245,5 +277,20 @@ defmodule Web.TLA.PromiseConformanceTest do
     # No client has a result that the test did not read.
     run = system.run
     refute_received {:seen, ^run, _client, _result}
+
+    # The reports of the promise: a report comes before the stop of the
+    # process of the promise.
+    count = Process.get({:reports, run}, 0) + receive_reports(system.promise.pid, 0)
+    Process.put({:reports, run}, count)
+    assert count == state["reports"], "#{count} reports, in #{inspect(state)}"
+  end
+
+  defp receive_reports(pid, count) do
+    receive do
+      {:report, %PromiseRejectionEvent{promise: %Promise{pid: ^pid}, reason: :reason}, _meta} ->
+        receive_reports(pid, count + 1)
+    after
+      0 -> count
+    end
   end
 end

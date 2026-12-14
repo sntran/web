@@ -21,11 +21,10 @@ defmodule Web.Internal.EventTarget.Dispatch do
   #
   # The specification is `tla/EventTarget.tla`.
 
-  require Logger
-
   alias Web.DOMException
   alias Web.Event
   alias Web.Internal.EventTarget.Store
+  alias Web.Internal.Report
 
   @doc """
   Dispatches `event` to `target`, as `dispatchEvent(event)`. `store` is the
@@ -122,10 +121,8 @@ defmodule Web.Internal.EventTarget.Dispatch do
     if is_function(callback, 1), do: callback.(event), else: callback.()
   catch
     kind, reason ->
-      Logger.error(
-        "A listener of the event #{inspect(event.type)} failed.\n" <>
-          Exception.format(kind, reason, __STACKTRACE__)
-      )
+      context = "A listener of the event #{inspect(event.type)} failed."
+      Report.exception(kind, reason, __STACKTRACE__, context)
   end
 
   # A request to the process of the target. A target whose process stopped

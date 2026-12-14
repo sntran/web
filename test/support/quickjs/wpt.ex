@@ -29,19 +29,19 @@ defmodule Web.Test.QuickJS.WPT do
 
   # The groups of the tests whose result can change from run to run, for a
   # cause that the runner cannot remove. Such a test can pass or fail.
-  @real_time "runner: a timer of the library runs in real time between two statements of JavaScript"
   @slow_calls "runner: each call waits until the library is at rest, and the test allows 200 ms for some calls"
   @deferred_race "runner: a deferred call of the layer and the next statement of JavaScript race"
   @slow_marks "runner: each call waits until the library is at rest, and the test allows 20 ms between two calls"
   @fast_send "runner: on a busy machine, the server of the run can send the messages of the test in less than the 2 seconds of the test"
   @slow_reconnect "runner: on a busy machine, a reconnection can take more than the 250 ms over the reconnection time that the test allows"
+  @slow_timer_calls "runner: each call takes some milliseconds, thus a short timer can end before the next statement starts the next timer"
   @unstable [
-    @real_time,
     @slow_calls,
     @deferred_race,
     @slow_marks,
     @fast_send,
-    @slow_reconnect
+    @slow_reconnect,
+    @slow_timer_calls
   ]
 
   @doc """
@@ -213,6 +213,7 @@ defmodule Web.Test.QuickJS.WPT do
     ] ++
       microtask_causes() ++
       file_api_dom_causes() ++
+      timer_causes() ++
       server_causes() ++
       performance_causes() ++
       event_source_causes() ++
@@ -517,24 +518,31 @@ defmodule Web.Test.QuickJS.WPT do
     ]
   end
 
+  # The rules of the timers of HTML.
+  defp timer_causes do
+    [
+      # The handler of `setTimeout` is a string of code here: the library
+      # runs only a function, thus the file stops with a TypeError, and the
+      # test does not end.
+      {:test, "html/webappapis/timers/evil-spec-example.any.js",
+       "Interaction of setTimeout and WebIDL",
+       "scope: the library does not run a string of code"},
+      # The test starts timers of 2 ms, 1 ms and 0 ms, and expects them to
+      # end in the sequence of their times. Each call of the runner takes
+      # about 9 ms: the timer of 2 ms ends before the runner starts the
+      # timer of 0 ms. In a browser, the calls take no time.
+      {:test, "html/webappapis/timers/zero-settimeout.any.js", ~r/./, @slow_timer_calls}
+    ]
+  end
+
   # The rules of the File API, of `FormData`, and of the DOM Standard.
   defp file_api_dom_causes do
     [
-      # The timers of the library run in real time, also while JavaScript
-      # runs: a short timeout can end before the next statement of the test,
-      # for example before the statement that sets `onabort`. In a browser,
-      # a timer fires only after the statements of the current task.
-      {:test, "dom/abort/timeout.any.js", ~r/./, @real_time},
-      {:test, "dom/abort/abort-signal-any.any.js", ~r/AbortSignal\.timeout\(\)/, @real_time},
       # These tests allow 200 ms between the set of a blob, which gives the
       # file its `lastModified`, and `Date.now()` some calls later. Each call
       # waits until the processes of the run are at rest: on a busy machine,
       # the calls took up to 858 ms. In a browser, the calls take no time.
       {:test, "xhr/formdata/set-blob.any.js", ~r/^(blob|file without lastModified)/, @slow_calls},
-      # The global object of the runner is not an `EventTarget`.
-      {:test, "dom/events/EventTarget-removeEventListener.any.js",
-       "removing a null event listener should succeed",
-       "runner: the global object is not an EventTarget"},
       # A library has no document, thus no origin: the origin of a blob URL
       # is opaque, its serialization is "null". The test expects the origin
       # of the page of WPT.

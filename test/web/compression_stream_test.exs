@@ -731,11 +731,13 @@ defmodule Web.CompressionRuntimeLogTest do
             writer = WritableStream.get_writer(ds.writable)
 
             # The transform of a chunk starts only when a read waits.
-            _read =
+            read =
               ds.readable |> ReadableStream.get_reader() |> ReadableStreamDefaultReader.read()
 
             error = catch_exit(await(WritableStreamDefaultWriter.write(writer, "not gzip")))
             assert %Web.TypeError{} = error
+            # The read gets the error of the stream.
+            assert catch_exit(await(read)) == error
           after
             :logger.set_process_metadata(%{})
           end

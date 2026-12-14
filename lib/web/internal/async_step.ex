@@ -15,6 +15,7 @@ defmodule Web.Internal.AsyncStep do
   # step of an iterator process that stopped gives `done: true`.
 
   alias Web.Internal.AsyncIteration
+  alias Web.Internal.EventLoop
   alias Web.Internal.PromiseCell
   alias Web.Promise
 
@@ -69,8 +70,9 @@ defmodule Web.Internal.AsyncStep do
   @spec promise(pid(), AsyncIteration.step()) :: Promise.t()
   def promise(pid, step) do
     owner = Promise.owner()
+    host = EventLoop.host()
     ref = make_ref()
-    cell = spawn(fn -> cell(owner, pid, ref) end)
+    cell = spawn(fn -> cell({owner, host}, pid, ref) end)
 
     # The process that calls this function sends the step. Thus the
     # iterator gets the steps of one process in their sequence.
@@ -78,8 +80,8 @@ defmodule Web.Internal.AsyncStep do
     PromiseCell.promise(cell)
   end
 
-  defp cell(owner, pid, ref) do
-    _promise = PromiseCell.start(owner)
+  defp cell({owner, host}, pid, ref) do
+    _promise = PromiseCell.start(owner, host)
     cell_wait(Process.monitor(pid), ref)
   end
 

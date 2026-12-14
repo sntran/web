@@ -34,20 +34,20 @@ defmodule Web.WPT.QuickJS.ProxyTest do
 
   # "Basic check" connects through the proxy of the PAC file, and the
   # bridge puts back the setting after the run. The socket of a URL with a
-  # bad port fires its event `error` before the test adds its listener,
-  # thus the test times out. Its process can stop before `WebSocket.new/2`
-  # returns: the constructor gives the socket with no error (see
-  # `Web.Test.QuickJS.Bridge.join_run/1`).
+  # bad port fails with no connect: its events `error` and `close` are a
+  # task of the event loop of the run, thus the listener that the test adds
+  # after the constructor gets them. Its process can stop before
+  # `WebSocket.new/2` returns: the constructor gives the socket with no
+  # error (see `Web.Test.QuickJS.Bridge.join_run/1`).
   test "websockets/Create-blocked-port.any.js" do
     previous = Application.fetch_env(:web, :proxy)
     run = WPT.check!("websockets/Create-blocked-port.any.js")
     assert Application.fetch_env(:web, :proxy) == previous
 
-    assert {"PASS", _message} = run.results["Basic check"]
     assert map_size(run.results) == 84
 
-    for {name, result} <- run.results, name != "Basic check" do
-      assert {name, result} == {name, {"TIMEOUT", "Test timed out"}}
+    for {name, result} <- run.results do
+      assert {name, result} == {name, {"PASS", nil}}
     end
   end
 

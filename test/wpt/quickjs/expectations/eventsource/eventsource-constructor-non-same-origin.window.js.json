@@ -1,9 +1,0 @@
-{
-  "harness": "OK",
-  "failures": {
-    "EventSource: constructor (act as if there is a network error) (about:blank)": "library: the event of a fetch that fails at once comes before the next statement",
-    "EventSource: constructor (act as if there is a network error) (ftp://example.not/)": "library: the event of a fetch that fails at once comes before the next statement",
-    "EventSource: constructor (act as if there is a network error) (javascript:alert('FAIL'))": "library: the event of a fetch that fails at once comes before the next statement",
-    "EventSource: constructor (act as if there is a network error) (mailto:whatwg@awesome.example)": "library: the event of a fetch that fails at once comes before the next statement"
-  }
-}

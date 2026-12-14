@@ -8,6 +8,7 @@ defmodule Web.WPT.QuickJS.LocalTest do
   alias Web.Test.QuickJS.WPT
 
   @files [
+    "local/event-loop-tasks.any.js",
     "local/message-tasks.any.js",
     "local/structured-data.any.js"
   ]

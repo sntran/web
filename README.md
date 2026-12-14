@@ -1404,6 +1404,12 @@ SubtleCrypto.supports("generateKey", %{name: "AES-GCM", length: 100})
 library can do an operation with an algorithm and its parameters.
 `SubtleCrypto.get_public_key/2` gives the public key of a private key.
 
+ML-KEM (`encapsulate_key/5`, `encapsulate_bits/2`, `decapsulate_key/6`, and
+`decapsulate_bits/3`) and ML-DSA (`sign/3` and `verify/4`) are available
+where `:crypto` has them: with OpenSSL 3.5 or later. The application reads
+`:crypto.supports/0` when it starts. On an older OpenSSL, their names give a
+`NotSupportedError`, and `supports/3` gives `false`.
+
 The documentation of `Web.SubtleCrypto` has the table of the algorithms,
 their operations, and their key formats. The library has no algorithm that
 `:crypto` does not give: see [Web Platform Tests in
@@ -1520,9 +1526,9 @@ of the event loop of the run.
 | `setTimeout()`, `setInterval()`, and `reportError()` | 18 | 16 | 1 | 0 | 0 | 1 |
 | `navigator.userAgent` | 12 | 6 | 0 | 0 | 0 | 6 |
 | `navigator.locks`: `LockManager` and `Lock` | 134 | 112 | 7 | 0 | 0 | 15 |
-| `crypto`, `Crypto`, `SubtleCrypto`, and `CryptoKey` | 35487 | 29288 | 14 | 6182 | 0 | 3 |
+| `crypto`, `Crypto`, `SubtleCrypto`, and `CryptoKey` | 35487 | 31075 | 14 | 4395 | 0 | 3 |
 
-50773 of 57851 tests pass. The tests that are not in the scope of the library
+52560 of 57851 tests pass. The tests that are not in the scope of the library
 use `XMLHttpRequest` or `FileReader`, the guard of the forbidden headers of a
 browser, an HTTP cache, the `FileList` of HTML, the shared memory of
 JavaScript, the conversion of JavaScript of a value to a string, the origin
@@ -1592,9 +1598,15 @@ and 2 ms (1 test) can change from run to run. The differences of the library are
   write to a server that reads nothing does not wait (1 test).
 * The library has no algorithm of the Modern Algorithms in the Web
   Cryptography API that `:crypto` of Erlang/OTP does not give: AES-OCB,
-  KMAC, Argon2, cSHAKE, TurboSHAKE, and KangarooTwelve. `:crypto` gives
-  ML-KEM and ML-DSA only with OpenSSL 3.5 or later, and the test VM has
-  OpenSSL 3.0: the library does not have them yet (6182 tests).
+  KMAC, Argon2, cSHAKE, TurboSHAKE, and KangarooTwelve (2382 tests).
+* `:crypto` has ML-KEM and ML-DSA only with OpenSSL 3.5 or later. The
+  counts of the table for the Web Cryptography API are the counts of
+  [BEAM.com](https://github.com/sntran/BEAM.com), with OpenSSL 4.0.3. With
+  an older OpenSSL, the files of ML-KEM and ML-DSA do not run. `:crypto`
+  cannot make a key from a seed, does not give the seed of a key that it
+  generates, and has no context string for ML-DSA. Thus the library cannot
+  import a private key of ML-KEM, export a private key that it generated,
+  or sign with a context, and it has no hybrid KEM (2013 tests).
 
 The library has two extensions that no Standard has. `Web.fetch/2` also
 takes the scheme `tcp:` and the rclone form `remote:path` (a remote name

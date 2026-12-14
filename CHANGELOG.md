@@ -909,8 +909,24 @@ All notable changes to this project are documented in this file.
   `requested`. A structured clone keeps the fields. `use Web` aliases it.
   `Web.Crypto.get_random_values/1` raises it for a view of more than 65536
   bytes, with `quota` and `requested` `nil`, as the Standard specifies.
+- ML-KEM-512, ML-KEM-768, and ML-KEM-1024 of the Modern Algorithms in the
+  Web Cryptography API, with `Web.SubtleCrypto.encapsulate_key/5`,
+  `encapsulate_bits/2`, `decapsulate_key/6`, and `decapsulate_bits/3`, and
+  ML-DSA-44, ML-DSA-65, and ML-DSA-87 for `sign/3` and `verify/4`. The key
+  formats are `"raw-public"`, `"spki"`, and `"jwk"` (the key type `"AKP"`,
+  with the members `:pub` and `:priv`), and for ML-DSA also `"raw-seed"`
+  and `"pkcs8"`. `get_public_key/2` and `supports/3` accept them.
+  `:crypto` has these algorithms only with OpenSSL 3.5 or later: the
+  application reads `:crypto.supports/0` when it starts. On an older
+  OpenSSL, their names give a `NotSupportedError`, and `supports/3` gives
+  `false`. The limits of `:crypto` are limits of the library: the import of
+  a private key of ML-KEM is a `NotSupportedError`, the export of a private
+  key that the library generated is an `OperationError`, an ML-DSA
+  `context` that is not empty is a `NotSupportedError`, and an ML-DSA key
+  of a seed alone has no public key.
 - The QuickJS runner of WPT runs the 137 files of `WebCryptoAPI/` in 12
-  modules: 29288 of 35487 tests pass. The bytes of a buffer go between
+  modules: 31075 of 35487 tests pass on BEAM.com, with OpenSSL 4.0.3. With
+  an older OpenSSL, the files of ML-KEM and ML-DSA do not run. The bytes of a buffer go between
   QuickJS and the bridge as base64 text, and one process of the node makes
   the lists of processes for the rest checks of all the runs: the full
   test run takes half the time that it took with the files of the Web

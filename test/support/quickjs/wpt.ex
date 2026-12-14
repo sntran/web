@@ -24,7 +24,6 @@ defmodule Web.Test.QuickJS.WPT do
   @newer_standard "standard: the current Standard changed this test"
   @microtask "runner: the library does the steps of a later microtask before the call returns"
   @creation_order "runner: the promises settle in the sequence of their creation"
-  @new_error "runner: an error of the library is a new object each time"
   @no_images "scope: the library has no canvas and no images of HTML"
 
   # The groups of the tests whose result can change from run to run, for a
@@ -702,18 +701,6 @@ defmodule Web.Test.QuickJS.WPT do
       # The bridge sends the settled promises in the sequence in which
       # JavaScript made them, not in the sequence in which they settled.
       {:test, "encoding/streams/backpressure.any.js", ~r//, @creation_order},
-      # The size function of a strategy object is a usual JavaScript function
-      # of the layer: it has a prototype, and its length is 1.
-      {:test, "streams/queuing-strategies.any.js",
-       ~r/size should (not have a prototype property|not be a constructor|have the right length)$/,
-       "runner: the size function of a strategy is a usual function"},
-      # An error that the library makes is a new JavaScript object each time
-      # that it goes to JavaScript.
-      {:test, "streams/readable-streams/bad-strategies.any.js",
-       ~r/^Readable stream: invalid strategy\.size return value/, @new_error},
-      {:test, "streams/writable-streams/bad-strategies.any.js",
-       "Writable stream: invalid strategy.size return value", @new_error},
-      {:text, ["apply() should not be called"], "runner: the layer calls a callback with apply"},
       # The library cannot read a property of a JavaScript object, such as
       # `byteLength`. A binary of Elixir is bytes: a string has a byte length.
       {:test, "streams/writable-streams/byte-length-queuing-strategy.any.js", ~r//,
@@ -829,9 +816,6 @@ defmodule Web.Test.QuickJS.WPT do
       {:test, "streams/writable-streams/aborting.any.js",
        ~r/^(writer\.abort\(\)|controller\.error\(\)), .*while there is an in-flight (write|close), and then finish|^writer\.abort\(\) while there is an in-flight write, and then finish the write with rejection$/,
        @creation_order},
-      # The conversion of WebIDL to an async sequence is not in the layer
-      # yet: `ReadableStream.from()` needs it.
-      {:text, ["async_sequence is not in the layer"], "runner: no async sequence"},
       # A string of Elixir is UTF-8: a lone surrogate of a JavaScript string
       # becomes U+FFFD before it comes to the library. These tests split a
       # character between two chunks.

@@ -101,6 +101,7 @@ defmodule Web.Test.QuickJS.Bridge do
   # A member with no function of the library fails with a message that
   # names the missing function.
 
+  alias Web.Internal.AsyncStep
   alias Web.Internal.EventLoop
   alias Web.Internal.EventTarget.Dispatch
   alias Web.Internal.EventTarget.Store
@@ -1661,7 +1662,9 @@ defmodule Web.Test.QuickJS.Bridge do
   defp outcome({:missing, name}, _kind, _message, _module),
     do: {:error, type_error("The library has no #{name}.")}
 
-  defp outcome({:raised, error}, _kind, _message, _module), do: {:error, encode_error(error)}
+  # A raised error is the same JavaScript object as the same error in a
+  # promise, for example the stored error of a stream: see `encode/1`.
+  defp outcome({:raised, error}, _kind, _message, _module), do: {:error, encode(error)}
   defp outcome({:thrown, value}, _kind, _message, _module), do: {:error, encode(value)}
 
   defp invoke(interface, kind, module, member, self, args, count) do
@@ -2335,6 +2338,44 @@ defmodule Web.Test.QuickJS.Bridge do
       end
 
     send_line(line |> Map.merge(current_target(args)) |> Map.merge(detached_buffers([])))
+  end
+
+  # ---------------------------------------------------------------------------
+  # Async iterators of JavaScript
+  #
+  # The layer converts a value to the WebIDL type `async_sequence<T>`, such
+  # as the argument of `ReadableStream.from()`, and opens the sequence. The
+  # library gets a `Web.AsyncIterator` of a process of the run, which does
+  # the steps of `Web.Internal.AsyncStep`: a step calls the function `next`
+  # or `return` of the layer, see `convertAsyncSequence` in the layer.
+  #
+  # The process calls the functions in the sequence of the steps. It does
+  # not wait for the promise of a step: a new process of the run waits for
+  # it, and sends the outcome. Thus a step can start while an earlier step
+  # waits, as in JavaScript: for example, `reader.cancel()` in the function
+  # `next` of the iterator calls `return`, and `next` waits for it.
+  # ---------------------------------------------------------------------------
+
+  defp js_iterator(next, return) do
+    next = decode(next)
+    return = decode(return)
+    %Web.AsyncIterator{pid: spawn_in_group(fn -> js_iterator_loop(next, return) end)}
+  end
+
+  defp js_iterator_loop(next, return) do
+    receive do
+      {:"$web_async_iterator", step, target} ->
+        promise =
+          case step do
+            :next -> next.()
+            {:return, reason} -> return.(reason)
+          end
+
+        # A process of the run, as this process: its group leader is the
+        # group leader of the run.
+        spawn(fn -> AsyncStep.reply(target, Web.Promise.wait(promise)) end)
+        js_iterator_loop(next, return)
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -3174,6 +3215,7 @@ defmodule Web.Test.QuickJS.Bridge do
   defp decode(%{"$null" => _}), do: :null
   defp decode(%{"$js" => id}), do: %Ref{id: id}
   defp decode(%{"$f" => id, "n" => arity}), do: js_function(id, arity)
+  defp decode(%{"$as" => %{"n" => next, "r" => return}}), do: js_iterator(next, return)
   defp decode(%{"$n" => "-0"}), do: -0.0
   defp decode(%{"$n" => "NaN"}), do: :nan
   defp decode(%{"$n" => "Infinity"}), do: :infinity

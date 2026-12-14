@@ -209,7 +209,12 @@ defmodule Web.Test.QuickJS.Bridge do
     "WebSocketStream" => Web.WebSocketStream,
     "WritableStream" => Web.WritableStream,
     "WritableStreamDefaultController" => Web.WritableStreamDefaultController,
-    "WritableStreamDefaultWriter" => Web.WritableStreamDefaultWriter
+    "WritableStreamDefaultWriter" => Web.WritableStreamDefaultWriter,
+    # The Web Cryptography API: `crypto` is the module `Web.Crypto`, and
+    # `crypto.subtle` is the module `Web.SubtleCrypto`. See `adapt/5`.
+    "Crypto" => Web.Crypto,
+    "CryptoKey" => Web.CryptoKey,
+    "SubtleCrypto" => Web.SubtleCrypto
   }
 
   # The operations of the global object that the runner gives to the
@@ -271,6 +276,11 @@ defmodule Web.Test.QuickJS.Bridge do
     "PerformanceObserverEntryList" => @performance_paths,
     "PerformanceResourceTiming" => @performance_paths,
     "PerformanceServerTiming" => @performance_paths,
+    # The tests of the Web Cryptography API. Their global object has
+    # `crypto`.
+    "Crypto" => ["WebCryptoAPI/"],
+    "CryptoKey" => ["WebCryptoAPI/"],
+    "SubtleCrypto" => ["WebCryptoAPI/"],
     # `navigator`, and the Web Locks API. The definitions come from
     # `html.idl` and `web-locks.idl`: see `extra_idls/1`.
     "Navigator" => @navigator_paths,
@@ -311,7 +321,10 @@ defmodule Web.Test.QuickJS.Bridge do
     Web.TextEncoder,
     Web.URL,
     Web.URLPattern,
-    Web.URLSearchParams
+    Web.URLSearchParams,
+    # A key has no identity of its own: two imports of the same key data
+    # are two objects.
+    Web.CryptoKey
   ]
 
   @idls [
@@ -354,6 +367,12 @@ defmodule Web.Test.QuickJS.Bridge do
   # immutable buffers: the function gives `{result, new_buffer}`, and the
   # layer copies the bytes of the new buffer into the argument at the index.
   @out_buffers %{{"TextEncoder", "encodeInto"} => 1}
+
+  # The operations that fill a buffer argument and return that argument,
+  # such as `getRandomValues()`: the function of the library gives the view
+  # with the new bytes. The layer copies the bytes into the argument at the
+  # index, and the result is the argument (`$arg`).
+  @filled_buffers %{{"Crypto", "getRandomValues"} => 0}
 
   @local_tests Path.expand("../../wpt/quickjs/local", __DIR__)
 
@@ -752,6 +771,23 @@ defmodule Web.Test.QuickJS.Bridge do
     do:
       html_definitions() ++
         [WPT.tree_file!("interfaces/websockets.idl"), @websocket_stream_idl]
+
+  # The Web Cryptography API, with its Secure Curves and its Modern
+  # Algorithms. The file of the Modern Algorithms has the enumerations
+  # `KeyFormat` and `KeyUsage` of `SubtleCrypto`. The helpers of the tests
+  # make the base64url text of a JSON Web Key with `btoa()` of `html.idl`.
+  defp extra_idls("WebCryptoAPI/" <> _rest) do
+    files = ["webcrypto", "webcrypto-secure-curves", "webcrypto-modern-algos"]
+
+    [btoa] =
+      Regex.run(
+        ~r/^\s*DOMString btoa\(.*\);$/m,
+        File.read!(WPT.tree_file!("interfaces/html.idl"))
+      )
+
+    btoa = %{text: "partial interface mixin WindowOrWorkerGlobalScope {\n" <> btoa <> "\n};"}
+    html_definitions() ++ [btoa | Enum.map(files, &WPT.tree_file!("interfaces/#{&1}.idl"))]
+  end
 
   defp extra_idls("web-locks/" <> _rest),
     do:
@@ -1204,7 +1240,7 @@ defmodule Web.Test.QuickJS.Bridge do
   defp snapshot(group, invoking) do
     manager = get(:manager)
 
-    Enum.reduce_while(Process.list(), %{}, fn pid, snapshot ->
+    Enum.reduce_while(processes(), %{}, fn pid, snapshot ->
       case Process.info(pid, @at_rest) do
         [group_leader: ^group, status: :waiting, message_queue_len: 0, reductions: reductions] ->
           {:cont, Map.put(snapshot, pid, reductions)}
@@ -1232,6 +1268,68 @@ defmodule Web.Test.QuickJS.Bridge do
           {:cont, snapshot}
       end
     end)
+  end
+
+  @lister Module.concat(__MODULE__, Lister)
+
+  @doc false
+  # The processes of the node, as `Process.list/0` gives them. That
+  # function reads the full table of processes (about 0.7 ms), and two
+  # calls at the same time wait for each other: with eight runs at the same
+  # time, each call takes some tens of milliseconds. Thus one process of
+  # the node (the lister) makes the lists for all the runs. It makes one
+  # list for all the requests that it has, and it starts the list after it
+  # received them: the list of a run is not older than its request, as a
+  # call of `Process.list/0` at the time of the request. Public for its
+  # test.
+  def processes do
+    lister = Process.whereis(@lister) || start_lister()
+    ref = Process.monitor(lister)
+    send(lister, {:list, self(), ref})
+
+    receive do
+      {^ref, pids} ->
+        Process.demonitor(ref, [:flush])
+        pids
+
+      {:DOWN, ^ref, :process, _pid, _reason} ->
+        Process.list()
+    end
+  end
+
+  # The lister is not a process of a run: its group leader is the group
+  # leader of the node. Two runs can start it at the same time: the second
+  # one stops its own lister, and uses the first one.
+  defp start_lister do
+    pid = spawn(&list_loop/0)
+    Process.group_leader(pid, Process.whereis(:user))
+
+    try do
+      Process.register(pid, @lister)
+      pid
+    rescue
+      ArgumentError ->
+        Process.exit(pid, :kill)
+        Process.whereis(@lister) || start_lister()
+    end
+  end
+
+  defp list_loop do
+    receive do
+      {:list, _pid, _ref} = request ->
+        requests = more_requests([request])
+        pids = Process.list()
+        for {:list, pid, ref} <- requests, do: send(pid, {ref, pids})
+        list_loop()
+    end
+  end
+
+  defp more_requests(requests) do
+    receive do
+      {:list, _pid, _ref} = request -> more_requests([request | requests])
+    after
+      0 -> requests
+    end
   end
 
   defp lock_manager(exposed),
@@ -1531,6 +1629,19 @@ defmodule Web.Test.QuickJS.Bridge do
     release()
   end
 
+  defp outcome({:ok, %Web.Uint8Array{} = view}, _kind, %{"i" => i, "m" => m}, _module)
+       when is_map_key(@filled_buffers, {i, m}) do
+    index = Map.fetch!(@filled_buffers, {i, m})
+
+    # A detached buffer has no bytes to write.
+    if Web.ArrayBuffer.detached?(view.buffer) do
+      {:ok, %{"$arg" => index}}
+    else
+      bytes = Base.encode64(Web.Uint8Array.to_binary(view))
+      {:ok, %{"$arg" => index}, [%{"i" => index, "b" => bytes}]}
+    end
+  end
+
   defp outcome({:ok, value}, kind, message, module) do
     case {Map.get(@out_buffers, {message["i"], message["m"]}), value} do
       {index, {value, %Web.Uint8Array{} = buffer}} when is_integer(index) ->
@@ -1538,7 +1649,7 @@ defmodule Web.Test.QuickJS.Bridge do
         if Web.ArrayBuffer.detached?(buffer.buffer) do
           {:ok, encode(value)}
         else
-          bytes = :binary.bin_to_list(Web.Uint8Array.to_binary(buffer))
+          bytes = Base.encode64(Web.Uint8Array.to_binary(buffer))
           {:ok, encode(value), [%{"i" => index, "b" => bytes}]}
         end
 
@@ -1905,6 +2016,27 @@ defmodule Web.Test.QuickJS.Bridge do
   defp adapt("PerformanceObserver", "operation", "observe", self, [options]),
     do: {:ok, Web.PerformanceObserver.observe(self, Map.to_list(options))}
 
+  # `crypto` of the global object, and the members of `Crypto` and of
+  # `SubtleCrypto`: the functions of `Web.Crypto` and `Web.SubtleCrypto`
+  # have no instance argument. The library raises `Web.TypeError` for an
+  # argument of a wrong type: the layer converts the arguments first.
+  defp adapt("WindowOrWorkerGlobalScope", "getter", "crypto", _self, []),
+    do: {:ok, %Web.Crypto{}}
+
+  defp adapt(interface, kind, member, _self, args)
+       when interface in ["Crypto", "SubtleCrypto"] and kind in ["operation", "getter"],
+       do: apply_first(Map.fetch!(@interfaces, interface), [{snake(member), args}])
+
+  # The attributes `algorithm` and `usages` of a key are objects. The
+  # Standard caches each object: the same key gives the same object (see
+  # `result/4` for a `JSData`). The members of the algorithm are in
+  # camelCase, and a number is a JavaScript number.
+  defp adapt("CryptoKey", "getter", member, %Web.CryptoKey{} = key, [])
+       when member in ["algorithm", "usages"] do
+    {value, _count} = js_object(Map.fetch!(key, String.to_existing_atom(member)), 0)
+    {:ok, %JSData{value: value}}
+  end
+
   # `navigator` of the global object is the module `Web.Navigator`, as
   # `performance` is `Web.Performance`. The dictionary `LockOptions` is a
   # keyword list in the library. The callback gets `null` for no lock.
@@ -1925,6 +2057,35 @@ defmodule Web.Test.QuickJS.Bridge do
   defp adapt("LockManager", "operation", "query", _self, []), do: {:ok, Web.LockManager.query()}
 
   defp adapt(_interface, _kind, _member, _self, _args), do: :default
+
+  # A value of the library as the parts of a JavaScript value. Each object
+  # has the next number (`count`): the same value gives the same parts.
+  defp js_object(%{} = map, count) when not is_struct(map) do
+    {pairs, next} =
+      map
+      |> Enum.reject(fn {_key, value} -> value == nil end)
+      |> Enum.map_reduce(count + 1, fn {key, value}, next ->
+        {value, next} = js_object(value, next)
+        {{camel(key), value}, next}
+      end)
+
+    {%JSValue{type: :object, id: count, value: pairs}, next}
+  end
+
+  defp js_object(list, count) when is_list(list) do
+    {pairs, next} =
+      list
+      |> Enum.with_index()
+      |> Enum.map_reduce(count + 1, fn {value, index}, next ->
+        {value, next} = js_object(value, next)
+        {{Integer.to_string(index), value}, next}
+      end)
+
+    {%JSValue{type: :array, id: count, value: {length(list), pairs}}, next}
+  end
+
+  defp js_object(integer, count) when is_integer(integer), do: {integer * 1.0, count}
+  defp js_object(value, count), do: {value, count}
 
   @doc false
   # Makes the process of a constructor a process of the run: it gets the
@@ -2501,10 +2662,10 @@ defmodule Web.Test.QuickJS.Bridge do
     :ok
   end
 
-  # The struct with the bytes that JavaScript has. A resizable buffer takes
-  # their length too.
+  # The struct with the bytes that JavaScript has (base64 text). A resizable
+  # buffer takes their length too.
   defp with_bytes(buffer, bytes) do
-    data = :erlang.list_to_binary(bytes)
+    data = Base.decode64!(bytes)
 
     if Web.ArrayBuffer.resizable?(buffer),
       do: %{Web.ArrayBuffer.resize(buffer, byte_size(data)) | data: data},
@@ -2542,9 +2703,9 @@ defmodule Web.Test.QuickJS.Bridge do
   defp new_buffer(%{"d" => 1}), do: Web.ArrayBuffer.detach(Web.ArrayBuffer.new(0))
 
   defp new_buffer(%{"b" => bytes, "m" => max}),
-    do: Web.ArrayBuffer.new(:erlang.list_to_binary(bytes), max_byte_length: max)
+    do: Web.ArrayBuffer.new(Base.decode64!(bytes), max_byte_length: max)
 
-  defp new_buffer(%{"b" => bytes}), do: Web.ArrayBuffer.new(:erlang.list_to_binary(bytes))
+  defp new_buffer(%{"b" => bytes}), do: Web.ArrayBuffer.new(Base.decode64!(bytes))
 
   defp put_buffer(key, buffer), do: put(:buffers, Map.put(get(:buffers), key, buffer))
 
@@ -2619,7 +2780,8 @@ defmodule Web.Test.QuickJS.Bridge do
     buffer |> buffer_fields() |> Map.merge(bounds) |> Map.merge(watch_buffer(buffer, view))
   end
 
-  # The bytes of a buffer, and the maximum length of a resizable buffer.
+  # The bytes of a buffer (base64 text), and the maximum length of a
+  # resizable buffer.
   defp buffer_fields(buffer) do
     cond do
       Web.ArrayBuffer.detached?(buffer) ->
@@ -2627,12 +2789,12 @@ defmodule Web.Test.QuickJS.Bridge do
 
       Web.ArrayBuffer.resizable?(buffer) ->
         %{
-          "b" => :binary.bin_to_list(to_string(buffer)),
+          "b" => Base.encode64(to_string(buffer)),
           "m" => Web.ArrayBuffer.max_byte_length(buffer)
         }
 
       true ->
-        %{"b" => :binary.bin_to_list(buffer.data)}
+        %{"b" => Base.encode64(buffer.data)}
     end
   end
 
@@ -3045,7 +3207,7 @@ defmodule Web.Test.QuickJS.Bridge do
   defp encode(value) when is_atom(value), do: Atom.to_string(value)
 
   defp encode(value) when is_binary(value) do
-    if String.valid?(value), do: value, else: %{"$b" => :binary.bin_to_list(value)}
+    if String.valid?(value), do: value, else: %{"$b" => Base.encode64(value)}
   end
 
   defp encode(list) when is_list(list), do: Enum.map(list, &encode/1)

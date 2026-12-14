@@ -1,0 +1,270 @@
+defmodule Web.SubtleCryptoPropertyTest do
+  # The properties of the operations of `Web.SubtleCrypto`: a round trip
+  # gives its input, and a changed byte makes a signature not valid.
+  use ExUnit.Case, async: true
+  use ExUnitProperties
+
+  alias Web.SubtleCrypto
+
+  @hashes ["SHA-1", "SHA-256", "SHA-384", "SHA-512"]
+  @curves ["P-256", "P-384", "P-521"]
+
+  # An RSA key takes a long time to generate: each property uses the same
+  # keys of 1024 bits.
+  setup_all do
+    rsa = fn name, usages ->
+      algorithm = %{
+        name: name,
+        modulus_length: 1024,
+        public_exponent: <<1, 0, 1>>,
+        hash: "SHA-256"
+      }
+
+      await(SubtleCrypto.generate_key(algorithm, true, usages))
+    end
+
+    %{
+      oaep: rsa.("RSA-OAEP", ["encrypt", "decrypt"]),
+      pss: rsa.("RSA-PSS", ["sign", "verify"]),
+      pkcs1: rsa.("RSASSA-PKCS1-v1_5", ["sign", "verify"])
+    }
+  end
+
+  describe "encrypt and decrypt" do
+    property "decrypt of the result of encrypt gives the input" do
+      check all(
+              {key, params} <- cipher(),
+              data <- binary(max_length: 256)
+            ) do
+        ciphertext = await(SubtleCrypto.encrypt(params, key, data))
+        assert bytes(SubtleCrypto.decrypt(params, key, ciphertext)) == data
+      end
+    end
+
+    property "decrypt of the result of RSA-OAEP encrypt gives the input", %{oaep: pair} do
+      check all(
+              data <- binary(max_length: 62),
+              label <- one_of([constant(nil), binary(max_length: 32)])
+            ) do
+        params = %{name: "RSA-OAEP", label: label}
+        ciphertext = await(SubtleCrypto.encrypt(params, pair.public_key, data))
+        assert bytes(SubtleCrypto.decrypt(params, pair.private_key, ciphertext)) == data
+      end
+    end
+
+    property "a changed byte of an authenticated ciphertext gives an OperationError",
+             %{oaep: pair} do
+      check all(
+              {key, params} <- authenticated(pair),
+              data <- binary(max_length: 62),
+              index <- non_negative_integer(),
+              mask <- integer(1..255)
+            ) do
+        {encrypt_key, decrypt_key} = key
+        ciphertext = bytes(SubtleCrypto.encrypt(params, encrypt_key, data))
+        changed = change(ciphertext, index, mask)
+
+        assert %Web.DOMException{name: "OperationError"} =
+                 catch_exit(Web.await(SubtleCrypto.decrypt(params, decrypt_key, changed)))
+      end
+    end
+  end
+
+  describe "sign and verify" do
+    property "verify of the result of sign gives true, and false for a changed byte",
+             context do
+      check all(
+              {sign_key, verify_key, params} <- signer(context),
+              data <- binary(max_length: 256),
+              index <- non_negative_integer(),
+              mask <- integer(1..255)
+            ) do
+        signature = bytes(SubtleCrypto.sign(params, sign_key, data))
+
+        assert await(SubtleCrypto.verify(params, verify_key, signature, data))
+
+        refute await(
+                 SubtleCrypto.verify(params, verify_key, change(signature, index, mask), data)
+               )
+
+        refute await(SubtleCrypto.verify(params, verify_key, signature, data <> <<mask>>))
+      end
+    end
+  end
+
+  describe "export_key and import_key" do
+    property "an import of an export gives the same key, for each format of the key",
+             context do
+      check all(key <- key(context)) do
+        for format <- formats(key) do
+          exported = export(format, key)
+
+          imported =
+            await(SubtleCrypto.import_key(format, exported, key.algorithm, true, key.usages))
+
+          # The public exponent of an RSA key is a new `Web.Uint8Array`.
+          assert {imported.type, plain(imported.algorithm), imported.usages} ==
+                   {key.type, plain(key.algorithm), key.usages}
+
+          assert export(format, imported) == exported, format
+        end
+      end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Generators
+  # ---------------------------------------------------------------------------
+
+  # A secret key and the parameters of a cipher.
+  defp cipher do
+    one_of([
+      gen all(length <- member_of([128, 192, 256]), iv <- binary(length: 16)) do
+        {secret(%{name: "AES-CBC", length: length}), %{name: "AES-CBC", iv: iv}}
+      end,
+      gen all(
+            length <- member_of([128, 192, 256]),
+            counter <- binary(length: 16),
+            bits <- integer(8..128)
+          ) do
+        {secret(%{name: "AES-CTR", length: length}),
+         %{name: "AES-CTR", counter: counter, length: bits}}
+      end,
+      aes_gcm(),
+      chacha20_poly1305()
+    ])
+  end
+
+  defp aes_gcm do
+    gen all(
+          length <- member_of([128, 192, 256]),
+          iv <- binary(min_length: 1, max_length: 64),
+          tag_length <- member_of([nil, 32, 64, 96, 104, 112, 120, 128]),
+          additional_data <- one_of([constant(nil), binary(max_length: 64)])
+        ) do
+      params = %{
+        name: "AES-GCM",
+        iv: iv,
+        tag_length: tag_length,
+        additional_data: additional_data
+      }
+
+      {secret(%{name: "AES-GCM", length: length}), params}
+    end
+  end
+
+  defp chacha20_poly1305 do
+    gen all(
+          iv <- binary(length: 12),
+          additional_data <- one_of([constant(nil), binary(max_length: 64)])
+        ) do
+      params = %{name: "ChaCha20-Poly1305", iv: iv, additional_data: additional_data}
+      {secret("ChaCha20-Poly1305"), params}
+    end
+  end
+
+  # The keys of encrypt and of decrypt, and the parameters, of a cipher with
+  # authentication.
+  defp authenticated(pair) do
+    one_of([
+      gen all({key, params} <- one_of([aes_gcm(), chacha20_poly1305()])) do
+        {{key, key}, params}
+      end,
+      constant({{pair.public_key, pair.private_key}, %{name: "RSA-OAEP"}})
+    ])
+  end
+
+  # The key that signs, the key that verifies, and the parameters.
+  defp signer(context) do
+    one_of([
+      gen all(hash <- member_of(@hashes), length <- member_of([nil, 8, 256, 1024])) do
+        key = secret(%{name: "HMAC", hash: hash, length: length}, ["sign", "verify"])
+        {key, key, "HMAC"}
+      end,
+      gen all(curve <- member_of(@curves), hash <- member_of(@hashes)) do
+        pair = pair(%{name: "ECDSA", named_curve: curve}, ["sign", "verify"])
+        {pair.private_key, pair.public_key, %{name: "ECDSA", hash: hash}}
+      end,
+      gen all(name <- member_of(["Ed25519", "Ed448"])) do
+        pair = pair(name, ["sign", "verify"])
+        {pair.private_key, pair.public_key, name}
+      end,
+      gen all(salt_length <- integer(0..94)) do
+        {context.pss.private_key, context.pss.public_key,
+         %{name: "RSA-PSS", salt_length: salt_length}}
+      end,
+      constant({context.pkcs1.private_key, context.pkcs1.public_key, "RSASSA-PKCS1-v1_5"})
+    ])
+  end
+
+  # A key of each kind that has an export.
+  defp key(context) do
+    pairs =
+      one_of([
+        gen all(name <- member_of(["ECDSA", "ECDH"]), curve <- member_of(@curves)) do
+          usages = if name == "ECDSA", do: ["sign", "verify"], else: ["deriveBits"]
+          pair(%{name: name, named_curve: curve}, usages)
+        end,
+        gen all(name <- member_of(["Ed25519", "Ed448", "X25519", "X448"])) do
+          usages = if name =~ "Ed", do: ["sign", "verify"], else: ["deriveKey"]
+          pair(name, usages)
+        end,
+        member_of([context.oaep, context.pss, context.pkcs1])
+      ])
+
+    one_of([
+      gen all(
+            name <- member_of(["AES-CBC", "AES-CTR", "AES-GCM", "AES-KW"]),
+            length <- member_of([128, 192, 256])
+          ) do
+        usages = if name == "AES-KW", do: ["wrapKey", "unwrapKey"], else: ["encrypt"]
+        secret(%{name: name, length: length}, usages)
+      end,
+      gen all(hash <- member_of(@hashes), length <- member_of([nil, 8, 256, 1024])) do
+        secret(%{name: "HMAC", hash: hash, length: length}, ["sign"])
+      end,
+      map(constant("ChaCha20-Poly1305"), &secret/1),
+      gen all(pair <- pairs, side <- member_of([:public_key, :private_key])) do
+        Map.fetch!(pair, side)
+      end
+    ])
+  end
+
+  defp formats(%{type: "secret", algorithm: %{name: "ChaCha20-Poly1305"}}),
+    do: ["raw-secret", "jwk"]
+
+  defp formats(%{type: "secret"}), do: ["raw", "raw-secret", "jwk"]
+  defp formats(%{type: "public", algorithm: %{name: "RSA" <> _rest}}), do: ["spki", "jwk"]
+  defp formats(%{type: "public"}), do: ["raw", "raw-public", "spki", "jwk"]
+  defp formats(%{type: "private"}), do: ["pkcs8", "jwk"]
+
+  # ---------------------------------------------------------------------------
+  # Helpers
+  # ---------------------------------------------------------------------------
+
+  defp secret(algorithm, usages \\ ["encrypt", "decrypt"]),
+    do: await(SubtleCrypto.generate_key(algorithm, true, usages))
+
+  defp pair(algorithm, usages), do: await(SubtleCrypto.generate_key(algorithm, true, usages))
+
+  defp export(format, key) do
+    case await(SubtleCrypto.export_key(format, key)) do
+      %Web.ArrayBuffer{} = buffer -> to_string(buffer)
+      jwk -> jwk
+    end
+  end
+
+  defp plain(%{public_exponent: exponent} = algorithm),
+    do: %{algorithm | public_exponent: Web.Uint8Array.to_binary(exponent)}
+
+  defp plain(algorithm), do: algorithm
+
+  defp change(bytes, index, mask) do
+    index = rem(index, byte_size(bytes))
+    <<before::binary-size(^index), byte, rest::binary>> = bytes
+    <<before::binary, Bitwise.bxor(byte, mask), rest::binary>>
+  end
+
+  defp await(promise), do: Web.await(promise)
+  defp bytes(promise), do: to_string(await(promise))
+end

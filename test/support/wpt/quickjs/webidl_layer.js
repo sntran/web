@@ -118,11 +118,11 @@
   }
 
   // The operations of the global object that the library does, such as
-  // `structuredClone` and `reportError`. `fetch` and the timers are in the
-  // runner: see `fetch` and "The timers of the library" there.
+  // `structuredClone`, `reportError`, and `btoa`. `fetch` and the timers are
+  // in the runner: see `fetch` and "The timers of the library" there.
   function installGlobalOperations() {
     const scope = definitions.get("WindowOrWorkerGlobalScope");
-    for (const name of ["structuredClone", "reportError"]) {
+    for (const name of ["structuredClone", "reportError", "btoa"]) {
       if (scope && scope.members.some((m) => m.type === "operation" && m.name === name)) {
         globalThis[name] = globalOperation("WindowOrWorkerGlobalScope", name);
       }
@@ -299,6 +299,8 @@
   // A buffer goes with all its bytes, and a view with its bounds. A
   // detached buffer has no bytes (`d`). A resizable buffer has its maximum
   // length (`m`), and a view that tracks the length of its buffer has `tr`.
+  // The bytes go as base64 text: a JSON array of numbers is slow to make
+  // and to read for a large buffer.
   function bufferValue(value) {
     const isView = ArrayBuffer.isView(value);
     const buffer = isView ? value.buffer : value;
@@ -310,7 +312,7 @@
     if (key > 0 && callBuffers.length > 0) callBuffers[callBuffers.length - 1].set(key, buffer);
     const entry = { k: key };
     if (buffer.detached) entry.d = 1;
-    else entry.b = Array.from(new Uint8Array(buffer));
+    else entry.b = new Uint8Array(buffer).toBase64();
     if (!buffer.detached && buffer.resizable) entry.m = buffer.maxByteLength;
     if (isView) {
       entry.o = value.byteOffset;
@@ -346,7 +348,8 @@
   }
 
   // The changes of the watched buffers since the last request: the bytes
-  // that JavaScript wrote, or a detach.
+  // that JavaScript wrote, or a detach. The copy is the base64 text of the
+  // bytes that the library knows.
   function bufferChanges() {
     const changes = [];
     for (const [key, entry] of watched) {
@@ -355,10 +358,10 @@
         changes.push([key, "detached"]);
         continue;
       }
-      const bytes = new Uint8Array(entry.buffer);
-      if (bytes.length !== entry.copy.length || bytes.some((b, i) => b !== entry.copy[i])) {
-        entry.copy = bytes.slice();
-        changes.push([key, Array.from(bytes)]);
+      const bytes = new Uint8Array(entry.buffer).toBase64();
+      if (bytes !== entry.copy) {
+        entry.copy = bytes;
+        changes.push([key, bytes]);
       }
     }
     return changes;
@@ -397,11 +400,9 @@
     if (cached !== undefined) return cached;
     let buffer = entry.k === undefined ? undefined : watched.get(entry.k)?.buffer;
     if (buffer === undefined) {
-      buffer = new ArrayBuffer(entry.d ? 0 : entry.b.length, bufferOptions(entry));
-      if (!entry.d) new Uint8Array(buffer).set(entry.b);
-      if (entry.d) buffer.transfer();
+      buffer = newBuffer(entry);
       if (entry.k !== undefined && !entry.d) {
-        watched.set(entry.k, { buffer, copy: new Uint8Array(buffer).slice() });
+        watched.set(entry.k, { buffer, copy: entry.b });
         bufferKeys.set(buffer, entry.k);
       }
     }
@@ -415,6 +416,16 @@
   // The options of a resizable buffer of the library.
   function bufferOptions(entry) {
     return entry.m === undefined ? undefined : { maxByteLength: entry.m };
+  }
+
+  // A new buffer with the bytes of an entry of the library (base64 text),
+  // or a detached buffer.
+  function newBuffer(entry) {
+    const bytes = entry.d ? new Uint8Array(0) : Uint8Array.fromBase64(entry.b);
+    const buffer = new ArrayBuffer(bytes.length, bufferOptions(entry));
+    if (entry.d) buffer.transfer();
+    else new Uint8Array(buffer).set(bytes);
+    return buffer;
   }
 
   const arrayBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
@@ -794,6 +805,7 @@
   ]);
 
   function convert(idlType, value, extAttrs = []) {
+    if (algorithmTypes.has(idlType.idlType) && isObject(value) && !platform.has(value)) return convertAlgorithm(value);
     const t = resolve(idlType);
     const attributes = extAttrs.concat(t.extAttrs || []);
 
@@ -867,6 +879,42 @@
       return { $h: platform.get(value).handle };
     }
     throw new TypeError("The type " + name + " is not in the layer yet.");
+  }
+
+  // The steps "normalize an algorithm" of the Web Cryptography API convert
+  // an object to the dictionary of its algorithm, after the member `name`.
+  // The layer does not know the algorithms: it converts the object to one
+  // dictionary with the members of each dictionary that inherits
+  // `Algorithm`, and the library takes the members of its dictionary. A
+  // member with two integer types, such as `length`, gets the type with
+  // the largest range.
+  const algorithmTypes = new Set(["AlgorithmIdentifier", "HashAlgorithmIdentifier"]);
+  let algorithmMembers = null;
+
+  function convertAlgorithm(value) {
+    if (algorithmMembers === null) {
+      const members = new Map();
+      for (const d of definitions.values()) {
+        let base = d;
+        while (base && base.type === "dictionary" && base.name !== "Algorithm") base = definitions.get(base.inheritance);
+        if (d.type !== "dictionary" || !base || base.name !== "Algorithm") continue;
+        for (const m of dictionaryMembers(d)) {
+          const known = members.get(m.name);
+          const range = (member) => integerTypes[resolve(member.idlType).idlType] || [0, 0];
+          if (known === undefined || range(m)[1] > range(known)[1]) members.set(m.name, m);
+        }
+      }
+      members.delete("name");
+      algorithmMembers = [...members.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    }
+    const name = value.name;
+    if (name === undefined) throw new TypeError("The dictionary Algorithm needs the member name.");
+    const result = { name: toString(name) };
+    for (const m of algorithmMembers) {
+      const memberValue = value[m.name];
+      if (memberValue !== undefined) result[m.name] = convert(m.idlType, memberValue, m.extAttrs || []);
+    }
+    return { $d: result };
   }
 
   function inherits(className, name) {
@@ -1140,10 +1188,7 @@
       case "r": return keep(new RegExp(deserializeString(node.s), node.f));
       case "dx": return keep(new DOMException(deserializeString(node.m), deserializeString(node.n)));
       case "ab": {
-        const buffer = new ArrayBuffer(node.d ? 0 : node.b.length, bufferOptions(node));
-        if (node.d) buffer.transfer();
-        else new Uint8Array(buffer).set(node.b);
-        return keep(buffer);
+        return keep(newBuffer(node));
       }
       case "v": {
         const buffer = deserialize(node.ab, memory);
@@ -1297,7 +1342,7 @@
     if ("$sd" in value) return structuredValue(value);
     if ("$n" in value) return Number(value.$n);
     if ("$ab" in value) return libraryBuffer(value.$ab);
-    if ("$b" in value) return new Uint8Array(value.$b);
+    if ("$b" in value) return Uint8Array.fromBase64(value.$b);
     if ("$h" in value) return wrap(value.$h, value.$c, value.$i === 1);
     if ("$o" in value) {
       const object = {};
@@ -1318,10 +1363,15 @@
         return libraryPromise(value.$pr);
       }
     }
-    if (t.generic === "Promise" && definitions.get(resolve(t.idlType[0]).idlType)?.type === "dictionary" &&
-        value !== null && typeof value === "object") {
-      if ("$pv" in value && "ok" in value.$pv) return Promise.resolve(fromLibrary(t.idlType[0], value.$pv.ok));
-      if ("$pr" in value) dictionaryPromises.set(value.$pr, t.idlType[0]);
+    // The dictionary of the promise: its type, or the dictionary of its
+    // union, such as `Promise<(CryptoKey or CryptoKeyPair)>`.
+    const promised = t.generic === "Promise"
+      ? (resolve(t.idlType[0]).union ? flatten(resolve(t.idlType[0])) : [resolve(t.idlType[0])])
+        .find((m) => definitions.get(m.idlType)?.type === "dictionary")
+      : undefined;
+    if (promised && value !== null && typeof value === "object") {
+      if ("$pv" in value && "ok" in value.$pv) return Promise.resolve(fromLibrary(promised, value.$pv.ok));
+      if ("$pr" in value) dictionaryPromises.set(value.$pr, promised);
     }
     if (t.generic === "Promise") return decodeAny(value);
     if (value === null && t.nullable) return null;
@@ -1336,9 +1386,9 @@
       return object;
     }
     switch (t.idlType) {
-      case "ByteString": return latin1(typeof value === "string" ? utf8Bytes(value) : value.$b);
+      case "ByteString": return latin1(typeof value === "string" ? utf8Bytes(value) : Uint8Array.fromBase64(value.$b));
       case "DOMString":
-      case "USVString": return typeof value === "string" ? value : utf8Text(value.$b);
+      case "USVString": return typeof value === "string" ? value : utf8Text(Uint8Array.fromBase64(value.$b));
       case "undefined": return undefined;
       case "boolean": return Boolean(value);
     }
@@ -1525,8 +1575,10 @@
       const view = ArrayBuffer.isView(target)
         ? new Uint8Array(target.buffer, target.byteOffset, target.byteLength)
         : new Uint8Array(target);
-      view.set(out.b.slice(0, view.length));
+      view.set(Uint8Array.fromBase64(out.b).subarray(0, view.length));
     }
+    // An operation that fills its buffer argument returns the argument.
+    if (reply.ok !== null && typeof reply.ok === "object" && "$arg" in reply.ok) return { $js: reference(originals[reply.ok.$arg]) };
     return reply.ok;
   }
 

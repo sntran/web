@@ -1,0 +1,8 @@
+{
+  "harness": "OK",
+  "failures": {
+    "serialization test {length: 128, name: AES-OCB}": "library: no AES-OCB, because :crypto has no OCB mode",
+    "serialization test {length: 192, name: AES-OCB}": "library: no AES-OCB, because :crypto has no OCB mode",
+    "serialization test {length: 256, name: AES-OCB}": "library: no AES-OCB, because :crypto has no OCB mode"
+  }
+}

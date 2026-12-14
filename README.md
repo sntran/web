@@ -16,11 +16,14 @@
   the browsers, against the library: see [Testing & Compliance](#-testing--compliance).
 * **Flow Control**: TC39-aligned concurrency management via `Web.Governor`.
 * **Context Propagation**: Ambient `AsyncContext` for metadata that survives process boundaries.
-* **Structured Data**: `structured_clone/2` of the HTML Standard, with transferable `ArrayBuffer`s and message ports.
+* **Structured Data**: `structured_clone/2` of the HTML Standard, with transferable `ArrayBuffer`s, message ports, and streams.
+* **Binary Data**: `ArrayBuffer` with the resizable buffers of ECMAScript 2024, and `Uint8Array` with the base64 and hex of ECMAScript 2026.
 * **Messaging**: `MessageChannel` and `MessagePort` of the HTML Standard, with the port message queue and transferable ports.
 * **Cluster Coordination**: `BroadcastChannel` to the channels of all the connected BEAM nodes.
 * **Server-Sent Events**: `EventSource` of the HTML Standard, with one process for each event source.
 * **WebSockets**: `WebSocket` of the WHATWG WebSockets Standard, and `WebSocketStream` with backpressure, with `permessage-deflate`.
+* **Timers and Error Reports**: `set_timeout/3` and `set_interval/3` of the HTML Standard as thin wrappers of the timers of Erlang, and `report_error/1`, `ErrorEvent`, and `PromiseRejectionEvent`: an exception that no code caught, and a rejected promise that no code handled, go to `Logger`.
+* **Coordination**: the Web Locks API (`navigator.locks`) for all the processes of the node, and `navigator.userAgent`.
 * **Developer Tools**: `Console` for `Logger`, `Performance` for times, marks, and measures, and `PerformanceObserver` to get the entries when a process makes them.
 * **Capability Sockets**: WINTERCG-style `Socket` handles with readable/writable streams and `STARTTLS` upgrades.
 * **Resource Disposal**: `Symbol.dispose` and a `using` macro with the rules of ECMAScript.
@@ -909,7 +912,7 @@ complete, or use `Web.using/2`.
 data can be cloned: numbers, atoms, binaries, lists, tuples, maps, and
 structs that have only data. A value with an identity, such as an
 `ArrayBuffer` or a `Blob`, gets a new identity. The option `:transfer` moves
-a buffer or a message port, and detaches the source.
+a buffer, a message port, or a stream, and detaches or locks the source.
 
 ```elixir
 use Web
@@ -926,8 +929,27 @@ ArrayBuffer.detached?(buffer)
 # => true
 ```
 
+A `ReadableStream`, a `WritableStream`, or a `TransformStream` in the
+transfer list moves: the clone has a new stream, and the stream of the list
+is locked. The new stream gives a structured clone of each chunk, and
+belongs to the process that gets it. A stream that is not in the transfer
+list cannot be cloned.
+
+```elixir
+use Web
+
+stream = ReadableStream.from(["a", "b"])
+%{body: moved} = structured_clone(%{body: stream}, transfer: [stream])
+
+ReadableStream.locked?(stream)
+# => true
+
+Enum.to_list(moved)
+# => ["a", "b"]
+```
+
 A value that refers to something that runs cannot be cloned: a pid, a
-function, a stream, a promise. A struct of an interface that the Standards
+function, a promise. A struct of an interface that the Standards
 do not make serializable cannot be cloned, as in a browser: for example a
 `Web.Headers`, a `Web.URL`, or a `Web.URLSearchParams`. The function then
 raises `Web.DOMException` with the name `DataCloneError`, and changes
@@ -1250,6 +1272,75 @@ A `FormData` body is encoded as the HTML Standard specifies, and the header
 stream chunk by chunk. A form with all its data in memory has a content
 length, and it can be sent again after a redirect.
 
+`Uint8Array` has the base64 and the hex of ECMAScript 2026, and an
+`ArrayBuffer` can be resizable, as in ECMAScript 2024. A view of a resizable
+buffer with no length tracks the length of the buffer. All the copies of a
+buffer on the node see its last resize.
+
+```elixir
+use Web
+
+bytes = Uint8Array.from_base64("SGVsbG8=")
+Uint8Array.to_hex(bytes)
+# => "48656c6c6f"
+Uint8Array.to_base64(bytes, alphabet: "base64url", omit_padding: true)
+# => "SGVsbG8"
+
+buffer = ArrayBuffer.new(4, max_byte_length: 16)
+view = Uint8Array.new(buffer)
+ArrayBuffer.resize(buffer, 8)
+Uint8Array.length(view)
+# => 8
+```
+
+### ⏱ Timers, Error Reports, and Locks
+
+`set_timeout/3` and `set_interval/3` are the timers of the HTML Standard, as
+thin wrappers of the timers of Erlang: the library keeps no table, and the
+handle is an opaque term. The callback runs in a new short process, with the
+`AsyncContext` and the group leader of the caller. Two callbacks of one
+interval never run at the same time, and the timers of a process that stops
+do not fire.
+
+```elixir
+use Web
+
+test = self()
+handle = set_interval(fn -> send(test, :tick) end, 10)
+receive do: (:tick -> clear_interval(handle))
+
+set_timeout(fn name -> send(test, {:hello, name}) end, 0, ["web"])
+```
+
+A process is a global object of the library, not an `EventTarget`. Thus, as
+the WinterTC Minimum Common API permits, the events `error` and
+`unhandledrejection` go to `Logger`, at the level `:error`, with the
+`Web.ErrorEvent` or the `Web.PromiseRejectionEvent` in the metadata
+`:event`. The library has no `onerror` and no other `on*` global property.
+`report_error/1` reports an exception. A listener, a timer callback, or an
+observer callback that raises is reported in the same way. A rejected
+promise that no code handled is reported when the promise stops: at the
+stop of its owner, or at the end of the linger time. Until then, code can
+await it. A promise of `Promise.reject/1` is data, and has no report.
+
+The Web Locks API coordinates the processes of the node: all of them share
+one lock manager. The callback runs in a new process, and the lock is held
+until the result of the callback settles. The lock of a process that stops
+is released.
+
+```elixir
+use Web
+
+await(LockManager.request("report", fn lock -> {lock.name, lock.mode} end))
+# => {"report", "exclusive"}
+
+await(LockManager.request("report", [mode: "shared"], fn lock -> lock.mode end))
+# => "shared"
+
+Navigator.user_agent()
+# => "web/0.5.0"
+```
+
 * * * * *
 
 🧪 Testing & Compliance
@@ -1332,7 +1423,12 @@ when the server also has no request in progress. For a file that loads
 `idlharness.js`, the global object of the runner is a dedicated worker.
 For a `.window.js` file, the global object is a window: `window` and
 `self` are the global object, and `postMessage()` of the window fires the
-event `message` at the window in a later task.
+event `message` at the window in a later task. The global object of each run
+is an `EventTarget`: `reportError()`, and a listener that throws, fire the
+event `error` at it. A file with `.https.` in its path runs in a secure
+context. In the files of `html/webappapis/timers/`, `setTimeout()` and
+`setInterval()` are the timers of the library, and each callback is a task
+of the event loop of the run.
 
 | Suite | WPT tests | Pass | The runner lacks a feature | The library differs | The Standard changed the test | Not in the scope of the library |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -1340,28 +1436,33 @@ event `message` at the window in a later task.
 | `TextEncoder`, `TextDecoder`, and their streams | 12101 | 11888 | 13 | 0 | 2 | 198 |
 | `URL` and `URLSearchParams` | 4869 | 4869 | 0 | 0 | 0 | 0 |
 | `URLPattern` | 373 | 373 | 0 | 0 | 0 | 0 |
-| The streams, the readers, the writers, and the strategies | 1157 | 1035 | 104 | 1 | 0 | 17 |
+| The streams, the readers, the writers, and the strategies | 1226 | 1095 | 113 | 1 | 0 | 17 |
 | `CompressionStream` and `DecompressionStream` | 318 | 309 | 1 | 0 | 0 | 8 |
 | `Request`, `Response`, the body, and `data:` URLs | 930 | 837 | 7 | 6 | 3 | 77 |
 | `Blob`, `File`, and `FormData` | 647 | 506 | 0 | 3 | 0 | 138 |
-| `AbortController`, `AbortSignal`, `Event`, and `EventTarget` | 76 | 71 | 5 | 0 | 0 | 0 |
+| `AbortController`, `AbortSignal`, `Event`, and `EventTarget` | 76 | 76 | 0 | 0 | 0 | 0 |
 | `performance`, its marks and measures, and `PerformanceObserver` | 218 | 208 | 10 | 0 | 0 | 0 |
 | The "resource" entries of Resource Timing | 89 | 86 | 0 | 0 | 0 | 3 |
 | `EventSource` | 84 | 69 | 2 | 0 | 0 | 13 |
 | `WebSocket` | 306 | 286 | 1 | 0 | 4 | 15 |
 | `CloseEvent` | 14 | 14 | 0 | 0 | 0 | 0 |
-| `WebSocketStream` | 97 | 84 | 11 | 0 | 2 | 0 |
+| `WebSocketStream` | 97 | 86 | 9 | 0 | 2 | 0 |
 | `WebSocketError` | 10 | 10 | 0 | 0 | 0 | 0 |
-| `structuredClone()`, `MessageChannel`, `MessagePort`, `MessageEvent`, and `BroadcastChannel` | 555 | 472 | 31 | 15 | 0 | 37 |
+| `structuredClone()`, `MessageChannel`, `MessagePort`, `MessageEvent`, and `BroadcastChannel` | 555 | 487 | 31 | 0 | 0 | 37 |
+| `setTimeout()`, `setInterval()`, and `reportError()` | 18 | 16 | 1 | 0 | 0 | 1 |
+| `navigator.userAgent` | 12 | 6 | 0 | 0 | 0 | 6 |
+| `navigator.locks`: `LockManager` and `Lock` | 134 | 112 | 7 | 0 | 0 | 15 |
 
-21270 of 22131 tests pass. The tests that are not in the scope of the library
+21486 of 22364 tests pass. The tests that are not in the scope of the library
 use `XMLHttpRequest` or `FileReader`, the guard of the forbidden headers of a
 browser, an HTTP cache, the `FileList` of HTML, the shared memory of
 JavaScript, the conversion of JavaScript of a value to a string, the origin
 of a document and the header `Origin`, the CORS check, Local Network Access
 (`targetAddressSpace`), the mixed content check of a secure context, a
 cookie store, a canvas or an image of HTML, `FileList`, `Notification`,
-IndexedDB, or user activation. The library will not have them: `Web.fetch/2` and the
+IndexedDB, user activation, the members of `navigator` for a browser, other
+windows, the back/forward cache, storage buckets, or a string of code as the
+handler of a timer. The library will not have them: `Web.fetch/2` and the
 functions of `Web.Blob` replace `XMLHttpRequest` and `FileReader`, and a
 server runtime, such as Node.js and Deno, sends each header that the caller
 gives. A library has no document, thus a blob URL has an opaque origin:
@@ -1376,11 +1477,12 @@ as a browser gives the base URL of a document.
 
 A test that the runner cannot run needs a feature that the runner does not
 have yet: the conversion to an async sequence of `ReadableStream.from()`,
-`crypto`, a `Worker`, the elements and the frames of a document, or the event `load` and `window.stop()` (1 test). A
+`crypto`, a `Worker` or a `WorkerNavigator`, the elements and the frames of a document, or the event `load` and `window.stop()` (1 test). A
 string of Elixir is UTF-8, thus a lone surrogate of JavaScript cannot come to
 the library. The runner answers a call when the library is at rest. Thus the
 library can do a step before the call returns, where JavaScript does it in a
-later microtask (53 stream tests), and the task of a `PerformanceObserver`
+later microtask (55 stream tests), or in a later task (2 tests of a
+transferred stream), and the task of a `PerformanceObserver`
 runs before the call that made the entry returns, where a browser runs it
 after the script (4 tests). A call of `fetch` returns when the server gave
 the response: an abort after the call comes too late (1 test). The layer
@@ -1397,11 +1499,12 @@ JavaScript after the script and its microtasks, before a later timer. The
 library fires the event of a `BroadcastChannel` before the call returns,
 thus a close after the post comes too late (1 test). A `DOMException` of
 the library has no stack of JavaScript (2 tests). The executors of a run act for one global object, as the code
-of one page. A timer of the library runs in real time,
-also while JavaScript runs: the result of a test of `AbortSignal.timeout()`
-can change from run to run, as the result of a test that allows 20 ms
-between two calls, and of a test of `EventSource` that allows 250 ms more
-than the reconnection time. The differences of the library are:
+of one page. An object or a symbol of JavaScript is a
+reference in the library, thus its clone is the same value (5 tests). Each
+call of the runner takes some milliseconds: the result of a test that
+allows 20 ms between two calls, of a test of `EventSource` that allows
+250 ms more than the reconnection time, and of a test of timers of 0, 1,
+and 2 ms (1 test) can change from run to run. The differences of the library are:
 
 * A body accepts a binary of Elixir as a chunk of bytes. The Standard
   accepts only a `Uint8Array` (5 tests).
@@ -1409,8 +1512,6 @@ than the reconnection time. The differences of the library are:
   fetch makes the fetch fail (2 tests).
 * A view of a byte stream is a `Web.Uint8Array`: the library has no other
   typed array and no `DataView` (15 tests).
-* A `Web.ArrayBuffer` is not resizable (12 tests).
-* A `Web.ReadableStream` cannot be transferred (3 tests).
 * `TextEncoderStream` converts a chunk with `String.Chars`, not with the
   rules of JavaScript: `nil` becomes `""`, not `"undefined"`.
 * With TLS, the `ssl` application of Erlang/OTP ends the connection when the
@@ -1453,7 +1554,7 @@ easy to make and hard to find with an example test:
 
 | Specification        | Subject                                                    |
 | -------------------- | ---------------------------------------------------------- |
-| `Promise.tla`        | One promise: it settles one time, and it stops.            |
+| `Promise.tla`        | One promise: it settles one time, it stops, and a rejection that no code handled is reported one time, when it stops. |
 | `StreamLifetime.tla` | When a stream process stops, and when it must stay.        |
 | `TransformStream.tla` | The backpressure of the two sides, and one finish of the transformer. |
 | `PipeAbort.tla`      | The sink `abort` of a pipe starts before the cancel of the source. |
@@ -1483,6 +1584,9 @@ easy to make and hard to find with an example test:
 | `Http2Settings.tla`  | The SETTINGS rules of an HTTP/2 connection: the time limit for the acknowledgement with no timer, the first value of SETTINGS_NO_RFC7540_PRIORITIES, and PRIORITY_UPDATE as an error. |
 | `MessagePort.tla`    | The port message queue, the start, the transfer, and the close. |
 | `EventLoop.tla`      | The events of a `WebSocket` and an `EventSource` as tasks of the event loop of a host: one task at a time, in their sequence, each listener gets each event, and no event after the stop of the holder or of the event loop. |
+| `Timers.tla`         | The timers of `set_timeout/3` and `set_interval/3`: no callback after a clear or after the stop of the caller, one callback of an interval at a time, and the repeats of an interval. |
+| `StreamTransfer.tla` | The transfer of a stream: the chunks in their sequence, the close, the cancel, the abort, and the error on the two sides, a chunk that cannot be cloned, and the stop of each process. |
+| `WebLocks.tla`       | The lock manager of the Web Locks API: one holder of an exclusive lock, no shared holder with an exclusive holder, the grant order, `steal`, `if_available`, the abort by a signal, and the stops of a client and of a callback. |
 | `BroadcastChannel.tla` | The channels of one name, with a channel that is slow.   |
 | `EventSource.tla`    | The processing model of an event source: one fetch at a time, the ready state, the last event ID in each request, no event or fetch after the close, no new connection after a failure, and the stop. |
 | `WebSocket.tla`      | The life of a `WebSocket` and of a `WebSocketStream`: the ready state, one close frame from each side, no frame after the close frame, the closing timers, `bufferedAmount`, the events, the backpressure of the readable side, and the stop of the holder. |

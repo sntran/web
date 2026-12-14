@@ -793,8 +793,98 @@ All notable changes to this project are documented in this file.
   15 tests of other suites that needed `MessageChannel` or
   `structuredClone()` pass.
 
+- `Web.Navigator`: `user_agent/0` gives `navigator.userAgent`, the same
+  value as the default header `User-Agent` of `Web.fetch/2`
+  (`"web/<version>"`). `locks/0` gives the lock manager.
+- The Web Locks API: `Web.LockManager.request/2,3` with the options
+  `:mode` (`"exclusive"` or `"shared"`), `:if_available`, `:steal`, and
+  `:signal`, `Web.LockManager.query/0`, and `Web.Lock`. All the processes
+  of the node share one lock manager. A process, or the event loop of a
+  host, is a client. The callback runs in a new process, with the
+  `Web.AsyncContext` values and the group leader of the caller, and the
+  lock is held until the result of the callback settles. A request that
+  waits has no process, and a request costs two messages. When a client
+  stops, its requests that wait go away and its locks are released. When
+  the process of a callback stops, its lock is released. The errors are
+  those of the Standard. `tla/WebLocks.tla` specifies the lock manager,
+  with a model check and a conformance test.
+- `Web.report_error/1`: the steps "report an exception" of the HTML
+  Standard, with `Web.ErrorEvent` and `Web.PromiseRejectionEvent`. A
+  listener, a `PerformanceObserver` callback, a task of an event loop, and
+  a timer callback that raise are reported in the same way. A process is a
+  global object, not an `EventTarget`: as the WinterTC Minimum Common API
+  permits, the report goes to `Logger` at the level `:error`, with the
+  event in the metadata `:event` and the metadata `:crash_reason`. The
+  library has no `on*` global property. A host with its own global object
+  gets the event `error` before the call returns.
+- Reports of the rejected promises that no code handled. A promise is
+  handled when a process awaits it, or when a chained promise takes its
+  outcome. A rejected promise that no code handled is reported when its
+  process stops: at the stop of its owner, or at the end of the linger
+  time. Until then, code can handle it, thus the library has no event
+  `rejectionhandled`. The report goes to `Logger` at the level `:error`,
+  with a `Web.PromiseRejectionEvent` in the metadata `:event`. A host gets
+  the event `unhandledrejection` in a task. A promise of
+  `Web.Promise.reject/1` is data, and has no report. The library marks its
+  own promises as handled where the Standards do, for example the closed
+  promise of a reader. A promise that the program handles gets no new
+  message and no new process. `tla/Promise.tla` specifies the reports.
+- `Web.set_timeout/3`, `Web.set_interval/3`, `Web.clear_timeout/1`, and
+  `Web.clear_interval/1`: the timers of the HTML Standard, as thin
+  wrappers of the timers of Erlang. The handle is an opaque term, and the
+  library keeps no table of timers. The callback runs in a new short
+  process, in the `Web.AsyncContext` snapshot of the call, for the same
+  global object as the caller. Two callbacks of one interval never run at
+  the same time, and the timers of a caller that stopped do not fire. An
+  exception of a callback is reported as with `Web.report_error/1`. With
+  the event loop of a host, the callback is a task of the event loop. The
+  library has no clamp of nested timers to 4 ms. `tla/Timers.tla`
+  specifies the timers.
+- The base64 and the hex of ECMAScript 2026 for `Web.Uint8Array`:
+  `to_base64/2` (`:alphabet`, `:omit_padding`), `to_hex/1`,
+  `from_base64/2` (`:alphabet`, `:last_chunk_handling`), `from_hex/1`,
+  `set_from_base64/3`, and `set_from_hex/2`. The `set_from_*` functions
+  return `{%{read: read, written: written}, view}`, as
+  `Web.TextEncoder.encode_into/3`.
+- The resizable buffers of ECMAScript 2024: `Web.ArrayBuffer.new/2` with
+  `:max_byte_length`, `resizable?/1`, `max_byte_length/1`, `resize/2`, and
+  `transfer_to_fixed_length/2`. `transfer/2` keeps the resizable state.
+  All the copies of a buffer on the node see the length of the last
+  resize. A `Web.Uint8Array` of a resizable buffer with no length tracks
+  the length of the buffer, and a view out of bounds has the length 0.
+  `Web.structured_clone/2` clones and transfers a resizable buffer as a
+  resizable buffer with the same maximum length.
+- Transferable streams: a `Web.ReadableStream`, a `Web.WritableStream`, or
+  a `Web.TransformStream` in the transfer list of `Web.structured_clone/2`
+  or of `Web.MessagePort.post_message/3` moves, as the Streams Standard
+  specifies. The clone has a new stream, and the stream of the list is
+  locked. The chunks and the reasons go through the structured clone. The
+  new stream belongs to the process that gets it, and sends its requests
+  to the original stream: one process for each stream, with no message
+  port and no pipe. When a stream of the list cannot move, no value of the
+  list changes. `tla/StreamTransfer.tla` specifies the transfer, with a
+  model check and a conformance test.
+- The QuickJS runner of WPT has `navigator` with `userAgent` and `locks`,
+  `reportError()`, a global object that is an `EventTarget`, a secure
+  context for a file with `.https.` in its path, and resizable buffers and
+  streams in the structured data. In the files of
+  `html/webappapis/timers/`, `setTimeout()` and `setInterval()` are the
+  timers of the library. The files of `web-locks/`, of
+  `html/webappapis/timers/`, `navigator.any.js`, `reporterror.any.js`, and
+  the files of `streams/transferable/` run, with copies of its four
+  `.html` tests in `test/wpt/quickjs/local/`. With the event loop of the
+  runner, the abort of `Web.AbortSignal.timeout/1` is a task: the tests of
+  `AbortSignal.timeout()` give the same result in each run.
+
 ### Changed
 
+- **Breaking:** `use Web` imports `report_error/1`, `set_timeout/1,2,3`,
+  `set_interval/1,2,3`, `clear_timeout/1`, and `clear_interval/1`, and
+  aliases `Web.ErrorEvent`, `Web.PromiseRejectionEvent`, `Web.Navigator`,
+  `Web.LockManager`, and `Web.Lock`. A module that has a local function
+  with one of these names does not compile: rename the local function.
+- **Breaking:** an application can see new `:error` log lines for the
+  rejected promises that no code handled.
 - **Breaking:** `Web.structured_clone/2`, a message of a port or a
   channel, the detail of a mark or a measure, and a chunk of a tee with a
   clone raise `DataCloneError` for a struct of an interface that the HTML
@@ -2004,6 +2094,23 @@ All notable changes to this project are documented in this file.
   JS sources, and derives case names from richer fixture metadata such as
   `description`.
 
+- A listener, a task, and a `PerformanceObserver` callback that raise are
+  logged with the metadata `:event` (a `Web.ErrorEvent`) and
+  `:crash_reason`.
+- With the event loop of a host, `Web.AbortSignal.timeout/1` aborts in a
+  task of the event loop.
+- The application starts one more process: the lock manager of the Web
+  Locks API.
+- A stream that is not in the transfer list raises `DataCloneError` with
+  the message "A Web.ReadableStream cannot be cloned. Put it in the
+  transfer list.", and the same for the two other streams.
+- The byte streams (enqueue, BYOB read, respond),
+  `Web.TextEncoder.encode_into/3`, and the writes of `Web.WebSocket` and
+  `Web.WebSocketStream` refuse a resizable buffer, as WebIDL specifies with
+  no `[AllowResizable]`.
+- `Web.Uint8Array.byte_length/1`, `byte_offset/1`, and `length/1` give the
+  current bounds of a view.
+
 ### Security
 
 - A server that sends SETTINGS_ENABLE_CONNECT_PROTOCOL with the value 0
@@ -2405,6 +2512,9 @@ All notable changes to this project are documented in this file.
   quiet without muting real failures.
 - Added targeted `TextDecoder` and `ArrayBuffer` coverage cases, bringing
   the full `mix precommit` gate back to stable `100.0%` coverage.
+- `Web.structured_clone/2` and `Web.MessagePort.post_message/3`: a message
+  port after a buffer in the transfer list became the wrong port, or no
+  port, in the clone.
 
 ## [0.4.0] - 2026-04-17
 

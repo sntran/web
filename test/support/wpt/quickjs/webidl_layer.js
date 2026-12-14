@@ -103,11 +103,14 @@
   }
 
   // The operations of the global object that the library does, such as
-  // `structuredClone`. `fetch` is in the runner: see `fetch` there.
+  // `structuredClone` and `btoa`. `fetch` is in the runner: see `fetch`
+  // there.
   function installGlobalOperations() {
     const scope = definitions.get("WindowOrWorkerGlobalScope");
-    if (scope && scope.members.some((m) => m.type === "operation" && m.name === "structuredClone")) {
-      globalThis.structuredClone = globalOperation("WindowOrWorkerGlobalScope", "structuredClone");
+    for (const name of ["structuredClone", "btoa"]) {
+      if (scope && scope.members.some((m) => m.type === "operation" && m.name === name)) {
+        globalThis[name] = globalOperation("WindowOrWorkerGlobalScope", name);
+      }
     }
   }
 
@@ -742,6 +745,7 @@
   ]);
 
   function convert(idlType, value, extAttrs = []) {
+    if (algorithmTypes.has(idlType.idlType) && isObject(value) && !platform.has(value)) return convertAlgorithm(value);
     const t = resolve(idlType);
     const attributes = extAttrs.concat(t.extAttrs || []);
 
@@ -815,6 +819,42 @@
       return { $h: platform.get(value).handle };
     }
     throw new TypeError("The type " + name + " is not in the layer yet.");
+  }
+
+  // The steps "normalize an algorithm" of the Web Cryptography API convert
+  // an object to the dictionary of its algorithm, after the member `name`.
+  // The layer does not know the algorithms: it converts the object to one
+  // dictionary with the members of each dictionary that inherits
+  // `Algorithm`, and the library takes the members of its dictionary. A
+  // member with two integer types, such as `length`, gets the type with
+  // the largest range.
+  const algorithmTypes = new Set(["AlgorithmIdentifier", "HashAlgorithmIdentifier"]);
+  let algorithmMembers = null;
+
+  function convertAlgorithm(value) {
+    if (algorithmMembers === null) {
+      const members = new Map();
+      for (const d of definitions.values()) {
+        let base = d;
+        while (base && base.type === "dictionary" && base.name !== "Algorithm") base = definitions.get(base.inheritance);
+        if (d.type !== "dictionary" || !base || base.name !== "Algorithm") continue;
+        for (const m of dictionaryMembers(d)) {
+          const known = members.get(m.name);
+          const range = (member) => integerTypes[resolve(member.idlType).idlType] || [0, 0];
+          if (known === undefined || range(m)[1] > range(known)[1]) members.set(m.name, m);
+        }
+      }
+      members.delete("name");
+      algorithmMembers = [...members.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    }
+    const name = value.name;
+    if (name === undefined) throw new TypeError("The dictionary Algorithm needs the member name.");
+    const result = { name: toString(name) };
+    for (const m of algorithmMembers) {
+      const memberValue = value[m.name];
+      if (memberValue !== undefined) result[m.name] = convert(m.idlType, memberValue, m.extAttrs || []);
+    }
+    return { $d: result };
   }
 
   function inherits(className, name) {
@@ -1259,10 +1299,15 @@
         return libraryPromise(value.$pr);
       }
     }
-    if (t.generic === "Promise" && definitions.get(resolve(t.idlType[0]).idlType)?.type === "dictionary" &&
-        value !== null && typeof value === "object") {
-      if ("$pv" in value && "ok" in value.$pv) return Promise.resolve(fromLibrary(t.idlType[0], value.$pv.ok));
-      if ("$pr" in value) dictionaryPromises.set(value.$pr, t.idlType[0]);
+    // The dictionary of the promise: its type, or the dictionary of its
+    // union, such as `Promise<(CryptoKey or CryptoKeyPair)>`.
+    const promised = t.generic === "Promise"
+      ? (resolve(t.idlType[0]).union ? flatten(resolve(t.idlType[0])) : [resolve(t.idlType[0])])
+        .find((m) => definitions.get(m.idlType)?.type === "dictionary")
+      : undefined;
+    if (promised && value !== null && typeof value === "object") {
+      if ("$pv" in value && "ok" in value.$pv) return Promise.resolve(fromLibrary(promised, value.$pv.ok));
+      if ("$pr" in value) dictionaryPromises.set(value.$pr, promised);
     }
     if (t.generic === "Promise") return decodeAny(value);
     if (value === null && t.nullable) return null;
@@ -1468,6 +1513,8 @@
         : new Uint8Array(target);
       view.set(out.b.slice(0, view.length));
     }
+    // An operation that fills its buffer argument returns the argument.
+    if (reply.ok !== null && typeof reply.ok === "object" && "$arg" in reply.ok) return { $js: reference(originals[reply.ok.$arg]) };
     return reply.ok;
   }
 

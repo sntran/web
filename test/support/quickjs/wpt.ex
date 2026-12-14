@@ -215,7 +215,64 @@ defmodule Web.Test.QuickJS.WPT do
       file_api_dom_causes() ++
       server_causes() ++
       performance_causes() ++
-      event_source_causes() ++ web_socket_causes() ++ messaging_causes() ++ base_causes()
+      event_source_causes() ++
+      web_socket_causes() ++ messaging_causes() ++ crypto_causes() ++ base_causes()
+  end
+
+  # The rules of the files of the Web Cryptography API.
+  defp crypto_causes do
+    random = "WebCryptoAPI/getRandomValues.any.js"
+    modern = "WebCryptoAPI/modern-algos/"
+
+    # The algorithms of "Modern Algorithms in the Web Cryptography API" that
+    # the OpenSSL 3.0 of `:crypto` (OTP 28 and 29) does not give, with the
+    # files of each. `getPublicKey()` and `supports()` are not functions of
+    # `Web.SubtleCrypto`.
+    missing = [
+      {"library: no AES-OCB, because :crypto has no OCB mode",
+       ~w(encrypt_decrypt/aes_ocb generateKey/failures_AES-OCB generateKey/successes_AES-OCB
+          import_export/AES-OCB_importKey serialization/aes-ocb)},
+      {"library: no ML-KEM and no hybrid KEM, because :crypto has no ML-KEM",
+       ~w(encap_decap/ generateKey/failures_ML-KEM generateKey/successes_ML-KEM
+          generateKey/failures_Hybrid-KEM generateKey/successes_Hybrid-KEM
+          import_export/ML-KEM_importKey import_export/Hybrid-KEM_importKey serialization/mlkem
+          serialization/hybridkem)},
+      {"library: no ML-DSA, because :crypto has no ML-DSA",
+       ~w(generateKey/failures_ML-DSA generateKey/successes_ML-DSA import_export/ML-DSA_importKey
+          serialization/mldsa sign_verify/mldsa)},
+      {"library: no KMAC, because :crypto has no KMAC",
+       ~w(generateKey/failures_kmac generateKey/successes_kmac import_export/KMAC_importKey
+          serialization/kmac sign_verify/kmac)},
+      {"library: no Argon2, because :crypto has no Argon2",
+       ~w(derive_bits_keys/argon2 import_export/Argon2_importKey)},
+      {"library: no cSHAKE, TurboSHAKE, and KangarooTwelve, because :crypto has no Keccak permutation",
+       ~w(digest/cshake digest/turboshake digest/kangarootwelve)},
+      {"library: no getPublicKey() and no supports() of SubtleCrypto", ~w(getPublicKey supports)}
+    ]
+
+    [
+      # The test makes an iframe, and removes it while the algorithm is
+      # normalized.
+      {:path, "WebCryptoAPI/algorithm-discards-context.https.window.js",
+       "runner: the document of a window file has only a title, thus no elements"},
+      # A `Float32Array` or a `DataView` comes to the library as a
+      # `Web.Uint8Array`, which is of an integer type.
+      {:test, random, ~r/^(Float16 arrays|Float arrays|DataView)$/, @no_view_type},
+      # The error is a `Web.DOMException` with the name `QuotaExceededError`.
+      # WebIDL now has the interface `QuotaExceededError`, with the members
+      # `quota` and `requested`.
+      {:test, random, ~r/^Large length: /, "library: QuotaExceededError is a DOMException"},
+      # The runner makes each file of the Web Cryptography API a secure
+      # context. This file needs a context that is not secure.
+      {:path, "WebCryptoAPI/historical.any.js",
+       "runner: each file of the Web Cryptography API runs in a secure context"},
+      # For `idlharness.js`, the global object of the runner is a dedicated
+      # worker (see `runner.js`), with no interface `WorkerGlobalScope`.
+      {:test, "WebCryptoAPI/idlharness.https.any.js",
+       "WorkerGlobalScope interface: attribute crypto",
+       "runner: the global object has no interface WorkerGlobalScope"}
+    ] ++
+      for {group, prefixes} <- missing, prefix <- prefixes, do: {:path, modern <> prefix, group}
   end
 
   # The rules of the files of server-sent events (`EventSource`).

@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "WorkerGlobalScope interface: attribute crypto": "runner: the global object has no interface WorkerGlobalScope"
+  }
+}

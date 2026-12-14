@@ -1,0 +1,17 @@
+{
+  "harness": "OK",
+  "failures": {
+    "DataView": "scope: the library has only Uint8Array views",
+    "Float arrays": "scope: the library has only Uint8Array views",
+    "Float16 arrays": "scope: the library has only Uint8Array views",
+    "Large length: BigInt64Array": "library: QuotaExceededError is a DOMException",
+    "Large length: BigUint64Array": "library: QuotaExceededError is a DOMException",
+    "Large length: Int16Array": "library: QuotaExceededError is a DOMException",
+    "Large length: Int32Array": "library: QuotaExceededError is a DOMException",
+    "Large length: Int8Array": "library: QuotaExceededError is a DOMException",
+    "Large length: Uint16Array": "library: QuotaExceededError is a DOMException",
+    "Large length: Uint32Array": "library: QuotaExceededError is a DOMException",
+    "Large length: Uint8Array": "library: QuotaExceededError is a DOMException",
+    "Large length: Uint8ClampedArray": "library: QuotaExceededError is a DOMException"
+  }
+}

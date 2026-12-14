@@ -196,6 +196,9 @@ const pagePath = page.slice(pageOrigin.length).split("?")[0];
 const pageQuery = page.slice(pageOrigin.length + pagePath.length);
 // The page has no headers COOP and COEP: it is not cross-origin isolated.
 globalThis.crossOriginIsolated = false;
+// The files of a suite that needs a secure context (`start.secure`) run in
+// one. The layer gives the members with [SecureContext] in each run.
+if (start.secure) globalThis.isSecureContext = true;
 globalThis.location = {
   href: page, origin: pageOrigin, protocol: "http:",
   host: pageHost, hostname: pageHost.split(":")[0], port: pageHost.split(":")[1] || "",

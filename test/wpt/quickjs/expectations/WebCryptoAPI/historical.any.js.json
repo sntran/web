@@ -1,0 +1,8 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Non-secure context window does not have access to CryptoKey": "runner: each file of the Web Cryptography API runs in a secure context",
+    "Non-secure context window does not have access to SubtleCrypto": "runner: each file of the Web Cryptography API runs in a secure context",
+    "Non-secure context window does not have access to crypto.subtle": "runner: each file of the Web Cryptography API runs in a secure context"
+  }
+}

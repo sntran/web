@@ -201,7 +201,12 @@ defmodule Web.Test.QuickJS.Bridge do
     "WebSocketStream" => Web.WebSocketStream,
     "WritableStream" => Web.WritableStream,
     "WritableStreamDefaultController" => Web.WritableStreamDefaultController,
-    "WritableStreamDefaultWriter" => Web.WritableStreamDefaultWriter
+    "WritableStreamDefaultWriter" => Web.WritableStreamDefaultWriter,
+    # The Web Cryptography API: `crypto` is the module `Web.Crypto`, and
+    # `crypto.subtle` is the module `Web.SubtleCrypto`. See `adapt/5`.
+    "Crypto" => Web.Crypto,
+    "CryptoKey" => Web.CryptoKey,
+    "SubtleCrypto" => Web.SubtleCrypto
   }
 
   # The operations of the global object that the runner gives to the
@@ -255,7 +260,12 @@ defmodule Web.Test.QuickJS.Bridge do
     "PerformanceObserver" => @performance_paths,
     "PerformanceObserverEntryList" => @performance_paths,
     "PerformanceResourceTiming" => @performance_paths,
-    "PerformanceServerTiming" => @performance_paths
+    "PerformanceServerTiming" => @performance_paths,
+    # The tests of the Web Cryptography API. Their global object has
+    # `crypto`.
+    "Crypto" => ["WebCryptoAPI/"],
+    "CryptoKey" => ["WebCryptoAPI/"],
+    "SubtleCrypto" => ["WebCryptoAPI/"]
   }
 
   # The suites whose `fetch` goes to the library, and the suites of
@@ -290,7 +300,10 @@ defmodule Web.Test.QuickJS.Bridge do
     Web.TextEncoder,
     Web.URL,
     Web.URLPattern,
-    Web.URLSearchParams
+    Web.URLSearchParams,
+    # A key has no identity of its own: two imports of the same key data
+    # are two objects.
+    Web.CryptoKey
   ]
 
   @idls [
@@ -333,6 +346,12 @@ defmodule Web.Test.QuickJS.Bridge do
   # immutable buffers: the function gives `{result, new_buffer}`, and the
   # layer copies the bytes of the new buffer into the argument at the index.
   @out_buffers %{{"TextEncoder", "encodeInto"} => 1}
+
+  # The operations that fill a buffer argument and return that argument,
+  # such as `getRandomValues()`: the function of the library gives the view
+  # with the new bytes. The layer copies the bytes into the argument at the
+  # index, and the result is the argument (`$arg`).
+  @filled_buffers %{{"Crypto", "getRandomValues"} => 0}
 
   @local_tests Path.expand("../../wpt/quickjs/local", __DIR__)
 
@@ -384,6 +403,9 @@ defmodule Web.Test.QuickJS.Bridge do
       scripts: Enum.map(scripts, &script(&1, server)),
       test: test,
       dir: Path.dirname(path),
+      # The files of the Web Cryptography API need a secure context. The
+      # layer gives the members with [SecureContext] in each run.
+      secure: String.starts_with?(path, "WebCryptoAPI/"),
       page: page,
       window: window?,
       title: meta_title(source),
@@ -637,6 +659,23 @@ defmodule Web.Test.QuickJS.Bridge do
     do:
       html_definitions() ++
         [WPT.tree_file!("interfaces/websockets.idl"), @websocket_stream_idl]
+
+  # The Web Cryptography API, with its Secure Curves and its Modern
+  # Algorithms. The file of the Modern Algorithms has the enumerations
+  # `KeyFormat` and `KeyUsage` of `SubtleCrypto`. The helpers of the tests
+  # make the base64url text of a JSON Web Key with `btoa()` of `html.idl`.
+  defp extra_idls("WebCryptoAPI/" <> _rest) do
+    files = ["webcrypto", "webcrypto-secure-curves", "webcrypto-modern-algos"]
+
+    [btoa] =
+      Regex.run(
+        ~r/^\s*DOMString btoa\(.*\);$/m,
+        File.read!(WPT.tree_file!("interfaces/html.idl"))
+      )
+
+    btoa = %{text: "partial interface mixin WindowOrWorkerGlobalScope {\n" <> btoa <> "\n};"}
+    html_definitions() ++ [btoa | Enum.map(files, &WPT.tree_file!("interfaces/#{&1}.idl"))]
+  end
 
   defp extra_idls(_path), do: html_definitions()
 
@@ -1324,6 +1363,19 @@ defmodule Web.Test.QuickJS.Bridge do
     release()
   end
 
+  defp outcome({:ok, %Web.Uint8Array{} = view}, _kind, %{"i" => i, "m" => m}, _module)
+       when is_map_key(@filled_buffers, {i, m}) do
+    index = Map.fetch!(@filled_buffers, {i, m})
+
+    # A detached buffer has no bytes to write.
+    if Web.ArrayBuffer.detached?(view.buffer) do
+      {:ok, %{"$arg" => index}}
+    else
+      bytes = :binary.bin_to_list(Web.Uint8Array.to_binary(view))
+      {:ok, %{"$arg" => index}, [%{"i" => index, "b" => bytes}]}
+    end
+  end
+
   defp outcome({:ok, value}, kind, message, module) do
     case {Map.get(@out_buffers, {message["i"], message["m"]}), value} do
       {index, {value, %Web.Uint8Array{} = buffer}} when is_integer(index) ->
@@ -1683,7 +1735,57 @@ defmodule Web.Test.QuickJS.Bridge do
   defp adapt("PerformanceObserver", "operation", "observe", self, [options]),
     do: {:ok, Web.PerformanceObserver.observe(self, Map.to_list(options))}
 
+  # `crypto` of the global object, and the members of `Crypto` and of
+  # `SubtleCrypto`: the functions of `Web.Crypto` and `Web.SubtleCrypto`
+  # have no instance argument. The library raises `Web.TypeError` for an
+  # argument of a wrong type: the layer converts the arguments first.
+  defp adapt("WindowOrWorkerGlobalScope", "getter", "crypto", _self, []),
+    do: {:ok, %Web.Crypto{}}
+
+  defp adapt(interface, kind, member, _self, args)
+       when interface in ["Crypto", "SubtleCrypto"] and kind in ["operation", "getter"],
+       do: apply_first(Map.fetch!(@interfaces, interface), [{snake(member), args}])
+
+  # The attributes `algorithm` and `usages` of a key are objects. The
+  # Standard caches each object: the same key gives the same object (see
+  # `result/4` for a `JSData`). The members of the algorithm are in
+  # camelCase, and a number is a JavaScript number.
+  defp adapt("CryptoKey", "getter", member, %Web.CryptoKey{} = key, [])
+       when member in ["algorithm", "usages"] do
+    {value, _count} = js_object(Map.fetch!(key, String.to_existing_atom(member)), 0)
+    {:ok, %JSData{value: value}}
+  end
+
   defp adapt(_interface, _kind, _member, _self, _args), do: :default
+
+  # A value of the library as the parts of a JavaScript value. Each object
+  # has the next number (`count`): the same value gives the same parts.
+  defp js_object(%{} = map, count) when not is_struct(map) do
+    {pairs, next} =
+      map
+      |> Enum.reject(fn {_key, value} -> value == nil end)
+      |> Enum.map_reduce(count + 1, fn {key, value}, next ->
+        {value, next} = js_object(value, next)
+        {{camel(key), value}, next}
+      end)
+
+    {%JSValue{type: :object, id: count, value: pairs}, next}
+  end
+
+  defp js_object(list, count) when is_list(list) do
+    {pairs, next} =
+      list
+      |> Enum.with_index()
+      |> Enum.map_reduce(count + 1, fn {value, index}, next ->
+        {value, next} = js_object(value, next)
+        {{Integer.to_string(index), value}, next}
+      end)
+
+    {%JSValue{type: :array, id: count, value: {length(list), pairs}}, next}
+  end
+
+  defp js_object(integer, count) when is_integer(integer), do: {integer * 1.0, count}
+  defp js_object(value, count), do: {value, count}
 
   @doc false
   # Makes the process of a constructor a process of the run: it gets the

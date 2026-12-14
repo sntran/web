@@ -164,12 +164,18 @@ defmodule Web.Test.QuickJS.Bridge do
     "Event" => Web.Event,
     "EventSource" => Web.EventSource,
     "EventTarget" => Web.EventTarget,
+    # The events of the steps "report an exception" and "notify about
+    # rejected promises" of the HTML Standard: see "The global object".
+    "ErrorEvent" => Web.ErrorEvent,
     "File" => Web.File,
     "FormData" => Web.FormData,
     "Headers" => Web.Headers,
+    "Lock" => Web.Lock,
+    "LockManager" => Web.LockManager,
     "MessageChannel" => Web.MessageChannel,
     "MessageEvent" => Web.MessageEvent,
     "MessagePort" => Web.MessagePort,
+    "Navigator" => Web.Navigator,
     # `performance` is the module `Web.Performance`. An entry is a struct:
     # the attributes of `PerformanceEntry` are its fields.
     "Performance" => Web.Performance,
@@ -180,6 +186,7 @@ defmodule Web.Test.QuickJS.Bridge do
     "PerformanceObserverEntryList" => Web.PerformanceObserverEntryList,
     "PerformanceResourceTiming" => Web.PerformanceResourceTiming,
     "PerformanceServerTiming" => Web.PerformanceServerTiming,
+    "PromiseRejectionEvent" => Web.PromiseRejectionEvent,
     "ReadableByteStreamController" => Web.ReadableByteStreamController,
     "ReadableStream" => Web.ReadableStream,
     "ReadableStreamBYOBReader" => Web.ReadableStreamBYOBReader,
@@ -217,6 +224,11 @@ defmodule Web.Test.QuickJS.Bridge do
 
   @performance_paths ["performance-timeline/", "resource-timing/", "user-timing/"]
 
+  @navigator_paths [
+    "web-locks/",
+    "html/webappapis/system-state-and-capabilities/the-navigator-object/"
+  ]
+
   # `testharness.js` makes an `AbortController` for each test when the
   # global has one: two calls of the library for each test. Thus only the
   # tests that use these interfaces get them.
@@ -227,7 +239,8 @@ defmodule Web.Test.QuickJS.Bridge do
       "fetch/api/abort",
       "fetch/api/request",
       "fetch/api/response",
-      "websockets/stream/"
+      "websockets/stream/",
+      "web-locks/"
     ],
     "AbortSignal" => [
       "streams/",
@@ -235,7 +248,8 @@ defmodule Web.Test.QuickJS.Bridge do
       "fetch/api/abort",
       "fetch/api/request",
       "fetch/api/response",
-      "websockets/stream/"
+      "websockets/stream/",
+      "web-locks/"
     ],
     # Server-sent events: the definitions come from `html.idl`, see
     # `extra_idls/1`. The local test of the event loop of the run uses an
@@ -256,7 +270,12 @@ defmodule Web.Test.QuickJS.Bridge do
     "PerformanceObserver" => @performance_paths,
     "PerformanceObserverEntryList" => @performance_paths,
     "PerformanceResourceTiming" => @performance_paths,
-    "PerformanceServerTiming" => @performance_paths
+    "PerformanceServerTiming" => @performance_paths,
+    # `navigator`, and the Web Locks API. The definitions come from
+    # `html.idl` and `web-locks.idl`: see `extra_idls/1`.
+    "Navigator" => @navigator_paths,
+    "Lock" => ["web-locks/"],
+    "LockManager" => ["web-locks/"]
   }
 
   # The suites whose `fetch` goes to the library, and the suites of
@@ -285,6 +304,7 @@ defmodule Web.Test.QuickJS.Bridge do
     Web.CountQueuingStrategy,
     Web.FormData,
     Web.Headers,
+    Web.Lock,
     Web.Request,
     Web.Response,
     Web.TextDecoder,
@@ -340,6 +360,8 @@ defmodule Web.Test.QuickJS.Bridge do
   @state {__MODULE__, :state}
   @page {__MODULE__, :page}
   @window {__MODULE__, :window}
+  @timers {__MODULE__, :timers}
+  @location {__MODULE__, :location}
 
   @doc """
   Runs the WPT file at `path`, such as `"url/url-searchparams.any.js"`. A
@@ -382,6 +404,9 @@ defmodule Web.Test.QuickJS.Bridge do
         Enum.map(@idls, &WPT.tree_file!/1) ++
           @local_idls ++ extra_idls(path) ++ window_definitions(window?),
       exposed: exposed(path) ++ if(window?, do: ["Window"], else: []),
+      # WPT serves a file with `.https.` in its name on HTTPS: a secure
+      # context. The URL of the page stays the same: see `page/2`.
+      secure: String.contains?(path, ".https."),
       scripts: Enum.map(scripts, &script(&1, server)),
       test: test,
       dir: Path.dirname(path),
@@ -389,7 +414,10 @@ defmodule Web.Test.QuickJS.Bridge do
       window: window?,
       title: meta_title(source),
       server: server != nil,
-      idlGlobal: "resources/idlharness.js" in scripts
+      idlGlobal: "resources/idlharness.js" in scripts,
+      # The timers of the page are the timers of the library: see "The
+      # global object".
+      timers: String.starts_with?(path, "html/webappapis/timers/")
     }
 
     port =
@@ -436,7 +464,10 @@ defmodule Web.Test.QuickJS.Bridge do
       tasks: [],
       task: nil,
       next_task: 1,
-      next_seq: 1
+      next_seq: 1,
+      manager: lock_manager(start.exposed),
+      location: nil,
+      timers: :ets.new(__MODULE__, [:public])
     })
 
     init_buffers()
@@ -595,9 +626,22 @@ defmodule Web.Test.QuickJS.Bridge do
   # send the messages to this process: see `post_to_window/3`. The page
   # gets the handle of the target (`window` of `start`), and the runner
   # makes the global object the object of this handle.
-  defp page_window(%{window: false} = start) do
+  #
+  # The global object of a different file is also an event target (`global`
+  # of `start`), but not a window. A file that loads `idlharness.js` has
+  # the global object of a worker: see `idlGlobal` in the runner.
+  defp page_window(%{window: false, idlGlobal: true} = start) do
     put(:window, nil)
-    start
+    put(:global, nil)
+    Map.put(start, :global, nil)
+  end
+
+  defp page_window(%{window: false} = start) do
+    target = Web.EventTarget.new()
+    Process.group_leader(target.pid, get(:group))
+    put(:window, nil)
+    put(:global, target)
+    Map.put(start, :global, new_handle(target))
   end
 
   defp page_window(start) do
@@ -606,8 +650,67 @@ defmodule Web.Test.QuickJS.Bridge do
     origin = Web.URL.origin(Web.URL.parse(start.page))
     bridge = self()
     put(:window, spawn_in_group(fn -> window_loop(target, origin, bridge, :queue.new()) end))
-    %{start | window: new_handle(target)}
+    put(:global, target)
+    start |> Map.put(:global, nil) |> Map.put(:window, new_handle(target))
   end
+
+  # ---------------------------------------------------------------------------
+  # The global object
+  #
+  # The global object of the run is an event target: the window, or the
+  # target of `page_window/1`. The bridge is the host of the library: the
+  # function `fire` of the event loop fires an event at that target (see
+  # `Web.Internal.EventLoop`). Thus `reportError()`, and a listener that
+  # throws, fire `error` at the global object, before the call returns.
+  #
+  # The event `error` of `reportError()` has the place of the call in the
+  # script: the runner sends it before the call (the line `location`), and
+  # the executor of the call keeps it (see `start_call/2`).
+  #
+  # The timers of the files of `html/webappapis/timers/` are the timers of
+  # the library: each callback is a task of the event loop of the run. A
+  # timer of the library has a handle that is not a number: the table
+  # `timers` gives each handle a number, as the `long` of the HTML
+  # Standard. The timers of the other files are the timers of the runner.
+  # ---------------------------------------------------------------------------
+
+  # The function `fire` of the host, or `nil` with no global target.
+  defp global_fire(nil), do: nil
+
+  defp global_fire(target) do
+    fn event ->
+      event = located(event, Process.get(@location))
+      Dispatch.dispatch(target, event, target.pid, trusted: true)
+    end
+  end
+
+  defp located(%Web.ErrorEvent{} = event, %{"file" => file, "line" => line, "col" => col}),
+    do: %{event | filename: file, lineno: line, colno: col}
+
+  defp located(event, _location), do: event
+
+  defp adapt_timer(set, [handler | rest]) do
+    {timeout, arguments} =
+      case rest do
+        [] -> {0, []}
+        [timeout | arguments] -> {timeout || 0, arguments}
+      end
+
+    table = Process.get(@timers)
+    handle = set.(handler, timeout, arguments)
+    id = :ets.update_counter(table, :next, 1, {:next, 0})
+    true = :ets.insert(table, {id, handle})
+    {:ok, id}
+  end
+
+  defp clear_timer(clear, [id | _rest]) when is_integer(id) do
+    case :ets.lookup(Process.get(@timers), id) do
+      [{^id, handle}] -> {:ok, clear.(handle)}
+      [] -> {:ok, :ok}
+    end
+  end
+
+  defp clear_timer(_clear, _args), do: {:ok, :ok}
 
   # The steps of the task of the window post message steps, after the check
   # of the target origin. The window queues the task on the event loop of
@@ -650,6 +753,14 @@ defmodule Web.Test.QuickJS.Bridge do
       html_definitions() ++
         [WPT.tree_file!("interfaces/websockets.idl"), @websocket_stream_idl]
 
+  defp extra_idls("web-locks/" <> _rest),
+    do:
+      html_definitions() ++
+        navigator_definitions() ++ [WPT.tree_file!("interfaces/web-locks.idl")]
+
+  defp extra_idls("html/webappapis/system-state-and-capabilities/the-navigator-object/" <> _rest),
+    do: html_definitions() ++ navigator_definitions()
+
   defp extra_idls(_path), do: html_definitions()
 
   defp html_definitions do
@@ -667,12 +778,49 @@ defmodule Web.Test.QuickJS.Bridge do
         text
       )
 
-    # The operation of the mixin `WindowOrWorkerGlobalScope`. The other
-    # members of the mixin need a window.
-    [clone] = Regex.run(~r/^\s*any structuredClone\(.*\);$/m, text)
-    clone = "partial interface mixin WindowOrWorkerGlobalScope {\n" <> clone <> "\n};"
+    # The events of errors, and their dictionaries.
+    [errors] =
+      Regex.run(
+        ~r/\[Exposed=[^\]]*\]\s*interface ErrorEvent\b.*?dictionary PromiseRejectionEventInit\b.*?\};/s,
+        text
+      )
 
-    [%{text: events}, %{text: channels}, %{text: clone}]
+    # The operations of the mixin `WindowOrWorkerGlobalScope`. The other
+    # members of the mixin need a window. The library has no Trusted Types:
+    # a handler of a timer is a string or a function.
+    operations =
+      Regex.scan(
+        ~r/^\s*(any structuredClone|undefined reportError|long set(Timeout|Interval)|undefined clear(Timeout|Interval))\(.*\);$/m,
+        text
+      )
+
+    mixin =
+      "typedef (DOMString or Function) TimerHandler;\n" <>
+        "partial interface mixin WindowOrWorkerGlobalScope {\n" <>
+        Enum.map_join(operations, "\n", &hd/1) <> "\n};"
+
+    [%{text: events}, %{text: channels}, %{text: errors}, %{text: mixin}]
+  end
+
+  # The interface `Navigator` of `html.idl`, with the member of its mixin
+  # `NavigatorID` that the WinterTC Minimum Common API asks for:
+  # `userAgent`. The global object has `navigator`, as a window has.
+  defp navigator_definitions do
+    text = File.read!(WPT.tree_file!("interfaces/html.idl"))
+    [navigator] = Regex.run(~r/\[Exposed=Window\]\s*interface Navigator \{.*?\};/s, text)
+    [user_agent] = Regex.run(~r/^\s*readonly attribute DOMString userAgent;$/m, text)
+    [attribute] = Regex.run(~r/^\s*readonly attribute Navigator navigator;$/m, text)
+
+    [
+      %{
+        text:
+          navigator <>
+            "\ninterface mixin NavigatorID {\n" <>
+            user_agent <>
+            "\n};\nNavigator includes NavigatorID;\n" <>
+            "partial interface mixin WindowOrWorkerGlobalScope {\n" <> attribute <> "\n};"
+      }
+    ]
   end
 
   # The members of `Window` in `html.idl` that the window of a `.window.js`
@@ -881,6 +1029,14 @@ defmodule Web.Test.QuickJS.Bridge do
     run
   end
 
+  # The place of the next call of JavaScript, a call of `reportError()`:
+  # see "The global object".
+  defp handle_json(%{"t" => "location", "id" => id} = message, run) do
+    put(:location, Map.take(message, ["file", "line", "col"]))
+    reply(id, {:ok, true})
+    run
+  end
+
   # The task of JavaScript that made an `EventSource` ended: the held
   # requests continue. See `start_call/2`.
   defp handle_json(%{"t" => "taskEnd", "id" => id}, run) do
@@ -1042,11 +1198,23 @@ defmodule Web.Test.QuickJS.Bridge do
   # function (`invoking`) is at rest also with messages: it reads them only
   # after the return. For example, `close()` of an `EventSource` in its own
   # listener sends a message to the process of the event source.
+  #
+  # The lock manager of the node does the work of the locks of a run with
+  # `navigator.locks` (`manager`): it is a process of the run for the check.
   defp snapshot(group, invoking) do
+    manager = get(:manager)
+
     Enum.reduce_while(Process.list(), %{}, fn pid, snapshot ->
       case Process.info(pid, @at_rest) do
         [group_leader: ^group, status: :waiting, message_queue_len: 0, reductions: reductions] ->
           {:cont, Map.put(snapshot, pid, reductions)}
+
+        [group_leader: _leader, status: :waiting, message_queue_len: 0, reductions: reductions]
+        when pid == manager ->
+          {:cont, Map.put(snapshot, pid, reductions)}
+
+        _busy when pid == manager ->
+          {:halt, nil}
 
         [
           group_leader: ^group,
@@ -1065,6 +1233,9 @@ defmodule Web.Test.QuickJS.Bridge do
       end
     end)
   end
+
+  defp lock_manager(exposed),
+    do: if("LockManager" in exposed, do: Process.whereis(Web.Internal.LockManager))
 
   defp stop_group(group) do
     for pid <- members(group), do: Process.exit(pid, :kill)
@@ -1228,10 +1399,18 @@ defmodule Web.Test.QuickJS.Bridge do
 
     executor = target_process(self, Map.get(message, "w", [])) || free_executor()
     ref = make_ref()
+    # The place of a call of `reportError()`: see "The global object".
+    location = get(:location)
+    put(:location, nil)
 
     send(
       executor,
-      {:run, ref, fn -> invoke(interface, kind, module, member, self, args, count) end}
+      {:run, ref,
+       fn ->
+         located_call(location, fn ->
+           invoke(interface, kind, module, member, self, args, count)
+         end)
+       end}
     )
 
     put(:calls, Map.put(get(:calls), ref, {kind, message, module}))
@@ -1244,6 +1423,18 @@ defmodule Web.Test.QuickJS.Bridge do
     })
   rescue
     error -> reply(id, {:error, encode_error(error)})
+  end
+
+  defp located_call(nil, fun), do: fun.()
+
+  defp located_call(location, fun) do
+    Process.put(@location, location)
+
+    try do
+      fun.()
+    after
+      Process.delete(@location)
+    end
   end
 
   # A socket runs the listeners of its events in its own process, and that
@@ -1278,16 +1469,19 @@ defmodule Web.Test.QuickJS.Bridge do
     page = get(:page)
     timeline = get(:timeline)
     window = get(:window)
+    timers = get(:timers)
+    fire = global_fire(get(:global))
 
     spawn_in_group(fn ->
-      # The adapters run in the executor: see `absolute/1` and
-      # `post_to_window/3`.
+      # The adapters run in the executor: see `absolute/1`,
+      # `post_to_window/3`, and `adapt_timer/2`.
       Process.put(@page, page)
       Process.put(@window, window)
+      Process.put(@timers, timers)
       if timeline, do: PerformanceTimeline.enter(timeline)
       # The bridge is the event loop of the global object of the run: see
-      # "The event loop of the run".
-      :ok = EventLoop.enter(bridge)
+      # "The event loop of the run" and "The global object".
+      :ok = EventLoop.enter(bridge, fire)
       executor_loop(bridge)
     end)
   end
@@ -1568,6 +1762,21 @@ defmodule Web.Test.QuickJS.Bridge do
   defp adapt("MessageEvent", "constructor", _member, _self, [type | init]),
     do: {:ok, Web.MessageEvent.new(type, options(init))}
 
+  defp adapt("ErrorEvent", "constructor", _member, _self, [type | init]),
+    do: {:ok, Web.ErrorEvent.new(type, options(init))}
+
+  defp adapt("PromiseRejectionEvent", "constructor", _member, _self, [type | init]),
+    do: {:ok, Web.PromiseRejectionEvent.new(type, options(init))}
+
+  defp adapt("WindowOrWorkerGlobalScope", "static", "setTimeout", _self, args),
+    do: adapt_timer(&Web.set_timeout/3, args)
+
+  defp adapt("WindowOrWorkerGlobalScope", "static", "setInterval", _self, args),
+    do: adapt_timer(&Web.set_interval/3, args)
+
+  defp adapt("WindowOrWorkerGlobalScope", "static", "clear" <> _kind, _self, args),
+    do: clear_timer(&Web.clear_timeout/1, args)
+
   # A boolean in place of the options is the option `capture`. A callback
   # that is `null` is `nil` in the library.
   defp adapt("EventTarget", "operation", "addEventListener", self, [type, callback | rest]) do
@@ -1695,6 +1904,25 @@ defmodule Web.Test.QuickJS.Bridge do
 
   defp adapt("PerformanceObserver", "operation", "observe", self, [options]),
     do: {:ok, Web.PerformanceObserver.observe(self, Map.to_list(options))}
+
+  # `navigator` of the global object is the module `Web.Navigator`, as
+  # `performance` is `Web.Performance`. The dictionary `LockOptions` is a
+  # keyword list in the library. The callback gets `null` for no lock.
+  defp adapt("WindowOrWorkerGlobalScope", "getter", "navigator", _self, []),
+    do: {:ok, %Web.Navigator{}}
+
+  defp adapt("Navigator", "getter", member, _self, []),
+    do: {:ok, apply(Web.Navigator, String.to_atom(snake(member)), [])}
+
+  defp adapt("LockManager", "operation", "request", _self, [name, callback]),
+    do: {:ok, Web.LockManager.request(name, fn lock -> callback.(lock || :null) end)}
+
+  defp adapt("LockManager", "operation", "request", _self, [name, options, callback]) do
+    callback = fn lock -> callback.(lock || :null) end
+    {:ok, Web.LockManager.request(name, Map.to_list(options), callback)}
+  end
+
+  defp adapt("LockManager", "operation", "query", _self, []), do: {:ok, Web.LockManager.query()}
 
   defp adapt(_interface, _kind, _member, _self, _args), do: :default
 
@@ -1982,7 +2210,9 @@ defmodule Web.Test.QuickJS.Bridge do
 
   # The flags of an event that a port or a channel fires: the identity of
   # the event. The window gives its events to the event loop of the run.
-  defp task_event([%{is_trusted: true, target: %module{}, flags: flags} | _rest])
+  # The event `error` of the global object is not a task: it fires before
+  # the call returns.
+  defp task_event([%Web.MessageEvent{is_trusted: true, target: %module{}, flags: flags} | _rest])
        when module in [Web.MessagePort, Web.BroadcastChannel],
        do: flags
 

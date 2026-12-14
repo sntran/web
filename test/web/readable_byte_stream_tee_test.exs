@@ -268,7 +268,8 @@ defmodule Web.ReadableByteStreamTeeTest do
       _ref = start_read(fn -> BYOBReader.read(left_reader, view(2)) end)
       request = await_request(controller)
 
-      _left_cancel = ReadableStream.cancel(left, :left)
+      # The reader holds the lock of the branch: the reader cancels it.
+      _left_cancel = BYOBReader.cancel(left_reader, :left)
       :ok = Request.respond(request, "ab")
 
       assert %{value: value} = await(Reader.read(ReadableStream.get_reader(right)))

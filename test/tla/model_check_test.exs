@@ -45,6 +45,30 @@ defmodule Web.TLA.ModelCheckTest do
     test "an outcome that is released before a client gets it is found" do
       assert_violates(SpecModel.check("Promise", bug("expire_before_delivery")), "KeptForOwner")
     end
+
+    test "a report at the rejection, before code can handle the promise, is found" do
+      assert_violates(SpecModel.check("Promise", bug("report_at_reject")), "NoFalseReport")
+    end
+
+    test "a rejection with no report is found" do
+      assert_violates(SpecModel.check("Promise", bug("no_report")), "ReportsUnhandled")
+    end
+
+    test "a report of a handled promise is found" do
+      assert_violates(SpecModel.check("Promise", bug("report_handled")), "NoFalseReport")
+    end
+
+    test "an await of a settled promise that does not handle it is found" do
+      assert_violates(SpecModel.check("Promise", bug("await_not_handled")), "NoFalseReport")
+    end
+
+    test "a combinator that does not mark the promise as handled is found" do
+      assert_violates(SpecModel.check("Promise", bug("no_mark")), "NoFalseReport")
+    end
+
+    test "a report of a rejection after the stop of the owner is found" do
+      assert_violates(SpecModel.check("Promise", bug("report_late")), "NoFalseReport")
+    end
   end
 
   describe "ByteTee" do
@@ -2504,6 +2528,124 @@ defmodule Web.TLA.ModelCheckTest do
     # stream stays "erroring".
     test "a writable stream that ignores the stop of the original stream is found" do
       assert_violates(transfer_check(:writable, "down_ignored"), "ErrorReaches")
+    end
+  end
+
+  describe "WebLocks" do
+    # The configuration of `tla/WebLocks.cfg` has three requests and no
+    # option. Each other configuration has two requests and one option.
+    @locks_steal [
+      {~s(Requests = {"r1", "r2", "r3"}), ~s(Requests = {"r1", "r3"})},
+      {"Steal = {}", ~s(Steal = {"r3"})}
+    ]
+    @locks_if_available [
+      {~s(Requests = {"r1", "r2", "r3"}), ~s(Requests = {"r2", "r3"})},
+      {"IfAvailable = {}", ~s(IfAvailable = {"r2"})}
+    ]
+    @locks_loop [
+      {~s(Requests = {"r1", "r2", "r3"}), ~s(Requests = {"r1", "r3"})},
+      {"Loop = FALSE", "Loop = TRUE"}
+    ]
+
+    defp web_locks(replace \\ []), do: SpecModel.check("WebLocks", replace)
+
+    test "the design has all its properties" do
+      assert_holds(web_locks())
+    end
+
+    test "the design has all its properties with steal, if_available, and an event loop" do
+      assert_holds(web_locks(@locks_steal))
+      assert_holds(web_locks(@locks_if_available))
+      assert_holds(web_locks(@locks_loop))
+    end
+
+    test "a grant of a request that is not the first of the queue is found" do
+      assert_violates(web_locks([bug("grant_any")]), "GrantOrder")
+    end
+
+    test "an exclusive lock that does not wait for the held locks is found" do
+      assert_violates(web_locks([bug("exclusive_ignores_held")]), "OneExclusiveHolder")
+    end
+
+    test "a shared lock that does not wait for an exclusive lock is found" do
+      assert_violates(web_locks([bug("shared_ignores_exclusive")]), "NoSharedWithExclusive")
+    end
+
+    test "requests of a client that come in a different sequence are found" do
+      assert_violates(web_locks([bug("any_order")]), "ClientOrder")
+    end
+
+    test "a release before the end of the callback is found" do
+      assert_violates(web_locks([bug("release_early")]), "CallbackHoldsLock")
+    end
+
+    test "a promise that the callback process settles before the release is found" do
+      assert_violates(web_locks([bug("holder_settles")]), "ReleaseBeforeSettle")
+    end
+
+    test "a callback process that continues after the stop of its client is found" do
+      assert_violates(web_locks([bug("client_stop_keeps")]), "ClientProcessesStop")
+    end
+
+    test "a release at the stop of the client, before its callback stops, is found" do
+      assert_violates(web_locks([bug("client_stop_releases_at_once")]), "CallbackHoldsLock")
+    end
+
+    test "a lock that stays after the stop of its callback process is found" do
+      assert_violates(web_locks([bug("down_keeps_lock")]), "NoLostRequest")
+    end
+
+    test "an abort that does not end a request that waits is found" do
+      assert_violates(web_locks([bug("abort_ignored")]), "AbortEndsWait")
+    end
+
+    test "a monitor that stays after the release is found" do
+      assert_violates(web_locks([bug("no_flush")]), "ManagerRuns")
+    end
+
+    test "a steal that keeps the held locks is found" do
+      assert_violates(web_locks([bug("steal_keeps_held") | @locks_steal]), "NoWaitForOptions")
+    end
+
+    test "a steal that does not reject the promises of the held locks is found" do
+      assert_violates(web_locks([bug("steal_no_reject") | @locks_steal]), "StolenRejected")
+    end
+
+    test "a request with if_available that waits is found" do
+      assert_violates(
+        web_locks([bug("if_available_waits") | @locks_if_available]),
+        "NoWaitForOptions"
+      )
+    end
+
+    test "a callback that runs after an abort before its task is found" do
+      assert_violates(web_locks([bug("no_abort_check") | @locks_loop]), "NoCallbackAfterAbort")
+    end
+  end
+
+  describe "Timers" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("Timers"))
+    end
+
+    test "a callback that does not read the gate is found" do
+      assert_violates(SpecModel.check("Timers", bug("no_gate")), "NoLateCallback")
+    end
+
+    test "a callback that runs after the stop of the holder is found" do
+      assert_violates(SpecModel.check("Timers", bug("no_holder_check")), "NoLateCallback")
+    end
+
+    test "an interval that starts its next timer before its callback is found" do
+      assert_violates(SpecModel.check("Timers", bug("rearm_at_start")), "OneAtATime")
+    end
+
+    test "an interval that does not start its next timer is found" do
+      assert_violates(SpecModel.check("Timers", bug("no_rearm")), "Repeats")
+    end
+
+    test "an interval that starts its next timer after a clear is found" do
+      assert_violates(SpecModel.check("Timers", bug("skip_rearms")), "Quiet")
     end
   end
 end

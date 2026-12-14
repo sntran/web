@@ -16,6 +16,7 @@ defmodule Web.TLA.AsyncIteratorConsumerConformanceTest do
 
   alias Web.AsyncIterator
   alias Web.Promise
+  alias Web.Test.ReportForwarder
   alias Web.Test.ScriptedIterator, as: Script
   alias Web.Test.SpecModel
 
@@ -116,7 +117,9 @@ defmodule Web.TLA.AsyncIteratorConsumerConformanceTest do
 
     owner =
       spawn(fn ->
-        send(test, {:promise, AsyncIterator.find(source, predicate, capacity)})
+        # The test reads the outcome with `Promise.peek/1` only.
+        promise = ReportForwarder.mark_handled(AsyncIterator.find(source, predicate, capacity))
+        send(test, {:promise, promise})
         Process.sleep(:infinity)
       end)
 

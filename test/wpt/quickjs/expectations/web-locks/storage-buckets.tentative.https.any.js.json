@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Storage buckets have independent locks": "scope: a server runtime has no storage buckets"
+  }
+}

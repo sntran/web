@@ -52,6 +52,10 @@ end
 # one. Thus the result of a test does not depend on the machine.
 Application.put_env(:web, :proxy, nil)
 
+# The handler of `:logger` that sends the reports of errors to the tests:
+# see `Web.Test.ReportForwarder`.
+:ok = Web.Test.ReportForwarder.start()
+
 # A machine that is busy can be slow, thus a message has more time to
 # arrive than the default 100 ms. A test that passes does not wait.
 ExUnit.start(exclude: exclude, assert_receive_timeout: 1_000)

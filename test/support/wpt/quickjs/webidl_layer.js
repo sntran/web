@@ -53,6 +53,15 @@
   // The definitions
   // ---------------------------------------------------------------------
 
+  // The names of the definitions with [SecureContext] in a context that is
+  // not secure: see `isSecureContext` in the runner. Such a definition,
+  // and such a member, is not in the run.
+  const insecure = new Set();
+
+  function secure(construct) {
+    return globalThis.isSecureContext !== false || !construct.extAttrs.some((a) => a.name === "SecureContext");
+  }
+
   // Partial interfaces, partial dictionaries, and the members of a mixin
   // go into one definition.
   function add(definition) {
@@ -62,6 +71,12 @@
       if (target && mixin) target.members.push(...mixin.members);
       return;
     }
+
+    if (!secure(definition)) {
+      insecure.add(definition.name);
+      return;
+    }
+    if (definition.members) definition.members = definition.members.filter(secure);
 
     const known = definitions.get(definition.name);
 
@@ -81,7 +96,7 @@
     // The mixins are complete before an `includes` adds their members.
     for (const list of parsed) for (const d of list) if (d.type !== "includes") add(d);
     for (const list of parsed) for (const d of list) if (d.type === "includes") add(d);
-    for (const name of exposed) classes.set(name, makeInterface(name));
+    for (const name of exposed) if (!insecure.has(name)) classes.set(name, makeInterface(name));
     // The parent of an interface can come after it in the list. The
     // parent `DOMException` is the class of the layer: see "Errors".
     for (const [name, cls] of classes) {
@@ -103,11 +118,14 @@
   }
 
   // The operations of the global object that the library does, such as
-  // `structuredClone`. `fetch` is in the runner: see `fetch` there.
+  // `structuredClone` and `reportError`. `fetch` and the timers are in the
+  // runner: see `fetch` and "The timers of the library" there.
   function installGlobalOperations() {
     const scope = definitions.get("WindowOrWorkerGlobalScope");
-    if (scope && scope.members.some((m) => m.type === "operation" && m.name === "structuredClone")) {
-      globalThis.structuredClone = globalOperation("WindowOrWorkerGlobalScope", "structuredClone");
+    for (const name of ["structuredClone", "reportError"]) {
+      if (scope && scope.members.some((m) => m.type === "operation" && m.name === name)) {
+        globalThis[name] = globalOperation("WindowOrWorkerGlobalScope", name);
+      }
     }
   }
 
@@ -990,6 +1008,12 @@
       if (platform.has(value)) {
         const iface = find((m) => named(m) && inherits(platform.get(value).cls, named(m)));
         if (iface) return { $h: platform.get(value).handle };
+      }
+      // A function, for a callback function type such as `Function` of
+      // `TimerHandler`.
+      if (typeof value === "function") {
+        const fn = find((m) => named(m) === "Function" || definitions.get(named(m))?.type === "callback");
+        if (fn) return convert(fn, value, extAttrs);
       }
       if (isBufferSource(value)) {
         const buffer = find((m) => bufferTypes.has(named(m)));

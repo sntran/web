@@ -28,6 +28,32 @@ exclude =
     [:nghttp2 | exclude]
   end
 
+# The tests with the tag `:socket_backend` connect with the option
+# `inet_backend: :socket` of `:gen_tcp`. Some builds of Erlang/OTP have no
+# working `socket` module: for example BEAM.com, where `:socket.open/3`
+# refuses the protocol TCP.
+socket_backend? =
+  try do
+    case :socket.open(:inet, :stream, :tcp) do
+      {:ok, socket} -> :socket.close(socket) == :ok
+      {:error, _reason} -> false
+    end
+  rescue
+    # A build with no `socket` NIF raises `notsup`.
+    _error -> false
+  end
+
+exclude =
+  if socket_backend? do
+    exclude
+  else
+    IO.puts(
+      "The socket back end of :gen_tcp is not available: the tests with the tag :socket_backend do not run."
+    )
+
+    [:socket_backend | exclude]
+  end
+
 # `:crypto` has ML-KEM and ML-DSA only with OpenSSL 3.5 or later. The tests
 # with the tag `:ml_kem` or `:ml_dsa` need the algorithm. The tests with the
 # tag `:no_ml_kem` or `:no_ml_dsa` check the library on a node where

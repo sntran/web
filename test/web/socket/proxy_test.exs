@@ -544,6 +544,7 @@ defmodule Web.Socket.ProxyTest do
       Transport.close(socket)
     end
 
+    @tag :socket_backend
     property "reads the answer in each split of packets, and keeps the bytes after it" do
       check all(
               answer <- answer(),

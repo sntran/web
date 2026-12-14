@@ -215,7 +215,35 @@ defmodule Web.Test.QuickJS.WPT do
       file_api_dom_causes() ++
       server_causes() ++
       performance_causes() ++
-      event_source_causes() ++ web_socket_causes() ++ messaging_causes() ++ base_causes()
+      event_source_causes() ++
+      web_socket_causes() ++ messaging_causes() ++ web_locks_causes() ++ base_causes()
+  end
+
+  # The rules of the files of `navigator` and of the Web Locks API.
+  defp web_locks_causes do
+    [
+      # The WinterTC Minimum Common API asks only for `userAgent` of
+      # `navigator`. The other members of `NavigatorID` are for a browser.
+      {:test,
+       "html/webappapis/system-state-and-capabilities/the-navigator-object/navigator.any.js",
+       ~r/^(appCodeName|appName|appVersion|platform|product)$/,
+       "scope: navigator has only userAgent and locks"},
+      # The global object of a file that loads `idlharness.js` is a
+      # dedicated worker (see `runner.js`), but its `navigator` is a
+      # `Navigator`.
+      {:test, "web-locks/idlharness.https.any.js", "WorkerNavigator interface: attribute locks",
+       "runner: no WorkerNavigator"},
+      # A string of Elixir is UTF-8: a lone surrogate of a name becomes
+      # U+FFFD before it comes to the library.
+      {:test, "web-locks/resource-names.https.any.js", ~r/0xD800|0xDC00|not valid UTF-16/,
+       "runner: no lone surrogate in a string"},
+      # These tests open a window (`window.open()`), and the files of
+      # `bfcache/` then go back to the page of the test.
+      {:path, "web-locks/windows.https.window.js", "scope: a server runtime has no other window"},
+      {:path, "web-locks/bfcache/", "scope: a server runtime has no back/forward cache"},
+      {:path, "web-locks/storage-buckets.tentative.https.any.js",
+       "scope: a server runtime has no storage buckets"}
+    ]
   end
 
   # The rules of the files of server-sent events (`EventSource`).

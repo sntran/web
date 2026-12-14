@@ -166,9 +166,12 @@ defmodule Web.Test.QuickJS.Bridge do
     "File" => Web.File,
     "FormData" => Web.FormData,
     "Headers" => Web.Headers,
+    "Lock" => Web.Lock,
+    "LockManager" => Web.LockManager,
     "MessageChannel" => Web.MessageChannel,
     "MessageEvent" => Web.MessageEvent,
     "MessagePort" => Web.MessagePort,
+    "Navigator" => Web.Navigator,
     # `performance` is the module `Web.Performance`. An entry is a struct:
     # the attributes of `PerformanceEntry` are its fields.
     "Performance" => Web.Performance,
@@ -216,6 +219,11 @@ defmodule Web.Test.QuickJS.Bridge do
 
   @performance_paths ["performance-timeline/", "resource-timing/", "user-timing/"]
 
+  @navigator_paths [
+    "web-locks/",
+    "html/webappapis/system-state-and-capabilities/the-navigator-object/"
+  ]
+
   # `testharness.js` makes an `AbortController` for each test when the
   # global has one: two calls of the library for each test. Thus only the
   # tests that use these interfaces get them.
@@ -226,7 +234,8 @@ defmodule Web.Test.QuickJS.Bridge do
       "fetch/api/abort",
       "fetch/api/request",
       "fetch/api/response",
-      "websockets/stream/"
+      "websockets/stream/",
+      "web-locks/"
     ],
     "AbortSignal" => [
       "streams/",
@@ -234,7 +243,8 @@ defmodule Web.Test.QuickJS.Bridge do
       "fetch/api/abort",
       "fetch/api/request",
       "fetch/api/response",
-      "websockets/stream/"
+      "websockets/stream/",
+      "web-locks/"
     ],
     # Server-sent events: the definitions come from `html.idl`, see
     # `extra_idls/1`. The local test of the event loop of the run uses an
@@ -255,7 +265,12 @@ defmodule Web.Test.QuickJS.Bridge do
     "PerformanceObserver" => @performance_paths,
     "PerformanceObserverEntryList" => @performance_paths,
     "PerformanceResourceTiming" => @performance_paths,
-    "PerformanceServerTiming" => @performance_paths
+    "PerformanceServerTiming" => @performance_paths,
+    # `navigator`, and the Web Locks API. The definitions come from
+    # `html.idl` and `web-locks.idl`: see `extra_idls/1`.
+    "Navigator" => @navigator_paths,
+    "Lock" => ["web-locks/"],
+    "LockManager" => ["web-locks/"]
   }
 
   # The suites whose `fetch` goes to the library, and the suites of
@@ -284,6 +299,7 @@ defmodule Web.Test.QuickJS.Bridge do
     Web.CountQueuingStrategy,
     Web.FormData,
     Web.Headers,
+    Web.Lock,
     Web.Request,
     Web.Response,
     Web.TextDecoder,
@@ -381,6 +397,9 @@ defmodule Web.Test.QuickJS.Bridge do
         Enum.map(@idls, &WPT.tree_file!/1) ++
           @local_idls ++ extra_idls(path) ++ window_definitions(window?),
       exposed: exposed(path) ++ if(window?, do: ["Window"], else: []),
+      # WPT serves a file with `.https.` in its name on HTTPS: a secure
+      # context. The URL of the page stays the same: see `page/2`.
+      secure: String.contains?(path, ".https."),
       scripts: Enum.map(scripts, &script(&1, server)),
       test: test,
       dir: Path.dirname(path),
@@ -435,7 +454,8 @@ defmodule Web.Test.QuickJS.Bridge do
       tasks: [],
       task: nil,
       next_task: 1,
-      next_seq: 1
+      next_seq: 1,
+      manager: lock_manager(start.exposed)
     })
 
     init_buffers()
@@ -638,6 +658,14 @@ defmodule Web.Test.QuickJS.Bridge do
       html_definitions() ++
         [WPT.tree_file!("interfaces/websockets.idl"), @websocket_stream_idl]
 
+  defp extra_idls("web-locks/" <> _rest),
+    do:
+      html_definitions() ++
+        navigator_definitions() ++ [WPT.tree_file!("interfaces/web-locks.idl")]
+
+  defp extra_idls("html/webappapis/system-state-and-capabilities/the-navigator-object/" <> _rest),
+    do: html_definitions() ++ navigator_definitions()
+
   defp extra_idls(_path), do: html_definitions()
 
   defp html_definitions do
@@ -661,6 +689,27 @@ defmodule Web.Test.QuickJS.Bridge do
     clone = "partial interface mixin WindowOrWorkerGlobalScope {\n" <> clone <> "\n};"
 
     [%{text: events}, %{text: channels}, %{text: clone}]
+  end
+
+  # The interface `Navigator` of `html.idl`, with the member of its mixin
+  # `NavigatorID` that the WinterTC Minimum Common API asks for:
+  # `userAgent`. The global object has `navigator`, as a window has.
+  defp navigator_definitions do
+    text = File.read!(WPT.tree_file!("interfaces/html.idl"))
+    [navigator] = Regex.run(~r/\[Exposed=Window\]\s*interface Navigator \{.*?\};/s, text)
+    [user_agent] = Regex.run(~r/^\s*readonly attribute DOMString userAgent;$/m, text)
+    [attribute] = Regex.run(~r/^\s*readonly attribute Navigator navigator;$/m, text)
+
+    [
+      %{
+        text:
+          navigator <>
+            "\ninterface mixin NavigatorID {\n" <>
+            user_agent <>
+            "\n};\nNavigator includes NavigatorID;\n" <>
+            "partial interface mixin WindowOrWorkerGlobalScope {\n" <> attribute <> "\n};"
+      }
+    ]
   end
 
   # The members of `Window` in `html.idl` that the window of a `.window.js`
@@ -1029,11 +1078,23 @@ defmodule Web.Test.QuickJS.Bridge do
   # function (`invoking`) is at rest also with messages: it reads them only
   # after the return. For example, `close()` of an `EventSource` in its own
   # listener sends a message to the process of the event source.
+  #
+  # The lock manager of the node does the work of the locks of a run with
+  # `navigator.locks` (`manager`): it is a process of the run for the check.
   defp snapshot(group, invoking) do
+    manager = get(:manager)
+
     Enum.reduce_while(Process.list(), %{}, fn pid, snapshot ->
       case Process.info(pid, @at_rest) do
         [group_leader: ^group, status: :waiting, message_queue_len: 0, reductions: reductions] ->
           {:cont, Map.put(snapshot, pid, reductions)}
+
+        [group_leader: _leader, status: :waiting, message_queue_len: 0, reductions: reductions]
+        when pid == manager ->
+          {:cont, Map.put(snapshot, pid, reductions)}
+
+        _busy when pid == manager ->
+          {:halt, nil}
 
         [
           group_leader: ^group,
@@ -1052,6 +1113,9 @@ defmodule Web.Test.QuickJS.Bridge do
       end
     end)
   end
+
+  defp lock_manager(exposed),
+    do: if("LockManager" in exposed, do: Process.whereis(Web.Internal.LockManager))
 
   defp stop_group(group) do
     for pid <- members(group), do: Process.exit(pid, :kill)
@@ -1682,6 +1746,25 @@ defmodule Web.Test.QuickJS.Bridge do
 
   defp adapt("PerformanceObserver", "operation", "observe", self, [options]),
     do: {:ok, Web.PerformanceObserver.observe(self, Map.to_list(options))}
+
+  # `navigator` of the global object is the module `Web.Navigator`, as
+  # `performance` is `Web.Performance`. The dictionary `LockOptions` is a
+  # keyword list in the library. The callback gets `null` for no lock.
+  defp adapt("WindowOrWorkerGlobalScope", "getter", "navigator", _self, []),
+    do: {:ok, %Web.Navigator{}}
+
+  defp adapt("Navigator", "getter", member, _self, []),
+    do: {:ok, apply(Web.Navigator, String.to_atom(snake(member)), [])}
+
+  defp adapt("LockManager", "operation", "request", _self, [name, callback]),
+    do: {:ok, Web.LockManager.request(name, fn lock -> callback.(lock || :null) end)}
+
+  defp adapt("LockManager", "operation", "request", _self, [name, options, callback]) do
+    callback = fn lock -> callback.(lock || :null) end
+    {:ok, Web.LockManager.request(name, Map.to_list(options), callback)}
+  end
+
+  defp adapt("LockManager", "operation", "query", _self, []), do: {:ok, Web.LockManager.query()}
 
   defp adapt(_interface, _kind, _member, _self, _args), do: :default
 

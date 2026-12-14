@@ -25,6 +25,9 @@ defmodule Web.Application do
       {Registry,
        keys: :unique, name: LazyStream.registry(), partitions: System.schedulers_online()},
       Web.URLPattern.Cache,
+      # The lock manager of the Web Locks API, one for the node. A request
+      # sends one message to its name: see `Web.Internal.LockManager`.
+      Web.Internal.LockManager,
       # The pools of the HTTP connections. The function reads the setting
       # `:http_protocols` each time the pools start.
       %{id: Web.Dispatcher.HTTP, start: {__MODULE__, :start_http, []}, type: :supervisor}

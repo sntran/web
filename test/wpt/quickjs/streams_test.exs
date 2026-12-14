@@ -5,8 +5,12 @@ defmodule Web.WPT.QuickJS.StreamsTest do
   # controllers, and the queuing strategies. See `Web.Test.QuickJS.Bridge`,
   # and `Web.Test.QuickJS.WPT` for the lists of expected results.
   #
-  # Not in the list: the tests of garbage collection, of transfer between
-  # windows, the tentative tests, and `idlharness.any.js`.
+  # Not in the list: the tests of garbage collection, the tentative tests,
+  # `idlharness.any.js`, and the tests of transfer to an iframe, a worker,
+  # or a worklet (`streams/transferable/deserialize-error.window.js` and
+  # the `.html` files). The files `local/transferable-*.window.js` are
+  # copies of the tests of the other `.html` files of
+  # `streams/transferable/`: these use only `postMessage()` of the window.
   use ExUnit.Case, async: true
 
   # A file of WPT can have thousands of tests, and WPT gives some files a
@@ -53,6 +57,8 @@ defmodule Web.WPT.QuickJS.StreamsTest do
     "streams/readable-streams/reentrant-strategies.any.js",
     "streams/readable-streams/tee.any.js",
     "streams/readable-streams/templated.any.js",
+    "streams/transferable/transfer-with-messageport.window.js",
+    "streams/transferable/transform-stream-members.any.js",
     "streams/transform-streams/backpressure.any.js",
     "streams/transform-streams/cancel.any.js",
     "streams/transform-streams/errors.any.js",
@@ -77,7 +83,11 @@ defmodule Web.WPT.QuickJS.StreamsTest do
     "streams/writable-streams/properties.any.js",
     "streams/writable-streams/reentrant-strategy.any.js",
     "streams/writable-streams/start.any.js",
-    "streams/writable-streams/write.any.js"
+    "streams/writable-streams/write.any.js",
+    "local/transferable-readable-stream.window.js",
+    "local/transferable-reason.window.js",
+    "local/transferable-transform-stream.window.js",
+    "local/transferable-writable-stream.window.js"
   ]
 
   for path <- @files do

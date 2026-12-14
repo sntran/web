@@ -73,14 +73,15 @@ defmodule Web.Test.QuickJS.Bridge do
   #
   # ## Tasks
   #
-  # A port, a channel, and the window fire their events in their own
-  # processes, at the same time as JavaScript runs. In a browser, each event
-  # is a task of the event loop: it runs after the task that runs now. Thus
-  # the bridge holds the call of a listener for such an event, and gives
-  # it to JavaScript when the processes of the run are at rest, one event at
-  # a time. See `hold_task/4`. A timer of the runner does not fire while the
-  # bridge holds such a call: the events of the posts before the timer come
-  # first.
+  # A port and a channel fire their events in their own processes, at the
+  # same time as JavaScript runs. In a browser, each event is a task of the
+  # event loop: it runs after the task that runs now. Thus the bridge holds
+  # the call of a listener for such an event, and gives it to JavaScript
+  # when the processes of the run are at rest, one event at a time. See
+  # `hold_task/4`. A timer of the runner does not fire while the bridge
+  # holds such a call: the events of the posts before the timer come first.
+  # The window gives its events to the event loop of the run, as a socket
+  # does: see "The event loop of the run".
   #
   # ## Names
   #
@@ -603,17 +604,27 @@ defmodule Web.Test.QuickJS.Bridge do
     target = Web.EventTarget.new()
     Process.group_leader(target.pid, get(:group))
     origin = Web.URL.origin(Web.URL.parse(start.page))
-    put(:window, spawn_in_group(fn -> window_loop(target, origin) end))
+    bridge = self()
+    put(:window, spawn_in_group(fn -> window_loop(target, origin, bridge, :queue.new()) end))
     %{start | window: new_handle(target)}
   end
 
   # The steps of the task of the window post message steps, after the check
-  # of the target origin. The event is a task of JavaScript: see
-  # `task_event/1`. The record of a `JSData` is always correct, thus the
-  # window fires no event `messageerror`.
-  defp window_loop(target, origin) do
+  # of the target origin. The window queues the task on the event loop of
+  # the run (see "The event loop of the run"), and fires the event when the
+  # bridge runs the task. Thus a listener that the script adds after
+  # `postMessage()` gets the event. Message 1 of the protocol also has the
+  # number of the call (`seq` of `JSData`): the task comes in the sequence
+  # of the posts, with the events of the ports. The record of a `JSData` is
+  # always correct, thus the window fires no event `messageerror`.
+  defp window_loop(target, origin, bridge, queue) do
     receive do
-      {:message, record} ->
+      {:message, record, seq} ->
+        send(bridge, {:web_task, self(), seq})
+        window_loop(target, origin, bridge, :queue.in(record, queue))
+
+      {:web_run_task, ref} ->
+        {{:value, record}, queue} = :queue.out(queue)
         {data, ports} = StructuredData.deserialize_with_ports(record)
 
         event =
@@ -625,7 +636,8 @@ defmodule Web.Test.QuickJS.Bridge do
           )
 
         Dispatch.dispatch(target, event, target.pid, trusted: true)
-        window_loop(target, origin)
+        send(bridge, {:web_task_done, ref, 0})
+        window_loop(target, origin, bridge, queue)
     end
   end
 
@@ -806,6 +818,7 @@ defmodule Web.Test.QuickJS.Bridge do
       {:invoke, pid, ref, function, args} -> js_invoke(pid, ref, function, args)
       {:settled, id, outcome} -> put(:settles, Map.put(get(:settles), id, outcome))
       {:web_task, engine} -> hold_loop_tasks(engine, 1)
+      {:web_task, window, seq} -> hold_window_task(window, seq)
       {:web_task_done, ref, count} -> loop_task_done(ref, count)
       {:DOWN, ref, :process, _pid, _reason} -> loop_task_done(ref, 0)
       _other -> :ok
@@ -1722,7 +1735,8 @@ defmodule Web.Test.QuickJS.Bridge do
     target_origin = target_origin(target_origin, origin)
     window = Process.get(@window)
     record = StructuredData.serialize(message, transfer: transfer, port_holder: window)
-    if target_origin in ["*", origin], do: send(window, {:message, record})
+    seq = if is_struct(message, JSData), do: message.seq, else: :none
+    if target_origin in ["*", origin], do: send(window, {:message, record, seq})
     {:ok, :ok}
   end
 
@@ -1966,11 +1980,10 @@ defmodule Web.Test.QuickJS.Bridge do
     end
   end
 
-  # The flags of an event that a port, a channel, or the window fires: the
-  # identity of the event. In a run, only the window is a `Web.EventTarget`
-  # that gets a trusted event.
+  # The flags of an event that a port or a channel fires: the identity of
+  # the event. The window gives its events to the event loop of the run.
   defp task_event([%{is_trusted: true, target: %module{}, flags: flags} | _rest])
-       when module in [Web.MessagePort, Web.BroadcastChannel, Web.EventTarget],
+       when module in [Web.MessagePort, Web.BroadcastChannel],
        do: flags
 
   defp task_event(_args), do: nil
@@ -2055,6 +2068,14 @@ defmodule Web.Test.QuickJS.Bridge do
       put(:next_task, order + 1)
       put(:tasks, [%{engine: engine, key: {:none, :loop, order}} | get(:tasks)])
     end
+  end
+
+  # A task of the window: its key has the number of the call of
+  # `postMessage()`, as the key of an event of a port. See `window_loop/4`.
+  defp hold_window_task(window, seq) do
+    order = get(:next_task)
+    put(:next_task, order + 1)
+    put(:tasks, [%{engine: window, key: {seq, :loop, order}} | get(:tasks)])
   end
 
   defp loop_task?(task), do: Map.has_key?(task, :engine)

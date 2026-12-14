@@ -215,7 +215,8 @@ defmodule Web.Test.QuickJS.WPT do
       file_api_dom_causes() ++
       server_causes() ++
       performance_causes() ++
-      event_source_causes() ++ web_socket_causes() ++ messaging_causes() ++ base_causes()
+      event_source_causes() ++
+      web_socket_causes() ++ messaging_causes() ++ transfer_causes() ++ base_causes()
   end
 
   # The rules of the files of server-sent events (`EventSource`).
@@ -371,6 +372,34 @@ defmodule Web.Test.QuickJS.WPT do
       # in the HTML Standard. A server runtime has no user activation.
       {:path, "webmessaging/message-channels/user-activation.tentative.any.js",
        "scope: a server runtime has no user activation"}
+    ]
+  end
+
+  # The rules of the transfer of a stream: the copies of the tests of
+  # `streams/transferable/` in `test/wpt/quickjs/local/`.
+  defp transfer_causes do
+    readable = "local/transferable-readable-stream.window.js"
+    reason = "local/transferable-reason.window.js"
+
+    [
+      # The start of the original stream is complete, and the stream pulled,
+      # before `postMessage()` returns. In JavaScript the start is complete
+      # in a later microtask, after the read of the transfer: then one pull
+      # serves the two. The test expects one pull.
+      {:test, readable,
+       ~r/^cancel should (be propagated to the original|abort a pending read\(\))$/, @microtask},
+      # The cancel of the transferred stream comes to the original stream
+      # before the call returns, thus before the next statement closes the
+      # original stream or enqueues a chunk: that statement throws. In a
+      # browser, the cancel is a message of a port, thus a later task.
+      {:test, readable, ~r/^race between cancel\(\) and (close|enqueue)\(\) should be benign$/,
+       "runner: the library does the steps of a later task before the call returns"},
+      # A reason of `cancel()` goes to the library as a reference to the
+      # JavaScript value: the clone of a symbol, of a function, or of an
+      # error is the same value, with its own properties.
+      {:test, reason,
+       ~r/^(reason with a type of '(symbol|function)'|other attributes of a TypeError|a TypeError message should)/,
+       "runner: a JavaScript object or symbol is a reference in the library, thus its clone is the same value"}
     ]
   end
 

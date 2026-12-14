@@ -1698,7 +1698,9 @@
       defineMethod(target, opName, required, promiseSteps(first.idlType, function (...values) {
         const definition = select(overloads, values);
         const returnType = definition.idlType;
-        const self = isStatic ? null : { $h: handleOf(this, name, opName) };
+        // WebIDL: an operation with no `this`, such as `postMessage()` of
+        // the window with no object, acts on the global object.
+        const self = isStatic ? null : { $h: handleOf(this ?? globalThis, name, opName) };
         const args = convertArguments(name, opName, definition.arguments, values);
         // `p`: the result is a promise. A library function can give
         // `{:ok, value}` or `{:error, reason}` in place of a promise.

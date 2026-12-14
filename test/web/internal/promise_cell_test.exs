@@ -12,7 +12,7 @@ defmodule Web.Internal.PromiseCellTest do
 
     pid =
       spawn(fn ->
-        send(test, {:promise, PromiseCell.start(test)})
+        send(test, {:promise, PromiseCell.start(test, nil)})
         loop()
       end)
 

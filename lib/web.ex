@@ -30,6 +30,7 @@ defmodule Web do
 
   alias Web.Dispatcher.HTTP
   alias Web.Dispatcher.TCP
+  alias Web.Internal.Report
   alias Web.Internal.StructuredData
   alias Web.TypeError
 
@@ -46,7 +47,8 @@ defmodule Web do
           atob: 1,
           btoa: 1,
           structured_clone: 1,
-          structured_clone: 2
+          structured_clone: 2,
+          report_error: 1
         ]
 
       import Web.DSL, only: [new: 2]
@@ -68,6 +70,7 @@ defmodule Web do
       alias Web.CustomEvent
       alias Web.DecompressionStream
       alias Web.DOMException
+      alias Web.ErrorEvent
       alias Web.EventSource
       alias Web.EventTarget
       alias Web.File
@@ -82,6 +85,7 @@ defmodule Web do
       alias Web.PerformanceObserver
       alias Web.PerformanceObserverEntryList
       alias Web.Promise
+      alias Web.PromiseRejectionEvent
       alias Web.ReadableByteStreamController
       alias Web.ReadableStream
       alias Web.ReadableStreamAsyncIterator
@@ -274,6 +278,34 @@ defmodule Web do
   def structured_clone(value, options \\ []) do
     StructuredData.clone(value, options)
   end
+
+  @doc """
+  Reports `error` as an exception that no code caught, as `reportError(e)`
+  of the HTML Standard. `error` can be each term, as JavaScript can throw
+  each value. Returns `:ok`.
+
+  The steps "report an exception" make a `Web.ErrorEvent` with the type
+  `"error"`. Its `error` is `error`, and its `filename` and `lineno` are
+  the place of the call. The library uses the same steps for a listener of
+  an event that raises, throws, or exits.
+
+  A process is a global object, but not an `EventTarget`: the library has
+  no event `error` on the global object, and no `onerror` property. Thus
+  the report goes to `Logger`, at the level `:error`, with the metadata
+  `event` (the `Web.ErrorEvent`) and `crash_reason`: see `Web.ErrorEvent`.
+  A host that runs a script language on the library, and whose global
+  object is an `EventTarget`, gets the report instead: the host fires the
+  event `error` at its global object before the function returns, as the
+  Standard specifies.
+
+  ## Examples
+
+      iex> log = ExUnit.CaptureLog.capture_log(fn -> Web.report_error(%RuntimeError{message: "boom"}) end)
+      iex> log =~ "(RuntimeError) boom"
+      true
+  """
+  @spec report_error(term()) :: :ok
+  def report_error(error), do: Report.error(error)
 
   @doc """
   Opens a TCP or TLS socket, as `connect(address, options)` of the Sockets

@@ -475,12 +475,15 @@ defmodule Web.StreamRulesTest do
         stream = module.new("gzip")
         writer = WritableStream.get_writer(stream.writable)
         reader = ReadableStream.get_reader(stream.readable)
-        _read = ReadableStreamDefaultReader.read(reader)
+        read = ReadableStreamDefaultReader.read(reader)
 
         assert %TypeError{message: message} =
                  catch_exit(await(WritableStreamDefaultWriter.write(writer, [1, 2])))
 
         assert message =~ "chunk must be a binary, a Uint8Array, or an ArrayBuffer"
+
+        # The read that waits gets the error of the stream.
+        assert %TypeError{message: ^message} = catch_exit(await(read))
       end
     end
   end

@@ -112,7 +112,7 @@ defmodule Web.Internal.EventSource do
     # timing buffer gets the entry of each fetch. Only an HTTP(S) fetch has
     # an entry.
     global = if url.protocol in ["http:", "https:"], do: PerformanceTimeline.resources(true)
-    argument = {url, with_credentials, ready, holder, global, EventLoop.current()}
+    argument = {url, with_credentials, ready, holder, global, EventLoop.host()}
     pid = MessageTarget.start_server(__MODULE__, argument)
     handle(pid, url, with_credentials, ready)
   end

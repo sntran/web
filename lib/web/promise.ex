@@ -36,10 +36,31 @@ defmodule Web.Promise do
   stops.
 
   Keep the awaited value, not the promise, when you need the value later.
+
+  ## A rejection that no code handled
+
+  A promise is handled when a process awaits it, or when a chained
+  promise (`then/3`, `all/1`, a resolve with the promise, and so on) takes
+  its outcome. A rejected promise that is not handled keeps its outcome
+  until its owner stops, thus code can handle it until that time. When
+  the promise stops with a rejection that no code handled, the library
+  reports it, as the event `unhandledrejection` of the HTML Standard: see
+  `Web.PromiseRejectionEvent`. The report goes to `Logger` at the level
+  `:error`.
+
+  Thus a rejection that a long process does not handle has its report when
+  the process stops. No code can handle the promise after the report, thus
+  the library has no event `rejectionhandled`. A promise of `reject/1` is
+  data with no process: it has no report. A rejection that comes after the
+  stop of the owner, as the rejection of a promise of `detached/1`, has no
+  report: no code of the owner can handle it, and the stop is often the
+  cause of the rejection.
   """
 
   alias Web.AggregateError
   alias Web.AsyncContext.Snapshot
+  alias Web.Internal.EventLoop
+  alias Web.Internal.Report
   alias Web.TypeError
 
   defstruct [:pid, :state]
@@ -85,6 +106,8 @@ defmodule Web.Promise do
   #     `config :web, linger: ms`.
   #   * `:detached` - if `true`, the executor continues to its end when the
   #     owner stops. The default is `false`.
+  #   * `:handled` - if `true`, a rejection has no report, as a promise of
+  #     a specification that is "marked as handled". The default is `false`.
   @spec __new__(executor(), keyword()) :: t()
   def __new__(executor, opts) when is_function(executor, 2) and is_list(opts) do
     {promise, _token} = start_cell(executor, opts)
@@ -106,7 +129,8 @@ defmodule Web.Promise do
   def with_resolvers, do: __with_resolvers__([])
 
   @doc false
-  # `with_resolvers/0` with the option `:linger` of `__new__/2`.
+  # `with_resolvers/0` with the options `:linger` and `:handled` of
+  # `__new__/2`.
   @spec __with_resolvers__(keyword()) :: {t(), resolver(), resolver()}
   def __with_resolvers__(opts) when is_list(opts) do
     {%__MODULE__{pid: pid} = promise, token} = start_cell(nil, opts)
@@ -456,9 +480,11 @@ defmodule Web.Promise do
 
     case decide.(outcomes) do
       {:fulfilled, value} ->
+        mark_handled(promises)
         resolve(value)
 
       {:rejected, reason} ->
+        mark_handled(promises)
         reject(reason)
 
       :pending when promises == [] ->
@@ -475,6 +501,14 @@ defmodule Web.Promise do
           |> settle_with(resolve, reject)
         end)
     end
+  end
+
+  # The combinator knows its outcome at once, and does not wait for the
+  # promises with a process. The Standard handles each input: see
+  # "A rejection that no code handled".
+  defp mark_handled(promises) do
+    for %__MODULE__{pid: pid} when is_pid(pid) <- promises, do: send(pid, :web_promise_handled)
+    :ok
   end
 
   defp settled_or_pending(%__MODULE__{state: {status, _} = outcome})
@@ -535,6 +569,9 @@ defmodule Web.Promise do
     detached? = Keyword.get(opts, :detached, false)
     linger = Keyword.get_lazy(opts, :linger, &default_linger/0)
     snapshot = Snapshot.new()
+    # The global object of the promise gets the report of a rejection that
+    # no code handled: see `report_unhandled/1`.
+    host = EventLoop.host()
 
     # A cell has no supervisor: it monitors its owner, and it stops with its
     # rules. A supervisor is one process for all the cells, and each start
@@ -546,6 +583,8 @@ defmodule Web.Promise do
           owner: owner,
           detached?: detached?,
           linger: linger,
+          handled?: Keyword.get(opts, :handled, false),
+          host: host,
           executor: executor,
           snapshot: snapshot
         })
@@ -561,13 +600,17 @@ defmodule Web.Promise do
       token: init.token,
       linger: init.linger,
       detached?: init.detached?,
+      owner: owner,
       owner_ref: Process.monitor(owner),
       owner_down?: false,
       executor: nil,
       status: :pending,
       adopt_ref: nil,
       waiters: [],
-      expiry_started?: false
+      expiry_started?: false,
+      # A delivery of the outcome, or a waiter, handles the promise.
+      handled?: init.handled?,
+      host: init.host
     }
 
     cell =
@@ -617,6 +660,9 @@ defmodule Web.Promise do
         send(ref, {:web_promise, ref, public_status(cell.status)})
         cell_loop(cell)
 
+      :web_promise_handled ->
+        cell_loop(%{cell | handled?: true})
+
       {:web_promise, ref, outcome} when ref == cell.adopt_ref ->
         cell |> settle(outcome) |> cell_loop()
 
@@ -665,16 +711,23 @@ defmodule Web.Promise do
     Enum.each(cell.waiters, &deliver(&1, outcome))
     delivered? = cell.waiters != []
 
-    %{cell | status: outcome, adopt_ref: nil, waiters: []}
+    %{cell | status: outcome, adopt_ref: nil, waiters: [], handled?: handled?(cell, outcome)}
     |> maybe_start_expiry(delivered?)
   end
 
+  # A rejection after the stop of the owner has no report: the global
+  # object stopped, and the rejection often comes from that stop, as the
+  # rejection of the operations of a stream of the owner.
+  defp handled?(%{handled?: true}, _outcome), do: true
+  defp handled?(cell, {:rejected, _reason}), do: not Process.alive?(cell.owner)
+  defp handled?(_cell, _fulfilled), do: false
+
   defp handle_subscribe(%{status: {_, _} = outcome} = cell, ref) do
     deliver(ref, outcome)
-    maybe_start_expiry(cell, true)
+    maybe_start_expiry(%{cell | handled?: true}, true)
   end
 
-  defp handle_subscribe(cell, ref), do: %{cell | waiters: [ref | cell.waiters]}
+  defp handle_subscribe(cell, ref), do: %{cell | waiters: [ref | cell.waiters], handled?: true}
 
   defp handle_executor_exit(%{owner_down?: true} = cell, _reason) do
     stop_cell(%{cell | executor: nil})
@@ -696,10 +749,20 @@ defmodule Web.Promise do
 
   defp maybe_start_expiry(cell, _delivered?), do: cell
 
-  defp stop_cell(%{executor: executor}) do
+  defp stop_cell(%{executor: executor} = cell) do
     if is_pid(executor), do: Process.exit(executor, :kill)
+    report_unhandled(cell)
     exit(:normal)
   end
+
+  # The steps "notify about rejected promises" of the HTML Standard, at the
+  # stop of the promise: after the stop, no code can handle it. A handled
+  # promise has no other step, and a promise with no rejection also. See
+  # `tla/Promise.tla`.
+  defp report_unhandled(%{status: {:rejected, reason}, handled?: false, host: host}),
+    do: Report.rejection(%__MODULE__{pid: self()}, reason, host)
+
+  defp report_unhandled(_cell), do: :ok
 
   defp public_status({_, _} = outcome), do: outcome
   defp public_status(_pending_or_adopting), do: :pending

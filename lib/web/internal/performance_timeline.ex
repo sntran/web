@@ -112,12 +112,11 @@ defmodule Web.Internal.PerformanceTimeline do
 
   use GenServer, restart: :temporary
 
-  require Logger
-
   alias Web.AsyncContext.Snapshot
   alias Web.Internal.EventTarget.Dispatch
   alias Web.Internal.EventTarget.Runner
   alias Web.Internal.EventTarget.Store
+  alias Web.Internal.Report
   alias Web.Internal.ResourceTiming
   alias Web.Internal.ResourceTimingBuffer
   alias Web.PerformanceObserver
@@ -474,10 +473,8 @@ defmodule Web.Internal.PerformanceTimeline do
     apply(callback, Enum.take(arguments, arity))
   catch
     kind, reason ->
-      Logger.error(
-        "The callback of a PerformanceObserver failed.\n" <>
-          Exception.format(kind, reason, __STACKTRACE__)
-      )
+      context = "The callback of a PerformanceObserver failed."
+      Report.exception(kind, reason, __STACKTRACE__, context)
   end
 
   @doc false

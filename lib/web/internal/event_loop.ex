@@ -20,9 +20,9 @@ defmodule Web.Internal.EventLoop do
   #
   # A host, for example a runtime of JavaScript, can give a global object
   # an event loop: a process of the host that runs tasks. Each process
-  # that acts for the global object calls `enter/1` with the process of
+  # that acts for the global object calls `enter/2` with the process of
   # the event loop. The constructor of a socket or an event source reads
-  # it with `current/0`: one look-up in the process dictionary. The engine
+  # it with `host/0`: one look-up in the process dictionary. The engine
   # then acts for the same global object (an object that a listener makes
   # gets the same event loop), and gives each of its tasks to the event
   # loop. A `Web.WebSocketStream` has promises and streams, not events: it
@@ -60,8 +60,32 @@ defmodule Web.Internal.EventLoop do
   #     the event loop: the task ended with no event.
   #   * The event loop stops: the engine monitors the event loop. No task
   #     can run, thus the engine acts as for the stop of the holder.
+  #
+  # ## A task with no engine
+  #
+  # The report of a rejection that no code handled is a task of the global
+  # object, with no engine that keeps it. Message 1 of such a task is
+  # `{:web_task, {module, function, args}}`: the task itself, from a
+  # process (see `task/2`). The
+  # event loop runs it as the task of an engine: `run/1` starts a new
+  # process, the engine of this one task, and sends it message 2. The
+  # process applies the function, sends message 3 with the count 0, and
+  # stops. Thus the event loop needs no other message, and the task process
+  # starts only when the task runs. In `tla/EventLoop.tla`, this process is
+  # an engine with one task in its queue.
+  #
+  # ## The host
+  #
+  # The global object of a host can be an `EventTarget`: the host then
+  # gives, with its event loop, a function that fires an event at its
+  # global object (`fire`). The steps "report an exception" and "notify
+  # about rejected promises" use it: see `Web.Internal.Report`. A global
+  # object with no `fire` gets the reports in `Logger`, as with no host.
 
-  # The event loop of the global object for which the process acts.
+  alias Web.Internal.Report
+
+  # The host of the global object for which the process acts: the event
+  # loop, and the function `fire` or `nil`.
   @key {__MODULE__, :loop}
 
   defstruct [:pid, :monitor, :running, tasks: :queue.new(), count: 0]
@@ -83,20 +107,49 @@ defmodule Web.Internal.EventLoop do
   # The global object
   # ---------------------------------------------------------------------------
 
+  @typedoc """
+  The steps of the host to fire an event at its global object, in the
+  calling process. The function returns `false` when a listener canceled
+  the event.
+  """
+  @type fire :: (Web.Event.event() -> boolean())
+
+  @typedoc "The host of a global object: its event loop, and its `fire` or `nil`."
+  @type host :: {pid(), fire() | nil}
+
+  @typedoc "A task with no engine: see \"A task with no engine\"."
+  @type task :: {module(), atom(), list()}
+
   @doc """
   The calling process acts from now on for a global object whose event
-  loop is `loop`. The host calls this in each process that acts for the
-  global object.
+  loop is `loop`, and whose events fire with `fire` (see `t:fire/0`). The
+  host calls this in each process that acts for the global object.
   """
-  @spec enter(pid()) :: :ok
-  def enter(loop) when is_pid(loop) do
-    _previous = Process.put(@key, loop)
+  @spec enter(pid() | host(), fire() | nil) :: :ok
+  def enter(loop, fire \\ nil)
+
+  def enter({loop, fire}, nil), do: enter(loop, fire)
+
+  def enter(loop, fire) when is_pid(loop) and (is_nil(fire) or is_function(fire, 1)) do
+    _previous = Process.put(@key, {loop, fire})
     :ok
   end
 
   @doc "The event loop of the global object of the calling process, or `nil`."
   @spec current() :: pid() | nil
-  def current, do: Process.get(@key)
+  def current do
+    case Process.get(@key) do
+      {loop, _fire} -> loop
+      nil -> nil
+    end
+  end
+
+  @doc """
+  The host of the global object of the calling process, or `nil`. A new
+  process that acts for the same global object enters it: see `start/1`.
+  """
+  @spec host() :: host() | nil
+  def host, do: Process.get(@key)
 
   # ---------------------------------------------------------------------------
   # The engine
@@ -105,12 +158,13 @@ defmodule Web.Internal.EventLoop do
   @doc """
   The event loop of a new engine, in the engine: `nil` with no event loop.
   The engine monitors the event loop, and acts for the same global object.
+  `host` comes from `host/0` in the process of the constructor.
   """
-  @spec start(pid() | nil) :: t() | nil
+  @spec start(host() | nil) :: t() | nil
   def start(nil), do: nil
 
-  def start(loop) do
-    :ok = enter(loop)
+  def start({loop, _fire} = host) do
+    :ok = enter(host)
     %__MODULE__{pid: loop, monitor: Process.monitor(loop)}
   end
 
@@ -169,11 +223,51 @@ defmodule Web.Internal.EventLoop do
   message 3, which is also a monitor of the engine: the message `:DOWN`
   with this reference tells that the engine stopped, and its task ended
   with no event.
+
+  `engine` is the term of message 1: the pid of an engine, or a task with
+  no engine. Such a task runs in a new process: see "A task with no
+  engine".
   """
-  @spec run(pid()) :: reference()
+  @spec run(pid() | task()) :: reference()
+  def run({module, function, args}) when is_atom(module) and is_atom(function) do
+    loop = self()
+
+    engine =
+      spawn(fn ->
+        receive do
+          {:web_run_task, ref} ->
+            run_task(module, function, args)
+            send(loop, {:web_task_done, ref, 0})
+        end
+      end)
+
+    run(engine)
+  end
+
   def run(engine) do
     ref = Process.monitor(engine)
     send(engine, {:web_run_task, ref})
     ref
+  end
+
+  # The function of a task catches the exceptions of the code of a user. A
+  # different exception is a fault of the library: it is reported, and the
+  # task ends.
+  defp run_task(module, function, args) do
+    apply(module, function, args)
+  catch
+    kind, reason ->
+      context = "A task of the event loop failed."
+      Report.exception(kind, reason, __STACKTRACE__, context)
+  end
+
+  @doc """
+  Queues a task with no engine on the event loop `loop` now: message 1.
+  """
+  @spec task(pid(), task()) :: :ok
+  def task(loop, {module, function, args} = task)
+      when is_pid(loop) and is_atom(module) and is_atom(function) and is_list(args) do
+    send(loop, {:web_task, task})
+    :ok
   end
 end

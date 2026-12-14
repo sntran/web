@@ -43,6 +43,7 @@ defmodule Web.Dispatcher.RequestProcess do
 
   alias Web.AsyncContext.Snapshot
   alias Web.Internal.ContentDecoder
+  alias Web.Internal.EventLoop
   alias Web.Internal.LazyStream
   alias Web.Internal.PromiseCell
   alias Web.ReadableStream
@@ -94,7 +95,7 @@ defmodule Web.Dispatcher.RequestProcess do
       when is_atom(network) and is_function(rejection, 1) and is_function(run, 2) do
     owner = Web.Promise.owner()
     snapshot = Snapshot.new()
-    context = %{rejection: rejection, owner: owner, network: network}
+    context = %{rejection: rejection, owner: owner, network: network, host: EventLoop.host()}
 
     pid =
       :erlang.spawn_opt(
@@ -108,7 +109,7 @@ defmodule Web.Dispatcher.RequestProcess do
   defp run_process(request, context, run) do
     # The process is the promise of `fetch`: a pending promise stops when its
     # owner stops, and a settled one keeps its outcome for the linger time.
-    PromiseCell.start(context.owner)
+    PromiseCell.start(context.owner, context.host)
     Web.Promise.put_owner(context.owner)
 
     # The signal of the request has no process: the request subscribes to

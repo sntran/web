@@ -45,6 +45,30 @@ defmodule Web.TLA.ModelCheckTest do
     test "an outcome that is released before a client gets it is found" do
       assert_violates(SpecModel.check("Promise", bug("expire_before_delivery")), "KeptForOwner")
     end
+
+    test "a report at the rejection, before code can handle the promise, is found" do
+      assert_violates(SpecModel.check("Promise", bug("report_at_reject")), "NoFalseReport")
+    end
+
+    test "a rejection with no report is found" do
+      assert_violates(SpecModel.check("Promise", bug("no_report")), "ReportsUnhandled")
+    end
+
+    test "a report of a handled promise is found" do
+      assert_violates(SpecModel.check("Promise", bug("report_handled")), "NoFalseReport")
+    end
+
+    test "an await of a settled promise that does not handle it is found" do
+      assert_violates(SpecModel.check("Promise", bug("await_not_handled")), "NoFalseReport")
+    end
+
+    test "a combinator that does not mark the promise as handled is found" do
+      assert_violates(SpecModel.check("Promise", bug("no_mark")), "NoFalseReport")
+    end
+
+    test "a report of a rejection after the stop of the owner is found" do
+      assert_violates(SpecModel.check("Promise", bug("report_late")), "NoFalseReport")
+    end
   end
 
   describe "ByteTee" do

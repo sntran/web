@@ -9,6 +9,7 @@ defmodule Web.PerformanceObserverTest do
   alias Web.Performance
   alias Web.PerformanceObserver
   alias Web.PerformanceObserverEntryList
+  alias Web.Test.ReportForwarder
   alias Web.TypeError
 
   doctest Web.PerformanceObserver
@@ -248,6 +249,8 @@ defmodule Web.PerformanceObserverTest do
 
     test "a callback that throws goes to the log, and the observer continues" do
       test = self()
+      id = ReportForwarder.attach(self())
+      on_exit(fn -> ReportForwarder.detach(id) end)
 
       observer =
         PerformanceObserver.new(fn list ->
@@ -267,6 +270,9 @@ defmodule Web.PerformanceObserverTest do
 
       assert log =~ "The callback of a PerformanceObserver failed."
       assert log =~ "the callback failed"
+
+      # The failure is reported as an exception: see `Web.report_error/1`.
+      assert_received {:report, %Web.ErrorEvent{error: %{message: "the callback failed"}}, _meta}
 
       Performance.mark("good")
       assert_receive {:names, ["good"]}, 5_000

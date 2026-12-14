@@ -182,7 +182,7 @@ defmodule Web.Internal.WebSocket do
   def start(mode, url, protocols, holder, promises \\ nil) do
     limit = max_message_size!()
     cells = cells()
-    loop = if mode == :socket, do: EventLoop.current()
+    loop = if mode == :socket, do: EventLoop.host()
     argument = {mode, url, protocols, cells, holder, promises, limit, loop}
     pid = MessageTarget.start_server(__MODULE__, argument)
     {pid, cells}

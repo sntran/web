@@ -147,8 +147,13 @@ defmodule Web.WebSocketStream do
   end
 
   defp start(url, protocols, signal) do
-    {opened, resolve_opened, reject_opened} = Promise.__with_resolvers__(linger: :infinity)
-    {closed, resolve_closed, reject_closed} = Promise.__with_resolvers__(linger: :infinity)
+    # The constructor marks the opened promise and the closed promise as
+    # handled: their rejection has no report.
+    {opened, resolve_opened, reject_opened} =
+      Promise.__with_resolvers__(linger: :infinity, handled: true)
+
+    {closed, resolve_closed, reject_closed} =
+      Promise.__with_resolvers__(linger: :infinity, handled: true)
 
     promises = %{
       resolve_opened: resolve_opened,

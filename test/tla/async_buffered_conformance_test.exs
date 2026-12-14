@@ -16,6 +16,7 @@ defmodule Web.TLA.AsyncBufferedConformanceTest do
 
   alias Web.AsyncIterator
   alias Web.Promise
+  alias Web.Test.ReportForwarder
   alias Web.Test.ScriptedIterator, as: Script
   alias Web.Test.SpecModel
 
@@ -148,6 +149,8 @@ defmodule Web.TLA.AsyncBufferedConformanceTest do
         "CallReturn" -> AsyncIterator.return(system.helper)
       end
 
+    # The test reads the outcome with `Promise.peek/1` only.
+    promise = ReportForwarder.mark_handled(promise)
     {SpecModel.step!(model, action, [call]), put_in(system.promises[call], promise)}
   end
 

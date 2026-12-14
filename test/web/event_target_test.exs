@@ -10,6 +10,7 @@ defmodule Web.EventTargetTest do
   alias Web.Internal.EventTarget.Dispatch
   alias Web.Internal.EventTarget.Runner
   alias Web.Internal.EventTarget.Store
+  alias Web.Test.ReportForwarder
   alias Web.Test.Signals
 
   defmodule Target do
@@ -68,6 +69,8 @@ defmodule Web.EventTargetTest do
     test "a task that makes no event, or that fails, has no event" do
       test = self()
       system = start_runner()
+      id = ReportForwarder.attach(self())
+      on_exit(fn -> ReportForwarder.detach(id) end)
       add(system, "made", fn event -> send(test, event) end)
 
       :ok =
@@ -88,6 +91,10 @@ defmodule Web.EventTargetTest do
 
           assert_receive {:event_done, :failed}
         end)
+
+      # The failure is reported as an exception: see `Web.report_error/1`.
+      assert_received {:report, %Web.ErrorEvent{error: %{message: "the event cannot be made"}},
+                       _meta}
 
       assert log =~ "The task of an event failed."
       assert log =~ "the event cannot be made"

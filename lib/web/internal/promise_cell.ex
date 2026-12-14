@@ -8,26 +8,39 @@ defmodule Web.Internal.PromiseCell do
   # process between them.
   #
   # The functions speak the protocol of the cell of `Web.Promise`: an await
-  # sends `{:subscribe, ref}`, and an inspect sends `{:peek, ref}`. They keep
+  # sends `{:subscribe, ref}`, an inspect sends `{:peek, ref}`, and a
+  # combinator that does not wait sends `:web_promise_handled`. They keep
   # the state in the process dictionary of the process, thus each receive of
   # the process can give its messages to `handle/1`.
   #
   # The rules are the rules of `Web.Promise`: a pending promise stops when
   # its owner stops, and a settled promise keeps its outcome for the linger
   # time after its first delivery. The process can continue after that time
-  # for its other work.
+  # for its other work. A rejection that no code handled is reported when
+  # the owner stops: see `Web.Internal.Report.rejection/3`.
+
+  alias Web.Internal.Report
 
   @key {__MODULE__, :cell}
 
-  @doc "Starts the promise of the calling process. Returns its struct."
-  @spec start(pid()) :: Web.Promise.t()
-  def start(owner) do
+  @doc """
+  Starts the promise of the calling process. Returns its struct. `host` is
+  the host of the global object of the owner (see
+  `Web.Internal.EventLoop.host/0`): it gets the report of a rejection that
+  no code handled.
+  """
+  @spec start(pid(), Web.Internal.EventLoop.host() | nil) :: Web.Promise.t()
+  def start(owner, host) do
     Process.put(@key, %{
+      owner: owner,
       owner_monitor: Process.monitor(owner),
       token: make_ref(),
       status: :pending,
       waiters: [],
       expiry_started?: false,
+      # A delivery of the outcome, or a waiter, handles the promise.
+      handled?: false,
+      host: host,
       # The linger time ended, or the owner stopped, while the process did
       # its other work: see `linger/0`.
       done?: false
@@ -49,7 +62,8 @@ defmodule Web.Internal.PromiseCell do
     case Process.get(@key) do
       %{status: :pending, waiters: waiters} = cell ->
         for ref <- waiters, do: deliver(ref, outcome)
-        Process.put(@key, start_expiry(%{cell | status: outcome, waiters: []}, waiters != []))
+        cell = %{cell | status: outcome, waiters: [], handled?: handled?(cell, outcome)}
+        Process.put(@key, start_expiry(cell, waiters != []))
         :ok
 
       _settled ->
@@ -75,8 +89,13 @@ defmodule Web.Internal.PromiseCell do
         deliver(ref, public_status(cell.status))
         :handled
 
+      :web_promise_handled ->
+        Process.put(@key, %{cell | handled?: true})
+        :handled
+
       {:DOWN, monitor, :process, _owner, reason} when monitor == cell.owner_monitor ->
         Process.put(@key, %{cell | owner_monitor: nil, done?: true})
+        report_unhandled(cell)
         {:owner_down, reason}
 
       {:expire, token} when token == cell.token ->
@@ -121,13 +140,25 @@ defmodule Web.Internal.PromiseCell do
   end
 
   defp subscribe(%{status: :pending} = cell, ref) do
-    Process.put(@key, %{cell | waiters: [ref | cell.waiters]})
+    Process.put(@key, %{cell | waiters: [ref | cell.waiters], handled?: true})
   end
 
   defp subscribe(cell, ref) do
     deliver(ref, cell.status)
-    Process.put(@key, start_expiry(cell, true))
+    Process.put(@key, start_expiry(%{cell | handled?: true}, true))
   end
+
+  # A rejection after the stop of the owner has no report, as in
+  # `Web.Promise`.
+  defp handled?(%{handled?: true}, _outcome), do: true
+  defp handled?(cell, {:rejected, _reason}), do: not Process.alive?(cell.owner)
+  defp handled?(_cell, _fulfilled), do: false
+
+  # After the end of the owner, no code can handle the promise.
+  defp report_unhandled(%{status: {:rejected, reason}, handled?: false, host: host}),
+    do: Report.rejection(promise(self()), reason, host)
+
+  defp report_unhandled(_cell), do: :ok
 
   defp deliver(ref, outcome), do: send(ref, {:web_promise, ref, outcome})
 

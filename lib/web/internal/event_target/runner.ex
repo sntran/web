@@ -20,10 +20,9 @@ defmodule Web.Internal.EventTarget.Runner do
 
   use GenServer
 
-  require Logger
-
   alias Web.AsyncContext.Snapshot
   alias Web.Internal.EventTarget.Dispatch
+  alias Web.Internal.Report
 
   @typedoc """
   A task makes its event in this process, immediately before the dispatch.
@@ -86,10 +85,7 @@ defmodule Web.Internal.EventTarget.Runner do
       nil -> false
     end
   catch
-    kind, reason ->
-      Logger.error(
-        "The task of an event failed.\n" <> Exception.format(kind, reason, __STACKTRACE__)
-      )
+    kind, reason -> Report.exception(kind, reason, __STACKTRACE__, "The task of an event failed.")
   end
 
   defp reply(%{reply_to: {pid, tag}}, result), do: send(pid, {result, tag})

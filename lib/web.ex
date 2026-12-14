@@ -30,7 +30,9 @@ defmodule Web do
 
   alias Web.Dispatcher.HTTP
   alias Web.Dispatcher.TCP
+  alias Web.Internal.Report
   alias Web.Internal.StructuredData
+  alias Web.Internal.Timer
   alias Web.TypeError
 
   defmacro __using__(_opts) do
@@ -46,7 +48,16 @@ defmodule Web do
           atob: 1,
           btoa: 1,
           structured_clone: 1,
-          structured_clone: 2
+          structured_clone: 2,
+          report_error: 1,
+          set_timeout: 1,
+          set_timeout: 2,
+          set_timeout: 3,
+          set_interval: 1,
+          set_interval: 2,
+          set_interval: 3,
+          clear_timeout: 1,
+          clear_interval: 1
         ]
 
       import Web.DSL, only: [new: 2]
@@ -68,6 +79,7 @@ defmodule Web do
       alias Web.CustomEvent
       alias Web.DecompressionStream
       alias Web.DOMException
+      alias Web.ErrorEvent
       alias Web.EventSource
       alias Web.EventTarget
       alias Web.File
@@ -82,6 +94,7 @@ defmodule Web do
       alias Web.PerformanceObserver
       alias Web.PerformanceObserverEntryList
       alias Web.Promise
+      alias Web.PromiseRejectionEvent
       alias Web.ReadableByteStreamController
       alias Web.ReadableStream
       alias Web.ReadableStreamAsyncIterator
@@ -274,6 +287,134 @@ defmodule Web do
   def structured_clone(value, options \\ []) do
     StructuredData.clone(value, options)
   end
+
+  @doc """
+  Reports `error` as an exception that no code caught, as `reportError(e)`
+  of the HTML Standard. `error` can be each term, as JavaScript can throw
+  each value. Returns `:ok`.
+
+  The steps "report an exception" make a `Web.ErrorEvent` with the type
+  `"error"`. Its `error` is `error`, and its `filename` and `lineno` are
+  the place of the call. The library uses the same steps for a listener of
+  an event that raises, throws, or exits, and for a callback of a timer
+  that fails.
+
+  A process is a global object, but not an `EventTarget`: the library has
+  no event `error` on the global object, and no `onerror` property. Thus
+  the report goes to `Logger`, at the level `:error`, with the metadata
+  `event` (the `Web.ErrorEvent`) and `crash_reason`: see `Web.ErrorEvent`.
+  A host that runs a script language on the library, and whose global
+  object is an `EventTarget`, gets the report instead: the host fires the
+  event `error` at its global object before the function returns, as the
+  Standard specifies.
+
+  ## Examples
+
+      iex> log = ExUnit.CaptureLog.capture_log(fn -> Web.report_error(%RuntimeError{message: "boom"}) end)
+      iex> log =~ "(RuntimeError) boom"
+      true
+  """
+  @spec report_error(term()) :: :ok
+  def report_error(error), do: Report.error(error)
+
+  @typedoc """
+  The handle of a timer of `set_timeout/3` or `set_interval/3`.
+
+  The HTML Standard gives a positive integer. The handle of the library is
+  an opaque term with the reference of the Erlang timer: the library keeps
+  no table of the timers. `clear_timeout/1` and `clear_interval/1` accept
+  the handle of each of the two functions.
+  """
+  @opaque timer :: Timer.handle()
+
+  @doc """
+  Runs `callback` with `arguments` after `timeout` milliseconds, as
+  `setTimeout(handler, timeout, ...arguments)` of the HTML Standard.
+  Returns the handle of the timer, for `clear_timeout/1`.
+
+  `callback` is a function of the arity `length(arguments)`. The library
+  does not run a string of code: it raises `Web.TypeError` for each other
+  value. `timeout` becomes a `long` as Web IDL specifies (the integer
+  part, modulo 2^32, as a signed number), and a timeout below 0 is 0.
+
+  The timer is a thin wrapper of an Erlang timer:
+
+    * The callback runs in a new short process at the time of the timer.
+      It has the `Web.AsyncContext` values of the call, and acts for the
+      global object of the caller: for example, its promises and its
+      streams have the owner of the promises of the caller, and a timer
+      that it sets is a timer of the caller.
+    * When the caller stops, its timers do not run their callbacks.
+    * An exception of the callback is reported with the steps of
+      `report_error/1`, with no crash report of the process.
+    * The callbacks of two timers can run at the same time, in different
+      processes. A host that runs a script language on the library runs
+      each callback as a task of its event loop instead, one at a time,
+      in the sequence of the HTML Standard.
+    * The Standard sets a short timeout of a timer in a deep chain of
+      timers to 4 ms. The library does not: the Standard also lets a timer
+      wait longer than its timeout, thus no program can depend on it.
+
+  ## Examples
+
+      iex> test = self()
+      iex> _timer = Web.set_timeout(fn message -> send(test, message) end, 10, [:done])
+      iex> receive do
+      ...>   message -> message
+      ...> end
+      :done
+  """
+  @spec set_timeout(function(), number(), list()) :: timer()
+  def set_timeout(callback, timeout \\ 0, arguments \\ []),
+    do: Timer.start(callback, timeout, arguments, false)
+
+  @doc """
+  Runs `callback` with `arguments` each `timeout` milliseconds, until a
+  clear, as `setInterval(handler, timeout, ...arguments)` of the HTML
+  Standard. Returns the handle of the timer, for `clear_interval/1`.
+
+  The rules of `set_timeout/3` apply. The next timeout starts at the end of
+  the callback: two callbacks of one interval never run at the same time.
+
+  ## Examples
+
+      iex> test = self()
+      iex> timer = Web.set_interval(fn -> send(test, :tick) end, 5)
+      iex> receive do
+      ...>   :tick -> Web.clear_interval(timer)
+      ...> end
+      :ok
+  """
+  @spec set_interval(function(), number(), list()) :: timer()
+  def set_interval(callback, timeout \\ 0, arguments \\ []),
+    do: Timer.start(callback, timeout, arguments, true)
+
+  @doc """
+  Stops the timer of `handle`, as `clearTimeout(id)` of the HTML Standard:
+  its callback does not run, also when its time came and its callback
+  waits for its turn. Returns `:ok`.
+
+  The handle of a timer of `set_interval/3` is also correct. A handle of a
+  timer that is not active, and `nil`, change nothing. A callback that
+  runs now runs to its end.
+
+  ## Examples
+
+      iex> timer = Web.set_timeout(fn -> raise "not called" end, 60_000)
+      iex> Web.clear_timeout(timer)
+      :ok
+      iex> Web.clear_timeout(nil)
+      :ok
+  """
+  @spec clear_timeout(timer() | nil) :: :ok
+  def clear_timeout(handle), do: Timer.clear(handle)
+
+  @doc """
+  Stops the timer of `handle`, as `clearInterval(id)` of the HTML
+  Standard. This is `clear_timeout/1`.
+  """
+  @spec clear_interval(timer() | nil) :: :ok
+  def clear_interval(handle), do: Timer.clear(handle)
 
   @doc """
   Opens a TCP or TLS socket, as `connect(address, options)` of the Sockets

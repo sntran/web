@@ -33,6 +33,7 @@ defmodule Web.Internal.AsyncIteratorConsumer do
   alias Web.Internal.AsyncIteration
   alias Web.Internal.AsyncPermit
   alias Web.Internal.AsyncStep
+  alias Web.Internal.EventLoop
   alias Web.Internal.PromiseCell
   alias Web.Promise
 
@@ -47,12 +48,13 @@ defmodule Web.Internal.AsyncIteratorConsumer do
   def start(source, kind, permit) do
     owner = Promise.owner()
     snapshot = Snapshot.new()
-    pid = spawn(fn -> init(source, kind, permit, owner, snapshot) end)
+    host = EventLoop.host()
+    pid = spawn(fn -> init(source, kind, permit, {owner, host}, snapshot) end)
     PromiseCell.promise(pid)
   end
 
-  defp init(source, kind, permit, owner, snapshot) do
-    _promise = PromiseCell.start(owner)
+  defp init(source, kind, permit, {owner, host}, snapshot) do
+    _promise = PromiseCell.start(owner, host)
     Process.flag(:trap_exit, true)
     Promise.put_owner(owner)
     Snapshot.restore(snapshot)

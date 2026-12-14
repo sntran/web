@@ -3926,8 +3926,11 @@ defmodule Web.Stream do
         {Web.Promise.reject(data.error_reason), data}
 
       readable_side_open?(state, data) ->
+        # ReadableStreamError marks the promise as handled.
         {promise, resolve, reject} =
-          Web.Promise.with_owner(data.reader_pid, fn -> Web.Promise.with_resolvers() end)
+          Web.Promise.with_owner(data.reader_pid, fn ->
+            Web.Promise.__with_resolvers__(handled: true)
+          end)
 
         entry = {:pending, promise, resolve, reject}
         {promise, %{data | closed_promises: Map.put(data.closed_promises, lock, entry)}}
@@ -4050,7 +4053,12 @@ defmodule Web.Stream do
 
   defp new_writer_entry(status, data) do
     owner = data.writer_pid || self()
-    {promise, resolve, reject} = Web.Promise.with_owner(owner, &Web.Promise.with_resolvers/0)
+
+    # WritableStreamRejectCloseAndClosedPromiseIfNeeded marks the promise as
+    # handled.
+    {promise, resolve, reject} =
+      Web.Promise.with_owner(owner, fn -> Web.Promise.__with_resolvers__(handled: true) end)
+
     settle_writer_entry({:pending, promise, resolve, reject, owner}, status)
   end
 

@@ -381,25 +381,44 @@ defmodule Web.Socket.TLS do
   #   * the wildcard character `*` is permitted only as the complete
   #     first label, and one time. Each other entry with `*` is not valid;
   #   * a wildcard matches one label, which is not empty.
+  #
+  # Two more rules for a wildcard, as the function of Erlang/OTP for HTTPS
+  # has them from Erlang/OTP 29.2 (`public_key` 1.21.10, OTP-20575), and as
+  # the CA/Browser Forum and browsers refuse `*.com`:
+  #
+  #   * two or more labels come after the wildcard, and none is empty:
+  #     `*.com` and `*.example.com.` match no name;
+  #   * the label that the wildcard matches has only letters, digits, `-`,
+  #     and `_`.
+  #
+  # Thus the library accepts no name that this function refuses, on each
+  # version of Erlang/OTP.
   @spec name_match?(charlist(), charlist()) :: boolean()
   def name_match?(reference, presented) do
     reference = lower(reference)
 
     case lower(presented) do
-      [?*, ?., _char | _rest] = [_star, _dot | parent] ->
-        ?* not in parent and one_label?(reference, parent)
+      [?*, ?. | parent] ->
+        wildcard_parent?(parent) and one_label?(reference, parent)
 
       presented ->
         ?* not in presented and reference == presented
     end
   end
 
+  defp wildcard_parent?(parent) do
+    labels = :string.split(parent, ~c".", :all)
+    match?([_first, _second | _rest], labels) and [] not in labels and ?* not in parent
+  end
+
   defp one_label?(reference, parent) do
     case Enum.split_while(reference, &(&1 != ?.)) do
-      {[_char | _rest], [?. | ^parent]} -> true
+      {[_char | _rest] = label, [?. | ^parent]} -> Enum.all?(label, &label_char?/1)
       _other -> false
     end
   end
+
+  defp label_char?(char), do: char in ?a..?z or char in ?0..?9 or char in [?-, ?_]
 
   defp lower(name), do: Enum.map(name, &if(&1 in ?A..?Z, do: &1 + 32, else: &1))
 end

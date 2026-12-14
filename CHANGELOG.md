@@ -2217,7 +2217,11 @@ All notable changes to this project are documented in this file.
 - The check of the host name of a certificate follows RFC 9525 for
   `Web.connect/2` and `fetch`. The wildcard character is permitted only as
   the complete first label, for one label: `*.example.com` is for
-  `a.example.com`. Before, `Web.connect/2` accepted a partial wildcard,
+  `a.example.com`. As Erlang/OTP 29.2 and the CA/Browser Forum, two or
+  more labels come after the wildcard, and the label of the wildcard has
+  only letters, digits, `-`, and `_`: `*.com` is for no name. Thus the
+  check gives the same answer on each version of Erlang/OTP. Before,
+  `Web.connect/2` accepted a partial wildcard,
   such as `f*.example.com` for `foo.example.com`. A host that is an IP
   address matches only an entry `iPAddress` with the same bytes. Before,
   `fetch` compared the text of the host, thus it also accepted a text

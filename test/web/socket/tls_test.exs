@@ -510,48 +510,58 @@ defmodule Web.Socket.TLSTest do
   end
 
   # The comparison of a host name with an entry `dNSName` of a
-  # certificate. The last column is the answer of the function of
-  # Erlang/OTP for HTTPS: the library used it for `Web.connect/2`.
+  # certificate, and the answer of the library.
   @names [
-    {"example.com", "example.com", true, true},
-    {"EXAMPLE.com", "example.COM", true, true},
-    {"a.example.com", "*.example.com", true, true},
-    {"A.EXAMPLE.com", "*.example.COM", true, true},
-    {"example.com", "*.com", true, true},
+    {"example.com", "example.com", true},
+    {"EXAMPLE.com", "example.COM", true},
+    {"a.example.com", "*.example.com", true},
+    {"A.EXAMPLE.com", "*.example.COM", true},
     # A wildcard is for one label.
-    {"a.b.example.com", "*.example.com", false, false},
-    {"example.com", "*.example.com", false, false},
+    {"a.b.example.com", "*.example.com", false},
+    {"example.com", "*.example.com", false},
+    # Two or more labels come after a wildcard, and none is empty.
+    {"example.com", "*.com", false},
+    {"a.example.com.", "*.example.com.", false},
+    {"a..com", "*..com", false},
+    # The label of a wildcard has only letters, digits, `-`, and `_`.
+    {"a-b_1.example.com", "*.example.com", true},
+    {"xn--bcher-kva.example.com", "*.example.com", true},
+    {"a!b.example.com", "*.example.com", false},
     # The wildcard is the complete first label.
-    {"foo.example.com", "f*.example.com", false, true},
-    {"foo.example.com", "*oo.example.com", false, true},
-    {"foo.example.com", "f*o.example.com", false, true},
-    {"f", "f*", false, true},
-    {"localhost", "*", false, true},
-    {"a.b.example.com", "a.*.example.com", false, false},
-    {"a.b.example.com", "*.*.example.com", false, false},
+    {"foo.example.com", "f*.example.com", false},
+    {"foo.example.com", "*oo.example.com", false},
+    {"foo.example.com", "f*o.example.com", false},
+    {"f", "f*", false},
+    {"localhost", "*", false},
+    {"a.b.example.com", "a.*.example.com", false},
+    {"a.b.example.com", "*.*.example.com", false},
     # A wildcard is not for an empty label.
-    {".example.com", "*.example.com", false, true},
+    {".example.com", "*.example.com", false},
     # Each other name must be equal.
-    {"example.com", "example.org", false, false},
-    {"example.com.", "example.com", false, false},
-    {"xexample.com", "example.com", false, false}
+    {"example.com", "example.org", false},
+    {"example.com.", "example.com", false},
+    {"xexample.com", "example.com", false}
   ]
 
   describe "match_fun/2" do
     test "compares a DNS name with an entry dNSName (RFC 9525, section 6.3)" do
       https = :public_key.pkix_verify_hostname_match_fun(:https)
 
-      for {reference, presented, expected, otp} <- @names do
+      for {reference, presented, expected} <- @names do
         reference = {:dns_id, String.to_charlist(reference)}
         presented = {:dNSName, String.to_charlist(presented)}
 
         assert {reference, presented, TLS.match_fun(reference, presented)} ==
                  {reference, presented, expected}
 
-        # The function of Erlang/OTP gives `:default` for a name with no
+        # The function of Erlang/OTP for HTTPS accepts more names: a
+        # partial wildcard such as `f*.example.com`, and before Erlang/OTP
+        # 29.2 also `*.com`. It gives `:default` for a name with no
         # wildcard: the names must be equal.
-        assert {reference, presented, https.(reference, presented) in [true, :default]} ==
-                 {reference, presented, otp or expected}
+        if expected do
+          assert {reference, presented, https.(reference, presented) in [true, :default]} ==
+                   {reference, presented, true}
+        end
       end
     end
 
@@ -609,7 +619,7 @@ defmodule Web.Socket.TLSTest do
   end
 
   describe "name_match?/2" do
-    defp label, do: string([?a, ?b, ?A, ?B, ?1, ?-], min_length: 1, max_length: 3)
+    defp label, do: string([?a, ?b, ?A, ?B, ?1, ?-, ?_, ?!], min_length: 1, max_length: 3)
     defp name, do: map(list_of(label(), min_length: 1, max_length: 4), &Enum.join(&1, "."))
 
     # A name that is not a host name: it can have the wildcard character,
@@ -656,15 +666,18 @@ defmodule Web.Socket.TLSTest do
       end)
     end
 
-    # The rule of RFC 9525, section 6.3, on the labels of the names.
+    # The rule of RFC 9525, section 6.3, on the labels of the names, with
+    # the two rules of Erlang/OTP 29.2 for a wildcard: two or more labels
+    # after it, and a label of letters, digits, `-`, and `_` for it.
     defp model(reference, presented) do
       reference = labels(reference)
       presented = labels(presented)
 
       case presented do
-        ["*" | parent] when parent != [] ->
-          parent != [""] and no_wildcard?(parent) and
-            match?([first | ^parent] when first != "", reference)
+        ["*" | parent] ->
+          length(parent) >= 2 and "" not in parent and no_wildcard?(parent) and
+            match?([first | ^parent] when first != "", reference) and
+            hd(reference) =~ ~r/^[a-z0-9_-]+$/
 
         _no_wildcard_label ->
           no_wildcard?(presented) and reference == presented
@@ -709,7 +722,9 @@ defmodule Web.Socket.TLSTest do
     test "matches the examples of each kind" do
       # The property makes each kind of pair: these are examples of them.
       assert name_match?("a.b", "A.B")
-      assert name_match?("a.b", "*.b")
+      assert name_match?("a.b.c", "*.b.c")
+      refute name_match?("a.b", "*.b")
+      refute name_match?("a!.b.c", "*.b.c")
       refute name_match?("a.b.c", "*.c")
       refute name_match?("ab.c", "a*.c")
       refute name_match?("a.b", "*")

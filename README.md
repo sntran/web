@@ -688,7 +688,8 @@ with the trust store of the operating system. `fetch` does the same: the
 two functions have one TLS client, with the default versions and cipher
 suites of Erlang/OTP (TLS 1.3 and TLS 1.2). A wildcard
 name of a certificate is for one label (`*.example.com` is for
-`a.example.com`, and not for `a.b.example.com`). A host that is an IP
+`a.example.com`, and not for `a.b.example.com`), with two or more labels
+after the wildcard (`*.com` is for no name). A host that is an IP
 address must be in an entry `iPAddress` of the certificate, and the
 handshake has no server name for it. The setting `:tls_options` gives TLS
 options to the two functions: a keyword list of options of the Erlang

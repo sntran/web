@@ -2218,6 +2218,8 @@ defmodule Web.Test.QuickJS.Bridge do
   #   * Each other buffer of the library is a new JavaScript buffer.
   #
   # The keys of the layer are above 0, and the keys of the bridge below 0.
+  # A resizable buffer has its maximum length (`m`), and a view that tracks
+  # the length of its buffer has `tr` and no length.
   # ---------------------------------------------------------------------------
 
   defp init_buffers do
@@ -2241,11 +2243,21 @@ defmodule Web.Test.QuickJS.Bridge do
           forget_buffer(key)
 
         bytes ->
-          put_buffer(key, %{buffer | data: :erlang.list_to_binary(bytes)})
+          put_buffer(key, with_bytes(buffer, bytes))
       end
     end
 
     :ok
+  end
+
+  # The struct with the bytes that JavaScript has. A resizable buffer takes
+  # their length too.
+  defp with_bytes(buffer, bytes) do
+    data = :erlang.list_to_binary(bytes)
+
+    if Web.ArrayBuffer.resizable?(buffer),
+      do: %{Web.ArrayBuffer.resize(buffer, byte_size(data)) | data: data},
+      else: %{buffer | data: data}
   end
 
   defp decode_buffer(%{"k" => key} = entry) do
@@ -2255,7 +2267,7 @@ defmodule Web.Test.QuickJS.Bridge do
           Web.ArrayBuffer.detach(known)
 
         {{:ok, known}, %{"b" => bytes}} ->
-          known = %{known | data: :erlang.list_to_binary(bytes)}
+          known = with_bytes(known, bytes)
           put_buffer(key, known)
           known
 
@@ -2267,11 +2279,20 @@ defmodule Web.Test.QuickJS.Bridge do
       end
 
     offset = Map.get(entry, "o", 0)
-    length = Map.get(entry, "l", Web.ArrayBuffer.byte_length(buffer))
+
+    length =
+      if entry["tr"] == 1,
+        do: :auto,
+        else: Map.get(entry, "l", Web.ArrayBuffer.byte_length(buffer))
+
     %Web.Uint8Array{id: make_ref(), buffer: buffer, byte_offset: offset, byte_length: length}
   end
 
   defp new_buffer(%{"d" => 1}), do: Web.ArrayBuffer.detach(Web.ArrayBuffer.new(0))
+
+  defp new_buffer(%{"b" => bytes, "m" => max}),
+    do: Web.ArrayBuffer.new(:erlang.list_to_binary(bytes), max_byte_length: max)
+
   defp new_buffer(%{"b" => bytes}), do: Web.ArrayBuffer.new(:erlang.list_to_binary(bytes))
 
   defp put_buffer(key, buffer), do: put(:buffers, Map.put(get(:buffers), key, buffer))
@@ -2338,19 +2359,37 @@ defmodule Web.Test.QuickJS.Bridge do
   defp buffer_ids(_value), do: []
 
   defp encode_buffer(%Web.ArrayBuffer{} = buffer, view) do
-    bytes =
-      if Web.ArrayBuffer.detached?(buffer),
-        do: %{"d" => 1},
-        else: %{"b" => :binary.bin_to_list(buffer.data)}
-
     bounds =
       case view do
         nil -> %{"a" => 1}
-        %Web.Uint8Array{} -> %{"o" => view.byte_offset, "l" => view.byte_length}
+        %Web.Uint8Array{} -> view_bounds(view)
       end
 
-    bytes |> Map.merge(bounds) |> Map.merge(watch_buffer(buffer, view))
+    buffer |> buffer_fields() |> Map.merge(bounds) |> Map.merge(watch_buffer(buffer, view))
   end
+
+  # The bytes of a buffer, and the maximum length of a resizable buffer.
+  defp buffer_fields(buffer) do
+    cond do
+      Web.ArrayBuffer.detached?(buffer) ->
+        %{"d" => 1}
+
+      Web.ArrayBuffer.resizable?(buffer) ->
+        %{
+          "b" => :binary.bin_to_list(to_string(buffer)),
+          "m" => Web.ArrayBuffer.max_byte_length(buffer)
+        }
+
+      true ->
+        %{"b" => :binary.bin_to_list(buffer.data)}
+    end
+  end
+
+  defp view_bounds(%Web.Uint8Array{byte_offset: offset, byte_length: :auto}),
+    do: %{"o" => offset, "tr" => 1}
+
+  defp view_bounds(%Web.Uint8Array{byte_offset: offset, byte_length: length}),
+    do: %{"o" => offset, "l" => length}
 
   defp watch_buffer(%Web.ArrayBuffer{id: id} = buffer, view) do
     if MapSet.member?(get(:held), id) and not Web.ArrayBuffer.detached?(buffer) do
@@ -2578,13 +2617,7 @@ defmodule Web.Test.QuickJS.Bridge do
 
       :error ->
         {i, ids} = new_id(ids, {:buffer, Web.ArrayBuffer.identity(buffer)})
-
-        bytes =
-          if Web.ArrayBuffer.detached?(buffer),
-            do: %{"d" => 1},
-            else: %{"b" => :binary.bin_to_list(buffer.data)}
-
-        {Map.merge(%{"t" => "ab", "i" => i}, bytes), ids}
+        {Map.merge(%{"t" => "ab", "i" => i}, buffer_fields(buffer)), ids}
     end
   end
 
@@ -2669,9 +2702,7 @@ defmodule Web.Test.QuickJS.Bridge do
 
   defp node_fields(:view, {type, view}, ids) do
     {buffer, ids} = to_node(view.buffer, ids)
-
-    {%{"t" => "v", "y" => type, "ab" => buffer, "o" => view.byte_offset, "l" => view.byte_length},
-     ids}
+    {Map.merge(%{"t" => "v", "y" => type, "ab" => buffer}, view_bounds(view)), ids}
   end
 
   defp pair_nodes(pairs, ids) do

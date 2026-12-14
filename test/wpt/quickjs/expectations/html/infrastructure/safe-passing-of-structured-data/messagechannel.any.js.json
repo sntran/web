@@ -3,10 +3,6 @@
   "failures": {
     "A subclass instance will be received as its closest transferable superclass": "library: a ReadableStream is not transferable",
     "ImageBitmap": "scope: the library has no canvas and no images of HTML",
-    "Length-tracking DataView is transferable": "library: an ArrayBuffer is not resizable",
-    "Length-tracking TypedArray is transferable": "library: an ArrayBuffer is not resizable",
-    "OffscreenCanvas": "scope: the library has no canvas and no images of HTML",
-    "Resizable ArrayBuffer": "library: an ArrayBuffer is not resizable",
-    "Resizable ArrayBuffer is transferable": "library: an ArrayBuffer is not resizable"
+    "OffscreenCanvas": "scope: the library has no canvas and no images of HTML"
   }
 }

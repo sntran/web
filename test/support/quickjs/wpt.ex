@@ -295,11 +295,11 @@ defmodule Web.Test.QuickJS.WPT do
       # of this file alone passed 20 times of 20.
       {:test, "websockets/stream/tentative/backpressure-receive.any.js",
        "backpressure should be applied to received messages", @fast_send},
-      # A buffer goes to the library as its bytes, with no flag of a
-      # resizable buffer or of a shared buffer.
+      # The library has no SharedArrayBuffer: a shared buffer goes to the
+      # library as a buffer that is not shared.
       {:test, "websockets/stream/tentative/write.any.js",
-       ~r/^writing a (resizable ArrayBuffer|view on a shared buffer) should be rejected$/,
-       "runner: a buffer goes to the library as its bytes, with no resizable or shared flag"}
+       "writing a view on a shared buffer should be rejected",
+       "runner: a buffer goes to the library as its bytes, with no shared flag"}
     ]
   end
 
@@ -386,9 +386,6 @@ defmodule Web.Test.QuickJS.WPT do
 
   defp battery_causes(path) do
     [
-      # A buffer of the library has no maximum length: it is not resizable.
-      {:test, path, ~r/^(Resizable ArrayBuffer|Length-tracking (TypedArray|DataView))/,
-       "library: an ArrayBuffer is not resizable"},
       # The Streams Standard makes a `ReadableStream` transferable. The
       # library cannot transfer a stream: a test of a subclass thus has no
       # precondition.

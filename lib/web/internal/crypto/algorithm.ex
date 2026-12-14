@@ -64,6 +64,7 @@ defmodule Web.Internal.Crypto.Algorithm do
       {:salt, :buffer, true}
     ],
     ed448_params: [{:context, :buffer, false}],
+    context_params: [{:context, :buffer, false}],
     aead_params: [
       {:additional_data, :buffer, false},
       {:iv, :buffer, true},
@@ -89,13 +90,18 @@ defmodule Web.Internal.Crypto.Algorithm do
     {"ECDSA", :ecdsa_params},
     {"Ed25519", :algorithm},
     {"Ed448", :ed448_params},
-    {"HMAC", :algorithm}
+    {"HMAC", :algorithm},
+    {"ML-DSA-44", :context_params},
+    {"ML-DSA-65", :context_params},
+    {"ML-DSA-87", :context_params}
   ]
 
   @rsa ["RSASSA-PKCS1-v1_5", "RSA-PSS", "RSA-OAEP"]
   @ec ["ECDSA", "ECDH"]
   @okp ["Ed25519", "X25519", "Ed448", "X448"]
   @aes ["AES-CTR", "AES-CBC", "AES-GCM", "AES-KW"]
+  @ml_kem ["ML-KEM-512", "ML-KEM-768", "ML-KEM-1024"]
+  @ml_dsa ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"]
 
   # The registered algorithms of each operation, with the dictionary of the
   # operation.
@@ -110,7 +116,8 @@ defmodule Web.Internal.Crypto.Algorithm do
         Enum.map(@ec, &{&1, :ec_key_gen_params}) ++
         Enum.map(@okp, &{&1, :algorithm}) ++
         Enum.map(@aes, &{&1, :aes_key_gen_params}) ++
-        [{"HMAC", :hmac_key_gen_params}, {"ChaCha20-Poly1305", :algorithm}],
+        [{"HMAC", :hmac_key_gen_params}, {"ChaCha20-Poly1305", :algorithm}] ++
+        Enum.map(@ml_kem ++ @ml_dsa, &{&1, :algorithm}),
     "deriveBits" => [
       {"ECDH", :ecdh_key_derive_params},
       {"X25519", :ecdh_key_derive_params},
@@ -127,9 +134,15 @@ defmodule Web.Internal.Crypto.Algorithm do
           {"HKDF", :algorithm},
           {"PBKDF2", :algorithm},
           {"ChaCha20-Poly1305", :algorithm}
-        ],
+        ] ++ Enum.map(@ml_kem ++ @ml_dsa, &{&1, :algorithm}),
     "exportKey" =>
-      Enum.map(@rsa ++ @ec ++ @okp ++ @aes ++ ["HMAC", "ChaCha20-Poly1305"], &{&1, :algorithm}),
+      Enum.map(
+        @rsa ++ @ec ++ @okp ++ @aes ++ ["HMAC", "ChaCha20-Poly1305"] ++ @ml_kem ++ @ml_dsa,
+        &{&1, :algorithm}
+      ),
+    "encapsulate" => Enum.map(@ml_kem, &{&1, :algorithm}),
+    "decapsulate" => Enum.map(@ml_kem, &{&1, :algorithm}),
+    "get shared key length" => Enum.map(@ml_kem, &{&1, :algorithm}),
     "wrapKey" => [{"AES-KW", :algorithm}],
     "unwrapKey" => [{"AES-KW", :algorithm}],
     "get key length" =>
@@ -143,10 +156,12 @@ defmodule Web.Internal.Crypto.Algorithm do
     # The algorithms that can derive the public key of a private key, for
     # `getPublicKey()`. The Standard has no registration of this
     # operation: no normalization uses it.
-    "get public key" => Enum.map(@rsa ++ @ec ++ @okp, &{&1, :algorithm})
+    "get public key" => Enum.map(@rsa ++ @ec ++ @okp ++ @ml_kem ++ @ml_dsa, &{&1, :algorithm})
   }
 
   # The registered names of each operation, by their name in upper case.
+  # `put_registry/0` removes the names of the algorithms that `:crypto`
+  # does not have.
   @names Map.new(@registry, fn {operation, entries} ->
            {operation,
             Map.new(entries, fn {name, type} -> {String.upcase(name), {name, type}} end)}
@@ -164,8 +179,38 @@ defmodule Web.Internal.Crypto.Algorithm do
                  {"HKDF", Crypto.KDF},
                  {"PBKDF2", Crypto.KDF},
                  {"ChaCha20-Poly1305", Crypto.ChaCha20Poly1305}
-               ]
+               ] ++
+               Enum.map(@ml_kem, &{&1, Crypto.MLKEM}) ++
+               Enum.map(@ml_dsa, &{&1, Crypto.MLDSA})
            )
+
+  # The modules of the algorithms that `:crypto` has only with some
+  # versions of OpenSSL. Each one gives the names that `:crypto` of the
+  # node does not have, with `absent/0`.
+  @optional [Crypto.MLKEM, Crypto.MLDSA]
+
+  @registry_key {__MODULE__, :names}
+
+  @doc """
+  Keeps the registered names of each operation for `normalize!/2` and
+  `supports?/2`, with no name of an algorithm that `:crypto` of this node
+  does not have. The application calls this function at its start: a
+  release can start on a node with a different OpenSSL from the node that
+  compiled it. A read of `:persistent_term` does not copy the value.
+  """
+  @spec put_registry() :: :ok
+  def put_registry do
+    absent = Enum.flat_map(@optional, & &1.absent())
+
+    names =
+      Map.new(@names, fn {operation, names} ->
+        {operation, Map.reject(names, fn {_key, {name, _type}} -> name in absent end)}
+      end)
+
+    :persistent_term.put(@registry_key, names)
+  end
+
+  defp names, do: :persistent_term.get(@registry_key)
 
   @doc """
   The steps "normalize an algorithm" for the operation `operation`.
@@ -190,9 +235,9 @@ defmodule Web.Internal.Crypto.Algorithm do
         :error -> raise TypeError, "The algorithm has no member name."
       end
 
-    # An operation with no registered algorithm, such as "encapsulate", has
-    # an empty registry.
-    case Map.fetch(Map.get(@names, operation, %{}), String.upcase(name, :ascii)) do
+    # An operation can have no registered algorithm, such as "encapsulate"
+    # on a node with no ML-KEM.
+    case Map.fetch(Map.get(names(), operation, %{}), String.upcase(name, :ascii)) do
       {:ok, {registered, type}} ->
         @dictionaries
         |> Map.fetch!(type)
@@ -302,7 +347,7 @@ defmodule Web.Internal.Crypto.Algorithm do
   @doc "True when the registered algorithm `name` supports `operation`."
   @spec supports?(String.t(), String.t()) :: boolean()
   def supports?(name, operation) do
-    Map.has_key?(Map.fetch!(@names, operation), String.upcase(name, :ascii))
+    Map.has_key?(Map.fetch!(names(), operation), String.upcase(name, :ascii))
   end
 
   @doc """

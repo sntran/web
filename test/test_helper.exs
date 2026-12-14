@@ -28,6 +28,30 @@ exclude =
     [:nghttp2 | exclude]
   end
 
+# `:crypto` has ML-KEM and ML-DSA only with OpenSSL 3.5 or later. The tests
+# with the tag `:ml_kem` or `:ml_dsa` need the algorithm. The tests with the
+# tag `:no_ml_kem` or `:no_ml_dsa` check the library on a node where
+# `:crypto` does not have it. Thus each node runs one of the two kinds.
+crypto = :crypto.supports()
+
+ml_tags = [
+  {:ml_kem, :no_ml_kem, "ML-KEM", Keyword.get(crypto, :kems, []),
+   [:mlkem512, :mlkem768, :mlkem1024]},
+  {:ml_dsa, :no_ml_dsa, "ML-DSA", Keyword.get(crypto, :public_keys, []),
+   [:mldsa44, :mldsa65, :mldsa87]}
+]
+
+exclude =
+  Enum.reduce(ml_tags, exclude, fn {tag, opposite, name, supported, types}, exclude ->
+    if Enum.all?(types, &(&1 in supported)) do
+      [opposite | exclude]
+    else
+      IO.puts("#{name} is not available: the tests with the tag #{inspect(tag)} do not run.")
+
+      [tag | exclude]
+    end
+  end)
+
 # The tests in `test/wpt/` are ports of web-platform-tests. A test with the
 # tag `:wpt_failure` shows a known difference of this library from the
 # Standard: a comment above it tells the difference. These tests do not run

@@ -1,6 +1,0 @@
-{
-  "harness": "OK",
-  "failures": {
-    "With window": "runner: no window"
-  }
-}

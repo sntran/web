@@ -445,13 +445,19 @@
     "WindowOrWorkerGlobalScope.structuredClone.0",
     "MessagePort.postMessage.0",
     "BroadcastChannel.postMessage.0",
+    "Window.postMessage.0",
     "PerformanceMarkOptions.detail",
     "PerformanceMeasureOptions.detail",
   ]);
 
   // The transfer lists. A buffer in a transfer list goes as the buffer, not
   // as a view of it (`$tb`): the library detaches the buffer.
-  const transferLists = new Set(["MessagePort.postMessage.1", "StructuredSerializeOptions.transfer"]);
+  const transferLists = new Set([
+    "MessagePort.postMessage.1",
+    "StructuredSerializeOptions.transfer",
+    "Window.postMessage.2",
+    "WindowPostMessageOptions.transfer",
+  ]);
 
   function convertTransfer(value) {
     if (!isObject(value)) throw new TypeError("The value is not a sequence.");
@@ -1347,9 +1353,10 @@
         later.push([result.length, a, index, true]);
         result.push(null);
       } else if (transferLists.has(name + "." + member + "." + index) && index < values.length &&
-          resolve(a.idlType).generic === "sequence") {
+          values[index] !== undefined && resolve(a.idlType).generic === "sequence") {
         // The overload with the sequence: the other overload has a
-        // dictionary at this index.
+        // dictionary at this index. An optional sequence that is undefined
+        // gets its default.
         result.push(convertTransfer(values[index]));
       } else if (objectDictionaries[name + "." + member + "." + index]) {
         // The argument is an `object`, as the WebIDL file specifies. The
@@ -1800,5 +1807,14 @@
     return fn;
   }
 
-  globalThis.__webidl = { install, makeError, globalOperation };
+  // An object of JavaScript that is the object of a handle of the bridge,
+  // with the interface `className`: the global object of a window file is
+  // the window of the bridge. See `page_window/1` in the bridge.
+  function adopt(object, handle, className) {
+    Object.setPrototypeOf(object, classes.get(className).prototype);
+    platform.set(object, { handle, cls: className });
+    wrappers.set(handle, object);
+  }
+
+  globalThis.__webidl = { install, makeError, globalOperation, adopt };
 })();

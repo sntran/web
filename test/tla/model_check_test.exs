@@ -527,10 +527,6 @@ defmodule Web.TLA.ModelCheckTest do
       )
     end
 
-    test "a holder that gets the event close two times is found" do
-      assert_violates(SpecModel.check("MessagePort", bug("two_closes")), "OneClosePerHolder")
-    end
-
     test "a listener process that ignores its gate is found" do
       assert_violates(SpecModel.check("MessagePort", bug("no_gate")), "MessageOnlyAfterStart")
     end
@@ -539,11 +535,8 @@ defmodule Web.TLA.ModelCheckTest do
       assert_violates(SpecModel.check("MessagePort", bug("no_answer_at_closed_gate")), "Drains")
     end
 
-    test "an event close that waits for the start of the port is found" do
-      assert_violates(
-        SpecModel.check("MessagePort", bug("close_waits_for_start")),
-        "CloseDoesNotWaitForStart"
-      )
+    test "a close that drops the messages on their way to the other port is found" do
+      assert_violates(SpecModel.check("MessagePort", bug("close_drops_sent")), "SentNotLost")
     end
   end
 

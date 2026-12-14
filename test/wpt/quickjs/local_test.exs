@@ -9,7 +9,8 @@ defmodule Web.WPT.QuickJS.LocalTest do
 
   @files [
     "local/message-tasks.any.js",
-    "local/structured-data.any.js"
+    "local/structured-data.any.js",
+    "local/window-messages.window.js"
   ]
 
   for path <- @files do

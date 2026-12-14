@@ -392,12 +392,18 @@ if (start.idlGlobal) {
 // the title of `META: title`, which the page of WPT has. The runner has no
 // other part of a document. `testharness.js` looks at `document` when it
 // loads: thus the runner makes it after the harness.
+//
+// The global object is then the window of the bridge (`start.window` is its
+// handle): an object of `Window` with `postMessage()` and the events of its
+// messages. `window` is the global object, as `self` is.
 if (start.window) {
   globalThis.document = {
     title: start.title,
     getElementsByTagName: (name) =>
       (name === "title" && start.title !== "" ? [{ firstChild: { data: start.title } }] : []),
   };
+  globalThis.__webidl.adopt(globalThis, start.window, "Window");
+  globalThis.window = globalThis;
 }
 
 // A helper script that the server of WPT changes (`.sub.` in its name)

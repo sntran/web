@@ -7,6 +7,7 @@ defmodule Web.SymbolTest do
 
   alias Web.DOMException
   alias Web.SuppressedError
+  alias Web.Test.Signals
   alias Web.TestSupport.Disposable
 
   defp dispose(resource), do: Web.Symbol.Protocol.symbol(resource, Symbol.dispose(), [])
@@ -49,11 +50,10 @@ defmodule Web.SymbolTest do
 
     test "a message port closes it" do
       %{port1: port1, port2: port2} = MessageChannel.new()
-      test = self()
-      MessagePort.onclose(port2, fn -> send(test, :closed) end)
+      ref = Signals.monitor(port1.address)
 
       assert :ok = dispose(port1)
-      assert_receive :closed
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}
       assert :ok = dispose(port1)
       assert :ok = dispose(port2)
     end

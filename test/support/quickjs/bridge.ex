@@ -30,6 +30,9 @@ defmodule Web.Test.QuickJS.Bridge do
   #   * A process is a global object of the library. For a file that uses
   #     `performance`, one process of the run is the global object of the
   #     page, and each executor acts for it: see `page_timeline/1`.
+  #   * For a `.window.js` file, one process of the run is the window: it
+  #     fires the events of `postMessage()` of the window. See
+  #     `page_window/1`.
   #
   # All these processes, and the processes that the library starts from
   # them, have the same group leader. Thus the bridge can find them: see
@@ -70,10 +73,10 @@ defmodule Web.Test.QuickJS.Bridge do
   #
   # ## Tasks
   #
-  # A port and a channel fire their events in their own processes, at the
-  # same time as JavaScript runs. In a browser, each event is a task of the
-  # event loop: it runs after the task that runs now. Thus the bridge holds
-  # the call of a listener for an event of a port or a channel, and gives
+  # A port, a channel, and the window fire their events in their own
+  # processes, at the same time as JavaScript runs. In a browser, each event
+  # is a task of the event loop: it runs after the task that runs now. Thus
+  # the bridge holds the call of a listener for such an event, and gives
   # it to JavaScript when the processes of the run are at rest, one event at
   # a time. See `hold_task/4`. A timer of the runner does not fire while the
   # bridge holds such a call: the events of the posts before the timer come
@@ -97,7 +100,10 @@ defmodule Web.Test.QuickJS.Bridge do
   # A member with no function of the library fails with a message that
   # names the missing function.
 
+  alias Web.Internal.EventTarget.Dispatch
+  alias Web.Internal.EventTarget.Store
   alias Web.Internal.PerformanceTimeline
+  alias Web.Internal.StructuredData
   alias Web.Performance.Mark, as: PerformanceMark
   alias Web.Platform.Test, as: WPT
   alias Web.Test.QuickJS
@@ -198,8 +204,9 @@ defmodule Web.Test.QuickJS.Bridge do
   }
 
   # The operations of the global object that the runner gives to the
-  # library: `fetch` of a blob URL, and `structuredClone`.
-  @globals %{"WindowOrWorkerGlobalScope" => Web}
+  # library: `fetch` of a blob URL, and `structuredClone`. The window of a
+  # `.window.js` file is an event target: see `page_window/1`.
+  @globals %{"WindowOrWorkerGlobalScope" => Web, "Window" => Web.EventTarget}
 
   # The objects of the library that have no interface in the WebIDL files,
   # and are not globals: the default asynchronous iterator of WebIDL. Its
@@ -329,6 +336,7 @@ defmodule Web.Test.QuickJS.Bridge do
 
   @state {__MODULE__, :state}
   @page {__MODULE__, :page}
+  @window {__MODULE__, :window}
 
   @doc """
   Runs the WPT file at `path`, such as `"url/url-searchparams.any.js"`. A
@@ -361,18 +369,21 @@ defmodule Web.Test.QuickJS.Bridge do
     server = server(path, source, scripts, group)
     proxy = pac(source, Path.dirname(path), server)
     page = page(path, server) <> query
+    window? = String.ends_with?(path, ".window.js")
 
     start = %{
       harness: WPT.tree_file!("resources/testharness.js"),
       idlParser: WPT.tree_file!("resources/webidl2/lib/webidl2.js"),
       layer: @layer,
-      idls: Enum.map(@idls, &WPT.tree_file!/1) ++ @local_idls ++ extra_idls(path),
-      exposed: exposed(path),
+      idls:
+        Enum.map(@idls, &WPT.tree_file!/1) ++
+          @local_idls ++ extra_idls(path) ++ window_definitions(window?),
+      exposed: exposed(path) ++ if(window?, do: ["Window"], else: []),
       scripts: Enum.map(scripts, &script(&1, server)),
       test: test,
       dir: Path.dirname(path),
       page: page,
-      window: String.ends_with?(path, ".window.js"),
+      window: window?,
       title: meta_title(source),
       server: server != nil,
       idlGlobal: "resources/idlharness.js" in scripts
@@ -427,6 +438,7 @@ defmodule Web.Test.QuickJS.Bridge do
 
     init_buffers()
     put(:timeline, page_timeline(start.exposed))
+    start = page_window(start)
     if server, do: load_page(path, scripts, page)
 
     send_line(start)
@@ -574,6 +586,47 @@ defmodule Web.Test.QuickJS.Bridge do
     end
   end
 
+  # The window of a `.window.js` file: an event target, and a process of
+  # the run that fires the events of `postMessage()` of the window, as the
+  # posted message task source of the HTML Standard does. The executors
+  # send the messages to this process: see `post_to_window/3`. The page
+  # gets the handle of the target (`window` of `start`), and the runner
+  # makes the global object the object of this handle.
+  defp page_window(%{window: false} = start) do
+    put(:window, nil)
+    start
+  end
+
+  defp page_window(start) do
+    target = Web.EventTarget.new()
+    Process.group_leader(target.pid, get(:group))
+    origin = Web.URL.origin(Web.URL.parse(start.page))
+    put(:window, spawn_in_group(fn -> window_loop(target, origin) end))
+    %{start | window: new_handle(target)}
+  end
+
+  # The steps of the task of the window post message steps, after the check
+  # of the target origin. The event is a task of JavaScript: see
+  # `task_event/1`. The record of a `JSData` is always correct, thus the
+  # window fires no event `messageerror`.
+  defp window_loop(target, origin) do
+    receive do
+      {:message, record} ->
+        {data, ports} = StructuredData.deserialize_with_ports(record)
+
+        event =
+          Web.MessageEvent.__create__("message",
+            data: data,
+            ports: ports,
+            origin: origin,
+            source: target
+          )
+
+        Dispatch.dispatch(target, event, target.pid, trusted: true)
+        window_loop(target, origin)
+    end
+  end
+
   # The definitions of server-sent events, of `MessageEvent`, of the
   # channel messaging, and of `structuredClone()` in `html.idl`. The file is
   # large, thus the runner reads only these definitions. A `WebSocket` gives
@@ -606,6 +659,33 @@ defmodule Web.Test.QuickJS.Bridge do
     clone = "partial interface mixin WindowOrWorkerGlobalScope {\n" <> clone <> "\n};"
 
     [%{text: events}, %{text: channels}, %{text: clone}]
+  end
+
+  # The members of `Window` in `html.idl` that the window of a `.window.js`
+  # file has: `postMessage()`, and the event handlers of its events, from
+  # the mixin `WindowEventHandlers`. The other members need a document.
+  defp window_definitions(false), do: []
+
+  defp window_definitions(true) do
+    text = File.read!(WPT.tree_file!("interfaces/html.idl"))
+
+    posts =
+      Regex.scan(
+        ~r/^\s*undefined postMessage\(any message, (USVString targetOrigin|optional WindowPostMessageOptions)\b.*;$/m,
+        text
+      )
+
+    [handlers] = Regex.run(~r/interface mixin WindowEventHandlers \{.*?\};/s, text)
+    handlers = Regex.scan(~r/^\s*attribute EventHandler onmessage(error)?;$/m, handlers)
+    [options] = Regex.run(~r/dictionary WindowPostMessageOptions\b.*?\};/s, text)
+    members = Enum.map_join(posts ++ handlers, "\n", &hd/1)
+
+    [
+      %{
+        text:
+          "[Exposed=Window]\ninterface Window : EventTarget {\n" <> members <> "\n};\n" <> options
+      }
+    ]
   end
 
   defp exposed(path) do
@@ -1171,10 +1251,13 @@ defmodule Web.Test.QuickJS.Bridge do
     bridge = self()
     page = get(:page)
     timeline = get(:timeline)
+    window = get(:window)
 
     spawn_in_group(fn ->
-      # The adapters run in the executor: see `absolute/1`.
+      # The adapters run in the executor: see `absolute/1` and
+      # `post_to_window/3`.
       Process.put(@page, page)
+      Process.put(@window, window)
       if timeline, do: PerformanceTimeline.enter(timeline)
       executor_loop(bridge)
     end)
@@ -1525,6 +1608,21 @@ defmodule Web.Test.QuickJS.Bridge do
   defp adapt("WindowOrWorkerGlobalScope", "static", "structuredClone", _self, [value | options]),
     do: {:ok, Web.structured_clone(value, transfer: transfer_list(options))}
 
+  # The two forms of `postMessage()` of the window: with the target origin
+  # and the transfer list, or with `WindowPostMessageOptions`.
+  defp adapt("Window", "operation", "postMessage", _self, [message, %{} = options]),
+    do: post_to_window(message, options.target_origin, options.transfer)
+
+  defp adapt("Window", "operation", "postMessage", _self, [message, target_origin, transfer]),
+    do: post_to_window(message, target_origin, transfer)
+
+  # The event handlers `onmessage` and `onmessageerror` of the window.
+  defp adapt("Window", "getter", "on" <> type, %Web.EventTarget{pid: store}, []),
+    do: {:ok, Store.request(store, {:get_handler, type}, nil)}
+
+  defp adapt("Window", "setter", "on" <> type, %Web.EventTarget{pid: store}, [callback]),
+    do: {:ok, Store.request(store, {:set_handler, type, callback}, :ok)}
+
   # `throw_if_aborted/1` raises the reason as an error of Erlang, also a
   # reason that is not an exception. JavaScript throws that value.
   defp adapt("AbortSignal", "operation", "throwIfAborted", self, []) do
@@ -1597,6 +1695,33 @@ defmodule Web.Test.QuickJS.Bridge do
 
   defp options([%{} = init | _rest]), do: Map.to_list(init)
   defp options(_init), do: []
+
+  # The window post message steps of the HTML Standard, up to the task. The
+  # serialization is the serialization of `Web.MessagePort.post_message/3`:
+  # the window process keeps each port of the message. The origin of the
+  # page does not change, thus the steps check the target origin before the
+  # message goes to the window: a message for a different origin is lost.
+  defp post_to_window(message, target_origin, transfer) do
+    origin = Web.URL.origin(Web.URL.parse(Process.get(@page)))
+    target_origin = target_origin(target_origin, origin)
+    window = Process.get(@window)
+    record = StructuredData.serialize(message, transfer: transfer, port_holder: window)
+    if target_origin in ["*", origin], do: send(window, {:message, record})
+    {:ok, :ok}
+  end
+
+  defp target_origin("/", origin), do: origin
+  defp target_origin("*", _origin), do: "*"
+
+  defp target_origin(text, _origin) do
+    case Web.URL.parse(text) do
+      %Web.URL{} = url ->
+        Web.URL.origin(url)
+
+      nil ->
+        raise Web.DOMException, name: "SyntaxError", message: "The target origin is not a URL."
+    end
+  end
 
   defp transfer_list([list | _rest]) when is_list(list), do: list
   defp transfer_list([%{transfer: list} | _rest]), do: list
@@ -1825,10 +1950,11 @@ defmodule Web.Test.QuickJS.Bridge do
     end
   end
 
-  # The flags of an event that a port or a channel fires: the identity of
-  # the event.
+  # The flags of an event that a port, a channel, or the window fires: the
+  # identity of the event. In a run, only the window is a `Web.EventTarget`
+  # that gets a trusted event.
   defp task_event([%{is_trusted: true, target: %module{}, flags: flags} | _rest])
-       when module in [Web.MessagePort, Web.BroadcastChannel],
+       when module in [Web.MessagePort, Web.BroadcastChannel, Web.EventTarget],
        do: flags
 
   defp task_event(_args), do: nil

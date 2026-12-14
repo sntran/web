@@ -7,7 +7,8 @@ defmodule Web.WPT.QuickJS.MessagingTest do
   #
   # A value goes to the library as structured data, and the library makes
   # the clone: see "Structured data" in the bridge. The event `message` of a
-  # port is a task of JavaScript: see "Tasks" in the bridge.
+  # port, and of the window of a `.window.js` file, is a task of JavaScript:
+  # see "Tasks" in the bridge.
   #
   # The list has each `.any.js` and `.window.js` file of `webmessaging/`,
   # of `html/infrastructure/safe-passing-of-structured-data/`, and of

@@ -334,7 +334,8 @@ defmodule Web.Test.QuickJS.WPT do
     # see `battery_causes/1`.
     battery = [
       "html/webappapis/structured-clone/structured-clone.any.js",
-      safe <> "messagechannel.any.js"
+      safe <> "messagechannel.any.js",
+      safe <> "window-postmessage.window.js"
     ]
 
     Enum.flat_map(battery, &battery_causes/1) ++
@@ -356,10 +357,13 @@ defmodule Web.Test.QuickJS.WPT do
          @no_images},
         {:test, safe <> "window-postmessage.window.js", ~r/FileList/,
          "scope: the library has no FileList"},
-        # The global object of the runner is not a window: it has no
-        # `postMessage()` with a target origin.
-        {:test, safe <> "transfer-errors.window.js", ~r/ (ArrayBuffer|MessagePort)( |$)/,
-         "runner: the global object has no postMessage()"},
+        # The layer reads the message, and runs its getters, before the call
+        # of the library. The library checks the transfer list before it
+        # reads the message, as the HTML Standard specifies: in JavaScript,
+        # the getter of the test throws first.
+        {:test, safe <> "transfer-errors.window.js",
+         ~r/^Cannot transfer the same (ArrayBuffer|MessagePort) twice$/,
+         "runner: the layer reads the message before the library checks the transfer list"},
         # A DOMException of JavaScript becomes a `Web.DOMException`, which has
         # a name and a message. The library cannot keep a stack of JavaScript:
         # the clone has a new stack. The Standard makes a stack optional.
@@ -391,11 +395,6 @@ defmodule Web.Test.QuickJS.WPT do
         {:test, "webmessaging/broadcastchannel/basics.any.js",
          "postMessage results in correct event",
          "scope: a library has no document, thus no origin and no header Origin"},
-        # The library fires the event `close` at the other port when a port
-        # closes. The HTML Standard has no event `close` for a `MessagePort`.
-        {:test, "webmessaging/message-channels/historical.any.js",
-         "No close event should be fired when an entangled port is closed",
-         "library: the other port gets the event close"},
         # `userActivation` of `MessageEvent` is a tentative feature: it is not
         # in the HTML Standard. A server runtime has no user activation.
         {:path, "webmessaging/message-channels/user-activation.tentative.any.js",

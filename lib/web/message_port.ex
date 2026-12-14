@@ -32,10 +32,10 @@ defmodule Web.MessagePort do
     * `message` - a `Web.MessageEvent` with the message in `data` and the
       transferred ports in `ports`;
     * `messageerror` - a `Web.MessageEvent`, when the message cannot be made
-      in this process;
-    * `close` - a `Web.Event`, after the other port closed. A port that
-      started gets it after the messages that the other port sent. A port
-      that did not start gets it immediately.
+      in this process.
+
+  A port gets no event when the other port closes: the HTML Standard has no
+  such event.
 
   ## Listeners
 
@@ -68,6 +68,10 @@ defmodule Web.MessagePort do
   Close a port when the work is complete, or use `Web.using/2`. A function
   on a port that is closed or detached has no effect and gives no error, as
   in a browser. Only a transfer of such a port raises `DataCloneError`.
+
+  The close of a port does not close the other port. The other port
+  delivers each message that the closed port sent before its close. A
+  message that the other port sends after the close is lost.
   """
 
   alias Web.EventTarget
@@ -117,18 +121,6 @@ defmodule Web.MessagePort do
   def onmessageerror(%__MODULE__{} = port, callback) do
     set_handler(port, "messageerror", callback)
   end
-
-  @doc """
-  Returns the callback of the event `close`, or `nil`.
-  """
-  @spec onclose(t()) :: callback() | nil
-  def onclose(%__MODULE__{} = port), do: MessageTarget.get_handler(port, "close")
-
-  @doc """
-  Sets the callback of the event `close`. Returns the port.
-  """
-  @spec onclose(t(), callback() | nil) :: t()
-  def onclose(%__MODULE__{} = port, callback), do: set_handler(port, "close", callback)
 
   # The first callback of `onmessage` starts the port, as the HTML Standard
   # specifies. The callback is in its place before the first message.
@@ -225,10 +217,11 @@ defmodule Web.MessagePort do
   defp transfer_list(transfer), do: transfer
 
   @doc """
-  Closes the port. The other port gets the event `close`.
+  Closes the port, as `close()` of the HTML Standard.
 
-  The port delivers no event after this function returns. A second call
-  has no effect.
+  The port delivers no event after this function returns. The other port
+  gets no event, and it delivers the messages that this port sent before
+  the close. A second call has no effect.
   """
   @spec close(t()) :: :ok
   def close(%__MODULE__{} = port), do: Engine.close(port)

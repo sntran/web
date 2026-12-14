@@ -78,6 +78,12 @@ defmodule WebTest do
     def navigator_aliases do
       {Navigator.user_agent(), Navigator.locks(), %Lock{name: "a", mode: "shared"}}
     end
+
+    def crypto_aliases do
+      algorithm = %{name: "HMAC", hash: "SHA-256"}
+      %CryptoKey{} = key = Web.await(SubtleCrypto.generate_key(algorithm, false, ["sign"]))
+      {Crypto.subtle(), key}
+    end
   end
 
   test "Web.fetch uses the dispatcher of the request" do
@@ -115,6 +121,10 @@ defmodule WebTest do
   test "use Web aliases Web.Navigator, Web.LockManager, and Web.Lock" do
     assert {"web/" <> _version, %Web.LockManager{}, %Web.Lock{name: "a", mode: "shared"}} =
              UsingWeb.navigator_aliases()
+  end
+
+  test "use Web aliases Web.Crypto, Web.SubtleCrypto, and Web.CryptoKey" do
+    assert {%Web.SubtleCrypto{}, %Web.CryptoKey{}} = UsingWeb.crypto_aliases()
   end
 
   test "use Web imports atob/1 and btoa/1" do

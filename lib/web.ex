@@ -76,6 +76,8 @@ defmodule Web do
       alias Web.Console
       alias Web.CountingGovernor
       alias Web.CountQueuingStrategy
+      alias Web.Crypto
+      alias Web.CryptoKey
       alias Web.CustomEvent
       alias Web.DecompressionStream
       alias Web.DOMException
@@ -108,6 +110,7 @@ defmodule Web do
       alias Web.Request
       alias Web.Response
       alias Web.Socket
+      alias Web.SubtleCrypto
       alias Web.Symbol
       alias Web.TextDecoder
       alias Web.TextDecoderStream

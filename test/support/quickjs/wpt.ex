@@ -391,11 +391,6 @@ defmodule Web.Test.QuickJS.WPT do
         {:test, "webmessaging/broadcastchannel/basics.any.js",
          "postMessage results in correct event",
          "scope: a library has no document, thus no origin and no header Origin"},
-        # The library fires the event `close` at the other port when a port
-        # closes. The HTML Standard has no event `close` for a `MessagePort`.
-        {:test, "webmessaging/message-channels/historical.any.js",
-         "No close event should be fired when an entangled port is closed",
-         "library: the other port gets the event close"},
         # `userActivation` of `MessageEvent` is a tentative feature: it is not
         # in the HTML Standard. A server runtime has no user activation.
         {:path, "webmessaging/message-channels/user-activation.tentative.any.js",

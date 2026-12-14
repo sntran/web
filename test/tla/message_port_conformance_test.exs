@@ -23,17 +23,11 @@ defmodule Web.TLA.MessagePortConformanceTest do
 
   # The steps that the processes of the ports do with no command.
   @internal [
-    {"ANotice", []},
     {"Receive", []},
     {"Pump", []},
     {"Run", []},
-    {"RunDirect", []},
     {"Answer", []}
   ]
-
-  # The numbers of the specification for the two events close.
-  @close 0
-  @early @max_messages + 2
 
   defp command do
     frequency([
@@ -69,23 +63,23 @@ defmodule Web.TLA.MessagePortConformanceTest do
   # ---------------------------------------------------------------------------
 
   # Each event has the reference of its run: an event of a run that ended
-  # is not an event of the next run.
+  # is not an event of the next run. A listener of port a and the type
+  # "close" show an event that the Standard does not have.
   defp start_system do
     %{port1: a, port2: b} = MessageChannel.new()
-    test = self()
     run = make_ref()
-    MessagePort.add_event_listener(a, "close", fn -> send(test, {run, :a_close}) end)
-
-    %{run: run, a: a, b: listen(b, run), events: [], a_closes: 0}
+    %{run: run, a: listen(a, run, :a), b: listen(b, run, :b), events: [], a_events: []}
   end
 
   # The listeners do not start the port.
-  defp listen(port, run) do
+  defp listen(port, run, name) do
     test = self()
 
     port
-    |> MessagePort.add_event_listener("message", fn event -> send(test, {run, :b, event.data}) end)
-    |> MessagePort.add_event_listener("close", fn -> send(test, {run, :b, :close}) end)
+    |> MessagePort.add_event_listener("message", fn event ->
+      send(test, {run, name, event.data})
+    end)
+    |> MessagePort.add_event_listener("close", fn -> send(test, {run, name, "close"}) end)
   end
 
   defp stop_system(system) do
@@ -123,7 +117,7 @@ defmodule Web.TLA.MessagePortConformanceTest do
     cond do
       SpecModel.enabled?(model, "Transfer") ->
         moved = Web.structured_clone(system.b, transfer: [system.b])
-        {SpecModel.step!(model, "Transfer"), %{system | b: listen(moved, system.run)}}
+        {SpecModel.step!(model, "Transfer"), %{system | b: listen(moved, system.run, :b)}}
 
       not SpecModel.get(model, "b_open") ->
         # A closed port cannot move.
@@ -153,10 +147,10 @@ defmodule Web.TLA.MessagePortConformanceTest do
     sync_listener(system.b.address)
 
     events = flush(system.run, [])
-    a_closes = Enum.count(events, &(&1 == :a_close))
+    a_events = for {:a, event} <- events, do: event
     b_events = for {:b, event} <- events, do: event
 
-    %{system | events: system.events ++ b_events, a_closes: system.a_closes + a_closes}
+    %{system | events: system.events ++ b_events, a_events: system.a_events ++ a_events}
   end
 
   # The server of port b has nothing to do when the listener process has no
@@ -195,8 +189,7 @@ defmodule Web.TLA.MessagePortConformanceTest do
 
   defp flush(run, events) do
     receive do
-      {^run, :a_close} -> flush(run, [:a_close | events])
-      {^run, :b, event} -> flush(run, [{:b, event} | events])
+      {^run, name, event} -> flush(run, [{name, event} | events])
     after
       0 -> Enum.reverse(events)
     end
@@ -207,20 +200,15 @@ defmodule Web.TLA.MessagePortConformanceTest do
   # ---------------------------------------------------------------------------
 
   defp assert_same_state(model, system, command) do
-    expected =
-      model
-      |> SpecModel.get("delivered")
-      |> Enum.map(fn
-        number when number in [@close, @early] -> :close
-        number -> number
-      end)
+    expected = SpecModel.get(model, "delivered")
 
     assert system.events == expected,
            "after #{command}: the listeners of port b got #{inspect(system.events)}, " <>
              "and the specification gives #{inspect(expected)}"
 
-    assert system.a_closes == SpecModel.get(model, "a_closes"),
-           "after #{command}: port a got #{system.a_closes} events close"
+    # Port b sends no message, and no port gets an event close.
+    assert system.a_events == [],
+           "after #{command}: the listeners of port a got #{inspect(system.a_events)}"
 
     assert Process.alive?(system.a.address) == SpecModel.get(model, "a_open")
     assert Process.alive?(system.b.address) == SpecModel.get(model, "b_open")
@@ -228,13 +216,7 @@ defmodule Web.TLA.MessagePortConformanceTest do
     if SpecModel.get(model, "b_open") do
       state = :sys.get_state(system.b.address)
       assert state.started? == SpecModel.get(model, "started")
-      assert state.peer != nil == SpecModel.get(model, "b_peer")
-
-      queue =
-        Enum.map(:queue.to_list(state.queue), fn
-          :close -> @close
-          {:message, %{record: record}} -> record.value
-        end)
+      queue = Enum.map(:queue.to_list(state.queue), & &1.record.value)
 
       assert queue == SpecModel.get(model, "queue")
     end

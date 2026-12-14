@@ -14,6 +14,7 @@ defmodule Web.MessagePortTest do
   alias Web.MessageChannel
   alias Web.MessageEvent
   alias Web.MessagePort
+  alias Web.Test.Signals
 
   doctest Web.MessagePort
   doctest Web.MessageChannel
@@ -135,11 +136,10 @@ defmodule Web.MessagePortTest do
   end
 
   describe "the events of a port" do
-    test "message, messageerror, and close are trusted" do
+    test "message and messageerror are trusted" do
       {port1, port2} = channel()
       MessagePort.onmessage(port2, forward(:message))
       MessagePort.onmessageerror(port2, forward(:error))
-      MessagePort.onclose(port2, forward(:close))
 
       :ok = MessagePort.post_message(port1, :hello)
       assert_receive {:message, %MessageEvent{type: "message", is_trusted: true}}
@@ -153,9 +153,6 @@ defmodule Web.MessagePortTest do
       link = :sys.get_state(port1.address).link
       send(port2.address, {:port_message, link, %{record: record, snapshot: Snapshot.new()}})
       assert_receive {:error, %MessageEvent{type: "messageerror", is_trusted: true}}
-
-      :ok = MessagePort.close(port1)
-      assert_receive {:close, %Web.Event{type: "close", is_trusted: true}}
     end
 
     test "during a listener, the event has the phase AT_TARGET and the current target" do
@@ -182,20 +179,22 @@ defmodule Web.MessagePortTest do
 
       port2
       |> MessagePort.add_event_listener("message", fn event ->
-        send(test, :first)
-        Web.Event.stop_immediate_propagation(event)
+        if event.data == :hello do
+          send(test, :first)
+          Web.Event.stop_immediate_propagation(event)
+        end
       end)
-      |> MessagePort.add_event_listener("message", fn -> send(test, :second) end)
-      |> MessagePort.add_event_listener("close", fn -> send(test, :closed) end)
+      |> MessagePort.add_event_listener("message", forward_data(:second))
       |> MessagePort.start()
 
       :ok = MessagePort.post_message(port1, :hello)
-      :ok = MessagePort.close(port1)
+      :ok = MessagePort.post_message(port1, :next)
 
-      # The close comes after the message: the second listener did not run.
+      # The second event comes after the first one: the second listener did
+      # not run for the first event.
       assert_receive :first
-      assert_receive :closed
-      refute_received :second
+      assert_receive {:second, :next}
+      refute_received {:second, :hello}
     end
 
     test "dispatch_event/2 gives an event that is not trusted" do
@@ -267,8 +266,6 @@ defmodule Web.MessagePortTest do
              {:add_event_listener, 4},
              {:close, 1},
              {:dispatch_event, 2},
-             {:onclose, 1},
-             {:onclose, 2},
              {:onmessage, 1},
              {:onmessage, 2},
              {:onmessageerror, 1},
@@ -565,10 +562,6 @@ defmodule Web.MessagePortTest do
       assert MessagePort.onmessage(port2, callback) == port2
       assert MessagePort.onmessage(port2) == callback
 
-      assert MessagePort.onclose(port2) == nil
-      assert MessagePort.onclose(port2, callback) == port2
-      assert MessagePort.onclose(port2) == callback
-
       assert MessagePort.onmessageerror(port2) == nil
       assert MessagePort.onmessageerror(port2, callback) == port2
       assert MessagePort.onmessageerror(port2) == callback
@@ -577,7 +570,9 @@ defmodule Web.MessagePortTest do
         MessagePort.onmessage(port2, :not_a_function)
       end
 
-      assert_raise Web.TypeError, fn -> MessagePort.onclose(port2, fn _a, _b -> :ok end) end
+      assert_raise Web.TypeError, fn ->
+        MessagePort.onmessageerror(port2, fn _a, _b -> :ok end)
+      end
     end
 
     test "a listener can be removed, and the option :once removes it after one event" do
@@ -686,54 +681,44 @@ defmodule Web.MessagePortTest do
   # ---------------------------------------------------------------------------
 
   describe "close" do
-    test "the other port gets the event close, after the messages" do
+    test "the other port gets no event, and delivers the messages that came before" do
       {port1, port2} = channel()
-      MessagePort.onclose(port1, forward(:close1))
-      MessagePort.onclose(port2, forward(:close2))
+      MessagePort.add_event_listener(port1, "close", forward(:close1))
+      MessagePort.add_event_listener(port2, "close", forward(:close2))
       MessagePort.onmessage(port2, forward_data(:got))
 
       MessagePort.post_message(port1, "last words")
       assert :ok = MessagePort.close(port1)
 
       assert_receive {:got, "last words"}
-      assert_receive {:close2, %Web.Event{type: "close", target: ^port2}}
-
-      # The port that closed gets no event.
-      refute_receive {:close1, _event}, 30
+      refute_receive {:close2, _event}, 30
+      refute_received {:close1, _event}
+      assert Process.alive?(port2.address)
     end
 
-    test "a port that did not start gets the event close immediately" do
+    test "a port that did not start keeps the messages of a port that closed" do
       {port1, port2} = channel()
-      test = self()
-
-      port2
-      |> MessagePort.add_event_listener("message", fn event -> send(test, event.data) end)
-      |> MessagePort.add_event_listener("close", fn -> send(test, :close) end)
+      MessagePort.add_event_listener(port2, "message", forward_data(:got))
 
       MessagePort.post_message(port1, 1)
       MessagePort.close(port1)
+      eventually(fn -> :queue.len(:sys.get_state(port2.address).queue) == 1 end)
+      refute_received {:got, 1}
 
-      assert_receive :close
-      refute_received 1
-
-      # The message is in the queue until the port starts.
       MessagePort.start(port2)
-      assert_receive 1
-      refute_receive :close, 30
+      assert_receive {:got, 1}
     end
 
-    test "the new holder of a port whose peer closed gets the event close" do
+    test "a port whose peer closed can move, with the messages of the peer" do
       {port1, port2} = channel()
       MessagePort.post_message(port1, "last words")
       MessagePort.close(port1)
-      eventually(fn -> :sys.get_state(port2.address).peer == nil end)
 
       moved = Web.structured_clone(port2, transfer: [port2])
-      MessagePort.onclose(moved, forward(:close))
+      MessagePort.add_event_listener(moved, "close", forward(:close))
       MessagePort.onmessage(moved, forward_data(:got))
 
       assert_receive {:got, "last words"}
-      assert_receive {:close, %Web.Event{target: ^moved}}
       refute_receive {:close, _event}, 30
       MessagePort.close(moved)
     end
@@ -759,15 +744,24 @@ defmodule Web.MessagePortTest do
       refute_receive {:got, _data}, 30
     end
 
-    test "a message to a closed port is dropped" do
+    test "a message to a closed port is lost, and a port in it closes" do
       {port1, port2} = channel()
-      MessagePort.onclose(port1, forward(:close))
+      {moved, other} = channel()
+      MessagePort.onmessage(other, forward_data(:other))
+      closed = Signals.monitor(port2.address)
+      lost = Signals.monitor(moved.address)
 
       MessagePort.close(port2)
-      assert_receive {:close, _event}
+      assert_receive {:DOWN, ^closed, :process, _pid, _reason}
 
-      assert :ok = MessagePort.post_message(port1, "nothing")
+      assert :ok = MessagePort.post_message(port1, "nothing", [moved])
+      assert_receive {:DOWN, ^lost, :process, _pid, _reason}
       assert Process.alive?(port1.address)
+
+      # The other port of the lost port stays, and gets nothing.
+      assert :ok = MessagePort.post_message(other, "to the lost port")
+      refute_receive {:other, _data}, 30
+      assert Process.alive?(other.address)
     end
 
     test "a port delivers no event after close returns" do
@@ -824,35 +818,39 @@ defmodule Web.MessagePortTest do
 
       # The test process becomes the holder of the second port.
       moved = Web.structured_clone(port2, transfer: [port2])
-      MessagePort.onclose(moved, forward(:close))
+      MessagePort.add_event_listener(moved, "close", forward(:close))
       MessagePort.start(moved)
+      ref = Signals.monitor(port1.address)
 
       Process.exit(holder, :kill)
 
-      assert_receive {:close, %Web.Event{type: "close"}}
-      eventually(fn -> not Process.alive?(port1.address) end)
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}
       assert Process.alive?(moved.address)
+      refute_receive {:close, _event}, 30
 
       MessagePort.close(moved)
     end
 
-    test "a port gets the event close when the server of the other port is killed" do
+    test "a port stays when the server of the other port is killed" do
       {port1, port2} = channel()
-      MessagePort.onclose(port1, forward(:close))
-      MessagePort.start(port1)
+      MessagePort.onmessage(port1, forward_data(:got))
+      ref = Signals.monitor(port2.address)
 
+      MessagePort.post_message(port2, "before")
+      assert_receive {:got, "before"}
       Process.exit(port2.address, :kill)
+      assert_receive {:DOWN, ^ref, :process, _pid, :killed}
 
-      assert_receive {:close, _event}
       assert :ok = MessagePort.post_message(port1, "nothing")
+      assert Process.alive?(port1.address)
     end
 
     test "Symbol.dispose closes the port" do
       {port1, port2} = channel()
-      MessagePort.onclose(port2, forward(:close))
+      ref = Signals.monitor(port1.address)
 
       assert :ok = Web.Symbol.Protocol.symbol(port1, Web.Symbol.dispose(), [])
-      assert_receive {:close, _event}
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}
 
       assert :ok = Web.Symbol.Protocol.symbol(port2, Web.Symbol.async_dispose(), [])
       assert :unsupported = Web.Symbol.Protocol.symbol(port2, Web.Symbol.iterator(), [])
@@ -949,36 +947,32 @@ defmodule Web.MessagePortTest do
     test "a transfer of the port that gets the message drops the message" do
       {port1, port2} = channel()
       MessagePort.onmessage(port2, forward_data(:got))
-      MessagePort.onclose(port1, forward(:close))
-      MessagePort.start(port1)
+      ref = Signals.monitor(port2.address)
 
       assert :ok = MessagePort.post_message(port1, "doomed", [port2])
 
       # The port is lost in the transfer: it closes.
-      assert_receive {:close, _event}
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}
       refute_received {:got, _data}
-      eventually(fn -> not Process.alive?(port2.address) end)
     end
 
     test "a closed port moves the values of the transfer list, and the ports are lost" do
       {port1, _port2} = channel()
-      {moved, other} = channel()
+      {moved, _other} = channel()
       buffer = ArrayBuffer.new("bytes")
-      MessagePort.onclose(other, forward(:close))
-      MessagePort.start(other)
+      ref = Signals.monitor(moved.address)
       MessagePort.close(port1)
 
       assert :ok = MessagePort.post_message(port1, "nothing", [buffer, moved])
 
       assert ArrayBuffer.detached?(buffer)
-      assert_receive {:close, _event}
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}
     end
 
     test "the holder of the port that gets the message becomes the holder" do
       test = self()
-      {moved, other} = channel()
-      MessagePort.onclose(other, forward(:close))
-      MessagePort.start(other)
+      {moved, _other} = channel()
+      ref = Signals.monitor(moved.address)
 
       receiver =
         spawn(fn ->
@@ -993,25 +987,24 @@ defmodule Web.MessagePortTest do
       assert_receive {:received, [new_handle]}
 
       eventually(fn -> :sys.get_state(new_handle.address).holder == receiver end)
-      refute_received {:close, _event}
+      refute_received {:DOWN, ^ref, :process, _pid, _reason}
 
       Process.exit(receiver, :kill)
-      assert_receive {:close, _event}
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}
     end
 
     test "a port in a message that is not delivered closes with the port that has it" do
       {port1, port2} = channel()
-      {moved, other} = channel()
-      MessagePort.onclose(other, forward(:close))
-      MessagePort.start(other)
+      {moved, _other} = channel()
+      ref = Signals.monitor(moved.address)
 
       # The second port did not start: the message stays in its queue.
       MessagePort.post_message(port1, "kept", [moved])
       eventually(fn -> :queue.len(:sys.get_state(port2.address).queue) == 1 end)
-      refute_received {:close, _event}
+      refute_received {:DOWN, ^ref, :process, _pid, _reason}
 
       MessagePort.close(port2)
-      assert_receive {:close, _event}
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}
     end
 
     test "a transfer while messages arrive loses no message" do
@@ -1074,7 +1067,7 @@ defmodule Web.MessagePortTest do
       Enum.each(1..3, &MessagePort.post_message(port1, &1))
       # The first message is in the mailbox of the listener process.
       eventually(fn ->
-        match?({_number, {:message, _}}, :sys.get_state(port2.address).in_flight)
+        match?({_number, %{record: _}}, :sys.get_state(port2.address).in_flight)
       end)
 
       moved = Web.structured_clone(port2, transfer: [port2])
@@ -1094,27 +1087,6 @@ defmodule Web.MessagePortTest do
       MessagePort.close(moved)
     end
 
-    test "the new holder gets the event close one time, also when one came back" do
-      {port1, port2} = channel()
-      MessagePort.onclose(port2, forward(:first_holder))
-      MessagePort.start(port2)
-      continue = block_listener(port2)
-
-      MessagePort.close(port1)
-      # The event close is in the mailbox of the listener process.
-      eventually(fn -> match?({_number, :close}, :sys.get_state(port2.address).in_flight) end)
-
-      moved = Web.structured_clone(port2, transfer: [port2])
-      MessagePort.onclose(moved, forward(:new_holder))
-      MessagePort.start(moved)
-      continue.()
-
-      assert_receive {:new_holder, %Web.Event{type: "close"}}
-      refute_receive {:new_holder, _event}, 50
-      refute_received {:first_holder, _event}
-      MessagePort.close(moved)
-    end
-
     test "a handle with a token that is not correct has no effect" do
       {port1, port2} = channel()
       MessagePort.onmessage(port2, forward_data(:got))
@@ -1129,7 +1101,6 @@ defmodule Web.MessagePortTest do
 
       # A message with a link that is not correct is ignored.
       send(port2.address, {:port_message, make_ref(), %{}})
-      send(port2.address, {:port_closed, make_ref()})
       send(port2.address, {:set_holder, make_ref(), self()})
       GenServer.cast(port2.address, :unexpected)
       assert GenServer.call(port2.address, :unexpected) == {:error, :detached}
@@ -1157,10 +1128,7 @@ defmodule Web.MessagePortTest do
 
       data_clone_error(fn -> Engine.ensure_transferable(port1) end)
       data_clone_error(fn -> Engine.detach_transferable(port1, self()) end)
-
-      # A message for a peer that closed is dropped.
-      eventually(fn -> :sys.get_state(port2.address).peer == nil end)
-      assert GenServer.call(port2.address, {port2.token, {:post, %{}}}) == :dropped
+      assert Process.alive?(port2.address)
     end
 
     test "the engine makes a channel for the process that calls it" do

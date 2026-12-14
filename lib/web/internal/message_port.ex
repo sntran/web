@@ -17,8 +17,13 @@ defmodule Web.Internal.MessagePort do
   # Each server has the pid of the server of the other port, and the two
   # servers share one reference: the link. A server sends to its peer and
   # does not wait. All the messages from one port to the other come from one
-  # process, thus they arrive in their sequence, and the notice of a close
-  # arrives after them.
+  # process, thus they arrive in their sequence.
+  #
+  # A server does not tell its peer that it closes: the HTML Standard has
+  # no event for it. The peer delivers the messages that came before the
+  # close. A message to a server that stopped is lost: in the Standard, a
+  # port that is not entangled sends no message. A port in such a message
+  # closes too, because its holder is the server that stopped.
   #
   # A server never calls a different server. Only a process that has a
   # handle calls a server. Thus two servers cannot wait for each other.
@@ -163,9 +168,6 @@ defmodule Web.Internal.MessagePort do
     _exception -> MessageEvent.__create__("messageerror", target: target)
   end
 
-  @doc false
-  def close_event(target), do: Web.Event.__create__("close", target: target)
-
   # ---------------------------------------------------------------------------
   # The server
   # ---------------------------------------------------------------------------
@@ -182,8 +184,6 @@ defmodule Web.Internal.MessagePort do
       holder: holder,
       holder_monitor: Process.monitor(holder),
       peer: nil,
-      peer_monitor: nil,
-      entangled?: false,
       started?: false,
       queue: :queue.new(),
       # The item that the listener process has now, with its number.
@@ -208,20 +208,11 @@ defmodule Web.Internal.MessagePort do
   # A message from the other port.
   @impl true
   def handle_info({:port_message, link, payload}, %{link: link} = state) do
-    {:noreply, state |> enqueue({:message, payload}) |> pump()}
-  end
-
-  # The other port closed.
-  def handle_info({:port_closed, link}, %{link: link, peer: peer} = state) when is_pid(peer) do
-    {:noreply, peer_closed(state)}
+    {:noreply, state |> enqueue(payload) |> pump()}
   end
 
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{holder_monitor: ref} = state) do
     {:stop, :normal, state}
-  end
-
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{peer_monitor: ref} = state) do
-    {:noreply, peer_closed(state)}
   end
 
   # The listener process completed the event of the item.
@@ -232,15 +223,7 @@ defmodule Web.Internal.MessagePort do
   # The listener process stopped before it started the item: a transfer
   # moved the port. The item goes back to the head of the queue.
   def handle_info({:event_returned, number}, %{in_flight: {number, item}} = state) do
-    queue =
-      if item == :close and :queue.member(:close, state.queue) do
-        # The transfer put the event `close` in the queue for the new holder.
-        state.queue
-      else
-        :queue.in_r(item, state.queue)
-      end
-
-    {:noreply, pump(%{state | in_flight: nil, queue: queue})}
+    {:noreply, pump(%{state | in_flight: nil, queue: :queue.in_r(item, state.queue)})}
   end
 
   # The port that got this port in a message gives it to its holder.
@@ -253,31 +236,22 @@ defmodule Web.Internal.MessagePort do
   @impl true
   def terminate(_reason, state) do
     MessageTarget.close(state.target)
-
-    if is_pid(state.peer) do
-      send(state.peer, {:port_closed, state.link})
-    end
-
-    :ok
   end
 
   # ---------------------------------------------------------------------------
   # Requests
   # ---------------------------------------------------------------------------
 
-  defp request({:entangle, peer}, %{entangled?: false} = state) when is_pid(peer) do
-    state = %{state | peer: peer, peer_monitor: Process.monitor(peer), entangled?: true}
-    {:reply, :ok, state}
+  defp request({:entangle, peer}, %{peer: nil} = state) when is_pid(peer) do
+    {:reply, :ok, %{state | peer: peer}}
   end
 
   defp request(:peer, state), do: {:reply, {:ok, state.peer}, state}
 
-  defp request({:post, payload}, %{peer: peer} = state) when is_pid(peer) do
-    send(peer, {:port_message, state.link, payload})
+  defp request({:post, payload}, state) do
+    send(state.peer, {:port_message, state.link, payload})
     {:reply, :sent, state}
   end
-
-  defp request({:post, _payload}, state), do: {:reply, :dropped, state}
 
   defp request(:start, state) do
     {:reply, :ok, pump(%{state | started?: true})}
@@ -296,7 +270,6 @@ defmodule Web.Internal.MessagePort do
       %{state | token: token, started?: false}
       |> set_holder(holder)
       |> start_target()
-      |> close_for_new_holder()
 
     {:reply, {:ok, token}, state}
   end
@@ -325,34 +298,6 @@ defmodule Web.Internal.MessagePort do
     %{state | holder: holder, holder_monitor: Process.monitor(holder)}
   end
 
-  # The port has no peer now, and it gets the event `close`.
-  #
-  # A port that started gets the event after the messages that the peer
-  # sent. A port that did not start gets the event immediately: the event
-  # does not wait in the port message queue, as in the HTML Standard. Thus a
-  # port that only sends learns that its peer closed.
-  defp peer_closed(state) do
-    if state.peer_monitor, do: Process.demonitor(state.peer_monitor, [:flush])
-    state = %{state | peer: nil, peer_monitor: nil}
-
-    if state.started? do
-      state |> enqueue(:close) |> pump()
-    else
-      MessageTarget.run(state.target, close_build(state), Snapshot.new())
-      state
-    end
-  end
-
-  # The listeners do not move with a port. The new holder of a port whose
-  # peer closed gets the event `close` after it starts the port.
-  defp close_for_new_holder(%{peer: nil, entangled?: true} = state) do
-    if :queue.member(:close, state.queue), do: state, else: enqueue(state, :close)
-  end
-
-  defp close_for_new_holder(state), do: state
-
-  defp close_build(state), do: {__MODULE__, :close_event, [handle(state)]}
-
   defp enqueue(state, item), do: %{state | queue: :queue.in(item, state.queue)}
 
   # Gives the next item to the listener process, when the port started and
@@ -371,7 +316,7 @@ defmodule Web.Internal.MessagePort do
 
   defp pump(state), do: state
 
-  defp deliver({:message, %{record: record, snapshot: snapshot}}, number, state) do
+  defp deliver(%{record: record, snapshot: snapshot}, number, state) do
     # The holder of this port becomes the holder of each port in the
     # message.
     Enum.each(record.ports, fn %{address: pid, token: token} ->
@@ -380,10 +325,6 @@ defmodule Web.Internal.MessagePort do
 
     build = {__MODULE__, :message_event, [record, handle(state)]}
     MessageTarget.run(state.target, build, snapshot, {self(), number})
-  end
-
-  defp deliver(:close, number, state) do
-    MessageTarget.run(state.target, close_build(state), Snapshot.new(), {self(), number})
   end
 
   defp detached_error do

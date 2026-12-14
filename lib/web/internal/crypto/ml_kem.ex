@@ -41,10 +41,15 @@ defmodule Web.Internal.Crypto.MLKEM do
   # The seed (d, z) has 64 bytes.
   @seed_size 64
 
-  @doc "The names of the parameter sets that `:crypto` of the node does not have."
+  @doc """
+  The names of the parameter sets that `:crypto` of the node does not have.
+  `:crypto.supports/1` reads only the list of the KEMs: `:crypto.supports/0`
+  also makes the list of the curves, which takes about 20 ms at the first
+  call.
+  """
   @spec absent() :: [String.t()]
   def absent do
-    kems = Keyword.get(:crypto.supports(), :kems, [])
+    kems = :crypto.supports(:kems)
     for {name, {type, _oid, _size, _ciphertext}} <- @sets, type not in kems, do: name
   end
 

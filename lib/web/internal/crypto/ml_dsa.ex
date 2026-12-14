@@ -66,10 +66,13 @@ defmodule Web.Internal.Crypto.MLDSA do
   # The seed ξ has 32 bytes.
   @seed_size 32
 
-  @doc "The names of the parameter sets that `:crypto` of the node does not have."
+  @doc """
+  The names of the parameter sets that `:crypto` of the node does not have.
+  See `Web.Internal.Crypto.MLKEM.absent/0`.
+  """
   @spec absent() :: [String.t()]
   def absent do
-    public_keys = Keyword.get(:crypto.supports(), :public_keys, [])
+    public_keys = :crypto.supports(:public_keys)
     for {name, {type, _oid, _size}} <- @sets, type not in public_keys, do: name
   end
 

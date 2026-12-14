@@ -139,6 +139,7 @@ defmodule Web.AbortSignal do
 
   alias Web.AbortSignal.Reasons
   alias Web.DOMException
+  alias Web.Internal.EventLoop
   alias Web.Internal.EventTarget.Dispatch
   alias Web.Internal.EventTarget.Listeners
   alias Web.Internal.EventTarget.Store
@@ -204,13 +205,34 @@ defmodule Web.AbortSignal do
   def timeout(ms) do
     controller = Web.AbortController.new()
     timeout_reason = DOMException.timeout_error()
-    earlier = earlier_timeouts(controller.signal.pid, ms)
 
-    # The signal keeps the earlier timeouts before its timer starts. See
-    # `tla/AbortTimeouts.tla`.
-    :ok = GenServer.call(controller.signal.pid, {:timeout_after, earlier})
-    Process.send_after(controller.signal.pid, {:abort_signal_timeout, timeout_reason}, ms)
+    case EventLoop.host() do
+      nil ->
+        earlier = earlier_timeouts(controller.signal.pid, ms)
+
+        # The signal keeps the earlier timeouts before its timer starts. See
+        # `tla/AbortTimeouts.tla`.
+        :ok = GenServer.call(controller.signal.pid, {:timeout_after, earlier})
+        Process.send_after(controller.signal.pid, {:abort_signal_timeout, timeout_reason}, ms)
+
+      {loop, _fire} = host ->
+        # The global object has an event loop: the abort is a task of the
+        # event loop, in the sequence of the steps "run steps after a
+        # timeout". See `Web.Internal.EventLoop.task_after/3`.
+        arguments = [controller.signal, timeout_reason, host, Process.group_leader()]
+        _timer = EventLoop.task_after(loop, ms, {__MODULE__, :__timeout_task__, arguments})
+    end
+
     controller.signal
+  end
+
+  @doc false
+  # The task of `timeout/1` on an event loop, in the process of the task.
+  @spec __timeout_task__(t(), DOMException.t(), EventLoop.host(), pid()) :: :ok
+  def __timeout_task__(signal, reason, host, leader) do
+    true = Process.group_leader(self(), leader)
+    :ok = EventLoop.enter(host)
+    __signal_abort__(signal, reason)
   end
 
   # The steps "run steps after a timeout" wait for the timeouts of the same

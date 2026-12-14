@@ -4,8 +4,9 @@ defmodule Web.ErrorEvent do
   HTML Standard.
 
   The steps "report an exception" make this event: `Web.report_error/1`,
-  and a listener of an event that raises, throws, or exits. The event has
-  the fields of `Web.Event`, and the functions of `Web.Event` accept it. The
+  a listener of an event that raises, throws, or exits, and a callback of
+  `Web.set_timeout/3` or `Web.set_interval/3` that fails. The event has the
+  fields of `Web.Event`, and the functions of `Web.Event` accept it. The
   other fields are the attributes of `ErrorEvent`:
 
     * `message` - a text that tells the error;

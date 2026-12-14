@@ -2457,4 +2457,30 @@ defmodule Web.TLA.ModelCheckTest do
       assert_violates(SpecModel.check("EventLoop", bug("keeps_running")), "EngineEnds")
     end
   end
+
+  describe "Timers" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("Timers"))
+    end
+
+    test "a callback that does not read the gate is found" do
+      assert_violates(SpecModel.check("Timers", bug("no_gate")), "NoLateCallback")
+    end
+
+    test "a callback that runs after the stop of the holder is found" do
+      assert_violates(SpecModel.check("Timers", bug("no_holder_check")), "NoLateCallback")
+    end
+
+    test "an interval that starts its next timer before its callback is found" do
+      assert_violates(SpecModel.check("Timers", bug("rearm_at_start")), "OneAtATime")
+    end
+
+    test "an interval that does not start its next timer is found" do
+      assert_violates(SpecModel.check("Timers", bug("no_rearm")), "Repeats")
+    end
+
+    test "an interval that starts its next timer after a clear is found" do
+      assert_violates(SpecModel.check("Timers", bug("skip_rearms")), "Quiet")
+    end
+  end
 end

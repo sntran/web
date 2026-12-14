@@ -6,7 +6,8 @@ defmodule Web.Internal.Report do
   # promises"). Each exception that the library catches in the code of a
   # user comes here: `Web.report_error/1`, a listener that fails (see
   # `Web.Internal.EventTarget.Dispatch` and `Web.Internal.EventTarget.Runner`),
-  # and a task of an event loop. Thus each report has one format.
+  # a callback of a timer (see `Web.Internal.Timer`), and a task of an event
+  # loop. Thus each report has one format.
   #
   # ## Where a report goes
   #

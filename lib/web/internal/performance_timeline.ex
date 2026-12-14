@@ -398,6 +398,19 @@ defmodule Web.Internal.PerformanceTimeline do
   end
 
   @doc """
+  The timeline of the global object of the calling process when the global
+  object has a server, or `nil`. A process that acts for the global object
+  enters it with `enter/1`, as a callback of a timer does.
+  """
+  @spec timeline() :: timeline() | nil
+  def timeline do
+    case Process.get(@server_key) do
+      {timeline, _role} -> timeline
+      nil -> nil
+    end
+  end
+
+  @doc """
   The calling process acts for the global object of `timeline` from now on:
   the callback process of the global object, or a process of a test that
   plays the role of one page of JavaScript.

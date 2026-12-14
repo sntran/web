@@ -63,16 +63,18 @@ defmodule Web.Internal.EventLoop do
   #
   # ## A task with no engine
   #
-  # The report of a rejection that no code handled is a task of the global
-  # object, with no engine that keeps it. Message 1 of such a task is
-  # `{:web_task, {module, function, args}}`: the task itself, from a
-  # process (see `task/2`). The
+  # A timer of `Web.set_timeout/3`, the abort of `Web.AbortSignal.timeout/1`,
+  # and the report of a rejection that no code handled are tasks of the
+  # global object, with no engine that keeps them. Message 1 of such a task
+  # is `{:web_task, {module, function, args}}`: the task itself, from the
+  # Erlang timer (see `task_after/3`) or from a process (see `task/2`). The
   # event loop runs it as the task of an engine: `run/1` starts a new
   # process, the engine of this one task, and sends it message 2. The
   # process applies the function, sends message 3 with the count 0, and
   # stops. Thus the event loop needs no other message, and the task process
   # starts only when the task runs. In `tla/EventLoop.tla`, this process is
-  # an engine with one task in its queue.
+  # an engine with one task in its queue; `tla/Timers.tla` has the steps of
+  # the task of a timer.
   #
   # ## The host
   #
@@ -269,5 +271,22 @@ defmodule Web.Internal.EventLoop do
       when is_pid(loop) and is_atom(module) and is_atom(function) and is_list(args) do
     send(loop, {:web_task, task})
     :ok
+  end
+
+  @doc """
+  Queues a task with no engine on the event loop `loop` after `ms`
+  milliseconds: the Erlang timer sends message 1. Returns the reference of
+  the timer, for `:erlang.cancel_timer/2`.
+
+  The timers of one process with the same or a later end send their
+  messages in the sequence in which the process started them. Thus the
+  tasks run in the sequence of the steps "run steps after a timeout" of
+  the HTML Standard.
+  """
+  @spec task_after(pid(), non_neg_integer(), task()) :: reference()
+  def task_after(loop, ms, {module, function, args} = task)
+      when is_pid(loop) and is_integer(ms) and ms >= 0 and is_atom(module) and is_atom(function) and
+             is_list(args) do
+    :erlang.send_after(ms, loop, {:web_task, task})
   end
 end

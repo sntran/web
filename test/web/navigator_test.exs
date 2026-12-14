@@ -10,4 +10,8 @@ defmodule Web.NavigatorTest do
     assert Navigator.user_agent() == HTTP.user_agent()
     assert Navigator.user_agent() =~ ~r{\Aweb/\d+\.\d+\.\d+}
   end
+
+  test "locks gives the LockManager object" do
+    assert Navigator.locks() == %Web.LockManager{}
+  end
 end

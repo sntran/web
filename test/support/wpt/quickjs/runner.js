@@ -282,7 +282,7 @@ globalThis.fetch = (input, init) => {
   const reply = request({ t: "resource", p: path });
   if ("error" in reply) return Promise.reject(new TypeError(reply.error.$err.message));
   // A file that is not UTF-8 comes as its bytes.
-  const body = typeof reply.ok === "string" ? reply.ok : new Uint8Array(reply.ok.$b);
+  const body = typeof reply.ok === "string" ? reply.ok : Uint8Array.fromBase64(reply.ok.$b);
   const bytes = typeof body === "string" ? null : body;
   return Promise.resolve({
     ok: true,

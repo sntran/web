@@ -299,6 +299,8 @@
   // A buffer goes with all its bytes, and a view with its bounds. A
   // detached buffer has no bytes (`d`). A resizable buffer has its maximum
   // length (`m`), and a view that tracks the length of its buffer has `tr`.
+  // The bytes go as base64 text: a JSON array of numbers is slow to make
+  // and to read for a large buffer.
   function bufferValue(value) {
     const isView = ArrayBuffer.isView(value);
     const buffer = isView ? value.buffer : value;
@@ -310,7 +312,7 @@
     if (key > 0 && callBuffers.length > 0) callBuffers[callBuffers.length - 1].set(key, buffer);
     const entry = { k: key };
     if (buffer.detached) entry.d = 1;
-    else entry.b = Array.from(new Uint8Array(buffer));
+    else entry.b = new Uint8Array(buffer).toBase64();
     if (!buffer.detached && buffer.resizable) entry.m = buffer.maxByteLength;
     if (isView) {
       entry.o = value.byteOffset;
@@ -346,7 +348,8 @@
   }
 
   // The changes of the watched buffers since the last request: the bytes
-  // that JavaScript wrote, or a detach.
+  // that JavaScript wrote, or a detach. The copy is the base64 text of the
+  // bytes that the library knows.
   function bufferChanges() {
     const changes = [];
     for (const [key, entry] of watched) {
@@ -355,10 +358,10 @@
         changes.push([key, "detached"]);
         continue;
       }
-      const bytes = new Uint8Array(entry.buffer);
-      if (bytes.length !== entry.copy.length || bytes.some((b, i) => b !== entry.copy[i])) {
-        entry.copy = bytes.slice();
-        changes.push([key, Array.from(bytes)]);
+      const bytes = new Uint8Array(entry.buffer).toBase64();
+      if (bytes !== entry.copy) {
+        entry.copy = bytes;
+        changes.push([key, bytes]);
       }
     }
     return changes;
@@ -397,11 +400,9 @@
     if (cached !== undefined) return cached;
     let buffer = entry.k === undefined ? undefined : watched.get(entry.k)?.buffer;
     if (buffer === undefined) {
-      buffer = new ArrayBuffer(entry.d ? 0 : entry.b.length, bufferOptions(entry));
-      if (!entry.d) new Uint8Array(buffer).set(entry.b);
-      if (entry.d) buffer.transfer();
+      buffer = newBuffer(entry);
       if (entry.k !== undefined && !entry.d) {
-        watched.set(entry.k, { buffer, copy: new Uint8Array(buffer).slice() });
+        watched.set(entry.k, { buffer, copy: entry.b });
         bufferKeys.set(buffer, entry.k);
       }
     }
@@ -415,6 +416,16 @@
   // The options of a resizable buffer of the library.
   function bufferOptions(entry) {
     return entry.m === undefined ? undefined : { maxByteLength: entry.m };
+  }
+
+  // A new buffer with the bytes of an entry of the library (base64 text),
+  // or a detached buffer.
+  function newBuffer(entry) {
+    const bytes = entry.d ? new Uint8Array(0) : Uint8Array.fromBase64(entry.b);
+    const buffer = new ArrayBuffer(bytes.length, bufferOptions(entry));
+    if (entry.d) buffer.transfer();
+    else new Uint8Array(buffer).set(bytes);
+    return buffer;
   }
 
   const arrayBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
@@ -1177,10 +1188,7 @@
       case "r": return keep(new RegExp(deserializeString(node.s), node.f));
       case "dx": return keep(new DOMException(deserializeString(node.m), deserializeString(node.n)));
       case "ab": {
-        const buffer = new ArrayBuffer(node.d ? 0 : node.b.length, bufferOptions(node));
-        if (node.d) buffer.transfer();
-        else new Uint8Array(buffer).set(node.b);
-        return keep(buffer);
+        return keep(newBuffer(node));
       }
       case "v": {
         const buffer = deserialize(node.ab, memory);
@@ -1334,7 +1342,7 @@
     if ("$sd" in value) return structuredValue(value);
     if ("$n" in value) return Number(value.$n);
     if ("$ab" in value) return libraryBuffer(value.$ab);
-    if ("$b" in value) return new Uint8Array(value.$b);
+    if ("$b" in value) return Uint8Array.fromBase64(value.$b);
     if ("$h" in value) return wrap(value.$h, value.$c, value.$i === 1);
     if ("$o" in value) {
       const object = {};
@@ -1378,9 +1386,9 @@
       return object;
     }
     switch (t.idlType) {
-      case "ByteString": return latin1(typeof value === "string" ? utf8Bytes(value) : value.$b);
+      case "ByteString": return latin1(typeof value === "string" ? utf8Bytes(value) : Uint8Array.fromBase64(value.$b));
       case "DOMString":
-      case "USVString": return typeof value === "string" ? value : utf8Text(value.$b);
+      case "USVString": return typeof value === "string" ? value : utf8Text(Uint8Array.fromBase64(value.$b));
       case "undefined": return undefined;
       case "boolean": return Boolean(value);
     }
@@ -1567,7 +1575,7 @@
       const view = ArrayBuffer.isView(target)
         ? new Uint8Array(target.buffer, target.byteOffset, target.byteLength)
         : new Uint8Array(target);
-      view.set(out.b.slice(0, view.length));
+      view.set(Uint8Array.fromBase64(out.b).subarray(0, view.length));
     }
     // An operation that fills its buffer argument returns the argument.
     if (reply.ok !== null && typeof reply.ok === "object" && "$arg" in reply.ok) return { $js: reference(originals[reply.ok.$arg]) };

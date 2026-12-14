@@ -1575,7 +1575,7 @@ defmodule Web.Test.QuickJS.Bridge do
     if Web.ArrayBuffer.detached?(view.buffer) do
       {:ok, %{"$arg" => index}}
     else
-      bytes = :binary.bin_to_list(Web.Uint8Array.to_binary(view))
+      bytes = Base.encode64(Web.Uint8Array.to_binary(view))
       {:ok, %{"$arg" => index}, [%{"i" => index, "b" => bytes}]}
     end
   end
@@ -1587,7 +1587,7 @@ defmodule Web.Test.QuickJS.Bridge do
         if Web.ArrayBuffer.detached?(buffer.buffer) do
           {:ok, encode(value)}
         else
-          bytes = :binary.bin_to_list(Web.Uint8Array.to_binary(buffer))
+          bytes = Base.encode64(Web.Uint8Array.to_binary(buffer))
           {:ok, encode(value), [%{"i" => index, "b" => bytes}]}
         end
 
@@ -2600,10 +2600,10 @@ defmodule Web.Test.QuickJS.Bridge do
     :ok
   end
 
-  # The struct with the bytes that JavaScript has. A resizable buffer takes
-  # their length too.
+  # The struct with the bytes that JavaScript has (base64 text). A resizable
+  # buffer takes their length too.
   defp with_bytes(buffer, bytes) do
-    data = :erlang.list_to_binary(bytes)
+    data = Base.decode64!(bytes)
 
     if Web.ArrayBuffer.resizable?(buffer),
       do: %{Web.ArrayBuffer.resize(buffer, byte_size(data)) | data: data},
@@ -2641,9 +2641,9 @@ defmodule Web.Test.QuickJS.Bridge do
   defp new_buffer(%{"d" => 1}), do: Web.ArrayBuffer.detach(Web.ArrayBuffer.new(0))
 
   defp new_buffer(%{"b" => bytes, "m" => max}),
-    do: Web.ArrayBuffer.new(:erlang.list_to_binary(bytes), max_byte_length: max)
+    do: Web.ArrayBuffer.new(Base.decode64!(bytes), max_byte_length: max)
 
-  defp new_buffer(%{"b" => bytes}), do: Web.ArrayBuffer.new(:erlang.list_to_binary(bytes))
+  defp new_buffer(%{"b" => bytes}), do: Web.ArrayBuffer.new(Base.decode64!(bytes))
 
   defp put_buffer(key, buffer), do: put(:buffers, Map.put(get(:buffers), key, buffer))
 
@@ -2718,7 +2718,8 @@ defmodule Web.Test.QuickJS.Bridge do
     buffer |> buffer_fields() |> Map.merge(bounds) |> Map.merge(watch_buffer(buffer, view))
   end
 
-  # The bytes of a buffer, and the maximum length of a resizable buffer.
+  # The bytes of a buffer (base64 text), and the maximum length of a
+  # resizable buffer.
   defp buffer_fields(buffer) do
     cond do
       Web.ArrayBuffer.detached?(buffer) ->
@@ -2726,12 +2727,12 @@ defmodule Web.Test.QuickJS.Bridge do
 
       Web.ArrayBuffer.resizable?(buffer) ->
         %{
-          "b" => :binary.bin_to_list(to_string(buffer)),
+          "b" => Base.encode64(to_string(buffer)),
           "m" => Web.ArrayBuffer.max_byte_length(buffer)
         }
 
       true ->
-        %{"b" => :binary.bin_to_list(buffer.data)}
+        %{"b" => Base.encode64(buffer.data)}
     end
   end
 
@@ -3144,7 +3145,7 @@ defmodule Web.Test.QuickJS.Bridge do
   defp encode(value) when is_atom(value), do: Atom.to_string(value)
 
   defp encode(value) when is_binary(value) do
-    if String.valid?(value), do: value, else: %{"$b" => :binary.bin_to_list(value)}
+    if String.valid?(value), do: value, else: %{"$b" => Base.encode64(value)}
   end
 
   defp encode(list) when is_list(list), do: Enum.map(list, &encode/1)

@@ -378,6 +378,15 @@ defmodule Web.Test.QuickJS.WPT do
       # of this file alone passed 20 times of 20.
       {:test, "websockets/stream/tentative/backpressure-receive.any.js",
        "backpressure should be applied to received messages", @fast_send},
+      # The test writes one message of 8 MiB while the server reads nothing
+      # for 2 seconds, and expects that the write takes these 2 seconds. A
+      # write of the library is complete when the socket took the bytes,
+      # and a socket of the VM takes the 8 MiB at once (in about 10 ms). The
+      # test passed only while the bridge sent the bytes as a JSON array of
+      # numbers: the conversion took more than 2 seconds.
+      {:test, "websockets/stream/tentative/backpressure-send.any.js",
+       "backpressure should be applied to sent messages",
+       "library: a write is complete when the socket takes the bytes, and a socket of the VM takes the 8 MiB of the message at once"},
       # The library has no SharedArrayBuffer: a shared buffer goes to the
       # library as a buffer that is not shared.
       {:test, "websockets/stream/tentative/write.any.js",

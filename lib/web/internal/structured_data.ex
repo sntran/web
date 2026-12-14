@@ -18,26 +18,44 @@ defmodule Web.Internal.StructuredData do
   # The algorithm reads the input one time to find the values that cannot
   # be cloned. It builds a new term only when the input has a value with an
   # identity.
+  #
+  # A value of the transfer list moves: a buffer is detached, a port gets a
+  # new handle, and a stream gets a new stream that locks it (see
+  # `Web.Internal.StreamTransfer`). A part of the value that refers to a
+  # value of the transfer list is a node with the key `{:transfer, index}`,
+  # with the position of the value in the transfer list.
 
   alias Web.ArrayBuffer
   alias Web.Blob
   alias Web.DOMException
   alias Web.File
   alias Web.Internal.MessagePort, as: PortEngine
+  alias Web.Internal.StreamTransfer
   alias Web.MessagePort
+  alias Web.ReadableStream
+  alias Web.TransformStream
   alias Web.TypeError
   alias Web.Uint8Array
+  alias Web.WritableStream
 
   defmodule Record do
     @moduledoc false
 
     # `plain` is true when `value` has no `Node`. Then `value` is the result.
     # `ports` has the new handles of the message ports of the transfer list,
-    # in the sequence of that list.
+    # in the sequence of that list. `transferred` has the value of each
+    # position of the transfer list that moved to a new value:
+    # `{:port, position}` for the port at `position` of `ports`, or the new
+    # stream of a stream.
     @enforce_keys [:value, :plain]
-    defstruct [:value, :plain, ports: []]
+    defstruct [:value, :plain, ports: [], transferred: %{}]
 
-    @type t :: %__MODULE__{value: term(), plain: boolean(), ports: [map()]}
+    @type t :: %__MODULE__{
+            value: term(),
+            plain: boolean(),
+            ports: [map()],
+            transferred: %{non_neg_integer() => term()}
+          }
   end
 
   defmodule Node do
@@ -85,7 +103,8 @@ defmodule Web.Internal.StructuredData do
         {value, true}
       end
 
-    %Record{value: tree, plain: plain?, ports: move(transfer, holder)}
+    {ports, transferred} = move(transfer, holder)
+    %Record{value: tree, plain: plain?, ports: ports, transferred: transferred}
   end
 
   @doc """
@@ -102,20 +121,31 @@ defmodule Web.Internal.StructuredData do
   ports.
   """
   @spec deserialize_with_ports(Record.t()) :: {term(), [MessagePort.t()]}
-  def deserialize_with_ports(%Record{value: value, plain: true, ports: ports}) do
-    {value, Enum.map(ports, &PortEngine.deserialize/1)}
+  def deserialize_with_ports(%Record{} = record) do
+    ports = Enum.map(record.ports, &PortEngine.deserialize/1)
+    {revive_value(record, ports), ports}
   end
 
-  def deserialize_with_ports(%Record{value: tree, plain: false, ports: ports}) do
-    ports = Enum.map(ports, &PortEngine.deserialize/1)
+  defp revive_value(%Record{value: value, plain: true}, _ports), do: value
 
+  defp revive_value(%Record{value: tree, transferred: transferred}, ports) do
     memo =
-      ports
-      |> Enum.with_index()
-      |> Map.new(fn {port, index} -> {{:port, index}, port} end)
+      Map.new(transferred, fn
+        {index, {:port, position}} -> {{:transfer, index}, Enum.at(ports, position)}
+        {index, stream} -> {{:transfer, index}, stream}
+      end)
 
     {value, _memo} = revive(tree, memo)
-    {value, ports}
+    value
+  end
+
+  @doc """
+  Gives the new streams of the record to `holder`: the holder of the port
+  that gets the message. See `Web.Internal.StreamTransfer`.
+  """
+  @spec hold(Record.t(), pid()) :: :ok
+  def hold(%Record{transferred: transferred}, holder) do
+    Enum.each(transferred, fn {_index, value} -> StreamTransfer.hold(value, holder) end)
   end
 
   # ---------------------------------------------------------------------------
@@ -147,23 +177,38 @@ defmodule Web.Internal.StructuredData do
   end
 
   # The map from the identity of each value of the transfer list to its
-  # position in the list.
+  # position in the list. A transform stream also claims the identities of
+  # its two streams: a list with a transform stream and one of its streams
+  # cannot transfer the two, as in the Streams Standard.
   defp transfer_keys!(transfer) do
-    transfer
-    |> Enum.with_index()
-    |> Enum.reduce(%{}, fn {item, index}, keys ->
-      key = transfer_key!(item)
+    {keys, _claimed} =
+      transfer
+      |> Enum.with_index()
+      |> Enum.reduce({%{}, %{}}, fn {item, index}, {keys, claimed} ->
+        key = transfer_key!(item)
 
-      if is_map_key(keys, key) do
-        data_clone_error!("The transfer list has the same value two times.")
-      end
+        if is_map_key(keys, key) do
+          data_clone_error!("The transfer list has the same value two times.")
+        end
 
-      Map.put(keys, key, index)
-    end)
+        parts = transfer_parts(item)
+
+        if Enum.any?([key | parts], &is_map_key(claimed, &1)) do
+          data_clone_error!("The transfer list has a TransformStream and one of its streams.")
+        end
+
+        claimed = Map.merge(claimed, Map.from_keys([key | parts], true))
+        {Map.put(keys, key, index), claimed}
+      end)
+
+    keys
   end
 
   defp transfer_key!(%ArrayBuffer{} = buffer), do: buffer_key(buffer)
   defp transfer_key!(%MessagePort{} = port), do: port_key(port)
+  defp transfer_key!(%ReadableStream{} = stream), do: stream_key(stream)
+  defp transfer_key!(%WritableStream{} = stream), do: stream_key(stream)
+  defp transfer_key!(%TransformStream{} = stream), do: stream_key(stream)
 
   defp transfer_key!(other) do
     data_clone_error!("A value of the transfer list cannot be transferred: #{inspect(other)}")
@@ -178,6 +223,21 @@ defmodule Web.Internal.StructuredData do
 
   defp port_key(%MessagePort{address: address, token: token}), do: {MessagePort, address, token}
 
+  # A stream with no process has the reference of its bytes.
+  defp stream_key(%ReadableStream{controller_pid: nil, lazy: %{ref: ref}}),
+    do: {ReadableStream, ref}
+
+  defp stream_key(%ReadableStream{controller_pid: pid}), do: {ReadableStream, pid}
+  defp stream_key(%WritableStream{controller_pid: pid}), do: {WritableStream, pid}
+
+  defp stream_key(%TransformStream{readable: readable, writable: writable}),
+    do: {TransformStream, stream_key(readable), stream_key(writable)}
+
+  defp transfer_parts(%TransformStream{readable: readable, writable: writable}),
+    do: [stream_key(readable), stream_key(writable)]
+
+  defp transfer_parts(_item), do: []
+
   defp attached!(%ArrayBuffer{} = buffer) do
     if ArrayBuffer.detached?(buffer) do
       data_clone_error!("A detached ArrayBuffer cannot be transferred.")
@@ -186,15 +246,54 @@ defmodule Web.Internal.StructuredData do
 
   defp attached!(%MessagePort{} = port), do: PortEngine.ensure_transferable(port)
 
-  # Detaches the buffers, and gives the ports to their new holder.
-  defp move(transfer, holder) do
-    Enum.flat_map(transfer, fn
-      %ArrayBuffer{} = buffer ->
-        ArrayBuffer.detach(buffer)
-        []
+  # The transfer steps of a stream: a stream that is locked cannot transfer.
+  defp attached!(%module{} = stream) do
+    if StreamTransfer.locked?(stream) do
+      data_clone_error!("A #{inspect(module)} that is locked cannot be transferred.")
+    end
+  end
 
-      %MessagePort{} = port ->
-        [PortEngine.detach_transferable(port, holder)]
+  # Makes the new streams, detaches the buffers, and gives the ports to
+  # their new holder. Returns the fields of the ports, and the map of
+  # `Record.transferred`.
+  defp move(transfer, holder) do
+    indexed = Enum.with_index(transfer)
+    streams = move_streams(indexed, holder)
+
+    {ports, transferred} =
+      Enum.reduce(indexed, {[], streams}, fn
+        {%ArrayBuffer{} = buffer, _index}, acc ->
+          ArrayBuffer.detach(buffer)
+          acc
+
+        {%MessagePort{} = port, index}, {ports, transferred} ->
+          fields = PortEngine.detach_transferable(port, holder)
+          {[fields | ports], Map.put(transferred, index, {:port, length(ports)})}
+
+        {_stream, _index}, acc ->
+          acc
+      end)
+
+    {Enum.reverse(ports), transferred}
+  end
+
+  # The streams move first. A stream that a different process locked after
+  # the check raises, and the streams before it go back: nothing changes.
+  defp move_streams(indexed, holder) do
+    Enum.reduce(indexed, %{}, fn
+      {%module{} = stream, index}, moved
+      when module in [ReadableStream, WritableStream, TransformStream] ->
+        case StreamTransfer.transfer(stream, holder) do
+          {:ok, new_stream} ->
+            Map.put(moved, index, new_stream)
+
+          :error ->
+            StreamTransfer.undo(Map.values(moved))
+            data_clone_error!("A #{inspect(module)} that is locked cannot be transferred.")
+        end
+
+      _other, moved ->
+        moved
     end)
   end
 
@@ -253,6 +352,17 @@ defmodule Web.Internal.StructuredData do
     true
   end
 
+  # A stream is transferable, not serializable: only a stream of the
+  # transfer list can be in the value.
+  defp scan(%module{} = stream, _special?, env)
+       when module in [ReadableStream, WritableStream, TransformStream] do
+    if not is_map_key(env.transfer, stream_key(stream)) do
+      data_clone_error!("A #{inspect(module)} cannot be cloned. Put it in the transfer list.")
+    end
+
+    true
+  end
+
   defp scan(%Regex{}, _special?, _env), do: true
 
   defp scan(%module{}, _special?, _env) when module in [Record, Node] do
@@ -261,16 +371,13 @@ defmodule Web.Internal.StructuredData do
 
   # These structs are not data, also when they have no pid at this time:
   # a promise that is settled, a signal that is aborted, a response with no
-  # body, a stream that has no process yet. The Standards do not make them
-  # serializable. A stream is transferable in the HTML Standard, not
-  # serializable.
+  # body. The Standards do not make them serializable.
   @live [
     Web.Request,
     Web.Response,
     Web.Promise,
     Web.AbortSignal,
-    Web.AbortController,
-    Web.ReadableStream
+    Web.AbortController
   ]
 
   defp scan(%module{}, _special?, _env) when module in @live do
@@ -395,9 +502,17 @@ defmodule Web.Internal.StructuredData do
     end)
   end
 
+  # A value of the transfer list: the record has its new value. See
+  # `Record.transferred`.
   defp build(%MessagePort{} = port, ctx) do
     index = Map.fetch!(ctx.transfer, port_key(port))
-    {%Node{type: :message_port, key: {:port, index}}, ctx}
+    {%Node{type: :transferred, key: {:transfer, index}}, ctx}
+  end
+
+  defp build(%module{} = stream, ctx)
+       when module in [ReadableStream, WritableStream, TransformStream] do
+    index = Map.fetch!(ctx.transfer, stream_key(stream))
+    {%Node{type: :transferred, key: {:transfer, index}}, ctx}
   end
 
   # A compiled pattern is not valid on a different node. The record has the

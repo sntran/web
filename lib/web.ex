@@ -238,10 +238,11 @@ defmodule Web do
 
   The function raises `Web.DOMException` with the name `DataCloneError` for
   a value that refers to something that runs: a pid, a port, a reference,
-  or a function. Thus a stream cannot be cloned. A `Web.Promise`, a
-  `Web.AbortSignal`, a `Web.AbortController`, a `Web.Request`, and a
-  `Web.Response` cannot be cloned in each of their states. A
-  `Web.MessagePort` can only be transferred.
+  or a function. A `Web.Promise`, a `Web.AbortSignal`, a
+  `Web.AbortController`, a `Web.Request`, and a `Web.Response` cannot be
+  cloned in each of their states. A `Web.MessagePort`, a
+  `Web.ReadableStream`, a `Web.WritableStream`, and a `Web.TransformStream`
+  can only be transferred.
 
   A struct of an interface that the Standards do not make serializable
   cannot be cloned, as in a browser: a `Web.Headers`, a `Web.FormData`, a
@@ -251,9 +252,13 @@ defmodule Web do
 
   ## Options
 
-    * `:transfer` - a list of `Web.ArrayBuffer` and `Web.MessagePort`
-      values to move, not to copy. The function detaches each one: the
-      clone has the bytes of a buffer, and a new handle to a port.
+    * `:transfer` - a list of `Web.ArrayBuffer`, `Web.MessagePort`,
+      `Web.ReadableStream`, `Web.WritableStream`, and `Web.TransformStream`
+      values to move, not to copy. The function detaches each buffer and
+      each port: the clone has the bytes of a buffer, and a new handle to a
+      port. The clone has a new stream for each stream, and the stream of
+      the list is locked: see "Transfer" in `Web.ReadableStream`. A stream
+      that is locked cannot be transferred.
 
   The function changes nothing when it raises.
 
@@ -266,6 +271,11 @@ defmodule Web do
       iex> clone = Web.structured_clone(buffer, transfer: [buffer])
       iex> {to_string(clone), Web.ArrayBuffer.detached?(buffer)}
       {"hello", true}
+
+      iex> stream = Web.ReadableStream.from(["a", "b"])
+      iex> clone = Web.structured_clone(stream, transfer: [stream])
+      iex> {Enum.to_list(clone), Web.ReadableStream.locked?(stream)}
+      {["a", "b"], true}
 
       iex> Web.structured_clone(self())
       ** (Web.DOMException) A pid cannot be cloned.

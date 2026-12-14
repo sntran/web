@@ -6,6 +6,23 @@ defmodule Web.WritableStream do
   the slots of the stream, and the functions of the underlying sink run in
   the worker of the stream. A writer from `get_writer/1` has the lock: only
   that writer can write to the stream.
+
+  ## Transfer
+
+  A writable stream moves with `Web.structured_clone/2` and
+  `Web.MessagePort.post_message/3`, as a readable stream does (see
+  "Transfer" in `Web.ReadableStream`). The clone has a new stream that
+  belongs to the process that gets it, and the stream of the list is locked.
+
+  The new stream has the high water mark 1. A write waits until the stream
+  of the list is ready, then it writes a structured clone of the chunk, and
+  completes. The close and the abort go to the stream of the list after the
+  writes, and do not wait for it. A chunk that cannot be cloned rejects the
+  write, puts the new stream in the errored state with a `DataCloneError`,
+  and aborts the stream of the list with that error. An abort with a reason
+  that cannot be cloned rejects with a `DataCloneError`, and aborts the
+  stream of the list with that error. An error of the stream of the list
+  puts the new stream in the errored state with a clone of the reason.
   """
 
   use Web.Stream

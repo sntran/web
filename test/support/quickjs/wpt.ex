@@ -312,85 +312,65 @@ defmodule Web.Test.QuickJS.WPT do
     safe = "html/infrastructure/safe-passing-of-structured-data/"
     stack = safe <> "structured-cloning-error-stack"
 
-    # The tests of each clone are in a battery of tests, which two files run:
-    # see `battery_causes/1`.
-    battery = [
-      "html/webappapis/structured-clone/structured-clone.any.js",
-      safe <> "messagechannel.any.js",
-      safe <> "window-postmessage.window.js"
-    ]
-
-    Enum.flat_map(battery, &battery_causes/1) ++
-      [
-        # The document of the runner has only a title: see `runner.js`. These
-        # tests make an iframe or another element.
-        {:path, "webmessaging/Channel_postMessage_transfer_xsite_incoming_messages.window.js",
-         no_elements},
-        {:path, "webmessaging/postMessage_MessagePorts_xsite.sub.window.js", no_elements},
-        {:path, "webmessaging/broadcastchannel/origin.window.js", no_elements},
-        {:path, "webmessaging/message-channels/detached-iframe.window.js", no_elements},
-        {:test, stack <> "-optional.sub.window.js", ~r/iframe\)$/, no_elements},
-        {:test, stack <> ".window.js",
-         "structuredClone() preserves .stack on a thrown DOMException", no_elements},
-        # A canvas, an image, and a `FileList` of HTML are not in the scope
-        # of the library.
-        {:test, safe <> "transfer-errors.window.js", ~r/ImageBitmap/, @no_images},
-        {:test, safe <> "window-postmessage.window.js", ~r/ImageData|ImageBitmap 1x1/,
-         @no_images},
-        {:test, safe <> "window-postmessage.window.js", ~r/FileList/,
-         "scope: the library has no FileList"},
-        # The layer reads the message, and runs its getters, before the call
-        # of the library. The library checks the transfer list before it
-        # reads the message, as the HTML Standard specifies: in JavaScript,
-        # the getter of the test throws first.
-        {:test, safe <> "transfer-errors.window.js",
-         ~r/^Cannot transfer the same (ArrayBuffer|MessagePort) twice$/,
-         "runner: the layer reads the message before the library checks the transfer list"},
-        # A DOMException of JavaScript becomes a `Web.DOMException`, which has
-        # a name and a message. The library cannot keep a stack of JavaScript:
-        # the clone has a new stack. The Standard makes a stack optional.
-        {:test, stack <> ".window.js", "structuredClone() preserves .stack on DOMException",
-         no_stack},
-        {:test, stack <> "-optional.sub.window.js",
-         "page-created DOMException (structuredClone())", no_stack},
-        # Each error of QuickJS has its stack as an own property: also the
-        # error that the test makes.
-        {:test, stack <> ".window.js",
-         "structuredClone() preserves .stack via [[Stack]] internal slot, not as own property",
-         "runner: an error of QuickJS has the own property stack"},
-        # QuickJS has `SharedArrayBuffer`. A page with no COOP and no COEP is
-        # not cross-origin isolated, and has no such global.
-        {:test, safe <> "shared-array-buffers/no-coop-coep.https.any.js",
-         "SharedArrayBuffer constructor does not exist without COOP+COEP",
-         "runner: QuickJS has SharedArrayBuffer also with no cross-origin isolation"},
-        {:path, safe <> "shared-array-buffers/serialization-via-idb.any.js",
-         "scope: the library has no IndexedDB"},
-        # The library sends the message to the process of each other channel
-        # at once. That process fires the event before the call returns, thus
-        # before the next statement closes the channel. In a browser, the
-        # task of the event checks the closed flag of the channel later.
-        {:test, "webmessaging/broadcastchannel/basics.any.js",
-         "messages aren't delivered to a port closed after calling postMessage.",
-         "runner: the library does the steps of a later task before the call returns"},
-        # The library has no document, thus no origin: the origin of a message
-        # of a `BroadcastChannel` is the name of the node.
-        {:test, "webmessaging/broadcastchannel/basics.any.js",
-         "postMessage results in correct event",
-         "scope: a library has no document, thus no origin and no header Origin"},
-        # `userActivation` of `MessageEvent` is a tentative feature: it is not
-        # in the HTML Standard. A server runtime has no user activation.
-        {:path, "webmessaging/message-channels/user-activation.tentative.any.js",
-         "scope: a server runtime has no user activation"}
-      ]
-  end
-
-  defp battery_causes(path) do
     [
-      # The Streams Standard makes a `ReadableStream` transferable. The
-      # library cannot transfer a stream: a test of a subclass thus has no
-      # precondition.
-      {:test, path, "A subclass instance will be received as its closest transferable superclass",
-       "library: a ReadableStream is not transferable"}
+      # The document of the runner has only a title: see `runner.js`. These
+      # tests make an iframe or another element.
+      {:path, "webmessaging/Channel_postMessage_transfer_xsite_incoming_messages.window.js",
+       no_elements},
+      {:path, "webmessaging/postMessage_MessagePorts_xsite.sub.window.js", no_elements},
+      {:path, "webmessaging/broadcastchannel/origin.window.js", no_elements},
+      {:path, "webmessaging/message-channels/detached-iframe.window.js", no_elements},
+      {:test, stack <> "-optional.sub.window.js", ~r/iframe\)$/, no_elements},
+      {:test, stack <> ".window.js",
+       "structuredClone() preserves .stack on a thrown DOMException", no_elements},
+      # A canvas, an image, and a `FileList` of HTML are not in the scope
+      # of the library.
+      {:test, safe <> "transfer-errors.window.js", ~r/ImageBitmap/, @no_images},
+      {:test, safe <> "window-postmessage.window.js", ~r/ImageData|ImageBitmap 1x1/, @no_images},
+      {:test, safe <> "window-postmessage.window.js", ~r/FileList/,
+       "scope: the library has no FileList"},
+      # The layer reads the message, and runs its getters, before the call
+      # of the library. The library checks the transfer list before it
+      # reads the message, as the HTML Standard specifies: in JavaScript,
+      # the getter of the test throws first.
+      {:test, safe <> "transfer-errors.window.js",
+       ~r/^Cannot transfer the same (ArrayBuffer|MessagePort) twice$/,
+       "runner: the layer reads the message before the library checks the transfer list"},
+      # A DOMException of JavaScript becomes a `Web.DOMException`, which has
+      # a name and a message. The library cannot keep a stack of JavaScript:
+      # the clone has a new stack. The Standard makes a stack optional.
+      {:test, stack <> ".window.js", "structuredClone() preserves .stack on DOMException",
+       no_stack},
+      {:test, stack <> "-optional.sub.window.js", "page-created DOMException (structuredClone())",
+       no_stack},
+      # Each error of QuickJS has its stack as an own property: also the
+      # error that the test makes.
+      {:test, stack <> ".window.js",
+       "structuredClone() preserves .stack via [[Stack]] internal slot, not as own property",
+       "runner: an error of QuickJS has the own property stack"},
+      # QuickJS has `SharedArrayBuffer`. A page with no COOP and no COEP is
+      # not cross-origin isolated, and has no such global.
+      {:test, safe <> "shared-array-buffers/no-coop-coep.https.any.js",
+       "SharedArrayBuffer constructor does not exist without COOP+COEP",
+       "runner: QuickJS has SharedArrayBuffer also with no cross-origin isolation"},
+      {:path, safe <> "shared-array-buffers/serialization-via-idb.any.js",
+       "scope: the library has no IndexedDB"},
+      # The library sends the message to the process of each other channel
+      # at once. That process fires the event before the call returns, thus
+      # before the next statement closes the channel. In a browser, the
+      # task of the event checks the closed flag of the channel later.
+      {:test, "webmessaging/broadcastchannel/basics.any.js",
+       "messages aren't delivered to a port closed after calling postMessage.",
+       "runner: the library does the steps of a later task before the call returns"},
+      # The library has no document, thus no origin: the origin of a message
+      # of a `BroadcastChannel` is the name of the node.
+      {:test, "webmessaging/broadcastchannel/basics.any.js",
+       "postMessage results in correct event",
+       "scope: a library has no document, thus no origin and no header Origin"},
+      # `userActivation` of `MessageEvent` is a tentative feature: it is not
+      # in the HTML Standard. A server runtime has no user activation.
+      {:path, "webmessaging/message-channels/user-activation.tentative.any.js",
+       "scope: a server runtime has no user activation"}
     ]
   end
 

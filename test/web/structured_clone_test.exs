@@ -312,7 +312,7 @@ defmodule Web.StructuredCloneTest do
       stream = Web.ReadableStream.__from__("payload")
 
       assert data_clone_error(fn -> Web.structured_clone(%{"body" => stream}) end) ==
-               "A Web.ReadableStream cannot be cloned."
+               "A Web.ReadableStream cannot be cloned. Put it in the transfer list."
 
       assert data_clone_error(fn -> Web.structured_clone(Web.Response.new()) end) ==
                "A Web.Response cannot be cloned."

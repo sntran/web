@@ -2433,4 +2433,77 @@ defmodule Web.TLA.ModelCheckTest do
       assert_violates(SpecModel.check("EventLoop", bug("keeps_running")), "EngineEnds")
     end
   end
+
+  describe "StreamTransfer" do
+    @writable {~s(Kind = "readable"), ~s(Kind = "writable")}
+
+    defp transfer_check(kind, bug) do
+      replace = if kind == :writable, do: [@writable, bug(bug)], else: [bug(bug)]
+      SpecModel.check("StreamTransfer", replace)
+    end
+
+    test "the design of a readable stream has all its properties" do
+      assert_holds(SpecModel.check("StreamTransfer"))
+    end
+
+    test "the design of a writable stream has all its properties" do
+      assert_holds(SpecModel.check("StreamTransfer", @writable))
+    end
+
+    test "a readable stream that gives a chunk with no clone is found" do
+      assert_violates(transfer_check(:readable, "no_clone_check"), "ChunksInOrder")
+    end
+
+    test "a readable stream that does not cancel the original for a chunk with no clone is found" do
+      assert_violates(transfer_check(:readable, "bad_chunk_no_cancel"), "CloneEndsOriginal")
+    end
+
+    test "a readable stream that reads again while it holds a chunk is found" do
+      assert_violates(transfer_check(:readable, "read_ahead_always"), "OneAhead")
+    end
+
+    test "a cancel that does not go to the original stream is found" do
+      assert_violates(transfer_check(:readable, "cancel_lost"), "CancelReaches")
+    end
+
+    test "a readable stream that ignores the stop of the original stream is found" do
+      assert_violates(transfer_check(:readable, "down_ignored"), "StopReaches")
+    end
+
+    test "an original stream that keeps the lock of a new stream that stopped is found" do
+      assert_violates(transfer_check(:readable, "keep_lock"), "LockReleased")
+      assert_violates(transfer_check(:writable, "keep_lock"), "LockReleased")
+    end
+
+    test "a write that does not wait until the original stream is ready is found" do
+      assert_violates(transfer_check(:writable, "no_ready"), "QueueBound")
+    end
+
+    test "an abort that does not wait for the writes is found" do
+      assert_violates(transfer_check(:writable, "abort_at_once"), "AbortAfterWrites")
+    end
+
+    test "a close that does not wait for the writes is found" do
+      assert_violates(transfer_check(:writable, "close_at_once"), "CloseAfterWrites")
+    end
+
+    test "a writable stream that does not abort the original for a chunk with no clone is found" do
+      assert_violates(transfer_check(:writable, "bad_chunk_no_abort"), "CloneEndsOriginal")
+    end
+
+    test "an abort that waits for the writes and never goes is found" do
+      assert_violates(transfer_check(:writable, "pending_abort_lost"), "AbortReaches")
+    end
+
+    test "a writable stream that ignores the error of the original stream is found" do
+      assert_violates(transfer_check(:writable, "ignore_error"), "ErrorReaches")
+    end
+
+    # The write that waits for the answer `ready` of a stopped original
+    # stream never ends: after an error of the original stream, the new
+    # stream stays "erroring".
+    test "a writable stream that ignores the stop of the original stream is found" do
+      assert_violates(transfer_check(:writable, "down_ignored"), "ErrorReaches")
+    end
+  end
 end

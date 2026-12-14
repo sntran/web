@@ -182,10 +182,13 @@ defmodule Web.MessagePort do
   @doc """
   Sends a structured clone of `message` to the other port.
 
-  `transfer` is a list of `Web.ArrayBuffer` and `Web.MessagePort` values
-  that move to the process that gets the message. It can also be the
+  `transfer` is a list of `Web.ArrayBuffer`, `Web.MessagePort`,
+  `Web.ReadableStream`, `Web.WritableStream`, and `Web.TransformStream`
+  values that move to the process that gets the message. It can also be the
   keyword list `[transfer: list]`. The sender cannot use a transferred
-  value after the call.
+  value after the call: a transferred stream is locked, and the new stream
+  belongs to the process that holds the other port (see "Transfer" in
+  `Web.ReadableStream`).
 
   The function does not wait for the delivery. A message to a port that is
   closed is dropped.

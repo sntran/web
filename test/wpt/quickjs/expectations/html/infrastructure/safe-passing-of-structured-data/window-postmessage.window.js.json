@@ -1,7 +1,6 @@
 {
   "harness": "OK",
   "failures": {
-    "A subclass instance will be received as its closest transferable superclass": "library: a ReadableStream is not transferable",
     "Array FileList object, FileList empty": "scope: the library has no FileList",
     "Array ImageBitmap object, ImageBitmap 1x1 transparent black": "scope: the library has no canvas and no images of HTML",
     "Array ImageBitmap object, ImageBitmap 1x1 transparent non-black": "scope: the library has no canvas and no images of HTML",

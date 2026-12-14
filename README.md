@@ -1299,7 +1299,12 @@ next to the test. A file of the suite of `EventSource` that makes an
 `EventSource` until the JavaScript task that made it ends. A file of the
 suite of WebSockets uses the WebSocket ports of the server. The server
 holds the opening handshake of a new `WebSocket` or `WebSocketStream` until
-the JavaScript task that made it ends. A file with `META: variant` lines
+the JavaScript task that made it ends. The runner is also the event loop of
+the global object of the run: a `WebSocket` or an `EventSource` gives each
+of its events to the runner as a task, and the runner gives it to
+JavaScript after the script and its microtasks, as a browser does. Thus a
+listener that the script adds after the constructor gets the events of a
+fetch that fails at once. A file with `META: variant` lines
 runs one time for each variant that the server can run, with the variant as
 the query of the page: `?default` on the port `ws`, and `?wss` on the port
 `wss`, with the authority of the test certificate in the setting
@@ -1342,14 +1347,14 @@ event `message` at the window in a later task.
 | `AbortController`, `AbortSignal`, `Event`, and `EventTarget` | 76 | 71 | 5 | 0 | 0 | 0 |
 | `performance`, its marks and measures, and `PerformanceObserver` | 218 | 208 | 10 | 0 | 0 | 0 |
 | The "resource" entries of Resource Timing | 89 | 86 | 0 | 0 | 0 | 3 |
-| `EventSource` | 84 | 65 | 2 | 4 | 0 | 13 |
-| `WebSocket` | 306 | 201 | 3 | 83 | 4 | 15 |
+| `EventSource` | 84 | 69 | 2 | 0 | 0 | 13 |
+| `WebSocket` | 306 | 286 | 1 | 0 | 4 | 15 |
 | `CloseEvent` | 14 | 14 | 0 | 0 | 0 | 0 |
 | `WebSocketStream` | 97 | 84 | 11 | 0 | 2 | 0 |
 | `WebSocketError` | 10 | 10 | 0 | 0 | 0 | 0 |
 | `structuredClone()`, `MessageChannel`, `MessagePort`, `MessageEvent`, and `BroadcastChannel` | 555 | 472 | 31 | 15 | 0 | 37 |
 
-21181 of 22131 tests pass. The tests that are not in the scope of the library
+21270 of 22131 tests pass. The tests that are not in the scope of the library
 use `XMLHttpRequest` or `FileReader`, the guard of the forbidden headers of a
 browser, an HTTP cache, the `FileList` of HTML, the shared memory of
 JavaScript, the conversion of JavaScript of a value to a string, the origin
@@ -1402,10 +1407,6 @@ than the reconnection time. The differences of the library are:
   accepts only a `Uint8Array` (5 tests).
 * A `Request` does not keep the blob of a blob URL: a revoke before the
   fetch makes the fetch fail (2 tests).
-* `EventSource.new/2` and `WebSocket.new/2` start the fetch at once. Thus a
-  fetch that fails at once (a URL that is not HTTP(S), or a bad port) fires
-  `error` before the next statement of the script, where a browser fires it
-  in a later task (87 tests).
 * A view of a byte stream is a `Web.Uint8Array`: the library has no other
   typed array and no `DataView` (15 tests).
 * A `Web.ArrayBuffer` is not resizable (12 tests).
@@ -1481,6 +1482,7 @@ easy to make and hard to find with an example test:
 | `WebSocketAuth.tla`  | The authentication fetch of a WebSocket handshake on HTTP/1.1: the request with `Authorization` goes on the connection of the 401 only when the 401 is persistent and its body is complete and small, and goes on a new connection one time when the server closes the kept connection before it answers. |
 | `Http2Settings.tla`  | The SETTINGS rules of an HTTP/2 connection: the time limit for the acknowledgement with no timer, the first value of SETTINGS_NO_RFC7540_PRIORITIES, and PRIORITY_UPDATE as an error. |
 | `MessagePort.tla`    | The port message queue, the start, the transfer, and the close. |
+| `EventLoop.tla`      | The events of a `WebSocket` and an `EventSource` as tasks of the event loop of a host: one task at a time, in their sequence, each listener gets each event, and no event after the stop of the holder or of the event loop. |
 | `BroadcastChannel.tla` | The channels of one name, with a channel that is slow.   |
 | `EventSource.tla`    | The processing model of an event source: one fetch at a time, the ready state, the last event ID in each request, no event or fetch after the close, no new connection after a failure, and the stop. |
 | `WebSocket.tla`      | The life of a `WebSocket` and of a `WebSocketStream`: the ready state, one close frame from each side, no frame after the close frame, the closing timers, `bufferedAmount`, the events, the backpressure of the readable side, and the stop of the holder. |

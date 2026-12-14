@@ -769,11 +769,18 @@ All notable changes to this project are documented in this file.
   is a proxy, as `wptserve` is: it serves a request in the absolute form,
   and it answers `CONNECT` with the status 200. The server has the handler
   `websockets/resources/accept-handshake.py`. The test "Basic check" of
-  `websockets/Create-blocked-port.any.js` passes. The 83 other tests of the
-  file fail for a difference of the library: `WebSocket.new/2` fires
-  `error` for a bad port before the next statement of the script. In the
-  runner, the constructor of a socket whose process stopped before the call
+  `websockets/Create-blocked-port.any.js` passes. In the runner, the constructor of a socket whose process stopped before the call
   returned no longer throws `ArgumentError`.
+- The QuickJS runner of WPT is the event loop of the global object of its
+  run. Each event of a `Web.WebSocket` or a `Web.EventSource` is a
+  JavaScript task after the script and its microtasks, as in a browser:
+  the listeners that the script adds after the constructor get the events
+  of a fetch that fails at once. 89 more WPT tests pass: the 83 tests of
+  the bad ports in `websockets/Create-blocked-port.any.js`, 4 tests of
+  `EventSource`, and `close-connecting-async.any.js` in its two variants.
+  A plain Elixir caller has no event loop: its socket fires each event at
+  once, as before. `tla/EventLoop.tla` specifies the tasks, with a model
+  check and a conformance test.
 - The QuickJS runner of WPT has `structuredClone()`, `MessageChannel`,
   `MessagePort`, `MessageEvent`, and `BroadcastChannel`. A value that a
   Standard serializes goes to the library as its parts, and the library

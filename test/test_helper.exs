@@ -78,6 +78,32 @@ exclude =
     end
   end)
 
+# Crypto 5.11 (Erlang/OTP 29.2) adds two functions of ML-DSA: the key pair
+# of a seed, and the context string. The library probes for each one when
+# it starts, and the tags come from that probe:
+# `Web.Internal.Crypto.MLDSA.functions/0`. The tests with the tag
+# `:ml_dsa_seed` or `:ml_dsa_context` need the function. The tests with
+# the tag `:no_ml_dsa_seed` or `:no_ml_dsa_context` check the limits of a
+# node that does not have it. `test/web/internal/crypto_functions_test.exs`
+# compares the probe with the version of `:crypto`.
+functions = Web.Internal.Crypto.MLDSA.functions()
+
+function_tags = [
+  {:ml_dsa_seed, :no_ml_dsa_seed, "The key pair of an ML-DSA seed", functions.seed},
+  {:ml_dsa_context, :no_ml_dsa_context, "The context string of ML-DSA", functions.context}
+]
+
+exclude =
+  Enum.reduce(function_tags, exclude, fn {tag, opposite, name, available?}, exclude ->
+    if available? do
+      [opposite | exclude]
+    else
+      IO.puts("#{name} is not available: the tests with the tag #{inspect(tag)} do not run.")
+
+      [tag | exclude]
+    end
+  end)
+
 # The tests in `test/wpt/` are ports of web-platform-tests. A test with the
 # tag `:wpt_failure` shows a known difference of this library from the
 # Standard: a comment above it tells the difference. These tests do not run

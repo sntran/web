@@ -12,7 +12,8 @@ defmodule Web.Application do
     Web.Performance.put_time_origin()
     put_user_agent()
     # The algorithms of the Web Cryptography API that `:crypto` of this
-    # node has, for example ML-KEM only with OpenSSL 3.5 or later.
+    # node has, for example ML-KEM only with OpenSSL 3.5 or later, and the
+    # functions that only some versions of `:crypto` have.
     Algorithm.put_registry()
 
     children = [

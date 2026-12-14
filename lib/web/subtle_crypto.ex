@@ -80,18 +80,15 @@ defmodule Web.SubtleCrypto do
   has ML-KEM and ML-DSA only with OpenSSL 3.5 or later. On a node with an
   older OpenSSL, these names give a `NotSupportedError`, and `supports/3`
   gives `false`. The application reads the algorithms of `:crypto` when it
-  starts. These are the limits of `:crypto` and of the library:
+  starts, and probes for the functions that only some versions of
+  `:crypto` have. These are the limits of `:crypto` and of the library:
 
-    * an Ed448 or ML-DSA signature with a `context` that is not empty is
-      a `NotSupportedError`;
+    * an Ed448 signature with a `context` that is not empty is a
+      `NotSupportedError`;
     * `:crypto` cannot make an ML-KEM key from its seed: the import of an
       ML-KEM private key is a `NotSupportedError`;
-    * `:crypto` does not give the seed of an ML-KEM or ML-DSA key that it
-      generates: the export of such a private key is an `OperationError`;
-    * `:crypto` cannot give the public key of an ML-DSA seed: for a
-      private key from the format `"raw-seed"` or `"pkcs8"`,
-      `get_public_key/2` and the export as `"jwk"` are an
-      `OperationError`;
+    * `:crypto` does not give the seed of an ML-KEM key that it generates:
+      the export of such a private key is an `OperationError`;
     * a PKCS #8 private key of ML-KEM or ML-DSA in the expanded form only
       is a `NotSupportedError`, as the Modern Algorithms allow, and an
       ML-KEM private key in the form "both" is a `NotSupportedError`;
@@ -100,6 +97,19 @@ defmodule Web.SubtleCrypto do
       whole bytes;
     * RSA, ECDSA, HMAC, HKDF, and PBKDF2 accept only the hashes SHA-1,
       SHA-256, SHA-384, and SHA-512.
+
+  Crypto 5.11 (Erlang/OTP 29.2) makes an ML-DSA key from its seed, and
+  takes the context string of ML-DSA. With an earlier version of
+  `:crypto`, these are also limits:
+
+    * an ML-DSA signature with a `context` that is not empty is a
+      `NotSupportedError`;
+    * `:crypto` does not give the seed of an ML-DSA key that it generates:
+      the export of such a private key is an `OperationError`;
+    * `:crypto` cannot give the public key of an ML-DSA seed: for a
+      private key from the format `"raw-seed"` or `"pkcs8"`,
+      `get_public_key/2` and the export as `"jwk"` are an
+      `OperationError`.
 
   For these limits, `supports/3` returns `false`.
 

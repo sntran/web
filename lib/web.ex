@@ -87,9 +87,12 @@ defmodule Web do
       alias Web.Governor
       alias Web.Headers
       alias Web.Iterator
+      alias Web.Lock
+      alias Web.LockManager
       alias Web.MessageChannel
       alias Web.MessageEvent
       alias Web.MessagePort
+      alias Web.Navigator
       alias Web.Performance
       alias Web.PerformanceObserver
       alias Web.PerformanceObserverEntryList

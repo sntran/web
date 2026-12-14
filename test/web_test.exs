@@ -74,6 +74,10 @@ defmodule WebTest do
         is_struct(controller.signal, AbortSignal) and
         is_struct(params, URLSearchParams)
     end
+
+    def navigator_aliases do
+      {Navigator.user_agent(), Navigator.locks(), %Lock{name: "a", mode: "shared"}}
+    end
   end
 
   test "Web.fetch uses the dispatcher of the request" do
@@ -106,6 +110,11 @@ defmodule WebTest do
 
   test "use Web aliases the public Web modules" do
     assert UsingWeb.aliases_work?()
+  end
+
+  test "use Web aliases Web.Navigator, Web.LockManager, and Web.Lock" do
+    assert {"web/" <> _version, %Web.LockManager{}, %Web.Lock{name: "a", mode: "shared"}} =
+             UsingWeb.navigator_aliases()
   end
 
   test "use Web imports atob/1 and btoa/1" do

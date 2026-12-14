@@ -98,11 +98,34 @@ defmodule Web.Internal.WebSocket do
   # established closes at once. An open connection starts the closing
   # handshake with no status code, as the section "Garbage collection"
   # says, and the engine stops at the end of the handshake.
+  #
+  # ## The tasks
+  #
+  # The Standard queues a task for each event of a `Web.WebSocket`: "When
+  # the WebSocket connection is established" (the ready state OPEN, the
+  # extensions, the subprotocol, and the event `open`), "When a WebSocket
+  # message has been received" (the event `message`, only in the ready
+  # state OPEN), and "When the WebSocket connection is closed" (the ready
+  # state CLOSED, the event `error` after a failure, and the event
+  # `close`). The steps of each task are in `run_task/2`. With no event
+  # loop, the engine runs each task at once. With the event loop of a
+  # global object, the task waits until the event loop runs it: see
+  # `Web.Internal.EventLoop`. The engine decodes the next frame only when
+  # no task waits. Thus one task of a message waits at most, and the engine
+  # reads the next bytes after the listeners of the message before
+  # returned, as with no event loop.
+  #
+  # The ready state changes in the task, as the Standard says. Thus the
+  # ready state is CONNECTING until the task `open` runs, and a close in
+  # that time fails the connection. A ready state that is not OPEN when the
+  # task of a message runs gives no event. After the stop of the holder,
+  # the tasks run at once, with no event.
 
   use GenServer, restart: :temporary
 
   import Bitwise
 
+  alias Web.Internal.EventLoop
   alias Web.Internal.EventTarget.Dispatch
   alias Web.Internal.EventTarget.Store
   alias Web.Internal.MessageTarget
@@ -150,14 +173,17 @@ defmodule Web.Internal.WebSocket do
   @doc """
   Starts the engine of a socket. `mode` is `:socket` (a `Web.WebSocket`)
   or `:stream` (a `Web.WebSocketStream`, with the resolve and reject
-  functions of its two promises in `promises`).
+  functions of its two promises in `promises`). A `Web.WebSocket` gives
+  its events to the event loop of the global object of the calling
+  process, when it has one: see `Web.Internal.EventLoop`.
   """
   @spec start(:socket | :stream, Web.URL.t(), [String.t()], pid(), map() | nil) ::
           {pid(), :atomics.atomics_ref()}
   def start(mode, url, protocols, holder, promises \\ nil) do
     limit = max_message_size!()
     cells = cells()
-    argument = {mode, url, protocols, cells, holder, promises, limit}
+    loop = if mode == :socket, do: EventLoop.current()
+    argument = {mode, url, protocols, cells, holder, promises, limit, loop}
     pid = MessageTarget.start_server(__MODULE__, argument)
     {pid, cells}
   end
@@ -437,7 +463,7 @@ defmodule Web.Internal.WebSocket do
   def start_link(argument), do: GenServer.start_link(__MODULE__, argument)
 
   @impl true
-  def init({mode, url, protocols, cells, holder, promises, limit}) do
+  def init({mode, url, protocols, cells, holder, promises, limit, loop}) do
     Process.flag(:trap_exit, true)
     Process.flag(:message_queue_data, :off_heap)
     if mode == :socket, do: :ok = Store.start_local()
@@ -465,7 +491,9 @@ defmodule Web.Internal.WebSocket do
       active: false,
       timer: nil,
       stream: nil,
-      stop: false
+      stop: false,
+      # The event loop of the global object of the holder, or `nil`.
+      loop: EventLoop.start(loop)
     }
 
     {:ok, state, {:continue, :connect}}
@@ -494,9 +522,12 @@ defmodule Web.Internal.WebSocket do
   end
 
   # A close during the connect, or an abort of the signal: the steps
-  # "fail the WebSocket connection".
+  # "fail the WebSocket connection". The process that sent the message
+  # changed the ready state from CONNECTING. With an event loop, the
+  # connection can be established already, with its task `open` waiting:
+  # that task then gives no event.
   @impl true
-  def handle_cast(:fail, %{phase: :connecting} = state) do
+  def handle_cast(:fail, %{phase: phase} = state) when phase in [:connecting, :open] do
     finish(closed(state, false, 1006, "", true))
   end
 
@@ -546,21 +577,24 @@ defmodule Web.Internal.WebSocket do
     end
   end
 
+  # The event loop runs the next task: see `Web.Internal.EventLoop`. After
+  # the task, the engine decodes the next frame.
+  def handle_info({:web_run_task, ref}, state) do
+    {task, loop} = EventLoop.take(state.loop, ref)
+    state = %{state | loop: loop}
+    state = if task, do: state |> run_task(task) |> resume(), else: state
+    finish(%{state | loop: EventLoop.done(state.loop)})
+  end
+
   # The holder stopped: see "The holder" above.
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{holder_monitor: ref} = state) do
-    state = %{state | holder?: false}
+    holder_down(state)
+  end
 
-    cond do
-      state.phase == :connecting ->
-        update_ready(state.cells, @closed)
-        {:stop, :normal, state}
-
-      state.sent_close ->
-        {:noreply, state}
-
-      true ->
-        finish(state |> start_closing("") |> process())
-    end
+  # The event loop stopped: no task can run. The engine acts as for the
+  # stop of the holder.
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{loop: %{monitor: ref}} = state) do
+    holder_down(state)
   end
 
   def handle_info(message, %{conn: conn} = state) when conn != nil do
@@ -591,6 +625,10 @@ defmodule Web.Internal.WebSocket do
     end
   end
 
+  # A message of the connection after the close, while the task of the
+  # close waits for the event loop.
+  def handle_info(_message, state), do: {:noreply, state}
+
   @impl true
   def terminate(_reason, state) do
     if state.conn, do: Connection.close(state.conn)
@@ -605,14 +643,98 @@ defmodule Web.Internal.WebSocket do
   defp finish(%{stop: true} = state), do: {:stop, :normal, state}
   defp finish(state), do: {:noreply, state}
 
+  # The engine fires no event after the stop of the holder: the tasks that
+  # wait run at once, with no event. A task of the close stops the engine.
+  defp holder_down(state) do
+    {tasks, loop} = EventLoop.drop(state.loop)
+    state = Enum.reduce(tasks, %{state | holder?: false, loop: loop}, &run_task(&2, &1))
+
+    cond do
+      state.stop ->
+        {:stop, :normal, state}
+
+      state.phase == :connecting ->
+        update_ready(state.cells, @closed)
+        {:stop, :normal, state}
+
+      state.sent_close ->
+        {:noreply, state}
+
+      true ->
+        finish(state |> start_closing("") |> process())
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # The tasks
+  # ---------------------------------------------------------------------------
+
+  # The steps "queue a task": see "The tasks" above. With no event loop,
+  # and after the stop of the holder, the task runs at once.
+  defp queue_task(%{loop: nil} = state, task), do: run_task(state, task)
+  defp queue_task(%{holder?: false} = state, task), do: run_task(state, task)
+  defp queue_task(state, task), do: %{state | loop: EventLoop.queue(state.loop, task)}
+
+  # "When the WebSocket connection is established": the ready state, the
+  # extensions, and the subprotocol change in one step, then the event. A
+  # close or an abort during the connect changed the ready state first:
+  # then the connection fails, unless it failed already.
+  defp run_task(state, {:open, word, result}) do
+    case :atomics.compare_exchange(state.cells, @state, @connecting, word) do
+      :ok -> announce(state, result)
+      _closing when state.phase == :open -> closed(state, false, 1006, "", true)
+      _closing -> state
+    end
+  end
+
+  # "When a WebSocket message has been received": no event when the ready
+  # state is not OPEN. The type of the data of a binary message is the
+  # binary type at the time of the task.
+  defp run_task(state, {:message, opcode, data}) do
+    if ready_state(state.cells) == @open do
+      data =
+        cond do
+          opcode == @text -> data
+          binary_type(state.cells) == "blob" -> Web.Blob.new([Web.ArrayBuffer.new(data)])
+          true -> Web.ArrayBuffer.new(data)
+        end
+
+      fire(
+        state,
+        Web.MessageEvent.__create__("message",
+          data: data,
+          origin: state.origin,
+          target: state.handle
+        )
+      )
+    else
+      state
+    end
+  end
+
+  # "When the WebSocket connection is closed": the ready state is CLOSED,
+  # then the events or the promises. The engine stops after the task.
+  defp run_task(state, {:closed, clean?, code, reason, error?}) do
+    update_ready(state.cells, @closed)
+    state = %{state | stop: true}
+
+    cond do
+      not state.holder? -> state
+      state.mode == :socket -> close_events(state, clean?, code, reason, error?)
+      true -> close_stream(state, clean?, code, reason)
+    end
+  end
+
+  # After a task, the engine decodes the frames that wait.
+  defp resume(%{phase: :open} = state), do: process(state)
+  defp resume(state), do: state
+
   # ---------------------------------------------------------------------------
   # Feedback from the protocol
   # ---------------------------------------------------------------------------
 
-  # "When the WebSocket connection is established": the ready state, the
-  # extensions, and the subprotocol change in one step. A close or an
-  # abort during the connect changed the ready state first: then the
-  # connection fails.
+  # The connection is established: the engine queues the task of the
+  # Standard (see `run_task/2`), and decodes the bytes after the response.
   defp established(state, result) do
     index = if result.protocol == "", do: 0, else: index(state.protocols, result.protocol)
 
@@ -620,17 +742,11 @@ defmodule Web.Internal.WebSocket do
       @open ||| Deflate.encode(result.extensions) <<< @extensions_shift |||
         index <<< @protocol_shift
 
-    case :atomics.compare_exchange(state.cells, @state, @connecting, word) do
-      :ok ->
-        deflate = if result.extensions, do: Deflate.new(result.extensions)
+    deflate = if result.extensions, do: Deflate.new(result.extensions)
 
-        %{state | phase: :open, deflate: deflate, decoder: Frame.feed(state.decoder, result.rest)}
-        |> announce(result)
-        |> process()
-
-      _closing ->
-        closed(state, false, 1006, "", true)
-    end
+    %{state | phase: :open, deflate: deflate, decoder: Frame.feed(state.decoder, result.rest)}
+    |> queue_task({:open, word, result})
+    |> process()
   end
 
   defp index(protocols, protocol), do: Enum.find_index(protocols, &(&1 == protocol)) + 1
@@ -675,19 +791,13 @@ defmodule Web.Internal.WebSocket do
     %{state | stream: stream}
   end
 
-  # "When the WebSocket connection is closed": the ready state is CLOSED,
-  # then the events or the promises.
+  # The connection is closed: the engine queues the task of the Standard
+  # (see `run_task/2`).
   defp closed(state, clean?, code, reason, error?) do
     if state.conn, do: Connection.close(state.conn)
     cancel_timer(state.timer)
-    update_ready(state.cells, @closed)
-    state = %{state | conn: nil, timer: nil, phase: :closed, stop: true}
-
-    cond do
-      not state.holder? -> state
-      state.mode == :socket -> close_events(state, clean?, code, reason, error?)
-      true -> close_stream(state, clean?, code, reason)
-    end
+    state = %{state | conn: nil, timer: nil, phase: :closed}
+    queue_task(state, {:closed, clean?, code, reason, error?})
   end
 
   defp close_events(state, clean?, code, reason, error?) do
@@ -788,7 +898,9 @@ defmodule Web.Internal.WebSocket do
   end
 
   # The steps "fire an event" at the socket: the listeners run in this
-  # process.
+  # process. After the stop of the holder, no event fires.
+  defp fire(%{holder?: false} = state, _event), do: state
+
   defp fire(state, event) do
     _not_canceled = Dispatch.dispatch(state.handle, event, self(), trusted: true)
     state
@@ -824,9 +936,10 @@ defmodule Web.Internal.WebSocket do
   defp message_size(nil), do: 0
   defp message_size(message), do: message.size
 
-  # The backpressure of a WebSocketStream: a frame only for a pull, or
-  # when the messages are discarded.
-  defp wants_frame?(%{mode: :socket}), do: true
+  # A `Web.WebSocket` decodes a frame when no task waits. The backpressure
+  # of a WebSocketStream: a frame only for a pull, or when the messages are
+  # discarded.
+  defp wants_frame?(%{mode: :socket, loop: loop}), do: EventLoop.empty?(loop)
 
   defp wants_frame?(%{stream: stream, cells: cells}),
     do: stream.pull != nil or ready_state(cells) != @open
@@ -912,9 +1025,15 @@ defmodule Web.Internal.WebSocket do
 
   defp utf8(_binary, _data), do: {:ok, ""}
 
-  # "When a WebSocket message has been received": no message when the
-  # ready state is not OPEN. After the stop of the holder, the ready state
-  # is not OPEN.
+  # "When a WebSocket message has been received": a task of a
+  # `Web.WebSocket` (see `run_task/2`). A WebSocketStream gets no message
+  # when the ready state is not OPEN. After the stop of the holder, the
+  # ready state is not OPEN.
+  defp deliver(%{mode: :socket} = state, message) do
+    data = message.parts |> Enum.reverse() |> IO.iodata_to_binary()
+    queue_task(state, {:message, message.opcode, data})
+  end
+
   defp deliver(state, message) do
     if ready_state(state.cells) == @open do
       data = message.parts |> Enum.reverse() |> IO.iodata_to_binary()
@@ -922,24 +1041,6 @@ defmodule Web.Internal.WebSocket do
     else
       state
     end
-  end
-
-  defp deliver(%{mode: :socket} = state, opcode, data) do
-    data =
-      cond do
-        opcode == @text -> data
-        binary_type(state.cells) == "blob" -> Web.Blob.new([Web.ArrayBuffer.new(data)])
-        true -> Web.ArrayBuffer.new(data)
-      end
-
-    fire(
-      state,
-      Web.MessageEvent.__create__("message",
-        data: data,
-        origin: state.origin,
-        target: state.handle
-      )
-    )
   end
 
   defp deliver(%{mode: :stream} = state, opcode, data) do

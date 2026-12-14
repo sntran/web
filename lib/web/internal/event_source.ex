@@ -15,10 +15,20 @@ defmodule Web.Internal.EventSource do
   # ## The tasks of the Standard
   #
   # The Standard queues a task for each step that fires an event, and each
-  # task examines the ready state first. The process does each task when it
-  # gets the message of the network that queues it, in the sequence of the
-  # messages: the open event, then the events of the body, then the error
-  # event. Before each event, the process examines the ready state.
+  # task examines the ready state first: "announce the connection", "fail
+  # the connection", the first task of "reestablish the connection", and
+  # "dispatch the event". The steps of each task are in `run_task/2`. With
+  # no event loop, the process does each task when it gets the message of
+  # the network that queues it, in the sequence of the messages: the open
+  # event, then the events of the body, then the error event. With the
+  # event loop of a global object, the task waits until the event loop runs
+  # it, in the same sequence: see `Web.Internal.EventLoop`. The ready state
+  # changes in the task, and the process examines it when the task runs.
+  #
+  # The wait of "reestablish the connection" starts when its first task
+  # ran. The second task, the fetch after the wait, fires no event: the
+  # process does it at the end of the wait, after it examined the ready
+  # state, with no event loop.
   #
   # ## The ready state
   #
@@ -40,8 +50,10 @@ defmodule Web.Internal.EventSource do
   # costs one message, and a credit costs one message for each 32 KiB. The
   # process of the request reads its socket while the event source has less
   # than 64 KiB that it did not give back: a slow listener slows the
-  # server. A body that was complete when the response came (a short
-  # response, a `data:` URL, or a blob) is one read of all its bytes.
+  # server. With an event loop, the event source gives the bytes back when
+  # no task waits: the tasks that wait have the events of 64 KiB at most. A
+  # body that was complete when the response came (a short response, a
+  # `data:` URL, or a blob) is one read of all its bytes.
   #
   # ## The connections
   #
@@ -58,6 +70,7 @@ defmodule Web.Internal.EventSource do
   use GenServer, restart: :temporary
 
   alias Web.Dispatcher.RequestProcess
+  alias Web.Internal.EventLoop
   alias Web.Internal.EventStream
   alias Web.Internal.EventTarget.Dispatch
   alias Web.Internal.EventTarget.Store
@@ -87,7 +100,9 @@ defmodule Web.Internal.EventSource do
 
   @doc """
   Makes an event source for a parsed URL, and starts its connection.
-  `holder` keeps it alive.
+  `holder` keeps it alive. The events go to the event loop of the global
+  object of the calling process, when it has one: see
+  `Web.Internal.EventLoop`.
   """
   @spec new(Web.URL.t(), boolean(), pid()) :: Web.EventSource.t()
   def new(%Web.URL{} = url, with_credentials, holder) do
@@ -97,7 +112,8 @@ defmodule Web.Internal.EventSource do
     # timing buffer gets the entry of each fetch. Only an HTTP(S) fetch has
     # an entry.
     global = if url.protocol in ["http:", "https:"], do: PerformanceTimeline.resources(true)
-    pid = MessageTarget.start_server(__MODULE__, {url, with_credentials, ready, holder, global})
+    argument = {url, with_credentials, ready, holder, global, EventLoop.current()}
+    pid = MessageTarget.start_server(__MODULE__, argument)
     handle(pid, url, with_credentials, ready)
   end
 
@@ -132,7 +148,7 @@ defmodule Web.Internal.EventSource do
   def start_link(argument), do: GenServer.start_link(__MODULE__, argument)
 
   @impl true
-  def init({url, with_credentials, ready, holder, global}) do
+  def init({url, with_credentials, ready, holder, global, loop}) do
     Process.flag(:message_queue_data, :off_heap)
     if global, do: ResourceTiming.act_for(global, "other")
     :ok = Store.start_local()
@@ -146,7 +162,9 @@ defmodule Web.Internal.EventSource do
       request: nil,
       reconnection_time: @reconnection_time,
       last_event_id: "",
-      conn: :none
+      conn: :none,
+      # The event loop of the global object of the holder, or `nil`.
+      loop: EventLoop.start(loop)
     }
 
     {:ok, state, {:continue, :connect}}
@@ -219,8 +237,23 @@ defmodule Web.Internal.EventSource do
     {:noreply, reconnect(state)}
   end
 
-  # The holder stopped: the event source closes.
+  # The event loop runs the next task: see `Web.Internal.EventLoop`. When
+  # no task waits after it, the bytes of the body go back.
+  def handle_info({:web_run_task, ref}, state) do
+    {task, loop} = EventLoop.take(state.loop, ref)
+    state = %{state | loop: loop}
+    state = if task, do: state |> run_task(task) |> credit(), else: state
+    {:noreply, %{state | loop: EventLoop.done(state.loop)}}
+  end
+
+  # The holder stopped, or the event loop stopped (no task can run): the
+  # event source closes. Its tasks that wait go away.
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{holder_monitor: ref} = state) do
+    :atomics.put(state.ready, 1, @closed)
+    {:stop, :normal, state}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{loop: %{monitor: ref}} = state) do
     :atomics.put(state.ready, 1, @closed)
     {:stop, :normal, state}
   end
@@ -327,18 +360,21 @@ defmodule Web.Internal.EventSource do
   # of their events returned.
   defp read_bytes(state, read, bytes) do
     {state, read} = parse(state, read, bytes)
-    unread = read.unread + byte_size(bytes)
-
-    read =
-      if unread >= @credit_step do
-        :ok = RequestProcess.credit_body(read.lazy, unread)
-        %{read | unread: 0}
-      else
-        %{read | unread: unread}
-      end
-
-    %{state | conn: {:reading, read}}
+    credit(%{state | conn: {:reading, %{read | unread: read.unread + byte_size(bytes)}}})
   end
+
+  # The bytes go back in steps of `@credit_step`, when no task waits.
+  defp credit(%{conn: {:reading, %{unread: unread} = read}} = state)
+       when unread >= @credit_step do
+    if EventLoop.empty?(state.loop) do
+      :ok = RequestProcess.credit_body(read.lazy, unread)
+      %{state | conn: {:reading, %{read | unread: 0}}}
+    else
+      state
+    end
+  end
+
+  defp credit(state), do: state
 
   defp parse(state, read, bytes) do
     {actions, parser} = EventStream.parse(read.parser, bytes)
@@ -350,12 +386,42 @@ defmodule Web.Internal.EventSource do
   defp act(state, _origin, {:retry, time}), do: %{state | reconnection_time: time}
 
   # The steps "dispatch the event": the last event ID string changes first,
-  # also for an event with no data.
+  # also for an event with no data. The event is a task.
   defp act(state, _origin, {:dispatch, id, nil, nil}), do: %{state | last_event_id: id}
 
   defp act(state, origin, {:dispatch, id, type, data}) do
-    state = %{state | last_event_id: id}
+    queue_task(%{state | last_event_id: id}, {:message, type, data, origin, id})
+  end
 
+  # ---------------------------------------------------------------------------
+  # The steps of the processing model
+  # ---------------------------------------------------------------------------
+
+  # The steps "announce the connection".
+  defp announce(state), do: queue_task(state, :open)
+
+  # The steps "reestablish the connection". `from` is the ready state that
+  # this process wrote last when the task runs. The wait starts after the
+  # task that fires the event `error`. A ready state of CLOSED stops the two
+  # tasks: the process stops after it.
+  defp reestablish(state, from), do: queue_task(%{state | conn: :none}, {:reestablish, from})
+
+  # The steps "queue a task": see "The tasks of the Standard" above. With no
+  # event loop, the task runs at once.
+  defp queue_task(%{loop: nil} = state, task), do: run_task(state, task)
+  defp queue_task(state, task), do: %{state | loop: EventLoop.queue(state.loop, task)}
+
+  # The task of "announce the connection".
+  defp run_task(state, :open) do
+    if transition(state, @connecting, @open) == :ok,
+      do: fire(state, Web.Event.__create__("open", target: state.handle))
+
+    state
+  end
+
+  # The task of "dispatch the event": no event when the ready state is
+  # CLOSED.
+  defp run_task(state, {:message, type, data, origin, id}) do
     if :atomics.get(state.ready, 1) != @closed do
       fire(
         state,
@@ -371,25 +437,8 @@ defmodule Web.Internal.EventSource do
     state
   end
 
-  # ---------------------------------------------------------------------------
-  # The steps of the processing model
-  # ---------------------------------------------------------------------------
-
-  # The steps "announce the connection".
-  defp announce(state) do
-    if transition(state, @connecting, @open) == :ok,
-      do: fire(state, Web.Event.__create__("open", target: state.handle))
-
-    state
-  end
-
-  # The steps "reestablish the connection". `from` is the ready state that
-  # this process wrote last. The wait starts after the task that fires the
-  # event `error`. A ready state of CLOSED stops the two tasks: the process
-  # stops after it.
-  defp reestablish(state, from) do
-    state = %{state | conn: :none}
-
+  # The first task of "reestablish the connection", then the wait.
+  defp run_task(state, {:reestablish, from}) do
     if transition(state, from, @connecting) == :ok do
       fire(state, Web.Event.__create__("error", target: state.handle))
       time = min(state.reconnection_time, @max_wait)
@@ -397,6 +446,14 @@ defmodule Web.Internal.EventSource do
     else
       state
     end
+  end
+
+  # The task of "fail the connection".
+  defp run_task(state, :fail) do
+    if transition(state, @connecting, @closed) == :ok,
+      do: fire(state, Web.Event.__create__("error", target: state.handle))
+
+    state
   end
 
   # The task after the wait: a fetch of the request, with the header
@@ -421,12 +478,7 @@ defmodule Web.Internal.EventSource do
 
   # The steps "fail the connection". The event source does not connect
   # again.
-  defp fail(state) do
-    if transition(state, @connecting, @closed) == :ok,
-      do: fire(state, Web.Event.__create__("error", target: state.handle))
-
-    %{state | conn: :none}
-  end
+  defp fail(state), do: queue_task(%{state | conn: :none}, :fail)
 
   # A change of the ready state, unless it is CLOSED. `close/1` is the only
   # other writer, and it writes CLOSED.

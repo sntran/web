@@ -100,6 +100,7 @@ defmodule Web.Test.QuickJS.Bridge do
   # A member with no function of the library fails with a message that
   # names the missing function.
 
+  alias Web.Internal.EventLoop
   alias Web.Internal.EventTarget.Dispatch
   alias Web.Internal.EventTarget.Store
   alias Web.Internal.PerformanceTimeline
@@ -236,8 +237,9 @@ defmodule Web.Test.QuickJS.Bridge do
       "websockets/stream/"
     ],
     # Server-sent events: the definitions come from `html.idl`, see
-    # `extra_idls/1`.
-    "EventSource" => ["eventsource/"],
+    # `extra_idls/1`. The local test of the event loop of the run uses an
+    # event source.
+    "EventSource" => ["eventsource/", "local/event-loop-tasks"],
     # The WebSockets Standard, and the interfaces of the pull request
     # whatwg/websockets#48: see `extra_idls/1`.
     "CloseEvent" => ["websockets/"],
@@ -803,6 +805,9 @@ defmodule Web.Test.QuickJS.Bridge do
       {:done, executor, ref, outcome} -> call_done(executor, ref, outcome)
       {:invoke, pid, ref, function, args} -> js_invoke(pid, ref, function, args)
       {:settled, id, outcome} -> put(:settles, Map.put(get(:settles), id, outcome))
+      {:web_task, engine} -> hold_loop_tasks(engine, 1)
+      {:web_task_done, ref, count} -> loop_task_done(ref, count)
+      {:DOWN, ref, :process, _pid, _reason} -> loop_task_done(ref, 0)
       _other -> :ok
     end
 
@@ -869,6 +874,13 @@ defmodule Web.Test.QuickJS.Bridge do
     if server = get(:server), do: Server.release(server)
     wait(id, [], {:answer, {:ok, true}})
     release()
+    run
+  end
+
+  # A task of the event loop of the run starts in JavaScript: see "The
+  # event loop of the run".
+  defp handle_json(%{"t" => "task", "id" => id}, run) do
+    run_loop_task(id)
     run
   end
 
@@ -1110,9 +1122,10 @@ defmodule Web.Test.QuickJS.Bridge do
   end
 
   # The processes that wait for the return of a JavaScript function. A
-  # listener process whose call the bridge holds for a task waits too.
+  # listener process whose call the bridge holds for a task waits too. A
+  # task of the event loop has no process that waits.
   defp invoking do
-    Map.new(Map.values(get(:invokes)) ++ get(:tasks), fn
+    Map.new(Map.values(get(:invokes)) ++ Enum.reject(get(:tasks), &loop_task?/1), fn
       {pid, _ref} -> {pid, true}
       %{pid: pid} -> {pid, true}
     end)
@@ -1259,6 +1272,9 @@ defmodule Web.Test.QuickJS.Bridge do
       Process.put(@page, page)
       Process.put(@window, window)
       if timeline, do: PerformanceTimeline.enter(timeline)
+      # The bridge is the event loop of the global object of the run: see
+      # "The event loop of the run".
+      :ok = EventLoop.enter(bridge)
       executor_loop(bridge)
     end)
   end
@@ -1982,16 +1998,89 @@ defmodule Web.Test.QuickJS.Bridge do
       put(:task, nil)
     end
 
+    # A task of the event loop is complete when its engine ended it.
+    with %{engine: _engine, done: true} <- get(:task), do: put(:task, nil)
+
     case {get(:task), get(:tasks)} do
       {nil, [_first | _rest] = tasks} ->
         task = Enum.min_by(tasks, & &1.key)
         put(:tasks, List.delete(tasks, task))
-        put(:task, %{pid: task.pid, event: task_event(task.args)})
-        send_invoke(task.pid, task.ref, task.function, task.args, true)
+        send_held_task(task)
         true
 
       _other ->
         false
+    end
+  end
+
+  defp send_held_task(%{engine: engine}) do
+    put(:task, %{engine: engine, ref: nil, done: false})
+    note_line()
+    send_line(%{"t" => "task"})
+  end
+
+  defp send_held_task(task) do
+    put(:task, %{pid: task.pid, event: task_event(task.args)})
+    send_invoke(task.pid, task.ref, task.function, task.args, true)
+  end
+
+  # ---------------------------------------------------------------------------
+  # The event loop of the run
+  #
+  # The bridge is the event loop of the global object of the run: each
+  # executor acts for that global object (see `Web.Internal.EventLoop`). A
+  # socket or an event source that JavaScript makes thus gives each of its
+  # events to the bridge as a task (`{:web_task, engine}`), and fires the
+  # event only when the bridge runs the task. In a browser, the listeners
+  # that the script adds after the constructor thus get the events of a
+  # connection that fails at once.
+  #
+  # The bridge holds the task with the held events of the ports, and gives
+  # it to JavaScript at rest, in the sequence of the tasks: the line `task`.
+  # The runner runs it as a task, after the task that runs now and its
+  # microtasks. The task is a request `task`: the bridge then runs the task
+  # of the engine (`Web.Internal.EventLoop.run/1`). The listeners run during
+  # the request, and the answer comes when the engine ended the task and the
+  # processes are at rest. The tasks that the engine queued during its task
+  # come after the tasks that wait.
+  #
+  # A task of the event loop comes after the held events of the ports in the
+  # same time at rest: its key has the atom `:loop` in the place of the
+  # handle of the target.
+  # ---------------------------------------------------------------------------
+
+  defp hold_loop_tasks(engine, count) do
+    for _task <- 1..count//1 do
+      order = get(:next_task)
+      put(:next_task, order + 1)
+      put(:tasks, [%{engine: engine, key: {:none, :loop, order}} | get(:tasks)])
+    end
+  end
+
+  defp loop_task?(task), do: Map.has_key?(task, :engine)
+
+  # The request `task` of the runner: the engine runs its task now.
+  defp run_loop_task(id) do
+    %{engine: engine} = task = get(:task)
+    ref = EventLoop.run(engine)
+    put(:task, %{task | ref: ref})
+    wait(id, [], nil, %{loop_ref: ref})
+  end
+
+  # The engine ended its task, or stopped (the monitor of the task).
+  defp loop_task_done(ref, count) do
+    with %{engine: engine, ref: ^ref} = task <- get(:task) do
+      Process.demonitor(ref, [:flush])
+      hold_loop_tasks(engine, count)
+      put(:task, %{task | done: true})
+
+      put(
+        :pending,
+        Enum.map(get(:pending), fn
+          %{loop_ref: ^ref} = entry -> %{entry | reply: {:answer, {:ok, true}}}
+          entry -> entry
+        end)
+      )
     end
   end
 

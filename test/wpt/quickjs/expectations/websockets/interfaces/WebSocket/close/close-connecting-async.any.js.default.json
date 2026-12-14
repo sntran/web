@@ -1,6 +1,0 @@
-{
-  "harness": "OK",
-  "failures": {
-    "close event should be fired asynchronously when WebSocket is connecting": "runner: the bridge answers a call when the library is at rest, thus the events of the call run before it returns"
-  }
-}

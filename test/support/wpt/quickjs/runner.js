@@ -12,7 +12,9 @@
 //   * the answer to a request of the runner;
 //   * `invoke`: the library calls a JavaScript function, for example the
 //     `pull` of a source;
-//   * `settle`: a promise of the library is settled.
+//   * `settle`: a promise of the library is settled;
+//   * `task`: a task of the event loop of the library, such as an event of
+//     a socket.
 //
 // While the runner waits for an answer, it does the other lines at once.
 // While it waits for nothing, a handler of the standard input does them.
@@ -77,7 +79,11 @@ let activity = 0;
 function dispatch(message) {
   if (dispatcher === null) throw new Error("A line came before the layer: " + JSON.stringify(message));
   activity++;
-  dispatcher(message);
+  // A task of the event loop of the library, such as an event of a
+  // socket: the task asks the bridge to run it. See "The event loop of the
+  // run" in the bridge.
+  if (message.t === "task") task(() => request({ t: "task" }));
+  else dispatcher(message);
 }
 
 let nextId = 1;

@@ -2392,4 +2392,45 @@ defmodule Web.TLA.ModelCheckTest do
       assert_violates(SpecModel.check("WebSocketAuth", bug("no_body_limit")), "HandshakeEnds")
     end
   end
+
+  describe "EventLoop" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("EventLoop"))
+    end
+
+    test "an event that fires before the script added its listener is found" do
+      assert_violates(
+        SpecModel.check("EventLoop", bug("fire_at_once")),
+        "ListenerGetsEvents"
+      )
+    end
+
+    test "an engine that runs its last task first is found" do
+      assert_violates(SpecModel.check("EventLoop", bug("lifo")), "InOrder")
+    end
+
+    test "an event loop that runs two tasks at a time is found" do
+      assert_violates(SpecModel.check("EventLoop", bug("two_runs")), "OneRun")
+    end
+
+    test "a message 3 with no number of the new tasks is found" do
+      assert_violates(SpecModel.check("EventLoop", bug("no_count")), "Balance")
+    end
+
+    test "an event after the stop of the holder is found" do
+      assert_violates(SpecModel.check("EventLoop", bug("holder_ignored")), "NoEventAfterStop")
+    end
+
+    test "an event loop that does not monitor the engine during a task is found" do
+      assert_violates(SpecModel.check("EventLoop", bug("no_monitor")), "LoopNotStuck")
+    end
+
+    test "an engine that does not monitor the event loop is found" do
+      assert_violates(SpecModel.check("EventLoop", bug("no_loop_monitor")), "TasksEnd")
+    end
+
+    test "an engine that does not stop after the stop of the holder is found" do
+      assert_violates(SpecModel.check("EventLoop", bug("keeps_running")), "EngineEnds")
+    end
+  end
 end

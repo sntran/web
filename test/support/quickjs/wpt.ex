@@ -26,12 +26,6 @@ defmodule Web.Test.QuickJS.WPT do
   @creation_order "runner: the promises settle in the sequence of their creation"
   @new_error "runner: an error of the library is a new object each time"
   @no_images "scope: the library has no canvas and no images of HTML"
-  # `EventSource.new/2` and `WebSocket.new/2` start the fetch at once, and
-  # the process of the object fires the events of a fetch that fails at
-  # once (a URL that is not HTTP(S), a bad port) before the call returns.
-  # The test adds its listener in the next statement, thus the listener
-  # does not get the event. In a browser, the events come in a later task.
-  @failed_at_once "library: the event of a fetch that fails at once comes before the next statement"
 
   # The groups of the tests whose result can change from run to run, for a
   # cause that the runner cannot remove. Such a test can pass or fail.
@@ -247,8 +241,6 @@ defmodule Web.Test.QuickJS.WPT do
        no_cookies},
       {:path, "eventsource/eventsource-reconnect.window.js", no_cookies},
       {:path, "eventsource/request-credentials.window.js", no_cookies},
-      # The fetch of a URL that is not HTTP(S) fails at once.
-      {:path, "eventsource/eventsource-constructor-non-same-origin.window.js", @failed_at_once},
       # The test starts in the event `load` of the window, and calls
       # `window.stop()`.
       {:path, "eventsource/eventsource-request-cancellation.window.js",
@@ -269,16 +261,6 @@ defmodule Web.Test.QuickJS.WPT do
       "runner: the server ends a connection with a TCP close, not a reset, thus the library sees a clean close"
 
     [
-      # The fetch of a URL with a bad port fails at once, before the proxy
-      # of `META: pac`.
-      {:test, "websockets/Create-blocked-port.any.js", ~r/^WebSocket blocked port test /,
-       @failed_at_once},
-      # `ws.close()` in the state CONNECTING fires `error` and `close` in the
-      # process of the socket at once. The bridge answers the call when the
-      # library is at rest, thus the listeners run before `close()`
-      # returns. In a browser, the events come in a later task.
-      {:path, "websockets/interfaces/WebSocket/close/close-connecting-async.any.js",
-       "runner: the bridge answers a call when the library is at rest, thus the events of the call run before it returns"},
       # The option bag of the constructor (`{protocols}`) and the option
       # `targetAddressSpace` of Local Network Access are proposals: the
       # constructor of the WebSockets Standard takes a string or a sequence.

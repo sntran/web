@@ -334,7 +334,8 @@ defmodule Web.Test.QuickJS.WPT do
     # see `battery_causes/1`.
     battery = [
       "html/webappapis/structured-clone/structured-clone.any.js",
-      safe <> "messagechannel.any.js"
+      safe <> "messagechannel.any.js",
+      safe <> "window-postmessage.window.js"
     ]
 
     Enum.flat_map(battery, &battery_causes/1) ++
@@ -356,10 +357,13 @@ defmodule Web.Test.QuickJS.WPT do
          @no_images},
         {:test, safe <> "window-postmessage.window.js", ~r/FileList/,
          "scope: the library has no FileList"},
-        # The global object of the runner is not a window: it has no
-        # `postMessage()` with a target origin.
-        {:test, safe <> "transfer-errors.window.js", ~r/ (ArrayBuffer|MessagePort)( |$)/,
-         "runner: the global object has no postMessage()"},
+        # The layer reads the message, and runs its getters, before the call
+        # of the library. The library checks the transfer list before it
+        # reads the message, as the HTML Standard specifies: in JavaScript,
+        # the getter of the test throws first.
+        {:test, safe <> "transfer-errors.window.js",
+         ~r/^Cannot transfer the same (ArrayBuffer|MessagePort) twice$/,
+         "runner: the layer reads the message before the library checks the transfer list"},
         # A DOMException of JavaScript becomes a `Web.DOMException`, which has
         # a name and a message. The library cannot keep a stack of JavaScript:
         # the clone has a new stack. The Standard makes a stack optional.

@@ -62,6 +62,8 @@ defmodule Web.ReadableStream do
   alias Web.ArrayBuffer
   alias Web.AsyncContext.Snapshot
   alias Web.Blob
+  alias Web.Internal.AsyncIteration
+  alias Web.Internal.AsyncStep
   alias Web.Internal.LazyStream
   alias Web.Internal.QueuingStrategy
   alias Web.Internal.ReadableByteStreamTee
@@ -286,14 +288,25 @@ defmodule Web.ReadableStream do
   defp source_start(_source), do: nil
 
   @doc """
-  Makes a `ReadableStream` from an enumerable, as `ReadableStream.from()`
-  of the Streams Standard does for an iterable. The stream gives one chunk
-  for each element, with no change. A `ReadableStream` is an enumerable:
-  the new stream reads it, and holds its lock.
+  Makes a `ReadableStream` from an async iterator or an enumerable, as
+  `ReadableStream.from()` of the Streams Standard does for an async
+  iterable. The stream gives one chunk for each value, with no change.
 
-  Raises `Web.TypeError` for a value that is not an enumerable. For a
-  stream of bytes, use the body of a response
-  (`Web.Response.new(binary).body`) or `Web.Blob.stream/1`.
+    * An async iterator of this library, a `Web.AsyncIterator` or a
+      `Web.ReadableStreamAsyncIterator`, as ReadableStreamFromIterable: each
+      pull of the stream calls `next/1` of the iterator one time. A result
+      with `done: true` closes the stream, and a rejection puts the stream
+      in the errored state with its reason. A cancel of the stream calls
+      `return/2` of the iterator with the reason of the cancel, and waits
+      for it: the cancel rejects with the reason of a `return/2` that
+      rejects, and with `Web.TypeError` for a result that is not a map.
+    * An enumerable, as an iterable: each pull takes one element. A
+      `ReadableStream` is an enumerable: the new stream reads it, and holds
+      its lock.
+
+  Raises `Web.TypeError` for each other value. For a stream of bytes, use
+  the body of a response (`Web.Response.new(binary).body`) or
+  `Web.Blob.stream/1`.
 
   ## Examples
 
@@ -303,8 +316,66 @@ defmodule Web.ReadableStream do
 
       iex> Web.ReadableStream.from(Web.ReadableStream.from([1, 2])) |> Enum.to_list()
       [1, 2]
+
+      iex> iterator = Web.AsyncIterator.from([:a, :b])
+      iex> stream = Web.ReadableStream.from(iterator)
+      iex> reader = Web.ReadableStream.get_reader(stream)
+      iex> Web.await(Web.ReadableStreamDefaultReader.read(reader))
+      %{value: :a, done: false}
+      iex> Web.await(Web.ReadableStreamDefaultReader.cancel(reader, :stop))
+      :ok
+      iex> Web.await(Web.AsyncIterator.next(iterator))
+      %{value: nil, done: true}
   """
+  def from(%Web.AsyncIterator{} = iterator), do: from_iterator(iterator)
+  def from(%Web.ReadableStreamAsyncIterator{} = iterator), do: from_iterator(iterator)
   def from(enumerable), do: from_enumerable(enumerable, [])
+
+  # ReadableStreamFromIterable of the Streams Standard, with the steps "get
+  # the next value" and "close" of an async iterator of WebIDL. The stream
+  # has the high water mark 0: it calls `next` only for a read. As for an
+  # enumerable, a stop of the process that holds the lock cancels the
+  # stream: the iterator gets `return`, and can release its resources.
+  defp from_iterator(iterator) do
+    __new__(
+      %{pull: &pull_iterator(iterator, &1), cancel: &close_iterator(iterator, &1)},
+      [high_water_mark: 0, cancel_on_reader_exit: true],
+      []
+    )
+  end
+
+  # The pull runs in the worker of the stream. A cancel stops the worker
+  # while it waits, and the stream then ignores the result, as the steps of
+  # the Standard do for a stream that is closed.
+  defp pull_iterator(iterator, controller) do
+    case iterator |> AsyncIteration.request(:next, self()) |> AsyncStep.await() do
+      {:fulfilled, %{} = result} ->
+        if AsyncStep.truthy?(Map.get(result, :done)),
+          do: Web.ReadableStreamDefaultController.close(controller),
+          else: Web.ReadableStreamDefaultController.enqueue(controller, Map.get(result, :value))
+
+      {:fulfilled, result} ->
+        error = TypeError.exception("The result of next() is not an object: #{inspect(result)}")
+        Web.ReadableStreamDefaultController.error(controller, error)
+
+      {:rejected, reason} ->
+        Web.ReadableStreamDefaultController.error(controller, reason)
+    end
+  end
+
+  # The value of a throw is the reason of the rejection of the cancel.
+  defp close_iterator(iterator, reason) do
+    case iterator |> AsyncIteration.request({:return, reason}, self()) |> AsyncStep.await() do
+      {:fulfilled, %{}} ->
+        :ok
+
+      {:fulfilled, result} ->
+        raise TypeError, "The result of return() is not an object: #{inspect(result)}"
+
+      {:rejected, rejection} ->
+        throw(rejection)
+    end
+  end
 
   @doc false
   # `from/1` with the values of bytes of the library: a binary gives one

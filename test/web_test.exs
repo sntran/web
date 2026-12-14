@@ -82,7 +82,15 @@ defmodule WebTest do
     def crypto_aliases do
       algorithm = %{name: "HMAC", hash: "SHA-256"}
       %CryptoKey{} = key = Web.await(SubtleCrypto.generate_key(algorithm, false, ["sign"]))
-      {Crypto.subtle(), key}
+
+      error =
+        try do
+          Crypto.get_random_values(Uint8Array.new(ArrayBuffer.new(65_537)))
+        rescue
+          error in QuotaExceededError -> error
+        end
+
+      {Crypto.subtle(), key, error}
     end
   end
 
@@ -123,8 +131,9 @@ defmodule WebTest do
              UsingWeb.navigator_aliases()
   end
 
-  test "use Web aliases Web.Crypto, Web.SubtleCrypto, and Web.CryptoKey" do
-    assert {%Web.SubtleCrypto{}, %Web.CryptoKey{}} = UsingWeb.crypto_aliases()
+  test "use Web aliases Web.Crypto, Web.SubtleCrypto, Web.CryptoKey, and Web.QuotaExceededError" do
+    assert {%Web.SubtleCrypto{}, %Web.CryptoKey{}, %Web.QuotaExceededError{code: 22}} =
+             UsingWeb.crypto_aliases()
   end
 
   test "use Web imports atob/1 and btoa/1" do

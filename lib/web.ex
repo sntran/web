@@ -100,6 +100,7 @@ defmodule Web do
       alias Web.PerformanceObserverEntryList
       alias Web.Promise
       alias Web.PromiseRejectionEvent
+      alias Web.QuotaExceededError
       alias Web.ReadableByteStreamController
       alias Web.ReadableStream
       alias Web.ReadableStreamAsyncIterator

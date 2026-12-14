@@ -78,6 +78,14 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
     )
   end
 
+  # The server closes a connection for new streams after one request. A
+  # second stream that the client opens before the GOAWAY of the server
+  # comes is refused: the test expects it, thus the server does not log
+  # it.
+  defp refuse_second_stream do
+    [http_2_options: [max_requests: 1], http_options: [log_protocol_errors: false]]
+  end
+
   defp set_env(key, value) do
     previous = Application.get_env(:web, key)
     Application.put_env(:web, key, value)
@@ -646,7 +654,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
   describe "a connection that the server closes for new streams" do
     test "goes away, and the next request uses a new one" do
       trust_test_authority([:http1, :http2])
-      context = start_tls_server(http_2_options: [max_requests: 1])
+      context = start_tls_server(refuse_second_stream())
 
       for _index <- 1..3 do
         assert await(Response.text(await(fetch(context.base <> "/")))) == "ok"
@@ -918,7 +926,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
     end
 
     test "stops when the server closes it for new streams, and the request goes on a new one" do
-      context = start_server(http_2_options: [max_requests: 1])
+      context = start_server(refuse_second_stream())
       assert await(fetch(context.base <> "/")).status == 200
       mux = multiplex(context)
       ref = Signals.monitor(mux)
@@ -1032,9 +1040,14 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       %{base: "https://localhost:#{port}", server: server, origin: origin(port, :https)}
     end
 
+    # The listener closes when the test process stops. The accept can see
+    # the close before the exit signal of the link comes: then the server
+    # ends.
     defp silent_server(listener) do
-      {:ok, _socket} = :gen_tcp.accept(listener)
-      silent_server(listener)
+      case :gen_tcp.accept(listener) do
+        {:ok, _socket} -> silent_server(listener)
+        {:error, :closed} -> :ok
+      end
     end
 
     test "gives its failure to each request that waits", context do

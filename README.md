@@ -18,6 +18,7 @@
 * **Context Propagation**: Ambient `AsyncContext` for metadata that survives process boundaries.
 * **Structured Data**: `structured_clone/2` of the HTML Standard, with transferable `ArrayBuffer`s, message ports, and streams.
 * **Binary Data**: `ArrayBuffer` with the resizable buffers of ECMAScript 2024, and `Uint8Array` with the base64 and hex of ECMAScript 2026.
+* **Cryptography**: the Web Cryptography API (`crypto`, `crypto.subtle`, and `CryptoKey`) on `:crypto` and `:public_key` of Erlang/OTP: RSA, ECDSA, ECDH, Ed25519, X25519, AES, HMAC, HKDF, PBKDF2, and SHA, and Ed448, X448, ChaCha20-Poly1305, and SHA-3 of the Modern Algorithms.
 * **Messaging**: `MessageChannel` and `MessagePort` of the HTML Standard, with the port message queue and transferable ports.
 * **Cluster Coordination**: `BroadcastChannel` to the channels of all the connected BEAM nodes.
 * **Server-Sent Events**: `EventSource` of the HTML Standard, with one process for each event source.
@@ -1341,6 +1342,40 @@ Navigator.user_agent()
 # => "web/0.5.0"
 ```
 
+### 🔐 Web Cryptography
+
+`Web.Crypto` is the global `crypto` of the Web Cryptography API:
+`get_random_values/1` and `random_uuid/0` use the random generator of
+OpenSSL. The functions of `Web.SubtleCrypto` are the operations of
+`crypto.subtle`. Each operation runs in the calling process, with `:crypto`
+and `:public_key` of Erlang/OTP, and returns a settled `Web.Promise`: the
+promise has no process. A `Web.CryptoKey` is a value. Its key material never
+goes to `inspect`, to a log, or to the message of an exception.
+
+```elixir
+use Web
+
+algorithm = %{name: "AES-GCM", length: 256}
+key = await(SubtleCrypto.generate_key(algorithm, false, ["encrypt", "decrypt"]))
+iv = Crypto.get_random_values(Uint8Array.new(ArrayBuffer.new(12)))
+ciphertext = await(SubtleCrypto.encrypt(%{name: "AES-GCM", iv: iv}, key, "hello"))
+to_string(await(SubtleCrypto.decrypt(%{name: "AES-GCM", iv: iv}, key, ciphertext)))
+# => "hello"
+
+pair = await(SubtleCrypto.generate_key("Ed25519", true, ["sign", "verify"]))
+signature = await(SubtleCrypto.sign("Ed25519", pair.private_key, "message"))
+await(SubtleCrypto.verify("Ed25519", pair.public_key, signature, "message"))
+# => true
+
+pair.private_key
+# => #Web.CryptoKey<type: "private", extractable: true, algorithm: %{name: "Ed25519"}, usages: ["sign"]>
+```
+
+The documentation of `Web.SubtleCrypto` has the table of the algorithms,
+their operations, and their key formats. The library has no algorithm that
+`:crypto` does not give: see [Web Platform Tests in
+QuickJS](#web-platform-tests-in-quickjs).
+
 * * * * *
 
 🧪 Testing & Compliance
@@ -1446,14 +1481,15 @@ of the event loop of the run.
 | `EventSource` | 84 | 69 | 2 | 0 | 0 | 13 |
 | `WebSocket` | 306 | 286 | 1 | 0 | 4 | 15 |
 | `CloseEvent` | 14 | 14 | 0 | 0 | 0 | 0 |
-| `WebSocketStream` | 97 | 86 | 9 | 0 | 2 | 0 |
+| `WebSocketStream` | 97 | 85 | 9 | 1 | 2 | 0 |
 | `WebSocketError` | 10 | 10 | 0 | 0 | 0 | 0 |
 | `structuredClone()`, `MessageChannel`, `MessagePort`, `MessageEvent`, and `BroadcastChannel` | 555 | 487 | 31 | 0 | 0 | 37 |
 | `setTimeout()`, `setInterval()`, and `reportError()` | 18 | 16 | 1 | 0 | 0 | 1 |
 | `navigator.userAgent` | 12 | 6 | 0 | 0 | 0 | 6 |
 | `navigator.locks`: `LockManager` and `Lock` | 134 | 112 | 7 | 0 | 0 | 15 |
+| `crypto`, `Crypto`, `SubtleCrypto`, and `CryptoKey` | 35487 | 28975 | 14 | 6495 | 0 | 3 |
 
-21486 of 22364 tests pass. The tests that are not in the scope of the library
+50460 of 57851 tests pass. The tests that are not in the scope of the library
 use `XMLHttpRequest` or `FileReader`, the guard of the forbidden headers of a
 browser, an HTTP cache, the `FileList` of HTML, the shared memory of
 JavaScript, the conversion of JavaScript of a value to a string, the origin
@@ -1477,7 +1513,7 @@ as a browser gives the base URL of a document.
 
 A test that the runner cannot run needs a feature that the runner does not
 have yet: the conversion to an async sequence of `ReadableStream.from()`,
-`crypto`, a `Worker` or a `WorkerNavigator`, the elements and the frames of a document, or the event `load` and `window.stop()` (1 test). A
+a `Worker`, a `WorkerNavigator`, or the interface `WorkerGlobalScope`, the elements and the frames of a document, or the event `load` and `window.stop()` (1 test). A
 string of Elixir is UTF-8, thus a lone surrogate of JavaScript cannot come to
 the library. The runner answers a call when the library is at rest. Thus the
 library can do a step before the call returns, where JavaScript does it in a
@@ -1510,13 +1546,27 @@ and 2 ms (1 test) can change from run to run. The differences of the library are
   accepts only a `Uint8Array` (5 tests).
 * A `Request` does not keep the blob of a blob URL: a revoke before the
   fetch makes the fetch fail (2 tests).
-* A view of a byte stream is a `Web.Uint8Array`: the library has no other
-  typed array and no `DataView` (15 tests).
+* A view of a byte stream, and the view of `Web.Crypto.get_random_values/1`,
+  is a `Web.Uint8Array`: the library has no other typed array and no
+  `DataView` (18 tests).
 * `TextEncoderStream` converts a chunk with `String.Chars`, not with the
   rules of JavaScript: `nil` becomes `""`, not `"undefined"`.
 * With TLS, the `ssl` application of Erlang/OTP ends the connection when the
   peer closes it. Thus `allow_half_open: true` of `Web.connect/2` keeps the
   writable side open only for a TCP socket, not for a TLS socket.
+* A write of a `WebSocketStream` is complete when the socket takes the
+  bytes, and a socket of the VM takes a message of 8 MiB at once. Thus a
+  write to a server that reads nothing does not wait (1 test).
+* The library has no algorithm of the Modern Algorithms in the Web
+  Cryptography API that `:crypto` of Erlang/OTP does not give: AES-OCB,
+  KMAC, Argon2, cSHAKE, TurboSHAKE, and KangarooTwelve. `:crypto` gives
+  ML-KEM and ML-DSA only with OpenSSL 3.5 or later, and the test VM has
+  OpenSSL 3.0: the library does not have them yet (6099 tests).
+  `Web.SubtleCrypto` has no `getPublicKey()` and no `supports()` (387
+  tests).
+* The `QuotaExceededError` of `Web.Crypto.get_random_values/1` is a
+  `Web.DOMException`. WebIDL now has the interface `QuotaExceededError`,
+  with the members `quota` and `requested` (9 tests).
 
 The library has two extensions that no Standard has. `Web.fetch/2` also
 takes the scheme `tcp:` and the rclone form `remote:path` (a remote name

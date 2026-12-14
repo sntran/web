@@ -875,14 +875,36 @@ All notable changes to this project are documented in this file.
   `.html` tests in `test/wpt/quickjs/local/`. With the event loop of the
   runner, the abort of `Web.AbortSignal.timeout/1` is a task: the tests of
   `AbortSignal.timeout()` give the same result in each run.
+- The Web Cryptography API: `Web.Crypto` (`get_random_values/1`,
+  `random_uuid/0`, and `subtle/0`), `Web.SubtleCrypto` (`encrypt/3`,
+  `decrypt/3`, `sign/3`, `verify/4`, `digest/2`, `generate_key/3`,
+  `derive_key/5`, `derive_bits/2,3`, `import_key/5`, `export_key/2`,
+  `wrap_key/4`, and `unwrap_key/7`), and `Web.CryptoKey`. The algorithms
+  are RSASSA-PKCS1-v1_5, RSA-PSS, RSA-OAEP, ECDSA, ECDH (P-256, P-384, and
+  P-521), Ed25519, X25519, AES-CTR, AES-CBC, AES-GCM, AES-KW, HMAC, HKDF,
+  PBKDF2, and SHA, and of the Modern Algorithms: Ed448, X448,
+  ChaCha20-Poly1305, SHA-3, and the formats `"raw-public"` and
+  `"raw-secret"`. The operations run in the calling process with `:crypto`
+  and `:public_key` of Erlang/OTP, and return settled promises. A
+  resizable buffer is refused, as WebIDL specifies with no
+  `[AllowResizable]`.
+- The QuickJS runner of WPT runs the 137 files of `WebCryptoAPI/` in 12
+  modules: 28975 of 35487 tests pass. The bytes of a buffer go between
+  QuickJS and the bridge as base64 text, and one process of the node makes
+  the lists of processes for the rest checks of all the runs: the full
+  test run takes half the time that it took with the files of the Web
+  Cryptography API before these changes.
 
 ### Changed
 
 - **Breaking:** `use Web` imports `report_error/1`, `set_timeout/1,2,3`,
   `set_interval/1,2,3`, `clear_timeout/1`, and `clear_interval/1`, and
   aliases `Web.ErrorEvent`, `Web.PromiseRejectionEvent`, `Web.Navigator`,
-  `Web.LockManager`, and `Web.Lock`. A module that has a local function
-  with one of these names does not compile: rename the local function.
+  `Web.LockManager`, `Web.Lock`, `Web.Crypto`, `Web.SubtleCrypto`, and
+  `Web.CryptoKey`. A module that has a local function with one of these
+  names does not compile: rename the local function. An alias hides a
+  module of the application with the same short name, such as `Crypto`:
+  use its full name, such as `Elixir.Crypto`.
 - **Breaking:** an application can see new `:error` log lines for the
   rejected promises that no code handled.
 - **Breaking:** `Web.structured_clone/2`, a message of a port or a
@@ -2113,6 +2135,10 @@ All notable changes to this project are documented in this file.
 
 ### Security
 
+- The key material of a `Web.CryptoKey` never goes to `inspect`, to a
+  log, or to the message of an exception. The verification of an HMAC
+  compares in constant time. An error of a decryption is an
+  `OperationError` with no detail of the cause.
 - A server that sends SETTINGS_ENABLE_CONNECT_PROTOCOL with the value 0
   after the value 1 causes a connection error of the type PROTOCOL_ERROR,
   as RFC 8441 specifies.

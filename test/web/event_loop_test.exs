@@ -1,8 +1,9 @@
 defmodule Web.EventLoopTest do
-  # The tasks of `Web.WebSocket` and `Web.EventSource` with the event loop of
-  # a global object (see `Web.Internal.EventLoop`). The test process acts
-  # for the global object, and it is the event loop: it gets each message 1,
-  # and it runs each task with `EventLoop.run/1`.
+  # The tasks of `Web.WebSocket`, of `Web.EventSource`, and of the response
+  # of `Web.fetch/2` with the event loop of a global object (see
+  # `Web.Internal.EventLoop`). The test process acts for the global object,
+  # and it is the event loop: it gets each message 1, and it runs each task
+  # with `EventLoop.run/1`.
   use ExUnit.Case, async: true
 
   alias Web.EventSource
@@ -282,6 +283,15 @@ defmodule Web.EventLoopTest do
 
     defp state(source), do: :sys.get_state(source.address)
 
+    # The task of the response of the fetch of the event source: the step
+    # "processResponse" of the Fetch Standard is a task of the event loop.
+    # The tasks of the event source come after it.
+    defp response_task(source) do
+      {:fetching, request, _ref} = state(source).conn
+      queued(request)
+      assert run(request) == 0
+    end
+
     test "fires the error of a URL that is not HTTP(S) in a task" do
       source = listen(EventSource.new("ftp://example.not/"))
       queued(source.address)
@@ -299,6 +309,7 @@ defmodule Web.EventLoopTest do
       :ok = EventStreamServer.respond(conn, 200, @stream)
       :ok = EventStreamServer.chunk(conn, "data: a\n\nid: 7\ndata: b\n\n")
       :ok = EventStreamServer.finish(conn)
+      response_task(source)
       for _task <- 1..4, do: queued(source.address)
       assert EventSource.ready_state(source) == EventSource.connecting()
       assert state(source).conn == :none
@@ -321,6 +332,7 @@ defmodule Web.EventLoopTest do
       :ok = EventStreamServer.respond(conn, 200, @stream)
       data = String.duplicate("x", 40_000)
       :ok = EventStreamServer.chunk(conn, "data: #{data}\n\n")
+      response_task(source)
       queued(source.address)
       queued(source.address)
 
@@ -336,6 +348,7 @@ defmodule Web.EventLoopTest do
       source = listen(EventSource.new(url))
       assert_receive {:event_stream_request, conn, _request}
       :ok = EventStreamServer.respond(conn, 200, @stream)
+      response_task(source)
       queued(source.address)
 
       ref = Signals.monitor(source.address)
@@ -361,6 +374,253 @@ defmodule Web.EventLoopTest do
       send(loop, :stop)
       assert_receive {:DOWN, ^ref, :process, _pid, :normal}
       assert EventSource.ready_state(source) == EventSource.closed()
+    end
+  end
+
+  describe "a fetch" do
+    # The server gives each response when the test tells it: see
+    # `Web.Test.EventStreamServer`.
+    setup do
+      port = EventStreamServer.start(self())
+      %{fetch_url: "http://127.0.0.1:#{port}/data"}
+    end
+
+    # A fetch whose request came to the server. The process of the request
+    # is the promise.
+    defp start_fetch(url, options \\ []) do
+      promise = Web.fetch(url, options)
+      assert_receive {:event_stream_request, conn, _request}
+      {promise, conn}
+    end
+
+    # A fetch in a process that acts for the global object of the test, and
+    # owns the promise: see `holder/1`.
+    defp held_fetch(url, options \\ []) do
+      {holder, promise} = holder(fn -> Web.fetch(url, options) end)
+      assert_receive {:event_stream_request, conn, _request}
+      {holder, promise, conn}
+    end
+
+    # The head of a response and a part of its body, with no end: the
+    # process of the request holds the body.
+    defp start_body(conn) do
+      :ok = EventStreamServer.respond(conn, 200, [])
+      :ok = EventStreamServer.chunk(conn, "part")
+    end
+
+    # The outcome of the promise. It comes as a message, thus a promise that
+    # stays pending fails the test at the time limit of `assert_receive`.
+    defp outcome(promise) do
+      ref = Web.Promise.__subscribe__(promise)
+      assert_receive {:web_promise, ^ref, outcome}
+      Process.demonitor(ref, [:flush])
+      outcome
+    end
+
+    # The state of the network side of the process of a request.
+    defp exchange(request) do
+      {:dictionary, dictionary} = Process.info(request, :dictionary)
+      :proplists.get_value({Web.Dispatcher.HTTP.Exchange, :state}, dictionary, nil)
+    end
+
+    defp mailbox(pid) do
+      {:messages, messages} = Process.info(pid, :messages)
+      messages
+    end
+
+    # The socket of the process of a request sends its next message to it.
+    defp listens?(request) do
+      {:links, links} = Process.info(request, :links)
+
+      case Enum.find(links, &is_port/1) do
+        nil -> false
+        socket -> :inet.getopts(socket, [:active]) == {:ok, [active: :once]}
+      end
+    end
+
+    # Examines a state until it is true, with no sleep.
+    defp until(fun) do
+      if not fun.() do
+        :erlang.yield()
+        until(fun)
+      end
+    end
+
+    test "fulfils the promise in a task of the event loop", %{fetch_url: url} do
+      {promise, conn} = start_fetch(url)
+      :ok = EventStreamServer.reply(conn, 200, [], "data")
+      queued(promise.pid)
+      # The response came: the promise waits for its task.
+      assert inspect(promise) == "#Web.Promise<pending>"
+
+      assert run(promise.pid) == 0
+      assert {:fulfilled, %Web.Response{status: 200} = response} = outcome(promise)
+      assert Web.await(Web.Response.text(response)) == "data"
+    end
+
+    test "rejects for a network error in a task of the event loop" do
+      promise = Web.fetch("http://127.0.0.1:1/")
+      queued(promise.pid)
+      assert inspect(promise) == "#Web.Promise<pending>"
+
+      assert run(promise.pid) == 0
+      assert {:rejected, %Web.TypeError{cause: :bad_port}} = outcome(promise)
+    end
+
+    test "an abort before the request starts rejects with the reason, with no task" do
+      # A signal with no abort for the check of `Web.fetch/2`, and with an
+      # abort when the process of the request subscribes.
+      source =
+        spawn_link(fn ->
+          receive do: ({:"$gen_call", from, {:subscribe, _pid}} -> GenServer.reply(from, :ok))
+          receive do: ({:"$gen_cast", {:unsubscribe, _pid}} -> :ok)
+
+          receive do
+            {:"$gen_call", from, {:subscribe, _pid}} -> GenServer.reply(from, {:error, :aborted})
+          end
+        end)
+
+      signal = %Web.AbortSignal{pid: source, ref: make_ref(), reason: :stop}
+      promise = Web.fetch("http://127.0.0.1:1/", signal: signal)
+      assert outcome(promise) == {:rejected, :stop}
+      refute_received {:web_task, _engine}
+    end
+
+    test "an abort before the task rejects with the reason, and the task does nothing",
+         %{fetch_url: url} do
+      controller = Web.AbortController.new()
+      {holder, promise, conn} = held_fetch(url, signal: controller.signal)
+      request = promise.pid
+      :ok = EventStreamServer.reply(conn, 200, [], "data")
+      queued(request)
+
+      :ok = Web.AbortController.abort(controller, :stop)
+      assert outcome(promise) == {:rejected, :stop}
+      # The body was complete: its connection went back to the pool.
+      assert %{phase: :done, conn: nil} = exchange(request)
+
+      assert run(request) == 0
+      assert outcome(promise) == {:rejected, :stop}
+      refute_received {:event_stream_closed, ^conn}
+
+      # No process keeps the response: the process stops with its owner.
+      ref = Signals.monitor(request)
+      send(holder, :stop)
+      assert_receive {:DOWN, ^ref, :process, _pid, :normal}
+    end
+
+    test "an abort while the body comes and the task waits rejects, and closes the connection",
+         %{fetch_url: url} do
+      controller = Web.AbortController.new()
+      {promise, conn} = start_fetch(url, signal: controller.signal)
+      start_body(conn)
+      queued(promise.pid)
+
+      :ok = Web.AbortController.abort(controller, :stop)
+      assert outcome(promise) == {:rejected, :stop}
+      assert_receive {:event_stream_closed, ^conn}
+
+      assert run(promise.pid) == 0
+      assert outcome(promise) == {:rejected, :stop}
+    end
+
+    test "an abort after the head, before the task is queued, rejects", %{fetch_url: url} do
+      controller = Web.AbortController.new()
+      {promise, conn} = start_fetch(url, signal: controller.signal)
+      request = promise.pid
+
+      # The process gets the head of the response, and then the abort, in
+      # this sequence: the abort comes while the process waits for the end
+      # of the body.
+      until(fn -> listens?(request) end)
+      :erlang.suspend_process(request)
+      :ok = EventStreamServer.respond(conn, 200, [])
+      until(fn -> Enum.any?(mailbox(request), &match?({:tcp, _socket, _data}, &1)) end)
+      :ok = Web.AbortController.abort(controller, :stop)
+      until(fn -> Enum.any?(mailbox(request), &match?({:abort, _ref, :stop}, &1)) end)
+      :erlang.resume_process(request)
+
+      assert outcome(promise) == {:rejected, :stop}
+      assert_receive {:event_stream_closed, ^conn}
+      refute_received {:web_task, ^request}
+    end
+
+    test "an abort that comes with the task, after it, errors the body", %{fetch_url: url} do
+      controller = Web.AbortController.new()
+      {promise, conn} = start_fetch(url, signal: controller.signal)
+      request = promise.pid
+      start_body(conn)
+      queued(request)
+
+      # Message 2 and the abort wait in the mailbox, in this sequence.
+      :erlang.suspend_process(request)
+      ref = EventLoop.run(request)
+      :ok = Web.AbortController.abort(controller, :stop)
+      until(fn -> length(mailbox(request)) >= 2 end)
+      assert [{:web_run_task, ^ref}, {:abort, _signal, :stop} | _rest] = mailbox(request)
+      :erlang.resume_process(request)
+
+      assert_receive {:web_task_done, ^ref, 0}
+      Process.demonitor(ref, [:flush])
+      assert {:fulfilled, response} = outcome(promise)
+      assert catch_exit(Web.await(Web.Response.text(response))) == :stop
+      assert_receive {:event_stream_closed, ^conn}
+    end
+
+    test "an abort after the task errors the body", %{fetch_url: url} do
+      controller = Web.AbortController.new()
+      {promise, conn} = start_fetch(url, signal: controller.signal)
+      start_body(conn)
+      queued(promise.pid)
+
+      assert run(promise.pid) == 0
+      assert {:fulfilled, response} = outcome(promise)
+      :ok = Web.AbortController.abort(controller, :stop)
+      assert catch_exit(Web.await(Web.Response.text(response))) == :stop
+      assert_receive {:event_stream_closed, ^conn}
+    end
+
+    test "the stop of the owner while the task waits stops the request", %{fetch_url: url} do
+      {holder, promise, conn} = held_fetch(url)
+      request = promise.pid
+      :ok = EventStreamServer.reply(conn, 200, [], "data")
+      queued(request)
+
+      ref = Signals.monitor(request)
+      send(holder, :stop)
+      assert_receive {:DOWN, ^ref, :process, _pid, :normal}
+
+      # The task ended with the process.
+      run = EventLoop.run(request)
+      assert_receive {:DOWN, ^run, :process, _pid, :noproc}
+    end
+
+    test "the stop of the event loop while the task waits stops the request",
+         %{fetch_url: url} do
+      test = self()
+
+      # An event loop that runs no task: it tells the test of message 1.
+      loop =
+        spawn(fn ->
+          receive do
+            {:web_task, engine} -> send(test, {:loop_task, engine})
+          end
+
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+      :ok = EventLoop.enter(loop)
+      {promise, conn} = start_fetch(url)
+      request = promise.pid
+      start_body(conn)
+      assert_receive {:loop_task, ^request}
+
+      ref = Signals.monitor(request)
+      send(loop, :stop)
+      assert_receive {:DOWN, ^ref, :process, _pid, :normal}
+      assert_receive {:event_stream_closed, ^conn}
     end
   end
 end

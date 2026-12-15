@@ -4,6 +4,8 @@ defmodule Web.FetchFormDataTest do
   use ExUnit.Case, async: true
   use Web
 
+  alias Web.Test.BanditServer
+
   defmodule Server do
     @moduledoc false
     use Plug.Builder
@@ -40,7 +42,9 @@ defmodule Web.FetchFormDataTest do
   end
 
   setup_all do
-    {:ok, server} = Bandit.start_link(plug: Server, scheme: :http, port: 0, startup_log: false)
+    {:ok, server} =
+      BanditServer.start_link(plug: Server, scheme: :http, port: 0, startup_log: false)
+
     {:ok, {_address, port}} = ThousandIsland.listener_info(server)
     %{base: "http://localhost:#{port}"}
   end

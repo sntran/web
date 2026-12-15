@@ -7,6 +7,8 @@ defmodule Web.FetchHTTP2ContentLengthTest do
   use ExUnit.Case, async: false
   use Web
 
+  alias Web.Test.BanditServer
+
   defmodule Server do
     @moduledoc false
     import Plug.Conn
@@ -36,11 +38,13 @@ defmodule Web.FetchHTTP2ContentLengthTest do
   @ssl_directory Path.expand("../support/ssl", __DIR__)
 
   setup_all do
-    {:ok, server} = Bandit.start_link(plug: Server, scheme: :http, port: 0, startup_log: false)
+    {:ok, server} =
+      BanditServer.start_link(plug: Server, scheme: :http, port: 0, startup_log: false)
+
     {:ok, {_address, port}} = ThousandIsland.listener_info(server)
 
     {:ok, tls_server} =
-      Bandit.start_link(
+      BanditServer.start_link(
         plug: Server,
         scheme: :https,
         port: 0,

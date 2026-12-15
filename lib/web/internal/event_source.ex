@@ -205,7 +205,10 @@ defmodule Web.Internal.EventSource do
   @impl true
   def handle_cast(:close, state), do: {:stop, :normal, state}
 
-  # The outcome of the fetch: the steps "processResponse".
+  # The outcome of the fetch: the steps "processResponse". With an event
+  # loop, the outcome comes in a task of the event loop, as the Fetch
+  # Standard specifies: see "The task of the response" in
+  # `Web.Dispatcher.RequestProcess`.
   @impl true
   def handle_info({:web_promise, ref, outcome}, %{conn: {:fetching, _pid, ref}} = state) do
     {:noreply, process_response(state, outcome)}

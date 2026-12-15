@@ -18,6 +18,7 @@ defmodule Web.FetchMixedSharingTest do
   alias Web.Dispatcher.HTTP.Multiplex
   alias Web.Dispatcher.HTTP.Pool
   alias Web.Socket.Transport
+  alias Web.Test.BanditServer
   alias Web.Test.Signals
 
   @ssl_directory Path.expand("../support/ssl", __DIR__)
@@ -75,7 +76,7 @@ defmodule Web.FetchMixedSharingTest do
       startup_log: false
     ]
 
-    {:ok, server} = start_supervised({Bandit, options}, id: make_ref())
+    {:ok, server} = start_supervised({BanditServer, options}, id: make_ref())
     {:ok, {_address, port}} = ThousandIsland.listener_info(server)
 
     %{
@@ -250,7 +251,7 @@ defmodule Web.FetchMixedSharingTest do
     assert calls(lookup) > 0
 
     {:ok, server} =
-      start_supervised({Bandit, plug: Server, scheme: :http, port: 0, startup_log: false})
+      start_supervised({BanditServer, plug: Server, scheme: :http, port: 0, startup_log: false})
 
     {:ok, {_address, port}} = ThousandIsland.listener_info(server)
     assert {_port, "HTTP/1.1"} = served(fetch("http://localhost:#{port}/"))

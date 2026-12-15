@@ -15,6 +15,7 @@ defmodule Web.ResourceTimingTest do
   alias Web.PerformanceObserverEntryList
   alias Web.PerformanceResourceTiming
   alias Web.PerformanceServerTiming
+  alias Web.Test.BanditServer
 
   doctest Web.PerformanceResourceTiming
 
@@ -98,10 +99,9 @@ defmodule Web.ResourceTimingTest do
     end
   end
 
-  # One server for all the tests: a server that stops while its acceptors
-  # start writes errors in the log.
+  # One server for all the tests.
   setup_all do
-    server = start_supervised!({Bandit, plug: Server, port: 0, startup_log: false})
+    server = start_supervised!({BanditServer, plug: Server, port: 0, startup_log: false})
     {:ok, {_address, port}} = ThousandIsland.listener_info(server)
     %{base: "http://localhost:#{port}", port: port}
   end
@@ -281,11 +281,8 @@ defmodule Web.ResourceTimingTest do
     end
 
     test "has the times of the look-up and of the connect of a new connection" do
-      # A server of this test only: its origin has no connection. Its one
-      # acceptor starts before it accepts the connection of the fetch.
-      options = [plug: Server, port: 0, startup_log: false]
-      options = [{:thousand_island_options, [num_acceptors: 1]} | options]
-      server = start_supervised!({Bandit, options})
+      # A server of this test only: its origin has no connection.
+      server = start_supervised!({BanditServer, plug: Server, port: 0, startup_log: false})
       {:ok, {_address, port}} = ThousandIsland.listener_info(server)
 
       assert fetch_text("http://localhost:#{port}/text") == "hello"

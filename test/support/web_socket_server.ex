@@ -35,6 +35,7 @@ defmodule Web.TestWebSocketServer do
 
   alias Web.Internal.WebSocket.Frame
   alias Web.Internal.WebSocket.Handshake
+  alias Web.Test.BanditServer
 
   # Bad ports of the Fetch Standard that a test can listen on: the ports
   # from 1024.
@@ -394,7 +395,7 @@ defmodule Web.TestWebSocketServer do
       if tls, do: [scheme: :https, thousand_island_options: [transport_options: tls]], else: []
 
     {:ok, pid} =
-      Bandit.start_link(
+      BanditServer.start_link(
         [
           plug: {Web.TestWebSocketServer.Plug, options},
           ip: {127, 0, 0, 1},

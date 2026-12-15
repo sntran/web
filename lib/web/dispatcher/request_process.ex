@@ -31,6 +31,19 @@ defmodule Web.Dispatcher.RequestProcess do
   # each read: a body that is not complete never looks complete. A cancel or
   # an abort closes the connection. See `tla/ResponseBody.tla`.
   #
+  # ## The task of the response
+  #
+  # The step "processResponse" of the Fetch Standard (the promise fulfils
+  # with the response, or rejects for a network error) is a task of the
+  # event loop of the global object of the caller. With the event loop of a
+  # host, the process of the request is the engine of this task: see
+  # `Web.Internal.PromiseCell.settle_in_task/1`. The process keeps its
+  # subscription to the signal until the task runs. An abort before the
+  # task (also between the head and the time when the promise settles)
+  # rejects the promise with the abort reason at once, as the steps "abort
+  # the fetch() call" specify, and the connection closes. The task then does
+  # nothing. With no event loop, the promise settles at once.
+  #
   # The context can have `:report`, a function that the process calls at
   # the end of the body, before a reader gets the end: the HTTP dispatcher
   # gives the entry of Resource Timing there.
@@ -121,10 +134,11 @@ defmodule Web.Dispatcher.RequestProcess do
         {:ok, subscription} ->
           context = Map.put(context, :subscription, subscription)
           with_request_signal(source, fn -> run.(request, context) end)
+          await_task(context)
           subscription
 
         {:error, :aborted} ->
-          reject(context, :aborted)
+          abort_fetch(context)
           nil
       end
 
@@ -143,13 +157,40 @@ defmodule Web.Dispatcher.RequestProcess do
 
   defp with_request_signal(_signal, fun), do: fun.()
 
-  @doc "The promise rejects with `rejection.(reason)`."
-  @spec reject(map(), term()) :: :ok
-  def reject(context, reason), do: PromiseCell.settle({:rejected, context.rejection.(reason)})
+  # The work is complete, and the task of the response waits for the event
+  # loop: an abort still rejects the promise. The network is complete, thus
+  # a stop has nothing to close.
+  defp await_task(context) do
+    if PromiseCell.queued?() do
+      receive do
+        message ->
+          case other_event(message, context) do
+            {:aborted, _reason} -> abort_fetch(context)
+            {:owner_down, _reason} -> exit(:normal)
+            _other -> await_task(context)
+          end
+      end
+    end
+  end
 
-  @doc "The promise fulfils with the response."
+  @doc """
+  The promise rejects with `rejection.(reason)`, for a network error. With
+  the event loop of a host, the rejection waits for its task.
+  """
+  @spec reject(map(), term()) :: :ok
+  def reject(context, reason),
+    do: PromiseCell.settle_in_task({:rejected, context.rejection.(reason)})
+
+  @doc """
+  The promise fulfils with the response. With the event loop of a host,
+  the fulfilment waits for its task.
+  """
   @spec resolve(map(), Web.Response.t()) :: :ok
-  def resolve(_context, response), do: PromiseCell.settle({:fulfilled, response})
+  def resolve(_context, response), do: PromiseCell.settle_in_task({:fulfilled, response})
+
+  # The steps "abort the fetch() call": the promise rejects with the abort
+  # reason at once, also while its task waits.
+  defp abort_fetch(context), do: PromiseCell.settle({:rejected, context.rejection.(:aborted)})
 
   @doc """
   The next event. The events of the network, of the signal, and of the
@@ -270,7 +311,7 @@ defmodule Web.Dispatcher.RequestProcess do
   @spec abort_request(map()) :: :ok
   def abort_request(context) do
     context.network.close()
-    reject(context, :aborted)
+    abort_fetch(context)
   end
 
   # ---------------------------------------------------------------------------
@@ -335,10 +376,14 @@ defmodule Web.Dispatcher.RequestProcess do
   # A failure, or an abort, gives a response whose body has the error.
   defp collect_event({:error, reason}, body, _until), do: fail(body, body_error(reason))
 
-  defp collect_event({:aborted, reason}, body, _until) do
+  defp collect_event({:aborted, reason}, %{context: %{host: nil}} = body, _until) do
     body.network.close()
     fail(body, reason)
   end
+
+  # With an event loop, the task of the response did not run: the abort
+  # rejects the promise. See "The task of the response".
+  defp collect_event({:aborted, _reason}, body, _until), do: abort_request(body.context)
 
   defp collect_event({:owner_down, _reason}, body, _until), do: stop_request(body.context)
   defp collect_event(:timeout, body, _until), do: settle_held(body)
@@ -387,8 +432,18 @@ defmodule Web.Dispatcher.RequestProcess do
   defp hold_event({:error, reason}, body),
     do: body |> end_body({:error, body_error(reason)}) |> hold_or_stop()
 
-  defp hold_event({:aborted, reason}, body), do: abort(body, reason)
-  defp hold_event({:owner_down, reason}, body), do: body |> owner_down(reason) |> hold_or_stop()
+  # While the task of the response waits, no process has the response: an
+  # abort rejects the promise, and the end of the owner stops the pending
+  # promise. See "The task of the response".
+  defp hold_event({:aborted, reason}, body) do
+    if PromiseCell.queued?(), do: abort_request(body.context), else: abort(body, reason)
+  end
+
+  defp hold_event({:owner_down, reason}, body) do
+    if PromiseCell.queued?(),
+      do: stop_request(body.context),
+      else: body |> owner_down(reason) |> hold_or_stop()
+  end
 
   defp hold_event({:message, {:web_body, ref, request}}, %{lazy: %{ref: ref}} = body),
     do: body |> reader_request(request) |> hold_or_stop()

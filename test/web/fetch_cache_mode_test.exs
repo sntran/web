@@ -10,6 +10,7 @@ defmodule Web.FetchCacheModeTest do
   import Web, only: [await: 1, fetch: 2]
 
   alias Web.Response
+  alias Web.Test.BanditServer
 
   defmodule Server do
     @moduledoc false
@@ -34,7 +35,9 @@ defmodule Web.FetchCacheModeTest do
   ]
 
   setup_all do
-    {:ok, server} = Bandit.start_link(plug: Server, scheme: :http, port: 0, startup_log: false)
+    {:ok, server} =
+      BanditServer.start_link(plug: Server, scheme: :http, port: 0, startup_log: false)
+
     {:ok, {_address, port}} = ThousandIsland.listener_info(server)
     %{url: "http://localhost:#{port}/"}
   end

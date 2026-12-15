@@ -10,6 +10,7 @@ defmodule Web.FetchContentEncodingTest do
 
   alias Web.Internal.Brotli.Encoder, as: Brotli
   alias Web.Internal.ContentDecoder
+  alias Web.Test.BanditServer
   alias Web.TestBrotliWriter, as: B
 
   @table __MODULE__
@@ -54,7 +55,10 @@ defmodule Web.FetchContentEncodingTest do
 
   setup_all do
     :ets.new(@table, [:named_table, :public, read_concurrency: true])
-    {:ok, server} = Bandit.start_link(plug: Server, scheme: :http, port: 0, startup_log: false)
+
+    {:ok, server} =
+      BanditServer.start_link(plug: Server, scheme: :http, port: 0, startup_log: false)
+
     {:ok, {_address, port}} = ThousandIsland.listener_info(server)
     %{base: "http://localhost:#{port}"}
   end

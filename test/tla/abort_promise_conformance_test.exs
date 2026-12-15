@@ -19,6 +19,7 @@ defmodule Web.TLA.AbortPromiseConformanceTest do
   import Web, only: [await: 1]
 
   alias Web.EventTarget
+  alias Web.Test.Signals
   alias Web.Test.SpecModel
   alias Web.WritableStream
   alias Web.WritableStreamDefaultController, as: Controller
@@ -107,7 +108,7 @@ defmodule Web.TLA.AbortPromiseConformanceTest do
     receive do: ({:inner, promise} -> send(test, {:listener, promise}))
   end
 
-  defp listen(_stream, :stop, _test), do: Process.exit(self(), :kill)
+  defp listen(_stream, :stop, _test), do: Signals.kill_self()
 
   # The settle steps of the specification for the listener of the test.
   defp settle(model, listener) do

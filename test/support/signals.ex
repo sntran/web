@@ -23,4 +23,16 @@ defmodule Web.Test.Signals do
     _monitors = Process.info(pid, :monitored_by)
     ref
   end
+
+  # From Elixir 1.21, `Process.exit(self(), :kill)` sends the signal and
+  # returns: the process can do more steps before it gets the signal. For
+  # example, a listener that calls it returns, and the abort continues.
+  # `:erlang.exit/2` handles a signal to the calling process before it
+  # returns.
+
+  @doc """
+  Stops the calling process with the reason `:killed` before it returns.
+  """
+  @spec kill_self() :: no_return()
+  def kill_self, do: :erlang.exit(self(), :kill)
 end

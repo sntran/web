@@ -11,6 +11,7 @@ defmodule Web.WritableStreamAbortListenerTest do
 
   alias Web.AbortSignal
   alias Web.EventTarget
+  alias Web.Test.Signals
   alias Web.TypeError
   alias Web.WritableStream
   alias Web.WritableStreamDefaultController, as: Controller
@@ -231,7 +232,7 @@ defmodule Web.WritableStreamAbortListenerTest do
       test = self()
       %{stream: stream, signal: signal} = stream(test)
       writer = WritableStream.get_writer(stream)
-      listen(signal, fn -> Process.exit(self(), :kill) end)
+      listen(signal, fn -> Signals.kill_self() end)
 
       {pid, monitor} = spawn_monitor(fn -> Writer.abort(writer, :e) end)
       assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
@@ -252,7 +253,7 @@ defmodule Web.WritableStreamAbortListenerTest do
       listen(signal, fn ->
         :ok = Controller.error(controller, :boom)
         eventually(fn -> slots(pid).state == :errored end)
-        Process.exit(self(), :kill)
+        Signals.kill_self()
       end)
 
       {caller, monitor} = spawn_monitor(fn -> Writer.abort(writer, :e) end)

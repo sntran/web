@@ -20,6 +20,7 @@ defmodule Web.TLA.AbortStepsConformanceTest do
   alias Web.AbortController
   alias Web.AbortSignal
   alias Web.EventTarget
+  alias Web.Test.Signals
   alias Web.Test.SpecModel
 
   @linger 15
@@ -179,7 +180,7 @@ defmodule Web.TLA.AbortStepsConformanceTest do
     {pid, monitor} =
       spawn_monitor(fn ->
         EventTarget.add_event_listener(controller.signal, "abort", fn ->
-          Process.exit(self(), :kill)
+          Signals.kill_self()
         end)
 
         AbortController.abort(controller, :my_reason)

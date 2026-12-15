@@ -9,6 +9,7 @@ defmodule Web.WritableStreamAbortPromiseTest do
   import Web, only: [await: 1]
 
   alias Web.EventTarget
+  alias Web.Test.Signals
   alias Web.WritableStream
   alias Web.WritableStreamDefaultController, as: Controller
   alias Web.WritableStreamDefaultWriter, as: Writer
@@ -112,7 +113,7 @@ defmodule Web.WritableStreamAbortPromiseTest do
     test "after the stop of the caller in a listener: the next aborts give one promise" do
       {stream, controller, resolve} = unstarted()
       pid = stream.controller_pid
-      listen(controller, fn -> Process.exit(self(), :kill) end)
+      listen(controller, fn -> Signals.kill_self() end)
 
       trace_receive(pid)
       caller = spawn(fn -> WritableStream.abort(stream, :c) end)

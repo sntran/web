@@ -158,7 +158,7 @@ defmodule Web.AbortSignalEventTest do
     controller = AbortController.new()
     signal = controller.signal
 
-    EventTarget.add_event_listener(signal, "abort", fn -> Process.exit(self(), :kill) end)
+    EventTarget.add_event_listener(signal, "abort", fn -> Signals.kill_self() end)
     {pid, monitor} = spawn_monitor(fn -> AbortController.abort(controller, :why) end)
     assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
 

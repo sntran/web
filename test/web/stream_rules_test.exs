@@ -14,6 +14,7 @@ defmodule Web.StreamRulesTest do
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultController
   alias Web.ReadableStreamDefaultReader
+  alias Web.Test.Signals
   alias Web.Test.StreamEngine
   alias Web.TextEncoderStream
   alias Web.TransformStream
@@ -198,7 +199,7 @@ defmodule Web.StreamRulesTest do
 
   describe "a callback that fails" do
     test "an abort callback whose process is killed gives a fulfilled abort" do
-      stream = WritableStream.new(%{abort: fn _reason -> Process.exit(self(), :kill) end})
+      stream = WritableStream.new(%{abort: fn _reason -> Signals.kill_self() end})
       writer = WritableStream.get_writer(stream)
 
       assert :ok = await(WritableStreamDefaultWriter.abort(writer, :stop))

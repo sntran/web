@@ -575,13 +575,17 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       "http://localhost:#{port}/"
     end
 
-    # The messages that the traced process sent, in their sequence.
+    # The messages that the traced process sent, in their sequence, until
+    # it gives its connection back to the pool. The waiter can get the
+    # response before the process sends the connection: the function waits
+    # for that message.
     defp sent_messages(pid) do
       receive do
+        {:trace, ^pid, :send, {:checkin, _slot, _conn} = message, _to} -> [message]
         {:trace, ^pid, :send, message, _to} -> [message | sent_messages(pid)]
         {:trace, ^pid, _event, _message} -> sent_messages(pid)
       after
-        0 -> []
+        5_000 -> flunk("the process of the request did not give its connection back")
       end
     end
 
@@ -598,9 +602,6 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       assert_receive {:trace, ^pid, :receive, {:subscribe, _ref}}
       send(server, :release)
       assert Task.await(waiter).status == 200
-
-      trace = :erlang.trace_delivered(pid)
-      assert_receive {:trace_delivered, ^pid, ^trace}
 
       steps =
         for message <- sent_messages(pid),

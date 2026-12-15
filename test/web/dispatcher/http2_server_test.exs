@@ -7,6 +7,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2ServerTest do
 
   alias Web.Dispatcher.HTTP.HTTP2
   alias Web.Socket.Transport
+  alias Web.Test.BanditServer
 
   @ssl_directory Path.expand("../../support/ssl", __DIR__)
 
@@ -75,7 +76,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2ServerTest do
       [plug: {Server, test: self()}, scheme: scheme, port: 0, startup_log: false] ++
         tls ++ options
 
-    {:ok, server} = start_supervised({Bandit, options}, id: make_ref())
+    {:ok, server} = start_supervised({BanditServer, options}, id: make_ref())
     {:ok, {_address, port}} = ThousandIsland.listener_info(server)
     port
   end

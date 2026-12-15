@@ -11,6 +11,8 @@ defmodule Web.TLA.SharedConnectionPropertyTest do
   use ExUnit.Case, async: false
   use ExUnitProperties
 
+  alias Web.Test.BanditServer
+
   @moduletag capture_log: true
 
   defmodule Server do
@@ -132,7 +134,7 @@ defmodule Web.TLA.SharedConnectionPropertyTest do
     ]
 
     {:ok, pid} =
-      Bandit.start_link(
+      BanditServer.start_link(
         plug: {Server, table: table},
         scheme: :http,
         port: 0,

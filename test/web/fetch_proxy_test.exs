@@ -11,6 +11,7 @@ defmodule Web.FetchProxyTest do
   alias Web.ReadableStreamDefaultReader
   alias Web.Socket
   alias Web.Socket.Proxy
+  alias Web.Test.BanditServer
   alias Web.TestProxy
   alias Web.WritableStreamDefaultWriter
 
@@ -43,12 +44,12 @@ defmodule Web.FetchProxyTest do
 
   setup_all do
     {:ok, server} =
-      Bandit.start_link(plug: Server, ip: {127, 0, 0, 1}, port: 0, startup_log: false)
+      BanditServer.start_link(plug: Server, ip: {127, 0, 0, 1}, port: 0, startup_log: false)
 
     {:ok, {_address, port}} = ThousandIsland.listener_info(server)
 
     {:ok, tls_server} =
-      Bandit.start_link(
+      BanditServer.start_link(
         plug: Server,
         scheme: :https,
         ip: {127, 0, 0, 1},

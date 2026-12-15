@@ -10,6 +10,7 @@ defmodule Web.ResourceTimingConnectionTest do
   alias Web.Dispatcher.HTTP.Conn
   alias Web.Dispatcher.HTTP.Exchange
   alias Web.Performance
+  alias Web.Test.BanditServer
 
   defmodule Server do
     @moduledoc false
@@ -39,12 +40,12 @@ defmodule Web.ResourceTimingConnectionTest do
 
   setup_all do
     {:ok, server} =
-      Bandit.start_link(plug: Server, ip: {127, 0, 0, 1}, port: 0, startup_log: false)
+      BanditServer.start_link(plug: Server, ip: {127, 0, 0, 1}, port: 0, startup_log: false)
 
     {:ok, {_address, port}} = ThousandIsland.listener_info(server)
 
     {:ok, tls_server} =
-      Bandit.start_link(
+      BanditServer.start_link(
         plug: Server,
         scheme: :https,
         ip: {127, 0, 0, 1},

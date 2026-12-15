@@ -29,6 +29,7 @@ defmodule Web.TLA.MixedSharingPropertyTest do
 
   alias Web.Dispatcher.HTTP.Multiplex
   alias Web.Dispatcher.HTTP.Pool
+  alias Web.Test.BanditServer
 
   # Bandit logs an error for a stream above its limit of requests.
   @moduletag capture_log: true
@@ -113,7 +114,7 @@ defmodule Web.TLA.MixedSharingPropertyTest do
 
   defp start_server(http2?, max_requests) do
     {:ok, pid} =
-      Bandit.start_link(
+      BanditServer.start_link(
         plug: Server,
         scheme: :https,
         port: 0,

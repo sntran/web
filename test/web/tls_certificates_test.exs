@@ -14,6 +14,7 @@ defmodule Web.TLSCertificatesTest do
   @moduletag :capture_log
 
   alias Web.Socket
+  alias Web.Test.BanditServer
   alias Web.TestCertificates
 
   defmodule Server do
@@ -98,7 +99,7 @@ defmodule Web.TLSCertificatesTest do
 
   defp start_server(certificate) do
     {:ok, server} =
-      Bandit.start_link(
+      BanditServer.start_link(
         plug: Server,
         scheme: :https,
         ip: {127, 0, 0, 1},

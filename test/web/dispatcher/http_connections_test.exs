@@ -12,6 +12,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
   alias Web.Dispatcher.HTTP.HTTP2.Frame
   alias Web.Dispatcher.HTTP.Multiplex
   alias Web.Dispatcher.HTTP.Pool
+  alias Web.Test.BanditServer
   alias Web.Test.Signals
 
   @moduletag capture_log: true
@@ -62,7 +63,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       |> Keyword.merge(options)
 
     id = make_ref()
-    {:ok, server} = start_supervised({Bandit, options}, id: id)
+    {:ok, server} = start_supervised({BanditServer, options}, id: id)
     {:ok, {_address, port}} = ThousandIsland.listener_info(server)
     scheme = Keyword.fetch!(options, :scheme)
     %{server: id, port: port, base: "#{scheme}://localhost:#{port}"}

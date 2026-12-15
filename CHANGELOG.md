@@ -938,13 +938,14 @@ All notable changes to this project are documented in this file.
   signs with the expanded private key when the key has it: this takes less
   time than with the seed.
 - The QuickJS runner of WPT runs the 137 files of `WebCryptoAPI/` in 12
-  modules: 31141 of 35487 tests pass with Erlang/OTP 29.2 and OpenSSL
-  3.5.10, and 31075 with Crypto 5.10 (BEAM.com, with OpenSSL 4.0.3). With
-  an older OpenSSL, the files of ML-KEM and ML-DSA do not run. The bytes of a buffer go between
-  QuickJS and the bridge as base64 text, and one process of the node makes
-  the lists of processes for the rest checks of all the runs: the full
-  test run takes half the time that it took with the files of the Web
-  Cryptography API before these changes.
+  modules: 31141 of 35487 tests pass with Erlang/OTP 29.2 (with OpenSSL
+  3.5.10, and in BEAM.com with OpenSSL 4.0.4), and 31075 with Crypto 5.10
+  and OpenSSL 4.0.3. With an older OpenSSL, the files of ML-KEM and ML-DSA
+  do not run. The bytes of a buffer go between QuickJS and the bridge as
+  base64 text, and one process of the node makes the lists of processes
+  for the rest checks of all the runs: the full test run takes half the
+  time that it took with the files of the Web Cryptography API before
+  these changes.
 - `Web.ReadableStream.from/1` takes a `Web.ReadableStreamAsyncIterator`,
   as an async iterable of the Streams Standard. Before, it raised
   `Web.TypeError`.

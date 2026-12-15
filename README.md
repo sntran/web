@@ -1613,16 +1613,17 @@ and 2 ms (1 test) can change from run to run. The differences of the library are
   KMAC, Argon2, cSHAKE, TurboSHAKE, and KangarooTwelve (2382 tests).
 * `:crypto` has ML-KEM and ML-DSA only with OpenSSL 3.5 or later. The
   counts of the table for the Web Cryptography API are the counts of
-  Erlang/OTP 29.2 with OpenSSL 3.5.10. With an older OpenSSL, the files of
+  Erlang/OTP 29.2 with OpenSSL 3.5.10, and of
+  [BEAM.com](https://github.com/sntran/BEAM.com), which uses Erlang/OTP
+  29.2 with OpenSSL 4.0.4 by default. With an older OpenSSL, the files of
   ML-KEM and ML-DSA do not run. `:crypto` cannot make an ML-KEM key from a
   seed, and does not give the seed of an ML-KEM key that it generates. Thus
   the library cannot import a private key of ML-KEM, or export an ML-KEM
   private key that it generated, and it has no hybrid KEM (1947 tests).
-  Crypto 5.10 (Erlang/OTP 29.1, and
-  [BEAM.com](https://github.com/sntran/BEAM.com) with OpenSSL 4.0.3) also
-  cannot make an ML-DSA key from a seed, and has no context string for
-  ML-DSA. There, the library cannot export an ML-DSA private key that it
-  generated, or sign with a context: 31075 tests pass (66 fewer).
+  Crypto 5.10 (Erlang/OTP 29.1) also cannot make an ML-DSA key from a
+  seed, and has no context string for ML-DSA. There, the library cannot
+  export an ML-DSA private key that it generated, or sign with a context:
+  with OpenSSL 4.0.3, 31075 tests pass (66 fewer).
 
 The library has two extensions that no Standard has. `Web.fetch/2` also
 takes the scheme `tcp:` and the rclone form `remote:path` (a remote name

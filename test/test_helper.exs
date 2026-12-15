@@ -30,8 +30,8 @@ exclude =
 
 # The tests with the tag `:socket_backend` connect with the option
 # `inet_backend: :socket` of `:gen_tcp`. Some builds of Erlang/OTP have no
-# working `socket` module: for example BEAM.com, where `:socket.open/3`
-# refuses the protocol TCP.
+# working `socket` module: for example BEAM.com with Erlang/OTP 29.1, where
+# `:socket.open/3` refuses the protocol TCP.
 socket_backend? =
   try do
     case :socket.open(:inet, :stream, :tcp) do

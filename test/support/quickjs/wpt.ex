@@ -776,11 +776,6 @@ defmodule Web.Test.QuickJS.WPT do
        "writer.write() promises should resolve in the standard order", @microtask},
       {:test, "streams/piping/general-addition.any.js",
        "enqueue() must not synchronously call write algorithm", @microtask},
-      # Each `abort()` of a writable stream gives a new promise of the
-      # library. The Streams Standard gives the promise of the pending abort.
-      {:test, "streams/writable-streams/aborting.any.js",
-       ~r/^(WritableStream if sink's abort throws, the promise returned by multiple writer\.abort\(\)s is the same|when calling abort\(\) twice on the same stream, both)/,
-       "library: each abort() of a writable stream gives a new promise"},
       # The promises of a write, an abort, and `closed` settle in the same
       # step of the library. The bridge sends them in the sequence of their
       # creation.

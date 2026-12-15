@@ -4,7 +4,9 @@ defmodule Web.TLA.PriorityMessagesPropertyTest do
   # process O writes to the same stream. A write of S is a call of a writer,
   # which names S in its tag, or a call with no wait that names S with its
   # pid, as the pipe sends. The stream is suspended while the messages come,
-  # thus its mailbox has them in the sequence of the test. Then the stream
+  # thus its mailbox has them in the sequence of the test. The abort waits
+  # for the answer of the stream: the stream continues when its mailbox has
+  # the abort, and the messages after the abort come later. Then the stream
   # handles them:
   #
   #   * SenderOrder: the writes of S before its abort come before the abort.
@@ -49,6 +51,42 @@ defmodule Web.TLA.PriorityMessagesPropertyTest do
     {chunk, promise}
   end
 
+  # A process suspends the stream, and lets it continue when its mailbox
+  # has the abort. Only the process that suspends a process can let it
+  # continue.
+  defp suspend_until_abort(pid) do
+    test = self()
+
+    spawn_link(fn ->
+      true = :erlang.suspend_process(pid)
+      send(test, :suspended)
+      resume_at_abort(pid)
+    end)
+
+    assert_receive :suspended
+  end
+
+  defp resume_at_abort(pid) do
+    {:messages, messages} = Process.info(pid, :messages)
+
+    if Enum.any?(messages, &abort?/1) do
+      true = :erlang.resume_process(pid)
+    else
+      :erlang.yield()
+      resume_at_abort(pid)
+    end
+  end
+
+  # The abort is a priority message. A usual message also counts: then the
+  # test finds that it did not pass the other messages.
+  defp abort?({:"$gen_call", _from, {:"$web_fenced", _sender, _fence, request}}),
+    do: abort?({:"$gen_call", nil, request})
+
+  defp abort?({:"$gen_call", _from, request}),
+    do: match?({:abort_rest, _promise, _abort}, request)
+
+  defp abort?(_message), do: false
+
   defp events do
     gen all(
           writes <- list_of(member_of([:s, :p, :o]), max_length: 6),
@@ -88,9 +126,8 @@ defmodule Web.TLA.PriorityMessagesPropertyTest do
       other = other_writer(writer)
       pid = stream.controller_pid
 
-      true = :erlang.suspend_process(pid)
+      suspend_until_abort(pid)
       promises = Enum.map(sequence, &send_event(&1, writer, other))
-      true = :erlang.resume_process(pid)
 
       {abort, writes} = Enum.split_with(promises, &match?({:abort, _promise}, &1))
       assert [{:abort, abort}] = abort

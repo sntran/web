@@ -1772,6 +1772,28 @@ defmodule Web.TLA.ModelCheckTest do
     end
   end
 
+  describe "AbortPromise" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("AbortPromise"))
+    end
+
+    test "a new abort request that keeps no promise is found" do
+      assert_violates(SpecModel.check("AbortPromise", bug("no_attach")), "OnePromise")
+    end
+
+    test "a request of this library that keeps no promise of a later abort is found" do
+      assert_violates(SpecModel.check("AbortPromise", bug("no_late_attach")), "OnePromise")
+    end
+
+    test "an answer in a later step, after the end of the request, is found" do
+      assert_violates(SpecModel.check("AbortPromise", bug("two_steps")), "OnePromise")
+    end
+
+    test "a caller that does not stop the promise that it does not give is found" do
+      assert_violates(SpecModel.check("AbortPromise", bug("keep_unused")), "NoUnused")
+    end
+  end
+
   describe "EnqueueSize" do
     test "the design has all its properties" do
       assert_holds(SpecModel.check("EnqueueSize"))

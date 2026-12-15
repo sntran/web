@@ -185,7 +185,8 @@ defmodule Web.Stream do
     # controller: see "The abort of a writable stream by a public function".
     abort_window: nil,
     # The [[pendingAbortRequest]] of a writable stream that is erroring:
-    # `{callers, reason, was_already_erroring}`. See `writable_abort/4`.
+    # `{callers, reason, was_already_erroring, promise}`. The promise is
+    # `nil` until a public abort gives it. See `writable_abort/4`.
     abort_request: nil,
     # The abort signal of the controller of a writable stream: `nil`, an
     # `AbortController` after the first request for the signal, or
@@ -290,6 +291,14 @@ defmodule Web.Stream do
   # Standard specifies this for operations that are not awaited: a `write`
   # before a `close` is written before the close.
   def promise_call(pid, message, gone, mapper) when is_pid(pid) and is_function(mapper, 1) do
+    {promise, from} = call_promise(pid, gone, mapper)
+    deliver(pid, {:"$gen_call", from, message}, message)
+    promise
+  end
+
+  # The promise of `promise_call/4`, and the `from` of its call: the
+  # process of the promise gets the reply.
+  defp call_promise(pid, gone, mapper) do
     caller = self()
     # The tag tells the sender of the call: see "Priority messages".
     tag = {@sent, caller, make_ref()}
@@ -316,10 +325,8 @@ defmodule Web.Stream do
     # The process of the promise is ready for the reply. The stream sends the
     # reply to that process.
     receive do
-      {^tag, replier} -> deliver(pid, {:"$gen_call", {replier, tag}, message}, message)
+      {^tag, replier} -> {promise, {replier, tag}}
     end
-
-    promise
   end
 
   @doc false
@@ -714,10 +721,10 @@ defmodule Web.Stream do
   #   1. The caller asks the stream for its state, with a priority message.
   #      A closed or errored stream needs no abort.
   #   2. The caller signals abort. The listeners run in its process.
-  #   3. The caller sends the abort. The stream does the steps after step 2.
-  #      The abort is a priority message, and the requests that the
-  #      listeners sent are usual messages of the same process: the stream
-  #      handles them first. See "Priority messages".
+  #   3. The caller sends the abort, with a new promise. The stream does the
+  #      steps after step 2. The abort is a priority message, and the
+  #      requests that the listeners sent are usual messages of the same
+  #      process: the stream handles them first. See "Priority messages".
   #
   # From step 1 to step 3, the stream keeps the results of its callbacks,
   # and handles them after the abort. In JavaScript, a write that stops
@@ -729,8 +736,19 @@ defmodule Web.Stream do
   #
   # A stream with no signal needs only step 3, because no process can have
   # a listener. The stream keeps its signal in its process dictionary, and
-  # the caller reads it there with no message. Thus an abort of a stream
-  # with no signal does not wait for the stream.
+  # the caller reads it there with no message.
+  #
+  # WritableStreamAbort gives the promise of [[pendingAbortRequest]] to each
+  # later abort, also to an abort of a listener in step 2. The abort of step
+  # 3 has the promise of the caller. The stream keeps that promise with a
+  # new abort request, and gives the promise of the request to the caller
+  # in a message. The caller waits for that message: then it gives that
+  # promise, and stops its own promise if the two are not the same. The
+  # stream does the abort and gives its answer in one step. Thus the
+  # request cannot finish between the two, and an abort that comes later
+  # gets the promise of the request. An abort request of this library has
+  # no promise: the next public abort gives its promise to the request. See
+  # `tla/AbortPromise.tla`.
   #
   # An abort that this library starts, for example the abort of a pipe,
   # does all the steps in the stream process. A new process runs the
@@ -747,13 +765,13 @@ defmodule Web.Stream do
   def __abort__(pid, {first_steps, abort}, reason, gone, mapper) when is_pid(pid) do
     case abort_signal_of(pid) do
       nil ->
-        promise_call(pid, abort, gone, mapper)
+        abort_rest(pid, nil, abort, gone, mapper)
 
       signal ->
         case first_abort_steps(pid, first_steps, gone) do
           {:continue, window} ->
             :ok = AbortSignal.__signal_abort__(signal, reason)
-            promise_call(pid, {:abort_rest, window, abort}, gone, mapper)
+            abort_rest(pid, window, abort, gone, mapper)
 
           reply ->
             settled_promise(mapper.(reply))
@@ -776,6 +794,25 @@ defmodule Web.Stream do
   catch
     # The stream stopped after the caller read its signal.
     :exit, {_reason, {__MODULE__, :control_call, _args}} -> gone
+  end
+
+  # Step 3. The stream answers with the promise of the abort. A stream that
+  # stops gives no answer: the promise of the caller gets `gone`.
+  defp abort_rest(pid, window, abort, gone, mapper) do
+    {promise, {_replier, tag} = from} = call_promise(pid, gone, mapper)
+    monitor = Process.monitor(pid)
+    message = {:abort_rest, {window, promise}, abort}
+    deliver(pid, {:"$gen_call", from, message}, message)
+
+    receive do
+      {^tag, :abort_promise, given} ->
+        Process.demonitor(monitor, [:flush])
+        if given != promise, do: Process.exit(promise.pid, :kill)
+        given
+
+      {:DOWN, ^monitor, :process, _pid, _reason} ->
+        promise
+    end
   end
 
   defp settled_promise({:ok, value}), do: Web.Promise.resolve(value)
@@ -1428,10 +1465,22 @@ defmodule Web.Stream do
     end
   end
 
-  # Step 3: the abort, and then the results that the stream kept.
-  defp handle_common({:call, from}, {:abort_rest, window, request}, _state, _data) do
+  # Step 3: the abort, the promise of the abort for the caller, and then the
+  # results that the stream kept.
+  defp handle_common({:call, from}, {:abort_rest, {window, promise}, request}, _state, _data) do
     {:keep_state_and_data,
-     [{:next_event, {:call, from}, request}, {:next_event, :internal, {:close_window, window}}]}
+     [
+       {:next_event, {:call, from}, request},
+       {:next_event, :internal, {:abort_promise, from, promise}},
+       {:next_event, :internal, {:close_window, window}}
+     ]}
+  end
+
+  defp handle_common(:internal, {:abort_promise, from, promise}, _state, data) do
+    {_replier, {@sent, caller, _ref} = tag} = from
+    {data, given} = abort_request_promise(data, from, promise)
+    send(caller, {tag, :abort_promise, given})
+    {:keep_state, data}
   end
 
   defp handle_common(:internal, {:close_window, id}, _state, %{abort_window: %{id: id}} = data) do
@@ -2944,16 +2993,17 @@ defmodule Web.Stream do
 
     cond do
       data.abort_request ->
-        {callers, abort_reason, was_already_erroring} = data.abort_request
+        {callers, abort_reason, was_already_erroring, promise} = data.abort_request
+        callers = List.wrap(from) ++ callers
 
         {:keep_state,
-         %{data | abort_request: {List.wrap(from) ++ callers, abort_reason, was_already_erroring}}}
+         %{data | abort_request: {callers, abort_reason, was_already_erroring, promise}}}
 
       state == :erroring ->
-        {:keep_state, %{data | abort_request: {List.wrap(from), nil, true}}}
+        {:keep_state, %{data | abort_request: {List.wrap(from), nil, true, nil}}}
 
       true ->
-        start_erroring(reason, %{data | abort_request: {List.wrap(from), reason, false}}, [])
+        start_erroring(reason, %{data | abort_request: {List.wrap(from), reason, false, nil}}, [])
     end
   end
 
@@ -3022,7 +3072,7 @@ defmodule Web.Stream do
 
     case abort_request do
       # The abort of the sink runs. The callers get its result.
-      {callers, abort_reason, false} ->
+      {callers, abort_reason, false, _promise} ->
         data =
           data
           |> Map.put(:pending_abort_request, callers)
@@ -3033,8 +3083,11 @@ defmodule Web.Stream do
       other ->
         abort_actions =
           case other do
-            {callers, _reason, true} -> Enum.map(callers, &{:reply, &1, {:error, reason}})
-            nil -> []
+            {callers, _reason, true, _promise} ->
+              Enum.map(callers, &{:reply, &1, {:error, reason}})
+
+            nil ->
+              []
           end
 
         {data, close_actions} = reject_close_request(data)
@@ -3051,11 +3104,33 @@ defmodule Web.Stream do
   end
 
   # The callers of an abort request get `reply`.
-  defp settle_abort_request(%{abort_request: {callers, _reason, _erroring}} = data, reply) do
+  defp settle_abort_request(
+         %{abort_request: {callers, _reason, _erroring, _promise}} = data,
+         reply
+       ) do
     {%{data | abort_request: nil}, Enum.map(callers, &{:reply, &1, reply})}
   end
 
   defp settle_abort_request(data, _reply), do: {data, []}
+
+  # The promise of a public abort, after its steps: see "The abort of a
+  # writable stream by a public function". WritableStreamAbort: "If
+  # stream.[[pendingAbortRequest]] is not undefined, return
+  # stream.[[pendingAbortRequest]]'s promise." The stream did the abort in
+  # the step before: a caller of the request is the first of its callers.
+  # A caller that is not in the request, for example a writer that released
+  # its lock, gives its own promise.
+  defp abort_request_promise(
+         %{abort_request: {[from | _callers] = callers, reason, erroring, given}} = data,
+         from,
+         promise
+       ) do
+    if given,
+      do: {data, given},
+      else: {%{data | abort_request: {callers, reason, erroring, promise}}, promise}
+  end
+
+  defp abort_request_promise(data, _from, promise), do: {data, promise}
 
   # ---------------------------------------------------------------------------
   # The abort action of a pipe

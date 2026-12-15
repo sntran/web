@@ -450,15 +450,15 @@ defmodule Web do
   """
   @spec connect(String.t() | map() | keyword(), map() | keyword()) :: Web.Socket.t()
   def connect(address, options \\ %{}) do
-    Web.Socket.start_socket(self(), address, socket_options(options))
+    # `Web.Socket` raises the `SocketError` for options that are not a
+    # dictionary.
+    options = if is_list(options) or is_map(options), do: socket_options(options), else: options
+    Web.Socket.start_socket(self(), address, options)
   end
 
   # The members of `SocketOptions` that the library has.
-  defp socket_options(options) when is_list(options) or is_map(options) do
-    options |> Map.new() |> Map.take([:secure_transport, :allow_half_open, :sni, :alpn])
-  end
-
-  defp socket_options(options), do: options
+  defp socket_options(options),
+    do: options |> Map.new() |> Map.take([:secure_transport, :allow_half_open, :sni, :alpn])
 
   @doc """
   Initiates a network fetch, as `fetch(input, init)` of the Fetch Standard.

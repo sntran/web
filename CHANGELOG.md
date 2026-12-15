@@ -961,6 +961,10 @@ All notable changes to this project are documented in this file.
   resolved with" the result. A stream dictionary with no `start`,
   `write`, `close`, `abort`, `flush`, or `cancel` gets a function that
   returns `undefined`. 1188 of 1226 stream tests pass (93 more).
+- The QuickJS runner of WPT gives the global `crypto` to the files of
+  compression, as a browser gives it to each global object:
+  `compression-with-detach.any.js` makes its input with
+  `crypto.getRandomValues()`.
 
 - **Breaking:** `use Web` imports `report_error/1`, `set_timeout/1,2,3`,
   `set_interval/1,2,3`, `clear_timeout/1`, and `clear_interval/1`, and
@@ -2295,6 +2299,12 @@ All notable changes to this project are documented in this file.
   the chunk. A read of the reader that holds the lock waits until the size
   function ends, and then the stream does the reads in their sequence.
   `tla/EnqueueSize.tla` is the specification.
+- A `Web.Request` keeps the blob of its blob URL, because the URL parser
+  of the URL Standard resolves the blob URL entry. A revoke of the URL
+  after `Web.Request.new/2`, or the stop of the process that made the URL,
+  does not change the fetch of the request, of its clone, or of a request
+  that is made from it. Before, the fetch read the blob URL store when it
+  started.
 - `Web.SubtleCrypto.generate_key/3` of RSA with a public exponent of more
   than 32 bits gave a key whose signatures did not verify: with OpenSSL 3,
   `:crypto` of Crypto 5.10 (Erlang/OTP 29.1) and of Crypto 5.8.3.3 and

@@ -1522,9 +1522,9 @@ of the event loop of the run.
 | `URL` and `URLSearchParams` | 4869 | 4869 | 0 | 0 | 0 | 0 |
 | `URLPattern` | 373 | 373 | 0 | 0 | 0 | 0 |
 | The streams, the readers, the writers, and the strategies | 1226 | 1188 | 20 | 1 | 0 | 17 |
-| `CompressionStream` and `DecompressionStream` | 318 | 309 | 1 | 0 | 0 | 8 |
+| `CompressionStream` and `DecompressionStream` | 318 | 310 | 0 | 0 | 0 | 8 |
 | `Request`, `Response`, the body, and `data:` URLs | 930 | 838 | 6 | 6 | 3 | 77 |
-| `Blob`, `File`, and `FormData` | 647 | 506 | 0 | 3 | 0 | 138 |
+| `Blob`, `File`, and `FormData` | 647 | 508 | 0 | 0 | 0 | 139 |
 | `AbortController`, `AbortSignal`, `Event`, and `EventTarget` | 76 | 76 | 0 | 0 | 0 | 0 |
 | `performance`, its marks and measures, and `PerformanceObserver` | 218 | 208 | 10 | 0 | 0 | 0 |
 | The "resource" entries of Resource Timing | 89 | 86 | 0 | 0 | 0 | 3 |
@@ -1539,10 +1539,11 @@ of the event loop of the run.
 | `navigator.locks`: `LockManager` and `Lock` | 134 | 112 | 7 | 0 | 0 | 15 |
 | `crypto`, `Crypto`, `SubtleCrypto`, and `CryptoKey` | 35487 | 31141 | 14 | 4329 | 0 | 3 |
 
-52720 of 57851 tests pass. The tests that are not in the scope of the library
-use `XMLHttpRequest` or `FileReader`, the guard of the forbidden headers of a
-browser, an HTTP cache, the `FileList` of HTML, the shared memory of
-JavaScript, the conversion of JavaScript of a value to a string, the origin
+52723 of 57851 tests pass. The tests that are not in the scope of the library
+use `XMLHttpRequest` or `FileReader`, a typed array other than `Uint8Array`
+or a `DataView`, the guard of the forbidden headers of a browser, an HTTP
+cache, the `FileList` of HTML, the shared memory of JavaScript, the
+conversion of JavaScript of a value to a string, the origin
 of a document and the header `Origin`, the CORS check, Local Network Access
 (`targetAddressSpace`), the mixed content check of a secure context, a
 cookie store, a canvas or an image of HTML, `FileList`, `Notification`,
@@ -1552,7 +1553,9 @@ handler of a timer. The library will not have them: `Web.fetch/2` and the
 functions of `Web.Blob` replace `XMLHttpRequest` and `FileReader`, and a
 server runtime, such as Node.js and Deno, sends each header that the caller
 gives. A library has no document, thus a blob URL has an opaque origin:
-`blob:null/<UUID>`.
+`blob:null/<UUID>`. A view of the library is a `Web.Uint8Array`: the view of
+a byte stream, of a chunk of a body, and of
+`Web.Crypto.get_random_values/1` (33 tests).
 
 A structure of the library is a value, and an object of JavaScript is a
 reference. Thus the runner keeps one object for a struct that is a field of
@@ -1592,11 +1595,6 @@ and 2 ms (1 test) can change from run to run. The differences of the library are
 
 * A body accepts a binary of Elixir as a chunk of bytes. The Standard
   accepts only a `Uint8Array` (5 tests).
-* A `Request` does not keep the blob of a blob URL: a revoke before the
-  fetch makes the fetch fail (2 tests).
-* A view of a byte stream, and the view of `Web.Crypto.get_random_values/1`,
-  is a `Web.Uint8Array`: the library has no other typed array and no
-  `DataView` (18 tests).
 * `TextEncoderStream` converts a chunk with `String.Chars`, not with the
   rules of JavaScript: `nil` becomes `""`, not `"undefined"`.
 * `ByteLengthQueuingStrategy` gives the byte length of a binary of

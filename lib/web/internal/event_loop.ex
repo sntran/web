@@ -2,7 +2,8 @@ defmodule Web.Internal.EventLoop do
   @moduledoc false
 
   # The event loop of a global object, for the events of a `Web.WebSocket`
-  # and of a `Web.EventSource`. The specification is `tla/EventLoop.tla`.
+  # and of a `Web.EventSource`, and for the response of `Web.fetch/2`. The
+  # specification is `tla/EventLoop.tla`.
   #
   # ## The global object
   #
@@ -75,6 +76,23 @@ defmodule Web.Internal.EventLoop do
   # starts only when the task runs. In `tla/EventLoop.tla`, this process is
   # an engine with one task in its queue; `tla/Timers.tla` has the steps of
   # the task of a timer.
+  #
+  # ## The task of the response of a fetch
+  #
+  # The process of a request of `Web.fetch/2` (see
+  # `Web.Dispatcher.RequestProcess`) is an engine with one task: the step
+  # "processResponse", which settles the promise. The process queues it
+  # (message 1) when the response or the network error comes, and settles
+  # the promise when the task runs: see `Web.Internal.PromiseCell`. In
+  # `tla/EventLoop.tla`, the holder is the owner of the promise, `Decode` is
+  # the queue of the task, `EngineRun` is the task, and its event is the
+  # outcome. The stop of the owner or of the event loop while the task waits
+  # is `EngineSees`: the pending promise stops (`EngineStop`), and the
+  # monitor of message 2 gives "down" (`RunAfterStop`). An abort before the
+  # task rejects the promise at once and keeps the task in the queue: the
+  # task runs, and its outcome has no effect on a settled promise, as the
+  # check "locallyAborted" of the Fetch Standard. Thus the abort is not a
+  # step of the protocol.
   #
   # ## The host
   #

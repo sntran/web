@@ -18,7 +18,26 @@ defmodule Web.Internal.PromiseCell do
   # time after its first delivery. The process can continue after that time
   # for its other work. A rejection that no code handled is reported when
   # the owner stops: see `Web.Internal.Report.rejection/3`.
+  #
+  # ## The task of the outcome
+  #
+  # The Fetch Standard settles the promise of `fetch()` in a task: the step
+  # "processResponse" is a fetch task that the network queues on the event
+  # loop of the global object of the caller. Thus a script that calls
+  # `fetch()` and then aborts the signal always aborts first. With the event
+  # loop of a host (see `Web.Internal.EventLoop`), `settle_in_task/1` keeps
+  # the outcome in a task: the process is the engine of this one task. The
+  # outcome goes to the promise when the event loop runs the task, in
+  # `handle/1`. An abort before the task settles the promise at once with
+  # `settle/1`: the task then has no effect, as a second outcome has none.
+  # With no event loop, `settle_in_task/1` settles at once, with no message.
+  #
+  # The process monitors the event loop while the task waits. When the
+  # event loop stops, no task can run: the promise acts as for the stop of
+  # its owner. When the owner stops while the task waits, the promise is
+  # pending: the process stops, and its task ends with no outcome.
 
+  alias Web.Internal.EventLoop
   alias Web.Internal.Report
 
   @key {__MODULE__, :cell}
@@ -43,7 +62,10 @@ defmodule Web.Internal.PromiseCell do
       host: host,
       # The linger time ended, or the owner stopped, while the process did
       # its other work: see `linger/0`.
-      done?: false
+      done?: false,
+      # The event loop of the task of the outcome, until the task runs: see
+      # `settle_in_task/1`.
+      loop: nil
     })
 
     promise(self())
@@ -70,6 +92,29 @@ defmodule Web.Internal.PromiseCell do
         :ok
     end
   end
+
+  @doc """
+  Settles the promise in a task of the event loop of the host: the steps
+  "queue a fetch task". The process sends message 1 of the protocol of
+  `Web.Internal.EventLoop`, and `handle/1` settles the promise when the
+  event loop runs the task. With no event loop, the promise settles at once.
+  """
+  @spec settle_in_task(Web.Promise.outcome()) :: :ok
+  def settle_in_task(outcome) do
+    case Process.get(@key) do
+      %{status: :pending, host: {_loop, _fire} = host, loop: nil} = cell ->
+        loop = host |> EventLoop.start() |> EventLoop.queue(outcome)
+        Process.put(@key, %{cell | loop: loop})
+        :ok
+
+      _no_event_loop ->
+        settle(outcome)
+    end
+  end
+
+  @doc "Tells if the promise is pending while its task waits for the event loop."
+  @spec queued?() :: boolean()
+  def queued?, do: match?(%{status: :pending, loop: %EventLoop{}}, Process.get(@key))
 
   @doc """
   Handles a message of the promise. Returns `:handled`,
@@ -103,8 +148,41 @@ defmodule Web.Internal.PromiseCell do
         :expired
 
       _other ->
+        task_message(cell, message)
+    end
+  end
+
+  # The messages of the task of the outcome while it waits: see "The task of
+  # the outcome".
+  defp task_message(%{loop: %EventLoop{monitor: monitor}} = cell, message) do
+    case message do
+      {:web_run_task, ref} when is_reference(ref) ->
+        run_task(cell, ref)
+        :handled
+
+      # The event loop stopped before the task.
+      {:DOWN, ^monitor, :process, _loop, reason} ->
+        Process.put(@key, %{cell | done?: true})
+        report_unhandled(cell)
+        {:owner_down, reason}
+
+      _other ->
         :unknown
     end
+  end
+
+  defp task_message(_cell, _message), do: :unknown
+
+  # The event loop runs the task: message 2. The promise settles, unless an
+  # abort settled it before. The task queues no other task: message 3 has
+  # the count 0.
+  defp run_task(cell, ref) do
+    {outcome, loop} = EventLoop.take(cell.loop, ref)
+    Process.demonitor(loop.monitor, [:flush])
+    Process.put(@key, %{cell | loop: nil})
+    settle(outcome)
+    _loop = EventLoop.done(loop)
+    :ok
   end
 
   @doc """

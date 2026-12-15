@@ -37,10 +37,17 @@ defmodule Web.TLA.StreamLifetimeConformanceTest do
       try do
         Enum.reduce(commands, {SpecModel.start("StreamLifetime"), []}, fn command,
                                                                           {model, queue} ->
-          {model, queue} = run(command, model, queue, system)
-          model = follow_stop(model, system)
-          assert_same_state(model, queue, system)
-          {model, queue}
+          {next, next_queue} = run(command, model, queue, system)
+          next = follow_stop(next, system)
+          # One state of the stream for the two steps below: the stream can
+          # do a timer step between two reads of its state.
+          slots = slots(system)
+
+          {next, next_queue} =
+            follow_owner_rule(model, command, {next, next_queue}, slots, system)
+
+          assert_same_state(next, slots, system)
+          {next, next_queue}
         end)
       after
         stop_system(system)
@@ -276,6 +283,49 @@ defmodule Web.TLA.StreamLifetimeConformanceTest do
     end
   end
 
+  # The owner rule is a timer step: the specification permits it at each
+  # moment when it is possible. On a busy machine, the linger time after the
+  # stop of the owner can end before the operation or after it. The model
+  # does the step at the place that gives the state of the stream. The rule
+  # discards the chunks.
+  defp follow_owner_rule(before, command, {model, queue}, slots, system) do
+    candidates =
+      for {from, then_command?} <- [{model, false}, {before, true}],
+          SpecModel.get(from, "running") and SpecModel.enabled?(from, "OwnerDownExpire") do
+        expired = SpecModel.step!(from, "OwnerDownExpire")
+        if then_command?, do: model_step(expired, command), else: expired
+      end
+
+    cond do
+      slots == nil or same_state?(model, slots, system) -> {model, queue}
+      expired = Enum.find(candidates, &same_state?(&1, slots, system)) -> {expired, []}
+      true -> {model, queue}
+    end
+  end
+
+  # The step of the specification for an operation, if it permits the step.
+  defp model_step(model, command) do
+    case action(command) do
+      {name, args} ->
+        if SpecModel.enabled?(model, name, args),
+          do: SpecModel.step!(model, name, args),
+          else: model
+
+      nil ->
+        model
+    end
+  end
+
+  defp action(:enqueue), do: {"Enqueue", []}
+  defp action(:close), do: {"Close", []}
+  defp action(:fail), do: {"Fail", []}
+  defp action({:lock, proc}), do: {"Lock", [to_string(proc)]}
+  defp action({:unlock, proc}), do: {"Unlock", [to_string(proc)]}
+  defp action({:read, proc}), do: {"Read", [to_string(proc)]}
+  defp action({:cancel, proc}), do: {"Cancel", [to_string(proc)]}
+  defp action({:proc_stop, proc}), do: {"ProcStop", [to_string(proc)]}
+  defp action(:pause), do: nil
+
   defp stops_soon?(state) do
     complete? =
       state["phase"] == "errored" or (state["phase"] == "closed" and state["queue"] == 0)
@@ -287,7 +337,7 @@ defmodule Web.TLA.StreamLifetimeConformanceTest do
   # The comparison of the two states
   # ---------------------------------------------------------------------------
 
-  defp assert_same_state(model, _queue, system) do
+  defp assert_same_state(model, slots, system) do
     state = SpecModel.to_map(model)
 
     # A stream that the specification stopped is stopped. A stream that the
@@ -301,7 +351,7 @@ defmodule Web.TLA.StreamLifetimeConformanceTest do
              "the stream is alive, but the specification has #{inspect(state)}"
     end
 
-    with true <- state["running"], slots when is_map(slots) <- slots(system) do
+    with true <- state["running"], slots when is_map(slots) <- slots do
       assert phase(slots.state) == state["phase"]
       assert slots.disturbed == state["disturbed"]
       assert lock_name(slots.reader_pid, system) == state["lock"]
@@ -309,6 +359,15 @@ defmodule Web.TLA.StreamLifetimeConformanceTest do
       # An error discards the chunks, as the Streams Standard specifies.
       assert :queue.len(slots.queue) == state["queue"]
     end
+  end
+
+  defp same_state?(model, slots, system) do
+    state = SpecModel.to_map(model)
+
+    state["running"] and phase(slots.state) == state["phase"] and
+      slots.disturbed == state["disturbed"] and
+      lock_name(slots.reader_pid, system) == state["lock"] and
+      :queue.len(slots.queue) == state["queue"]
   end
 
   # The stream can stop between the two calls. Then there are no slots.

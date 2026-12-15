@@ -6,14 +6,27 @@ defmodule Web.TLA.SharedConnectionPropertyTest do
   # each connection for new streams (GOAWAY) after a random number of
   # requests. A random number of requests go at the same time. The server
   # counts how many times it runs each request, and its streams at the same
-  # time. The test changes the HTTP versions, thus it does not run at the
-  # same time as other tests.
+  # time. The test counts the attempts of each request: the streams that the
+  # client opens for it. The test changes the HTTP versions, thus it does
+  # not run at the same time as other tests.
+  #
+  # Bandit counts a stream until the process of the stream ends, after the
+  # last frame of its response. The client opens its next stream when the
+  # response ends: a closed stream does not count (RFC 9113, section
+  # 5.1.2). Thus Bandit can refuse that stream with REFUSED_STREAM. The
+  # request goes again (section 8.7), and it fails after `@max_refusals`
+  # new attempts that the server refused: see `retry/2` in
+  # `Web.Dispatcher.HTTP.Exchange`, and ErrorOnlyAfterFailure in the model.
   use ExUnit.Case, async: false
   use ExUnitProperties
 
+  alias Web.Dispatcher.HTTP.HTTP2
   alias Web.Test.BanditServer
 
   @moduletag capture_log: true
+
+  # The new attempts of a request that the server refuses.
+  @max_refusals 2
 
   defmodule Server do
     @moduledoc false
@@ -69,8 +82,9 @@ defmodule Web.TLA.SharedConnectionPropertyTest do
   end
 
   # With one stream at a time, a stream does not run when the server closes
-  # its connection: each request has its response.
-  property "with one stream at a time, each request ends with its response, and runs one time" do
+  # its connection: each request has its response, or the error of the
+  # refusals of its stream.
+  property "with one stream at a time, each request ends with its response or with the refusals of its stream" do
     check all(
             requests_each <- member_of([0, 1, 2, 3]),
             pauses <- list_of(integer(0..5), min_length: 1, max_length: 10),
@@ -80,10 +94,15 @@ defmodule Web.TLA.SharedConnectionPropertyTest do
 
       for {outcome, id} <- outcomes do
         # EachRequestEnds, and ErrorOnlyAfterFailure.
-        assert {:fulfilled, response} = outcome
-        assert Web.await(Web.Response.text(response)) == "#{id}"
-        # AtMostOnce: the server ran the request one time.
-        assert runs(server, id) == 1
+        case outcome do
+          {:fulfilled, response} ->
+            assert Web.await(Web.Response.text(response)) == "#{id}"
+            # AtMostOnce: the server ran the request one time.
+            assert runs(server, id) == 1
+
+          {:rejected, error} ->
+            assert_refused(server, id, error)
+        end
       end
 
       assert_streams_bounded(server, 1)
@@ -94,7 +113,7 @@ defmodule Web.TLA.SharedConnectionPropertyTest do
   # With more streams, the server can close a connection while it runs
   # streams on it: a request that can have run gives an error, and does
   # not go again.
-  property "the server runs each request one time at most, and a request fails only when its connection closed" do
+  property "the server runs each request one time at most, and a request fails only when its connection closed or its stream was refused" do
     check all(
             streams <- integer(1..3),
             requests_each <- member_of([0, 1, 2, 3]),
@@ -110,10 +129,13 @@ defmodule Web.TLA.SharedConnectionPropertyTest do
             assert runs(server, id) == 1
 
           # ErrorOnlyAfterFailure: a request that the server did not
-          # process went again, thus the only error is a closed connection.
-          {:rejected, error} ->
-            assert %Web.TypeError{cause: :closed} = error
+          # process went again, thus the only errors are a closed connection
+          # and the refusals of a stream.
+          {:rejected, %Web.TypeError{cause: :closed}} ->
             assert runs(server, id) <= 1
+
+          {:rejected, error} ->
+            assert_refused(server, id, error)
         end
       end
 
@@ -143,21 +165,64 @@ defmodule Web.TLA.SharedConnectionPropertyTest do
       )
 
     {:ok, {_address, port}} = ThousandIsland.listener_info(pid)
-    server = %{pid: pid, table: table}
+    session = trace_attempts()
 
-    # The first request makes the connection, and the settings of the
-    # server come.
-    assert Web.await(Web.fetch("http://localhost:#{port}/0", method: "POST", body: "0")).ok
+    try do
+      # The first request makes the connection, and the settings of the
+      # server come.
+      assert Web.await(Web.fetch("http://localhost:#{port}/0", method: "POST", body: "0")).ok
 
-    outcomes =
-      pauses
-      |> Enum.with_index(1)
-      |> Enum.map(fn {pause, id} ->
-        {Web.fetch("http://localhost:#{port}/#{id}", method: "POST", body: "#{pause}"), id}
-      end)
-      |> Enum.map(fn {promise, id} -> {Web.Promise.wait(promise), id} end)
+      outcomes =
+        pauses
+        |> Enum.with_index(1)
+        |> Enum.map(fn {pause, id} ->
+          {Web.fetch("http://localhost:#{port}/#{id}", method: "POST", body: "#{pause}"), id}
+        end)
+        |> Enum.map(fn {promise, id} -> {Web.Promise.wait(promise), id} end)
 
-    {outcomes, server}
+      {outcomes, %{pid: pid, table: table, attempts: attempts(session)}}
+    after
+      :trace.session_destroy(session)
+    end
+  end
+
+  # Each process that starts from now gets a trace message for each stream
+  # that it opens: a call of `HTTP2.request/5`. The process of a shared
+  # connection opens the streams of its requests.
+  defp trace_attempts do
+    Code.ensure_loaded!(HTTP2)
+    session = :trace.session_create(:attempts, self(), [])
+    :trace.process(session, :new_processes, true, [:call])
+    1 = :trace.function(session, {HTTP2, :request, 5}, true, [:local])
+    session
+  end
+
+  # The number of the streams of each request, by its path.
+  defp attempts(session) do
+    ref = :trace.delivered(session, :all)
+
+    receive do
+      {:trace_delivered, :all, ^ref} -> count_attempts(%{})
+    end
+  end
+
+  defp count_attempts(attempts) do
+    receive do
+      {:trace, _pid, :call, {HTTP2, :request, [_conn, _method, path, _headers, _body]}} ->
+        count_attempts(Map.update(attempts, path, 1, &(&1 + 1)))
+    after
+      0 -> attempts
+    end
+  end
+
+  # The server refused the streams of the request: it did not run the
+  # request. The request went again `@max_refusals` times after a refusal.
+  # A request that a GOAWAY frame gives back goes again also, with no
+  # limit: thus the request can have more attempts.
+  defp assert_refused(server, id, error) do
+    assert %Web.TypeError{cause: {:http2, {:server_closed_request, :refused_stream}}} = error
+    assert runs(server, id) == 0
+    assert Map.get(server.attempts, "/#{id}", 0) > @max_refusals
   end
 
   defp runs(server, id) do

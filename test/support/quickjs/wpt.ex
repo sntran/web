@@ -585,13 +585,6 @@ defmodule Web.Test.QuickJS.WPT do
       {:test, "resource-timing/delivery-type.tentative.any.js",
        ~r/^PerformanceResourceTiming deliveryType test, (same origin|cross origin, TAO passes)\.$/,
        no_cache},
-      # The bridge answers the call of `fetch` when the processes of the run
-      # are at rest: the server of the run gave the response, and the
-      # promise of `fetch` is fulfilled before the next statement aborts the
-      # signal. In a browser, the abort comes first.
-      {:test, "fetch/api/abort/general.any.js",
-       "Aborting rejects with abort reason when aborted after fetch() called",
-       "runner: the fetch is complete when its call returns"},
       # The abort errors the body. The first read disturbs the stream:
       # "consume body" then rejects a second read with `TypeError`, as the
       # body is unusable. The test expects the abort reason two times.

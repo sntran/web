@@ -186,6 +186,14 @@ connections of an origin, and the reads of a socket.
   run: the operating system can give the same port to a later run.
 - A test that measures the memory of the VM must not run at the same time
   as other tests: use `async: false`.
+- To stop the calling process at once, for example in a listener, use
+  `Web.Test.Signals.kill_self/0`. From Elixir 1.21,
+  `Process.exit(self(), :kill)` returns before the process gets the signal,
+  and the process can do more steps.
+- A test that gives an argument of a wrong type, or that makes a call that
+  always raises, gives that argument through `Web.Test.Dynamic.dynamic/1`.
+  Elixir 1.21 finds many of these calls, and its warnings stop
+  `mix test --warnings-as-errors`.
 - The coverage is 100 %. Mark a line with `coveralls-ignore` only for a
   branch that a test cannot reach at a known time, for example a race of
   two processes, and write a comment that tells why.
@@ -198,8 +206,11 @@ connections of an origin, and the reads of a socket.
 
 ## The gate
 
-Run the full gate on the two versions that the library supports: Elixir 1.20
-with Erlang/OTP 29, and Elixir 1.19 with Erlang/OTP 28.
+Run the full gate on Elixir 1.20 with Erlang/OTP 29, on Elixir 1.19 with
+Erlang/OTP 28, and on the latest release of Elixir. Run the tests of the Web
+Cryptography API also on Erlang/OTP 29.0 and 29.1: Crypto 5.9 and 5.10 have
+fewer functions, and Crypto 5.9 changes a public RSA exponent of more than
+32 bits (OTP-20515).
 
 ```shell
 mix format --check-formatted
@@ -208,6 +219,21 @@ mix credo --strict
 mix test --warnings-as-errors
 MIX_ENV=test mix coveralls
 ```
+
+To get other versions of Erlang/OTP, Elixir, or OpenSSL, use a build of
+[BEAM.com](https://github.com/sntran/BEAM.com) from its builder at
+<https://mkfifo.com/BEAM.com>. The query of the URL selects the versions,
+for example:
+
+```shell
+curl --retry 80 -fo beam.com 'https://mkfifo.com/beam.com?otp_version=29.0.6'
+```
+
+The builder answers `503` while it makes a new build, and `curl --retry`
+waits for it. A new build of Erlang/OTP takes about 20 minutes. Make links
+to the file with the names `elixir`, `erl`, `iex`, `mix`, and `epmd`, put
+their directory first in `PATH`, and set `MIX_BUILD_ROOT` to a different
+directory for each build.
 
 Run the coverage more than one time. A test that fails only when the
 machine is busy has a race: find the race, and do not make a time limit

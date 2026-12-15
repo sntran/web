@@ -45,8 +45,8 @@ end
 ```
 
 The package needs Elixir 1.19 or later and Erlang/OTP 28 or later. The
-tests run on Elixir 1.19 with Erlang/OTP 28, and on Elixir 1.20 with
-Erlang/OTP 29.
+tests run on Elixir 1.19 with Erlang/OTP 28, on Elixir 1.20 with Erlang/OTP
+29.0, 29.1, and 29.2, and on Elixir 1.21.0-rc.0 with Erlang/OTP 29.2.
 
 For a first look, run the tour in this repository:
 
@@ -1620,10 +1620,10 @@ and 2 ms (1 test) can change from run to run. The differences of the library are
   seed, and does not give the seed of an ML-KEM key that it generates. Thus
   the library cannot import a private key of ML-KEM, or export an ML-KEM
   private key that it generated, and it has no hybrid KEM (1947 tests).
-  Crypto 5.10 (Erlang/OTP 29.1) also cannot make an ML-DSA key from a
-  seed, and has no context string for ML-DSA. There, the library cannot
-  export an ML-DSA private key that it generated, or sign with a context:
-  with OpenSSL 4.0.3, 31075 tests pass (66 fewer).
+  Crypto 5.9 and 5.10 (Erlang/OTP 29.0 and 29.1) also cannot make an
+  ML-DSA key from a seed, and have no context string for ML-DSA. There, the
+  library cannot export an ML-DSA private key that it generated, or sign
+  with a context: 31075 tests pass (66 fewer).
 
 The library has two extensions that no Standard has. `Web.fetch/2` also
 takes the scheme `tcp:` and the rclone form `remote:path` (a remote name

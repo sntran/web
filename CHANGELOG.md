@@ -939,8 +939,8 @@ All notable changes to this project are documented in this file.
   time than with the seed.
 - The QuickJS runner of WPT runs the 137 files of `WebCryptoAPI/` in 12
   modules: 31141 of 35487 tests pass with Erlang/OTP 29.2 (with OpenSSL
-  3.5.10, and in BEAM.com with OpenSSL 4.0.4), and 31075 with Crypto 5.10
-  and OpenSSL 4.0.3. With an older OpenSSL, the files of ML-KEM and ML-DSA
+  3.5.10, and in BEAM.com with OpenSSL 4.0.4), and 31075 with Crypto 5.9
+  and 5.10. With an older OpenSSL, the files of ML-KEM and ML-DSA
   do not run. The bytes of a buffer go between QuickJS and the bridge as
   base64 text, and one process of the node makes the lists of processes
   for the rest checks of all the runs: the full test run takes half the
@@ -2204,6 +2204,10 @@ All notable changes to this project are documented in this file.
   no `[AllowResizable]`.
 - `Web.Uint8Array.byte_length/1`, `byte_offset/1`, and `length/1` give the
   current bounds of a view.
+- The library compiles with no warning on Elixir 1.21.0-rc.0, and the tests
+  pass there, and on Erlang/OTP 29.0.6 and 29.1.3. `Web.connect/2` examines
+  the type of its options in the function body: the type checker of Elixir
+  1.21 found a clause that no call reaches.
 
 ### Security
 

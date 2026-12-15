@@ -960,7 +960,7 @@ All notable changes to this project are documented in this file.
   microtask, as WebIDL and the Streams Standard react to "a promise
   resolved with" the result. A stream dictionary with no `start`,
   `write`, `close`, `abort`, `flush`, or `cancel` gets a function that
-  returns `undefined`. 1184 of 1226 stream tests pass (89 more).
+  returns `undefined`. 1188 of 1226 stream tests pass (93 more).
 
 - **Breaking:** `use Web` imports `report_error/1`, `set_timeout/1,2,3`,
   `set_interval/1,2,3`, `clear_timeout/1`, and `clear_interval/1`, and
@@ -2264,6 +2264,21 @@ All notable changes to this project are documented in this file.
   `verify: :verify_none` in that setting.
 
 ### Fixed
+- `Web.WritableStream`: a second `abort()` of the stream or of its writer
+  while an abort is pending gives the same promise, as WritableStreamAbort
+  specifies. Before, each call gave a new promise. The caller makes its
+  promise and gives it to the stream with the abort: the stream keeps it,
+  or gives the promise of the pending abort and stops the unused one.
+  `tla/AbortPromise.tla` is the specification.
+- `Web.WritableStream`: the total size of the queue keeps the floats of the
+  sizes, as EnqueueValueWithSize, DequeueValue, and ResetQueue specify: a
+  total less than 0 becomes 0, and the total of an empty queue can be a
+  small number that is not 0. Thus the desired size is the value of
+  JavaScript. Before, an empty queue gave the high water mark.
+- `Web.ReadableStream`: a `tee()` in the size function of the stream gets
+  the chunk. A read of the reader that holds the lock waits until the size
+  function ends, and then the stream does the reads in their sequence.
+  `tla/EnqueueSize.tla` is the specification.
 - `Web.SubtleCrypto.generate_key/3` of RSA with a public exponent of more
   than 32 bits gave a key whose signatures did not verify: with OpenSSL 3,
   `:crypto` of Crypto 5.10 (Erlang/OTP 29.1) and of Crypto 5.8.3.3 and

@@ -1520,7 +1520,7 @@ of the event loop of the run.
 | `TextEncoder`, `TextDecoder`, and their streams | 12101 | 11888 | 13 | 0 | 2 | 198 |
 | `URL` and `URLSearchParams` | 4869 | 4869 | 0 | 0 | 0 | 0 |
 | `URLPattern` | 373 | 373 | 0 | 0 | 0 | 0 |
-| The streams, the readers, the writers, and the strategies | 1226 | 1184 | 20 | 5 | 0 | 17 |
+| The streams, the readers, the writers, and the strategies | 1226 | 1188 | 20 | 1 | 0 | 17 |
 | `CompressionStream` and `DecompressionStream` | 318 | 309 | 1 | 0 | 0 | 8 |
 | `Request`, `Response`, the body, and `data:` URLs | 930 | 837 | 7 | 6 | 3 | 77 |
 | `Blob`, `File`, and `FormData` | 647 | 506 | 0 | 3 | 0 | 138 |
@@ -1538,7 +1538,7 @@ of the event loop of the run.
 | `navigator.locks`: `LockManager` and `Lock` | 134 | 112 | 7 | 0 | 0 | 15 |
 | `crypto`, `Crypto`, `SubtleCrypto`, and `CryptoKey` | 35487 | 31141 | 14 | 4329 | 0 | 3 |
 
-52715 of 57851 tests pass. The tests that are not in the scope of the library
+52719 of 57851 tests pass. The tests that are not in the scope of the library
 use `XMLHttpRequest` or `FileReader`, the guard of the forbidden headers of a
 browser, an HTTP cache, the `FileList` of HTML, the shared memory of
 JavaScript, the conversion of JavaScript of a value to a string, the origin
@@ -1599,13 +1599,11 @@ and 2 ms (1 test) can change from run to run. The differences of the library are
   `DataView` (18 tests).
 * `TextEncoderStream` converts a chunk with `String.Chars`, not with the
   rules of JavaScript: `nil` becomes `""`, not `"undefined"`.
-* Each `abort()` of a `WritableStream` gives a new promise. The Streams
-  Standard gives the promise of the pending abort (2 tests).
-* The branches of a `tee()` in the size function of a stream get no chunk
-  (1 test).
-* A `WritableStream` with no write in its queue has the high water mark as
-  its desired size. The Streams Standard keeps the remainder of the
-  floating-point total of the queue (1 test).
+* `ByteLengthQueuingStrategy` gives the byte length of a binary of
+  Elixir, and the runner gives a JavaScript string as a binary:
+  `size("potato")` is 6, where the Standard gives `undefined`. A JavaScript
+  object is not a map, thus the strategy does not read its property
+  `byteLength` (1 test).
 * With TLS, the `ssl` application of Erlang/OTP ends the connection when the
   peer closes it. Thus `allow_half_open: true` of `Web.connect/2` keeps the
   writable side open only for a TCP socket, not for a TLS socket.
@@ -1668,6 +1666,8 @@ easy to make and hard to find with an example test:
 | `StreamLifetime.tla` | When a stream process stops, and when it must stay.        |
 | `TransformStream.tla` | The backpressure of the two sides, and one finish of the transformer. |
 | `PipeAbort.tla`      | The sink `abort` of a pipe starts before the cancel of the source. |
+| `AbortPromise.tla`   | The aborts of a writable stream: the aborts while one is pending give its promise, and the stream stops each promise that it does not use. |
+| `EnqueueSize.tla`    | A read of a stream while its size function runs: the read waits until the size function ends, and the reads then go in their sequence. |
 | `PublicAbort.tla`    | The listeners of an abort run in the caller, in the sequence of the Standard. |
 | `PipeTo.tla`         | The loop of a pipe: the flow control, the propagation, the shutdown, and the locks. |
 | `PriorityMessages.tla` | A priority message goes before the messages of other senders, never before the messages of its sender. |

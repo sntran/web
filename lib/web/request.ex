@@ -96,6 +96,7 @@ defmodule Web.Request do
     :signal,
     :snapshot,
     :options,
+    :blob_url_entry,
     headers: Web.Headers.new(),
     destination: "",
     referrer: "about:client",
@@ -121,6 +122,7 @@ defmodule Web.Request do
           signal: Web.AbortSignal.t() | nil,
           snapshot: AsyncContext.Snapshot.t() | nil,
           options: keyword(),
+          blob_url_entry: {Web.URL.t(), Web.Blob.t() | Web.File.t()} | nil,
           destination: String.t(),
           referrer: String.t(),
           referrer_policy: String.t(),
@@ -298,8 +300,28 @@ defmodule Web.Request do
 
   # A new request of the Fetch Standard for a URL: the struct has the
   # default values of a request.
-  defp url_request(url),
-    do: %__MODULE__{url: url, method: "GET", redirect: "follow", body: nil, options: []}
+  defp url_request(url) do
+    %__MODULE__{
+      url: url,
+      method: "GET",
+      redirect: "follow",
+      body: nil,
+      options: [],
+      blob_url_entry: blob_url_entry(url)
+    }
+  end
+
+  # The URL parser of the URL Standard resolves the blob URL entry of a
+  # `blob:` URL, and the request keeps it with its URL. Thus a revoke of the
+  # URL after the constructor does not change the fetch: see
+  # `Web.Dispatcher.Blob`. A request that is made from a request, and a
+  # clone, keep the entry of the input.
+  defp blob_url_entry(url) do
+    case Web.URL.__blob_url_entry__(url) do
+      nil -> nil
+      blob -> {url, blob}
+    end
+  end
 
   # ---------------------------------------------------------------------------
   # The steps of the constructor

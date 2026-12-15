@@ -14,8 +14,10 @@ defmodule Web.Dispatcher.Blob do
   # range that is not valid give a network error: `Web.fetch/2` rejects with
   # a `Web.TypeError`. The fragment of the URL has no effect.
   #
-  # The dispatcher reads the store when the fetch starts. Thus a revoke of
-  # the URL after the call of `Web.fetch/2` does not change the response.
+  # The constructor of `Web.Request` resolves the blob URL entry, as the URL
+  # parser of the URL Standard does, and the request keeps the blob. Thus a
+  # revoke of the URL after `Web.Request.new/2`, or after the call of
+  # `Web.fetch/2`, does not change the response.
 
   @behaviour Web.Dispatcher
 
@@ -34,14 +36,21 @@ defmodule Web.Dispatcher.Blob do
     end
   end
 
-  defp response(%Web.Request{method: "GET", url: url} = request) do
-    case Web.URL.__blob_url_entry__(url) do
+  defp response(%Web.Request{method: "GET"} = request) do
+    case blob_url_entry(request) do
       nil -> {:error, :blob_url_not_found}
       blob -> blob_response(request, blob)
     end
   end
 
   defp response(%Web.Request{}), do: {:error, :blob_url_method_not_get}
+
+  # The steps "scheme fetch": the blob URL entry of the URL of the request.
+  # The entry of the constructor goes with its URL: a struct with a
+  # different URL, such as a struct that the caller changed, resolves its
+  # URL now.
+  defp blob_url_entry(%Web.Request{url: url, blob_url_entry: {url, blob}}), do: blob
+  defp blob_url_entry(%Web.Request{url: url}), do: Web.URL.__blob_url_entry__(url)
 
   defp blob_response(request, blob) do
     size = Map.get(blob, :size) || 0

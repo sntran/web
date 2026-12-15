@@ -1175,6 +1175,21 @@ defmodule Web.URL do
   Revokes a blob URL, as `URL.revokeObjectURL(url)` of the File API. A
   fetch of the URL then fails. A URL that is not a blob URL in the store,
   for example a URL with a fragment, has no effect.
+
+  A `Web.Request` that was made before the revoke keeps the blob, as the
+  URL Standard specifies: its fetch gives the blob.
+
+  ## Examples
+
+      iex> url = Web.URL.create_object_url(Web.Blob.new(["hello"]))
+      iex> request = Web.Request.new(url)
+      iex> Web.URL.revoke_object_url(url)
+      :ok
+      iex> response = Web.await(Web.fetch(request))
+      iex> Web.await(Web.Response.text(response))
+      "hello"
+      iex> match?({:rejected, %Web.TypeError{}}, Web.Promise.wait(Web.fetch(url)))
+      true
   """
   @spec revoke_object_url(String.t()) :: :ok
   def revoke_object_url(url) when is_binary(url) do

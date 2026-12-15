@@ -635,13 +635,7 @@ defmodule Web.Test.QuickJS.WPT do
       # is opaque, its serialization is "null". The test expects the origin
       # of the page of WPT.
       {:test, "FileAPI/url/url-format.any.js", ~r/origin|parses correctly/,
-       "scope: a library has no document, thus a blob URL has an opaque origin"},
-      # The URL parser of the Standard resolves the blob URL entry of a
-      # `blob:` URL, thus a `Request` keeps the blob also after a revoke.
-      # `Web.URL` and `Web.Request` do not keep it: the dispatcher reads the
-      # store when the fetch starts.
-      {:test, "FileAPI/url/url-with-fetch.any.js", ~r/^Revoke blob URL after creating Request/,
-       "library: a Request does not keep the blob of its blob URL"}
+       "scope: a library has no document, thus a blob URL has an opaque origin"}
     ]
   end
 

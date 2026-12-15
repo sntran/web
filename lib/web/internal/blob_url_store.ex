@@ -20,8 +20,9 @@ defmodule Web.Internal.BlobURLStore do
   # waits in the mailbox: the store then monitors a process that stopped,
   # and the monitor gives the stop at once. A process with a monitor that
   # stops after an add: the stop comes after the add, because the signals
-  # from one process come in their sequence. A fetch that read the table
-  # before a revoke keeps the blob, as the File API permits.
+  # from one process come in their sequence. A request that read the table
+  # before a revoke keeps the blob, as the URL Standard specifies: see
+  # `Web.Request`.
 
   use GenServer
 

@@ -91,6 +91,201 @@ defmodule Web.BlobURLTest do
              Web.Dispatcher.Blob.fetch(Web.Request.new("https://example.com/"))
   end
 
+  describe "the blob URL entry of a request" do
+    # The URL parser of the URL Standard resolves the blob URL entry of a
+    # `blob:` URL, and the constructor of `Request` parses its input. The
+    # steps "scheme fetch" of the Fetch Standard then use the entry of the
+    # URL of the request. Thus a revoke after the constructor has no effect
+    # on the fetch of the request.
+    test "a request keeps the blob after a revoke of its URL" do
+      url = URL.create_object_url(Blob.new(["kept"], type: "text/plain"))
+      request = Web.Request.new(url)
+      with_fragment = Web.Request.new(url <> "#part")
+      assert URL.revoke_object_url(url) == :ok
+
+      for target <- [request, with_fragment] do
+        assert {:fulfilled, response} = fetch(target)
+        assert {response.status, response.url} == {200, url}
+        assert Web.Headers.get(response.headers, "content-type") == "text/plain"
+        assert text(response) == "kept"
+      end
+
+      # The URL has no entry now: a new request and the URL fail.
+      assert {:rejected, %Web.TypeError{}} = fetch(Web.Request.new(url))
+      assert {:rejected, %Web.TypeError{}} = fetch(url)
+    end
+
+    test "a clone, and a request made from the request, keep the entry" do
+      url = URL.create_object_url(Blob.new(["kept"]))
+      request = Web.Request.new(url)
+      assert URL.revoke_object_url(url) == :ok
+
+      {request, clone} = Web.Request.clone(request)
+      same = Web.Request.new(request)
+      copy = Web.Request.new(request, headers: [{"x-copy", "1"}])
+
+      for target <- [request, clone, same, copy] do
+        assert {:fulfilled, response} = fetch(target)
+        assert text(response) == "kept"
+      end
+
+      # The method is a step of "scheme fetch": the entry does not change it.
+      assert {:rejected, %Web.TypeError{}} = fetch(Web.Request.new(request, method: "POST"))
+    end
+
+    # The Standard converts a `URL` object to a string, and the constructor
+    # parses the string: the entry is the entry at the time of the
+    # constructor, not at the time of the parse of the `Web.URL`.
+    test "a request for a URL struct resolves the entry at the constructor" do
+      url = URL.create_object_url(Blob.new(["a"]))
+      record = URL.new(url)
+      before_revoke = Web.Request.new(record)
+      assert URL.revoke_object_url(url) == :ok
+
+      assert {:fulfilled, response} = fetch(before_revoke)
+      assert text(response) == "a"
+      assert {:rejected, %Web.TypeError{}} = fetch(Web.Request.new(record))
+    end
+
+    # The File API removes the entries of a global when the global goes
+    # away. A request that has the entry keeps the blob.
+    test "a request keeps the blob after the stop of the process of the URL" do
+      store = Process.whereis(BlobURLStore)
+      test = self()
+
+      {maker, monitor} =
+        spawn_monitor(fn ->
+          send(test, {:url, URL.create_object_url(Blob.new(["owned"]))})
+
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+      assert_receive {:url, url}
+      request = Web.Request.new(url)
+
+      # The trace gives the stop message of the store: a call after it
+      # comes after the removal of the entries of the process.
+      session = :trace.session_create(:blob_url_owner, self(), [])
+
+      try do
+        1 = :trace.process(session, store, true, [:receive])
+        send(maker, :stop)
+        assert_receive {:DOWN, ^monitor, :process, ^maker, :normal}
+        assert_receive {:trace, ^store, :receive, {:DOWN, _ref, :process, ^maker, :normal}}
+      after
+        :trace.session_destroy(session)
+      end
+
+      _state = :sys.get_state(store)
+      assert BlobURLStore.resolve(url) == nil
+
+      assert {:fulfilled, response} = fetch(request)
+      assert text(response) == "owned"
+      assert {:rejected, %Web.TypeError{}} = fetch(url)
+    end
+
+    # The entry goes with the URL of the constructor. A struct with a
+    # different URL, such as a struct that the caller changed, resolves its
+    # URL at the fetch.
+    test "a request struct with a different URL resolves its URL at the fetch" do
+      first = URL.create_object_url(Blob.new(["first"]))
+      second = URL.create_object_url(Blob.new(["second"]))
+      request = Web.Request.new(first)
+      assert URL.revoke_object_url(first) == :ok
+
+      changed = %{request | url: URL.new(second)}
+      assert {:fulfilled, response} = fetch(changed)
+      assert text(response) == "second"
+
+      assert URL.revoke_object_url(second) == :ok
+      assert {:rejected, %Web.TypeError{}} = fetch(changed)
+
+      assert {:fulfilled, response} = fetch(%{changed | url: request.url})
+      assert text(response) == "first"
+    end
+
+    # The model: each request has the bytes of the entry of its URL at the
+    # constructor, or no entry. A clone has the entry of its request.
+    property "a fetch of a request gives the entry of its URL at the constructor" do
+      check all(operations <- list_of(entry_operation(), max_length: 24), max_runs: 60) do
+        model = Enum.reduce(operations, %{urls: %{}, requests: [], count: 0}, &entry_step/2)
+
+        for {request, expected} <- model.requests do
+          assert_entry_fetch(request, expected)
+        end
+
+        for {url, _bytes} <- Map.values(model.urls), do: URL.revoke_object_url(url)
+      end
+    end
+  end
+
+  defp entry_operation do
+    one_of([
+      tuple({constant(:create), integer(0..2)}),
+      tuple({constant(:request), integer(0..2), member_of([:string, :struct, :fragment])}),
+      tuple({constant(:revoke), integer(0..2)}),
+      tuple({constant(:clone), integer(0..7)}),
+      tuple({constant(:fetch), integer(0..7)})
+    ])
+  end
+
+  defp entry_step({:create, slot}, model) do
+    bytes = "blob #{model.count}"
+    url = URL.create_object_url(Blob.new([bytes]))
+    %{model | urls: Map.put(model.urls, slot, {url, bytes}), count: model.count + 1}
+  end
+
+  defp entry_step({:request, slot, form}, model) do
+    case Map.fetch(model.urls, slot) do
+      {:ok, {url, bytes}} ->
+        input =
+          case form do
+            :string -> url
+            :struct -> URL.new(url)
+            :fragment -> url <> "#fragment"
+          end
+
+        expected = if BlobURLStore.resolve(url), do: bytes, else: :network_error
+        %{model | requests: [{Web.Request.new(input), expected} | model.requests]}
+
+      :error ->
+        model
+    end
+  end
+
+  defp entry_step({:revoke, slot}, model) do
+    with {:ok, {url, _bytes}} <- Map.fetch(model.urls, slot), do: URL.revoke_object_url(url)
+    model
+  end
+
+  defp entry_step({:clone, _index}, %{requests: []} = model), do: model
+
+  defp entry_step({:clone, index}, model) do
+    index = rem(index, length(model.requests))
+    {request, expected} = Enum.at(model.requests, index)
+    {request, clone} = Web.Request.clone(request)
+    requests = List.replace_at(model.requests, index, {request, expected})
+    %{model | requests: [{clone, expected} | requests]}
+  end
+
+  defp entry_step({:fetch, _index}, %{requests: []} = model), do: model
+
+  defp entry_step({:fetch, index}, model) do
+    {request, expected} = Enum.at(model.requests, rem(index, length(model.requests)))
+    assert_entry_fetch(request, expected)
+    model
+  end
+
+  defp assert_entry_fetch(request, :network_error),
+    do: assert({:rejected, %Web.TypeError{}} = fetch(request))
+
+  defp assert_entry_fetch(request, bytes) do
+    assert {:fulfilled, response} = fetch(request)
+    assert text(response) == bytes
+  end
+
   describe "the lifetime of a blob URL" do
     # The store does the requests one at a time. The test suspends it, and
     # puts the add of a process and the stop of that process in its mailbox

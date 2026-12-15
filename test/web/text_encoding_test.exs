@@ -2,6 +2,7 @@ defmodule Web.TextEncodingTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
   import Web, only: [await: 1]
+  import Web.Test.Dynamic, only: [dynamic: 1]
 
   alias Web.ArrayBuffer
   alias Web.Response
@@ -26,17 +27,17 @@ defmodule Web.TextEncodingTest do
 
   test "TextEncoder rejects non-string input" do
     assert_raise Web.TypeError, "TextEncoder.encode input must be a string", fn ->
-      TextEncoder.encode(TextEncoder.new(), 123)
+      TextEncoder.encode(TextEncoder.new(), dynamic(123))
     end
   end
 
   test "TextDecoder rejects non-string labels and invalid decode inputs" do
     assert_raise Web.TypeError, "TextDecoder label must be a string", fn ->
-      TextDecoder.new(123)
+      TextDecoder.new(dynamic(123))
     end
 
     assert_raise Web.TypeError, "TextDecoder.decode input must be a binary or Uint8Array", fn ->
-      TextDecoder.decode(TextDecoder.new(), 123)
+      TextDecoder.decode(TextDecoder.new(), dynamic(123))
     end
   end
 
@@ -411,7 +412,7 @@ defmodule Web.TextEncodingTest do
         assert_raise Web.RangeError, fn -> TextDecoderStream.new(label) end
       end
 
-      assert_raise Web.TypeError, fn -> TextDecoder.new(:utf8) end
+      assert_raise Web.TypeError, fn -> TextDecoder.new(dynamic(:utf8)) end
     end
   end
 
@@ -566,7 +567,7 @@ defmodule Web.TextEncodingTest do
 
     test "raises TypeError for a source that is not a string, or a destination that is not a Uint8Array" do
       assert_raise Web.TypeError, "TextEncoder.encodeInto destination must be a Uint8Array", fn ->
-        TextEncoder.encode_into(TextEncoder.new(), "a", "destination")
+        TextEncoder.encode_into(TextEncoder.new(), "a", dynamic("destination"))
       end
 
       assert_raise Web.TypeError, "TextEncoder.encodeInto destination must be a Uint8Array", fn ->
@@ -574,7 +575,7 @@ defmodule Web.TextEncodingTest do
       end
 
       assert_raise Web.TypeError, "TextEncoder.encodeInto source must be a string", fn ->
-        TextEncoder.encode_into(TextEncoder.new(), 1, view(0, 0, 4, 4))
+        TextEncoder.encode_into(TextEncoder.new(), dynamic(1), view(0, 0, 4, 4))
       end
     end
   end

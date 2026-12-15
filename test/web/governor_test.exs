@@ -2,6 +2,7 @@ defmodule Web.GovernorTest do
   use ExUnit.Case, async: false
 
   import Web, only: [await: 1, using: 2]
+  import Web.Test.Dynamic, only: [dynamic: 1]
 
   alias Web.AbortableGovernor
   alias Web.AsyncContext.Variable
@@ -49,7 +50,7 @@ defmodule Web.GovernorTest do
     end
 
     assert_raise ArgumentError, ~r/non-negative integer/, fn ->
-      CountingGovernor.new("2")
+      CountingGovernor.new(dynamic("2"))
     end
   end
 

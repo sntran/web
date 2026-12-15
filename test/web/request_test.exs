@@ -2,6 +2,7 @@ defmodule Web.RequestTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
   import Web, only: [await: 1]
+  import Web.Test.Dynamic, only: [dynamic: 1]
 
   alias Web.Request
   alias Web.TypeError
@@ -211,11 +212,11 @@ defmodule Web.RequestTest do
 
   test "new/2 raises when input is not a request, a URL struct, or a string" do
     assert_raise TypeError, ~r/Request input must be a Web.Request struct/, fn ->
-      Request.new(123, [])
+      Request.new(dynamic(123), [])
     end
 
     assert_raise TypeError, ~r/Request init must be a keyword list/, fn ->
-      Request.new("https://example.com", %{method: "POST"})
+      Request.new("https://example.com", dynamic(%{method: "POST"}))
     end
   end
 

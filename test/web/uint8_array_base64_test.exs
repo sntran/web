@@ -2,6 +2,8 @@ defmodule Web.Uint8ArrayBase64Test do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  import Web.Test.Dynamic, only: [dynamic: 1]
+
   alias Web.ArrayBuffer
   alias Web.Uint8Array
 
@@ -473,10 +475,10 @@ defmodule Web.Uint8ArrayBase64Test do
         Uint8Array.from_base64("Zg==", last_chunk_handling: :loose)
       end
 
-      assert_raise Web.TypeError, fn -> Uint8Array.from_base64(~c"Zg==") end
+      assert_raise Web.TypeError, fn -> Uint8Array.from_base64(dynamic(~c"Zg==")) end
       # The string is checked before the options.
       assert_raise Web.TypeError, ~r/must be a string/, fn ->
-        Uint8Array.from_base64(nil, alphabet: "other")
+        Uint8Array.from_base64(dynamic(nil), alphabet: "other")
       end
 
       assert to_string(Uint8Array.from_base64("x-_y", %{alphabet: "base64url"})) ==
@@ -502,7 +504,7 @@ defmodule Web.Uint8ArrayBase64Test do
     end
 
     test "string-coercion.js" do
-      assert_raise Web.TypeError, fn -> Uint8Array.from_hex(~c"aa") end
+      assert_raise Web.TypeError, fn -> Uint8Array.from_hex(dynamic(~c"aa")) end
     end
   end
 
@@ -662,11 +664,11 @@ defmodule Web.Uint8ArrayBase64Test do
       end
 
       assert_raise Web.TypeError, ~r/must be a string/, fn ->
-        Uint8Array.set_from_base64(filled(3), 1, alphabet: "other")
+        Uint8Array.set_from_base64(filled(3), dynamic(1), alphabet: "other")
       end
 
       assert_raise Web.TypeError, ~r/must be a Uint8Array/, fn ->
-        Uint8Array.set_from_base64("view", "Zg==")
+        Uint8Array.set_from_base64(dynamic("view"), "Zg==")
       end
 
       assert set_base64(filled(4), "Zg==", %{last_chunk_handling: "strict"}) ==
@@ -724,11 +726,11 @@ defmodule Web.Uint8ArrayBase64Test do
 
     test "string-coercion.js and a receiver that is not a Uint8Array" do
       assert_raise Web.TypeError, ~r/must be a string/, fn ->
-        Uint8Array.set_from_hex(filled(1), ~c"aa")
+        Uint8Array.set_from_hex(filled(1), dynamic(~c"aa"))
       end
 
       assert_raise Web.TypeError, ~r/must be a Uint8Array/, fn ->
-        Uint8Array.set_from_hex(nil, "aa")
+        Uint8Array.set_from_hex(dynamic(nil), "aa")
       end
     end
   end

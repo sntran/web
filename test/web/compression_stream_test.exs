@@ -3,6 +3,7 @@ defmodule Web.CompressionPBTTest do
   use ExUnitProperties
 
   import Web, only: [await: 1]
+  import Web.Test.Dynamic, only: [dynamic: 1]
 
   alias Web.ArrayBuffer
   alias Web.CompressionStream
@@ -43,7 +44,7 @@ defmodule Web.CompressionPBTTest do
 
     test "rejects non-string format with TypeError" do
       assert_raise Web.TypeError, ~r/must be a string/, fn ->
-        CompressionStream.new(:gzip)
+        CompressionStream.new(dynamic(:gzip))
       end
     end
   end
@@ -64,7 +65,7 @@ defmodule Web.CompressionPBTTest do
 
     test "rejects non-string format with TypeError" do
       assert_raise Web.TypeError, ~r/must be a string/, fn ->
-        DecompressionStream.new(42)
+        DecompressionStream.new(dynamic(42))
       end
     end
   end

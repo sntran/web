@@ -2,6 +2,8 @@ defmodule Web.PerformanceTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  import Web.Test.Dynamic, only: [dynamic: 1]
+
   alias Web.DOMException
   alias Web.Performance
   alias Web.Performance.Mark
@@ -76,7 +78,7 @@ defmodule Web.PerformanceTest do
       assert Performance.mark(42).name == "42"
 
       assert_raise Web.TypeError, ~r/A name must be a string/, fn ->
-        Performance.mark({:not, :a_name})
+        Performance.mark(dynamic({:not, :a_name}))
       end
     end
 

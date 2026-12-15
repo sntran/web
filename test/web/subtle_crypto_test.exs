@@ -1,6 +1,8 @@
 defmodule Web.SubtleCryptoTest do
   use ExUnit.Case, async: true
 
+  import Web.Test.Dynamic, only: [dynamic: 1]
+
   alias Web.ArrayBuffer
   alias Web.CryptoKey
   alias Web.DOMException
@@ -315,13 +317,13 @@ defmodule Web.SubtleCryptoTest do
       cbc = %{name: "AES-CBC", iv: @iv}
 
       for fun <- [
-            fn -> SubtleCrypto.encrypt(cbc, "not a key", "data") end,
+            fn -> SubtleCrypto.encrypt(cbc, dynamic("not a key"), "data") end,
             fn -> SubtleCrypto.encrypt(cbc, key, 42) end,
             fn -> SubtleCrypto.decrypt(cbc, key, ["data"]) end,
-            fn -> SubtleCrypto.sign("HMAC", nil, "data") end,
+            fn -> SubtleCrypto.sign("HMAC", dynamic(nil), "data") end,
             fn -> SubtleCrypto.verify("HMAC", key, :signature, "data") end,
             fn -> SubtleCrypto.digest("SHA-1", %{}) end,
-            fn -> SubtleCrypto.generate_key("Ed25519", "true", ["sign"]) end,
+            fn -> SubtleCrypto.generate_key("Ed25519", dynamic("true"), ["sign"]) end,
             fn -> SubtleCrypto.import_key("raw-key", @key128, "AES-CBC", true, ["encrypt"]) end,
             fn -> SubtleCrypto.import_key("raw", %{k: "a"}, "AES-CBC", true, ["encrypt"]) end,
             fn -> SubtleCrypto.import_key("jwk", @key128, "AES-CBC", true, ["encrypt"]) end,
@@ -341,20 +343,22 @@ defmodule Web.SubtleCryptoTest do
             fn ->
               SubtleCrypto.import_key("jwk", %{oth: [%{r: 1}]}, "AES-CBC", true, ["encrypt"])
             end,
-            fn -> SubtleCrypto.export_key("raw", "key") end,
-            fn -> SubtleCrypto.export_key(:raw, key) end,
+            fn -> SubtleCrypto.export_key("raw", dynamic("key")) end,
+            fn -> SubtleCrypto.export_key(dynamic(:raw), key) end,
             fn -> SubtleCrypto.derive_bits("HKDF", key, -1) end,
-            fn -> SubtleCrypto.derive_bits("HKDF", key, 2.0) end,
+            fn -> SubtleCrypto.derive_bits("HKDF", key, dynamic(2.0)) end,
             fn -> SubtleCrypto.derive_bits("HKDF", key, 0x1_0000_0000) end,
-            fn -> SubtleCrypto.derive_bits("HKDF", nil, 8) end,
-            fn -> SubtleCrypto.derive_key("HKDF", key, "AES-CBC", 1, ["encrypt"]) end,
-            fn -> SubtleCrypto.wrap_key("raw", key, :key, "AES-KW") end,
-            fn -> SubtleCrypto.wrap_key("raw", nil, key, "AES-KW") end,
+            fn -> SubtleCrypto.derive_bits("HKDF", dynamic(nil), 8) end,
+            fn -> SubtleCrypto.derive_key("HKDF", key, "AES-CBC", dynamic(1), ["encrypt"]) end,
+            fn -> SubtleCrypto.wrap_key("raw", key, dynamic(:key), "AES-KW") end,
+            fn -> SubtleCrypto.wrap_key("raw", dynamic(nil), key, "AES-KW") end,
             fn ->
               SubtleCrypto.unwrap_key("raw", 1, key, "AES-KW", "AES-CBC", true, ["encrypt"])
             end,
             fn ->
-              SubtleCrypto.unwrap_key("raw", "data", key, "AES-KW", "AES-CBC", nil, ["encrypt"])
+              SubtleCrypto.unwrap_key("raw", "data", key, "AES-KW", "AES-CBC", dynamic(nil), [
+                "encrypt"
+              ])
             end
           ] do
         assert_raise TypeError, fun

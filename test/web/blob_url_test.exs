@@ -3,6 +3,8 @@ defmodule Web.BlobURLTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  import Web.Test.Dynamic, only: [dynamic: 1]
+
   alias Web.Blob
   alias Web.Internal.BlobURLStore
   alias Web.URL
@@ -21,7 +23,7 @@ defmodule Web.BlobURLTest do
     assert length(Enum.uniq(urls)) == 200
     assert URL.origin(URL.new(hd(urls))) == "null"
 
-    assert_raise Web.TypeError, fn -> URL.create_object_url("text") end
+    assert_raise Web.TypeError, fn -> URL.create_object_url(dynamic("text")) end
   end
 
   test "a fetch of a blob URL gives the bytes, the size, and the type of the blob" do

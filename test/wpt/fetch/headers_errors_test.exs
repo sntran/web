@@ -32,6 +32,8 @@
 defmodule Web.WPT.Fetch.HeadersErrorsTest do
   use ExUnit.Case, async: true
 
+  import Web.Test.Dynamic, only: [dynamic: 1]
+
   alias Web.Headers
 
   # `badNames` of the WPT file, with the name that WPT gives to each one in
@@ -57,7 +59,7 @@ defmodule Web.WPT.Fetch.HeadersErrorsTest do
 
     test "Check headers get with an invalid name #{label}" do
       headers = Headers.new()
-      assert_raise Web.TypeError, fn -> Headers.get(headers, @name) end
+      assert_raise Web.TypeError, fn -> Headers.get(headers, dynamic(@name)) end
     end
   end
 
@@ -66,7 +68,7 @@ defmodule Web.WPT.Fetch.HeadersErrorsTest do
 
     test "Check headers delete with an invalid name #{label}" do
       headers = Headers.new()
-      assert_raise Web.TypeError, fn -> Headers.delete(headers, @name) end
+      assert_raise Web.TypeError, fn -> Headers.delete(headers, dynamic(@name)) end
     end
   end
 
@@ -75,7 +77,7 @@ defmodule Web.WPT.Fetch.HeadersErrorsTest do
 
     test "Check headers has with an invalid name #{label}" do
       headers = Headers.new()
-      assert_raise Web.TypeError, fn -> Headers.has(headers, @name) end
+      assert_raise Web.TypeError, fn -> Headers.has(headers, dynamic(@name)) end
     end
   end
 
@@ -84,7 +86,7 @@ defmodule Web.WPT.Fetch.HeadersErrorsTest do
 
     test "Check headers set with an invalid name #{label}" do
       headers = Headers.new()
-      assert_raise Web.TypeError, fn -> Headers.set(headers, @name, "Value1") end
+      assert_raise Web.TypeError, fn -> Headers.set(headers, dynamic(@name), "Value1") end
     end
   end
 

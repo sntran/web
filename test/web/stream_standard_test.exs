@@ -5,6 +5,8 @@ defmodule Web.StreamStandardTest do
   use ExUnitProperties
   use Web
 
+  import Web.Test.Dynamic, only: [dynamic: 1]
+
   alias Web.ReadableStreamDefaultReader, as: Reader
   alias Web.TransformStreamDefaultController
   alias Web.WritableStreamDefaultWriter, as: Writer
@@ -543,10 +545,10 @@ defmodule Web.StreamStandardTest do
     end
 
     test "refuse an underlying sink that is not valid" do
-      assert_raise TypeError, ~r/must be a map/, fn -> WritableStream.new(:nope) end
+      assert_raise TypeError, ~r/must be a map/, fn -> WritableStream.new(dynamic(:nope)) end
 
       assert_raise Web.RangeError, ~r/:type is not permitted/, fn ->
-        WritableStream.new(%{type: "bytes"})
+        WritableStream.new(dynamic(%{type: "bytes"}))
       end
 
       for {name, bad} <- [

@@ -5,6 +5,7 @@ defmodule Web.WebSocketTest do
   use ExUnit.Case, async: true
 
   import ExUnit.CaptureLog
+  import Web.Test.Dynamic, only: [dynamic: 1]
 
   alias Web.Dispatcher.HTTP
   alias Web.TestWebSocketServer, as: Server
@@ -130,7 +131,7 @@ defmodule Web.WebSocketTest do
 
     test "raises a TypeError for subprotocols that are not strings" do
       assert_raise Web.TypeError, fn -> WebSocket.new("ws://127.0.0.1:1", [:chat]) end
-      assert_raise Web.TypeError, fn -> WebSocket.new("ws://127.0.0.1:1", 7) end
+      assert_raise Web.TypeError, fn -> WebSocket.new("ws://127.0.0.1:1", dynamic(7)) end
     end
   end
 
@@ -762,7 +763,7 @@ defmodule Web.WebSocketTest do
         assert get.(socket) == callback
       end
 
-      assert_raise Web.TypeError, fn -> WebSocket.onopen(socket, :callback) end
+      assert_raise Web.TypeError, fn -> WebSocket.onopen(socket, dynamic(:callback)) end
       assert_receive {:web_socket_request, conn, head}
       :ok = Server.send_bytes(conn, Server.response(head))
       assert_receive {:handler, "open"}

@@ -3,6 +3,7 @@ defmodule Web.IteratorTest do
   use ExUnitProperties
 
   import Web, only: [await: 1]
+  import Web.Test.Dynamic, only: [dynamic: 1]
 
   alias Web.AsyncContext.Variable
   alias Web.AsyncIterator
@@ -308,7 +309,7 @@ defmodule Web.IteratorTest do
         assert_received {:closed, :source}
       end
 
-      assert_raise TypeError, ~r/not an iterator/, fn -> Iterator.map([1], & &1) end
+      assert_raise TypeError, ~r/not an iterator/, fn -> Iterator.map(dynamic([1]), & &1) end
     end
 
     test "the mapper runs in the helper, with the async context of the call of map" do
@@ -592,7 +593,7 @@ defmodule Web.IteratorTest do
     end
 
     test "an argument that is not valid raises, and closes the iterator" do
-      assert_raise TypeError, ~r/not an iterator/, fn -> Iterator.to_array([1]) end
+      assert_raise TypeError, ~r/not an iterator/, fn -> Iterator.to_array(dynamic([1])) end
 
       for method <- [
             &Iterator.for_each(&1, nil),
@@ -617,7 +618,7 @@ defmodule Web.IteratorTest do
       async = [1, Promise.resolve(2)] |> Iterator.from() |> Iterator.to_async()
       assert %AsyncIterator{} = async
       assert await(AsyncIterator.to_array(async)) == [1, 2]
-      assert_raise TypeError, fn -> Iterator.to_async([1]) end
+      assert_raise TypeError, fn -> Iterator.to_async(dynamic([1])) end
     end
 
     test "a promise that rejects closes the iterator, and rejects" do

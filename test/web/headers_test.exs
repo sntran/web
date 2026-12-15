@@ -2,6 +2,8 @@ defmodule Web.HeadersTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  import Web.Test.Dynamic, only: [dynamic: 1]
+
   alias Web.Headers
 
   describe "new/1" do
@@ -263,7 +265,7 @@ defmodule Web.HeadersTest do
         Headers.new(["a"])
       end
 
-      assert_raise Web.TypeError, ~r/Headers must be/, fn -> Headers.new("a: b") end
+      assert_raise Web.TypeError, ~r/Headers must be/, fn -> Headers.new(dynamic("a: b")) end
     end
 
     property "a valid name and value are kept, with the name in lowercase" do

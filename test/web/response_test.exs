@@ -2,6 +2,7 @@ defmodule Web.ResponseTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
   import Web, only: [await: 1]
+  import Web.Test.Dynamic, only: [dynamic: 1]
 
   alias Web.Response
   alias Web.TypeError
@@ -220,7 +221,9 @@ defmodule Web.ResponseTest do
         Response.new("x", headers: [{"x-test", "a\r\nb"}])
       end
 
-      assert_raise TypeError, ~r/init must be a keyword list/, fn -> Response.new("x", %{}) end
+      assert_raise TypeError, ~r/init must be a keyword list/, fn ->
+        Response.new("x", dynamic(%{}))
+      end
     end
 
     test "give the header content-type of the body, if init has none" do

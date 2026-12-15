@@ -5,6 +5,7 @@ defmodule Web.BroadcastChannelTest do
   use ExUnitProperties
 
   import ExUnit.CaptureLog
+  import Web.Test.Dynamic, only: [dynamic: 1]
 
   doctest Web.BroadcastChannel
 
@@ -359,7 +360,7 @@ defmodule Web.BroadcastChannelTest do
       assert BroadcastChannel.onmessage(receiver) == nil
 
       assert_raise Web.TypeError, ~r/must be a function/, fn ->
-        BroadcastChannel.onmessage(receiver, :not_a_function)
+        BroadcastChannel.onmessage(receiver, dynamic(:not_a_function))
       end
     end
 

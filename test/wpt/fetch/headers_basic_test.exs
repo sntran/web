@@ -40,6 +40,8 @@
 defmodule Web.WPT.Fetch.HeadersBasicTest do
   use ExUnit.Case, async: true
 
+  import Web.Test.Dynamic, only: [dynamic: 1]
+
   alias Web.Headers
 
   # `headerDict` of the WPT file, as a list of pairs in the same sequence.
@@ -85,11 +87,11 @@ defmodule Web.WPT.Fetch.HeadersBasicTest do
   end
 
   test "Create headers with null should throw" do
-    assert_raise Web.TypeError, fn -> Headers.new(nil) end
+    assert_raise Web.TypeError, fn -> Headers.new(dynamic(nil)) end
   end
 
   test "Create headers with 1 should throw" do
-    assert_raise Web.TypeError, fn -> Headers.new(1) end
+    assert_raise Web.TypeError, fn -> Headers.new(dynamic(1)) end
   end
 
   test "Create headers with sequence" do

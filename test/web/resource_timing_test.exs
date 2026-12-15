@@ -6,6 +6,7 @@ defmodule Web.ResourceTimingTest do
   use ExUnitProperties
 
   import Web, only: [await: 1]
+  import Web.Test.Dynamic, only: [dynamic: 1]
 
   alias Web.Internal.PerformanceTimeline
   alias Web.Internal.ResourceTiming
@@ -869,7 +870,9 @@ defmodule Web.ResourceTimingTest do
         assert {size, settle().limit} == {size, limit}
       end
 
-      assert_raise Web.TypeError, fn -> Performance.set_resource_timing_buffer_size("2") end
+      assert_raise Web.TypeError, fn ->
+        Performance.set_resource_timing_buffer_size(dynamic("2"))
+      end
     end
 
     test "fires the event resourcetimingbufferfull once, in the callback process" do

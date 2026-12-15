@@ -1,6 +1,8 @@
 defmodule Web.AbortSignalTest do
   use ExUnit.Case, async: true
 
+  import Web.Test.Dynamic, only: [dynamic: 1]
+
   test "child_spec exposes the signal starter" do
     assert %{start: {Web.AbortSignal, :start_link, []}} = Web.AbortSignal.child_spec(nil)
   end
@@ -98,11 +100,13 @@ defmodule Web.AbortSignalTest do
 
   test "throw_if_aborted/1 raises the reason of the signal" do
     assert_raise RuntimeError, "my reason", fn ->
-      Web.AbortSignal.throw_if_aborted(Web.AbortSignal.abort(%RuntimeError{message: "my reason"}))
+      Web.AbortSignal.throw_if_aborted(
+        dynamic(Web.AbortSignal.abort(%RuntimeError{message: "my reason"}))
+      )
     end
 
     assert_raise Web.DOMException, "signal is aborted without reason", fn ->
-      Web.AbortSignal.throw_if_aborted(Web.AbortSignal.abort())
+      Web.AbortSignal.throw_if_aborted(dynamic(Web.AbortSignal.abort()))
     end
 
     # A reason that is not an exception is the error itself.

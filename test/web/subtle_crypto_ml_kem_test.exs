@@ -7,6 +7,8 @@ defmodule Web.SubtleCryptoMLKEMTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  import Web.Test.Dynamic, only: [dynamic: 1]
+
   alias Web.ArrayBuffer
   alias Web.CryptoKey
   alias Web.DOMException
@@ -621,14 +623,16 @@ defmodule Web.SubtleCryptoMLKEMTest do
     test "an argument of a wrong type raises Web.TypeError at once", %{pairs: pairs} do
       %{public_key: public, private_key: private} = pairs["ML-KEM-512"]
 
-      assert_raise TypeError, fn -> SubtleCrypto.encapsulate_bits("ML-KEM-512", "key") end
-
       assert_raise TypeError, fn ->
-        SubtleCrypto.encapsulate_key("ML-KEM-512", nil, "HKDF", true, [])
+        SubtleCrypto.encapsulate_bits("ML-KEM-512", dynamic("key"))
       end
 
       assert_raise TypeError, fn ->
-        SubtleCrypto.encapsulate_key("ML-KEM-512", public, "HKDF", 1, [])
+        SubtleCrypto.encapsulate_key("ML-KEM-512", dynamic(nil), "HKDF", true, [])
+      end
+
+      assert_raise TypeError, fn ->
+        SubtleCrypto.encapsulate_key("ML-KEM-512", public, "HKDF", dynamic(1), [])
       end
 
       assert_raise TypeError, fn ->
@@ -636,14 +640,19 @@ defmodule Web.SubtleCryptoMLKEMTest do
       end
 
       assert_raise TypeError, fn -> SubtleCrypto.decapsulate_bits("ML-KEM-512", private, 42) end
-      assert_raise TypeError, fn -> SubtleCrypto.decapsulate_bits("ML-KEM-512", :key, "") end
+
+      assert_raise TypeError, fn ->
+        SubtleCrypto.decapsulate_bits("ML-KEM-512", dynamic(:key), "")
+      end
 
       assert_raise TypeError, fn ->
         SubtleCrypto.decapsulate_key("ML-KEM-512", private, nil, "HKDF", true, ["deriveBits"])
       end
 
       assert_raise TypeError, fn ->
-        SubtleCrypto.decapsulate_key("ML-KEM-512", private, "", "HKDF", "true", ["deriveBits"])
+        SubtleCrypto.decapsulate_key("ML-KEM-512", private, "", "HKDF", dynamic("true"), [
+          "deriveBits"
+        ])
       end
     end
   end

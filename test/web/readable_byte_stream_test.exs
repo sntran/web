@@ -3,6 +3,7 @@ defmodule Web.ReadableByteStreamTest do
   use ExUnitProperties
 
   import Web, only: [await: 1]
+  import Web.Test.Dynamic, only: [dynamic: 1]
 
   alias Web.AbortController
   alias Web.ArrayBuffer
@@ -327,7 +328,7 @@ defmodule Web.ReadableByteStreamTest do
         Request.respond_with_new_view(request, Uint8Array.new(ArrayBuffer.new(4), 1, 0))
       end
 
-      assert_raise TypeError, fn -> Request.respond_with_new_view(request, :view) end
+      assert_raise TypeError, fn -> Request.respond_with_new_view(request, dynamic(:view)) end
 
       resizable = Uint8Array.new(ArrayBuffer.new("abcd", max_byte_length: 4), 1, 2)
 
@@ -599,7 +600,7 @@ defmodule Web.ReadableByteStreamTest do
         Controller.enqueue(controller, Uint8Array.new(ArrayBuffer.new(4), 0, 0))
       end
 
-      assert_raise TypeError, fn -> Controller.enqueue(controller, :chunk) end
+      assert_raise TypeError, fn -> Controller.enqueue(controller, dynamic(:chunk)) end
 
       resizable = Uint8Array.new(ArrayBuffer.new("abcd", max_byte_length: 4))
 

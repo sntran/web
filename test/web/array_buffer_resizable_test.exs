@@ -4,6 +4,8 @@ defmodule Web.ArrayBufferResizableTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  import Web.Test.Dynamic, only: [dynamic: 1]
+
   alias Web.ArrayBuffer
   alias Web.RangeError
   alias Web.TypeError
@@ -177,7 +179,7 @@ defmodule Web.ArrayBufferResizableTest do
       end
 
       assert_raise TypeError, "The length must be an integer, got: 1.0", fn ->
-        ArrayBuffer.resize(buffer, 1.0)
+        ArrayBuffer.resize(buffer, dynamic(1.0))
       end
 
       assert ArrayBuffer.byte_length(buffer) == 2

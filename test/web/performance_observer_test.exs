@@ -3,6 +3,7 @@ defmodule Web.PerformanceObserverTest do
   use ExUnitProperties
 
   import ExUnit.CaptureLog
+  import Web.Test.Dynamic, only: [dynamic: 1]
 
   alias Web.AsyncContext.Variable
   alias Web.DOMException
@@ -104,10 +105,10 @@ defmodule Web.PerformanceObserverTest do
       end
 
       assert_raise TypeError, ~r/The callback must be a function with 0 to 3/, fn ->
-        PerformanceObserver.new(fn _a, _b, _c, _d -> :ok end)
+        PerformanceObserver.new(dynamic(fn _a, _b, _c, _d -> :ok end))
       end
 
-      assert_raise TypeError, fn -> PerformanceObserver.new(:not_a_function) end
+      assert_raise TypeError, fn -> PerformanceObserver.new(dynamic(:not_a_function)) end
     end
 
     test "a callback with fewer arguments gets the first ones" do

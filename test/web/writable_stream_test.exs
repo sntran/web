@@ -1,6 +1,7 @@
 defmodule Web.WritableStreamTest do
   use ExUnit.Case, async: true
   import Web, only: [await: 1]
+  import Web.Test.Dynamic, only: [dynamic: 1]
   use ExUnitProperties
 
   alias Web.Test.StreamEngine
@@ -11,7 +12,7 @@ defmodule Web.WritableStreamTest do
 
   test "new/1 validates the underlying sink type" do
     assert_raise TypeError, ~r/underlying sink must be a map/, fn ->
-      WritableStream.new(:not_a_map)
+      WritableStream.new(dynamic(:not_a_map))
     end
   end
 

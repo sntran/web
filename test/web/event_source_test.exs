@@ -4,6 +4,7 @@ defmodule Web.EventSourceTest do
   use ExUnit.Case, async: true
 
   import ExUnit.CaptureLog
+  import Web.Test.Dynamic, only: [dynamic: 1]
 
   alias Web.EventSource
   alias Web.Test.EventStreamServer, as: Server
@@ -129,7 +130,7 @@ defmodule Web.EventSourceTest do
       end
 
       assert_raise Web.TypeError, ~r/must be a keyword list or a map/, fn ->
-        EventSource.new(url, true)
+        EventSource.new(url, dynamic(true))
       end
     end
 
@@ -254,7 +255,7 @@ defmodule Web.EventSourceTest do
       source = EventSource.new(url)
 
       assert_raise Web.TypeError, ~r/must be a function/, fn ->
-        EventSource.onmessage(source, :not_a_function)
+        EventSource.onmessage(source, dynamic(:not_a_function))
       end
 
       EventSource.close(source)

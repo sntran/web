@@ -3,6 +3,7 @@ defmodule Web.MessagePortTest do
   use ExUnitProperties
 
   import ExUnit.CaptureLog
+  import Web.Test.Dynamic, only: [dynamic: 1]
 
   alias Web.ArrayBuffer
   alias Web.AsyncContext.Snapshot
@@ -567,11 +568,11 @@ defmodule Web.MessagePortTest do
       assert MessagePort.onmessageerror(port2) == callback
 
       assert_raise Web.TypeError, ~r/must be a function/, fn ->
-        MessagePort.onmessage(port2, :not_a_function)
+        MessagePort.onmessage(port2, dynamic(:not_a_function))
       end
 
       assert_raise Web.TypeError, fn ->
-        MessagePort.onmessageerror(port2, fn _a, _b -> :ok end)
+        MessagePort.onmessageerror(port2, dynamic(fn _a, _b -> :ok end))
       end
     end
 

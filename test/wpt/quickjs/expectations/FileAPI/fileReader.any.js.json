@@ -3,7 +3,7 @@
   "failures": {
     "FileReader States -- abort": "scope: the library has no FileReader",
     "FileReader States -- events": "scope: the library has no FileReader",
-    "FileReader interface object": "library: a different result",
+    "FileReader interface object": "scope: the library has no FileReader",
     "no-argument FileReader constructor": "scope: the library has no FileReader"
   }
 }

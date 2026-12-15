@@ -232,6 +232,11 @@ defmodule Web.Test.QuickJS.Bridge do
 
   @performance_paths ["performance-timeline/", "resource-timing/", "user-timing/"]
 
+  # The global object of a browser has `crypto`. The tests of the Web
+  # Cryptography API use it, and one test of compression makes its input
+  # with `crypto.getRandomValues()`.
+  @crypto_paths ["WebCryptoAPI/", "compression/"]
+
   @navigator_paths [
     "web-locks/",
     "html/webappapis/system-state-and-capabilities/the-navigator-object/"
@@ -279,12 +284,11 @@ defmodule Web.Test.QuickJS.Bridge do
     "PerformanceObserverEntryList" => @performance_paths,
     "PerformanceResourceTiming" => @performance_paths,
     "PerformanceServerTiming" => @performance_paths,
-    # The tests of the Web Cryptography API. Their global object has
-    # `crypto`.
-    "Crypto" => ["WebCryptoAPI/"],
-    "CryptoKey" => ["WebCryptoAPI/"],
-    "SubtleCrypto" => ["WebCryptoAPI/"],
-    "QuotaExceededError" => ["WebCryptoAPI/"],
+    # The global object has `crypto`: see `@crypto_paths`.
+    "Crypto" => @crypto_paths,
+    "CryptoKey" => @crypto_paths,
+    "SubtleCrypto" => @crypto_paths,
+    "QuotaExceededError" => @crypto_paths,
     # `navigator`, and the Web Locks API. The definitions come from
     # `html.idl` and `web-locks.idl`: see `extra_idls/1`.
     "Navigator" => @navigator_paths,
@@ -783,7 +787,20 @@ defmodule Web.Test.QuickJS.Bridge do
   # `getRandomValues()` throws a `QuotaExceededError`: the runner reads only
   # its interface and its dictionary in `webidl.idl`, because the typedefs
   # of that file change the conversions of the layer.
-  defp extra_idls("WebCryptoAPI/" <> _rest) do
+  defp extra_idls("WebCryptoAPI/" <> _rest), do: crypto_definitions()
+  defp extra_idls("compression/" <> _rest), do: crypto_definitions()
+
+  defp extra_idls("web-locks/" <> _rest),
+    do:
+      html_definitions() ++
+        navigator_definitions() ++ [WPT.tree_file!("interfaces/web-locks.idl")]
+
+  defp extra_idls("html/webappapis/system-state-and-capabilities/the-navigator-object/" <> _rest),
+    do: html_definitions() ++ navigator_definitions()
+
+  defp extra_idls(_path), do: html_definitions()
+
+  defp crypto_definitions do
     files = ["webcrypto", "webcrypto-secure-curves", "webcrypto-modern-algos"]
 
     [btoa] =
@@ -803,16 +820,6 @@ defmodule Web.Test.QuickJS.Bridge do
     html_definitions() ++
       [btoa, %{text: quota} | Enum.map(files, &WPT.tree_file!("interfaces/#{&1}.idl"))]
   end
-
-  defp extra_idls("web-locks/" <> _rest),
-    do:
-      html_definitions() ++
-        navigator_definitions() ++ [WPT.tree_file!("interfaces/web-locks.idl")]
-
-  defp extra_idls("html/webappapis/system-state-and-capabilities/the-navigator-object/" <> _rest),
-    do: html_definitions() ++ navigator_definitions()
-
-  defp extra_idls(_path), do: html_definitions()
 
   defp html_definitions do
     text = File.read!(WPT.tree_file!("interfaces/html.idl"))

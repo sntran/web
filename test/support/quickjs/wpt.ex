@@ -785,6 +785,8 @@ defmodule Web.Test.QuickJS.WPT do
       # and the promises of `Blob` replace them.
       {:text, ["'XMLHttpRequest' is not defined"], "scope: the library has no XMLHttpRequest"},
       {:text, ["'FileReader' is not defined"], "scope: the library has no FileReader"},
+      {:text, ["globalThis should have a FileReader property"],
+       "scope: the library has no FileReader"},
       # A server runtime has no canvas, no images, no notifications, and no
       # IndexedDB of a browser.
       {:text, ["'OffscreenCanvas' is not defined"], @no_images},

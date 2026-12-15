@@ -377,6 +377,113 @@ defmodule Web.QueuingStrategyTest do
     end
   end
 
+  # A writable stream whose sink tells the test about each write, and
+  # completes it only when the test sends `:go` to the worker. The writer
+  # keeps the reference of the stream in the messages.
+  defp stepped_writable(strategy) do
+    test = self()
+    ref = make_ref()
+
+    write = fn _chunk, _controller ->
+      send(test, {:writing, ref, self()})
+
+      receive do
+        :go -> :ok
+      end
+    end
+
+    stream = WritableStream.new(%{write: write}, strategy)
+    {stream, {WritableStream.get_writer(stream), ref}}
+  end
+
+  # Completes the write in flight, and waits for its promise. The next write
+  # is then in flight, or the queue is empty.
+  defp complete_write({_writer, ref}, promise) do
+    assert_receive {:writing, ^ref, worker}
+    send(worker, :go)
+    assert await(promise) == :ok
+  end
+
+  describe "the total size of the queue of a writable stream" do
+    # The test of WPT `floating-point-total-queue-size.any.js`, "total ends
+    # up positive, and not clamped".
+    test "keeps the rounding of the floats when the writes are complete" do
+      {_stream, {writer, _ref} = stepped} = stepped_writable(high_water_mark: 0, size: & &1)
+      writes = for size <- [1.0e-16, 1, 2.0e-16], do: Writer.write(writer, size)
+      assert Writer.desired_size(writer) == 0 - 1.0e-16 - 1 - 2.0e-16
+
+      Enum.each(writes, &complete_write(stepped, &1))
+      assert Writer.desired_size(writer) == 0 - 1.0e-16 - 1 - 2.0e-16 + 1.0e-16 + 1 + 2.0e-16
+      assert Writer.desired_size(writer) == -2.2044604925031312e-17
+
+      # The next write adds its size to that total.
+      write = Writer.write(writer, 1.0e-17)
+      assert Writer.desired_size(writer) == 0 - (2.2044604925031312e-17 + 1.0e-17)
+      complete_write(stepped, write)
+    end
+
+    # ResetQueue in the error steps of the controller.
+    test "is zero after an error" do
+      {stream, {writer, ref}} = stepped_writable(high_water_mark: 0, size: & &1)
+      first = Writer.write(writer, 1.0e-16)
+      second = Writer.write(writer, 2.0e-16)
+      assert_receive {:writing, ^ref, worker}
+      abort = Writer.abort(writer, :stop)
+      send(worker, :go)
+      assert await(first) == :ok
+      assert rejection(second) == :stop
+      assert await(abort) == :ok
+
+      slots = WritableStream.__get_slots__(stream.controller_pid)
+      assert {slots.write_total, :queue.len(slots.write_sizes)} == {0, 0}
+    end
+  end
+
+  property "the desired size of a writable stream uses the arithmetic of doubles" do
+    size =
+      one_of([
+        integer(0..4),
+        constant(@exact_limit - 1),
+        float(min: 0.0, max: 4.0),
+        constant(1.0e-16),
+        constant(2.0e-16)
+      ])
+
+    # The writes of each batch wait in the queue, and then they complete.
+    check all(
+            batches <-
+              list_of(list_of(size, min_length: 1, max_length: 4), min_length: 1, max_length: 3),
+            hwm <- one_of([integer(0..3), float(min: 0.0, max: 3.0)])
+          ) do
+      {_stream, stepped} = stepped_writable(high_water_mark: hwm, size: & &1)
+      Enum.reduce(batches, 0.0, &write_batch(stepped, hwm, &1, &2))
+    end
+  end
+
+  # Writes the sizes, and completes the writes. Returns the total size of the
+  # model: the steps of the Streams Standard with the floats of Erlang.
+  defp write_batch({writer, _ref} = stepped, hwm, sizes, total) do
+    # EnqueueValueWithSize for each write. The first write is in flight, and
+    # stays in the queue until it is complete.
+    {writes, total} =
+      Enum.map_reduce(sizes, total, fn size, total ->
+        promise = Writer.write(writer, size)
+        total = total + size
+        assert_double(Writer.desired_size(writer), hwm - total)
+        {promise, total}
+      end)
+
+    # DequeueValue for each complete write. A total below zero is zero.
+    sizes
+    |> Enum.zip(writes)
+    |> Enum.reduce(total, fn {size, promise}, total ->
+      complete_write(stepped, promise)
+      total = max(total - size, 0.0)
+      assert_double(Writer.desired_size(writer), hwm - total)
+      total
+    end)
+  end
+
   describe "the size function of a writable stream" do
     test "runs in the process that writes, and gives the desired size" do
       test = self()

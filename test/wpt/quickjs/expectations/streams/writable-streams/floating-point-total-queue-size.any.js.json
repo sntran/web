@@ -1,6 +1,0 @@
-{
-  "harness": "OK",
-  "failures": {
-    "Floating point arithmetic must manifest near 0 (total ends up positive, and not clamped)": "library: with no write in the queue, the desired size is the high water mark"
-  }
-}

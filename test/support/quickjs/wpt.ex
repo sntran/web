@@ -701,12 +701,6 @@ defmodule Web.Test.QuickJS.WPT do
       {:test, "streams/readable-streams/reentrant-strategies.any.js",
        "tee() inside size() should work",
        "library: the branches of a tee() in a size function get no chunk"},
-      # A writable stream with no write in its queue has the high water mark
-      # as its desired size. The Streams Standard keeps the remainder of the
-      # floating-point total of the queue.
-      {:test, "streams/writable-streams/floating-point-total-queue-size.any.js",
-       "Floating point arithmetic must manifest near 0 (total ends up positive, and not clamped)",
-       "library: with no write in the queue, the desired size is the high water mark"},
       # The bridge sends the settled promises in the sequence in which
       # JavaScript made them, not in the sequence in which they settled.
       {:test, "encoding/streams/backpressure.any.js", ~r//, @creation_order},

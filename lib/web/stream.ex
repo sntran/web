@@ -123,7 +123,8 @@ defmodule Web.Stream do
     readable_size: :count,
     writable_size: :count,
     # The sizes of the writes that are not complete, in their sequence, and
-    # their total.
+    # their total: [[queue]] and [[queueTotalSize]] of the controller of a
+    # writable stream. See `add_write_size/2`.
     write_sizes: :queue.new(),
     write_total: 0,
     # The reader lock and the promise `closed` of each reader that asked for
@@ -2894,8 +2895,9 @@ defmodule Web.Stream do
     write_actions = queued_write_error_actions(data, reason)
     abort_request = data.abort_request
 
+    # "Perform ! stream.[[controller]].[[ErrorSteps]]()": ResetQueue.
     data = %{
-      data
+      reset_write_queue(data)
       | queued_write_requests: :queue.new(),
         queued_write_count: 0,
         backpressure: false,
@@ -4633,32 +4635,21 @@ defmodule Web.Stream do
     QueuingStrategy.desired(data.readable_hwm, data.total_queued_size)
   end
 
-  # The writes that are not complete have the sizes in `write_sizes`. A
-  # stream with no such write has an empty queue: an error or a close
-  # discards the writes, and the next write clears the old sizes.
+  # WritableStreamDefaultControllerGetDesiredSize: the high water mark minus
+  # [[queueTotalSize]]. The total keeps the rounding of the floats of the
+  # sizes: with no write in the queue, it can be a small value that is not
+  # zero, as in JavaScript.
   defp writable_capacity(data) do
-    if pending_write_count(data) == 0 do
-      QueuingStrategy.desired(data.writable_hwm, 0)
-    else
-      QueuingStrategy.desired(data.writable_hwm, data.write_total)
-    end
+    QueuingStrategy.desired(data.writable_hwm, data.write_total)
   end
 
   defp writable_ready?(data) do
     QueuingStrategy.positive?(writable_capacity(data))
   end
 
-  defp pending_write_count(data) do
-    data.queued_write_count + if(data.pending_write_request, do: 1, else: 0)
-  end
-
-  # Adds the size of a write that the stream accepts.
+  # EnqueueValueWithSize, for a write that the stream accepts. Only
+  # ResetQueue sets the total to zero: see `reset_write_queue/1`.
   defp add_write_size(data, size) do
-    data =
-      if pending_write_count(data) == 0,
-        do: %{data | write_sizes: :queue.new(), write_total: 0},
-        else: data
-
     %{
       data
       | write_sizes: :queue.in(size, data.write_sizes),
@@ -4666,7 +4657,11 @@ defmodule Web.Stream do
     }
   end
 
-  # Removes the size of the write that is complete: the first one.
+  # ResetQueue, in [[ErrorSteps]] of the controller of a writable stream.
+  defp reset_write_queue(data), do: %{data | write_sizes: :queue.new(), write_total: 0}
+
+  # DequeueValue, for the write that is complete: the first one. A total
+  # below zero is zero.
   defp remove_write_size(data) do
     {{:value, size}, sizes} = :queue.out(data.write_sizes)
     %{data | write_sizes: sizes, write_total: QueuingStrategy.subtract(data.write_total, size)}

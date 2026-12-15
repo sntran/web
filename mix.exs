@@ -3,7 +3,8 @@ defmodule Web.MixProject do
 
   @version "0.5.0"
   @repo_url "https://github.com/sntran/web"
-  @description "A protocol-agnostic, zero-buffer suite of Web Standard APIs for Elixir."
+  @description "The APIs of the WHATWG, W3C, WinterTC, and TC39 Standards for Elixir: " <>
+                 "fetch, streams, URL, WebSocket, the Web Cryptography API, and more."
 
   def project do
     [
@@ -21,10 +22,7 @@ defmodule Web.MixProject do
       # Docs
       name: "Web",
       source_url: @repo_url,
-      docs: [
-        main: "Web",
-        extras: ["README.md"]
-      ],
+      docs: docs(),
       test_coverage: [tool: ExCoveralls],
       aliases: aliases()
     ]
@@ -47,9 +45,104 @@ defmodule Web.MixProject do
       },
       links: %{
         "GitHub" => @repo_url,
-        "JS Fetch Spec" => "https://fetch.spec.whatwg.org/"
+        "Changelog" => "#{@repo_url}/blob/main/CHANGELOG.md"
       },
       maintainers: ["sntran"]
+    ]
+  end
+
+  defp docs do
+    [
+      main: "readme",
+      source_ref: "v#{@version}",
+      extras: ["README.md", "CHANGELOG.md", "CONTRIBUTING.md", "BENCHMARKS.md"],
+      # The history and the measurements name internal modules, and
+      # functions that a later version removed.
+      skip_undefined_reference_warnings_on: ["CHANGELOG.md", "BENCHMARKS.md"],
+      groups_for_modules: [
+        Fetch: [Web, Web.Request, Web.Response, Web.Headers, Web.FormData],
+        Streams: [
+          Web.ReadableStream,
+          Web.ReadableStreamDefaultReader,
+          Web.ReadableStreamBYOBReader,
+          Web.ReadableStreamBYOBRequest,
+          Web.ReadableStreamDefaultController,
+          Web.ReadableByteStreamController,
+          Web.ReadableStreamAsyncIterator,
+          Web.WritableStream,
+          Web.WritableStreamDefaultWriter,
+          Web.WritableStreamDefaultController,
+          Web.TransformStream,
+          Web.TransformStreamDefaultController,
+          Web.ByteLengthQueuingStrategy,
+          Web.CountQueuingStrategy,
+          Web.TextEncoderStream,
+          Web.TextDecoderStream,
+          Web.CompressionStream,
+          Web.DecompressionStream
+        ],
+        "URLs and data": [
+          Web.URL,
+          Web.URLSearchParams,
+          Web.URLPattern,
+          Web.TextEncoder,
+          Web.TextDecoder,
+          Web.Blob,
+          Web.File,
+          Web.ArrayBuffer,
+          Web.Uint8Array
+        ],
+        "Events and abort signals": [
+          Web.EventTarget,
+          Web.Event,
+          Web.CustomEvent,
+          Web.MessageEvent,
+          Web.CloseEvent,
+          Web.ErrorEvent,
+          Web.PromiseRejectionEvent,
+          Web.AbortController,
+          Web.AbortSignal
+        ],
+        Messages: [Web.MessageChannel, Web.MessagePort, Web.BroadcastChannel],
+        Network: [Web.Socket, Web.WebSocket, Web.WebSocketStream, Web.EventSource],
+        Cryptography: [Web.Crypto, Web.SubtleCrypto, Web.CryptoKey],
+        "Promises and iterators": [
+          Web.Promise,
+          Web.AsyncContext,
+          Web.AsyncContext.Snapshot,
+          Web.AsyncContext.Variable,
+          Web.Iterator,
+          Web.AsyncIterator,
+          Web.Symbol,
+          Web.Governor,
+          Web.CountingGovernor,
+          Web.AbortableGovernor,
+          Web.GovernorToken
+        ],
+        "Locks, times, and the console": [
+          Web.Navigator,
+          Web.LockManager,
+          Web.Lock,
+          Web.Console,
+          Web.Performance,
+          Web.Performance.Mark,
+          Web.Performance.Measure,
+          Web.PerformanceObserver,
+          Web.PerformanceObserverEntryList,
+          Web.PerformanceResourceTiming,
+          Web.PerformanceServerTiming
+        ],
+        Errors: [
+          Web.DOMException,
+          Web.QuotaExceededError,
+          Web.WebSocketError,
+          Web.TypeError,
+          Web.RangeError,
+          Web.SyntaxError,
+          Web.AggregateError,
+          Web.SuppressedError
+        ]
+      ]
     ]
   end
 

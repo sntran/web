@@ -1,5 +1,6 @@
-# 🌐 Web: WHATWG & TC39 Extensions for the BEAM
-> A protocol-agnostic, zero-buffer suite of Web Standard APIs for Elixir.
+# 🌐 Web: the APIs of the Web Platform for the BEAM
+> The APIs of the WHATWG, W3C, WinterTC, and TC39 Standards for Elixir, with
+> a process for each object whose state changes.
 
 [![Build Status](https://github.com/sntran/web/workflows/CI/badge.svg)](https://github.com/sntran/web/actions)
 [![Coverage Status](https://coveralls.io/repos/sntran/web/badge.svg?branch=main)](https://coveralls.io/r/sntran/web?branch=main)
@@ -8,27 +9,61 @@
 
 ---
 
-## 🚀 Beyond Fetch: A Standardized Runtime
-`Web` provides a predictable, spec-pure interface for high-concurrency systems. While most Elixir libraries buffer data into memory by default, `Web` is built for **Zero-Buffer Streaming**. By implementing WHATWG and TC39 standards as **Native Process-backed** entities (`:gen_statem`), `Web` ensures your applications remain responsive even when handling gigabytes of data.
+## 🚀 What the library is
+`Web` gives Elixir the APIs that browsers, Deno, Node.js, and Cloudflare
+Workers share: `fetch`, streams, URLs, events and abort signals, messages,
+sockets, WebSockets, the Web Cryptography API, and more. The names and the
+behavior come from the Standards, in Elixir forms: `Web.fetch/2`,
+`Web.ReadableStream.pipe_through/3`, `Web.AbortController.abort/2`. Code and
+knowledge from the Web Platform thus apply to Elixir with few changes.
 
-### Why Standards on the BEAM?
-* **Predictability**: the tests run web-platform-tests, the shared tests of
-  the browsers, against the library: see [Testing & Compliance](#-testing--compliance).
-* **Flow Control**: TC39-aligned concurrency management via `Web.Governor`.
-* **Context Propagation**: Ambient `AsyncContext` for metadata that survives process boundaries.
-* **Structured Data**: `structured_clone/2` of the HTML Standard, with transferable `ArrayBuffer`s, message ports, and streams.
-* **Binary Data**: `ArrayBuffer` with the resizable buffers of ECMAScript 2024, and `Uint8Array` with the base64 and hex of ECMAScript 2026.
-* **Cryptography**: the Web Cryptography API (`crypto`, `crypto.subtle`, and `CryptoKey`) on `:crypto` and `:public_key` of Erlang/OTP: RSA, ECDSA, ECDH, Ed25519, X25519, AES, HMAC, HKDF, PBKDF2, and SHA, and Ed448, X448, ChaCha20-Poly1305, and SHA-3 of the Modern Algorithms.
-* **Messaging**: `MessageChannel` and `MessagePort` of the HTML Standard, with the port message queue and transferable ports.
-* **Cluster Coordination**: `BroadcastChannel` to the channels of all the connected BEAM nodes.
-* **Server-Sent Events**: `EventSource` of the HTML Standard, with one process for each event source.
-* **WebSockets**: `WebSocket` of the WHATWG WebSockets Standard, and `WebSocketStream` with backpressure, with `permessage-deflate`.
-* **Timers and Error Reports**: `set_timeout/3` and `set_interval/3` of the HTML Standard as thin wrappers of the timers of Erlang, and `report_error/1`, `ErrorEvent`, and `PromiseRejectionEvent`: an exception that no code caught, and a rejected promise that no code handled, go to `Logger`.
-* **Coordination**: the Web Locks API (`navigator.locks`) for all the processes of the node, and `navigator.userAgent`.
-* **Developer Tools**: `Console` for `Logger`, `Performance` for times, marks, and measures, and `PerformanceObserver` to get the entries when a process makes them.
-* **Capability Sockets**: WINTERCG-style `Socket` handles with readable/writable streams and `STARTTLS` upgrades.
-* **Resource Disposal**: `Symbol.dispose` and a `using` macro with the rules of ECMAScript.
-* **Zero-Buffer Performance**: Native streaming with backpressure-aware engines.
+The library is made for the BEAM:
+
+* **Processes**: a stream, an abort signal, a message port, a socket, and a
+  WebSocket are processes. Each process of the application can use them at
+  the same time.
+* **Streams with backpressure**: the body of a request or of a response is a
+  stream. The library keeps a full body in memory only when the code asks
+  for it, for example with `Web.Response.text/1`.
+* **An own HTTP client**: HTTP/1.1 and HTTP/2 on `gen_tcp` and `ssl`, with a
+  pool of connections. The only dependencies at run time are `castore` and
+  `idna`.
+* **Tests from the browsers**: the tests run the JavaScript files of
+  web-platform-tests in QuickJS against the library: 52723 of 57851 tests
+  pass. See [Testing & Compliance](#-testing--compliance).
+* **Specifications of the concurrency**: TLA+ specifications model the
+  concurrent parts, and property tests compare the code with them.
+
+### The APIs
+* **Fetch**: `fetch`, `Request`, `Response`, `Headers`, and the bodies as
+  streams. The library also takes `tcp:` URLs and rclone remotes.
+* **Streams**: `ReadableStream` (also of bytes, with BYOB readers),
+  `WritableStream`, `TransformStream`, `TextEncoderStream`,
+  `TextDecoderStream`, `CompressionStream`, and `DecompressionStream`.
+* **URLs and data**: `URL`, `URLSearchParams`, `URLPattern`,
+  `TextEncoder`, `TextDecoder`, `Blob`, `File`, `FormData`, and
+  `structured_clone/2` with transferable `ArrayBuffer`s, ports, and streams.
+* **Binary data**: `ArrayBuffer` with the resizable buffers of ECMAScript
+  2024, and `Uint8Array` with the base64 and hex of ECMAScript 2026.
+* **Events and abort signals**: `EventTarget`, `Event`, `CustomEvent`,
+  `AbortController`, and `AbortSignal` (with `timeout/1` and `any/1`).
+* **Messages**: `MessageChannel` and `MessagePort` of the HTML Standard, and
+  `BroadcastChannel` to the channels of all the connected nodes.
+* **Network**: `WebSocket` and `WebSocketStream` with `permessage-deflate`,
+  `EventSource` for server-sent events, and `connect/2` of the Sockets API
+  of WinterTC, for TCP and TLS sockets (`start_tls/1` upgrades a socket).
+* **Cryptography**: the Web Cryptography API (`crypto`, `crypto.subtle`,
+  and `CryptoKey`) on `:crypto` and `:public_key` of Erlang/OTP, with some
+  of the Modern Algorithms (Ed448, X448, ChaCha20-Poly1305, SHA-3, ML-KEM,
+  and ML-DSA).
+* **Concurrency of TC39**: `Promise`, `AsyncContext`, the iterator helpers
+  and the async iterator helpers, `Symbol.dispose` with a `using` macro,
+  and `Governor` of the proposal "concurrency control".
+* **Timers, errors, and locks**: `set_timeout/3`, `set_interval/3`,
+  `report_error/1`, the Web Locks API (`navigator.locks`), and
+  `navigator.userAgent`.
+* **Times**: `Console` for `Logger`, `Performance` with marks and measures,
+  `PerformanceObserver`, and the Resource Timing of each fetch.
 
 ---
 

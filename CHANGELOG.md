@@ -2264,6 +2264,22 @@ All notable changes to this project are documented in this file.
   `verify: :verify_none` in that setting.
 
 ### Fixed
+- With the event loop of a host, the promise of `Web.fetch/2` settles in a
+  task of that event loop, as the steps "processResponse" of the Fetch
+  Standard specify. An abort after the call of `fetch` and before that task
+  rejects the promise with the abort reason, and a connection that the body
+  still uses closes. The stop of the owner or of the event loop while the
+  task waits stops the request. The response of the fetch of a
+  `Web.EventSource` also comes in a task, before the task that fires
+  `open`. The QuickJS runner of WPT is such a host: the test "Aborting
+  rejects with abort reason when aborted after fetch() called" now passes
+  in each run. A process with no event loop gets the promise as before.
+- After an abort, a body function (`text/1`, `json/1`, `array_buffer/1`,
+  `blob/1`, `bytes/1`, and `form_data/1`) of a response whose body the
+  process of the request still holds gives a promise that is already
+  rejected with the abort reason, as for a complete body: the Streams
+  Standard rejects a read of an errored stream at once. Before, the promise
+  was pending and rejected later.
 - `Web.WritableStream`: a second `abort()` of the stream or of its writer
   while an abort is pending gives the same promise, as WritableStreamAbort
   specifies. Before, each call gave a new promise. The caller makes its

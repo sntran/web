@@ -1476,10 +1476,11 @@ suite of WebSockets uses the WebSocket ports of the server. The server
 holds the opening handshake of a new `WebSocket` or `WebSocketStream` until
 the JavaScript task that made it ends. The runner is also the event loop of
 the global object of the run: a `WebSocket` or an `EventSource` gives each
-of its events to the runner as a task, and the runner gives it to
-JavaScript after the script and its microtasks, as a browser does. Thus a
-listener that the script adds after the constructor gets the events of a
-fetch that fails at once. A file with `META: variant` lines
+of its events to the runner as a task, and `fetch` gives its response or
+its network error as a task. The runner gives each task to JavaScript
+after the script and its microtasks, as a browser does. Thus a listener
+that the script adds after the constructor gets the events of a fetch that
+fails at once, and an abort after the call of `fetch` rejects its promise. A file with `META: variant` lines
 runs one time for each variant that the server can run, with the variant as
 the query of the page: `?default` on the port `ws`, and `?wss` on the port
 `wss`, with the authority of the test certificate in the setting
@@ -1522,7 +1523,7 @@ of the event loop of the run.
 | `URLPattern` | 373 | 373 | 0 | 0 | 0 | 0 |
 | The streams, the readers, the writers, and the strategies | 1226 | 1188 | 20 | 1 | 0 | 17 |
 | `CompressionStream` and `DecompressionStream` | 318 | 309 | 1 | 0 | 0 | 8 |
-| `Request`, `Response`, the body, and `data:` URLs | 930 | 837 | 7 | 6 | 3 | 77 |
+| `Request`, `Response`, the body, and `data:` URLs | 930 | 838 | 6 | 6 | 3 | 77 |
 | `Blob`, `File`, and `FormData` | 647 | 506 | 0 | 3 | 0 | 138 |
 | `AbortController`, `AbortSignal`, `Event`, and `EventTarget` | 76 | 76 | 0 | 0 | 0 | 0 |
 | `performance`, its marks and measures, and `PerformanceObserver` | 218 | 208 | 10 | 0 | 0 | 0 |
@@ -1538,7 +1539,7 @@ of the event loop of the run.
 | `navigator.locks`: `LockManager` and `Lock` | 134 | 112 | 7 | 0 | 0 | 15 |
 | `crypto`, `Crypto`, `SubtleCrypto`, and `CryptoKey` | 35487 | 31141 | 14 | 4329 | 0 | 3 |
 
-52719 of 57851 tests pass. The tests that are not in the scope of the library
+52720 of 57851 tests pass. The tests that are not in the scope of the library
 use `XMLHttpRequest` or `FileReader`, the guard of the forbidden headers of a
 browser, an HTTP cache, the `FileList` of HTML, the shared memory of
 JavaScript, the conversion of JavaScript of a value to a string, the origin
@@ -1568,8 +1569,7 @@ library can do a step before the call returns, where JavaScript does it in a
 later microtask (4 stream tests), or in a later task (2 tests of a
 transferred stream), and the task of a `PerformanceObserver`
 runs before the call that made the entry returns, where a browser runs it
-after the script (4 tests). A call of `fetch` returns when the server gave
-the response: an abort after the call comes too late (1 test). The layer
+after the script (4 tests). The layer
 calls an event listener or an event handler with the current target as
 `this`, and each other callback with no `this` value, and makes a new array at each read of
 a `FrozenArray`. The detail `nil` of an

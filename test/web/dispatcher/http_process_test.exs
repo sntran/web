@@ -384,6 +384,18 @@ defmodule Web.Dispatcher.HTTPProcessTest do
       assert Process.alive?(request)
       assert Web.await(Web.Response.text(resp)) == "datamore"
     end
+
+    # The abort errors the body. Thus a body function gives a promise that
+    # is rejected when the function returns, as the read of an errored
+    # stream rejects at once in the Streams Standard.
+    test "gives a rejected promise to a body function after an abort" do
+      controller = Web.AbortController.new()
+      {resp, _request} = stalled_response(signal: controller.signal)
+      Web.AbortController.abort(controller, :stop)
+
+      assert Web.Response.json(resp) == Web.Promise.reject(:stop)
+      assert Web.Response.body_used?(resp)
+    end
   end
 
   # The socket of the process of a request. The process owns the socket

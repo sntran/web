@@ -707,7 +707,12 @@ defmodule Web.Internal.LazyStream do
     with :ok <- check_signal(lazy), do: {:error, error}
   end
 
-  defp take_source(%{source: {:held, _holder}}), do: :held
+  # An abort errors the body that a process holds: the function rejects
+  # before it returns, as a read of an errored stream does in the Streams
+  # Standard. The holder got the abort, thus it gives no bytes.
+  defp take_source(%{source: {:held, _holder}} = lazy) do
+    with :ok <- check_signal(lazy), do: :held
+  end
 
   @doc """
   Gives all the bytes of a source `{:held, pid}` after `take/1` gave

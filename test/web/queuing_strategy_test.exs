@@ -45,6 +45,31 @@ defmodule Web.QueuingStrategyTest do
     {stream, writer, resolve}
   end
 
+  # The calling process gets a message for each message that the stream
+  # gets.
+  defp trace_receive(stream), do: 1 = :erlang.trace(stream.controller_pid, true, [:receive])
+
+  # Waits until the stream gets `count` reads of an algorithm of the
+  # library, for example of a tee.
+  defp assert_receive_read(stream, count \\ 1) do
+    pid = stream.controller_pid
+
+    for _read <- 1..count,
+        do: assert_receive({:trace, ^pid, :receive, {:"$gen_call", _from, {:read, _reader}}})
+
+    :erlang.trace(pid, false, [:receive])
+  end
+
+  # The chunks of a stream. A stream that does not end fails the test.
+  defp to_list(stream) do
+    task = Task.async(fn -> Enum.to_list(stream) end)
+
+    case Task.yield(task, 5_000) || Task.shutdown(task) do
+      {:ok, chunks} -> chunks
+      nil -> flunk("The stream did not end.")
+    end
+  end
+
   # Sends `message` to the test, and gives `size`.
   defp recorded(test, message, size) do
     send(test, message)
@@ -285,6 +310,182 @@ defmodule Web.QueuingStrategyTest do
       Controller.enqueue(controller, "b")
       assert await(read) == %{value: "b", done: false}
       assert await(Reader.read(Process.get(:reader))) == %{value: "a", done: false}
+    end
+
+    # The test of WPT `reentrant-strategies.any.js`, "tee() inside size()
+    # should work". The tee reads in its own process: the size function
+    # waits until the stream has the read of the tee.
+    test "can tee the stream: each branch gets the chunk" do
+      size = fn _chunk ->
+        stream = Process.get(:stream)
+        Process.put(:branches, ReadableStream.tee(stream))
+        assert_receive_read(stream)
+        1
+      end
+
+      {stream, controller} = readable(size: size)
+      Process.put(:stream, stream)
+      trace_receive(stream)
+      assert :ok = Controller.enqueue(controller, "a")
+      assert ReadableStream.locked?(stream)
+      Controller.close(controller)
+
+      for branch <- Process.get(:branches), do: assert(to_list(branch) == ["a"])
+    end
+
+    # The read of the tee waits for the end of the size function, also when
+    # the process of the function stops before that end.
+    test "can tee the stream and stop: the tee then reads the next chunk" do
+      test = self()
+
+      size = fn
+        "a" ->
+          send(test, :sizing)
+          receive do: (:never -> 1)
+
+        _chunk ->
+          1
+      end
+
+      {stream, controller} = readable(size: size)
+      sizer = spawn(fn -> Controller.enqueue(controller, "a") end)
+      assert_receive :sizing
+
+      trace_receive(stream)
+      branches = ReadableStream.tee(stream)
+      assert_receive_read(stream)
+      Process.exit(sizer, :kill)
+
+      Controller.enqueue(controller, "b")
+      Controller.close(controller)
+      for branch <- branches, do: assert(to_list(branch) == ["b"])
+    end
+
+    # The enqueue in the size function is complete before the tee. The
+    # second read of the tee waits for the end of the first size function.
+    test "can enqueue and then tee the stream: the tee gets each chunk" do
+      size = fn
+        "a" ->
+          stream = Process.get(:stream)
+          assert :ok = Controller.enqueue(Process.get(:controller), "c")
+          [left, _right] = branches = ReadableStream.tee(stream)
+          Process.put(:branches, branches)
+          reader = ReadableStream.get_reader(left)
+          assert await(Reader.read(reader)) == %{value: "c", done: false}
+          Reader.release_lock(reader)
+          assert_receive_read(stream, 2)
+          1
+
+        _chunk ->
+          1
+      end
+
+      {stream, controller} = readable(size: size)
+      Process.put(:stream, stream)
+      trace_receive(stream)
+      assert :ok = Controller.enqueue(controller, "a")
+      Controller.close(controller)
+
+      [left, right] = Process.get(:branches)
+      assert to_list(left) == ["a"]
+      assert to_list(right) == ["c", "a"]
+    end
+
+    test "keeps the read of the tee until the size function of each process is complete" do
+      test = self()
+
+      size = fn
+        chunk when chunk in ["a", "b"] ->
+          send(test, {:sizing, chunk})
+          receive do: (:return -> 1)
+
+        _chunk ->
+          1
+      end
+
+      {stream, controller} = readable(size: size)
+      enqueue = &spawn(fn -> send(test, {:enqueued, &1, Controller.enqueue(controller, &1)}) end)
+      first = enqueue.("a")
+      assert_receive {:sizing, "a"}
+      trace_receive(stream)
+      branches = ReadableStream.tee(stream)
+      assert_receive_read(stream)
+
+      second = enqueue.("b")
+      assert_receive {:sizing, "b"}
+      send(first, :return)
+      assert_receive {:enqueued, "a", :ok}
+
+      # The second process stops in its size function: then the read of the
+      # tee takes the chunk.
+      Process.exit(second, :kill)
+      Controller.close(controller)
+      for branch <- branches, do: assert(to_list(branch) == ["a"])
+    end
+
+    # A reader of this library, for example a pipe at its end, can release
+    # its lock while the stream keeps its read. The stream also keeps the
+    # read of the next reader. Then the read of the old reader gets an
+    # error, and the next reader gets the chunk.
+    test "keeps the read of the next reader after a reader released its lock" do
+      test = self()
+
+      size = fn
+        "a" ->
+          send(test, :sizing)
+          receive do: (:return -> 1)
+
+        _chunk ->
+          1
+      end
+
+      {stream, controller} = readable(size: size)
+      pid = stream.controller_pid
+      sizer = spawn(fn -> send(test, {:enqueued, Controller.enqueue(controller, "a")}) end)
+      assert_receive :sizing
+
+      old =
+        Task.async(fn ->
+          reader = ReadableStream.get_reader(stream)
+          request = :gen_statem.send_request(pid, {:read, self()})
+          Reader.release_lock(reader)
+          send(test, :released)
+          :gen_statem.receive_response(request, 5_000)
+        end)
+
+      assert_receive :released
+      _reader = ReadableStream.get_reader(stream)
+      request = :gen_statem.send_request(pid, {:read, self()})
+      send(sizer, :return)
+      assert_receive {:enqueued, :ok}
+
+      assert Task.await(old) == {:reply, {:error, :not_locked_by_reader}}
+      assert :gen_statem.receive_response(request, 5_000) == {:reply, {:ok, "a"}}
+    end
+
+    # A read of the tee that finds a chunk takes it at once: the size
+    # function can wait for the chunk of a branch.
+    test "can tee the stream and read a chunk of the queue" do
+      size = fn
+        "a" ->
+          [left, _right] = ReadableStream.tee(Process.get(:stream))
+          assert Enum.take(left, 1) == ["x"]
+          1
+
+        _chunk ->
+          1
+      end
+
+      {stream, controller} = readable(size: size, high_water_mark: 5)
+      Controller.enqueue(controller, "x")
+
+      task =
+        Task.async(fn ->
+          Process.put(:stream, stream)
+          Controller.enqueue(controller, "a")
+        end)
+
+      assert Task.yield(task, 5_000) == {:ok, :ok}
     end
 
     test "that the stream does not answer: the error of the size is still raised" do

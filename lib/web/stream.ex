@@ -152,6 +152,11 @@ defmodule Web.Stream do
     # for each other stream.
     transform: nil,
     read_requests: :queue.new(),
+    # The processes that run the size function of an enqueue now, with the
+    # number of their size functions, and the reads that wait for the end of
+    # these functions: see "The size function of an enqueue".
+    sizing: %{},
+    held_reads: nil,
     disturbed: false,
     # The stream was cancelled: see `complete_linger/1`.
     canceled: false,
@@ -1215,7 +1220,7 @@ defmodule Web.Stream do
   # no effect on the stream, also when the same process has a new reader.
   defp handle_common({:call, from}, {:as_reader, lock, message}, state, data) do
     if lock == data.reader_ref and not is_nil(lock) do
-      handle_common({:call, from}, message, state, data)
+      reader_request(from, message, state, data)
     else
       {:keep_state_and_data, [{:reply, from, released_reader_reply(message)}]}
     end
@@ -1307,6 +1312,15 @@ defmodule Web.Stream do
       request,
       {:error, :already_locked}
     )
+  end
+
+  # A read of an algorithm of this library, for example a tee or a pipe,
+  # while a size function runs: see "The size function of an enqueue".
+  defp handle_common({:call, from}, {:read, pid} = read, state, %{sizing: sizing} = data)
+       when map_size(sizing) > 0 and data.type in [:producer, :producer_consumer] do
+    if state == :readable and pid == data.reader_pid and :queue.is_empty(data.queue),
+      do: {:keep_state, hold_read(data, from, read)},
+      else: handle_read_request(from, pid, state, data)
   end
 
   # Read a chunk
@@ -1578,7 +1592,9 @@ defmodule Web.Stream do
   # The second step of an enqueue with the size function of the user: the
   # process that enqueues called the function. See `controller_enqueue/4`.
   defp handle_common({:call, from}, {:enqueue_sized, chunk, result}, state, data) do
-    enqueue_sized(from, chunk, result, state, data)
+    {pid, _tag} = from
+    {data, held} = end_sizing(data, pid)
+    from |> enqueue_sized(chunk, result, state, data) |> then_handle(held, state, data)
   end
 
   defp handle_common({:call, from}, :close, state, data) do
@@ -2033,6 +2049,18 @@ defmodule Web.Stream do
     end
   end
 
+  # A process stopped in its size function: its size functions are complete.
+  defp handle_common(
+         :info,
+         {:DOWN, ref, :process, pid, _reason},
+         state,
+         %{held_reads: {monitors, reads}} = data
+       )
+       when is_map_key(monitors, ref) do
+    {data, held} = end_sizing(%{data | held_reads: {Map.delete(monitors, ref), reads}}, pid, :all)
+    then_handle({:keep_state, data}, held, state, data)
+  end
+
   defp handle_common(:info, {:DOWN, ref, :process, _pid, reason}, state, data) do
     cond do
       is_map_key(data.keepers, ref) ->
@@ -2125,7 +2153,8 @@ defmodule Web.Stream do
   # chunk with no call of the size function.
   defp controller_enqueue(from, chunk, _state, %{stream_type: :default} = data) do
     if is_function(data.readable_size) and :queue.is_empty(data.read_requests) do
-      {:keep_state_and_data, [{:reply, from, {:size, data.readable_size}}]}
+      {pid, _tag} = from
+      {:keep_state, start_sizing(data, pid), [{:reply, from, {:size, data.readable_size}}]}
     else
       case enqueue_default(chunk, data) do
         {:ok, data} ->
@@ -2182,6 +2211,93 @@ defmodule Web.Stream do
   # the stream in the errored state before it fails.
   defp size_error_reply(from, reason, stored) do
     {:reply, from, {:error, {:size, reason, stored}}}
+  end
+
+  # ---------------------------------------------------------------------------
+  # The size function of an enqueue
+  #
+  # ReadableStreamDefaultControllerEnqueue calls the size function of the
+  # user in step 3, and then puts the chunk in the queue. In JavaScript, no
+  # step runs between the two, except the steps that the size function does
+  # itself. A read that the size function does waits for a later chunk:
+  # the chunk of the enqueue goes to the queue after it.
+  #
+  # The size function runs in the process that enqueues (see
+  # `controller_enqueue/4`), and the stream answers other processes at the
+  # same time. Thus a read of an algorithm of this library can come between
+  # the two steps. Such a read (`{:read, pid}` with no lock reference) is a
+  # step that the Standard does in a later reaction. For example, a branch
+  # of ReadableStreamDefaultTee pulls after its start, and a pipe reads
+  # after the promise `ready` of its writer. Thus the stream keeps such a
+  # read that would wait, until each size function that runs is complete.
+  # Then the read takes the chunk. A read that finds a chunk takes it at
+  # once: the result is the same, and the size function can wait for it.
+  #
+  # A read of a reader (`{:as_reader, lock, read}`) is a call of the user,
+  # which the size function can do: it gets the steps of the Standard.
+  #
+  # The field `sizing` counts the size functions that run, for each process.
+  # While the stream keeps a read, it monitors these processes: a process
+  # that stops ends its size functions. The field `held_reads` is `nil` or
+  # `{monitors, reads}`.
+  # ---------------------------------------------------------------------------
+
+  defp reader_request(from, {:read, pid}, state, data)
+       when data.type in [:producer, :producer_consumer],
+       do: handle_read_request(from, pid, state, data)
+
+  defp reader_request(from, message, state, data),
+    do: handle_common({:call, from}, message, state, data)
+
+  # A process that runs a size function while the stream keeps a read has
+  # a monitor.
+  defp start_sizing(data, pid) do
+    data =
+      case data.held_reads do
+        {monitors, reads} when not is_map_key(data.sizing, pid) ->
+          %{data | held_reads: {Map.put(monitors, Process.monitor(pid), pid), reads}}
+
+        _other ->
+          data
+      end
+
+    %{data | sizing: Map.update(data.sizing, pid, 1, &(&1 + 1))}
+  end
+
+  defp hold_read(%{held_reads: nil} = data, from, read) do
+    monitors = Map.new(Map.keys(data.sizing), &{Process.monitor(&1), &1})
+    %{data | held_reads: {monitors, [{from, read}]}}
+  end
+
+  defp hold_read(%{held_reads: {monitors, reads}} = data, from, read),
+    do: %{data | held_reads: {monitors, [{from, read} | reads]}}
+
+  # One size function of `pid` is complete, or each of them (`:all`). After
+  # the last one, the stream handles the reads that it kept: returns them
+  # as events.
+  defp end_sizing(data, pid, count \\ 1) do
+    sizing =
+      case Map.get(data.sizing, pid) do
+        n when is_integer(n) and count != :all and n > count -> Map.put(data.sizing, pid, n - 1)
+        _done -> Map.delete(data.sizing, pid)
+      end
+
+    case data.held_reads do
+      {monitors, reads} when map_size(sizing) == 0 ->
+        Enum.each(Map.keys(monitors), &Process.demonitor(&1, [:flush]))
+        events = for {from, read} <- Enum.reverse(reads), do: {:next_event, {:call, from}, read}
+        {%{data | sizing: sizing, held_reads: nil}, events}
+
+      _other ->
+        {%{data | sizing: sizing}, []}
+    end
+  end
+
+  # The result of a handler, with the data of the stream after
+  # `end_sizing/3`, and then the reads that the stream kept.
+  defp then_handle(result, events, state, data) do
+    {next_state, new_data, actions} = transition(result, state, data)
+    {:next_state, next_state, new_data, actions ++ events}
   end
 
   # The readable side is in the state "readable" of the Streams Standard. A

@@ -694,13 +694,6 @@ defmodule Web.Test.QuickJS.WPT do
       {:test, "streams/readable-streams/tee.any.js",
        "ReadableStream teeing: errors in the source should propagate to both branches",
        @microtask},
-      # The size function of the stream calls `tee()`, and the source then
-      # enqueues a chunk and closes. The same steps in Elixir, with no
-      # JavaScript, give the same result: the branches get no chunk and do
-      # not close.
-      {:test, "streams/readable-streams/reentrant-strategies.any.js",
-       "tee() inside size() should work",
-       "library: the branches of a tee() in a size function get no chunk"},
       # The bridge sends the settled promises in the sequence in which
       # JavaScript made them, not in the sequence in which they settled.
       {:test, "encoding/streams/backpressure.any.js", ~r//, @creation_order},

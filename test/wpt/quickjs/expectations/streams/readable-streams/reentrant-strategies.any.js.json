@@ -1,6 +1,0 @@
-{
-  "harness": "OK",
-  "failures": {
-    "tee() inside size() should work": "library: the branches of a tee() in a size function get no chunk"
-  }
-}

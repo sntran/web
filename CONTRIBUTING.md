@@ -218,7 +218,14 @@ MIX_ENV=test mix compile --warnings-as-errors
 mix credo --strict
 mix test --warnings-as-errors
 MIX_ENV=test mix coveralls
+MIX_ENV=dev mix docs --warnings-as-errors
 ```
+
+The CI runs these steps on Elixir 1.19 with Erlang/OTP 28, and on Elixir
+1.20 with Erlang/OTP 29. It also runs the tests on a release of BEAM.com
+with a fixed SHA-256: only that job has an OpenSSL with ML-KEM and ML-DSA.
+To use a different release, change the tag and the SHA-256 in
+`.github/workflows/ci.yml` together.
 
 To get other versions of Erlang/OTP, Elixir, or OpenSSL, use a build of
 [BEAM.com](https://github.com/sntran/BEAM.com) from its builder at

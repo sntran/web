@@ -2208,6 +2208,17 @@ All notable changes to this project are documented in this file.
   pass there, and on Erlang/OTP 29.0.6 and 29.1.3. `Web.connect/2` examines
   the type of its options in the function body: the type checker of Elixir
   1.21 found a clause that no call reaches.
+- The documents: the first page of HexDocs is `README.md`, and the modules
+  are in groups (Fetch, Streams, URLs and data, Events and abort signals,
+  Messages, Network, Cryptography, Promises and iterators, Locks, times,
+  and the console, Errors). `CHANGELOG.md`, `CONTRIBUTING.md`, and
+  `BENCHMARKS.md` are also pages. The package has a new description, and a
+  link to this file. `mix docs` gives no warning.
+- The CI has a job that runs the tests on the release `v0.1.0-rc.8` of
+  BEAM.com (Erlang/OTP 29.1.2, Elixir 1.20.5, OpenSSL 4.0.3), with a fixed
+  SHA-256. Only that job runs the tests of ML-KEM and ML-DSA: the OpenSSL
+  of the runner does not give them. The newest job of the matrix also
+  builds the documents with `--warnings-as-errors`.
 
 ### Security
 

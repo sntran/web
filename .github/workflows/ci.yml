@@ -72,3 +72,72 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: mix coveralls.github
+
+      # A link to a module or a function that does not exist gives a
+      # warning, and the warning stops the job.
+      - name: Documents
+        if: matrix.newest
+        env:
+          MIX_ENV: dev
+        run: mix docs --warnings-as-errors
+
+  # BEAM.com has Erlang/OTP and Elixir in one file, with OpenSSL 4. Its
+  # `:crypto` has ML-KEM and ML-DSA: the OpenSSL of the runner does not
+  # give them, thus only this job runs their tests. The job uses a release
+  # of BEAM.com with a fixed SHA-256. To use a different release, change
+  # the tag and the SHA-256 together.
+  beam-com:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      BEAM_COM_TAG: v0.1.0-rc.8
+      BEAM_COM_SHA256: 6f0898976b4c51b0e7d4079bc421072c82e3c8c6d0334eb7becc17a1787dbc72
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # The file is an APE file. `--assimilate` changes it into an ELF file
+      # of the runner: the kernel then starts it with no APE loader, and
+      # each link keeps its name (`mix`, `erl`, and the others).
+      - name: Setup BEAM.com
+        run: |
+          dir="$RUNNER_TEMP/beam.com"
+          mkdir -p "$dir/bin"
+          curl -fsSL --retry 5 -o "$dir/beam.com" \
+            "https://github.com/sntran/BEAM.com/releases/download/$BEAM_COM_TAG/beam.com"
+          echo "$BEAM_COM_SHA256  $dir/beam.com" | sha256sum --check --strict
+          sh "$dir/beam.com" --assimilate
+          chmod +x "$dir/beam.com"
+          for name in elixir erl iex mix epmd; do ln -s ../beam.com "$dir/bin/$name"; done
+          echo "$dir/bin" >> "$GITHUB_PATH"
+
+      - name: Install Hex and rebar3
+        run: |
+          mix local.hex --force
+          mix local.rebar --force
+          elixir --version
+
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: deps
+          key: ${{ runner.os }}-mix-deps-${{ hashFiles('mix.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-mix-deps-
+
+      - name: Restore WPT cache
+        uses: actions/cache@v4
+        with:
+          path: tmp/wpt_cache
+          key: ${{ runner.os }}-wpt-cache-${{ hashFiles('test/support/wpt.ex') }}
+
+      - name: Install dependencies
+        run: mix deps.get
+
+      - name: Compile with warnings as errors
+        run: mix compile --warnings-as-errors
+
+      - name: Test
+        run: mix test --warnings-as-errors

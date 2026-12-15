@@ -119,7 +119,8 @@ StopComplete ==
     /\ UNCHANGED <<phase, queue, live, disturbed>>
 
 \* The owner stopped, and no process took the lock in the linger time. The
-\* stream cancels, and it discards its chunks.
+\* stream cancels, and it discards its chunks. A cancel disturbs the stream,
+\* as ReadableStreamCancel specifies.
 OwnerDownExpire ==
     /\ running /\ ~MayStop
     /\ Owner \notin live
@@ -128,7 +129,8 @@ OwnerDownExpire ==
     /\ phase' = IF Ended THEN phase ELSE "closed"
     /\ queue' = 0
     /\ lock' = "none"
-    /\ UNCHANGED <<live, running, disturbed>>
+    /\ disturbed' = TRUE
+    /\ UNCHANGED <<live, running>>
 
 \* The option :unread_timeout: no process started to read the stream in the
 \* given time. A stream that has work goes to the errored state. A closed

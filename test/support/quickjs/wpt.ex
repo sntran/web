@@ -694,19 +694,6 @@ defmodule Web.Test.QuickJS.WPT do
       {:test, "streams/readable-streams/tee.any.js",
        "ReadableStream teeing: errors in the source should propagate to both branches",
        @microtask},
-      # The size function of the stream calls `tee()`, and the source then
-      # enqueues a chunk and closes. The same steps in Elixir, with no
-      # JavaScript, give the same result: the branches get no chunk and do
-      # not close.
-      {:test, "streams/readable-streams/reentrant-strategies.any.js",
-       "tee() inside size() should work",
-       "library: the branches of a tee() in a size function get no chunk"},
-      # A writable stream with no write in its queue has the high water mark
-      # as its desired size. The Streams Standard keeps the remainder of the
-      # floating-point total of the queue.
-      {:test, "streams/writable-streams/floating-point-total-queue-size.any.js",
-       "Floating point arithmetic must manifest near 0 (total ends up positive, and not clamped)",
-       "library: with no write in the queue, the desired size is the high water mark"},
       # The bridge sends the settled promises in the sequence in which
       # JavaScript made them, not in the sequence in which they settled.
       {:test, "encoding/streams/backpressure.any.js", ~r//, @creation_order},
@@ -789,11 +776,6 @@ defmodule Web.Test.QuickJS.WPT do
        "writer.write() promises should resolve in the standard order", @microtask},
       {:test, "streams/piping/general-addition.any.js",
        "enqueue() must not synchronously call write algorithm", @microtask},
-      # Each `abort()` of a writable stream gives a new promise of the
-      # library. The Streams Standard gives the promise of the pending abort.
-      {:test, "streams/writable-streams/aborting.any.js",
-       ~r/^(WritableStream if sink's abort throws, the promise returned by multiple writer\.abort\(\)s is the same|when calling abort\(\) twice on the same stream, both)/,
-       "library: each abort() of a writable stream gives a new promise"},
       # The promises of a write, an abort, and `closed` settle in the same
       # step of the library. The bridge sends them in the sequence of their
       # creation.

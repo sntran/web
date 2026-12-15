@@ -1772,6 +1772,50 @@ defmodule Web.TLA.ModelCheckTest do
     end
   end
 
+  describe "AbortPromise" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("AbortPromise"))
+    end
+
+    test "a new abort request that keeps no promise is found" do
+      assert_violates(SpecModel.check("AbortPromise", bug("no_attach")), "OnePromise")
+    end
+
+    test "a request of this library that keeps no promise of a later abort is found" do
+      assert_violates(SpecModel.check("AbortPromise", bug("no_late_attach")), "OnePromise")
+    end
+
+    test "an answer in a later step, after the end of the request, is found" do
+      assert_violates(SpecModel.check("AbortPromise", bug("two_steps")), "OnePromise")
+    end
+
+    test "a caller that does not stop the promise that it does not give is found" do
+      assert_violates(SpecModel.check("AbortPromise", bug("keep_unused")), "NoUnused")
+    end
+  end
+
+  describe "EnqueueSize" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("EnqueueSize"))
+    end
+
+    test "a read of a tee that waits while the queue has the chunk is found" do
+      assert_violates(SpecModel.check("EnqueueSize", bug("no_hold")), "TeeTakes")
+    end
+
+    test "a read of the user that gets the chunk of its size function is found" do
+      assert_violates(SpecModel.check("EnqueueSize", bug("hold_user")), "UserGetsNext")
+    end
+
+    test "a read that the stream keeps after the stop of the size function is found" do
+      assert_violates(SpecModel.check("EnqueueSize", bug("no_monitor")), "ReadEnds")
+    end
+
+    test "a read that the stream keeps while the queue has a chunk is found" do
+      assert_violates(SpecModel.check("EnqueueSize", bug("hold_with_chunk")), "ReadEnds")
+    end
+  end
+
   describe "PriorityMessages" do
     test "the design has all its properties" do
       assert_holds(SpecModel.check("PriorityMessages"))

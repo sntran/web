@@ -123,7 +123,8 @@ defmodule Web.Stream do
     readable_size: :count,
     writable_size: :count,
     # The sizes of the writes that are not complete, in their sequence, and
-    # their total.
+    # their total: [[queue]] and [[queueTotalSize]] of the controller of a
+    # writable stream. See `add_write_size/2`.
     write_sizes: :queue.new(),
     write_total: 0,
     # The reader lock and the promise `closed` of each reader that asked for
@@ -151,6 +152,11 @@ defmodule Web.Stream do
     # for each other stream.
     transform: nil,
     read_requests: :queue.new(),
+    # The processes that run the size function of an enqueue now, with the
+    # number of their size functions, and the reads that wait for the end of
+    # these functions: see "The size function of an enqueue".
+    sizing: %{},
+    held_reads: nil,
     disturbed: false,
     # The stream was cancelled: see `complete_linger/1`.
     canceled: false,
@@ -179,7 +185,8 @@ defmodule Web.Stream do
     # controller: see "The abort of a writable stream by a public function".
     abort_window: nil,
     # The [[pendingAbortRequest]] of a writable stream that is erroring:
-    # `{callers, reason, was_already_erroring}`. See `writable_abort/4`.
+    # `{callers, reason, was_already_erroring, promise}`. The promise is
+    # `nil` until a public abort gives it. See `writable_abort/4`.
     abort_request: nil,
     # The abort signal of the controller of a writable stream: `nil`, an
     # `AbortController` after the first request for the signal, or
@@ -284,6 +291,14 @@ defmodule Web.Stream do
   # Standard specifies this for operations that are not awaited: a `write`
   # before a `close` is written before the close.
   def promise_call(pid, message, gone, mapper) when is_pid(pid) and is_function(mapper, 1) do
+    {promise, from} = call_promise(pid, gone, mapper)
+    deliver(pid, {:"$gen_call", from, message}, message)
+    promise
+  end
+
+  # The promise of `promise_call/4`, and the `from` of its call: the
+  # process of the promise gets the reply.
+  defp call_promise(pid, gone, mapper) do
     caller = self()
     # The tag tells the sender of the call: see "Priority messages".
     tag = {@sent, caller, make_ref()}
@@ -310,10 +325,8 @@ defmodule Web.Stream do
     # The process of the promise is ready for the reply. The stream sends the
     # reply to that process.
     receive do
-      {^tag, replier} -> deliver(pid, {:"$gen_call", {replier, tag}, message}, message)
+      {^tag, replier} -> {promise, {replier, tag}}
     end
-
-    promise
   end
 
   @doc false
@@ -708,10 +721,10 @@ defmodule Web.Stream do
   #   1. The caller asks the stream for its state, with a priority message.
   #      A closed or errored stream needs no abort.
   #   2. The caller signals abort. The listeners run in its process.
-  #   3. The caller sends the abort. The stream does the steps after step 2.
-  #      The abort is a priority message, and the requests that the
-  #      listeners sent are usual messages of the same process: the stream
-  #      handles them first. See "Priority messages".
+  #   3. The caller sends the abort, with a new promise. The stream does the
+  #      steps after step 2. The abort is a priority message, and the
+  #      requests that the listeners sent are usual messages of the same
+  #      process: the stream handles them first. See "Priority messages".
   #
   # From step 1 to step 3, the stream keeps the results of its callbacks,
   # and handles them after the abort. In JavaScript, a write that stops
@@ -723,8 +736,19 @@ defmodule Web.Stream do
   #
   # A stream with no signal needs only step 3, because no process can have
   # a listener. The stream keeps its signal in its process dictionary, and
-  # the caller reads it there with no message. Thus an abort of a stream
-  # with no signal does not wait for the stream.
+  # the caller reads it there with no message.
+  #
+  # WritableStreamAbort gives the promise of [[pendingAbortRequest]] to each
+  # later abort, also to an abort of a listener in step 2. The abort of step
+  # 3 has the promise of the caller. The stream keeps that promise with a
+  # new abort request, and gives the promise of the request to the caller
+  # in a message. The caller waits for that message: then it gives that
+  # promise, and stops its own promise if the two are not the same. The
+  # stream does the abort and gives its answer in one step. Thus the
+  # request cannot finish between the two, and an abort that comes later
+  # gets the promise of the request. An abort request of this library has
+  # no promise: the next public abort gives its promise to the request. See
+  # `tla/AbortPromise.tla`.
   #
   # An abort that this library starts, for example the abort of a pipe,
   # does all the steps in the stream process. A new process runs the
@@ -741,13 +765,13 @@ defmodule Web.Stream do
   def __abort__(pid, {first_steps, abort}, reason, gone, mapper) when is_pid(pid) do
     case abort_signal_of(pid) do
       nil ->
-        promise_call(pid, abort, gone, mapper)
+        abort_rest(pid, nil, abort, gone, mapper)
 
       signal ->
         case first_abort_steps(pid, first_steps, gone) do
           {:continue, window} ->
             :ok = AbortSignal.__signal_abort__(signal, reason)
-            promise_call(pid, {:abort_rest, window, abort}, gone, mapper)
+            abort_rest(pid, window, abort, gone, mapper)
 
           reply ->
             settled_promise(mapper.(reply))
@@ -770,6 +794,25 @@ defmodule Web.Stream do
   catch
     # The stream stopped after the caller read its signal.
     :exit, {_reason, {__MODULE__, :control_call, _args}} -> gone
+  end
+
+  # Step 3. The stream answers with the promise of the abort. A stream that
+  # stops gives no answer: the promise of the caller gets `gone`.
+  defp abort_rest(pid, window, abort, gone, mapper) do
+    {promise, {_replier, tag} = from} = call_promise(pid, gone, mapper)
+    monitor = Process.monitor(pid)
+    message = {:abort_rest, {window, promise}, abort}
+    deliver(pid, {:"$gen_call", from, message}, message)
+
+    receive do
+      {^tag, :abort_promise, given} ->
+        Process.demonitor(monitor, [:flush])
+        if given != promise, do: Process.exit(promise.pid, :kill)
+        given
+
+      {:DOWN, ^monitor, :process, _pid, _reason} ->
+        promise
+    end
   end
 
   defp settled_promise({:ok, value}), do: Web.Promise.resolve(value)
@@ -1214,7 +1257,7 @@ defmodule Web.Stream do
   # no effect on the stream, also when the same process has a new reader.
   defp handle_common({:call, from}, {:as_reader, lock, message}, state, data) do
     if lock == data.reader_ref and not is_nil(lock) do
-      handle_common({:call, from}, message, state, data)
+      reader_request(from, message, state, data)
     else
       {:keep_state_and_data, [{:reply, from, released_reader_reply(message)}]}
     end
@@ -1306,6 +1349,15 @@ defmodule Web.Stream do
       request,
       {:error, :already_locked}
     )
+  end
+
+  # A read of an algorithm of this library, for example a tee or a pipe,
+  # while a size function runs: see "The size function of an enqueue".
+  defp handle_common({:call, from}, {:read, pid} = read, state, %{sizing: sizing} = data)
+       when map_size(sizing) > 0 and data.type in [:producer, :producer_consumer] do
+    if state == :readable and pid == data.reader_pid and :queue.is_empty(data.queue),
+      do: {:keep_state, hold_read(data, from, read)},
+      else: handle_read_request(from, pid, state, data)
   end
 
   # Read a chunk
@@ -1413,10 +1465,22 @@ defmodule Web.Stream do
     end
   end
 
-  # Step 3: the abort, and then the results that the stream kept.
-  defp handle_common({:call, from}, {:abort_rest, window, request}, _state, _data) do
+  # Step 3: the abort, the promise of the abort for the caller, and then the
+  # results that the stream kept.
+  defp handle_common({:call, from}, {:abort_rest, {window, promise}, request}, _state, _data) do
     {:keep_state_and_data,
-     [{:next_event, {:call, from}, request}, {:next_event, :internal, {:close_window, window}}]}
+     [
+       {:next_event, {:call, from}, request},
+       {:next_event, :internal, {:abort_promise, from, promise}},
+       {:next_event, :internal, {:close_window, window}}
+     ]}
+  end
+
+  defp handle_common(:internal, {:abort_promise, from, promise}, _state, data) do
+    {_replier, {@sent, caller, _ref} = tag} = from
+    {data, given} = abort_request_promise(data, from, promise)
+    send(caller, {tag, :abort_promise, given})
+    {:keep_state, data}
   end
 
   defp handle_common(:internal, {:close_window, id}, _state, %{abort_window: %{id: id}} = data) do
@@ -1577,7 +1641,9 @@ defmodule Web.Stream do
   # The second step of an enqueue with the size function of the user: the
   # process that enqueues called the function. See `controller_enqueue/4`.
   defp handle_common({:call, from}, {:enqueue_sized, chunk, result}, state, data) do
-    enqueue_sized(from, chunk, result, state, data)
+    {pid, _tag} = from
+    {data, held} = end_sizing(data, pid)
+    from |> enqueue_sized(chunk, result, state, data) |> then_handle(held, state, data)
   end
 
   defp handle_common({:call, from}, :close, state, data) do
@@ -2032,6 +2098,18 @@ defmodule Web.Stream do
     end
   end
 
+  # A process stopped in its size function: its size functions are complete.
+  defp handle_common(
+         :info,
+         {:DOWN, ref, :process, pid, _reason},
+         state,
+         %{held_reads: {monitors, reads}} = data
+       )
+       when is_map_key(monitors, ref) do
+    {data, held} = end_sizing(%{data | held_reads: {Map.delete(monitors, ref), reads}}, pid, :all)
+    then_handle({:keep_state, data}, held, state, data)
+  end
+
   defp handle_common(:info, {:DOWN, ref, :process, _pid, reason}, state, data) do
     cond do
       is_map_key(data.keepers, ref) ->
@@ -2124,7 +2202,8 @@ defmodule Web.Stream do
   # chunk with no call of the size function.
   defp controller_enqueue(from, chunk, _state, %{stream_type: :default} = data) do
     if is_function(data.readable_size) and :queue.is_empty(data.read_requests) do
-      {:keep_state_and_data, [{:reply, from, {:size, data.readable_size}}]}
+      {pid, _tag} = from
+      {:keep_state, start_sizing(data, pid), [{:reply, from, {:size, data.readable_size}}]}
     else
       case enqueue_default(chunk, data) do
         {:ok, data} ->
@@ -2181,6 +2260,93 @@ defmodule Web.Stream do
   # the stream in the errored state before it fails.
   defp size_error_reply(from, reason, stored) do
     {:reply, from, {:error, {:size, reason, stored}}}
+  end
+
+  # ---------------------------------------------------------------------------
+  # The size function of an enqueue
+  #
+  # ReadableStreamDefaultControllerEnqueue calls the size function of the
+  # user in step 3, and then puts the chunk in the queue. In JavaScript, no
+  # step runs between the two, except the steps that the size function does
+  # itself. A read that the size function does waits for a later chunk:
+  # the chunk of the enqueue goes to the queue after it.
+  #
+  # The size function runs in the process that enqueues (see
+  # `controller_enqueue/4`), and the stream answers other processes at the
+  # same time. Thus a read of an algorithm of this library can come between
+  # the two steps. Such a read (`{:read, pid}` with no lock reference) is a
+  # step that the Standard does in a later reaction. For example, a branch
+  # of ReadableStreamDefaultTee pulls after its start, and a pipe reads
+  # after the promise `ready` of its writer. Thus the stream keeps such a
+  # read that would wait, until each size function that runs is complete.
+  # Then the read takes the chunk. A read that finds a chunk takes it at
+  # once: the result is the same, and the size function can wait for it.
+  #
+  # A read of a reader (`{:as_reader, lock, read}`) is a call of the user,
+  # which the size function can do: it gets the steps of the Standard.
+  #
+  # The field `sizing` counts the size functions that run, for each process.
+  # While the stream keeps a read, it monitors these processes: a process
+  # that stops ends its size functions. The field `held_reads` is `nil` or
+  # `{monitors, reads}`.
+  # ---------------------------------------------------------------------------
+
+  defp reader_request(from, {:read, pid}, state, data)
+       when data.type in [:producer, :producer_consumer],
+       do: handle_read_request(from, pid, state, data)
+
+  defp reader_request(from, message, state, data),
+    do: handle_common({:call, from}, message, state, data)
+
+  # A process that runs a size function while the stream keeps a read has
+  # a monitor.
+  defp start_sizing(data, pid) do
+    data =
+      case data.held_reads do
+        {monitors, reads} when not is_map_key(data.sizing, pid) ->
+          %{data | held_reads: {Map.put(monitors, Process.monitor(pid), pid), reads}}
+
+        _other ->
+          data
+      end
+
+    %{data | sizing: Map.update(data.sizing, pid, 1, &(&1 + 1))}
+  end
+
+  defp hold_read(%{held_reads: nil} = data, from, read) do
+    monitors = Map.new(Map.keys(data.sizing), &{Process.monitor(&1), &1})
+    %{data | held_reads: {monitors, [{from, read}]}}
+  end
+
+  defp hold_read(%{held_reads: {monitors, reads}} = data, from, read),
+    do: %{data | held_reads: {monitors, [{from, read} | reads]}}
+
+  # One size function of `pid` is complete, or each of them (`:all`). After
+  # the last one, the stream handles the reads that it kept: returns them
+  # as events.
+  defp end_sizing(data, pid, count \\ 1) do
+    sizing =
+      case Map.get(data.sizing, pid) do
+        n when is_integer(n) and count != :all and n > count -> Map.put(data.sizing, pid, n - 1)
+        _done -> Map.delete(data.sizing, pid)
+      end
+
+    case data.held_reads do
+      {monitors, reads} when map_size(sizing) == 0 ->
+        Enum.each(Map.keys(monitors), &Process.demonitor(&1, [:flush]))
+        events = for {from, read} <- Enum.reverse(reads), do: {:next_event, {:call, from}, read}
+        {%{data | sizing: sizing, held_reads: nil}, events}
+
+      _other ->
+        {%{data | sizing: sizing}, []}
+    end
+  end
+
+  # The result of a handler, with the data of the stream after
+  # `end_sizing/3`, and then the reads that the stream kept.
+  defp then_handle(result, events, state, data) do
+    {next_state, new_data, actions} = transition(result, state, data)
+    {:next_state, next_state, new_data, actions ++ events}
   end
 
   # The readable side is in the state "readable" of the Streams Standard. A
@@ -2827,16 +2993,17 @@ defmodule Web.Stream do
 
     cond do
       data.abort_request ->
-        {callers, abort_reason, was_already_erroring} = data.abort_request
+        {callers, abort_reason, was_already_erroring, promise} = data.abort_request
+        callers = List.wrap(from) ++ callers
 
         {:keep_state,
-         %{data | abort_request: {List.wrap(from) ++ callers, abort_reason, was_already_erroring}}}
+         %{data | abort_request: {callers, abort_reason, was_already_erroring, promise}}}
 
       state == :erroring ->
-        {:keep_state, %{data | abort_request: {List.wrap(from), nil, true}}}
+        {:keep_state, %{data | abort_request: {List.wrap(from), nil, true, nil}}}
 
       true ->
-        start_erroring(reason, %{data | abort_request: {List.wrap(from), reason, false}}, [])
+        start_erroring(reason, %{data | abort_request: {List.wrap(from), reason, false, nil}}, [])
     end
   end
 
@@ -2894,8 +3061,9 @@ defmodule Web.Stream do
     write_actions = queued_write_error_actions(data, reason)
     abort_request = data.abort_request
 
+    # "Perform ! stream.[[controller]].[[ErrorSteps]]()": ResetQueue.
     data = %{
-      data
+      reset_write_queue(data)
       | queued_write_requests: :queue.new(),
         queued_write_count: 0,
         backpressure: false,
@@ -2904,7 +3072,7 @@ defmodule Web.Stream do
 
     case abort_request do
       # The abort of the sink runs. The callers get its result.
-      {callers, abort_reason, false} ->
+      {callers, abort_reason, false, _promise} ->
         data =
           data
           |> Map.put(:pending_abort_request, callers)
@@ -2915,8 +3083,11 @@ defmodule Web.Stream do
       other ->
         abort_actions =
           case other do
-            {callers, _reason, true} -> Enum.map(callers, &{:reply, &1, {:error, reason}})
-            nil -> []
+            {callers, _reason, true, _promise} ->
+              Enum.map(callers, &{:reply, &1, {:error, reason}})
+
+            nil ->
+              []
           end
 
         {data, close_actions} = reject_close_request(data)
@@ -2933,11 +3104,33 @@ defmodule Web.Stream do
   end
 
   # The callers of an abort request get `reply`.
-  defp settle_abort_request(%{abort_request: {callers, _reason, _erroring}} = data, reply) do
+  defp settle_abort_request(
+         %{abort_request: {callers, _reason, _erroring, _promise}} = data,
+         reply
+       ) do
     {%{data | abort_request: nil}, Enum.map(callers, &{:reply, &1, reply})}
   end
 
   defp settle_abort_request(data, _reply), do: {data, []}
+
+  # The promise of a public abort, after its steps: see "The abort of a
+  # writable stream by a public function". WritableStreamAbort: "If
+  # stream.[[pendingAbortRequest]] is not undefined, return
+  # stream.[[pendingAbortRequest]]'s promise." The stream did the abort in
+  # the step before: a caller of the request is the first of its callers.
+  # A caller that is not in the request, for example a writer that released
+  # its lock, gives its own promise.
+  defp abort_request_promise(
+         %{abort_request: {[from | _callers] = callers, reason, erroring, given}} = data,
+         from,
+         promise
+       ) do
+    if given,
+      do: {data, given},
+      else: {%{data | abort_request: {callers, reason, erroring, promise}}, promise}
+  end
+
+  defp abort_request_promise(data, _from, promise), do: {data, promise}
 
   # ---------------------------------------------------------------------------
   # The abort action of a pipe
@@ -4633,32 +4826,21 @@ defmodule Web.Stream do
     QueuingStrategy.desired(data.readable_hwm, data.total_queued_size)
   end
 
-  # The writes that are not complete have the sizes in `write_sizes`. A
-  # stream with no such write has an empty queue: an error or a close
-  # discards the writes, and the next write clears the old sizes.
+  # WritableStreamDefaultControllerGetDesiredSize: the high water mark minus
+  # [[queueTotalSize]]. The total keeps the rounding of the floats of the
+  # sizes: with no write in the queue, it can be a small value that is not
+  # zero, as in JavaScript.
   defp writable_capacity(data) do
-    if pending_write_count(data) == 0 do
-      QueuingStrategy.desired(data.writable_hwm, 0)
-    else
-      QueuingStrategy.desired(data.writable_hwm, data.write_total)
-    end
+    QueuingStrategy.desired(data.writable_hwm, data.write_total)
   end
 
   defp writable_ready?(data) do
     QueuingStrategy.positive?(writable_capacity(data))
   end
 
-  defp pending_write_count(data) do
-    data.queued_write_count + if(data.pending_write_request, do: 1, else: 0)
-  end
-
-  # Adds the size of a write that the stream accepts.
+  # EnqueueValueWithSize, for a write that the stream accepts. Only
+  # ResetQueue sets the total to zero: see `reset_write_queue/1`.
   defp add_write_size(data, size) do
-    data =
-      if pending_write_count(data) == 0,
-        do: %{data | write_sizes: :queue.new(), write_total: 0},
-        else: data
-
     %{
       data
       | write_sizes: :queue.in(size, data.write_sizes),
@@ -4666,7 +4848,11 @@ defmodule Web.Stream do
     }
   end
 
-  # Removes the size of the write that is complete: the first one.
+  # ResetQueue, in [[ErrorSteps]] of the controller of a writable stream.
+  defp reset_write_queue(data), do: %{data | write_sizes: :queue.new(), write_total: 0}
+
+  # DequeueValue, for the write that is complete: the first one. A total
+  # below zero is zero.
   defp remove_write_size(data) do
     {{:value, size}, sizes} = :queue.out(data.write_sizes)
     %{data | write_sizes: sizes, write_total: QueuingStrategy.subtract(data.write_total, size)}

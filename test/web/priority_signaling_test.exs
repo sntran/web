@@ -13,17 +13,71 @@ defmodule Web.PrioritySignalingTest do
 
   # Stops the stream process, runs the function, and lets the process
   # continue. The messages that the function sends are in the mailbox of the
-  # stream in the sequence of the calls. An abort, a close, a cancel, and an
-  # error send their message before they return: they need no wait.
+  # stream in the sequence of the calls. A close, a cancel, and an error
+  # send their message before they return: they need no wait. An abort waits
+  # for the answer of the stream: see `abort/1`. Only the process that
+  # suspends a process can let it continue, thus a process of the test does
+  # the two.
   defp while_suspended(pid, fun) do
-    :erlang.suspend_process(pid)
+    test = self()
+
+    suspender =
+      spawn_link(fn ->
+        true = :erlang.suspend_process(pid)
+        send(test, :suspended)
+        continue(pid, test)
+      end)
+
+    assert_receive :suspended
+    Process.put(:suspender, suspender)
 
     try do
       fun.()
     after
-      :erlang.resume_process(pid)
+      send(suspender, :end)
+      assert_receive :continued
     end
   end
+
+  # An abort, the last call of the function of `while_suspended/2`. The
+  # stream continues when its mailbox has the abort.
+  defp abort(fun) do
+    send(Process.get(:suspender), :at_abort)
+    fun.()
+  end
+
+  defp continue(pid, test) do
+    receive do
+      :end ->
+        true = :erlang.resume_process(pid)
+        send(test, :continued)
+
+      :at_abort ->
+        continue_at_abort(pid)
+        receive do: (:end -> send(test, :continued))
+    end
+  end
+
+  defp continue_at_abort(pid) do
+    {:messages, messages} = Process.info(pid, :messages)
+
+    if Enum.any?(messages, &abort_message?/1) do
+      true = :erlang.resume_process(pid)
+    else
+      :erlang.yield()
+      continue_at_abort(pid)
+    end
+  end
+
+  # The abort is a priority message. A usual message also counts: then the
+  # test finds that it did not pass the other messages.
+  defp abort_message?({:"$gen_call", _from, {:"$web_fenced", _sender, _fence, request}}),
+    do: abort_message?({:"$gen_call", nil, request})
+
+  defp abort_message?({:"$gen_call", _from, request}),
+    do: match?({:abort_rest, _promise, _abort}, request)
+
+  defp abort_message?(_message), do: false
 
   # A usual request that waits in the mailbox of the stream. Its answer
   # tells if the stream handled it before or after the signal. The function
@@ -76,7 +130,7 @@ defmodule Web.PrioritySignalingTest do
             StreamEngine.desired_size(stream)
           end)
 
-        _abort = WritableStreamDefaultWriter.abort(writer, :stop)
+        _abort = abort(fn -> WritableStreamDefaultWriter.abort(writer, :stop) end)
         request
       end)
 
@@ -165,7 +219,7 @@ defmodule Web.PrioritySignalingTest do
             end
           end)
 
-        {WritableStreamDefaultWriter.abort(writer, :emergency_stop), tags}
+        {abort(fn -> WritableStreamDefaultWriter.abort(writer, :emergency_stop) end), tags}
       end)
 
     # The stream got the abort first: it is erroring, and each write of the
@@ -233,7 +287,7 @@ defmodule Web.PrioritySignalingTest do
       {write, abort} =
         while_suspended(stream.controller_pid, fn ->
           {WritableStreamDefaultWriter.write(writer, "a"),
-           WritableStreamDefaultWriter.abort(writer, :stop)}
+           abort(fn -> WritableStreamDefaultWriter.abort(writer, :stop) end)}
         end)
 
       # WritableStreamAbort waits for the write in flight.
@@ -253,7 +307,7 @@ defmodule Web.PrioritySignalingTest do
       {close, abort} =
         while_suspended(stream.controller_pid, fn ->
           {WritableStreamDefaultWriter.close(writer),
-           WritableStreamDefaultWriter.abort(writer, :stop)}
+           abort(fn -> WritableStreamDefaultWriter.abort(writer, :stop) end)}
         end)
 
       assert await(close) == :ok
@@ -295,7 +349,7 @@ defmodule Web.PrioritySignalingTest do
           {other, write} =
             in_other_process(fn -> WritableStreamDefaultWriter.write(writer, "a") end)
 
-          {other, write, WritableStreamDefaultWriter.abort(writer, :stop)}
+          {other, write, abort(fn -> WritableStreamDefaultWriter.abort(writer, :stop) end)}
         end)
 
       assert catch_exit(await(write)) == :stop

@@ -39,7 +39,7 @@ defmodule Web.FormData do
   the type `multipart/form-data` as a live form. The Fetch Standard reads
   all the body first. The library is different: a process reads the body
   only when a function needs the next entry. Thus a large file does not
-  go into memory:
+  go into memory when you read the entries in their sequence:
 
     * the value of a file entry is a `Web.File` with a stream. You can
       read the stream only one time. Read it before you ask for a later
@@ -47,8 +47,12 @@ defmodule Web.FormData do
     * the enumeration of the form discards a file that is not read, when
       it goes to the next entry. A later read of that file rejects with
       `Web.TypeError`;
-    * `get/2`, `get_all/2`, and `has/2` wait while a file before the entry
-      is not read. Read that file first, or enumerate the form;
+    * `get/2`, `get_all/2`, and `has/2` read the body until they have the
+      answer. They wait for the body, but not for a reader of a file. When
+      the answer comes after a file that no reader read, the process puts
+      the rest of the bytes of that file in the queue of its stream, in
+      memory: the file keeps its bytes. `get_all/2` needs all the body, and
+      so does a name that the form does not have;
     * `append/4`, `set/4`, `delete/2`, and `Enum.into/2` first read the
       rest of the body, and give a form with no process, as the Standard.
       Each file keeps the bytes that no reader took, in memory:
@@ -203,7 +207,8 @@ defmodule Web.FormData do
   the XMLHttpRequest Standard. Returns `nil` when no entry has the name:
   the Standard returns `null`.
 
-  On a live form, the function can wait: see "A form from a body".
+  On a live form, the function can read the body, and wait for it: see
+  "A form from a body".
   """
   @spec get(t(), term()) :: value() | nil
   def get(%__MODULE__{coordinator: pid}, name) when is_pid(pid) do
@@ -226,7 +231,8 @@ defmodule Web.FormData do
   Returns the values of the entries with the name, in their sequence, as
   `getAll(name)` of the XMLHttpRequest Standard.
 
-  On a live form, the function can wait: see "A form from a body".
+  On a live form, the function can read the body, and wait for it: see
+  "A form from a body".
   """
   @spec get_all(t(), term()) :: [value()]
   def get_all(%__MODULE__{coordinator: pid}, name) when is_pid(pid) do
@@ -246,7 +252,8 @@ defmodule Web.FormData do
   Returns `true` if an entry has the name, as `has(name)` of the
   XMLHttpRequest Standard.
 
-  On a live form, the function can wait: see "A form from a body".
+  On a live form, the function can read the body, and wait for it: see
+  "A form from a body".
   """
   @spec has(t(), term()) :: boolean()
   def has(%__MODULE__{coordinator: pid}, name) when is_pid(pid) do
@@ -489,11 +496,20 @@ defmodule Web.FormData do
     end
 
     # A parser that stopped cannot give the rest of the file part: the
-    # stream gets an error, not an end.
-    def child_pull(pid, part_id, controller) do
+    # stream gets an error, not an end. A part that is complete has its end
+    # in the stream: the parser sets the flag `complete` of the part before
+    # the end. Thus a pull that the stream started before the end does not
+    # put the stream in the errored state, which would discard its queue,
+    # also when the parser stopped after the end, for example after a change
+    # of the form.
+    def child_pull(pid, part_id, complete, controller) do
       case call(pid, {:pull_file, part_id, controller}) do
-        {:error, reason} -> ReadableStream.error(controller.pid, file_error(reason))
-        _ -> :ok
+        {:error, reason} ->
+          if :atomics.get(complete, 1) == 0,
+            do: ReadableStream.error(controller.pid, file_error(reason))
+
+        _ ->
+          :ok
       end
 
       :ok
@@ -577,7 +593,6 @@ defmodule Web.FormData do
             current_field: nil,
             current_file: nil,
             next_part_id: 1,
-            pending: [],
             materializing?: false
           }
 
@@ -620,11 +635,9 @@ defmodule Web.FormData do
 
     def handle_event({:call, from}, :materialize, :running, data) do
       case ensure_answer(:materialize, begin_materialization(data)) do
-        # The parse is complete: each call that waits gets its answer.
         {:reply, entries, done_data} ->
-          {:ok, done_data, actions} = resolve_pending(done_data)
           Enum.each(entries, &hold_file_stream(&1, data.owner))
-          {:stop_and_reply, :normal, [{:reply, from, {:ok, entries}} | actions], done_data}
+          {:stop_and_reply, :normal, [{:reply, from, {:ok, entries}}], done_data}
 
         {:error, reason, next_data} ->
           abort_later(reason, next_data, [{:reply, from, {:error, reason}}])
@@ -643,20 +656,13 @@ defmodule Web.FormData do
     def handle_event({:call, from}, {:cancel_file, part_id, _reason}, :running, data) do
       data
       |> maybe_mark_file_discard(part_id)
-      |> answer_pending([{:reply, from, :ok}])
+      |> reply_or_stop([{:reply, from, :ok}])
     end
 
     def handle_event({:call, from}, {:pull_file, part_id, controller}, :running, data) do
       case serve_file_pull(data, part_id, controller) do
         {:ok, next_data} ->
-          case resolve_pending(next_data) do
-            {:ok, resolved_data, actions} ->
-              reply_or_stop(resolved_data, [{:reply, from, :ok} | actions])
-
-            {:error, reason, resolved_data, actions} ->
-              error_child_stream(controller.pid, reason)
-              abort_later(reason, resolved_data, [{:reply, from, :ok} | actions])
-          end
+          reply_or_stop(next_data, [{:reply, from, :ok}])
 
         {:error, reason, next_data} ->
           error_child_stream(controller.pid, reason)
@@ -678,38 +684,15 @@ defmodule Web.FormData do
       end
     end
 
+    # The parser answers a query in its call: it reads the body until it has
+    # the answer. It waits only for the source. See `tla/FormDataParser.tla`.
     defp serve_query(from, request, data) do
-      case maybe_reply(request, data) do
-        {:reply, reply} ->
-          answer_pending(data, [{:reply, from, {:ok, reply}}])
+      case ensure_answer(request, data) do
+        {:reply, reply, next_data} ->
+          reply_or_stop(next_data, [{:reply, from, {:ok, reply}}])
 
-        :need_more ->
-          case ensure_answer(request, data) do
-            {:reply, reply, next_data} ->
-              answer_pending(next_data, [{:reply, from, {:ok, reply}}])
-
-            # The query waits after the calls that waited before it.
-            {:blocked, next_data} ->
-              waiter = %{from: from, request: request}
-              answer_pending(%{next_data | pending: next_data.pending ++ [waiter]}, [])
-
-            {:error, reason, next_data} ->
-              abort_later(reason, next_data, [{:reply, from, {:error, reason}}])
-          end
-      end
-    end
-
-    # A query can read more of the body, or discard a file part: a call that
-    # waits can have its answer now. Thus each call that waits gets its
-    # answer, also when no pull of a file stream comes after the query. See
-    # `tla/FormDataParser.tla`.
-    defp answer_pending(data, actions) do
-      case resolve_pending(data) do
-        {:ok, next_data, pending_actions} ->
-          reply_or_stop(next_data, actions ++ pending_actions)
-
-        {:error, reason, next_data, pending_actions} ->
-          abort_later(reason, next_data, actions ++ pending_actions)
+        {:error, reason, next_data} ->
+          abort_later(reason, next_data, [{:reply, from, {:error, reason}}])
       end
     end
 
@@ -728,54 +711,20 @@ defmodule Web.FormData do
     defp ensure_answer_after_advance({:ok, next_data}, request),
       do: ensure_answer(request, next_data)
 
+    # The parser stops in a file part that no reader pulls. A query that
+    # needs a later entry does not wait for a reader of the file: the process
+    # that holds the file can be the caller, which waits for the answer. The
+    # parser puts the rest of the bytes of the part in the queue of the file
+    # stream, thus the file keeps its bytes, as in the Standard.
     defp ensure_answer_after_advance({:blocked, next_data}, request) do
       case maybe_reply(request, next_data) do
         {:reply, reply} -> {:reply, reply, next_data}
-        :need_more -> {:blocked, next_data}
+        :need_more -> ensure_answer(request, buffer_file_part(next_data))
       end
     end
 
     defp ensure_answer_after_advance({:error, reason, next_data}, _request),
       do: {:error, reason, next_data}
-
-    defp resolve_pending(%{pending: []} = data), do: {:ok, data, []}
-
-    defp resolve_pending(data) do
-      do_resolve_pending(data, data.pending, [])
-    end
-
-    defp do_resolve_pending(data, [], actions) do
-      {:ok, %{data | pending: []}, Enum.reverse(actions)}
-    end
-
-    defp do_resolve_pending(data, [waiter | rest], actions) do
-      case maybe_reply(waiter.request, data) do
-        {:reply, reply} ->
-          do_resolve_pending(data, rest, [{:reply, waiter.from, {:ok, reply}} | actions])
-
-        :need_more ->
-          waiter.request
-          |> ensure_answer(data)
-          |> resolve_pending_after_ensure(waiter, rest, actions)
-      end
-    end
-
-    defp resolve_pending_after_ensure({:reply, reply, next_data}, waiter, rest, actions) do
-      do_resolve_pending(next_data, rest, [{:reply, waiter.from, {:ok, reply}} | actions])
-    end
-
-    defp resolve_pending_after_ensure({:blocked, next_data}, waiter, rest, actions) do
-      {:ok, %{next_data | pending: [waiter | rest]}, Enum.reverse(actions)}
-    end
-
-    defp resolve_pending_after_ensure({:error, reason, next_data}, waiter, rest, actions) do
-      error_actions =
-        Enum.map([waiter | rest], fn pending_waiter ->
-          {:reply, pending_waiter.from, {:error, reason}}
-        end)
-
-      {:error, reason, %{next_data | pending: []}, Enum.reverse(actions) ++ error_actions}
-    end
 
     defp reply_or_stop(data, reply_actions) do
       {:keep_state, data, reply_actions ++ hibernate_actions()}
@@ -950,7 +899,7 @@ defmodule Web.FormData do
             ReadableStream.enqueue(controller.pid, Web.Uint8Array.from(emit))
           end
 
-          ReadableStream.close(controller.pid)
+          end_file_stream(next_data.current_file)
           {:ok, finalize_file_part(next_data, rest, transition)}
 
         :need_more ->
@@ -977,7 +926,7 @@ defmodule Web.FormData do
 
         {:boundary, emit, rest, transition} ->
           next_data = take_file_bytes(data, emit)
-          close_buffered_stream(next_data.current_file)
+          end_file_stream(next_data.current_file)
           {:ok, finalize_file_part(next_data, rest, transition)}
 
         :need_more ->
@@ -1004,8 +953,14 @@ defmodule Web.FormData do
 
     defp take_file_bytes(data, emit), do: bump_file_size(data, byte_size(emit))
 
-    defp close_buffered_stream(%{mode: :buffer, stream_pid: pid}), do: ReadableStream.close(pid)
-    defp close_buffered_stream(_current_file), do: :ok
+    # The end of a file stream that has each byte of its part. The flag
+    # `complete` comes first: see `child_pull/4`.
+    defp end_file_stream(%{mode: mode} = current_file) when mode in [:await_pull, :buffer] do
+      :atomics.put(current_file.complete, 1, 1)
+      ReadableStream.close(current_file.stream_pid)
+    end
+
+    defp end_file_stream(_current_file), do: :ok
 
     defp finalize_file_part(%{current_file: current_file} = data, rest, transition) do
       finished_file = finished_file(current_file)
@@ -1058,8 +1013,8 @@ defmodule Web.FormData do
 
     defp maybe_mark_file_discard(data, _part_id), do: data
 
-    # When iterating via next_entry, auto-discard any file whose body blocks
-    # progress toward the requested index so advance never returns {:blocked, _}.
+    # The iteration discards a file part that no reader read, when it asks
+    # for a later entry.
     defp maybe_discard_before_index(
            %{phase: :file, current_file: %{entry_index: ei, mode: :await_pull} = cf} = data,
            index
@@ -1082,11 +1037,14 @@ defmodule Web.FormData do
     # `build_file_entry/4`.
     defp begin_materialization(%{materializing?: true} = data), do: data
 
-    defp begin_materialization(%{current_file: %{mode: :await_pull} = current_file} = data) do
-      %{data | materializing?: true, current_file: %{current_file | mode: :buffer}}
+    defp begin_materialization(%{current_file: %{mode: :await_pull}} = data) do
+      %{buffer_file_part(data) | materializing?: true}
     end
 
     defp begin_materialization(data), do: %{data | materializing?: true}
+
+    defp buffer_file_part(%{current_file: current_file} = data),
+      do: %{data | current_file: %{current_file | mode: :buffer}}
 
     defp scan_body(buffer, delimiter_prefix, retain_bytes),
       do:
@@ -1502,14 +1460,7 @@ defmodule Web.FormData do
 
     defp abort_later(reason, data, actions \\ []) do
       error_child_stream(data.current_file && data.current_file.stream_pid, reason)
-
-      pending_actions =
-        Enum.map(data.pending, fn waiter -> {:reply, waiter.from, {:error, reason}} end)
-
-      next_data = %{data | pending: []}
-
-      {:keep_state, next_data,
-       actions ++ pending_actions ++ [{:next_event, :internal, {:abort, reason}}]}
+      {:keep_state, data, actions ++ [{:next_event, :internal, {:abort, reason}}]}
     end
 
     defp call(pid, request) do
@@ -1630,11 +1581,12 @@ defmodule Web.FormData do
 
     defp build_live_file_entry(file, part_id, entry_index, %Snapshot{} = snapshot) do
       coordinator_pid = self()
+      complete = :atomics.new(1, [])
 
       stream =
         Snapshot.run(snapshot, fn ->
           ReadableStream.new(%{
-            pull: fn controller -> child_pull(coordinator_pid, part_id, controller) end,
+            pull: fn controller -> child_pull(coordinator_pid, part_id, complete, controller) end,
             cancel: fn reason -> child_cancel(coordinator_pid, part_id, reason) end
           })
         end)
@@ -1646,6 +1598,7 @@ defmodule Web.FormData do
         file: file,
         entry_index: entry_index,
         stream_pid: stream.controller_pid,
+        complete: complete,
         mode: :await_pull,
         size: 0
       }

@@ -7,13 +7,14 @@ defmodule Web.TLA.FormDataParserPropertyTest do
   # stream. A random list of operations runs on the form: a get of the
   # field, an iteration, a freeze (an append), reads and a cancel of the file
   # stream, a cancel of the form, an abort of the signal, a stop of the
-  # owner, and a kill of the parser. At the end, the reader reads the rest of
-  # the file. The test cannot control each message between the processes,
-  # thus it checks the properties of the specification in each run:
+  # owner, and a kill of the parser. Each call gets its answer before the
+  # reader reads the rest of the file. The test cannot control each message
+  # between the processes, thus it checks the properties of the
+  # specification in each run:
   #
   #   * NoCrash and NoLostReply: each call gets a value, a TypeError, or an
   #     exit with the reason of a failure, never an exit of OTP, and none
-  #     waits with no end;
+  #     waits with no end, also when the reader of the file does not read;
   #   * NoWrongError: a call gets an error only when the parse failed;
   #   * EntriesInOrder: the iteration gets the entries in the sequence of the
   #     body;
@@ -421,24 +422,22 @@ defmodule Web.TLA.FormDataParserPropertyTest do
     end
   end
 
-  # The reader reads the rest of the file. A source that stalls with no stop
-  # keeps a call: the test then cancels the form.
+  # A source that stalls with no stop keeps a call: the test then cancels
+  # the form.
   defp finish(run) do
-    run =
-      if match?({:stall, _at}, run.source_end) and run.stops == [] do
-        operate(:cancel, run)
-      else
-        run
-      end
-
-    if not run.file_canceled, do: send(run.reader, :read_all)
-    run
+    if match?({:stall, _at}, run.source_end) and run.stops == [] do
+      operate(:cancel, run)
+    else
+      run
+    end
   end
 
   # ---------------------------------------------------------------------------
   # The properties
   # ---------------------------------------------------------------------------
 
+  # NoLostReply: each call gets its answer before the reader reads the rest
+  # of the file. Then the reader reads the rest.
   defp check_properties(run, file, value) do
     results =
       for {kind, ref, _pid, before_freeze?} <- run.calls do
@@ -446,6 +445,7 @@ defmodule Web.TLA.FormDataParserPropertyTest do
         {kind, result, before_freeze?}
       end
 
+    if not run.file_canceled, do: send(run.reader, :read_all)
     {file_kind, file_result} = file_result(run)
     stopped? = stopped?(run, Enum.any?(run.stops, &(&1 in [:cancel, :abort, :owner, :kill])))
     Enum.each(results, &check_call(&1, run, value))

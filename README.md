@@ -1877,7 +1877,7 @@ easy to make and hard to find with an example test:
 | `AbortSteps.tla`     | The steps "signal abort": the dependent signals, the algorithms, then the events. |
 | `AbortTimeouts.tla`  | The timeouts of one process abort in their sequence. |
 | `EventTarget.tla`    | The listener steps of each event target, a dispatch, and the lifetime of a target of `EventTarget.new()`. |
-| `FormDataParser.tla` | The live parser of a multipart form: each call gets an answer, and a file part ends. |
+| `FormDataParser.tla` | The live parser of a multipart form: each call gets an answer and does not wait for the reader of a file, each file keeps its bytes, and a file part ends. |
 | `AbortSignal.tla`    | Subscriptions, the abort message, and the stop of a signal. |
 | `LazySignal.tla`     | The signal of a request: no process until a listener needs one, one process for all the copies, and the listener of each copy runs at the abort. |
 | `ResponseBody.tla`   | The body that a request holds: all its chunks, or an error. |

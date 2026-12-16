@@ -94,7 +94,9 @@ defmodule Web.FormDataTest do
              Web.FormData.get(form_data, "upload")
   end
 
-  test "later fields stay blocked until the active file stream advances upstream" do
+  # The defect: the caller held the stream of the file with no read, and a
+  # get of a later field waited for a read of the file, with no end.
+  test "a get of a later field does not wait for a read of the file that the caller holds" do
     boundary = "----stall-boundary"
 
     payload =
@@ -106,20 +108,19 @@ defmodule Web.FormDataTest do
     {stream, tracker} = tracked_source(byte_chunks(payload))
     form_data = Web.FormData.parse(stream, boundary)
     file = Web.FormData.get(form_data, "upload")
+    reader = ReadableStream.get_reader(Web.File.stream(file))
     pulls_before = settled_parse_pulls(form_data, file, stream, tracker)
 
-    later_field = Task.async(fn -> Web.FormData.get(form_data, "after") end)
-
-    wait_for_pending(form_data.coordinator, 1)
-    assert Task.yield(later_field, 0) == nil
-    assert settled_parse_pulls(form_data, file, stream, tracker) == pulls_before
-
-    assert Web.TestBytes.join(Web.File.stream(file)) == "hello file"
-    assert Task.await(later_field) == "done"
+    # The get reads the rest of the file part into the queue of the file
+    # stream, and the field after it.
+    assert Web.FormData.get(form_data, "after") == "done"
     assert source_pulls(tracker) > pulls_before
+
+    # The file keeps its bytes.
+    assert read_rest(reader) == "hello file"
   end
 
-  test "pending get and has queries resolve after the active file finishes" do
+  test "get, has, and get_all answer while no process reads a file before the entry" do
     boundary = "pending-success-boundary"
 
     payload =
@@ -135,18 +136,19 @@ defmodule Web.FormDataTest do
 
     {stream, _tracker} = tracked_source(byte_chunks(payload))
     form = Web.FormData.parse(stream, boundary)
+
+    # No process got the file. `get_all/2` needs all the body, also for the
+    # name of the file.
+    assert Task.await(Task.async(fn -> Web.FormData.has(form, "after") end))
+
+    assert [%Web.File{name: "big.txt", size: 64}] =
+             Task.await(Task.async(fn -> Web.FormData.get_all(form, "upload") end))
+
+    assert Task.await(Task.async(fn -> Web.FormData.get(form, "after") end)) == "done"
+    assert Task.await(Task.async(fn -> Web.FormData.has(form, "missing") end)) == false
+
     file = Web.FormData.get(form, "upload")
-
-    get_waiter = Task.async(fn -> Web.FormData.get(form, "after") end)
-    has_waiter = Task.async(fn -> Web.FormData.has(form, "after") end)
-
-    wait_for_pending(form.coordinator, 2)
-    assert Task.yield(get_waiter, 0) == nil
-    assert Task.yield(has_waiter, 0) == nil
-
     assert Web.TestBytes.join(Web.File.stream(file)) == String.duplicate("a", 64)
-    assert Task.await(get_waiter) == "done"
-    assert Task.await(has_waiter) == true
   end
 
   test "cancel propagates cancellation to child file streams and upstream" do
@@ -1154,7 +1156,7 @@ defmodule Web.FormDataTest do
     assert_eventually(fn -> not Process.alive?(stream.controller_pid) end)
   end
 
-  test "pending waiters receive closing-boundary errors when a cancelled file must be discarded" do
+  test "a get after a cancel of the file stream raises the error of a body with no closing boundary" do
     boundary = "pending-discard-boundary"
     file_body = String.duplicate("a", 128)
 
@@ -1168,27 +1170,40 @@ defmodule Web.FormDataTest do
     form = Web.FormData.parse(stream, boundary)
 
     file = Web.FormData.get(form, "upload")
-
-    waiter =
-      Task.async(fn ->
-        try do
-          {:ok, Web.FormData.get(form, "after")}
-        rescue
-          e in Web.TypeError -> {:error, e}
-        end
-      end)
-
-    wait_for_pending(form.coordinator, 1)
-    assert Task.yield(waiter, 0) == nil
-
     assert :ok = await(ReadableStream.cancel(Web.File.stream(file), :skip_part))
 
-    assert {:error, %Web.TypeError{message: message}} = Task.await(waiter)
-    assert message =~ "missing closing boundary"
+    assert_raise Web.TypeError, ~r/missing closing boundary/, fn ->
+      Web.FormData.get(form, "after")
+    end
+
     assert_eventually(fn -> not Process.alive?(form.coordinator) end)
   end
 
-  test "pending waiters receive header errors after a file completes into malformed trailing parts" do
+  test "a get past a file part with no closing boundary raises, and the file stream gets the error" do
+    boundary = "buffer-error-boundary"
+
+    payload =
+      "--#{boundary}\r\n" <>
+        ~s(Content-Disposition: form-data; name="upload"; filename="bad.txt"\r\n) <>
+        "Content-Type: text/plain\r\n\r\n" <>
+        String.duplicate("b", 128)
+
+    {stream, _tracker} = tracked_source(byte_chunks(payload))
+    form = Web.FormData.parse(stream, boundary)
+    file = Web.FormData.get(form, "upload")
+    reader = ReadableStream.get_reader(Web.File.stream(file))
+
+    assert_raise Web.TypeError, ~r/missing closing boundary/, fn ->
+      Web.FormData.get(form, "after")
+    end
+
+    # The stream has the bytes that the get read, and then the error: a
+    # reader does not take a short file as complete.
+    assert %Web.TypeError{message: message} = read_to_error(reader)
+    assert message =~ "missing closing boundary"
+  end
+
+  test "a get raises the error of malformed parts after a file, and the file keeps its bytes" do
     boundary = "pending-header-boundary"
 
     payload =
@@ -1202,22 +1217,15 @@ defmodule Web.FormDataTest do
     {stream, _tracker} = tracked_source(byte_chunks(payload))
     form = Web.FormData.parse(stream, boundary)
     file = Web.FormData.get(form, "upload")
+    reader = ReadableStream.get_reader(Web.File.stream(file))
 
-    waiter =
-      Task.async(fn ->
-        try do
-          {:ok, Web.FormData.get(form, "after")}
-        rescue
-          e in Web.TypeError -> {:error, e}
-        end
-      end)
+    assert_raise Web.TypeError, ~r/part headers are incomplete/, fn ->
+      Web.FormData.get(form, "after")
+    end
 
-    wait_for_pending(form.coordinator, 1)
-    assert Task.yield(waiter, 0) == nil
-    assert Web.TestBytes.join(Web.File.stream(file)) == "payload"
-
-    assert {:error, %Web.TypeError{message: message}} = Task.await(waiter)
-    assert message =~ "part headers are incomplete"
+    # The file part was complete before the error: its stream has all its
+    # bytes and its end.
+    assert read_rest(reader) == "payload"
     assert_eventually(fn -> not Process.alive?(form.coordinator) end)
   end
 
@@ -1294,7 +1302,7 @@ defmodule Web.FormDataTest do
     assert_eventually(fn -> not Process.alive?(form.coordinator) end)
   end
 
-  test "source errors while discarding a cancelled file propagate to pending waiters" do
+  test "source errors while discarding a cancelled file propagate to a get" do
     boundary = "discard-error-boundary"
     file_body = String.duplicate("f", 128)
 
@@ -1308,20 +1316,12 @@ defmodule Web.FormDataTest do
     form = Web.FormData.parse(stream, boundary)
     file = Web.FormData.get(form, "upload")
 
-    waiter =
-      Task.async(fn ->
-        try do
-          {:ok, Web.FormData.get(form, "after")}
-        rescue
-          e in Web.TypeError -> {:error, e}
-        end
-      end)
-
-    wait_for_pending(form.coordinator, 1)
-    assert Task.yield(waiter, 0) == nil
-    ReadableStream.error(stream.controller_pid, Web.TypeError.exception("discard read failed"))
     assert :ok = await(ReadableStream.cancel(Web.File.stream(file), :skip_part))
-    assert {:error, %Web.TypeError{message: "discard read failed"}} = Task.await(waiter)
+    ReadableStream.error(stream.controller_pid, Web.TypeError.exception("discard read failed"))
+
+    assert_raise Web.TypeError, "discard read failed", fn ->
+      Web.FormData.get(form, "after")
+    end
   end
 
   test "calling a dead coordinator raises TypeError in the caller" do
@@ -1390,6 +1390,7 @@ defmodule Web.FormDataTest do
              Web.FormData.Parser.child_pull(
                form.coordinator,
                999,
+               :atomics.new(1, []),
                %Web.ReadableStreamDefaultController{pid: stale_stream.controller_pid}
              )
 
@@ -1405,6 +1406,7 @@ defmodule Web.FormDataTest do
              Web.FormData.Parser.child_pull(
                form.coordinator,
                1,
+               :atomics.new(1, []),
                %Web.ReadableStreamDefaultController{pid: discarded_stream.controller_pid}
              )
 
@@ -1428,6 +1430,7 @@ defmodule Web.FormDataTest do
              Web.FormData.Parser.child_pull(
                form.coordinator,
                1,
+               :atomics.new(1, []),
                %Web.ReadableStreamDefaultController{pid: closed_stream.controller_pid}
              )
 
@@ -1448,6 +1451,7 @@ defmodule Web.FormDataTest do
              Web.FormData.Parser.child_pull(
                form.coordinator,
                1,
+               :atomics.new(1, []),
                %Web.ReadableStreamDefaultController{pid: dead_stream.controller_pid}
              )
 
@@ -1483,6 +1487,7 @@ defmodule Web.FormDataTest do
              Web.FormData.Parser.child_pull(
                form.coordinator,
                1,
+               :atomics.new(1, []),
                %Web.ReadableStreamDefaultController{pid: closed_stream.controller_pid}
              )
 
@@ -2117,15 +2122,15 @@ defmodule Web.FormDataTest do
       form = Web.FormData.parse(byte_chunks(payload), boundary, owner: owner)
       file = Web.FormData.get(form, "upload")
       _reader = ReadableStream.get_reader(file.stream)
-      waiter = call_result(fn -> Web.FormData.get(form, "after") end)
-      wait_for_pending(form.coordinator, 1)
+
+      # The first pull of the stream is complete, and the parser waits for
+      # a message.
+      wait_for_idle_stream(file.stream.controller_pid)
+      _state = :sys.get_state(form.coordinator)
       monitor = Signals.monitor(form.coordinator)
 
       send(owner, :stop)
       assert_receive {:DOWN, ^monitor, :process, _pid, :shutdown}
-
-      assert {:raise, %Web.TypeError{message: "The form data is not available." <> _}} =
-               Task.await(waiter)
 
       # The stream has a chunk in its queue: it does not pull, thus only the
       # terminate of the parser ends it.
@@ -2173,7 +2178,7 @@ defmodule Web.FormDataTest do
                catch_exit(read_rest(reader))
     end
 
-    test "a get that waits for a file part gets its answer when an iteration discards it" do
+    test "the iteration discards a file that no reader read, and keeps a file that a get read" do
       boundary = "iteration-discard-boundary"
 
       payload =
@@ -2182,20 +2187,25 @@ defmodule Web.FormDataTest do
           %{name: "after", value: "done"}
         ])
 
+      # The reader of a file that the iteration went past gets an error, not
+      # an end.
       form = Web.FormData.parse(byte_chunks(payload), boundary)
-      waiter = call_result(fn -> Web.FormData.get(form, "after") end)
-      wait_for_pending(form.coordinator, 1)
-
       assert [["upload", %Web.File{} = file], ["after", "done"]] = Enum.to_list(form)
-      assert Task.await(waiter) == {:ok, "done"}
-
-      # The reader of a file that a read of the form went past gets an
-      # error, not an end.
       assert {:error, _reason} = read_file(file)
+
+      # A get of the field put the bytes of the file in its stream before
+      # the iteration: the file keeps them.
+      form = Web.FormData.parse(byte_chunks(payload), boundary)
+      assert Web.FormData.get(form, "after") == "done"
+      assert [["upload", %Web.File{} = file], ["after", "done"]] = Enum.to_list(form)
+      assert read_file(file) == {:ok, String.duplicate("a", 200)}
     end
 
-    test "a get that waits for a file part gets its answer when a freeze completes the parse" do
-      boundary = "freeze-pending-boundary"
+    # A pull that the file stream started before a change of the form comes
+    # to the parser after the parser stopped. The stream has its end and all
+    # the bytes: the pull does not put it in the errored state.
+    test "a pull that comes after the stop of the parser does not end a complete file stream" do
+      boundary = "late-pull-boundary"
 
       payload =
         multipart_payload(boundary, [
@@ -2204,12 +2214,23 @@ defmodule Web.FormDataTest do
         ])
 
       form = Web.FormData.parse(byte_chunks(payload), boundary)
-      waiter = call_result(fn -> Web.FormData.get(form, "after") end)
-      wait_for_pending(form.coordinator, 1)
+      file = Web.FormData.get(form, "upload")
+      reader = ReadableStream.get_reader(file.stream)
 
-      static = Web.FormData.append(form, "added", "x")
-      assert [{"upload", _file}, {"after", "done"}, {"added", "x"}] = static.entries
-      assert Task.await(waiter) == {:ok, "done"}
+      # The first pull of the stream puts a chunk in its queue. Then the
+      # change comes first in the mailbox of the parser, and the pull next.
+      # The read takes the chunk in the queue: the stream then pulls.
+      wait_for_idle_stream(file.stream.controller_pid)
+      coordinator = form.coordinator
+      :erlang.suspend_process(coordinator)
+      change = call_result(fn -> Web.FormData.append(form, "added", "x") end)
+      assert_eventually(fn -> call_queued?(coordinator, change.pid) end)
+      assert %{done: false, value: first} = await(ReadableStreamDefaultReader.read(reader))
+      assert_eventually(fn -> pull_queued?(coordinator) end)
+      :erlang.resume_process(coordinator)
+
+      assert {:ok, %Web.FormData{coordinator: nil}} = Task.await(change)
+      assert Web.Uint8Array.to_binary(first) <> read_rest(reader) == String.duplicate("a", 200)
     end
   end
 
@@ -2399,19 +2420,15 @@ defmodule Web.FormDataTest do
     end)
   end
 
-  # Waits until the coordinator keeps `count` queries that wait for a later
-  # part. The queries come from different processes, thus no message tells
-  # when the coordinator got them.
-  defp wait_for_pending(coordinator, count) do
-    assert_eventually(fn ->
-      {_state, data} = :sys.get_state(coordinator)
-      length(data.pending) == count
-    end)
-  end
-
   defp monitors(pid) do
     {:monitors, monitors} = Process.info(pid, :monitors)
     monitors
+  end
+
+  # Tells if a pull of a file stream is in the mailbox of `pid`.
+  defp pull_queued?(pid) do
+    {:messages, messages} = Process.info(pid, :messages)
+    Enum.any?(messages, &match?({:"$gen_call", _from, {:pull_file, _part_id, _controller}}, &1))
   end
 
   # Tells if a call from `caller` is in the mailbox of `pid`.

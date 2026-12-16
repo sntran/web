@@ -2713,6 +2713,19 @@ All notable changes to this project are documented in this file.
   enumeration discarded, rejects a read with `Web.TypeError`.
   `tla/FormDataParser.tla` has the property `KeepsFileBytes` and the `Bug`
   value `"freeze_discards"`.
+- `Web.FormData.get/2`, `get_all/2`, and `has/2` on a live form waited
+  with no end when the answer came after a file part that no reader read.
+  The parser went past a file part only for the pulls of its stream. Thus
+  a process that held the file, and that did not read it, waited for
+  itself. The parser now puts the rest of the bytes of the file part in
+  the queue of the file stream, in memory, and reads the body until it has
+  the answer. The functions wait for the body, but not for a reader of a
+  file. The file keeps its bytes. A pull that a file stream sent before a
+  change of the form, and that came after the stop of the parser, put the
+  stream in the errored state, and the stream discarded its bytes. A
+  stream that has its end now stays closed. `tla/FormDataParser.tla` has
+  the property `ClosedStaysClosed` and the `Bug` values
+  `"wait_for_reader"`, `"no_buffer"`, and `"late_pull_errors"`.
 
 ## [0.4.0] - 2026-04-17
 

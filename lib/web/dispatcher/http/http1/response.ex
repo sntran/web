@@ -540,24 +540,28 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Response do
     end
   end
 
+  # The codings and the connection options are in the reverse sequence
+  # until the end: an append to the end of a list copies the list, thus
+  # many field lines would cost quadratic time.
   defp framing([{"content-length", value} | rest], lengths, codings, connection),
     do: framing(rest, [value | lengths], codings, connection)
 
   defp framing([{"transfer-encoding", value} | rest], lengths, codings, connection) do
     with {:ok, tokens} <- tokens(value),
-         do: framing(rest, lengths, codings ++ tokens, connection)
+         do: framing(rest, lengths, :lists.reverse(tokens, codings), connection)
   end
 
   defp framing([{"connection", value} | rest], lengths, codings, connection) do
     with {:ok, tokens} <- tokens(value),
-         do: framing(rest, lengths, codings, connection ++ tokens)
+         do: framing(rest, lengths, codings, :lists.reverse(tokens, connection))
   end
 
   defp framing([_field | rest], lengths, codings, connection),
     do: framing(rest, lengths, codings, connection)
 
   defp framing([], lengths, codings, connection) do
-    with {:ok, length} <- content_length(lengths), do: {:ok, length, codings, connection}
+    with {:ok, length} <- content_length(lengths),
+         do: {:ok, length, :lists.reverse(codings), :lists.reverse(connection)}
   end
 
   # A `Content-Length` is a list of the same decimal number (RFC 9112,

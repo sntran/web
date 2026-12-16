@@ -2283,6 +2283,11 @@ All notable changes to this project are documented in this file.
   chunk lines, and the trailer lines also use this list: their cost does
   not depend on an optimization of the runtime for the append of a
   binary.
+- The HTTP/1.1 response parser has a cost that is linear in the number of
+  the field lines `Connection` and `Transfer-Encoding`. Before, each line
+  copied the list of the tokens of the lines before it: a header section
+  of 256 KiB with 20,000 such lines used the processor for 0.5 seconds
+  (now 0.01 seconds), and each interim response could send a new section.
 - **Breaking:** a TLS socket from `Web.connect/2` or
   `Web.Socket.start_tls/1` verifies the certificate of the server and its
   host name. Before, the default was `verify: :verify_none`: the socket

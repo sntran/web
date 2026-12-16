@@ -546,6 +546,22 @@ defmodule Web.Dispatcher.HTTP.HTTP1.ResponseTest do
       end
     end
 
+    test "many field lines of `Connection` or `Transfer-Encoding` cost linear time" do
+      for line <- ["connection: a\r\n", "transfer-encoding: a\r\n"] do
+        # An interim response: its fields are read, and it has no body.
+        parse = fn count ->
+          bytes = "HTTP/1.1 100 Continue\r\n" <> String.duplicate(line, count) <> "\r\n"
+
+          Cost.reductions(fn ->
+            {:ok, _parser, [_status, _headers]} =
+              Response.parse(Response.new(make_ref(), "GET"), bytes)
+          end)
+        end
+
+        assert parse.(10_000) < 6 * parse.(2_500), line
+      end
+    end
+
     property "a long line in many small reads gives the same result as the bytes at once" do
       check all(
               sizes <- list_of(integer(0..300), length: 4),

@@ -318,10 +318,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
       Frame.encode({:window_update, 0, @connection_window - @default_window})
     ]
 
-    # The buffer of the socket is as large as its buffers of the system: a
-    # read then takes the data of the system in one call.
-    with {:ok, sizes} <- Transport.getopts(socket, [:sndbuf, :recbuf, :buffer]),
-         :ok <- Transport.setopts(socket, buffer: sizes |> Keyword.values() |> Enum.max()),
+    with :ok <- HTTP1.set_buffer(socket),
          :ok <- Transport.send(socket, preface),
          :ok <- if(mode == :active, do: Transport.setopts(socket, active: :once), else: :ok) do
       {:ok,

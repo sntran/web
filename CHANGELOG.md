@@ -2405,6 +2405,11 @@ All notable changes to this project are documented in this file.
   into one binary, also across the messages of the socket. A DATA frame
   with no data gives no piece, and does not start the receive timeout
   again.
+- The buffer of a socket of `fetch` for its reads (the option `buffer` of
+  `inet`) is as large as the receive buffer of the system, and 256 KiB at
+  most. Before, it was also as large as the send buffer of the system,
+  approximately 4 MB on the loopback interface. The inet driver keeps this
+  buffer for each socket, thus each idle connection of a pool kept 3.5 MB.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

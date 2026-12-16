@@ -184,11 +184,13 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
       assert HTTP2.open?(conn, :read)
     end
 
-    test "makes the buffer of the socket as large as its buffers of the system", context do
+    # See `Web.Dispatcher.HTTP.HTTP1.set_buffer/1`: the send buffer of the
+    # system does not count.
+    test "makes the buffer of the socket as large as its receive buffer, 256 KiB at most",
+         context do
       {conn, _server} = open(context)
-      {:ok, sizes} = :inet.getopts(conn.socket, [:sndbuf, :recbuf, :buffer])
-      assert sizes[:buffer] == Enum.max([sizes[:sndbuf], sizes[:recbuf], sizes[:buffer]])
-      assert sizes[:buffer] >= 65_536
+      {:ok, sizes} = :inet.getopts(conn.socket, [:recbuf, :buffer])
+      assert sizes[:buffer] == min(max(sizes[:recbuf], 65_536), 262_144)
     end
 
     test "is open after the SETTINGS frame of the server, and acknowledges it", context do

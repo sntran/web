@@ -25,6 +25,9 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
 
   @pattern {__MODULE__, :pattern}
 
+  # The largest buffer of a socket for its reads: see `set_buffer/1`.
+  @max_buffer 262_144
+
   # `request` has the reference and the parser of the response that comes,
   # and `streaming` the reference and the framing of a request body from a
   # stream.
@@ -55,10 +58,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
     transport = if scheme == :https, do: :ssl, else: :gen_tcp
     mode = Keyword.get(options, :mode, :active)
 
-    # The buffer of the socket is as large as its buffers of the system: a
-    # read then takes the data of the system in one call.
-    with {:ok, sizes} <- Transport.getopts(socket, [:sndbuf, :recbuf, :buffer]),
-         :ok <- Transport.setopts(socket, buffer: sizes |> Keyword.values() |> Enum.max()),
+    with :ok <- set_buffer(socket),
          :ok <- if(mode == :active, do: Transport.setopts(socket, active: :once), else: :ok) do
       conn = %__MODULE__{socket: socket, transport: transport, host: host(scheme, hostname, port)}
       {:ok, %{conn | mode: mode, proxy: Keyword.get(options, :proxy)}}
@@ -66,6 +66,22 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
       {:error, reason} ->
         Transport.close(socket)
         {:error, reason}
+    end
+  end
+
+  @doc """
+  Sets the buffer of the socket for its reads (the option `buffer` of
+  `inet`): as large as the receive buffer of the system, thus a read takes
+  the data of the system in one call, and 256 KiB at most. The inet driver
+  keeps a buffer of this size for each socket, also for an idle connection
+  of a pool. The send buffer of the system does not count: on the loopback
+  interface it is approximately 4 MB.
+  """
+  @spec set_buffer(term()) :: :ok | {:error, term()}
+  def set_buffer(socket) do
+    with {:ok, sizes} <- Transport.getopts(socket, [:recbuf, :buffer]) do
+      size = min(max(sizes[:recbuf], sizes[:buffer]), @max_buffer)
+      Transport.setopts(socket, buffer: size)
     end
   end
 

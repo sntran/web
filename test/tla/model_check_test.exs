@@ -1942,7 +1942,16 @@ defmodule Web.TLA.ModelCheckTest do
     end
 
     test "a query that goes past a file part that its reader did not read is found" do
-      assert_violates(SpecModel.check("FormDataParser", bug("no_discard")), "FileBeforeNext")
+      assert_violates(SpecModel.check("FormDataParser", bug("no_discard")), "KeepsFileBytes")
+    end
+
+    # The defect of a change of a live form: the freeze discarded the bytes
+    # of the file part, and the file of the static form had no bytes.
+    test "a freeze that discards the bytes of the file part is found" do
+      assert_violates(
+        SpecModel.check("FormDataParser", [bug("freeze_discards"), @freeze]),
+        "KeepsFileBytes"
+      )
     end
 
     # The defect that the property test found: an iteration discarded the

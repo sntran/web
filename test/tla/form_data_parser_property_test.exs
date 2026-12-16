@@ -18,6 +18,9 @@ defmodule Web.TLA.FormDataParserPropertyTest do
   #   * EntriesInOrder: the iteration gets the entries in the sequence of the
   #     body;
   #   * FileIntegrity: a file stream that ends has all the bytes of its part;
+  #   * KeepsFileBytes: with no cancel of the file stream, no iteration, and
+  #     a parse that does not fail, the file stream gets all the bytes of its
+  #     part, also after a freeze;
   #   * PromptStop and StreamEndsWithParser: a cancel, an abort, and a stop
   #     of the owner stop the parser, also when the source stalls, and the
   #     file stream is not readable after the stop.
@@ -49,6 +52,15 @@ defmodule Web.TLA.FormDataParserPropertyTest do
     ])
   end
 
+  # The operations that do not drop the bytes of the file.
+  defp keeping_operation do
+    frequency([
+      {2, constant(:get)},
+      {1, constant(:freeze)},
+      {2, tuple({constant(:read), integer(1..3)})}
+    ])
+  end
+
   property "each call gets an answer, a file ends with all its bytes or an error, and a stop is prompt" do
     check all(
             file <- binary(max_length: 40),
@@ -59,16 +71,34 @@ defmodule Web.TLA.FormDataParserPropertyTest do
             operations <- list_of(operation(), max_length: 6),
             max_runs: 80
           ) do
-      run = start(file, value, sizes, source_end)
+      run_operations(file, value, sizes, source_end, operations)
+    end
+  end
 
-      try do
-        run = Enum.reduce(operations, run, &operate/2)
-        run = finish(run)
-        check_properties(run, file, value)
-      after
-        Process.demonitor(run.parser_monitor, [:flush])
-        for pid <- [run.owner, run.reader, run.queue], is_pid(pid), do: Process.exit(pid, :kill)
-      end
+  # KeepsFileBytes in each run: a get and a freeze do not drop the bytes of
+  # the file part.
+  property "a get and a freeze keep the bytes of the file for its reader" do
+    check all(
+            file <- binary(min_length: 1, max_length: 40),
+            value <- string(:alphanumeric, max_length: 10),
+            sizes <- list_of(integer(1..12), max_length: 12),
+            operations <- list_of(keeping_operation(), min_length: 1, max_length: 4),
+            max_runs: 40
+          ) do
+      run_operations(file, value, sizes, :none, operations)
+    end
+  end
+
+  defp run_operations(file, value, sizes, source_end, operations) do
+    run = start(file, value, sizes, source_end)
+
+    try do
+      run = Enum.reduce(operations, run, &operate/2)
+      run = finish(run)
+      check_properties(run, file, value)
+    after
+      Process.demonitor(run.parser_monitor, [:flush])
+      for pid <- [run.owner, run.reader, run.queue], is_pid(pid), do: Process.exit(pid, :kill)
     end
   end
 
@@ -423,6 +453,10 @@ defmodule Web.TLA.FormDataParserPropertyTest do
     # FileIntegrity: an end of the stream comes only with all the bytes.
     if file_kind == :done, do: assert(file_result == file)
 
+    # KeepsFileBytes: only a cancel of the file stream, the iteration, and a
+    # parse that fails drop the bytes of the file.
+    if keeps_file?(run), do: assert({file_kind, file_result} == {:done, file})
+
     # PromptStop: a cancel, an abort, and a stop of the owner stop the
     # parser, also when the source stalls.
     if Enum.any?(run.stops, &(&1 in [:cancel, :abort, :owner])), do: assert(stopped?)
@@ -466,6 +500,11 @@ defmodule Web.TLA.FormDataParserPropertyTest do
   end
 
   defp no_source_error?(run), do: not match?({:error, _at}, run.source_end)
+
+  defp keeps_file?(run) do
+    is_pid(run.reader) and not run.file_canceled and run.stops == [] and no_source_error?(run) and
+      not Enum.any?(run.calls, &match?({:iter, _ref, _pid, _before_freeze?}, &1))
+  end
 
   defp readable?(pid) do
     match?(%{state: :readable}, Web.Stream.call(pid, :get_slots, nil))

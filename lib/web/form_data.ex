@@ -50,12 +50,17 @@ defmodule Web.FormData do
     * `get/2`, `get_all/2`, and `has/2` wait while a file before the entry
       is not read. Read that file first, or enumerate the form;
     * `append/4`, `set/4`, `delete/2`, and `Enum.into/2` first read the
-      rest of the body, and give a form with no process. The files of the
-      new form keep their `size`, but they have no bytes: the read
-      discards the bytes of the files. The Standard keeps the files.
+      rest of the body, and give a form with no process, as the Standard.
+      Each file keeps the bytes that no reader took, in memory:
+        * a file that the read finds has its bytes in memory, as a file
+          of the File API. You can read it more than one time;
+        * a file that has a stream keeps its stream. The read puts the
+          rest of the bytes of the file in the queue of the stream;
+        * a file that a reader read, or that the enumeration discarded,
+          has no more bytes. A read of it rejects with `Web.TypeError`.
 
-  The process of a live form stops when the process that called
-  `form_data/1` stops. A body of the type
+  The process of a live form, and the streams of its files, stop when the
+  process that called `form_data/1` stops. A body of the type
   `application/x-www-form-urlencoded` gives a form with no process.
   """
 
@@ -510,7 +515,9 @@ defmodule Web.FormData do
       owner_ref = Process.monitor(owner)
       Snapshot.restore(snapshot)
 
-      case :gen_statem.start_link(__MODULE__, {source, boundary, opts, snapshot, self()}, []) do
+      init_args = {source, boundary, Keyword.put(opts, :owner, owner), snapshot, self()}
+
+      case :gen_statem.start_link(__MODULE__, init_args, []) do
         {:ok, pid} = result ->
           send(caller, {reply_ref, result})
           owner_loop(pid, owner, owner_ref)
@@ -554,6 +561,7 @@ defmodule Web.FormData do
         nil ->
           data = %{
             parent: parent,
+            owner: Keyword.fetch!(opts, :owner),
             source_pid: nil,
             source_lock_released?: false,
             signal_subscription: subscription,
@@ -615,6 +623,7 @@ defmodule Web.FormData do
         # The parse is complete: each call that waits gets its answer.
         {:reply, entries, done_data} ->
           {:ok, done_data, actions} = resolve_pending(done_data)
+          Enum.each(entries, &hold_file_stream(&1, data.owner))
           {:stop_and_reply, :normal, [{:reply, from, {:ok, entries}} | actions], done_data}
 
         {:error, reason, next_data} ->
@@ -822,8 +831,7 @@ defmodule Web.FormData do
 
     defp advance(%{phase: :headers} = data) do
       case consume_headers(data) do
-        {:ok, %{phase: :file, current_file: %{mode: :discard}} = next_data} -> advance(next_data)
-        {:ok, %{phase: :file} = next_data} -> {:blocked, next_data}
+        {:ok, %{current_file: %{mode: :await_pull}} = next_data} -> {:blocked, next_data}
         {:ok, next_data} -> advance(next_data)
         {:error, reason, next_data} -> {:error, reason, next_data}
       end
@@ -838,8 +846,8 @@ defmodule Web.FormData do
 
     defp advance(%{phase: :file, current_file: %{mode: :await_pull}} = data), do: {:blocked, data}
 
-    defp advance(%{phase: :file, current_file: %{mode: :discard}} = data) do
-      case discard_file_body(data) do
+    defp advance(%{phase: :file} = data) do
+      case read_file_body(data) do
         {:ok, next_data} -> advance(next_data)
         {:error, reason, next_data} -> {:error, reason, next_data}
       end
@@ -954,34 +962,53 @@ defmodule Web.FormData do
       end
     end
 
-    defp discard_file_body(data) do
+    # The parser reads the rest of a file part that no reader pulls. The
+    # mode of the part tells where the bytes go: `:discard` drops them,
+    # `:buffer` puts them in the queue of the file stream, and `:collect`
+    # keeps them for a file with its bytes in memory.
+    defp read_file_body(data) do
       case scan_body(data.buffer, data.delimiter_prefix, data.retain_bytes) do
         {:data, emit, rest} ->
-          next_data = bump_file_size(%{data | buffer: rest}, byte_size(emit))
-
           continue_after_read(
-            next_data,
-            &discard_file_body/1,
+            take_file_bytes(%{data | buffer: rest}, emit),
+            &read_file_body/1,
             "Malformed multipart body: missing closing boundary"
           )
 
         {:boundary, emit, rest, transition} ->
-          next_data =
-            data |> bump_file_size(byte_size(emit)) |> finalize_file_part(rest, transition)
-
-          {:ok, next_data}
+          next_data = take_file_bytes(data, emit)
+          close_buffered_stream(next_data.current_file)
+          {:ok, finalize_file_part(next_data, rest, transition)}
 
         :need_more ->
           continue_after_read(
             data,
-            &discard_file_body/1,
+            &read_file_body/1,
             "Malformed multipart body: missing closing boundary"
           )
       end
     end
 
+    defp take_file_bytes(%{current_file: %{mode: :buffer} = current_file} = data, emit) do
+      if emit != "" do
+        ReadableStream.enqueue(current_file.stream_pid, Web.Uint8Array.from(emit))
+      end
+
+      bump_file_size(data, byte_size(emit))
+    end
+
+    defp take_file_bytes(%{current_file: %{mode: :collect} = current_file} = data, emit) do
+      current_file = %{current_file | chunks: [current_file.chunks | emit]}
+      bump_file_size(%{data | current_file: current_file}, byte_size(emit))
+    end
+
+    defp take_file_bytes(data, emit), do: bump_file_size(data, byte_size(emit))
+
+    defp close_buffered_stream(%{mode: :buffer, stream_pid: pid}), do: ReadableStream.close(pid)
+    defp close_buffered_stream(_current_file), do: :ok
+
     defp finalize_file_part(%{current_file: current_file} = data, rest, transition) do
-      finished_file = %{current_file.file | size: current_file.size}
+      finished_file = finished_file(current_file)
       {field_name, _old_value} = Enum.at(data.entries, current_file.entry_index)
 
       updated_entries =
@@ -992,6 +1019,16 @@ defmodule Web.FormData do
       |> Map.put(:current_file, nil)
       |> transition_after_boundary(rest, transition)
     end
+
+    # The file of a part that is complete. A file of the mode `:collect` has
+    # its bytes in memory, as a file of the File API. Each other file keeps
+    # its stream.
+    defp finished_file(%{mode: :collect} = current_file) do
+      bytes = IO.iodata_to_binary(current_file.chunks)
+      %{current_file.file | parts: [bytes], size: current_file.size}
+    end
+
+    defp finished_file(current_file), do: %{current_file.file | size: current_file.size}
 
     defp transition_after_boundary(data, _rest, :final) do
       data
@@ -1006,7 +1043,6 @@ defmodule Web.FormData do
     defp mark_done(data) do
       data
       |> release_source_lock()
-      |> Map.put(:entries, freeze_entries(data.entries, data.materializing?))
       |> Map.put(:phase, :done)
       |> Map.put(:ready?, true)
       |> Map.put(:materializing?, false)
@@ -1039,11 +1075,15 @@ defmodule Web.FormData do
       TypeError.exception("The file part is not complete: a read of its form went past it.")
     end
 
+    # A change of the form reads the rest of the body, and keeps the bytes of
+    # each file. The file part that the parser reads has a stream that a
+    # process can hold: the parser puts the rest of its bytes in the queue
+    # of that stream. Each later file part gets its bytes in memory: see
+    # `build_file_entry/4`.
     defp begin_materialization(%{materializing?: true} = data), do: data
 
     defp begin_materialization(%{current_file: %{mode: :await_pull} = current_file} = data) do
-      discard_child_stream(current_file.stream_pid, discard_error())
-      %{data | materializing?: true, current_file: %{current_file | mode: :discard}}
+      %{data | materializing?: true, current_file: %{current_file | mode: :buffer}}
     end
 
     defp begin_materialization(data), do: %{data | materializing?: true}
@@ -1299,20 +1339,14 @@ defmodule Web.FormData do
       ReadableStream.close(controller.pid)
     end
 
-    defp freeze_entries(entries, materialized?) do
-      Enum.map(entries, fn
-        {name, %File{} = file} -> {name, freeze_file(file, materialized?)}
-        entry -> entry
-      end)
-    end
+    # The parser stops after a change of the form. The owner of the form
+    # gets each file stream that the parser made: a stream stays while its
+    # owner is alive, thus the stream of a file of the new form keeps the
+    # bytes in its queue. See "Lifetime" in `Web.Stream`.
+    defp hold_file_stream({_name, %File{stream: %ReadableStream{controller_pid: pid}}}, owner),
+      do: Web.Stream.__usual_cast__(pid, {:adopt, owner})
 
-    defp freeze_file(%File{} = file, true) do
-      %{file | parts: [], stream: nil}
-    end
-
-    defp freeze_file(%File{} = file, false) do
-      %{file | parts: []}
-    end
+    defp hold_file_stream(_entry, _owner), do: :ok
 
     defp subscribe_signal(signal) do
       case AbortSignal.subscribe(signal) do
@@ -1586,7 +1620,8 @@ defmodule Web.FormData do
         file: file,
         entry_index: entry_index,
         stream_pid: nil,
-        mode: :discard,
+        mode: :collect,
+        chunks: [],
         size: 0
       }
 

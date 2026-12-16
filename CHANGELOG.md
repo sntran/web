@@ -2703,6 +2703,16 @@ All notable changes to this project are documented in this file.
   entry now replaces the first entry with the name, at its position, and
   the function removes the other entries with the name, as the
   XMLHttpRequest Standard specifies.
+- `Web.FormData.append/4`, `set/4`, `delete/2`, and `Enum.into/2` on a live
+  form discarded the bytes of each file: the files of the new form kept
+  their `size`, but `Web.Blob.text/1` gave `""`. Each file of the new form
+  now keeps the bytes that no reader took. A file that the change finds
+  has its bytes in memory, and a file that has a stream keeps its stream,
+  with the rest of its bytes in the queue. The process that called
+  `form_data/1` gets these streams. A file that a reader read, or that the
+  enumeration discarded, rejects a read with `Web.TypeError`.
+  `tla/FormDataParser.tla` has the property `KeepsFileBytes` and the `Bug`
+  value `"freeze_discards"`.
 
 ## [0.4.0] - 2026-04-17
 

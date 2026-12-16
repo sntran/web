@@ -25,8 +25,31 @@ defmodule Web.Security.FormsTest do
     {result, later - before}
   end
 
+  # The reductions of the parser of `form` after `fun`: a measure of the
+  # work of the parser from its start. The garbage collections of the
+  # parser add to its reductions.
+  defp parser_reductions(form, fun) do
+    result = fun.()
+    {:reductions, reductions} = Process.info(form.coordinator, :reductions)
+    {result, reductions}
+  end
+
   # The chunks of one byte of `body`, as a stream.
   defp byte_stream(body), do: ReadableStream.from(for <<byte::binary-size(1) <- body>>, do: byte)
+
+  # ---------------------------------------------------------------------------
+  # Data
+  # ---------------------------------------------------------------------------
+
+  # A multipart body with the boundary `B`.
+  defp multipart(parts), do: IO.iodata_to_binary([parts, "--B--\r\n"])
+
+  defp field(name, value),
+    do: ["--B\r\ncontent-disposition: form-data; name=\"", name, "\"\r\n\r\n", value, "\r\n"]
+
+  defp form(body, boundary \\ "B") do
+    Response.new(body, headers: [{"content-type", "multipart/form-data; boundary=" <> boundary}])
+  end
 
   # ---------------------------------------------------------------------------
   # FB-5: the parse of an urlencoded form copies its entries for each pair
@@ -80,6 +103,76 @@ defmodule Web.Security.FormsTest do
 
       assert large < 2.5 * small,
              "2,000 pairs free #{small} words, and 4,000 pairs free #{large} words"
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # FB-6: the parse of a multipart form copies its entries for each part
+  # ---------------------------------------------------------------------------
+
+  describe "FB-6: the number of parts of multipart/form-data" do
+    test "a parse does work that grows linearly with the number of parts" do
+      cost = fn count ->
+        body = multipart(for i <- 1..count, do: field("f#{i}", "v"))
+
+        freed_words(fn ->
+          {:fulfilled, form} = Web.Promise.wait(Response.form_data(form(body)))
+          FormData.get(form, "missing")
+        end)
+      end
+
+      {nil, small} = cost.(4_000)
+      {nil, large} = cost.(8_000)
+
+      assert large < 2.5 * small,
+             "4,000 parts free #{small} words, and 8,000 parts free #{large} words"
+    end
+
+    # A hibernation of the parser after each call collected all the entries
+    # each time.
+    test "an iteration does work that grows linearly with the number of parts" do
+      cost = fn count ->
+        body = multipart(for i <- 1..count, do: field("f#{i}", "v"))
+        {:fulfilled, form} = Web.Promise.wait(Response.form_data(form(body)))
+        parser_reductions(form, fn -> length(Enum.to_list(form)) end)
+      end
+
+      {1_000, small} = cost.(1_000)
+      {4_000, large} = cost.(4_000)
+
+      assert large < 6 * small,
+             "An iteration of 1,000 parts takes #{small} reductions, and of 4,000 parts " <>
+               "#{large} reductions"
+    end
+
+    # The parser searched the header section from its start again for each
+    # chunk.
+    test "a part in chunks of one byte: the parse does work that grows linearly with its size" do
+      cost = fn size ->
+        body =
+          multipart([
+            "--B\r\ncontent-disposition: form-data; name=\"a\"\r\nx-pad: ",
+            :binary.copy("p", size),
+            "\r\n\r\n",
+            :binary.copy("v", size),
+            "\r\n"
+          ])
+
+        response =
+          Response.new(byte_stream(body),
+            headers: [{"content-type", "multipart/form-data; boundary=B"}]
+          )
+
+        {:fulfilled, form} = Web.Promise.wait(Response.form_data(response))
+        parser_reductions(form, fn -> byte_size(FormData.get(form, "a")) end)
+      end
+
+      {8_000, small} = cost.(8_000)
+      {32_000, large} = cost.(32_000)
+
+      assert large < 6 * small,
+             "A part of 8,000 bytes takes #{small} reductions, and a part of 32,000 bytes " <>
+               "#{large} reductions"
     end
   end
 end

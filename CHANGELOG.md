@@ -2383,6 +2383,15 @@ All notable changes to this project are documented in this file.
   `form_data/1` on its body. Now the form gets its entries in one step.
   `Web.URLSearchParams.new/1` and a body in many small chunks also do work
   that grows linearly.
+- The live parser of a `multipart/form-data` body does work that grows
+  linearly with the number of parts. Before, the parser copied the list of
+  the entries for each part, and searched the list for each call. It also
+  hibernated after each call, and each hibernation collected all the
+  entries: an iteration of a form with many parts did work that grew as
+  the square of their number. Now the parser keeps the entries in an
+  index, and hibernates only after 1 second with no message. The search
+  for the end of a header section does not go back to its start for each
+  chunk: a body in chunks of one byte also does work that grows linearly.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

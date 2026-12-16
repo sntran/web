@@ -441,6 +441,13 @@ defmodule Web.FormData do
 
     @header_separator "\r\n\r\n"
 
+    # The parser hibernates when it gets no message for this time: the
+    # garbage collection then frees the memory of the reads, also the
+    # binaries of the body that the garbage refers to. A hibernation after
+    # each call collects all the entries each time: an iteration of many
+    # entries then does work that grows as the square of their number.
+    @hibernate_after 1_000
+
     def start_link(source, boundary, opts \\ []) do
       caller = self()
       owner = Keyword.get(opts, :owner, self())
@@ -541,7 +548,7 @@ defmodule Web.FormData do
 
       init_args = {source, boundary, Keyword.put(opts, :owner, owner), snapshot, self()}
 
-      case :gen_statem.start_link(__MODULE__, init_args, []) do
+      case :gen_statem.start_link(__MODULE__, init_args, hibernate_after: @hibernate_after) do
         {:ok, pid} = result ->
           send(caller, {reply_ref, result})
           owner_loop(pid, owner, owner_ref)
@@ -597,7 +604,12 @@ defmodule Web.FormData do
             buffer: "",
             phase: :opening,
             ready?: false,
-            entries: [],
+            # The entries by their index, the number of entries, and the
+            # index of the first entry of each name. Thus a parse with many
+            # parts does not copy a list for each part.
+            entries: %{},
+            count: 0,
+            first: %{},
             current_field: nil,
             current_file: nil,
             next_part_id: 1,
@@ -688,7 +700,7 @@ defmodule Web.FormData do
           abort_later(reason, data)
 
         :ignore ->
-          {:keep_state_and_data, hibernate_actions()}
+          :keep_state_and_data
       end
     end
 
@@ -735,12 +747,12 @@ defmodule Web.FormData do
       do: {:error, reason, next_data}
 
     defp reply_or_stop(data, reply_actions) do
-      {:keep_state, data, reply_actions ++ hibernate_actions()}
+      {:keep_state, data, reply_actions}
     end
 
     defp maybe_reply({:next_entry, index}, data) do
       cond do
-        index < length(data.entries) -> {:reply, {:found, Enum.at(data.entries, index)}}
+        index < data.count -> {:reply, {:found, Map.fetch!(data.entries, index)}}
         data.phase == :done -> {:reply, :done}
         true -> :need_more
       end
@@ -749,33 +761,45 @@ defmodule Web.FormData do
     defp maybe_reply(:await_ready, %{ready?: true}), do: {:reply, :ok}
 
     defp maybe_reply({:get, name}, data) do
-      case Enum.find(data.entries, fn {entry_name, _value} -> entry_name == name end) do
-        nil when data.phase == :done -> {:reply, nil}
-        nil -> :need_more
-        {_name, value} -> {:reply, value}
+      case data.first do
+        %{^name => index} -> {:reply, elem(Map.fetch!(data.entries, index), 1)}
+        _first when data.phase == :done -> {:reply, nil}
+        _first -> :need_more
       end
     end
 
     defp maybe_reply({:has, name}, data) do
-      case maybe_reply({:get, name}, data) do
-        {:reply, nil} -> {:reply, false}
-        {:reply, _value} -> {:reply, true}
-        :need_more -> :need_more
+      cond do
+        Map.has_key?(data.first, name) -> {:reply, true}
+        data.phase == :done -> {:reply, false}
+        true -> :need_more
       end
     end
 
-    defp maybe_reply({:get_all, name}, %{phase: :done, entries: entries}) do
-      values =
-        entries
-        |> Enum.filter(fn {entry_name, _value} -> entry_name == name end)
-        |> Enum.map(&elem(&1, 1))
-
+    defp maybe_reply({:get_all, name}, %{phase: :done} = data) do
+      values = for {^name, value} <- entry_list(data), do: value
       {:reply, values}
     end
 
-    defp maybe_reply(:entries, %{phase: :done, entries: entries}), do: {:reply, entries}
-    defp maybe_reply(:materialize, %{phase: :done, entries: entries}), do: {:reply, entries}
+    defp maybe_reply(:entries, %{phase: :done} = data), do: {:reply, entry_list(data)}
+    defp maybe_reply(:materialize, %{phase: :done} = data), do: {:reply, entry_list(data)}
     defp maybe_reply(_request, _data), do: :need_more
+
+    # The entries in the sequence of the body.
+    defp entry_list(%{count: count, entries: entries}) do
+      for index <- 0..(count - 1)//1, do: Map.fetch!(entries, index)
+    end
+
+    defp add_entry(data, name, value) do
+      index = data.count
+
+      %{
+        data
+        | entries: Map.put(data.entries, index, {name, value}),
+          count: index + 1,
+          first: Map.put_new(data.first, name, index)
+      }
+    end
 
     defp advance(%{phase: :done} = data), do: {:ok, data}
 
@@ -819,12 +843,18 @@ defmodule Web.FormData do
       end
     end
 
-    defp consume_headers(data) do
-      case :binary.match(data.buffer, @header_separator) do
+    # The header section of a part ends at the first empty line. The search
+    # starts at `from`: the bytes before it have no end of the section. Thus
+    # a body in many small chunks does not make the parser scan the same
+    # bytes again for each chunk.
+    defp consume_headers(data, from \\ 0) do
+      size = byte_size(data.buffer)
+
+      case :binary.match(data.buffer, @header_separator, scope: {from, size - from}) do
         {header_end, header_len} ->
           headers_binary = binary_part(data.buffer, 0, header_end)
           rest_offset = header_end + header_len
-          rest = binary_part(data.buffer, rest_offset, byte_size(data.buffer) - rest_offset)
+          rest = binary_part(data.buffer, rest_offset, size - rest_offset)
 
           case parse_part_headers(headers_binary) do
             {:ok, part_info} -> consume_part_headers(data, rest, part_info)
@@ -834,7 +864,7 @@ defmodule Web.FormData do
         :nomatch ->
           continue_after_read(
             data,
-            &consume_headers/1,
+            &consume_headers(&1, max(size - 3, 0)),
             "Malformed multipart body: part headers are incomplete"
           )
       end
@@ -856,7 +886,7 @@ defmodule Web.FormData do
 
           next_data =
             data
-            |> Map.put(:entries, data.entries ++ [{current_field.name, value}])
+            |> add_entry(current_field.name, value)
             |> Map.put(:current_field, nil)
             |> Map.put(:ready?, true)
             |> transition_after_boundary(rest, transition)
@@ -971,11 +1001,9 @@ defmodule Web.FormData do
     defp end_file_stream(_current_file), do: :ok
 
     defp finalize_file_part(%{current_file: current_file} = data, rest, transition) do
-      finished_file = finished_file(current_file)
-      {field_name, _old_value} = Enum.at(data.entries, current_file.entry_index)
-
-      updated_entries =
-        List.replace_at(data.entries, current_file.entry_index, {field_name, finished_file})
+      index = current_file.entry_index
+      %{^index => {field_name, _old_value}} = data.entries
+      updated_entries = Map.put(data.entries, index, {field_name, finished_file(current_file)})
 
       data
       |> Map.put(:entries, updated_entries)
@@ -1540,16 +1568,14 @@ defmodule Web.FormData do
 
     defp consume_part_headers(data, rest, {:file, file_info}) do
       part_id = data.next_part_id
-      entry_index = length(data.entries)
-      {file, current_file} = build_file_entry(data, file_info, part_id, entry_index)
+      {file, current_file} = build_file_entry(data, file_info, part_id, data.count)
 
       {:ok,
        %{
-         data
+         add_entry(data, file_info.name, file)
          | buffer: rest,
            phase: :file,
            ready?: true,
-           entries: data.entries ++ [{file_info.name, file}],
            current_file: current_file,
            next_part_id: part_id + 1
        }}
@@ -1702,8 +1728,6 @@ defmodule Web.FormData do
     defp normalize_stop_reason({:shutdown, reason}), do: reason
     defp normalize_stop_reason(:normal), do: nil
     defp normalize_stop_reason(reason), do: reason
-
-    defp hibernate_actions, do: [:hibernate]
   end
 end
 

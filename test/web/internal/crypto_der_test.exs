@@ -3,8 +3,10 @@ defmodule Web.Internal.Crypto.DERTest do
   # Cryptography API: see `Web.Internal.Crypto.DER`. The reader refuses each
   # encoding that DER does not allow.
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias Web.Internal.Crypto.DER
+  alias Web.Test.Cost
 
   @long :binary.copy("a", 200)
 
@@ -82,6 +84,70 @@ defmodule Web.Internal.Crypto.DERTest do
       assert DER.oid(<<>>) == :error
       assert DER.oid(<<0x2A, 0x80, 0x01>>) == :error
       assert DER.oid(<<0x2A, 0x86>>) == :error
+    end
+
+    test "reads a content of 128 bytes and refuses a longer content" do
+      arc = :binary.copy(<<0x81>>, 126) <> <<0x01>>
+      {:ok, {1, 2, value}} = DER.oid(<<0x2A, arc::binary>>)
+
+      assert DER.oid(content(DER.encode_oid({1, 2, value}))) == {:ok, {1, 2, value}}
+      assert DER.oid(<<0x2A, 0x81, arc::binary>>) == :error
+      assert DER.oid(:binary.copy(<<0x2A>>, 129)) == :error
+    end
+
+    # The decode of an arc of many bytes shifts a large integer for each
+    # byte. With no limit of the size, the cost grows as the square of the
+    # size.
+    test "the cost of a long content does not grow with its size" do
+      cost = fn size ->
+        content = <<0x2A>> <> :binary.copy(<<0xFF>>, size) <> <<0x01>>
+        Cost.reductions(fn -> DER.oid(content) end)
+      end
+
+      largest = cost.(126)
+      assert cost.(1_000) <= largest
+      assert cost.(100_000) <= largest
+    end
+
+    property "reads the arcs of a content of at most 128 bytes, and refuses a longer content" do
+      check all(
+              first <- integer(0..2),
+              second <- integer(0..39),
+              rest <- list_of(one_of([integer(0..200), integer(0..(2 ** 400))]), max_length: 12),
+              max_runs: 200
+            ) do
+        arcs = List.to_tuple([first, second | rest])
+        content = content(DER.encode_oid(arcs))
+
+        if byte_size(content) <= 128 do
+          assert DER.oid(content) == {:ok, arcs}
+        else
+          assert DER.oid(content) == :error
+        end
+      end
+    end
+  end
+
+  describe "the cost of the reader" do
+    # Each step of the reader takes a part of the data once: the cost grows
+    # in proportion to the size of the data.
+    test "grows in proportion to the count of elements and to the size of a content" do
+      sequence = fn count ->
+        bytes = DER.sequence_of(List.duplicate(DER.encode_integer(1), count))
+        Cost.reductions(fn -> {:ok, _elements} = DER.sequence(bytes) end)
+      end
+
+      integer = fn size ->
+        bytes = DER.element(0x02, <<1>> <> :binary.copy(<<0xAB>>, size))
+
+        Cost.reductions(fn ->
+          {:ok, 0x02, content} = DER.single(bytes)
+          {:ok, _value} = DER.integer(content)
+        end)
+      end
+
+      assert sequence.(100_000) <= 15 * sequence.(10_000)
+      assert integer.(1_000_000) <= 15 * integer.(100_000)
     end
   end
 

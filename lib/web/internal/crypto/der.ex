@@ -102,9 +102,19 @@ defmodule Web.Internal.Crypto.DER do
   def bit_string(<<0, bytes::binary>>), do: {:ok, bytes}
   def bit_string(_content), do: :error
 
-  @doc "The arcs of the content of an `OBJECT IDENTIFIER`."
+  # The longest content of an `OBJECT IDENTIFIER` that the reader decodes.
+  # Each object identifier of the library has at most 11 bytes, thus a
+  # longer content cannot match. The decode of an arc of many bytes makes
+  # a large integer, and each shift of the decode copies it: the work grows
+  # as the square of the size. With this limit, the work has a limit.
+  @max_oid 128
+
+  @doc """
+  The arcs of the content of an `OBJECT IDENTIFIER`. A content of more than
+  128 bytes is an error.
+  """
   @spec oid(binary()) :: {:ok, tuple()} | :error
-  def oid(content) when byte_size(content) > 0 do
+  def oid(content) when byte_size(content) in 1..@max_oid do
     case arcs(content, 0, []) do
       {:ok, [first | rest]} ->
         {:ok, List.to_tuple(first_arcs(first) ++ rest)}

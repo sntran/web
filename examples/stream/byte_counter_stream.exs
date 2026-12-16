@@ -1,133 +1,85 @@
-defmodule ByteCounterSink do
-  @moduledoc """
-  A writable stream that counts the total number of bytes written to it.
-  Its underlying sink is a map of functions, as in the Streams Standard.
-  """
+# A response body goes to two streams that count its bytes: a writable
+# stream, and a transform stream.
+#
+# With no argument, the script starts a small HTTP server on this machine,
+# thus it needs no network. With a URL, the script fetches that URL.
+#
+# Usage: mix run examples/stream/byte_counter_stream.exs [url]
 
-  alias Web.WritableStream
+use Web
 
-  @doc """
-  Returns the number of bytes of a chunk. A chunk of a response body is a
-  `Web.Uint8Array`. A chunk from a different source can be a binary.
-  """
-  @spec chunk_size(Web.Uint8Array.t() | iodata()) :: non_neg_integer()
-  def chunk_size(%Web.Uint8Array{byte_length: length}), do: length
-  def chunk_size(chunk), do: IO.iodata_length(chunk)
+alias Web.TransformStreamDefaultController
 
-  @doc """
-  Makes the writable stream. At the close, the process `notify` gets the
-  total number of bytes.
-  """
-  @spec new(pid()) :: WritableStream.t()
-  def new(notify) do
-    {:ok, counter} = Agent.start_link(fn -> 0 end)
+defmodule ByteCounter.Server do
+  # A plug for Bandit: each request gets five chunks of 1000 bytes.
+  import Plug.Conn
 
-    WritableStream.new(%{
-      write: fn chunk, _controller ->
-        Agent.update(counter, &(&1 + chunk_size(chunk)))
-      end,
-      close: fn _controller ->
-        send(notify, {:sink_counter_total, Agent.get(counter, & &1)})
-        Agent.stop(counter)
-      end
-    })
+  def init(options), do: options
+
+  def call(conn, _options) do
+    conn = send_chunked(conn, 200)
+
+    Enum.reduce(1..5, conn, fn _index, conn ->
+      {:ok, conn} = chunk(conn, String.duplicate("x", 1000))
+      conn
+    end)
   end
 end
 
-defmodule StreamByteCounterDemo do
-  @moduledoc """
-  Example demo that fetches a web resource using Web.fetch/1, then streams the response body
-  through two pipelines to count the total bytes: a pipe to a writable stream, and a pipe
-  through a transform stream.
+url =
+  case System.argv() do
+    [url | _rest] ->
+      url
 
-  Usage:
-    mix run examples/stream/byte_counter_stream.exs [url]
-  If no URL is provided, defaults to https://example.com
-  """
+    [] ->
+      {:ok, server} =
+        Bandit.start_link(plug: ByteCounter.Server, ip: :loopback, port: 0, startup_log: false)
 
-  use Web
-
-  @doc """
-  Entry point. Accepts an optional URL argument, fetches the resource, and counts the bytes of the response body.
-  """
-  def run do
-    run(System.argv())
+      {:ok, {_address, port}} = ThousandIsland.listener_info(server)
+      "http://127.0.0.1:#{port}/"
   end
 
-  def run([url | _]) do
-    do_count(url)
-  end
+IO.puts("fetch #{url}")
+response = await(fetch(url))
 
-  def run([]) do
-    url = "https://example.com"
-    do_count(url)
-  end
+# The body is a stream of `Uint8Array` chunks. A tee gives two branches
+# with the same chunks.
+[left, right] = ReadableStream.tee(response.body)
 
-  defp do_count(url) do
-    parent = self()
-    IO.puts("Fetching: #{url}")
+# The callbacks of a stream run in a process of the stream. Thus the counts
+# are in `:counters`, which each process can change.
+sink_count = :counters.new(1, [])
+transform_count = :counters.new(1, [])
 
-    try do
-      %Response{body: body_stream} = await(fetch(url))
-      [left, right] = ReadableStream.tee(body_stream)
+# 1. A writable stream. Its underlying sink is a map of functions, as in
+#    the Streams Standard.
+sink =
+  WritableStream.new(%{
+    write: fn chunk, _controller -> :counters.add(sink_count, 1, chunk.byte_length) end
+  })
 
-      sink_counter = ByteCounterSink.new(self())
-      {:ok, transform_counter_pid} = Agent.start_link(fn -> 0 end)
-
-      transform_counter =
-        TransformStream.new(%{
-          transform: fn chunk, controller ->
-            ReadableStreamDefaultController.enqueue(controller, chunk)
-
-            Agent.update(transform_counter_pid, fn total ->
-              total + ByteCounterSink.chunk_size(chunk)
-            end)
-
-            :ok
-          end,
-          flush: fn controller ->
-            ReadableStreamDefaultController.close(controller)
-            send(parent, {:transform_counter_total, Agent.get(transform_counter_pid, & &1)})
-            :ok
-          end
-        })
-
-      sink_pipe = ReadableStream.pipe_to(left, sink_counter)
-      transformed_readable = ReadableStream.pipe_through(right, transform_counter)
-
-      # Read the transform while the pipe runs: a branch of a tee that no
-      # process reads keeps its chunks.
-      combined =
-        Promise.all([
-          sink_pipe,
-          Response.text(Response.new(transformed_readable))
-        ])
-
-      [_pipe_ok, _transform_body] = await(combined)
-
-      sink_total = await_total(:sink_counter_total)
-      transform_total = await_total(:transform_counter_total)
-
-      IO.puts("URL: #{url}")
-      IO.puts("Sink bytes:      #{sink_total}")
-      IO.puts("Transform bytes: #{transform_total}")
-      IO.puts("Totals match?:   #{sink_total == transform_total}")
-
-      Agent.stop(transform_counter_pid)
-    rescue
-      e ->
-        IO.puts("Failed to fetch #{url}: #{Exception.message(e)}")
+# 2. A transform stream. It counts each chunk, and gives the chunk to its
+#    readable side with no change.
+counter =
+  TransformStream.new(%{
+    transform: fn chunk, controller ->
+      :counters.add(transform_count, 1, chunk.byte_length)
+      TransformStreamDefaultController.enqueue(controller, chunk)
     end
-  end
+  })
 
-  defp await_total(tag) do
-    receive do
-      {^tag, total} -> total
-    after
-      1_000 ->
-        raise "timed out waiting for #{inspect(tag)}"
-    end
-  end
-end
+# `pipe_to/3` returns a promise at once, and the pipe runs in the
+# background. Thus the script reads the two branches at the same time.
+pipe = ReadableStream.pipe_to(left, sink)
 
-StreamByteCounterDemo.run()
+text =
+  right
+  |> ReadableStream.pipe_through(counter)
+  |> ReadableStream.pipe_through(TextDecoderStream.new())
+  |> Enum.join()
+
+await(pipe)
+
+IO.puts("text:            #{String.length(text)} characters")
+IO.puts("writable stream: #{:counters.get(sink_count, 1)} bytes")
+IO.puts("transform:       #{:counters.get(transform_count, 1)} bytes")

@@ -79,7 +79,7 @@ IO.puts("5. a governor: six requests, two at a time")
 governor = CountingGovernor.new(2)
 started = System.monotonic_time(:millisecond)
 
-statuses =
+count =
   for index <- 1..6 do
     Governor.with(governor, fn ->
       fetch(base <> "/lines?#{index}") |> Promise.then(&Response.text/1)
@@ -89,4 +89,4 @@ statuses =
   |> await()
   |> length()
 
-IO.puts("   #{statuses} responses in #{System.monotonic_time(:millisecond) - started} ms")
+IO.puts("   #{count} responses in #{System.monotonic_time(:millisecond) - started} ms")

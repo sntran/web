@@ -29,7 +29,12 @@ defmodule Web.Internal.EventStream do
   # `parse/2` gives the actions of the event source, in their sequence:
   #
   #   * `{:retry, ms}`: a field `retry` with only ASCII digits. The event
-  #     source sets its reconnection time;
+  #     source sets its reconnection time. A value larger than
+  #     4294967295 ms, the longest time of a timer of Erlang/OTP, gives
+  #     4294967295 ms. The parser does not convert a value with more than
+  #     10 digits after its leading zeros: such a value is larger. Thus the
+  #     cost of a value is linear in its length, and a long value does not
+  #     stop the process;
   #   * `{:dispatch, id, type, data}`: the steps "dispatch the event". The
   #     event source sets its last event ID string to `id` (step 1). `data`
   #     is `nil` when the data buffer was empty (step 2): there is no
@@ -37,6 +42,8 @@ defmodule Web.Internal.EventStream do
   #
   # At the end of the body, the event source drops the parser: an event
   # with no blank line after it is not dispatched.
+
+  alias Web.Internal.Ascii
 
   defstruct phase: :bom, pending: "", skip_lf: false, data: [], type: "", id: ""
 
@@ -50,11 +57,15 @@ defmodule Web.Internal.EventStream do
         }
 
   @type action ::
-          {:retry, non_neg_integer()}
+          {:retry, 0..4_294_967_295}
           | {:dispatch, String.t(), String.t() | nil, String.t() | nil}
 
   @bom <<0xEF, 0xBB, 0xBF>>
   @replacement "�"
+
+  # The largest reconnection time: the longest time of a timer of
+  # Erlang/OTP, in milliseconds. It has 10 digits.
+  @max_retry 4_294_967_295
 
   @doc """
   A parser for a new stream. The last event ID buffer starts with the last
@@ -128,7 +139,7 @@ defmodule Web.Internal.EventStream do
 
   defp field(stream, "retry", value, acc) do
     if digits?(value),
-      do: {[{:retry, String.to_integer(value)} | acc], stream},
+      do: {[{:retry, retry(value)} | acc], stream},
       else: {acc, stream}
   end
 
@@ -138,6 +149,18 @@ defmodule Web.Internal.EventStream do
   # integer.
   defp digits?(""), do: false
   defp digits?(value), do: for(<<byte <- value>>, reduce: true, do: (ok -> ok and byte in ?0..?9))
+
+  # The value of the digits, at most `@max_retry`. The conversion of a long
+  # digit string costs more than linear time, and it raises
+  # `SystemLimitError` for more than approximately 1262000 digits. Thus the
+  # parser converts 10 digits at most.
+  defp retry(digits) do
+    case Ascii.trim_leading(digits, &(&1 == ?0)) do
+      "" -> 0
+      digits when byte_size(digits) > 10 -> @max_retry
+      digits -> min(String.to_integer(digits), @max_retry)
+    end
+  end
 
   # The steps "dispatch the event". The data buffer is a list of the values
   # of the fields `data`, the last one first: each one is followed by an LF,

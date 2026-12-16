@@ -2375,6 +2375,15 @@ All notable changes to this project are documented in this file.
   on the network. The limit applies to `fetch`, `Web.EventSource`,
   `Web.WebSocket`, and `Web.WebSocketStream`. A socket of `Web.connect/2`
   has no limit. This is the class of defect of CVE-2026-143856 in Mint.
+- `Web.EventSource`: the field `retry` of an event stream does not convert
+  a value of more than 10 digits (after its leading zeros) to an integer.
+  Such a value gives 4294967295 ms, the longest reconnection time, as a
+  shorter value that is larger than 4294967295 ms. Before, a server could
+  send a value of more than approximately 1,262,000 digits: the
+  conversion stopped the event source with `SystemLimitError`, with no
+  event `error`, and the ready state stayed OPEN. The cost of the
+  conversion also grew faster than the length: 1,000,000 digits used the
+  processor for approximately 0.2 seconds.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

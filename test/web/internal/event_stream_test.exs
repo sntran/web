@@ -7,6 +7,8 @@ defmodule Web.Internal.EventStreamTest do
 
   alias Web.Internal.EventStream
 
+  @max_retry 4_294_967_295
+
   # Parses the chunks, one at a time, and gives all the actions.
   defp parse(chunks, last_event_id \\ "") do
     {actions, _parser} =
@@ -68,9 +70,14 @@ defmodule Web.Internal.EventStreamTest do
     if String.contains?(value, <<0>>), do: state, else: %{state | id: value}
   end
 
+  # The library keeps a reconnection time of 4294967295 ms at most: the
+  # longest time of a timer of Erlang/OTP.
   defp reference_field("retry", value, state) do
     if value =~ ~r/\A[0-9]+\z/,
-      do: %{state | actions: [{:retry, String.to_integer(value)} | state.actions]},
+      do: %{
+        state
+        | actions: [{:retry, min(String.to_integer(value), @max_retry)} | state.actions]
+      },
       else: state
   end
 
@@ -87,6 +94,7 @@ defmodule Web.Internal.EventStreamTest do
       member_of(["", " ", "  x", "a b", "1", "042", "1a", "-1", "é", "€", "😀", "x:y", <<0>>]),
       member_of([<<0xE2, 0x82>>, <<0xF0, 0x80>>, <<0xFF>>, <<0xEF, 0xBB, 0xBF>>, <<0xC3>>]),
       string(:printable, max_length: 6),
+      string(?0..?9, min_length: 9, max_length: 14),
       binary(max_length: 4)
     ])
   end
@@ -348,8 +356,48 @@ defmodule Web.Internal.EventStreamTest do
       assert parse(["retry\nretry:\nretry:1a\nretry:-1\nretry:1.5\nretry:١\nretry: 1 \n"]) == []
     end
 
-    test "a large retry value is an integer" do
-      assert parse(["retry:99999999999999999999\n"]) == [{:retry, 99_999_999_999_999_999_999}]
+    test "a retry value larger than 4294967295 gives 4294967295" do
+      assert parse(["retry:4294967295\nretry:4294967296\nretry:9999999999\n"]) == [
+               {:retry, @max_retry},
+               {:retry, @max_retry},
+               {:retry, @max_retry}
+             ]
+    end
+
+    test "a retry value with more than 10 digits after its leading zeros gives 4294967295" do
+      assert parse(["retry:99999999999999999999\nretry:10000000000\n"]) == [
+               {:retry, @max_retry},
+               {:retry, @max_retry}
+             ]
+    end
+
+    test "the leading zeros of a retry value do not count" do
+      zeros = :binary.copy("0", 100)
+
+      assert parse(["retry:#{zeros}3000\nretry:#{zeros}\nretry:#{zeros}4294967295\n"]) == [
+               {:retry, 3000},
+               {:retry, 0},
+               {:retry, @max_retry}
+             ]
+    end
+
+    # `String.to_integer/1` raises `SystemLimitError` for more than
+    # approximately 1262000 digits, and its cost grows faster than the
+    # length. The parser does not convert such a value.
+    test "a retry value with two million digits gives 4294967295 with no conversion" do
+      digits = :binary.copy("9", 2_000_000)
+      assert parse(["retry: ", digits, "\ndata: x\n\n"]) |> hd() == {:retry, @max_retry}
+    end
+
+    property "a retry value is its integer, at most 4294967295" do
+      check all(
+              zeros <- string(?0..?0, max_length: 12),
+              digits <- string(?0..?9, min_length: 1, max_length: 24)
+            ) do
+        value = zeros <> digits
+        expected = min(String.to_integer(value), @max_retry)
+        assert parse(["retry:", value, "\n"]) == [{:retry, expected}]
+      end
     end
 
     test "names are compared with case" do

@@ -16,7 +16,11 @@ defmodule Web.TLA.MixedSharingPropertyTest do
   #     most.
   #   * EachRequestAnswered: each request has its answer. Bandit closes a
   #     connection at once after its limit of requests: then a request that
-  #     the server can have processed gets the error of the close.
+  #     the server can have processed gets the error of the close. A
+  #     request that the server did not process (a GOAWAY frame) goes again
+  #     2 times at most, as in Chromium: with a limit of 2 requests for each
+  #     connection and 5 requests at the same time, a request can get the
+  #     GOAWAY frame of 3 connections, and then the error `:unprocessed`.
   #   * SlotsBack: each slot came back to the pool.
   #   * NoOrphan: the server has one connection for each connection of the
   #     client that has an owner: the shared connection, or an idle
@@ -92,6 +96,10 @@ defmodule Web.TLA.MixedSharingPropertyTest do
 
             # A connection that Bandit closed at its limit of requests.
             {:rejected, %Web.TypeError{cause: :closed}} when max_requests > 0 ->
+              :ok
+
+            # The third GOAWAY frame for a request: see EachRequestAnswered.
+            {:rejected, %Web.TypeError{cause: {:http2, :unprocessed}}} when max_requests > 0 ->
               :ok
           end
         end

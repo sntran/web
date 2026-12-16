@@ -31,6 +31,13 @@ defmodule Web.Internal.Secret do
   #     dictionary and the messages in the mailbox. Elixir shows it only
   #     with `handle_sasl_reports: true`, and shows the dictionary and the
   #     messages only at the level `:debug`.
+  #
+  # ## The Inspect output
+  #
+  # The `Inspect` of `Web.URL`, `Web.WebSocket`, `Web.WebSocketStream`, and
+  # `Web.EventSource` uses `url/1` and `term/1`: a log or the crash report
+  # of a process of the application that keeps such a value shows no
+  # password.
 
   alias Web.Internal.Ascii
 
@@ -55,9 +62,16 @@ defmodule Web.Internal.Secret do
   """
   @spec term(term()) :: term()
   def term(%Web.URL{} = url), do: url(url)
-  def term(%Web.WebSocket{url: href} = socket), do: %{socket | url: href(href)}
-  def term(%Web.WebSocketStream{url: href} = stream), do: %{stream | url: href(href)}
-  def term(%Web.EventSource{url: href} = source), do: %{source | url: href(href)}
+
+  def term(%Web.WebSocket{url: href} = socket) when is_binary(href),
+    do: %{socket | url: href(href)}
+
+  def term(%Web.WebSocketStream{url: href} = stream) when is_binary(href),
+    do: %{stream | url: href(href)}
+
+  def term(%Web.EventSource{url: href} = source) when is_binary(href),
+    do: %{source | url: href(href)}
+
   def term(map) when is_map(map), do: map |> :maps.to_list() |> list() |> :maps.from_list()
   def term(list) when is_list(list), do: list(list)
 

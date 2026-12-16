@@ -484,3 +484,10 @@ defmodule Web.WebSocket do
     end
   end
 end
+
+defimpl Inspect, for: Web.WebSocket do
+  # The URL of the socket can have a password. The output has the fixed text
+  # `[REDACTED]` in its place: see `Web.Internal.Secret`. `url/1` keeps the
+  # password.
+  def inspect(socket, opts), do: Inspect.Any.inspect(Web.Internal.Secret.term(socket), opts)
+end

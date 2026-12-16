@@ -259,3 +259,10 @@ defmodule Web.WebSocketStream do
     Engine.close(stream.address, stream.cells, Frame.close_payload(code, reason))
   end
 end
+
+defimpl Inspect, for: Web.WebSocketStream do
+  # The URL of the socket can have a password. The output has the fixed text
+  # `[REDACTED]` in its place: see `Web.Internal.Secret`. The struct keeps
+  # the password.
+  def inspect(stream, opts), do: Inspect.Any.inspect(Web.Internal.Secret.term(stream), opts)
+end

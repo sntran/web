@@ -138,6 +138,17 @@ defmodule Web.EventSourceTest do
       assert {EventSource.connecting(), EventSource.open(), EventSource.closed()} == {0, 1, 2}
     end
 
+    # A crash report or a log can have the inspect output of the handle.
+    test "the inspect output has [REDACTED] in the place of the password", %{url: url} do
+      url = String.replace(url, "http://", "http://user:s3cret@")
+      source = EventSource.new(url)
+
+      assert inspect(source) =~ ~s(url: "http://user:[REDACTED]@)
+      refute inspect(source) =~ "s3cret"
+      assert EventSource.url(source) == url
+      EventSource.close(source)
+    end
+
     test "the request has the method GET and the headers of the Standard", %{url: url} do
       {source, _conn, request} = connect(url)
       assert request.method == "GET"

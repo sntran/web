@@ -110,6 +110,23 @@ defmodule Web.Internal.SecretTest do
     end
   end
 
+  describe "the Inspect output of a handle" do
+    test "has the fixed text in the place of the password, and a URL that is not text stays" do
+      socket = %Web.WebSocket{address: self(), url: "ws://u:secret@h/", protocols: [], cells: nil}
+      assert inspect(socket) =~ ~s(url: "ws://u:#{@hidden}@h/")
+      refute inspect(socket) =~ "secret"
+
+      for handle <- [
+            %{socket | url: nil},
+            %Web.WebSocketStream{address: nil, url: nil, opened: nil, closed: nil, cells: nil},
+            %Web.EventSource{address: nil, url: nil, with_credentials: false, ready: nil}
+          ] do
+        assert Secret.term(handle) == handle
+        assert inspect(handle) =~ "url: nil"
+      end
+    end
+  end
+
   describe "format_status/1" do
     test "examines each value of the status" do
       url = Web.URL.new("ws://user:secret@example.com/")

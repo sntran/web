@@ -30,6 +30,15 @@ defmodule Web.URL do
   For example, `port(url, nil)` does not change the port, and
   `hash(url, nil)` gives the fragment `"null"`. The empty string clears a
   port, a query, or a fragment.
+
+  ## Inspect
+
+  The `inspect` output of a URL shows `"[REDACTED]"` in the place of the
+  password: a log or a crash report does not show it. `href/1` and
+  `to_string/1` keep the password, as the Standard specifies.
+
+      iex> inspect(Web.URL.new("https://user:secret@example.com/"))
+      ~s(#Web.URL<"https://user:[REDACTED]@example.com/">)
   """
 
   defguardp alpha?(char) when char in ?A..?Z or char in ?a..?z
@@ -1262,7 +1271,10 @@ end
 defimpl Inspect, for: Web.URL do
   import Inspect.Algebra
 
+  # The output has the fixed text `[REDACTED]` in the place of the password:
+  # see `Web.Internal.Secret`. `Web.URL.href/1` and `to_string/1` keep the
+  # password, as the URL Standard specifies.
   def inspect(url, _opts) do
-    concat(["#Web.URL<", inspect(Web.URL.href(url)), ">"])
+    concat(["#Web.URL<", inspect(Web.URL.href(Web.Internal.Secret.url(url))), ">"])
   end
 end

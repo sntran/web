@@ -1468,6 +1468,9 @@ when a caller gets the file before the end of its part: a file part that no
 caller gets keeps its bytes in memory, and an enumeration stops the stream
 of a file when it goes past it.
 
+The value of a field is the UTF-8 decode of its bytes, as the Fetch Standard
+specifies: the bytes that are not UTF-8 become U+FFFD.
+
 A body that is not valid rejects `form_data/1` with `Web.TypeError`. These
 limits also reject it: a boundary of more than 70 bytes (RFC 2046), and a
 header section of a part that is too large.

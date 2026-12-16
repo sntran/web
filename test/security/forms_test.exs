@@ -290,4 +290,22 @@ defmodule Web.Security.FormsTest do
       refute log =~ "terminating"
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # FB-11: the value of a field is not decoded as UTF-8
+  # ---------------------------------------------------------------------------
+
+  describe "FB-11: the value of a field" do
+    test "the value of a field is the UTF-8 decode of its bytes, as the Fetch Standard specifies" do
+      body = multipart([field("a", <<"v", 0xFE, 0xFF>>), field("b", <<0xEF, 0xBB, 0xBF, "w">>)])
+      {:fulfilled, form} = Web.Promise.wait(Response.form_data(form(body)))
+
+      assert FormData.get(form, "a") == "v\uFFFD\uFFFD"
+
+      # "UTF-8 decode without BOM" of the Encoding Standard does not remove
+      # a byte order mark: it becomes U+FEFF. Chromium and Gecko keep it
+      # also.
+      assert FormData.get(form, "b") == "\uFEFFw"
+    end
+  end
 end

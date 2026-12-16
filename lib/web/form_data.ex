@@ -68,6 +68,11 @@ defmodule Web.FormData do
         * a file that a reader read, or that the enumeration discarded,
           has no more bytes. A read of it rejects with `Web.TypeError`.
 
+  The value of a field is the UTF-8 decode without BOM of its bytes, as
+  the Fetch Standard specifies: each sequence of bytes that is not valid
+  UTF-8 becomes U+FFFD, and a byte order mark stays as U+FEFF. The bytes
+  of a file stay as they are.
+
   The parse of a body that is not valid fails with `Web.TypeError`. These
   limits also make the parse fail:
 
@@ -1013,7 +1018,7 @@ defmodule Web.FormData do
           )
 
         {:boundary, emit, rest, transition} ->
-          value = IO.iodata_to_binary([current_field.chunks, emit])
+          value = utf8_decode_without_bom(IO.iodata_to_binary([current_field.chunks, emit]))
 
           next_data =
             data
@@ -1237,6 +1242,14 @@ defmodule Web.FormData do
 
     defp buffer_file_part(%{current_file: current_file} = data),
       do: %{data | current_file: %{current_file | mode: :buffer}}
+
+    # The value of a field is the UTF-8 decode without BOM of its bytes, as
+    # the steps of `formData()` of the Fetch Standard specify: each
+    # sequence of bytes that is not valid UTF-8 becomes U+FFFD, and a byte
+    # order mark stays.
+    defp utf8_decode_without_bom(bytes) do
+      if String.valid?(bytes), do: bytes, else: String.replace_invalid(bytes, "\uFFFD")
+    end
 
     defp scan_body(buffer, delimiter_prefix, retain_bytes),
       do:

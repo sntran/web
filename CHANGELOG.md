@@ -2420,6 +2420,11 @@ All notable changes to this project are documented in this file.
 - A part header of a multipart body that is not UTF-8 rejects
   `form_data/1` with `Web.TypeError`. Before, the parser process failed:
   the call got an exit, and the log got a crash report.
+- The value of a field of a multipart body is the UTF-8 decode without
+  BOM of its bytes, as the Fetch Standard specifies: each sequence of
+  bytes that is not valid UTF-8 becomes U+FFFD, and a byte order mark
+  stays as U+FEFF, as in browsers. Before, the value kept the bytes: a
+  value that was not a valid string went to the code that expects text.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

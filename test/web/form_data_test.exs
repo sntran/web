@@ -1710,6 +1710,36 @@ defmodule Web.FormDataTest do
       refute log =~ "terminating"
       refute log =~ "[error]"
     end
+
+    # The steps of `formData()` of the Fetch Standard: the value of a field
+    # is the UTF-8 decode without BOM of its bytes. The bytes of a file stay
+    # as they are.
+    property "the value of a field is the UTF-8 decode of its bytes, and a file keeps its bytes" do
+      boundary = "decode-boundary"
+
+      check all(
+              bytes <-
+                one_of([
+                  binary(),
+                  map(binary(), &(<<0xEF, 0xBB, 0xBF>> <> &1)),
+                  map(
+                    list_of(member_of([<<0xC3>>, <<0xA9>>, <<0xED, 0xA0, 0x80>>, "a"])),
+                    &Enum.join/1
+                  )
+                ]),
+              :binary.match(bytes, "\r\n--" <> boundary) == :nomatch
+            ) do
+        payload =
+          multipart_payload(boundary, [
+            %{name: "field", value: bytes},
+            %{name: "upload", filename: "f.bin", value: bytes}
+          ])
+
+        form = Web.FormData.parse(payload, boundary)
+        assert Web.FormData.get(form, "field") == String.replace_invalid(bytes, "�")
+        assert read_file(Web.FormData.get(form, "upload")) == {:ok, bytes}
+      end
+    end
   end
 
   test "multipart parser implementation is no longer public" do

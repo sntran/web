@@ -173,7 +173,7 @@ defmodule Web.Dispatcher.HTTP.TunnelTest do
     end
 
     test "is an error when the connection does not open", context do
-      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false])
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
       {:ok, port} = :inet.port(listener)
 
       # The handshake of TLS fails: the process of the connection then has

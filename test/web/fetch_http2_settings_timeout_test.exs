@@ -58,7 +58,9 @@ defmodule Web.FetchHTTP2SettingsTimeoutTest do
   # ---------------------------------------------------------------------------
 
   defp listen(:gen_tcp) do
-    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+    {:ok, listener} =
+      :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
     {:ok, port} = :inet.port(listener)
     on_exit(fn -> :gen_tcp.close(listener) end)
     %{transport: :gen_tcp, listener: listener, port: port, base: "http://localhost:#{port}"}
@@ -72,7 +74,8 @@ defmodule Web.FetchHTTP2SettingsTimeoutTest do
       reuseaddr: true,
       certfile: Path.join(@ssl_directory, "test_server_cert.pem"),
       keyfile: Path.join(@ssl_directory, "test_server_key.pem"),
-      alpn_preferred_protocols: ["h2"]
+      alpn_preferred_protocols: ["h2"],
+      ip: {127, 0, 0, 1}
     ]
 
     {:ok, listener} = :ssl.listen(0, options)

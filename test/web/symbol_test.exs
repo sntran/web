@@ -104,7 +104,7 @@ defmodule Web.SymbolTest do
     end
 
     test "a socket closes it" do
-      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false])
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
       {:ok, port} = :inet.port(listener)
       socket = Web.connect("127.0.0.1:#{port}")
       {:ok, _accepted} = :gen_tcp.accept(listener, 1_000)

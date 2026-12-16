@@ -188,7 +188,9 @@ defmodule Web.Dispatcher.HTTPProcessTest do
     # 100 bytes more than its bytes, and the limit of a held body counts
     # only the bytes. Small pieces join: a reader gets pieces of 1 KiB.
     test "joins the small pieces of the messages of the network" do
-      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, listener} =
+        :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
       {:ok, port} = :inet.port(listener)
       test = self()
 

@@ -36,7 +36,13 @@ defmodule Web.FetchSignalTest do
       {:ok, pid} =
         Task.start(fn ->
           {:ok, listen_socket} =
-            :gen_tcp.listen(0, [:binary, packet: :raw, active: false, reuseaddr: true])
+            :gen_tcp.listen(0, [
+              :binary,
+              packet: :raw,
+              active: false,
+              reuseaddr: true,
+              ip: {127, 0, 0, 1}
+            ])
 
           {:ok, port} = :inet.port(listen_socket)
           send(parent, {:port, port})

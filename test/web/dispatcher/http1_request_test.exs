@@ -181,7 +181,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1.RequestTest do
     # A request that Mint accepts: a method and names of tokens, values of
     # visible ASCII, SP, and HTAB, and a target of URL bytes.
     property "are the bytes of Mint.HTTP1" do
-      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false])
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
       {:ok, port} = :inet.port(listener)
 
       check all(

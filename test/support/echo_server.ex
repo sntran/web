@@ -18,7 +18,13 @@ defmodule Web.Test.EchoServer do
   @spec start(pid()) :: non_neg_integer()
   def start(parent) do
     {:ok, listen_socket} =
-      :gen_tcp.listen(0, [:binary, packet: :raw, active: false, reuseaddr: true])
+      :gen_tcp.listen(0, [
+        :binary,
+        packet: :raw,
+        active: false,
+        reuseaddr: true,
+        ip: {127, 0, 0, 1}
+      ])
 
     {:ok, port} = :inet.port(listen_socket)
     {:ok, pid} = Task.start(fn -> accept_loop(listen_socket, parent) end)

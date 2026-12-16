@@ -61,7 +61,9 @@ defmodule Web.TLA.SocketFlowConformanceTest do
 
     pid =
       spawn_link(fn ->
-        {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+        {:ok, listener} =
+          :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
         {:ok, port} = :inet.port(listener)
         send(test, {:port, port})
         {:ok, socket} = :gen_tcp.accept(listener)

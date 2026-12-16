@@ -24,27 +24,58 @@ defmodule Web.Security.WireTest do
   # static table of HPACK.
   @ok <<0x88>>
 
-  # A raw HTTP/1.1 server on all the IPv4 addresses of the machine. Each
-  # address of 127.0.0.0/8 is a different host for the client, thus one
-  # listener serves many origins. `respond` gets the port and the request
-  # target, and gives the bytes of the response. Each connection stays
-  # open until the client closes it. The links stop the server and its
-  # connections at the end of the test.
+  # A raw HTTP/1.1 server for the first `count` origins. Each origin has a
+  # different address of 127.0.0.0/8, thus a different host for the
+  # client. The server has a listener on each of these addresses, and all
+  # the listeners have the same port. `respond` gets the port and the
+  # request target, and gives the bytes of the response. Each connection
+  # stays open until the client closes it. The links stop the server and
+  # its connections at the end of the test.
   defmodule Origins do
     @moduledoc false
 
-    def start(respond, options \\ []) do
-      {:ok, listen} =
-        :gen_tcp.listen(
-          0,
-          Keyword.get(options, :raw, []) ++
-            [:binary, active: false, reuseaddr: true, ip: {0, 0, 0, 0}, backlog: 1024]
-        )
+    # The address of origin number `index`: an address of 127.0.0.0/8.
+    def address(index), do: {127, 0, div(index, 250), rem(index, 250) + 2}
 
-      {:ok, port} = :inet.port(listen)
-      {:ok, pid} = Task.start_link(fn -> accept(listen, port, respond) end)
-      :ok = :gen_tcp.controlling_process(listen, pid)
+    def start(count, respond, options \\ []) do
+      socket_options =
+        Keyword.get(options, :raw, []) ++ [:binary, active: false, reuseaddr: true, backlog: 1024]
+
+      {port, listeners} = listen(Enum.map(0..(count - 1), &address/1), socket_options)
+
+      for listener <- listeners do
+        {:ok, pid} = Task.start_link(fn -> accept(listener, port, respond) end)
+        :ok = :gen_tcp.controlling_process(listener, pid)
+      end
+
       port
+    end
+
+    # The system gives a free port for the first address. The listeners of
+    # the other addresses use that port. When a different socket has that
+    # port on one of these addresses, the server closes its listeners and
+    # starts again with a new port.
+    defp listen([first | others] = addresses, options) do
+      {:ok, listener} = :gen_tcp.listen(0, [ip: first] ++ options)
+      {:ok, port} = :inet.port(listener)
+
+      case listen_each(others, port, options, [listener]) do
+        {:ok, listeners} -> {port, listeners}
+        :eaddrinuse -> listen(addresses, options)
+      end
+    end
+
+    defp listen_each([], _port, _options, listeners), do: {:ok, listeners}
+
+    defp listen_each([address | others], port, options, listeners) do
+      case :gen_tcp.listen(port, [ip: address] ++ options) do
+        {:ok, listener} ->
+          listen_each(others, port, options, [listener | listeners])
+
+        {:error, :eaddrinuse} ->
+          Enum.each(listeners, &:gen_tcp.close/1)
+          :eaddrinuse
+      end
     end
 
     defp accept(listen, port, respond) do
@@ -90,7 +121,9 @@ defmodule Web.Security.WireTest do
   defp listen(transport \\ :gen_tcp)
 
   defp listen(:gen_tcp) do
-    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+    {:ok, listener} =
+      :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
     {:ok, port} = :inet.port(listener)
     on_exit(fn -> :gen_tcp.close(listener) end)
     {listener, port}
@@ -104,7 +137,8 @@ defmodule Web.Security.WireTest do
         reuseaddr: true,
         certfile: Path.join(@ssl_directory, "test_server_cert.pem"),
         keyfile: Path.join(@ssl_directory, "test_server_key.pem"),
-        alpn_preferred_protocols: ["h2"]
+        alpn_preferred_protocols: ["h2"],
+        ip: {127, 0, 0, 1}
       )
 
     {:ok, {_address, port}} = :ssl.sockname(listener)
@@ -217,8 +251,8 @@ defmodule Web.Security.WireTest do
   defp write_frames(socket, frames),
     do: :ok = send_data(socket, Enum.map(frames, &Frame.encode/1))
 
-  # The host of origin number `index`: an address of 127.0.0.0/8.
-  defp host(index), do: "127.0.#{div(index, 250)}.#{rem(index, 250) + 2}"
+  # The host of origin number `index`: the text of its address.
+  defp host(index), do: index |> Origins.address() |> :inet.ntoa() |> to_string()
 
   # The server gives a small maximum segment size (TCP_MAXSEG) to the
   # client. Then the send buffer of a client socket on the loopback
@@ -574,7 +608,8 @@ defmodule Web.Security.WireTest do
     test "BR-1: the pools keep a limited count of idle connections for all the origins" do
       set_env(:pool_idle_timeout, 50)
       fresh_pools()
-      port = Origins.start(&hop/2, @small_segments)
+      # 8 chains of redirects, each with 21 origins.
+      port = Origins.start(8 * 21, &hop/2, @small_segments)
       binary_before = :erlang.memory(:binary)
 
       assert fetch_text("http://#{host(0)}:#{port}/hop/0/0") == "ok"
@@ -609,7 +644,7 @@ defmodule Web.Security.WireTest do
       fresh_pools()
 
       port =
-        Origins.start(fn _port, _target ->
+        Origins.start(20, fn _port, _target ->
           "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\nok"
         end)
 
@@ -647,7 +682,7 @@ defmodule Web.Security.WireTest do
       fresh_pools()
 
       port =
-        Origins.start(fn _port, _target -> "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok" end)
+        Origins.start(8, fn _port, _target -> "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok" end)
 
       binary_before = :erlang.memory(:binary)
 

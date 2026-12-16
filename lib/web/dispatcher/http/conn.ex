@@ -69,9 +69,14 @@ defmodule Web.Dispatcher.HTTP.Conn do
   defp forward(:http, protocols, %{} = proxy) when protocols != [:http2], do: proxy
   defp forward(_scheme, _protocols, _route), do: nil
 
+  # Each send has the time limit of the setting `:send_timeout`, unless
+  # `:transport_opts` has the option `send_timeout`: see
+  # `Web.Socket.Transport`. Through a proxy, the socket to the proxy has
+  # the limit.
   defp transport_options(scheme, hostname, protocols, options) do
     {timeout, transport} = options |> Keyword.get(:transport_opts, []) |> Keyword.pop(:timeout)
     timeout = if timeout == nil, do: [], else: [timeout: timeout]
+    timeout = [send_timeout: Web.Application.send_timeout()] ++ timeout
 
     case scheme do
       :http ->
@@ -142,6 +147,16 @@ defmodule Web.Dispatcher.HTTP.Conn do
   @spec socket_error?(term()) :: boolean()
   def socket_error?({protocol, _reason}) when protocol in [:http1, :http2], do: false
   def socket_error?(_reason), do: true
+
+  @doc """
+  Tells if the cause of a failed write is a close of the connection: an
+  error of the socket that is not the time limit of a send. The time
+  limit (`:timeout`) tells that the server does not read: a part of the
+  request can be on the network.
+  """
+  @spec closed?(term()) :: boolean()
+  def closed?(:timeout), do: false
+  def closed?(reason), do: socket_error?(reason)
 
   @doc "The connection timing info of a connection that `connect/4` opened."
   @spec timing(t()) :: ResourceTiming.connection() | nil

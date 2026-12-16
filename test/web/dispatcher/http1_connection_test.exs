@@ -653,6 +653,16 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       assert Keyword.keys(library) == Enum.uniq(Keyword.keys(library))
       socket = if Keyword.has_key?(transport, :nodelay), do: [:buffer], else: [:buffer, :nodelay]
 
+      # The time limit of a send is the setting `:send_timeout`, with
+      # `send_timeout_close: true`. Mint 1.12 has the same defaults, and
+      # sets them with `:ssl.setopts/2` after the connect: they are not in
+      # the options of the connect.
+      assert Keyword.take(library, [:send_timeout, :send_timeout_close]) ==
+               [send_timeout: 30_000, send_timeout_close: true]
+
+      refute Keyword.has_key?(mint, :send_timeout)
+      socket = socket ++ [:send_timeout, :send_timeout_close]
+
       # The library gives no versions, and no options of the renegotiation
       # and of the reuse of sessions: the connect uses the defaults of
       # Erlang/OTP, which are the values that Mint gives. A caller that

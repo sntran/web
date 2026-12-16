@@ -2294,6 +2294,19 @@ All notable changes to this project are documented in this file.
   verification: put its CA in the trust store. An entry of the trust store
   that does not decode is not a trust anchor, and does not cause an error.
   This is the class of defect of CVE-2026-144982 in Mint.
+- A send of the HTTP client has a time limit: the setting
+  `config :web, send_timeout: ms`, 30000 ms by default. Before, a server
+  that did not read stopped a send with no limit. For example, a server
+  that sent PING frames and did not read the acknowledgements stopped the
+  shared HTTP/2 connection of its origin: the process did not answer its
+  messages, and its requests did not end. Now the send fails, the
+  connection closes, and its requests reject with `Web.TypeError`, with
+  the cause `:timeout`. The shared HTTP/2 connection leaves the registry
+  of its origin, thus the next request opens a new connection. A request
+  whose send failed for the limit does not go again: a part of it can be
+  on the network. The limit applies to `fetch`, `Web.EventSource`,
+  `Web.WebSocket`, and `Web.WebSocketStream`. A socket of `Web.connect/2`
+  has no limit. This is the class of defect of CVE-2026-143856 in Mint.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

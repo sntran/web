@@ -489,7 +489,9 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
       # closed the socket, and the close is not in the mailbox yet. The
       # server did not get the request, thus it goes again on a new
       # connection. The connection is closed, and `start_queued/1` gives
-      # the other requests their errors.
+      # the other requests their errors. A write that did not complete in
+      # the time limit of a send (`:timeout`) is different: a part of the
+      # request can be on the network. The request gets that error.
       #
       # An error of the protocol: the connection refused the request, and
       # sent nothing. For example, the header list is larger than the limit
@@ -497,7 +499,7 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
       # open for the other requests. `stream_allowed?/1` gives no request
       # to a connection that is closed or full.
       {:error, conn, reason} ->
-        error = if Conn.socket_error?(reason), do: HTTP2.unprocessed(conn), else: reason
+        error = if Conn.closed?(reason), do: HTTP2.unprocessed(conn), else: reason
         send(entry.pid, {entry.ref, :events, [{:error, error}]})
         %{state | conn: conn} |> remove(entry)
     end
@@ -508,7 +510,7 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   defp tunnel_error(_conn, {:http2, :no_extended_connect}), do: :no_extended_connect
 
   defp tunnel_error(conn, reason) do
-    if Conn.socket_error?(reason), do: HTTP2.unprocessed(conn), else: reason
+    if Conn.closed?(reason), do: HTTP2.unprocessed(conn), else: reason
   end
 
   # A body from a stream can have its end before its stream opens.
@@ -747,8 +749,11 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   # A request in the queue did not go to the server: it gets the error
   # `:unprocessed` or `:refused`, and goes again on a new connection. A
   # tunnel gets the same errors: its owner decides if it opens a new
-  # tunnel.
+  # tunnel. The process leaves the registry before the requests get their
+  # errors: a request that goes again starts a new connection, and does
+  # not find this process.
   defp fail_all(state, reason) do
+    Registry.unregister(@registry, key(state.origin))
     unprocessed = HTTP2.unprocessed(state.conn)
 
     for {_ref, entry} <- state.entries do

@@ -767,8 +767,10 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   end
 
   # The pool gives only a connection that is open for requests, thus a
-  # connection that closed gives an error of the socket.
-  defp closed?(reason), do: Conn.socket_error?(reason)
+  # connection that closed gives an error of the socket. A send that did
+  # not complete in its time limit is not a close: the request does not go
+  # again.
+  defp closed?(reason), do: Conn.closed?(reason)
 
   # The server stopped the stream of the request.
   defp stream_failure(state, reason) do

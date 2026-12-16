@@ -44,6 +44,7 @@ defmodule Web.Application do
   end
 
   @default_connect_timeout 10_000
+  @default_send_timeout 30_000
   @default_unread_body_timeout 300_000
   @default_http_protocols [:http1]
   @http_protocols_key {__MODULE__, :http_protocols}
@@ -157,5 +158,16 @@ defmodule Web.Application do
   @spec connect_timeout() :: non_neg_integer() | :infinity
   def connect_timeout do
     Application.get_env(:web, :connect_timeout, @default_connect_timeout)
+  end
+
+  @doc false
+  # The time that a send on a connection of the HTTP client waits for the
+  # peer to take the bytes: `Web.fetch/2`, `Web.EventSource`,
+  # `Web.WebSocket`, and `Web.WebSocketStream`. After that time, the send
+  # fails with `:timeout`, and the connection closes. A socket of
+  # `Web.connect/2` has no such limit.
+  @spec send_timeout() :: non_neg_integer() | :infinity
+  def send_timeout do
+    Application.get_env(:web, :send_timeout, @default_send_timeout)
   end
 end

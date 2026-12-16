@@ -385,17 +385,24 @@ slow reader does not stop the other requests. The receive timeout does not
 apply while the server waits for the reader.
 
 `fetch` has no time limit for a full request, as in the Fetch Standard. Use
-`AbortSignal.timeout/1` for that limit. Two settings limit the wait for the
-network:
+`AbortSignal.timeout/1` for that limit. Three settings limit the wait for
+the network:
 
 | Setting                             | Default   | Time                                                              |
 | ----------------------------------- | --------- | ----------------------------------------------------------------- |
 | `config :web, connect_timeout: ms`  | 10000 ms  | To open a connection: the look-up, the connects, and TLS.         |
 | `config :web, receive_timeout: ms`  | 300000 ms | To wait for the response headers, or for the next part of a body. |
+| `config :web, send_timeout: ms`     | 30000 ms  | To send bytes that the server does not take.                      |
 
 A request that fails for one of these limits rejects with `Web.TypeError`,
 and the field `cause` is `:timeout`. The value `:infinity` removes a
-limit.
+limit. A send that fails for its limit closes the connection, and the
+request does not go again: a part of it can be on the network. The other
+requests that started on a shared HTTP/2 connection also fail. The limit
+of a send applies also to the connections of `Web.EventSource`,
+`Web.WebSocket`, and `Web.WebSocketStream`. A socket of `Web.connect/2`
+has no such limit: a peer that reads slowly is normal for a stream of
+bytes.
 
 `fetch` uses HTTP/1.1. The setting `:http_protocols` selects the HTTP
 versions. The connection pools read it when the application starts.

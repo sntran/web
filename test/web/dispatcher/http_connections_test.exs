@@ -364,13 +364,23 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       eventually(fn -> idle(pool) == [] end)
     end
 
-    # The setting `:pool_idle_timeout`: the pool reads it when it starts,
-    # at the first request of the origin.
+    # A request of the origin, and the return of its connection to the
+    # pool: the process of the request gives the connection back after the
+    # promise settles.
+    defp fetch_and_checkin(context) do
+      pool = pool(context)
+      :erlang.trace(pool, true, [:receive])
+      assert await(fetch(context.base <> "/")).status == 200
+      assert_receive {:trace, ^pool, :receive, {:checkin, _slot, _conn}}, 2_000
+      :erlang.trace(pool, false, [:receive])
+      pool
+    end
+
+    # The setting `:pool_idle_timeout`: the pool reads it when it starts.
     test "closes an idle connection after the idle time, and stops when nothing uses it",
          context do
-      set_env(:pool_idle_timeout, 100)
-      assert await(fetch(context.base <> "/")).status == 200
-      pool = pool(context)
+      set_env(:pool_idle_timeout, 200)
+      pool = fetch_and_checkin(context)
       pool_monitor = Process.monitor(pool)
       [conn] = idle(pool)
       socket_monitor = :erlang.monitor(:port, Conn.get_socket(conn))
@@ -386,10 +396,14 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
 
     test "with the idle time :infinity, keeps its idle connections and its process", context do
       set_env(:pool_idle_timeout, :infinity)
-      assert await(fetch(context.base <> "/")).status == 200
-      pool = pool(context)
+      pool = fetch_and_checkin(context)
       assert %{stop_timer: nil, idle: [conn]} = :sys.get_state(pool)
       assert Conn.get_private(conn, :web_idle_timer) == nil
+
+      # The next request uses the idle connection.
+      assert fetch_and_checkin(context) == pool
+      assert %{stop_timer: nil, idle: [next]} = :sys.get_state(pool)
+      assert Conn.get_socket(next) == Conn.get_socket(conn)
     end
 
     # The server sends bytes with no request while the connection is idle,

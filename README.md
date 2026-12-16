@@ -477,9 +477,13 @@ process starts to read releases its connection after 300 seconds
 (`config :web, unread_body_timeout: ms`), and a later read rejects.
 
 The process of a request stops to read its connection while it has
-64 KiB of the body that no reader took: the backpressure. The content
-decoder also gives its output only as the reader takes it, thus a small
-compressed body that expands much does not fill the memory. A connection
+64 KiB of the body that no reader took: the backpressure. The adjacent
+pieces of the body that are smaller than 1 KiB join into one binary, and a
+DATA frame of HTTP/2 with no data gives no piece: a server that sends a
+body in pieces of one byte does not make the memory much larger than the
+bytes. The content decoder also gives its output only as the reader takes
+it, thus a small compressed body that expands much does not fill the
+memory. A connection
 of HTTP/2 that the requests share does not stop for one request. There,
 the window of a stream goes back to the server only for the bytes that a
 reader took: a request holds one window (4 MiB) of a body at most, and a
@@ -564,19 +568,32 @@ server closed, and a request that an HTTP/2 server did not process, go
 again on a new connection. A request with a body from a stream does not go
 again.
 
+An idle connection of a pool closes after the idle time, as RFC 9112
+(section 9.6) permits. A pool with no connection in use and no request that
+waits stops after the idle time, and closes its idle connections. Thus a
+server that sends redirects to many origins does not keep a pool and its
+connections for each origin. The next request of the origin starts a new
+pool. The default idle time is the `keepAliveTimeout` of undici, the HTTP
+client of Node.js.
+
+| Setting                              | Default | Time                                                                                                                       |
+| ------------------------------------ | ------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `config :web, pool_idle_timeout: ms` | 4000 ms | Before an idle connection of a pool closes, and before a pool with no connection in use stops. `:infinity` gives no limit. |
+
 An HTTP/2 server that refuses a request (a RST_STREAM frame with
 REFUSED_STREAM, or a connection that ends before the server accepted one of
-its streams) gets the request 3 times at most: then the fetch rejects with
-the error of the last attempt. The second attempt goes at once. The third
-attempt waits, as in the HTTP/2 client of Go: a server that refuses for a
-short time, for example while it opens a new connection, can then accept
-the request. The signal of the request stops the wait, and the receive
-timeout does not apply in the wait. A connection that closes for new
-streams after the server accepted a stream does not count.
+its streams), or that does not process it (a GOAWAY frame whose last stream
+identifier is below the stream of the request), gets the request 3 times at
+most: then the fetch rejects with `Web.TypeError` and the error of the last
+attempt. Chromium has the same limit. The second attempt goes at once. The
+third attempt waits, as in the HTTP/2 client of Go: a server that refuses
+for a short time, for example while it opens a new connection, can then
+accept the request. The signal of the request stops the wait, and the
+receive timeout does not apply in the wait.
 
-| Setting                                | Default | Time                                                                                                                           |
-| -------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `config :web, refused_retry_delay: ms` | 1000 ms | Before the third attempt of a request that an HTTP/2 server refused, with a random time of up to 10 % more. `0` gives no wait. |
+| Setting                                | Default | Time                                                                                                                                              |
+| -------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `config :web, refused_retry_delay: ms` | 1000 ms | Before the third attempt of a request that an HTTP/2 server refused or did not process, with a random time of up to 10 % more. `0` gives no wait. |
 
 The option `:priority` of `fetch` and of `Request.new/2` (`"high"`,
 `"low"`, or `"auto"`) is the header field `priority` of RFC 9218 on an
@@ -1945,11 +1962,11 @@ easy to make and hard to find with an example test:
 | `AbortSignal.tla`    | Subscriptions, the abort message, and the stop of a signal. |
 | `LazySignal.tla`     | The signal of a request: no process until a listener needs one, one process for all the copies, and the listener of each copy runs at the abort. |
 | `ResponseBody.tla`   | The body that a request holds: all its chunks, or an error. |
-| `ConnectionPool.tla` | The connections of an origin, and the slots of a counting governor: the limit, the queue, and the stops. |
+| `ConnectionPool.tla` | The connections of an origin, and the slots of a counting governor: the limit, the queue, the stops, the idle time, and a request that comes after the stop of its pool. |
 | `RequestFraming.tla` | A request body from a stream with a `Content-Length` of the caller: no byte after the length, a request that fails closes its connection, a connection in the pool is at the end of a request, `Connection: close` is not used again, and each request ends. |
 | `SocketFlow.tla`     | A request reads its socket one message at a time, at the limit. |
 | `SocketClose.tla`    | The close of a socket, the half close, and `startTls()`, as the Sockets API specifies. |
-| `SharedConnection.tla` | HTTP/2 streams: one run of each request, the limit, GOAWAY, the limit of the refusals, and the wait before the third attempt of a refused request, which an abort stops. |
+| `SharedConnection.tla` | HTTP/2 streams: one run of each request, the limit, GOAWAY, the limit of the new attempts after a refusal or a GOAWAY frame, and the wait before the third attempt, which an abort stops. |
 | `Http2Flow.tla`      | The flow control of an HTTP/2 connection: no DATA frame of the client above a window, no window above 2^31-1, and each byte that the client took back to the server as window. |
 | `Http2Credit.tla`    | The flow control by credit of a shared HTTP/2 connection: one window of data at most for a request, the windows of the two ends agree, no time limit while the server waits for the reader, and each reader gets its body. |
 | `MixedSharing.tla`   | The shared HTTP/2 connection of the setting `[:http1, :http2]`: one shared connection for each origin, each request gets one answer, each slot goes back to the pool, and a connection that loses the race does not stay open. |

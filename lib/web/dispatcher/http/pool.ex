@@ -26,14 +26,40 @@ defmodule Web.Dispatcher.HTTP.Pool do
   #
   # The pool keeps its idle connections in the active mode of the socket:
   # it sees when the server closes one, and removes it.
+  #
+  # The idle time (the setting `:pool_idle_timeout`, 4000 ms by default,
+  # as `keepAliveTimeout` of undici) limits the life of the parts that
+  # nothing uses. RFC 9112, section 9.6, permits a client to close an idle
+  # connection at each time.
+  #
+  #   * An idle connection closes after the idle time: see
+  #     `{:timeout, timer, :idle}`.
+  #   * A pool with no connection in use and no process that waits stops
+  #     after the idle time, and closes its idle connections: see
+  #     `{:timeout, timer, :stop}`. It leaves the registry first, thus the
+  #     next request of the origin starts a new pool. A request that sent
+  #     its message to the pool before the stop gets the stop from its
+  #     monitor, and asks again: see `Web.Dispatcher.HTTP.Exchange` and
+  #     `tla/ConnectionPool.tla`.
+  #
+  # Thus a server that sends redirects to many origins does not keep a
+  # pool and its connections for each origin with no limit of time.
 
   use GenServer
 
   alias Web.Dispatcher.HTTP.Conn
   alias Web.Internal.Secret
+  alias Web.Socket.Transport
 
   # The connections of one origin.
   @size 25
+
+  # The idle time in milliseconds of a connection and of a pool.
+  @default_idle_timeout 4_000
+
+  # The key of the timer of an idle connection, in the private data of the
+  # connection.
+  @idle_timer :web_idle_timer
 
   @registry Web.Dispatcher.HTTP.Registry
   @supervisor Web.Dispatcher.HTTP.Connections
@@ -44,11 +70,17 @@ defmodule Web.Dispatcher.HTTP.Pool do
   end
 
   @doc false
-  # A test gives a smaller size: see `test/tla/connection_pool_conformance_test.exs`.
-  def start_link(origin, size \\ @size) do
+  # A test gives a smaller size and an idle time: see
+  # `test/tla/connection_pool_conformance_test.exs`. The default idle time
+  # is the setting `:pool_idle_timeout`.
+  def start_link(origin, size \\ @size, idle_timeout \\ nil) do
     name = {:via, Registry, {@registry, {__MODULE__, origin}}}
-    GenServer.start_link(__MODULE__, {origin, size}, name: name)
+    GenServer.start_link(__MODULE__, {origin, size, idle_timeout}, name: name)
   end
+
+  @doc "The idle time in milliseconds of a connection and of a pool, or `:infinity`."
+  @spec idle_timeout() :: pos_integer() | :infinity
+  def idle_timeout, do: Application.get_env(:web, :pool_idle_timeout, @default_idle_timeout)
 
   @doc "The pool of an origin. The pool starts at the first request."
   @spec get({:http | :https, String.t(), :inet.port_number()}) :: pid()
@@ -69,8 +101,19 @@ defmodule Web.Dispatcher.HTTP.Pool do
   end
 
   @impl true
-  def init({origin, size}) do
-    {:ok, %{origin: origin, size: size, idle: [], slots: %{}, owners: %{}, waiting: :queue.new()}}
+  def init({origin, size, idle_timeout}) do
+    state = %{
+      origin: origin,
+      size: size,
+      idle: [],
+      slots: %{},
+      owners: %{},
+      waiting: :queue.new(),
+      idle_timeout: idle_timeout || idle_timeout(),
+      stop_timer: nil
+    }
+
+    {:ok, watch_use(state)}
   end
 
   # A report of the process, and `:sys.get_status/1`, show no value of a
@@ -82,7 +125,7 @@ defmodule Web.Dispatcher.HTTP.Pool do
 
   @impl true
   def handle_info({:checkout, pid, slot}, state) do
-    {:noreply, grant(state, {pid, slot, Process.monitor(pid)})}
+    {:noreply, state |> grant({pid, slot, Process.monitor(pid)}) |> watch_use()}
   end
 
   # A connection, or `:closed` for a slot whose connection closed. Each
@@ -91,7 +134,7 @@ defmodule Web.Dispatcher.HTTP.Pool do
     {monitor, slots} = Map.pop!(state.slots, slot)
     Process.demonitor(monitor, [:flush])
     state = %{state | slots: slots, owners: Map.delete(state.owners, monitor)}
-    {:noreply, state |> keep(conn) |> serve()}
+    {:noreply, state |> keep(conn) |> serve() |> watch_use()}
   end
 
   # The process does not wait more. The answer comes after a connection
@@ -100,20 +143,40 @@ defmodule Web.Dispatcher.HTTP.Pool do
     {waiting, removed} = remove_waiting(state.waiting, &(elem(&1, 1) == slot))
     for {_pid, _slot, monitor} <- removed, do: Process.demonitor(monitor, [:flush])
     send(pid, {slot, :canceled})
-    {:noreply, %{state | waiting: waiting}}
+    {:noreply, watch_use(%{state | waiting: waiting})}
   end
 
   def handle_info({:DOWN, monitor, :process, _pid, _reason}, state) do
     case Map.pop(state.owners, monitor) do
       {nil, _owners} ->
         {waiting, _removed} = remove_waiting(state.waiting, &(elem(&1, 2) == monitor))
-        {:noreply, %{state | waiting: waiting}}
+        {:noreply, watch_use(%{state | waiting: waiting})}
 
       {slot, owners} ->
         state = %{state | owners: owners, slots: Map.delete(state.slots, slot)}
-        {:noreply, serve(state)}
+        {:noreply, state |> serve() |> watch_use()}
     end
   end
+
+  # The idle time of a connection ended. The message of a timer that ended
+  # after the connection left the pool finds no connection.
+  def handle_info({:timeout, timer, :idle}, state) do
+    {closed, idle} = Enum.split_with(state.idle, &(Conn.get_private(&1, @idle_timer) == timer))
+    Enum.each(closed, &Conn.close/1)
+    {:noreply, %{state | idle: idle}}
+  end
+
+  # The pool had no connection in use and no process that waited for its
+  # idle time. A message of a timer that ended before a checkout finds a
+  # different timer. The pool leaves the registry before it stops: a
+  # request after this time starts a new pool.
+  def handle_info({:timeout, timer, :stop}, %{stop_timer: timer} = state) do
+    Enum.each(state.idle, &Conn.close/1)
+    :ok = Registry.unregister(@registry, {__MODULE__, state.origin})
+    {:stop, :normal, %{state | idle: [], stop_timer: nil}}
+  end
+
+  def handle_info({:timeout, _timer, :stop}, state), do: {:noreply, state}
 
   # A message of the socket of an idle connection: the server closed it, or
   # sent data with no request.
@@ -168,12 +231,16 @@ defmodule Web.Dispatcher.HTTP.Pool do
   end
 
   # The socket goes to the process of the request. A connection that closed
-  # goes away.
+  # goes away, and a connection with bytes of the server also: see
+  # `stale?/1`.
   defp take_idle([], _pid), do: {:none, []}
 
   defp take_idle([conn | rest], pid) do
+    stop_timer(Conn.get_private(conn, @idle_timer))
+
     with true <- Conn.open?(conn),
          {:ok, conn} <- Conn.set_mode(conn, :passive),
+         false <- stale?(Conn.get_socket(conn)),
          {:ok, conn} <- Conn.controlling_process(conn, pid) do
       {:ok, conn, rest}
     else
@@ -183,12 +250,27 @@ defmodule Web.Dispatcher.HTTP.Pool do
     end
   end
 
+  # An idle connection has no request: the bytes that the server sent while
+  # it was idle are not the response of the next request. They can be in a
+  # message of the socket that the pool did not handle yet, or in the buffer
+  # of the system after the switch to the passive mode. Then the connection
+  # cannot be used.
+  defp stale?(socket) do
+    receive do
+      {tag, ^socket, _data} when tag in [:tcp, :ssl, :tcp_error, :ssl_error] -> true
+      {tag, ^socket} when tag in [:tcp_closed, :ssl_closed] -> true
+    after
+      0 -> Transport.recv(socket, 0, 0) != {:error, :timeout}
+    end
+  end
+
   defp keep(state, :closed), do: state
 
   defp keep(state, conn) do
     case Conn.set_mode(conn, :active) do
       {:ok, conn} ->
-        %{state | idle: [conn | state.idle]}
+        timer = start_timer(state.idle_timeout, :idle)
+        %{state | idle: [Conn.put_private(conn, @idle_timer, timer) | state.idle]}
 
       {:error, _reason} ->
         Conn.close(conn)
@@ -213,4 +295,29 @@ defmodule Web.Dispatcher.HTTP.Pool do
     {removed, kept} = waiting |> :queue.to_list() |> Enum.split_with(fun)
     {:queue.from_list(kept), removed}
   end
+
+  # The timer of the stop runs while the pool has no connection in use and
+  # no process that waits.
+  defp watch_use(state) do
+    unused? = state.slots == %{} and :queue.is_empty(state.waiting)
+
+    case {state.stop_timer, unused?} do
+      {nil, true} ->
+        %{state | stop_timer: start_timer(state.idle_timeout, :stop)}
+
+      {timer, false} when timer != nil ->
+        stop_timer(timer)
+        %{state | stop_timer: nil}
+
+      _same ->
+        state
+    end
+  end
+
+  # The value `:infinity` gives no timer.
+  defp start_timer(:infinity, _name), do: nil
+  defp start_timer(time, name), do: :erlang.start_timer(time, self(), name)
+
+  defp stop_timer(nil), do: :ok
+  defp stop_timer(timer), do: :erlang.cancel_timer(timer, async: true, info: false)
 end

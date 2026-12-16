@@ -85,6 +85,10 @@ defmodule Web.Dispatcher.RequestProcess do
   # The bytes that a body keeps while no process reads it.
   @held_high_water_mark 65_536
 
+  # The pieces of a held body that are smaller than this size join into one
+  # binary: see `add_piece/2`.
+  @small_piece 1_024
+
   # The time in microseconds that the process waits for the end of the body
   # before the promise settles. A body that ends in this time goes in the
   # struct, and the response has no process. A body that does not end in
@@ -404,6 +408,17 @@ defmodule Web.Dispatcher.RequestProcess do
   defp settle_held(body) do
     resolve(body.context, body.response.(%ReadableStream{lazy: body.lazy}))
     hold(body)
+  end
+
+  # A small piece joins the piece before it, when that piece is small also.
+  # Each piece in the list costs approximately 50 to 100 bytes more than
+  # its bytes, and the limit of a held body counts only the bytes. Thus a
+  # server that sends a body in pieces of one byte, each in a message of
+  # its own, does not make the memory of the body much larger than its
+  # bytes. A large piece stays as it is, with no copy.
+  defp add_piece(%{pieces: [last | rest]} = body, piece)
+       when byte_size(piece) < @small_piece and byte_size(last) < @small_piece do
+    %{body | pieces: [<<last::binary, piece::binary>> | rest], size: body.size + byte_size(piece)}
   end
 
   defp add_piece(body, piece) do

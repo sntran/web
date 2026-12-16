@@ -86,8 +86,9 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # buffer. The content decoder gives its pieces to a function with no
   # other argument, thus the count is not in the state.
   @inflight {__MODULE__, :inflight}
-  # The refusals of the server that the request counted: see `retry/2`.
-  # The count is not in the state, which has 32 keys.
+  # The refusals and the GOAWAY frames of the server that the request
+  # counted: see `retry/2`. The count is not in the state, which has 32
+  # keys.
   @refusals {__MODULE__, :refusals}
   # The bytes of DATA of the response whose window went back to the server,
   # on a shared connection: see `flow/1`.
@@ -105,6 +106,10 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # end: a larger one closes its connection.
   @limit 65_536
 
+  # The pieces of the body that are smaller than this size join into one
+  # binary: see `join_data/1`.
+  @small_piece 1_024
+
   # The smallest credit that goes to the process of a shared connection.
   @credit_step HTTP2.credit_step()
 
@@ -118,9 +123,9 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   @refused Conn.error(:http2, :refused)
   @refused_stream Conn.error(:http2, {:server_closed_request, :refused_stream})
 
-  # The new attempts of a request that a server refuses, and the default
-  # base time in milliseconds of the wait before the second one: see
-  # `refusal_wait/1`.
+  # The new attempts of a request that a server refuses or does not
+  # process, and the default base time in milliseconds of the wait before
+  # the second one: see `refusal_wait/1`.
   @max_refusals 2
   @default_refused_retry_delay 1_000
 
@@ -525,16 +530,23 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # The pool, or the process of the shared connection, stopped. A process
   # of a shared connection that stops normally gives an error to each
   # request that it has: a request that gets no error did not start, and
-  # goes on a new connection.
+  # goes on a new connection. A pool stops normally only when it has no
+  # connection in use and no process that waits: the request asked before
+  # the stop, and asks again, see `Web.Dispatcher.HTTP.Pool`.
   defp handle({:DOWN, monitor, :process, _pid, reason}, %{monitor: monitor} = state) do
     state = %{state | monitor: nil}
 
-    if is_pid(state.multiplex) and reason in [:normal, :noproc] and repeatable?(state) do
-      attempt(%{state | multiplex: nil})
-    else
-      %{state | pool: nil, multiplex: nil}
-      |> stop()
-      |> fail({:connection_process_stopped, reason})
+    cond do
+      state.phase == :checkout and reason in [:normal, :noproc] ->
+        checkout(%{state | pool: nil, slot: nil})
+
+      is_pid(state.multiplex) and reason in [:normal, :noproc] and repeatable?(state) ->
+        attempt(%{state | multiplex: nil})
+
+      true ->
+        %{state | pool: nil, multiplex: nil}
+        |> stop()
+        |> fail({:connection_process_stopped, reason})
     end
 
     :handled
@@ -706,24 +718,27 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   #
   #   * A connection that was idle can be closed by the server before the
   #     request: the request goes on a different connection.
-  #   * An HTTP/2 server tells with `:unprocessed` that it did not use the
-  #     request, for example when it closes the connection for new streams.
-  #     The server accepted a stream of that connection, thus the
-  #     connection did work for a request: the number of these new attempts
-  #     has no limit.
   #   * An HTTP/2 server refuses the request: it stops the stream with
   #     REFUSED_STREAM (RFC 9113, section 8.7), or it accepted no stream
-  #     of the connection (`:refused`). A server that refuses each attempt
-  #     must not keep the request in a loop with no end: the request goes
-  #     again `@max_refusals` times at most, and then it fails with the
-  #     error of the last attempt. A server can refuse for a short time,
-  #     for example while it opens a new connection: the second new
-  #     attempt comes after a wait, see `refusal_wait/1`.
+  #     of the connection (`:refused`).
+  #   * An HTTP/2 server tells with `:unprocessed` that it did not use the
+  #     request, for example when it closes the connection for new streams
+  #     with a GOAWAY frame (RFC 9113, section 6.8).
+  #
+  # A server that refuses or takes back each attempt must not keep the
+  # request in a loop with no end: after a refusal or a GOAWAY frame, the
+  # request goes again `@max_refusals` times at most, and then it fails
+  # with the error of the last attempt. Each new attempt is a new
+  # connection, and a server can send its GOAWAY frames on each one. A
+  # browser has the same limit: Chromium tries a request again 2 times
+  # after REFUSED_STREAM or GOAWAY. A server can refuse for a short time,
+  # for example while it opens a new connection: the second new attempt
+  # comes after a wait, see `refusal_wait/1`.
   defp retry(state, reason) do
     cond do
       not repeatable?(state) -> nil
       refused?(reason) -> refused(state)
-      reason == @unprocessed or (state.reused? and closed?(reason)) -> {0, state}
+      state.reused? and closed?(reason) -> {0, state}
       true -> nil
     end
   end
@@ -732,7 +747,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     not state.started? and not match?({:stream, _enumerable}, state.body)
   end
 
-  defp refused?(reason), do: reason == @refused or reason == @refused_stream
+  defp refused?(reason), do: reason in [@refused, @refused_stream, @unprocessed]
 
   defp refused(state) do
     case Process.get(@refusals) do
@@ -747,9 +762,9 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   @doc false
   # The wait in milliseconds before the new attempt `attempt` (1, 2, ...)
-  # of a request that the server refused. The rule is the rule of the
-  # HTTP/2 client of Go (`http2.Transport.RoundTrip`): the first new
-  # attempt goes at once. The new attempt n waits 2^(n - 2) times the base
+  # of a request that the server refused or did not process. The rule is
+  # the rule of the HTTP/2 client of Go (`http2.Transport.RoundTrip`): the
+  # first new attempt goes at once. The new attempt n waits 2^(n - 2) times the base
   # time, and a random time from 0 to 10 % of that wait more. Thus the
   # clients that a server refused at the same time do not come back at the
   # same time. No Standard gives the base time: it is the setting
@@ -809,8 +824,11 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # messages: the limit of the bytes that no reader took counts only the
   # bytes of the pieces. Thus the pieces keep approximately 4 times their
   # size at most, and the pieces of a usual message, which is mostly body,
-  # go with no copy.
+  # go with no copy. The small pieces of the message join first: see
+  # `join_data/1`.
   defp compact(events) do
+    events = join_data(events)
+
     {size, referenced} =
       Enum.reduce(events, {0, 0}, fn
         {:data, data}, {size, referenced} ->
@@ -827,6 +845,32 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   # A data event with a copy of its piece. Each other event stays.
   defp copy_data(event), do: with({:data, data} <- event, do: {:data, :binary.copy(data)})
+
+  @doc false
+  # The adjacent pieces of the body in the events of one message that are
+  # smaller than `@small_piece` join into one binary. Each other event
+  # stays. A piece costs a list cell, a tuple, and a binary in the process
+  # of the request: approximately 50 to 100 bytes. Thus a server that sends
+  # a body in pieces of one byte (chunks of HTTP/1.1, or DATA frames of
+  # HTTP/2) does not make the memory of the body much larger than its
+  # bytes: the limit of the bytes that no reader took counts only the
+  # bytes. A large piece goes with no copy. A piece with no data is not a
+  # part of the body: it goes away.
+  @spec join_data(list()) :: list()
+  def join_data(events), do: join_data(events, [], [])
+
+  # `run` has the small pieces that join, the last one first.
+  defp join_data([{:data, ""} | rest], run, acc), do: join_data(rest, run, acc)
+
+  defp join_data([{:data, data} | rest], run, acc) when byte_size(data) < @small_piece,
+    do: join_data(rest, [data | run], acc)
+
+  defp join_data([event | rest], run, acc), do: join_data(rest, [], [event | join_run(run, acc)])
+  defp join_data([], run, acc), do: :lists.reverse(join_run(run, acc))
+
+  defp join_run([], acc), do: acc
+  defp join_run([data], acc), do: [{:data, data} | acc]
+  defp join_run(run, acc), do: [{:data, IO.iodata_to_binary(:lists.reverse(run))} | acc]
 
   # After the responses of a message: at the end of the response, the
   # connection waits for `finish/0`, or closes at a failure.
@@ -1178,7 +1222,8 @@ defmodule Web.Dispatcher.HTTP.Exchange do
       {^slot, {:conn, conn}} -> cancel_checkout(%{state | conn: conn} |> checkin())
       {^slot, :connect} -> cancel_checkout(release(state, :closed))
       {^slot, :canceled} -> Process.demonitor(monitor, [:flush])
-      # A pool stops only with the application.
+      # The pool stopped before it got the request, or with the
+      # application.
       # coveralls-ignore-next-line
       {:DOWN, ^monitor, :process, _pid, _reason} -> :ok
     end

@@ -41,7 +41,64 @@ defmodule Web.HeadersTest do
       headers = Headers.new(%{key: :val})
       assert Headers.get(headers, "KEY") == "val"
     end
+
+    # The steps "fill" of the Fetch Standard append each pair in its
+    # sequence: new/1 gives the headers of append/3, pair by pair.
+    property "gives the headers of an append of each pair in its sequence" do
+      check all(pairs <- list_of(header_pair(), max_length: 30)) do
+        appended =
+          Enum.reduce(pairs, Headers.new(), fn {name, value}, headers ->
+            Headers.append(headers, name, value)
+          end)
+
+        assert Headers.new(pairs) == appended
+
+        assert Headers.new(Map.new(pairs)) ==
+                 Enum.reduce(Map.new(pairs), Headers.new(), &append/2)
+      end
+    end
+
+    test "raises at the first pair that is not valid, as append/3" do
+      assert_raise Web.TypeError, ~r/Invalid header name/, fn ->
+        Headers.new([{"a", "1"}, {"b c", "2"}, {"d", <<0>>}])
+      end
+
+      assert_raise Web.TypeError, ~r/Invalid header value/, fn ->
+        Headers.new([{"a", "1"}, {"d", "x\ny"}, {"b c", "2"}])
+      end
+    end
   end
+
+  describe "the headers of a response of the HTTP client" do
+    # The HTTP client gives the field lines of a response in their sequence,
+    # with each name in lower case. The values of a name keep their
+    # sequence, also when other names come between them.
+    property "keep the sequence of the values of each name" do
+      check all(lines <- list_of(network_line(), max_length: 40)) do
+        headers = Headers.__network__(lines)
+
+        for {name, _value} <- lines do
+          assert Map.fetch!(headers.data, name) == for({^name, value} <- lines, do: value)
+        end
+
+        assert map_size(headers.data) == length(Enum.uniq_by(lines, &elem(&1, 0)))
+        assert headers.guard == "none"
+      end
+    end
+
+    test "gives the values of set-cookie in their sequence" do
+      lines = [{"set-cookie", "a=1"}, {"x", "y"}, {"set-cookie", "b=2"}, {"set-cookie", "c=3"}]
+      assert Headers.get_set_cookie(Headers.__network__(lines)) == ["a=1", "b=2", "c=3"]
+    end
+  end
+
+  defp append({name, value}, headers), do: Headers.append(headers, name, value)
+
+  defp header_pair do
+    tuple({member_of(["a", "A", "b", "B", "set-cookie", "Set-Cookie"]), string(:alphanumeric)})
+  end
+
+  defp network_line, do: tuple({member_of(["a", "b", "set-cookie"]), string(:alphanumeric)})
 
   describe "header operations" do
     test "set/get/has/delete are case-insensitive" do

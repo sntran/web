@@ -2589,6 +2589,57 @@ All notable changes to this project are documented in this file.
   `Authorization` and `Cookie` fields, and for `localhost.`, the proxy
   connected to its own services on the loopback address. The entry `.`
   alone matches no host.
+- The headers of a response have a cost that is linear in the number of
+  the field lines, also when many lines have the same name. Before, each
+  line copied the list of the values of its name: the cost grew as the
+  square of the number of lines of one name, on HTTP/1.1 and on HTTP/2.
+  In a test, a header section with 32,000 lines of one name cost 15
+  million reductions, 18 times the cost of 4,000 lines (now 1.5 million,
+  7.5 times), and each response could send a new section.
+  `Web.Headers.new/1` with a list or a map of pairs has the linear cost
+  also.
+- A request that an HTTP/2 server takes back with a GOAWAY frame (the
+  error `:unprocessed`) goes again 2 times at most, as a request that the
+  server refuses: the same count, and the same wait (the setting
+  `:refused_retry_delay`). Then the fetch rejects with `Web.TypeError`.
+  Before, these new attempts had no limit when the server accepted a
+  stream of the connection. A server that sent a GOAWAY frame with the
+  last stream identifier 1 and then one with 0 on each connection kept the
+  request in a loop with no end and no wait: 2,000 connections in 1.1
+  seconds.
+- A server cannot make the body that `fetch` keeps for a reader use much
+  more memory than the limit of its bytes: 64 KiB on HTTP/1.1, and one
+  window of the stream on HTTP/2. Before, the limit counted only the bytes
+  of the pieces, and each piece cost approximately 100 bytes more. A body
+  in HTTP/1.1 chunks of one byte kept 6.7 MB for one request, and a body
+  in HTTP/2 DATA frames of one byte kept 20 MB. A DATA frame with no data
+  uses no window, thus a server could send such frames with no limit: each
+  one was a piece of the body (11 MB in a test), and started the receive
+  timeout again. Now the adjacent pieces that are smaller than 1 KiB join
+  into one binary, also across the messages of the socket. A DATA frame
+  with no data gives no piece, and does not start the receive timeout
+  again.
+- The buffer of a socket of `fetch` for its reads (the option `buffer` of
+  `inet`) is as large as the receive buffer of the system, and 256 KiB at
+  most. Before, it was also as large as the send buffer of the system,
+  approximately 4 MB on the loopback interface. The inet driver keeps this
+  buffer for each socket, thus each idle connection of a pool kept 3.5 MB.
+- The connection pool of an origin closes an idle connection after the
+  idle time, and it stops after the idle time when it has no connection in
+  use and no request that waits: the setting
+  `config :web, pool_idle_timeout: ms`, 4000 ms by default. Before, a pool
+  and its idle connections stayed with no limit of time. A server that
+  sent redirects to many origins made `fetch` keep a process, a socket,
+  and its memory for each origin: 8 fetches with 20 redirects each kept
+  168 pools and 168 idle connections. When the node had no more file
+  descriptors, each socket of the node failed. A request that comes to a
+  pool at its stop asks again, and the next pool answers.
+- The pool of an origin does not give an idle connection to a request when
+  the server sent bytes on it with no request, or closed it, and the pool
+  did not handle the message of the socket yet. The connection closes, and
+  the request uses a different one. Before, the next request could read
+  these bytes as the start of its response, for example a body that the
+  server sent late after the response to a HEAD request.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

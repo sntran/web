@@ -31,8 +31,8 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   #     that closes never takes new requests. A request in the queue did not
   #     go to the server: it gets `:unprocessed`, and goes again on a new
   #     connection. When the server accepted no stream of the connection,
-  #     the error is `:refused`, and the request goes again 2 times at
-  #     most: see `Web.Dispatcher.HTTP.HTTP2.unprocessed/1`, and
+  #     the error is `:refused`. For the two errors, the request goes again
+  #     2 times at most: see `Web.Dispatcher.HTTP.HTTP2.unprocessed/1`, and
   #     `tla/SharedConnection.tla`.
   #
   # The messages of a request: `{:request, pid, ref, {method, path,
@@ -619,12 +619,25 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   defp deliver(state, %{kind: :tunnel} = entry, events, _time),
     do: tunnel_events(state, entry, events)
 
+  # The small pieces of the body join into one binary before they go, and
+  # a DATA frame with no data gives no event: see
+  # `Web.Dispatcher.HTTP.Exchange.join_data/1`. Thus a server that sends
+  # DATA frames of one byte, or with no data, does not fill the mailbox of
+  # the process of the request. Events with no data give no message: such
+  # frames use no window (RFC 9113, section 10.5), and they do not start
+  # the receive timeout again.
   defp deliver(state, entry, events, time) do
-    send(entry.pid, {entry.ref, :events, timed(state, entry, [{:received, time} | events])})
+    case Exchange.join_data(events) do
+      [] ->
+        state
 
-    if Enum.any?(events, &final?/1),
-      do: remove(state, entry),
-      else: put_entry(state, %{entry | sent?: true})
+      events ->
+        send(entry.pid, {entry.ref, :events, timed(state, entry, [{:received, time} | events])})
+
+        if Enum.any?(events, &final?/1),
+          do: remove(state, entry),
+          else: put_entry(state, %{entry | sent?: true})
+    end
   end
 
   # The events of a tunnel. An interim response gives no message. A final

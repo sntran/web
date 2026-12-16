@@ -341,12 +341,39 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       {conn, _server} = open(context)
       socket = HTTP1.get_socket(conn)
       {:ok, [buffer: buffer, recbuf: recbuf]} = :inet.getopts(socket, [:buffer, :recbuf])
-      assert buffer >= recbuf
+      assert buffer >= min(recbuf, 262_144)
 
       :ok = :gen_tcp.close(socket)
 
       assert HTTP1.initiate(:http, socket, "localhost", 80, []) ==
                {:error, :einval}
+    end
+
+    # The send buffer of the system on the loopback interface is
+    # approximately 4 MB: a buffer of this size for each idle connection of
+    # a pool uses much memory. The buffer of a read is the receive buffer of
+    # the system, 256 KiB at most.
+    test "has a buffer for its reads of the receive buffer, 256 KiB at most", context do
+      for {options, expected} <- [
+            {[recbuf: 1_048_576, sndbuf: 4_194_304, buffer: 1_460], 262_144},
+            {[recbuf: 8_192, sndbuf: 4_194_304, buffer: 1_460], :recbuf},
+            {[recbuf: 8_192, buffer: 131_072], 131_072}
+          ] do
+        {:ok, socket} =
+          :gen_tcp.connect({127, 0, 0, 1}, context.port, [:binary, active: false] ++ options)
+
+        {:ok, server} = :gen_tcp.accept(context.listener, 1_000)
+        {:ok, [recbuf: recbuf]} = :inet.getopts(socket, [:recbuf])
+
+        assert {:ok, _conn} =
+                 HTTP1.initiate(:http, socket, "localhost", context.port, mode: :passive)
+
+        assert {:ok, [buffer: buffer]} = :inet.getopts(socket, [:buffer])
+        assert buffer == if(expected == :recbuf, do: recbuf, else: expected)
+
+        :ok = :gen_tcp.close(socket)
+        :ok = :gen_tcp.close(server)
+      end
     end
 
     test "has the private data of the HTTP client", context do

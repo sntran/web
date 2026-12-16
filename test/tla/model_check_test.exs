@@ -1044,6 +1044,23 @@ defmodule Web.TLA.ModelCheckTest do
         "WaitOnlyWhenFull"
       )
     end
+
+    # The fault of a version before: a pool and its idle connections
+    # stayed with no limit of time.
+    test "a pool that does not stop when nothing uses it is found" do
+      assert_violates(
+        SpecModel.check("ConnectionPool", bug("no_idle_stop")),
+        "UnusedPoolStops"
+      )
+    end
+
+    test "a request that fails when the pool stops before it gets the request is found" do
+      assert_violates(SpecModel.check("ConnectionPool", bug("down_fails")), "NoFailure")
+    end
+
+    test "a pool that stops with connections in use is found" do
+      assert_violates(SpecModel.check("ConnectionPool", bug("stop_in_use")), "SlotsMatch")
+    end
   end
 
   describe "RequestFraming" do
@@ -1268,10 +1285,13 @@ defmodule Web.TLA.ModelCheckTest do
       )
     end
 
-    test "a refusal that counts after the server accepted a stream is found" do
+    # The fault of a version before: a server that accepts a stream and
+    # takes back the next one on each new connection keeps a request in a
+    # loop.
+    test "a new attempt that does not count after the server accepted a stream is found" do
       assert_violates(
-        SpecModel.check("SharedConnection", bug("count_with_progress")),
-        "ErrorOnlyAfterFailure"
+        SpecModel.check("SharedConnection", bug("no_count_with_progress")),
+        "RefusalsBounded"
       )
     end
 

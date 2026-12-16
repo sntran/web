@@ -102,15 +102,23 @@ defmodule Web.Headers do
   def new(headers \\ %{})
   def new(%__MODULE__{} = headers), do: %{headers | guard: "none"}
 
+  # The steps "fill" of the Fetch Standard append each pair in its
+  # sequence. The values of a name go first to the head of a list, and each
+  # list is reversed one time at the end: the cost is linear also for many
+  # pairs of one name.
   def new(headers) when is_map(headers) or is_list(headers) do
-    Enum.reduce(headers, %__MODULE__{}, fn
-      {name, value}, acc ->
-        append(acc, name, value)
+    data =
+      Enum.reduce(headers, %{}, fn
+        {name, value}, data ->
+          name = normalize_name(name)
+          prepend(data, name, normalize_value(name, value))
 
-      other, _acc ->
-        raise Web.TypeError,
-              "Each header must be a pair of a name and a value, got: #{Secret.shown(other)}"
-    end)
+        other, _data ->
+          raise Web.TypeError,
+                "Each header must be a pair of a name and a value, got: #{Secret.shown(other)}"
+      end)
+
+    %__MODULE__{data: reverse_values(data)}
   end
 
   def new(headers) do
@@ -124,15 +132,26 @@ defmodule Web.Headers do
   # name in lower case, and it refuses a response with a name or a value
   # that is not valid, for example a value with a NUL byte. Thus the names
   # and the values need no second check.
+  #
+  # The cost is linear in the number of field lines, also for many lines of
+  # one name: see `new/1`.
   @spec __network__([{String.t(), String.t()}]) :: t()
   def __network__(list) when is_list(list) do
-    data =
-      Enum.reduce(list, %{}, fn {name, value}, data ->
-        Map.update(data, name, [value], &(&1 ++ [value]))
-      end)
-
-    %__MODULE__{data: data}
+    data = Enum.reduce(list, %{}, fn {name, value}, data -> prepend(data, name, value) end)
+    %__MODULE__{data: reverse_values(data)}
   end
+
+  # A value goes to the head of the list of its name: the list is in the
+  # reverse sequence until `reverse_values/1`.
+  defp prepend(data, name, value) do
+    case data do
+      %{^name => values} -> %{data | name => [value | values]}
+      %{} -> Map.put(data, name, [value])
+    end
+  end
+
+  defp reverse_values(data),
+    do: Map.new(data, fn {name, values} -> {name, :lists.reverse(values)} end)
 
   @doc false
   # The headers with the guard "immutable", for a response of the Fetch

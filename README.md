@@ -546,6 +546,18 @@ server closed, and a request that an HTTP/2 server did not process, go
 again on a new connection. A request with a body from a stream does not go
 again.
 
+An idle connection of a pool closes after the idle time, as RFC 9112
+(section 9.6) permits. A pool with no connection in use and no request that
+waits stops after the idle time, and closes its idle connections. Thus a
+server that sends redirects to many origins does not keep a pool and its
+connections for each origin. The next request of the origin starts a new
+pool. The default idle time is the `keepAliveTimeout` of undici, the HTTP
+client of Node.js.
+
+| Setting                              | Default | Time                                                                                                                       |
+| ------------------------------------ | ------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `config :web, pool_idle_timeout: ms` | 4000 ms | Before an idle connection of a pool closes, and before a pool with no connection in use stops. `:infinity` gives no limit. |
+
 An HTTP/2 server that refuses a request (a RST_STREAM frame with
 REFUSED_STREAM, or a connection that ends before the server accepted one of
 its streams), or that does not process it (a GOAWAY frame whose last stream
@@ -1893,7 +1905,7 @@ easy to make and hard to find with an example test:
 | `AbortSignal.tla`    | Subscriptions, the abort message, and the stop of a signal. |
 | `LazySignal.tla`     | The signal of a request: no process until a listener needs one, one process for all the copies, and the listener of each copy runs at the abort. |
 | `ResponseBody.tla`   | The body that a request holds: all its chunks, or an error. |
-| `ConnectionPool.tla` | The connections of an origin, and the slots of a counting governor: the limit, the queue, and the stops. |
+| `ConnectionPool.tla` | The connections of an origin, and the slots of a counting governor: the limit, the queue, the stops, the idle time, and a request that comes after the stop of its pool. |
 | `SocketFlow.tla`     | A request reads its socket one message at a time, at the limit. |
 | `SocketClose.tla`    | The close of a socket, the half close, and `startTls()`, as the Sockets API specifies. |
 | `SharedConnection.tla` | HTTP/2 streams: one run of each request, the limit, GOAWAY, the limit of the new attempts after a refusal or a GOAWAY frame, and the wait before the third attempt, which an abort stops. |

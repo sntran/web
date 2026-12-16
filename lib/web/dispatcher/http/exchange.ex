@@ -510,16 +510,23 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # The pool, or the process of the shared connection, stopped. A process
   # of a shared connection that stops normally gives an error to each
   # request that it has: a request that gets no error did not start, and
-  # goes on a new connection.
+  # goes on a new connection. A pool stops normally only when it has no
+  # connection in use and no process that waits: the request asked before
+  # the stop, and asks again, see `Web.Dispatcher.HTTP.Pool`.
   defp handle({:DOWN, monitor, :process, _pid, reason}, %{monitor: monitor} = state) do
     state = %{state | monitor: nil}
 
-    if is_pid(state.multiplex) and reason in [:normal, :noproc] and repeatable?(state) do
-      attempt(%{state | multiplex: nil})
-    else
-      %{state | pool: nil, multiplex: nil}
-      |> stop()
-      |> fail({:connection_process_stopped, reason})
+    cond do
+      state.phase == :checkout and reason in [:normal, :noproc] ->
+        checkout(%{state | pool: nil, slot: nil})
+
+      is_pid(state.multiplex) and reason in [:normal, :noproc] and repeatable?(state) ->
+        attempt(%{state | multiplex: nil})
+
+      true ->
+        %{state | pool: nil, multiplex: nil}
+        |> stop()
+        |> fail({:connection_process_stopped, reason})
     end
 
     :handled
@@ -1161,7 +1168,8 @@ defmodule Web.Dispatcher.HTTP.Exchange do
       {^slot, {:conn, conn}} -> cancel_checkout(%{state | conn: conn} |> checkin())
       {^slot, :connect} -> cancel_checkout(release(state, :closed))
       {^slot, :canceled} -> Process.demonitor(monitor, [:flush])
-      # A pool stops only with the application.
+      # The pool stopped before it got the request, or with the
+      # application.
       # coveralls-ignore-next-line
       {:DOWN, ^monitor, :process, _pid, _reason} -> :ok
     end

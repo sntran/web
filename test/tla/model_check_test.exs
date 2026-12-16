@@ -1015,6 +1015,23 @@ defmodule Web.TLA.ModelCheckTest do
         "WaitOnlyWhenFull"
       )
     end
+
+    # The fault of a version before: a pool and its idle connections
+    # stayed with no limit of time.
+    test "a pool that does not stop when nothing uses it is found" do
+      assert_violates(
+        SpecModel.check("ConnectionPool", bug("no_idle_stop")),
+        "UnusedPoolStops"
+      )
+    end
+
+    test "a request that fails when the pool stops before it gets the request is found" do
+      assert_violates(SpecModel.check("ConnectionPool", bug("down_fails")), "NoFailure")
+    end
+
+    test "a pool that stops with connections in use is found" do
+      assert_violates(SpecModel.check("ConnectionPool", bug("stop_in_use")), "SlotsMatch")
+    end
   end
 
   describe "SocketFlow" do

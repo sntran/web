@@ -363,6 +363,55 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
 
       eventually(fn -> idle(pool) == [] end)
     end
+
+    # The setting `:pool_idle_timeout`: the pool reads it when it starts,
+    # at the first request of the origin.
+    test "closes an idle connection after the idle time, and stops when nothing uses it",
+         context do
+      set_env(:pool_idle_timeout, 100)
+      assert await(fetch(context.base <> "/")).status == 200
+      pool = pool(context)
+      pool_monitor = Process.monitor(pool)
+      [conn] = idle(pool)
+      socket_monitor = :erlang.monitor(:port, Conn.get_socket(conn))
+
+      assert_receive {:DOWN, ^socket_monitor, :port, _port, _reason}, 2_000
+      assert_receive {:DOWN, ^pool_monitor, :process, ^pool, :normal}, 2_000
+      assert Registry.lookup(Web.Dispatcher.HTTP.Registry, {Pool, origin(context.port)}) == []
+
+      # The next request of the origin starts a new pool.
+      assert await(fetch(context.base <> "/")).status == 200
+      refute pool(context) == pool
+    end
+
+    test "with the idle time :infinity, keeps its idle connections and its process", context do
+      set_env(:pool_idle_timeout, :infinity)
+      assert await(fetch(context.base <> "/")).status == 200
+      pool = pool(context)
+      assert %{stop_timer: nil, idle: [conn]} = :sys.get_state(pool)
+      assert Conn.get_private(conn, :web_idle_timer) == nil
+    end
+
+    # A pool stops when its stop timer ends: the message of the timer can
+    # come before the request of a fetch. The process of the request gets
+    # the stop from its monitor, and asks again: the next pool answers. The
+    # pool does not handle its messages while the test suspends it.
+    test "gives a connection to a request that came after its stop", context do
+      pool = pool(context)
+      %{stop_timer: timer} = :sys.get_state(pool)
+      monitor = Process.monitor(pool)
+      :ok = :sys.suspend(pool)
+      :erlang.trace(pool, true, [:receive])
+      send(pool, {:timeout, timer, :stop})
+      promise = fetch(context.base <> "/")
+      assert_receive {:trace, ^pool, :receive, {:checkout, _pid, _slot}}, 2_000
+      :erlang.trace(pool, false, [:receive])
+
+      :ok = :sys.resume(pool)
+      assert_receive {:DOWN, ^monitor, :process, ^pool, :normal}, 2_000
+      assert await(Response.text(await(promise))) == "ok"
+      refute pool(context) == pool
+    end
   end
 
   describe "a request on a connection of the pool" do

@@ -2410,6 +2410,16 @@ All notable changes to this project are documented in this file.
   most. Before, it was also as large as the send buffer of the system,
   approximately 4 MB on the loopback interface. The inet driver keeps this
   buffer for each socket, thus each idle connection of a pool kept 3.5 MB.
+- The connection pool of an origin closes an idle connection after the
+  idle time, and it stops after the idle time when it has no connection in
+  use and no request that waits: the setting
+  `config :web, pool_idle_timeout: ms`, 4000 ms by default. Before, a pool
+  and its idle connections stayed with no limit of time. A server that
+  sent redirects to many origins made `fetch` keep a process, a socket,
+  and its memory for each origin: 8 fetches with 20 redirects each kept
+  168 pools and 168 idle connections. When the node had no more file
+  descriptors, each socket of the node failed. A request that comes to a
+  pool at its stop asks again, and the next pool answers.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

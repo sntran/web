@@ -67,7 +67,7 @@ defmodule Web.Body do
       # static method `Response.json(data)`, and its data can be a map with
       # the key `:body`.
       @impl Web.Body
-      def json(%__MODULE__{} = struct) do
+      def json(struct) when is_struct(struct, __MODULE__) do
         Web.Body.json(struct)
       end
 

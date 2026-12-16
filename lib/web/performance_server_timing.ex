@@ -208,6 +208,8 @@ defmodule Web.PerformanceServerTiming do
     end
   end
 
+  defp exponent(_rest), do: 0
+
   # An exponent of more than 9 digits is 10^9 here. The result is the same:
   # a header has much fewer than 10^9 digits, thus the value is out of the
   # range of a double in each case. A long exponent from the server then
@@ -215,8 +217,6 @@ defmodule Web.PerformanceServerTiming do
   defp exponent_value(digits) when byte_size(digits) > 9, do: 1_000_000_000
   defp exponent_value(""), do: 0
   defp exponent_value(digits), do: String.to_integer(digits)
-
-  defp exponent(_rest), do: 0
 
   defp digits(text) do
     size = count_digits(text, 0)

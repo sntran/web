@@ -1,6 +1,6 @@
 defmodule Web.Security.DecodingTest do
   # The reproductions of the audit of the content codings of a response
-  # body (FB-1, FB-2, FB-3) and of the brotli decoder (FB-9).
+  # body (FB-1, FB-2, FB-3, FB-4) and of the brotli decoder (FB-9).
   #
   # Each test asserts the safe behavior. A malicious server is a `:gen_tcp`
   # listener of the test.
@@ -56,6 +56,16 @@ defmodule Web.Security.DecodingTest do
     end
   end
 
+  # A response with a body of known length.
+  defp response(headers, body) do
+    [
+      "HTTP/1.1 200 OK\r\n",
+      Enum.map(headers, fn {name, value} -> [name, ": ", value, "\r\n"] end),
+      "content-length: #{byte_size(body)}\r\n\r\n",
+      body
+    ]
+  end
+
   # The head of a chunked response, and its first chunk. The body does not
   # end: the server keeps the connection open.
   defp open_response(headers, first_chunk) do
@@ -68,6 +78,15 @@ defmodule Web.Security.DecodingTest do
         else: [Integer.to_string(byte_size(first_chunk), 16), "\r\n", first_chunk, "\r\n"]
       )
     ]
+  end
+
+  # Fetches the URL and reads the body as text. Returns the outcome of the
+  # promise that failed first, or the text.
+  defp fetch_text(url) do
+    case Web.Promise.wait(fetch(url)) do
+      {:fulfilled, response} -> Web.Promise.wait(Response.text(response))
+      rejected -> rejected
+    end
   end
 
   # Stops the process of a request, and waits for its end. Thus its
@@ -295,6 +314,44 @@ defmodule Web.Security.DecodingTest do
         {:fulfilled, _response} ->
           assert grown < 64 * @mib,
                  "A body of #{byte_size(body)} bytes makes the client keep #{grown} bytes"
+      end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # FB-4: a read of all the bytes has no limit after the content decoding
+  # ---------------------------------------------------------------------------
+
+  describe "FB-4: the size of a decoded body" do
+    # The limit is a setting with no limit by default: the test sets it to
+    # the limit of a WebSocket message (64 MiB).
+    setup do
+      previous = Application.fetch_env(:web, :max_body_size)
+      Application.put_env(:web, :max_body_size, 64 * @mib)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:web, :max_body_size, value)
+          :error -> Application.delete_env(:web, :max_body_size)
+        end
+      end)
+    end
+
+    test "text/1 of a body of 75 bytes does not give 80 MiB of text" do
+      body = brotli("", 5)
+      {url, server} = serve(response([{"content-encoding", "br"}], body))
+
+      outcome = fetch_text(url)
+      send(server, :close)
+
+      # The library has the limit `web_socket_max_message_size` (64 MiB)
+      # for a decompressed WebSocket message. A body has no such limit.
+      case outcome do
+        {:fulfilled, text} ->
+          flunk("A body of #{byte_size(body)} bytes gave #{byte_size(text)} bytes of text")
+
+        {:rejected, reason} ->
+          assert %Web.TypeError{} = reason
       end
     end
   end

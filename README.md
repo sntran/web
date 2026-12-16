@@ -486,10 +486,15 @@ takes it, and one pull of the decoder does a limited quantity of work.
 Thus a body whose decode gives much data that a later coding drops does
 not stop the process: an abort or a cancel stops the decode at once.
 
-The content decoder has this limit:
+A read of all the bytes, for example `Web.Response.text/1`, keeps all the
+decoded body in memory. A small compressed body can expand much: for
+example, 75 bytes of brotli can give 80 MiB. The setting `:max_body_size`
+limits these reads. A stream read has no limit, because it has
+backpressure.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
+| `config :web, max_body_size: bytes` | `:infinity` (no limit) | The largest body, after the content decoding, that a read of all the bytes takes: `array_buffer/1`, `blob/1`, `bytes/1`, `form_data/1`, `json/1`, and `text/1`. For `multipart/form-data`, the limit applies to all the bytes that the parser of the form takes. A larger body rejects the read with `Web.TypeError`, and the read cancels the body: the connection closes, and the decoder stops. |
 | `config :web, max_content_codings: count` | 5 | The largest number of content codings in the headers `Content-Encoding` of a response, also codings that the library does not know. A response with more codings is a network error: `fetch` rejects with `Web.TypeError`, and the field `cause` is `:too_many_content_codings`. curl has the same limit. |
 
 A connection of HTTP/2 that the requests share does not stop for one

@@ -338,7 +338,9 @@ defmodule Web.Dispatcher.RequestProcess do
       stream: nil,
       stream_monitor: nil,
       stream_wants?: false,
-      deadline: deadline(Web.Application.unread_body_timeout())
+      deadline: deadline(Web.Application.unread_body_timeout()),
+      # The limit of a read of all the bytes: see `reader_request/2`.
+      limit: :infinity
     }
 
     collect(body, System.monotonic_time(:microsecond) + @complete_wait)
@@ -425,7 +427,7 @@ defmodule Web.Dispatcher.RequestProcess do
   end
 
   defp hold_event({:data, piece}, body),
-    do: body |> add_piece(piece) |> take_piece(piece) |> hold()
+    do: body |> add_piece(piece) |> take_piece(piece) |> hold_or_stop()
 
   defp hold_event(:done, body) do
     :ok = report(body.context)
@@ -475,11 +477,18 @@ defmodule Web.Dispatcher.RequestProcess do
   defp hold_timeout(_body), do: :infinity
 
   # A read of all the bytes takes the bytes that the process has, and each
-  # subsequent piece: the bytes leave the buffer at once.
+  # subsequent piece: the bytes leave the buffer at once. The setting
+  # `:max_body_size` limits the bytes of the read: see `refuse_take/1`. Its
+  # default `:infinity` is larger than each integer in the term order.
   defp reader_request(body, {:take, reply, pid}) do
     body.network.credit(body.size)
-    body = %{body | mode: :take, taker: {reply, pid}}
-    if body.ended, do: answer_take(body), else: body
+    body = %{body | mode: :take, taker: {reply, pid}, limit: Web.Application.max_body_size()}
+
+    cond do
+      body.size > body.limit -> refuse_take(body)
+      body.ended -> answer_take(body)
+      true -> body
+    end
   end
 
   # A stream read. The first pull of the stream process comes with its first
@@ -552,6 +561,14 @@ defmodule Web.Dispatcher.RequestProcess do
     end
   end
 
+  # A read of all the bytes of a body that is larger than the setting
+  # `:max_body_size` rejects. The connection closes, and the decoder stops
+  # with this process: no memory stays.
+  defp refuse_take(%{taker: {reply, pid}} = body) do
+    send(pid, {reply, {:error, Web.Body.__size_error__(body.limit)}})
+    stop_body(body)
+  end
+
   defp answer_take(%{taker: {reply, pid}} = body) do
     result =
       case body.ended do
@@ -567,7 +584,7 @@ defmodule Web.Dispatcher.RequestProcess do
   # A stream that wants a chunk gets it.
   defp take_piece(%{mode: :take} = body, piece) do
     body.network.credit(byte_size(piece))
-    body
+    if body.size > body.limit, do: refuse_take(body), else: body
   end
 
   defp take_piece(%{mode: :stream, stream_wants?: true} = body, _piece), do: flush_pieces(body)

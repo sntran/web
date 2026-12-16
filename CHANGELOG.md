@@ -2408,6 +2408,14 @@ All notable changes to this project are documented in this file.
   error to the reader with no clear cause, and a `Web.DecompressionStream`
   errored with `KeyError`. Now each exception of the decoder is data that
   is not valid: `fetch` and `Web.DecompressionStream` give `Web.TypeError`.
+- The setting `config :web, max_body_size: bytes` limits the decoded body
+  of a read of all the bytes: `array_buffer/1`, `blob/1`, `bytes/1`,
+  `form_data/1`, `json/1`, and `text/1` of `Web.Request` and
+  `Web.Response`. A larger body rejects the read with `Web.TypeError`, and
+  the read cancels the body: the connection closes, and the decoder stops.
+  The default is `:infinity` (no limit). A read of the body stream has no
+  limit, because it has backpressure. A small compressed body can expand
+  much: 75 bytes of brotli give 80 MiB. Before, the reads had no limit.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

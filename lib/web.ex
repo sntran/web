@@ -595,7 +595,7 @@ defmodule Web do
       response headers, or for the next part of a body. The default is
       300000 ms.
 
-  This setting limits the memory of a response body:
+  These settings limit the memory of a response body:
 
     - `config :web, max_content_codings: count` - the largest number of
       content codings in the headers `Content-Encoding` of a response,
@@ -603,6 +603,13 @@ defmodule Web do
       in curl. A response with more codings rejects with the cause
       `:too_many_content_codings`: each coding has a decoder, and each
       decoder takes memory.
+    - `config :web, max_body_size: bytes` - the largest body, after the
+      content decoding, that a read of all the bytes takes: for example
+      `Web.Response.text/1`. The default is `:infinity` (no limit). A
+      larger body rejects the read with `Web.TypeError`, and the read
+      cancels the body: the connection closes, and the decoder stops. A
+      read of the stream of the body has no limit, because it has
+      backpressure.
 
   A `zstd` body with a window larger than 8 MiB is not valid, as RFC 9659
   specifies for HTTP: a read of the body rejects with `Web.TypeError`.

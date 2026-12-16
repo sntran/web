@@ -481,6 +481,179 @@ defmodule Web.FetchContentEncodingTest do
   end
 
   # ---------------------------------------------------------------------------
+  # The setting `:max_body_size`
+  # ---------------------------------------------------------------------------
+
+  @reads [
+    {:text, &Response.text/1},
+    {:json, &Response.json/1},
+    {:array_buffer, &Response.array_buffer/1},
+    {:bytes, &Response.bytes/1},
+    {:blob, &Response.blob/1},
+    {:form_data, &Response.form_data/1}
+  ]
+
+  describe "the setting max_body_size" do
+    test "is :infinity by default: a read of all the bytes has no limit", %{base: base} do
+      assert Web.Application.max_body_size() == :infinity
+      size = 65 * 1_048_576
+      url = encoded_url(base, "gzip", :binary.copy("0", size))
+
+      assert await(Response.array_buffer(await(fetch(url)))).byte_length == size
+    end
+
+    test "a read of all the bytes of a larger body rejects", %{base: base} do
+      set_env(:max_body_size, 1_048_576)
+      data = :binary.copy("0", 1_048_577)
+
+      for {name, read} <- @reads, coding <- ["gzip", "br"] do
+        url =
+          serve(base, %{
+            headers: [
+              {"content-encoding", coding},
+              {"content-type", "application/x-www-form-urlencoded"}
+            ],
+            chunks: split(encode(coding, data), List.duplicate(512, 8))
+          })
+
+        assert %TypeError{message: message, cause: {:max_body_size, 1_048_576}} =
+                 catch_exit(await(read.(await(fetch(url))))),
+               "#{name} #{coding}"
+
+        assert message == "The body is larger than the setting max_body_size (1048576 bytes)."
+      end
+    end
+
+    test "a read of a larger body closes the connection, and the decoder stops" do
+      set_env(:max_body_size, 1_048_576)
+      # 1 GiB of zeros: the decode stops at the limit.
+      url = serve_once([{"content-encoding", "br"}], brotli_after("0", 64))
+
+      assert %TypeError{cause: {:max_body_size, 1_048_576}} =
+               catch_exit(await(Response.text(await(fetch(url)))))
+
+      assert_receive {:server, {:error, :closed}}, 2_000
+    end
+
+    test "a body of the size of the limit is read", %{base: base} do
+      set_env(:max_body_size, 1_048_576)
+      # A JSON string of 1 MiB.
+      data = ~s("#{:binary.copy("0", 1_048_574)}")
+
+      for {name, read} <- @reads, name != :form_data do
+        url = encoded_url(base, "br", data)
+        assert {:fulfilled, _value} = Promise.wait(read.(await(fetch(url)))), "#{name}"
+      end
+
+      # A small body is in the response before the read.
+      set_env(:max_body_size, 4)
+      assert text(encoded_url(base, "gzip", "four")) == "four"
+      assert %TypeError{} = catch_exit(text(encoded_url(base, "gzip", "five!")))
+    end
+
+    test "a multipart body counts all the bytes that the parser takes", %{base: base} do
+      field = :binary.copy("x", 1_048_576)
+      body = ~s(--b\r\ncontent-disposition: form-data; name="a"\r\n\r\n#{field}\r\n--b--\r\n)
+
+      url =
+        serve(base, %{
+          headers: [
+            {"content-encoding", "gzip"},
+            {"content-type", "multipart/form-data; boundary=b"}
+          ],
+          chunks: {:full, :zlib.gzip(body)}
+        })
+
+      set_env(:max_body_size, 2 * 1_048_576)
+      form = await(Response.form_data(await(fetch(url))))
+      assert FormData.get(form, "a") == field
+
+      set_env(:max_body_size, 1_048_576)
+
+      assert %TypeError{cause: {:max_body_size, 1_048_576}} =
+               catch_exit(await(Response.form_data(await(fetch(url)))))
+    end
+
+    test "a stream read has no limit", %{base: base} do
+      set_env(:max_body_size, 1_048_576)
+      size = 4 * 1_048_576
+      url = encoded_url(base, "gzip", :binary.copy("0", size))
+
+      bytes = Enum.reduce(await(fetch(url)).body, 0, &(&1.byte_length + &2))
+      assert bytes == size
+    end
+
+    test "limits the body of Response.new/2, and cancels its stream" do
+      set_env(:max_body_size, 10)
+      test = self()
+
+      stream =
+        ReadableStream.new(%{
+          pull: fn controller ->
+            ReadableStreamDefaultController.enqueue(controller, "123456")
+          end,
+          cancel: fn reason -> send(test, {:cancel, reason}) end
+        })
+
+      assert %TypeError{cause: {:max_body_size, 10}} =
+               catch_exit(await(Response.text(Response.new(stream))))
+
+      assert_receive {:cancel, %TypeError{cause: {:max_body_size, 10}}}, 2_000
+
+      assert %TypeError{} = catch_exit(await(Response.text(Response.new("eleven byte"))))
+      assert await(Response.text(Response.new("ten bytes!"))) == "ten bytes!"
+
+      # The body of a struct can be bytes, or nothing.
+      form = Response.new(nil, headers: [{"content-type", "multipart/form-data; boundary=b"}])
+
+      assert %TypeError{cause: {:max_body_size, 10}} =
+               catch_exit(await(Response.form_data(%{form | body: "eleven byte"})))
+
+      refute match?(
+               {:rejected, %TypeError{cause: {:max_body_size, _limit}}},
+               Promise.wait(Response.form_data(form))
+             )
+
+      # A chunk that is not bytes does not count: the parser refuses it.
+      form = %{form | body: ReadableStream.from([123])}
+
+      assert {:rejected, %TypeError{cause: cause}} = Promise.wait(Response.form_data(form))
+      assert cause != {:max_body_size, 10}
+    end
+
+    test "a value that is not valid raises ArgumentError" do
+      for value <- [0, -1, "10", nil] do
+        set_env(:max_body_size, value)
+
+        assert_raise ArgumentError, ~r/The setting :max_body_size of :web must be/, fn ->
+          Response.text(Response.new("body"))
+        end
+      end
+    end
+  end
+
+  property "a read of all the bytes gives the body to the limit, and rejects a larger body", %{
+    base: base
+  } do
+    check all(
+            size <- integer(0..300_000),
+            limit <- integer(1..300_000),
+            coding <- member_of(["gzip", "br", "zstd"]),
+            sizes <- list_of(integer(1..4_096), max_length: 4),
+            max_runs: 25
+          ) do
+      set_env(:max_body_size, limit)
+      data = :binary.copy("z", size)
+      url = encoded_url(base, coding, data, split(encode(coding, data), sizes))
+
+      case Promise.wait(Response.text(await(fetch(url)))) do
+        {:fulfilled, text} -> assert size <= limit and text == data
+        {:rejected, %TypeError{cause: {:max_body_size, ^limit}}} -> assert size > limit
+      end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
   # The request header
   # ---------------------------------------------------------------------------
 

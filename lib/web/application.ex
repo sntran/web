@@ -174,6 +174,27 @@ defmodule Web.Application do
   end
 
   @doc false
+  # The largest body in bytes that a read of all the bytes takes, after the
+  # content decoding, from the setting `:max_body_size`: `:infinity` (no
+  # limit) by default. The reads are the methods of the body mixin, such as
+  # `Web.Response.text/1`. A larger body rejects the read with
+  # `Web.TypeError`. A read of the stream of the body has no limit: it has
+  # backpressure. Raises `ArgumentError` for a value that is not a positive
+  # integer or `:infinity`.
+  @spec max_body_size() :: pos_integer() | :infinity
+  def max_body_size do
+    case Application.get_env(:web, :max_body_size, :infinity) do
+      size when (is_integer(size) and size > 0) or size == :infinity ->
+        size
+
+      size ->
+        raise ArgumentError,
+              "The setting :max_body_size of :web must be a positive integer or " <>
+                ":infinity, got: #{inspect(size)}"
+    end
+  end
+
+  @doc false
   # The time that `Web.fetch/2` and `Web.connect/2` wait for a connection.
   @spec connect_timeout() :: non_neg_integer() | :infinity
   def connect_timeout do

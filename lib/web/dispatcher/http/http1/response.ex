@@ -592,11 +592,13 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Response do
 
   # A `Content-Length` is a list of the same decimal number (RFC 9112,
   # section 6.3, step 5). As in the step "extract a length" of the Fetch
-  # Standard, the elements are compared as text: "030, 30" is an error.
+  # Standard, the elements are compared as text: "030, 30" is an error. A
+  # number of more than 19 digits is an error: no body is so large, and
+  # the conversion of a very long number to an integer costs much time.
   defp content_length([]), do: {:ok, nil}
 
   defp content_length([value]) do
-    if Ascii.digits?(value), do: {:ok, String.to_integer(value)}, else: same_length([value])
+    if length?(value), do: {:ok, String.to_integer(value)}, else: same_length([value])
   end
 
   defp content_length(values), do: same_length(:lists.reverse(values))
@@ -610,7 +612,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Response do
 
     case elements do
       [element] ->
-        if Ascii.digits?(element),
+        if length?(element),
           do: {:ok, String.to_integer(element)},
           else: {:error, {:invalid_content_length_header, Enum.join(values, ", ")}}
 
@@ -618,6 +620,8 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Response do
         {:error, {:invalid_content_length_header, Enum.join(values, ", ")}}
     end
   end
+
+  defp length?(value), do: byte_size(value) <= 19 and Ascii.digits?(value)
 
   # The chunk size has 1 to 16 hexadecimal digits, and the chunk extensions
   # follow it (RFC 9112, section 7.1.1):

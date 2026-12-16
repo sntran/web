@@ -2297,6 +2297,12 @@ All notable changes to this project are documented in this file.
   message of the socket: a header that a program kept also kept all the
   bytes of that message in memory, for example a part of the body. The
   parse of a small response takes approximately 0.1 µs more.
+- A `content-length` of more than 19 digits makes a response malformed,
+  on HTTP/1.1 and on HTTP/2 (RFC 9113, section 8.1.1). Before, the client
+  converted a number of any length to an integer, and the error for a body
+  of a different length on HTTP/2 changed that integer back to text: a
+  value of 256 KiB used the processor for approximately 0.13 seconds for
+  each stream. The text of that error does not have the length now.
 - **Breaking:** a TLS socket from `Web.connect/2` or
   `Web.Socket.start_tls/1` verifies the certificate of the server and its
   host name. Before, the default was `verify: :verify_none`: the socket

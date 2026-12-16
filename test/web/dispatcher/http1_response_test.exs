@@ -279,11 +279,20 @@ defmodule Web.Dispatcher.HTTP.HTTP1.ResponseTest do
        {:error, {:invalid_content_length_header, "-1"}}},
       {"HEAD", "HTTP/1.1 200 OK\r\ncontent-length: 0x10\r\n\r\n",
        {:error, {:invalid_content_length_header, "0x10"}}},
+      # A number of more than 19 digits.
+      {"GET", "HTTP/1.1 200 OK\r\ncontent-length: 00000000000000000002\r\n\r\nab",
+       {:error, {:invalid_content_length_header, "00000000000000000002"}}},
+      {"GET",
+       "HTTP/1.1 200 OK\r\ncontent-length: 00000000000000000002, 00000000000000000002\r\n\r\nab",
+       {:error, {:invalid_content_length_header, "00000000000000000002, 00000000000000000002"}}},
       # 5. A valid Content-Length: a list of the same number.
       {"GET", "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nabcd", {"ab", true, "cd"}},
       {"GET", "HTTP/1.1 200 OK\r\ncontent-length: 2 , 2\r\ncontent-length: 2\r\n\r\nab",
        {"ab", true}},
       {"GET", "HTTP/1.1 200 OK\r\ncontent-length: 03\r\n\r\nabc", {"abc", true}},
+      {"GET", "HTTP/1.1 200 OK\r\ncontent-length: 0000000000000000003\r\n\r\nabc", {"abc", true}},
+      {"GET", "HTTP/1.1 200 OK\r\ncontent-length: 3, 0000000000000000003\r\n\r\nabc",
+       {:error, {:invalid_content_length_header, "3, 0000000000000000003"}}},
       {"GET", "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", {"", true}},
       # 7. Each other response reads until the close.
       {"GET", "HTTP/1.1 200 OK\r\n\r\nabc", {:close, "abc"}},

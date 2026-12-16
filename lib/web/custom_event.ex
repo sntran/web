@@ -23,6 +23,7 @@ defmodule Web.CustomEvent do
             time_stamp: 0.0,
             flags: nil
 
+  @typedoc "An event with data of the application."
   @type t :: %__MODULE__{
           type: String.t(),
           detail: term(),

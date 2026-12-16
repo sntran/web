@@ -1,9 +1,19 @@
 defmodule Web.FormData do
   @moduledoc """
-  WHATWG-style FormData container.
+  A list of entries of a form, as `FormData` of the XMLHttpRequest
+  Standard.
 
-  Programmatically constructed instances store entries eagerly. Multipart-parsed
-  instances are live-backed by a coordinator process that discovers entries lazily.
+  An entry has a name and a value. The name is a string. The value is a
+  string or a `Web.File`. A form keeps its entries in their sequence, and
+  a name can have more than one entry.
+
+  The form is an `Enumerable` of `[name, value]` lists, as the iterable of
+  the Standard. The form is also a `Collectable`: `Enum.into/2` appends
+  each `{name, value}` tuple or `[name, value]` list with `append/4`.
+
+      iex> form = Enum.into([{"a", "1"}, ["b", "2"]], Web.FormData.new())
+      iex> Enum.to_list(form)
+      [["a", "1"], ["b", "2"]]
 
   ## A form as a body
 
@@ -23,24 +33,43 @@ defmodule Web.FormData do
   all its data in memory has a content length, and `Web.fetch/2` can send it
   again after a redirect.
 
-  ## Social Contract
+  ## A form from a body
 
-  - Live iteration: `Web.FormData` is an `Enumerable` collection of
-    `[name, value]` pairs so `Enum` traversal matches browser
-    `FormData.entries()` semantics.
-  - Automatic discard for skipped files: when traversal advances past a file part
-    that has not been consumed, the coordinator drains that file body
-    automatically before moving forward. This keeps memory usage flat at
-    $O(1)$ relative to payload size and prevents deadlocks on blocked file parts.
+  `Web.Request.form_data/1` and `Web.Response.form_data/1` read a body of
+  the type `multipart/form-data` as a live form. The Fetch Standard reads
+  all the body first. The library is different: a process reads the body
+  only when a function needs the next entry. Thus a large file does not
+  go into memory:
+
+    * the value of a file entry is a `Web.File` with a stream. You can
+      read the stream only one time. Read it before you ask for a later
+      entry;
+    * the enumeration of the form discards a file that is not read, when
+      it goes to the next entry. A later read of that file rejects with
+      `Web.TypeError`;
+    * `get/2`, `get_all/2`, and `has/2` wait while a file before the entry
+      is not read. Read that file first, or enumerate the form;
+    * `append/4`, `set/4`, `delete/2`, and `Enum.into/2` first read the
+      rest of the body, and give a form with no process. The files of the
+      new form keep their `size`, but they have no bytes: the read
+      discards the bytes of the files. The Standard keeps the files.
+
+  The process of a live form stops when the process that called
+  `form_data/1` stops. A body of the type
+  `application/x-www-form-urlencoded` gives a form with no process.
   """
 
   alias __MODULE__.Parser
   alias Web.File
   alias Web.Internal.Iterable
 
+  @typedoc "The name of an entry."
   @type name :: String.t()
+  @typedoc "The value of an entry: a string or a file."
   @type value :: String.t() | File.t()
+  @typedoc "An entry: a name and a value."
   @type entry :: {name(), value()}
+  @typedoc "A form. The fields are private."
   @type t :: %__MODULE__{
           entries: [entry()],
           boundary: String.t(),
@@ -50,7 +79,7 @@ defmodule Web.FormData do
   defstruct entries: [], boundary: nil, coordinator: nil
 
   @doc """
-  Creates a new FormData with no entries, as `new FormData()` of the
+  Makes a form with no entries, as `new FormData()` of the
   XMLHttpRequest Standard. A server runtime has no form element, thus the
   constructor has no arguments.
 
@@ -99,9 +128,21 @@ defmodule Web.FormData do
   end
 
   @doc """
-  Sets a single value for a field name, replacing existing entries.
+  Sets the value of a name, as `set(name, value)` and `set(name,
+  blobValue, filename)` of the XMLHttpRequest Standard. Returns the new
+  form.
+
+  The function removes each entry with the name, and then appends the new
+  entry. The Standard is different: the new entry replaces the first entry
+  with the name, at its position.
 
   A blob or a file becomes a `Web.File` with the rules of `append/4`.
+
+  ## Examples
+
+      iex> form = Web.FormData.new() |> Web.FormData.append("a", "1") |> Web.FormData.append("a", "2")
+      iex> form |> Web.FormData.set("a", "3") |> Web.FormData.get_all("a")
+      ["3"]
   """
   @spec set(t(), term(), term(), String.t() | nil) :: t()
   def set(form, name, value, filename \\ nil)
@@ -121,7 +162,8 @@ defmodule Web.FormData do
   end
 
   @doc """
-  Deletes all values for the given field name.
+  Removes each entry with the name, as `delete(name)` of the
+  XMLHttpRequest Standard. Returns the new form.
   """
   @spec delete(t(), term()) :: t()
   def delete(form, name)
@@ -143,7 +185,11 @@ defmodule Web.FormData do
   end
 
   @doc """
-  Returns the first value for a field name.
+  Returns the value of the first entry with the name, as `get(name)` of
+  the XMLHttpRequest Standard. Returns `nil` when no entry has the name:
+  the Standard returns `null`.
+
+  On a live form, the function can wait: see "A form from a body".
   """
   @spec get(t(), term()) :: value() | nil
   def get(%__MODULE__{coordinator: pid}, name) when is_pid(pid) do
@@ -163,7 +209,10 @@ defmodule Web.FormData do
   end
 
   @doc """
-  Returns all values for a field name.
+  Returns the values of the entries with the name, in their sequence, as
+  `getAll(name)` of the XMLHttpRequest Standard.
+
+  On a live form, the function can wait: see "A form from a body".
   """
   @spec get_all(t(), term()) :: [value()]
   def get_all(%__MODULE__{coordinator: pid}, name) when is_pid(pid) do
@@ -180,8 +229,10 @@ defmodule Web.FormData do
   end
 
   @doc """
-  Returns `true` if an entry has the name, as `has()` of the
+  Returns `true` if an entry has the name, as `has(name)` of the
   XMLHttpRequest Standard.
+
+  On a live form, the function can wait: see "A form from a body".
   """
   @spec has(t(), term()) :: boolean()
   def has(%__MODULE__{coordinator: pid}, name) when is_pid(pid) do

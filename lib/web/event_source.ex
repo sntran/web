@@ -241,7 +241,7 @@ defmodule Web.EventSource do
   @spec closed() :: 2
   def closed, do: 2
 
-  @doc "Returns the callback of the event `open`, or `nil`."
+  @doc "Returns the callback of the event `open`, as the attribute `onopen`, or `nil`."
   @spec onopen(t()) :: callback() | nil
   def onopen(%__MODULE__{} = source), do: get_handler(source, "open")
 
@@ -249,7 +249,7 @@ defmodule Web.EventSource do
   @spec onopen(t(), callback() | nil) :: t()
   def onopen(%__MODULE__{} = source, callback), do: set_handler(source, "open", callback)
 
-  @doc "Returns the callback of the event `message`, or `nil`."
+  @doc "Returns the callback of the event `message`, as the attribute `onmessage`, or `nil`."
   @spec onmessage(t()) :: callback() | nil
   def onmessage(%__MODULE__{} = source), do: get_handler(source, "message")
 
@@ -257,7 +257,7 @@ defmodule Web.EventSource do
   @spec onmessage(t(), callback() | nil) :: t()
   def onmessage(%__MODULE__{} = source, callback), do: set_handler(source, "message", callback)
 
-  @doc "Returns the callback of the event `error`, or `nil`."
+  @doc "Returns the callback of the event `error`, as the attribute `onerror`, or `nil`."
   @spec onerror(t()) :: callback() | nil
   def onerror(%__MODULE__{} = source), do: get_handler(source, "error")
 
@@ -310,7 +310,8 @@ defmodule Web.EventSource do
 
   @doc """
   Dispatches an event to the event source, as `dispatchEvent()`. Returns
-  the event source, and `false` when a listener canceled the event.
+  `{source, result}`: the result is `false` when a listener canceled the
+  event, and `true` in each other case.
 
   The listeners run in the calling process, before the function returns.
   See `Web.EventTarget.dispatch_event/2`.

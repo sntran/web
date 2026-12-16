@@ -3,7 +3,9 @@ defmodule Web.MessageEvent do
   The event of a message, as `MessageEvent` of the HTML Standard.
 
   A `Web.MessagePort` and a `Web.BroadcastChannel` give this event to the
-  listeners of `message` and `messageerror`.
+  listeners of `message` and `messageerror`. A `Web.EventSource` and a
+  `Web.WebSocket` give it to the listeners of `message`, and of the other
+  types of the events of the stream of an event source.
 
   A `MessageEvent` is an `Event`: the event has the fields of `Web.Event`,
   and the functions of `Web.Event` accept it, for example
@@ -11,15 +13,19 @@ defmodule Web.MessageEvent do
   `MessageEvent`:
 
     * `data` - the message;
-    * `origin` - the origin of the sender. It is `""` for a message port;
-    * `last_event_id` - the default is `""`;
+    * `origin` - the origin of the sender. It is `""` for a message port,
+      `"node://name@host"` for a broadcast channel, and the origin of the
+      URL for an event source and a WebSocket;
+    * `last_event_id` - the last event ID of an event source. The default
+      is `""`;
     * `source` - the default is `nil`;
     * `ports` - the message ports that came with the message, in the
       sequence of the transfer list;
-    * `target` - the port or the channel that got the message. Use it to
-      answer.
+    * `target` - the object that got the message, for example the port.
+      Use it to answer.
 
-  An event that a port or a channel fires has `is_trusted: true`.
+  An event that the library fires has `is_trusted: true`. The field
+  `flags` is private.
   """
 
   defstruct type: "message",
@@ -37,6 +43,7 @@ defmodule Web.MessageEvent do
             time_stamp: 0.0,
             flags: nil
 
+  @typedoc "An event of a message."
   @type t :: %__MODULE__{
           type: String.t(),
           data: term(),

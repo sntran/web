@@ -12,11 +12,19 @@ defmodule Web.File do
 
   The functions of `Web.Blob` accept a file: `Web.Blob.text/1`,
   `Web.Blob.slice/4`, `Web.Blob.stream/1`, and the others.
+
+  ## A file from a form
+
+  A file from a live form of `Web.FormData` is different from the File
+  API. Its bytes are not in memory: the field `stream` holds a stream of
+  the bytes of the body. You can read that stream only one time. The field
+  `size` is `nil` while the size is not known.
   """
 
   @enforce_keys [:id, :parts, :size, :type, :name]
   defstruct [:id, :parts, :size, :type, :name, :stream, :last_modified]
 
+  @typedoc "A file. The fields `id`, `parts`, and `stream` are private."
   @type t :: %__MODULE__{
           id: reference() | nil,
           parts: [binary() | Web.Blob.t()],
@@ -28,8 +36,8 @@ defmodule Web.File do
         }
 
   @doc """
-  Creates a new File from the bits, the name of the file, and the options,
-  as the constructor `File(fileBits, fileName, options)` of the File API.
+  Makes a file from the bits, the name of the file, and the options, as
+  the constructor `new File(fileBits, fileName, options)` of the File API.
 
   A bit is a part of `Web.Blob.new/2`. The name of the file is a string.
   The options are the members of the dictionary `FilePropertyBag`:
@@ -67,9 +75,12 @@ defmodule Web.File do
   def identity(%__MODULE__{} = file), do: file.id
 
   @doc """
-  Returns a readable stream view over file contents.
+  Returns a readable stream of the bytes of the file, as `stream()` of
+  `Blob` in the File API.
 
-  If `stream` is present, it is returned directly. Otherwise a stream is created from Blob parts.
+  A file from a live form returns the stream of its field `stream`: you
+  can read it only one time. Each other file returns a new stream, as
+  `Web.Blob.stream/1`.
   """
   @spec stream(t()) :: Web.ReadableStream.t()
   def stream(%__MODULE__{stream: %Web.ReadableStream{} = stream}), do: stream

@@ -88,7 +88,8 @@ defmodule Web.MessagePort do
   @type t :: %__MODULE__{address: pid(), token: reference()}
 
   @doc """
-  Starts the delivery of the messages in the port message queue.
+  Starts the delivery of the messages in the port message queue, as
+  `start()`. Returns `:ok`.
 
   A second call has no effect.
   """
@@ -96,26 +97,36 @@ defmodule Web.MessagePort do
   def start(%__MODULE__{} = port), do: Engine.start(port)
 
   @doc """
-  Returns the callback of the event `message`, or `nil`.
+  Returns the callback of the event `message`, as the attribute
+  `onmessage`, or `nil`.
   """
   @spec onmessage(t()) :: callback() | nil
   def onmessage(%__MODULE__{} = port), do: MessageTarget.get_handler(port, "message")
 
   @doc """
-  Sets the callback of the event `message`, and starts the port. `nil`
-  removes the callback. Returns the port.
+  Sets the callback of the event `message`, as the setter of the attribute
+  `onmessage`, and starts the port. `nil` removes the callback. Returns
+  the port.
+
+  Raises `Web.TypeError` for a value that is not `nil` or a function with
+  0 or 1 arguments.
   """
   @spec onmessage(t(), callback() | nil) :: t()
   def onmessage(%__MODULE__{} = port, callback), do: set_handler(port, "message", callback)
 
   @doc """
-  Returns the callback of the event `messageerror`, or `nil`.
+  Returns the callback of the event `messageerror`, as the attribute
+  `onmessageerror`, or `nil`.
   """
   @spec onmessageerror(t()) :: callback() | nil
   def onmessageerror(%__MODULE__{} = port), do: MessageTarget.get_handler(port, "messageerror")
 
   @doc """
-  Sets the callback of the event `messageerror`. Returns the port.
+  Sets the callback of the event `messageerror`, as the setter of the
+  attribute `onmessageerror`. `nil` removes the callback. Returns the port.
+
+  Raises `Web.TypeError` for a value that is not `nil` or a function with
+  0 or 1 arguments.
   """
   @spec onmessageerror(t(), callback() | nil) :: t()
   def onmessageerror(%__MODULE__{} = port, callback) do
@@ -168,8 +179,9 @@ defmodule Web.MessagePort do
   end
 
   @doc """
-  Dispatches an event to the port, as `dispatchEvent()`. Returns the port,
-  and `false` when a listener canceled the event.
+  Dispatches an event to the port, as `dispatchEvent()`. Returns
+  `{port, result}`: the result is `false` when a listener canceled the
+  event, and `true` in each other case.
 
   The listeners run in the calling process, before the function returns.
   See `Web.EventTarget.dispatch_event/2`.
@@ -180,7 +192,9 @@ defmodule Web.MessagePort do
   end
 
   @doc """
-  Sends a structured clone of `message` to the other port.
+  Sends a structured clone of `message` to the other port, as
+  `postMessage(message, transfer)` and `postMessage(message, options)`.
+  Returns `:ok`.
 
   `transfer` is a list of `Web.ArrayBuffer`, `Web.MessagePort`,
   `Web.ReadableStream`, `Web.WritableStream`, and `Web.TransformStream`
@@ -220,7 +234,7 @@ defmodule Web.MessagePort do
   defp transfer_list(transfer), do: transfer
 
   @doc """
-  Closes the port, as `close()` of the HTML Standard.
+  Closes the port, as `close()` of the HTML Standard. Returns `:ok`.
 
   The port delivers no event after this function returns. The other port
   gets no event, and it delivers the messages that this port sent before
@@ -245,6 +259,7 @@ defmodule Web.MessageChannel do
   @enforce_keys [:port1, :port2]
   defstruct [:port1, :port2]
 
+  @typedoc "A channel: the two ports."
   @type t :: %__MODULE__{port1: MessagePort.t(), port2: MessagePort.t()}
 
   @doc """

@@ -36,6 +36,7 @@ defmodule Web.CloseEvent do
             time_stamp: 0.0,
             flags: nil
 
+  @typedoc "An event of the close of a connection."
   @type t :: %__MODULE__{
           type: String.t(),
           was_clean: boolean(),

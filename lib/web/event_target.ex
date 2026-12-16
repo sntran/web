@@ -3,8 +3,9 @@ defmodule Web.EventTarget do
   An object that gets events, as `EventTarget` of the DOM Standard.
 
   `new/0` makes an event target, as `new EventTarget()`. A
-  `Web.AbortSignal`, a `Web.MessagePort`, and a `Web.BroadcastChannel` are
-  event targets too. The functions of this module accept each of them.
+  `Web.AbortSignal`, a `Web.MessagePort`, a `Web.BroadcastChannel`, a
+  `Web.EventSource`, a `Web.WebSocket`, and `%Web.Performance{}` are event
+  targets too. The functions of this module accept each of them.
 
       iex> target = Web.EventTarget.new()
       iex> me = self()
@@ -31,8 +32,8 @@ defmodule Web.EventTarget do
       `:passive` has no effect;
     * a listener that comes during a dispatch runs in the next dispatch.
 
-  A message port and a broadcast channel fire their events, such as
-  `message`, in a process of their own.
+  A message port, a broadcast channel, an event source, and a WebSocket
+  fire their events, such as `message`, in a process of their own.
 
   ## The lifetime
 
@@ -44,6 +45,12 @@ defmodule Web.EventTarget do
 
   A listener of a message port or of a broadcast channel stays until a
   process removes it, or until the port or the channel closes.
+
+  ## The callback
+
+  A callback is a function with one argument, the event, or with no
+  argument, as a JavaScript function that ignores its arguments. The
+  library has no object with a method `handleEvent`.
   """
 
   alias Web.Internal.EventTarget.Dispatch
@@ -51,13 +58,19 @@ defmodule Web.EventTarget do
 
   defstruct [:pid]
 
+  @typedoc "An event target of `new/0`. The field `pid` is private."
   @type t :: %__MODULE__{pid: pid()}
 
+  @typedoc "An event: see `Web.Event`."
   @type event :: Web.Event.event()
+
+  @typedoc "A listener: a function with the event as its argument, or with no argument."
   @type callback :: (event() -> any()) | (-> any())
 
   @doc """
-  Makes an event target with no listener, as `new EventTarget()`.
+  Makes an event target with no listener, as `new EventTarget()`. The
+  target is a process that belongs to the calling process: see "The
+  lifetime".
   """
   @spec new() :: t()
   def new, do: %__MODULE__{pid: Store.start(Web.Promise.owner())}
@@ -70,9 +83,12 @@ defmodule Web.EventTarget do
   members of `AddEventListenerOptions`. The default of each one is `false`,
   and of `:signal` it is `nil`. A boolean in place of the options is the
   option `:capture`. A listener with the same type, callback, and capture
-  is not added again. A callback that is `nil` adds no listener.
+  is not added again. A callback that is `nil` adds no listener. Returns
+  the target.
 
-  Raises a `Web.TypeError` when `:signal` is not a `Web.AbortSignal`.
+  Raises a `Web.TypeError` when `:signal` is not a `Web.AbortSignal`. A
+  listener with a signal that aborted is not added, and the abort of the
+  signal removes the listener.
   """
   @spec add_event_listener(
           target,
@@ -95,7 +111,8 @@ defmodule Web.EventTarget do
 
   @doc """
   Removes the listener with the type, the callback, and the capture of the
-  options, as `removeEventListener(type, callback, options)`.
+  options, as `removeEventListener(type, callback, options)`. Returns the
+  target.
   """
   @spec remove_event_listener(
           target,
@@ -114,8 +131,9 @@ defmodule Web.EventTarget do
   end
 
   @doc """
-  Dispatches an event to the target, as `dispatchEvent(event)`. Returns the
-  target, and `false` when a listener canceled the event.
+  Dispatches an event to the target, as `dispatchEvent(event)`. Returns
+  `{target, result}`: the result is `false` when a listener canceled the
+  event, and `true` in each other case.
 
   The event is a `Web.Event`, or an event of a module with its fields, such
   as `Web.CustomEvent`. Raises a `Web.DOMException` with the name

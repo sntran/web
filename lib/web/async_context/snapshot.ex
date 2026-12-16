@@ -1,27 +1,26 @@
 defmodule Web.AsyncContext.Snapshot do
   @moduledoc """
-  A snapshot of the asynchronous context, as `AsyncContext.Snapshot` of
-  the TC39 proposal "AsyncContext".
+  The values of the asynchronous context at one time, as
+  `AsyncContext.Snapshot` of the TC39 proposal "AsyncContext".
 
-  A snapshot is an immutable struct. It keeps:
+  A snapshot keeps:
 
-    * the values of the `Web.AsyncContext.Variable` variables;
-    * the `:logger` metadata of the process, for example a trace ID;
-    * the `$callers` of Elixir: the processes that started the work;
-    * the abort signal of the operation that runs, for example of a
-      `Web.fetch/2`.
+    * the value of each `Web.AsyncContext.Variable` of the process;
+    * the metadata of `Logger` (`:logger`) of the process, for example a
+      request ID or a trace ID;
+    * the list `$callers` of the process, as a `Task` uses it;
+    * the abort signal of the request of `Web.fetch/2`.
 
-  The proposal has the variables only. The library adds the other values,
-  because a callback of the library runs in a different process.
-  `Web.Promise` and the streams take a snapshot, and run their callbacks in
-  it.
+  The proposal has only the variables. The library adds the other parts:
+  see `Web.AsyncContext`. A `Web.Promise` and a stream take a snapshot,
+  and run their callbacks in it, in a different process.
 
   A snapshot keeps the values of the variables that the calling process
   made, and, in the callback of `run/3`, of the variables of that
   snapshot. A variable that a different process made has no value in a
   snapshot of the calling process.
 
-  ## Take a snapshot
+  ## Examples
 
       iex> :logger.update_process_metadata(%{request_id: "abc"})
       :ok
@@ -32,26 +31,23 @@ defmodule Web.AsyncContext.Snapshot do
       iex> Task.await(task)
       "abc"
 
-  ## Run in a snapshot
+  `run/3` puts the values of the snapshot in the process for its callback
+  only. After the callback, the process has its values from before again:
 
-  `run/3` puts the context of the snapshot in the process for the time of
-  a callback. Then it puts back the context of the process from before:
-
-      iex> var = Web.AsyncContext.Variable.new(name: "request_id")
-      iex> snapshot = Web.AsyncContext.Variable.run(var, "abc", fn -> Web.AsyncContext.Snapshot.new() end)
-      iex> task = Task.async(fn ->
-      ...>   Web.AsyncContext.Snapshot.run(snapshot, fn -> Web.AsyncContext.Variable.get(var) end)
+      iex> step = Web.AsyncContext.Variable.new(name: "step")
+      iex> snapshot = Web.AsyncContext.Variable.run(step, :inside, fn ->
+      ...>   Web.AsyncContext.Snapshot.new()
       ...> end)
-      iex> Task.await(task)
-      "abc"
-      iex> Web.AsyncContext.Variable.get(var)
+      iex> Web.AsyncContext.Snapshot.run(snapshot, fn -> Web.AsyncContext.Variable.get(step) end)
+      :inside
+      iex> Web.AsyncContext.Variable.get(step)
       nil
 
-  ## Performance
+  ## Cost
 
-  A snapshot takes the values of the known variables only, not all the
-  process dictionary. Thus the time of `new/0` grows with the number of
-  variables, and not with the size of the process dictionary.
+  A snapshot reads only the variables of the process, not all the process
+  dictionary. Thus the cost of a snapshot grows with the number of the
+  variables, not with the size of the process dictionary.
   """
 
   alias Web.AsyncContext
@@ -77,9 +73,9 @@ defmodule Web.AsyncContext.Snapshot do
   Takes the current asynchronous context, as the constructor
   `new AsyncContext.Snapshot()`.
 
-  The snapshot keeps the values of the variables, the `:logger` metadata
-  of the process, the `$callers` list, and the abort signal of the
-  operation that runs. See the module documentation.
+  The snapshot keeps the values of the variables of the process, the
+  metadata of `Logger`, the list `$callers`, and the abort signal of the
+  request of `Web.fetch/2`.
 
   ## Examples
 
@@ -103,14 +99,14 @@ defmodule Web.AsyncContext.Snapshot do
 
   @doc """
   Runs `fun` in the context of the snapshot, as `snapshot.run(fn,
-  ...args)` of the proposal. `fun` gets the arguments of the list `args`.
-  Returns the result of `fun`.
+  ...args)`. `fun` gets the arguments of the list `args`. Returns the
+  result of `fun`.
 
-  The values of the variables, the `:logger` metadata, the `$callers`, and
-  the abort signal of the snapshot are the values of the process while
-  `fun` runs. A variable with no value in the snapshot has no value while
-  `fun` runs. After `fun`, the process has its context from before again,
-  also when `fun` raises.
+  While `fun` runs, the process has the values of the snapshot: the
+  variables, the metadata of `Logger`, the list `$callers`, and the abort
+  signal. A variable that has no value in the snapshot has no value in
+  `fun`. After `fun`, the process has its values from before again, also
+  when `fun` raises.
 
   ## Examples
 

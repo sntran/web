@@ -1,6 +1,10 @@
 defmodule Web.Headers do
   @moduledoc """
-  A case-insensitive, multi-value HTTP headers container.
+  A list of the headers of a request or a response, as `Headers` of the
+  Fetch Standard.
+
+  A header name is not case-sensitive: the struct keeps each name in lower
+  case. A name can have more than one value.
 
   Each function validates its input as the Fetch Standard specifies:
 
@@ -26,7 +30,24 @@ defmodule Web.Headers do
   and Deno. Thus this library does not have the guards `"request"`,
   `"request-no-cors"`, and `"response"`.
 
+  ## Elixir protocols
+
+  The library adds these protocols to the Standard:
+
+    * `Enumerable` - the pairs of `entries/1`, as `{name, value}` tuples;
+    * `Access` - `headers[name]` is `get/2`, and `put_in/2` is `set/3`;
+    * `Inspect` - the values of `authorization`, `cookie`, `set-cookie`,
+      and `proxy-authorization` show as `"[REDACTED]"`.
+
   ## Examples
+
+      iex> headers = Web.Headers.new(%{"Accept" => "text/html"})
+      iex> headers["accept"]
+      "text/html"
+      iex> put_in(headers["x-id"], 7) |> Enum.to_list()
+      [{"accept", "text/html"}, {"x-id", "7"}]
+      iex> inspect(Web.Headers.new([{"Authorization", "Bearer abc"}]))
+      ~s(#Web.Headers<[{"authorization", "[REDACTED]"}]>)
 
       iex> headers = Web.Response.error().headers
       iex> headers.guard
@@ -46,15 +67,24 @@ defmodule Web.Headers do
 
   defstruct data: %{}, guard: "none"
 
+  @typedoc "A header name, in lower case."
   @type header_name :: String.t()
+  @typedoc "A header value."
   @type header_value :: String.t()
+  @typedoc "The headers. The field `data` is private."
   @type t :: %__MODULE__{
           data: %{header_name() => [header_value()]},
           guard: String.t()
         }
 
   @doc """
-  Creates a new headers struct from another `%Web.Headers{}`, a map, or a list of tuples.
+  Makes headers, as the constructor `new Headers(init)` of the Fetch
+  Standard. The argument is a `Web.Headers`, a map, or a list of
+  `{name, value}` tuples.
+
+  Raises `Web.TypeError` for a different argument, for an element of a
+  list that is not a tuple of two elements, and for a name or a value that
+  is not valid.
 
   The new struct has the guard `"none"`, as the `Headers` constructor of the
   Fetch Standard specifies: a copy of immutable headers can change.
@@ -113,7 +143,8 @@ defmodule Web.Headers do
   end
 
   @doc """
-  Appends a value to a header name.
+  Adds a value to a header name, as `append(name, value)` of the Fetch
+  Standard. The other values of the name stay. Returns the new headers.
 
   Raises `Web.TypeError` for headers with the guard `"immutable"`.
   """
@@ -132,7 +163,8 @@ defmodule Web.Headers do
   end
 
   @doc """
-  Removes a header.
+  Removes each value of a header name, as `delete(name)` of the Fetch
+  Standard. Returns the new headers.
 
   Raises `Web.TypeError` for headers with the guard `"immutable"`.
   """
@@ -145,7 +177,7 @@ defmodule Web.Headers do
 
   @doc """
   Returns the values of a header name as one string, joined with `", "`,
-  as `get()` of the Fetch Standard. Returns `nil` (null) when the headers
+  as `get(name)` of the Fetch Standard. Returns `nil` (null) when the headers
   do not have the name.
 
   ## Examples
@@ -165,7 +197,14 @@ defmodule Web.Headers do
   end
 
   @doc """
-  Returns all `set-cookie` header values without joining them.
+  Returns the values of the header `set-cookie` as a list, as
+  `getSetCookie()` of the Fetch Standard. The values are not joined.
+
+  ## Examples
+
+      iex> headers = Web.Headers.new([{"set-cookie", "a=1"}, {"set-cookie", "b=2"}])
+      iex> {Web.Headers.get_set_cookie(headers), Web.Headers.get(headers, "set-cookie")}
+      {["a=1", "b=2"], "a=1, b=2"}
   """
   @spec get_set_cookie(t()) :: [String.t()]
   def get_set_cookie(%__MODULE__{data: data}) do
@@ -173,7 +212,8 @@ defmodule Web.Headers do
   end
 
   @doc """
-  Returns whether a header exists.
+  Returns `true` if the headers have the name, as `has(name)` of the Fetch
+  Standard.
   """
   @spec has(t(), term()) :: boolean()
   def has(%__MODULE__{data: data}, name) do
@@ -181,7 +221,9 @@ defmodule Web.Headers do
   end
 
   @doc """
-  Sets a header value, replacing any existing values.
+  Sets the value of a header name, as `set(name, value)` of the Fetch
+  Standard. The value replaces each other value of the name. Returns the
+  new headers.
 
   Raises `Web.TypeError` for headers with the guard `"immutable"`.
   """
@@ -215,7 +257,19 @@ defmodule Web.Headers do
   end
 
   @doc """
-  Returns a stream of `{name, value}` pairs using the combined header view.
+  Returns the headers as an enumerable of `{name, value}` tuples, as
+  `entries()` of the iterable of the Fetch Standard. The Standard gives
+  `[name, value]` arrays.
+
+  The steps "sort and combine" of the Standard make the pairs: the names
+  are in lower case and in their sort sequence. The values of a name are
+  joined with `", "`, but each value of `set-cookie` is a pair of its own.
+
+  ## Examples
+
+      iex> headers = Web.Headers.new([{"B", "2"}, {"a", "1"}, {"b", "3"}])
+      iex> headers |> Web.Headers.entries() |> Enum.to_list()
+      [{"a", "1"}, {"b", "2, 3"}]
   """
   @spec entries(t()) :: Enumerable.t()
   def entries(%__MODULE__{} = headers) do
@@ -225,7 +279,8 @@ defmodule Web.Headers do
   end
 
   @doc """
-  Returns a stream of header names.
+  Returns the names of the pairs of `entries/1`, as `keys()` of the
+  iterable of the Fetch Standard.
   """
   @spec keys(t()) :: Enumerable.t()
   def keys(%__MODULE__{} = headers) do
@@ -235,7 +290,8 @@ defmodule Web.Headers do
   end
 
   @doc """
-  Returns a stream of header values using the combined header view.
+  Returns the values of the pairs of `entries/1`, as `values()` of the
+  iterable of the Fetch Standard.
   """
   @spec values(t()) :: Enumerable.t()
   def values(%__MODULE__{} = headers) do

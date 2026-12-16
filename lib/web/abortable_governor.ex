@@ -12,6 +12,7 @@ defmodule Web.AbortableGovernor do
       "AbortError"
   """
 
+  @typedoc "An acquisition: the function `abort` and the promise of the token."
   @type abortable_acquisition :: %{
           abort: (-> :ok),
           promise: Web.Promise.t()

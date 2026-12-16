@@ -479,6 +479,9 @@ defmodule Web.AsyncIterator do
   `concurrency` argument, the method reads many values at the same time,
   and calls the reducer for each value in the sequence of the values.
 
+  The promise rejects with `Web.TypeError` when `iterator` is not an async
+  iterator, or `reducer` is not a function of arity 0 to 3.
+
   ## Examples
 
       iex> ["a", "b"]
@@ -514,16 +517,19 @@ defmodule Web.AsyncIterator do
   Calls `fun` for each value, as `forEach(fn [, governor])`. The promise
   fulfils with `:ok` after the last call.
 
-  `fun` gets the value and its counter. With a `concurrency` argument, the
-  calls run at the same time.
+  `fun` gets the value and its counter, in a different process. With a
+  `concurrency` argument, the calls run at the same time.
 
   ## Examples
 
+      iex> test = self()
       iex> [:a, :b]
       ...> |> Web.AsyncIterator.from()
-      ...> |> Web.AsyncIterator.for_each(fn value -> send(self(), value) end)
+      ...> |> Web.AsyncIterator.for_each(fn value -> send(test, value) end)
       ...> |> Web.await()
       :ok
+      iex> {receive(do: (value -> value)), receive(do: (value -> value))}
+      {:a, :b}
   """
   @spec for_each(async_iterator(), function(), concurrency() | nil) :: Promise.t()
   def for_each(iterator, fun, concurrency \\ nil) do

@@ -39,6 +39,7 @@ defmodule Web.CryptoKey do
   @typedoc "The enumeration `KeyType`."
   @type key_type :: String.t()
 
+  @typedoc "A key. The field `material` is private."
   @type t :: %__MODULE__{
           type: key_type(),
           extractable: boolean(),

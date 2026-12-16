@@ -14,5 +14,6 @@ defmodule Web.Lock do
 
   defstruct name: "", mode: "exclusive"
 
+  @typedoc "A held lock."
   @type t :: %__MODULE__{name: String.t(), mode: String.t()}
 end

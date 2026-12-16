@@ -2,8 +2,12 @@ defmodule Web.Event do
   @moduledoc """
   An event, as `Event` of the DOM Standard.
 
-  A `Web.EventTarget`, a `Web.AbortSignal`, a `Web.MessagePort`, and a
-  `Web.BroadcastChannel` dispatch events to their listeners.
+  The event targets of the library dispatch events to their listeners: a
+  `Web.EventTarget`, a `Web.AbortSignal`, a `Web.MessagePort`, a
+  `Web.BroadcastChannel`, a `Web.EventSource`, a `Web.WebSocket`, and
+  `Web.Performance`. `Web.CustomEvent`, `Web.MessageEvent`,
+  `Web.ErrorEvent`, `Web.CloseEvent`, and the other events have the fields
+  of this struct, and the functions of this module accept them.
 
   ## Examples
 
@@ -14,9 +18,10 @@ defmodule Web.Event do
   ## The state of a dispatch
 
   The fields of the struct are the attributes that do not change: `type`,
-  `bubbles`, `cancelable`, `composed`, `is_trusted`, and `time_stamp`. A
-  listener gets the event with the fields `target` and `current_target` of
-  the dispatch.
+  `bubbles`, `cancelable`, `composed`, `is_trusted`, and `time_stamp` (the
+  time of `Web.Performance.now/0` when the event was made). A listener
+  gets the event with the fields `target` and `current_target` of the
+  dispatch. The field `flags` is private.
 
   The flags of the DOM Standard change during a dispatch, and all the
   copies of one event share them: a call of `prevent_default/1` in a
@@ -65,6 +70,7 @@ defmodule Web.Event do
             time_stamp: 0.0,
             flags: nil
 
+  @typedoc "An event. The field `flags` is private."
   @type t :: %__MODULE__{
           type: String.t(),
           target: term(),
@@ -113,11 +119,12 @@ defmodule Web.Event do
 
   @doc """
   Makes an event, as the constructor `new Event(type, eventInitDict)`.
+  The type becomes a string with `to_string/1`.
 
   ## Options
 
     * `:bubbles`, `:cancelable`, and `:composed` - the members of
-      `EventInit`. The default is `false`.
+      `EventInit`. The default is `false`. Only `true` sets a member.
   """
   @spec new(String.t() | atom(), keyword()) :: t()
   def new(type, opts \\ []),
@@ -195,14 +202,16 @@ defmodule Web.Event do
   def event_phase(_event), do: @none
 
   @doc """
-  Stops the dispatch to other objects, as `stopPropagation()`.
+  Stops the dispatch to other objects, as `stopPropagation()`. Returns
+  `:ok`. An event target of the library has no parent: the listeners of
+  the current target still run.
   """
   @spec stop_propagation(event()) :: :ok
   def stop_propagation(event), do: set(event, @stop_propagation)
 
   @doc """
   Stops the dispatch to the listeners after the listener that runs now, as
-  `stopImmediatePropagation()`.
+  `stopImmediatePropagation()`. Returns `:ok`.
   """
   @spec stop_immediate_propagation(event()) :: :ok
   def stop_immediate_propagation(event) do
@@ -226,9 +235,9 @@ defmodule Web.Event do
   def cancel_bubble(_event, _value), do: :ok
 
   @doc """
-  Cancels the event, as `preventDefault()`. The call has no effect for an
-  event that is not cancelable, and in a listener with the option
-  `passive: true`.
+  Cancels the event, as `preventDefault()`. Returns `:ok`. The call has no
+  effect for an event that is not cancelable, and in a listener with the
+  option `passive: true`.
   """
   @spec prevent_default(event()) :: :ok
   def prevent_default(%{cancelable: true} = event) do

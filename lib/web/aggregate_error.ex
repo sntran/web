@@ -14,6 +14,7 @@ defmodule Web.AggregateError do
 
   defexception [:errors, :message, :cause]
 
+  @typedoc "An error with a list of errors."
   @type t :: %__MODULE__{errors: list(), message: String.t() | nil, cause: term()}
 
   @impl true

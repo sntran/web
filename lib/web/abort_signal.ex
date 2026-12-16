@@ -55,15 +55,26 @@ end
 
 defmodule Web.AbortSignal do
   @moduledoc """
-  An implementation of the WHATWG AbortSignal standard.
+  A signal that tells an operation to stop, as `AbortSignal` of the DOM
+  Standard.
 
-  Represents an abortable signal that can be shared across fetch operations.
-  Signals are usually created through `Web.AbortController.new/0`.
+  Give a signal to an operation, for example to `Web.fetch/2` with the
+  option `:signal`. When the signal aborts, the operation stops: for
+  example, the promise of `Web.fetch/2` rejects with the reason of the
+  signal. A signal comes from `Web.AbortController.new/0`, `abort/1`,
+  `timeout/1`, or `any/1`.
+
+  The fields `aborted` and `reason` show only the state of a signal at the
+  time that the struct was made. Use `aborted?/1` and `reason/1` to read
+  the current state.
 
   A signal that is not aborted is a small process. It stops when the process
   that made it stops and no process is subscribed to it, has a listener on
-  it, or depends on it. The reason of an aborted signal stays available for
-  the linger time (`config :web, linger: ms`).
+  it, or depends on it. It also stops after its abort. The reason of an
+  aborted signal stays available for the linger time
+  (`config :web, linger: ms`, 5000 ms by default). After that time,
+  `reason/1` gives the default reason, a `Web.DOMException` with the name
+  `AbortError`.
 
   ## Events
 
@@ -94,10 +105,11 @@ defmodule Web.AbortSignal do
   process until an operation needs one. Thus `Web.Request.new/2` and
   `Web.fetch/2` start no process for it.
 
-    * `aborted?/1`, `reason/1`, `throw_if_aborted/1`, and `onabort/1` read
-      the signal that it depends on, the source. `Web.fetch/2` and the
-      other operations that wait for an abort use the process of the
-      source.
+    * `aborted?/1`, `reason/1`, and `throw_if_aborted/1` read the signal
+      that it depends on, the source. `Web.fetch/2` and the other
+      operations that wait for an abort use the process of the source.
+      `onabort/1` starts no process: a signal with no process has no
+      event handler.
     * A listener, an event handler, and the option `:signal` of a listener
       need a process. The first of these operations starts it. Each copy
       of the struct is the same signal: all the copies use one process, and
@@ -120,8 +132,8 @@ defmodule Web.AbortSignal do
 
       iex> controller = Web.AbortController.new()
       iex> signal = controller.signal
-      iex> {signal.aborted, signal.reason, is_pid(signal.pid), is_reference(signal.ref)}
-      {false, nil, true, true}
+      iex> {Web.AbortSignal.aborted?(signal), Web.AbortSignal.reason(signal)}
+      {false, nil}
       iex> timeout_signal = Web.AbortSignal.timeout(60_000)
       iex> Web.AbortSignal.aborted?(timeout_signal)
       false
@@ -159,6 +171,10 @@ defmodule Web.AbortSignal do
   # signals in that sequence.
   defstruct aborted: false, reason: nil, pid: nil, ref: nil, lazy: nil
 
+  @typedoc """
+  A signal. The fields `pid`, `ref`, and `lazy` are private. Use
+  `aborted?/1` and `reason/1` to read the state.
+  """
   @type t :: %__MODULE__{
           aborted: boolean(),
           reason: any(),
@@ -175,7 +191,8 @@ defmodule Web.AbortSignal do
           | %{type: :token, token: term()}
 
   @doc """
-  Returns a new signal that is already aborted.
+  Returns a new signal that is already aborted, as the static method
+  `AbortSignal.abort(reason)`. The signal has no process.
 
   ## Examples
 
@@ -193,8 +210,18 @@ defmodule Web.AbortSignal do
   end
 
   @doc """
-  Returns a signal that aborts automatically after `ms` milliseconds. Its
-  reason is then a `Web.DOMException` with the name `"TimeoutError"`.
+  Returns a signal that aborts after `ms` milliseconds, as the static
+  method `AbortSignal.timeout(milliseconds)`. Its reason is then a
+  `Web.DOMException` with the name `"TimeoutError"`.
+
+  A new process runs the listeners of the event `abort`. The signals of
+  `timeout/1` that one process made, with the same or a shorter time,
+  abort in the sequence in which the process made them.
+
+  `ms` must be an integer that is not negative. Each other value raises
+  `ArgumentError`. The Standard converts the value as an `unsigned long
+  long` with `[EnforceRange]`: it truncates a float, and throws a
+  `TypeError` for a negative value.
 
   ## Examples
 
@@ -805,7 +832,15 @@ defmodule Web.AbortSignal do
   end
 
   @doc """
-  Returns whether a signal has already aborted.
+  Returns `true` when the signal aborted, as the attribute `aborted`.
+  `nil` gives `false`.
+
+  ## Examples
+
+      iex> Web.AbortSignal.aborted?(Web.AbortSignal.abort())
+      true
+      iex> Web.AbortSignal.aborted?(Web.AbortController.new().signal)
+      false
   """
   def aborted?(nil), do: false
   def aborted?(%__MODULE__{aborted: true}), do: true
@@ -828,7 +863,15 @@ defmodule Web.AbortSignal do
   def aborted?(_), do: false
 
   @doc """
-  Returns the abort reason when available, otherwise `nil`.
+  Returns the abort reason, as the attribute `reason`. A signal that did
+  not abort, and `nil`, give `nil`: the attribute is then `undefined`.
+
+  ## Examples
+
+      iex> Web.AbortSignal.reason(Web.AbortSignal.abort(:stop))
+      :stop
+      iex> Web.AbortSignal.reason(Web.AbortController.new().signal)
+      nil
   """
   def reason(nil), do: nil
   def reason(%__MODULE__{aborted: true, reason: reason}), do: reason
@@ -854,10 +897,23 @@ defmodule Web.AbortSignal do
   def reason(_), do: nil
 
   @doc """
-  Raises the reason of the signal when the signal has already aborted, as
-  `throwIfAborted()`: "throw this's abort reason". The reason is the error
-  itself, also when it is not an exception: `catch :error, reason` gives
-  it.
+  Raises the reason of the signal when the signal aborted, as
+  `throwIfAborted()`: "throw this's abort reason". Returns `:ok` for a
+  signal that did not abort, and for `nil`.
+
+  The reason is the error itself, also when it is not an exception:
+  `catch :error, reason` gives it.
+
+  ## Examples
+
+      iex> Web.AbortSignal.throw_if_aborted(Web.AbortController.new().signal)
+      :ok
+      iex> try do
+      ...>   Web.AbortSignal.throw_if_aborted(Web.AbortSignal.abort(:stop))
+      ...> catch
+      ...>   :error, reason -> reason
+      ...> end
+      :stop
   """
   @spec throw_if_aborted(t() | nil) :: :ok
   def throw_if_aborted(nil), do: :ok

@@ -1,25 +1,30 @@
 defmodule Web.CompressionStream do
   @moduledoc """
-  WHATWG-compliant `CompressionStream`.
+  A transform stream that compresses bytes, as `CompressionStream` of the
+  Compression Standard.
 
-  Compresses a stream of binary data using the specified format, backed by
-  Erlang's native `:zlib` module. The format `"brotli"` has an encoder in
-  Elixir: Erlang/OTP has no brotli.
+  Write bytes to the field `writable`, and read the compressed bytes from
+  the field `readable`. The two fields are the attributes of the Standard:
+  a `Web.WritableStream` and a `Web.ReadableStream`. The stream is a
+  process.
+
+  ## The formats
+
+    * `"brotli"` - the brotli format (RFC 7932). The encoder is in Elixir,
+      because Erlang/OTP has no brotli. It is a simple encoder: one prefix
+      code for each alphabet, and repeated strings of 4 bytes or more in a
+      window of 256 KiB;
+    * `"gzip"` - the gzip format (RFC 1952), from `:zlib` (window bits 31);
+    * `"deflate"` - the zlib format (RFC 1950), from `:zlib` (window bits
+      15);
+    * `"deflate-raw"` - the deflate format (RFC 1951) with no wrapper, from
+      `:zlib` (window bits -15).
 
   ## The zlib handle
 
   A zlib handle belongs to the process that opens it. The stream opens its
   handle in its worker process, which runs each callback, at the first
   chunk. The handle closes when the stream stops.
-
-  ## Supported formats
-
-    * `"brotli"` — brotli compression (RFC 7932), with a simple encoder: one
-      prefix code for each alphabet, and repeated strings of 4 bytes or more
-      in a window of 256 KiB
-    * `"gzip"` — gzip compression (window bits 31)
-    * `"deflate"` — zlib-wrapped deflate (window bits 15)
-    * `"deflate-raw"` — raw deflate without zlib wrapper (window bits −15)
 
   ## Example
 
@@ -54,6 +59,7 @@ defmodule Web.CompressionStream do
 
   defstruct [:readable, :writable]
 
+  @typedoc "A compression stream: the two sides of the transform."
   @type t :: %__MODULE__{
           readable: Web.ReadableStream.t(),
           writable: Web.WritableStream.t()
@@ -73,7 +79,8 @@ defmodule Web.CompressionStream do
   ]
 
   @doc """
-  Creates a new `CompressionStream` for the given `format`.
+  Makes a stream that compresses with the given `format`, as the
+  constructor `new CompressionStream(format)`.
 
   Raises `Web.TypeError` if `format` is not one of `"brotli"`, `"gzip"`,
   `"deflate"`, or `"deflate-raw"`.

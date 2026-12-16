@@ -392,6 +392,64 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       assert Conn.get_private(conn, :web_idle_timer) == nil
     end
 
+    # The server sends bytes with no request while the connection is idle,
+    # or closes it, and the pool gives the connection to a request before
+    # it handles the message of the socket: the bytes are not the response
+    # of that request. The pool does not handle its messages while the test
+    # suspends it.
+    for {name, action} <- [
+          {"bytes that the server sent with no request", :send},
+          {"a close", :close}
+        ] do
+      test "does not give a connection with #{name}" do
+        set_env(:receive_timeout, 5_000)
+        {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+        {:ok, port} = :inet.port(listener)
+        test = self()
+
+        server =
+          spawn_link(fn ->
+            {:ok, first} = :gen_tcp.accept(listener)
+            {:ok, _request} = :gen_tcp.recv(first, 0)
+            :ok = :gen_tcp.send(first, "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nfirst")
+
+            receive do: ({^test, :stale} -> :ok)
+
+            case unquote(action) do
+              :send -> :gen_tcp.send(first, "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nstale")
+              :close -> :gen_tcp.close(first)
+            end
+
+            {:ok, second} = :gen_tcp.accept(listener)
+            {:ok, _request} = :gen_tcp.recv(second, 0)
+            :ok = :gen_tcp.send(second, "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nfresh")
+            receive do: ({^test, :end} -> :ok)
+          end)
+
+        url = "http://localhost:#{port}/"
+        pool = Pool.get(origin(port))
+        :erlang.trace(pool, true, [:receive])
+        assert await(Response.text(await(fetch(url)))) == "first"
+        assert_receive {:trace, ^pool, :receive, {:checkin, _slot, _conn}}, 2_000
+        assert [_conn] = idle(pool)
+
+        :ok = :sys.suspend(pool)
+        promise = fetch(url)
+        assert_receive {:trace, ^pool, :receive, {:checkout, _pid, _slot}}, 2_000
+        send(server, {test, :stale})
+
+        assert_receive {:trace, ^pool, :receive, message}
+                       when elem(message, 0) in [:tcp, :tcp_closed],
+                       2_000
+
+        :erlang.trace(pool, false, [:receive])
+        :ok = :sys.resume(pool)
+
+        assert await(Response.text(await(promise))) == "fresh"
+        send(server, {test, :end})
+      end
+    end
+
     # A pool stops when its stop timer ends: the message of the timer can
     # come before the request of a fetch. The process of the request gets
     # the stop from its monitor, and asks again: the next pool answers. The

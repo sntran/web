@@ -2420,6 +2420,12 @@ All notable changes to this project are documented in this file.
   168 pools and 168 idle connections. When the node had no more file
   descriptors, each socket of the node failed. A request that comes to a
   pool at its stop asks again, and the next pool answers.
+- The pool of an origin does not give an idle connection to a request when
+  the server sent bytes on it with no request, or closed it, and the pool
+  did not handle the message of the socket yet. The connection closes, and
+  the request uses a different one. Before, the next request could read
+  these bytes as the start of its response, for example a body that the
+  server sent late after the response to a HEAD request.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

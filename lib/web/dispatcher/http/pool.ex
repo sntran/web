@@ -49,6 +49,7 @@ defmodule Web.Dispatcher.HTTP.Pool do
 
   alias Web.Dispatcher.HTTP.Conn
   alias Web.Internal.Secret
+  alias Web.Socket.Transport
 
   # The connections of one origin.
   @size 25
@@ -230,7 +231,8 @@ defmodule Web.Dispatcher.HTTP.Pool do
   end
 
   # The socket goes to the process of the request. A connection that closed
-  # goes away.
+  # goes away, and a connection with bytes of the server also: see
+  # `stale?/1`.
   defp take_idle([], _pid), do: {:none, []}
 
   defp take_idle([conn | rest], pid) do
@@ -238,12 +240,27 @@ defmodule Web.Dispatcher.HTTP.Pool do
 
     with true <- Conn.open?(conn),
          {:ok, conn} <- Conn.set_mode(conn, :passive),
+         false <- stale?(Conn.get_socket(conn)),
          {:ok, conn} <- Conn.controlling_process(conn, pid) do
       {:ok, conn, rest}
     else
       _closed ->
         Conn.close(conn)
         take_idle(rest, pid)
+    end
+  end
+
+  # An idle connection has no request: the bytes that the server sent while
+  # it was idle are not the response of the next request. They can be in a
+  # message of the socket that the pool did not handle yet, or in the buffer
+  # of the system after the switch to the passive mode. Then the connection
+  # cannot be used.
+  defp stale?(socket) do
+    receive do
+      {tag, ^socket, _data} when tag in [:tcp, :ssl, :tcp_error, :ssl_error] -> true
+      {tag, ^socket} when tag in [:tcp_closed, :ssl_closed] -> true
+    after
+      0 -> Transport.recv(socket, 0, 0) != {:error, :timeout}
     end
   end
 

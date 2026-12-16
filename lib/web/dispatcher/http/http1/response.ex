@@ -416,9 +416,17 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Response do
   defp phrase?(_rest), do: false
 
   # A field line: a token, ":", and the value. A line that starts with
-  # whitespace is an obs-fold of the previous field.
-  defp field(<<char, _rest::binary>> = line, [{name, value} | fields]) when space?(char),
-    do: {:ok, [{name, trim(value <> " " <> trim_leading(line))} | fields]}
+  # whitespace is an obs-fold of the previous field: one SP and the line
+  # with no whitespace at its ends go after the value, when the line is
+  # not empty. The parts stay as iodata until the end of the section (see
+  # `fields/2`): a copy of the value for each line costs quadratic time.
+  defp field(<<char, _rest::binary>> = line, [{name, value} | fields]) when space?(char) do
+    case trim(line) do
+      "" -> {:ok, [{name, value} | fields]}
+      part when value == "" -> {:ok, [{name, part} | fields]}
+      part -> {:ok, [{name, [value, ?\s | part]} | fields]}
+    end
+  end
 
   defp field(<<char, _rest::binary>>, []) when space?(char), do: :error
 
@@ -463,12 +471,20 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Response do
     end
   end
 
+  # The fields in their sequence, with the parts of a folded value as one
+  # binary.
+  defp fields([{name, value} | rest], acc) when is_list(value),
+    do: fields(rest, [{name, IO.iodata_to_binary(value)} | acc])
+
+  defp fields([field | rest], acc), do: fields(rest, [field | acc])
+  defp fields([], acc), do: acc
+
   # ---------------------------------------------------------------------------
   # The length of the body (RFC 9112, section 6.3)
   # ---------------------------------------------------------------------------
 
   defp head(parser, rest, events) do
-    headers = :lists.reverse(parser.headers)
+    headers = fields(parser.headers, [])
 
     case framing(headers, [], [], []) do
       {:ok, length, codings, connection} ->

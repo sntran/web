@@ -132,6 +132,33 @@ defmodule Web.Dispatcher.HTTP.HTTP1.ResponseTest do
       assert headers == [{"x-a", "b c d"}, {"x-b", "e"}, {"x-c", "f"}]
     end
 
+    property "an obs-fold gives the value of RFC 9112, section 5.2" do
+      check all(
+              first <- value(),
+              folds <-
+                list_of(
+                  tuple({member_of([" ", "\t", " \t "]), value(), member_of(["", " ", "\t "])}),
+                  max_length: 6
+                ),
+              cuts <- list_of(non_negative_integer(), max_length: 6)
+            ) do
+        lines = Enum.map(folds, fn {before, value, later} -> before <> value <> later end)
+        folded = Enum.map_join(lines, &(&1 <> "\r\n"))
+        bytes = "HTTP/1.1 204 No Content\r\nx-a: #{first}\r\n#{folded}\r\n"
+
+        # The rule for each line, as the parser had it before: one SP, and
+        # the line with no whitespace at its start, go after the value, and
+        # the whitespace at the ends of the result goes away.
+        expected =
+          Enum.reduce(lines, first, fn line, value ->
+            trim(value <> " " <> String.replace(line, ~r/^[ \t]+/, ""))
+          end)
+
+        assert {{:done, true, ""}, [{:status, 204}, {:headers, [{"x-a", ^expected}]}, :done]} =
+                 run(pieces(bytes, cuts))
+      end
+    end
+
     test "accepts a status line with an empty reason, and a reason with obs-text and HTAB" do
       for line <- ["HTTP/1.1 299", "HTTP/1.1 299 ", "HTTP/1.0 299 a\tb\x80\xFF", "HTTP/1.9 999 x"] do
         assert {{:done, _persistent?, ""}, [{:status, status}, {:headers, [_length]}, :done]} =
@@ -560,6 +587,20 @@ defmodule Web.Dispatcher.HTTP.HTTP1.ResponseTest do
 
         assert parse.(10_000) < 6 * parse.(2_500), line
       end
+    end
+
+    test "many obs-fold lines cost linear time" do
+      parse = fn count ->
+        bytes =
+          "HTTP/1.1 204 No Content\r\nx-a: b\r\n" <> String.duplicate(" c\r\n", count) <> "\r\n"
+
+        Cost.reductions(fn ->
+          {:ok, _parser, [_status, {:headers, _ref, [{"x-a", _value}]}, _done]} =
+            Response.parse(Response.new(make_ref(), "GET"), bytes)
+        end)
+      end
+
+      assert parse.(60_000) < 6 * parse.(15_000)
     end
 
     property "a long line in many small reads gives the same result as the bytes at once" do

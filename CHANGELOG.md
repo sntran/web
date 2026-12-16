@@ -2288,6 +2288,10 @@ All notable changes to this project are documented in this file.
   copied the list of the tokens of the lines before it: a header section
   of 256 KiB with 20,000 such lines used the processor for 0.5 seconds
   (now 0.01 seconds), and each interim response could send a new section.
+- The HTTP/1.1 response parser has a cost that is linear in the number of
+  the obs-fold lines of a field. Before, each line copied the value: a
+  header section of 256 KiB with 65,000 such lines used the processor for
+  0.12 seconds (now 0.016 seconds). The value does not change.
 - **Breaking:** a TLS socket from `Web.connect/2` or
   `Web.Socket.start_tls/1` verifies the certificate of the server and its
   host name. Before, the default was `verify: :verify_none`: the socket

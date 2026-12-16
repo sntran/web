@@ -2375,6 +2375,64 @@ All notable changes to this project are documented in this file.
   on the network. The limit applies to `fetch`, `Web.EventSource`,
   `Web.WebSocket`, and `Web.WebSocketStream`. A socket of `Web.connect/2`
   has no limit. This is the class of defect of CVE-2026-143856 in Mint.
+- PBKDF2 of `Web.SubtleCrypto` with an `iterations` of more than
+  2147483647 (2^31 - 1) rejects the promise with an `OperationError`.
+  Before, `:crypto` refused the count with an error that went out of
+  `derive_bits/3` and `derive_key/5` as a raise: an attacker who controls
+  the parameters (for example the `p2c` of a JWE with PBES2) could put the
+  password of the key in a crash report, because the stacktrace of the
+  error has the arguments of the call. Now each error of `:crypto` or
+  `:public_key` in an operation rejects the promise with an
+  `OperationError` with the fixed message "The operation failed.": a key,
+  a password, or the data does not go to a stacktrace or to a log.
+- An RSA key has a modulus of at most 16384 bits and a public exponent of
+  at most 64 bits, as in the browsers (Chrome and Firefox have the same
+  limit for the modulus). The import of a larger key in each format is a
+  `DataError`, and its generation is an `OperationError`. Each part of an
+  RSA private key must be less than the modulus (RFC 8017). Before, the
+  import had no limit: one public key of 350 KB from an attacker cost 5
+  seconds of processor time for each verification (77,000 times a normal
+  verification), and the application paid it again for each signature.
+  Now the import of that key is a `DataError` after 4 ms.
+- The DER reader of the key formats refuses an object identifier of more
+  than 128 bytes before it decodes the arcs. Before, the decode of a long
+  arc had a cost that grows as the square of its size: one SPKI or PKCS #8
+  key of 512 KiB from an attacker kept one processor busy for 49 seconds.
+  Now its import is a `DataError` after 1 ms. Each step of the reader has
+  a cost that is linear in the size of the data.
+- The `inspect` output of a `Web.URL`, `Web.WebSocket`,
+  `Web.WebSocketStream`, and `Web.EventSource` shows `"[REDACTED]"` in the
+  place of the password of the URL, as the crash reports of the library
+  do. Before, a log, a crash report of a process of the application that
+  kept such a value in its state, or an `IO.inspect/2` showed the
+  password. `Web.URL.href/1`, `to_string/1`, and `url/1` keep the
+  password, as the Standards specify.
+- The message of an error does not show a header value with credentials
+  or the password of a URL. Before, `Web.Headers` gave the value of
+  `Authorization`, `Proxy-Authorization`, `Cookie`, or `Set-Cookie` in the
+  error for a value that is not valid, for example a value with a
+  newline. Also, `Web.Request.new/2`, `Web.Response.new/2`,
+  `Web.Response.redirect/2`, and `Web.Headers.new/1` gave an input of a
+  wrong type in their messages, such as a charlist or a `URI` with a
+  password, or a map of headers. Now the message has `"[REDACTED]"` in the
+  place of a value with credentials, and gives the type of an input of a
+  wrong type. An invalid URL in the `referrer` of a request has
+  `"[REDACTED]"` in the place of its password.
+- The lock manager of the Web Locks API adds a request to the queue of a
+  name in constant time: the queue is a `:queue`, and a grant puts the
+  lock at the start of the list of the held locks. Before, each add copied
+  the queue: an attacker who could make many requests for one name (for
+  example a lock for each user) kept the lock manager of the node busy,
+  and each lock operation of the node waited. 20,000 requests cost 1.4
+  seconds, now 0.11 seconds. The grant order and the other steps do not
+  change: `tla/WebLocks.tla` shows the add in constant time.
+- The blob URL store keeps the URLs of each process in a second table.
+  At the stop of a process, the store reads only the URLs of that
+  process. Before, the store read all its table for each process that
+  stopped: with 40,000 other entries, 500 stops kept the store busy for
+  1.2 seconds, and each `create_object_url/1` and `revoke_object_url/1` of
+  the node waited. Now 500 stops cost the same with 10,000 or 40,000
+  other entries.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

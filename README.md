@@ -952,7 +952,12 @@ and `:sys.get_status/1` of a process of the library (the engine of a
 WebSocket or of an event source, a shared HTTP/2 connection, a connection
 pool) show `"[REDACTED]"` in the place of the password of a URL and of the
 value of `Authorization`, `Proxy-Authorization`, `Cookie`, and
-`Set-Cookie`.
+`Set-Cookie`. The `inspect` output of a `Web.URL`, `Web.WebSocket`,
+`Web.WebSocketStream`, and `Web.EventSource` also shows `"[REDACTED]"` in
+the place of the password: `Web.URL.href/1` and `url/1` keep it, as the
+Standards specify. The message of an error shows no value of these fields
+and no password of a URL. For an input of a wrong type, such as a charlist,
+a `URI`, or a map, the message gives the type of the input.
 
 Through a proxy, the `remote_address` of `opened` is the address of the
 call to `Web.connect/2`. The proxy connects to the host, so the socket does
@@ -1535,7 +1540,8 @@ tools of OTP:
 The Web Locks API coordinates the processes of the node: all of them share
 one lock manager. The callback runs in a new process, and the lock is held
 until the result of the callback settles. The lock of a process that stops
-is released.
+is released. An add of a request to the queue of a name costs constant
+time, also for a long queue.
 
 ```elixir
 use Web
@@ -1590,6 +1596,16 @@ SubtleCrypto.supports("generateKey", %{name: "AES-GCM", length: 100})
 `SubtleCrypto.supports/3` returns a boolean, not a promise: it tells if the
 library can do an operation with an algorithm and its parameters.
 `SubtleCrypto.get_public_key/2` gives the public key of a private key.
+
+The library has the limits of the browsers for an RSA key: a modulus of at
+most 16384 bits and a public exponent of at most 64 bits. The import of a
+larger key is a `DataError`, and its generation is an `OperationError`.
+Thus the work of one operation has a limit. PBKDF2 takes at most
+2147483647 (2^31 - 1) iterations, the limit of `:crypto`: a larger count is
+an `OperationError`. An error of `:crypto` for an input that OpenSSL
+refuses rejects the promise with an `OperationError` with a fixed message:
+the arguments of the call (a key, a password, or the data) do not go to a
+stacktrace or to a log.
 
 ML-KEM (`encapsulate_key/5`, `encapsulate_bits/2`, `decapsulate_key/6`, and
 `decapsulate_bits/3`) and ML-DSA (`sign/3` and `verify/4`) are available
@@ -1903,7 +1919,7 @@ easy to make and hard to find with an example test:
 | `EventLoop.tla`      | The events of a `WebSocket` and an `EventSource` as tasks of the event loop of a host: one task at a time, in their sequence, each listener gets each event, and no event after the stop of the holder or of the event loop. |
 | `Timers.tla`         | The timers of `set_timeout/3` and `set_interval/3`: no callback after a clear or after the stop of the caller, one callback of an interval at a time, and the repeats of an interval. |
 | `StreamTransfer.tla` | The transfer of a stream: the chunks in their sequence, the close, the cancel, the abort, and the error on the two sides, a chunk that cannot be cloned, and the stop of each process. |
-| `WebLocks.tla`       | The lock manager of the Web Locks API: one holder of an exclusive lock, no shared holder with an exclusive holder, the grant order, `steal`, `if_available`, the abort by a signal, and the stops of a client and of a callback. |
+| `WebLocks.tla`       | The lock manager of the Web Locks API: one holder of an exclusive lock, no shared holder with an exclusive holder, the grant order, `steal`, `if_available`, the abort by a signal, the stops of a client and of a callback, and an add to the queue in constant time. |
 | `BroadcastChannel.tla` | The channels of one name, with a channel that is slow.   |
 | `EventSource.tla`    | The processing model of an event source: one fetch at a time, the ready state, the last event ID in each request, no event or fetch after the close, no new connection after a failure, and the stop. |
 | `WebSocket.tla`      | The life of a `WebSocket` and of a `WebSocketStream`: the ready state, one close frame from each side, no frame after the close frame, the closing timers, `bufferedAmount`, the events, the backpressure of the readable side, and the stop of the holder. |

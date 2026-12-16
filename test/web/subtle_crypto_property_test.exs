@@ -4,6 +4,7 @@ defmodule Web.SubtleCryptoPropertyTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  alias Web.Internal.Crypto.DER
   alias Web.SubtleCrypto
 
   @hashes ["SHA-1", "SHA-256", "SHA-384", "SHA-512"]
@@ -138,6 +139,30 @@ defmodule Web.SubtleCryptoPropertyTest do
           assert %Web.Promise{state: {:rejected, error}} = promise
           assert %Web.DOMException{name: "OperationError"} = error
           refute inspect(error) =~ password
+        end
+      end
+    end
+
+    # The import of an RSA public key checks the size of the modulus and of
+    # the public exponent first: the other checks of a public key do not
+    # find a random odd modulus.
+    property "an RSA public key has a modulus of at most 16384 bits and an exponent of at most 64 bits" do
+      check all(
+              modulus_bits <- one_of([integer(1_024..1_100), integer(16_300..16_500)]),
+              exponent_bits <- one_of([integer(2..70), constant(17)]),
+              low <- integer(0..0xFFFF_FFFF),
+              format <- member_of(["spki", "jwk"]),
+              max_runs: 60
+            ) do
+        n = Bitwise.bsl(1, modulus_bits - 1) + Bitwise.bsl(low, 1) + 1
+        e = Bitwise.bsl(1, exponent_bits - 1) + 1
+        rsa = %{name: "RSASSA-PKCS1-v1_5", hash: "SHA-256"}
+        promise = SubtleCrypto.import_key(format, rsa_public(format, n, e), rsa, true, ["verify"])
+
+        if modulus_bits <= 16_384 and exponent_bits <= 64 do
+          assert %Web.CryptoKey{algorithm: %{modulus_length: ^modulus_bits}} = await(promise)
+        else
+          assert %Web.Promise{state: {:rejected, %Web.DOMException{name: "DataError"}}} = promise
         end
       end
     end
@@ -284,6 +309,16 @@ defmodule Web.SubtleCryptoPropertyTest do
       jwk -> jwk
     end
   end
+
+  defp rsa_public("spki", n, e) do
+    key = DER.sequence_of([DER.encode_integer(n), DER.encode_integer(e)])
+    DER.encode_spki({1, 2, 840, 113_549, 1, 1, 1}, DER.encode_null(), key)
+  end
+
+  defp rsa_public("jwk", n, e), do: %{kty: "RSA", n: base64url(n), e: base64url(e)}
+
+  defp base64url(integer),
+    do: Base.url_encode64(:binary.encode_unsigned(integer), padding: false)
 
   defp plain(%{public_exponent: exponent} = algorithm),
     do: %{algorithm | public_exponent: Web.Uint8Array.to_binary(exponent)}

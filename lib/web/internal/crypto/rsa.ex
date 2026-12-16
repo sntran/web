@@ -16,9 +16,17 @@ defmodule Web.Internal.Crypto.RSA do
   @rsa_encryption {1, 2, 840, 113_549, 1, 1, 1}
   @private_fields [:d, :p, :q, :dp, :dq, :qi]
 
-  # The largest modulus that the library generates: a larger key takes
-  # minutes.
+  # The limits of an RSA key, for the generation and for the import, as in
+  # the browsers. The modulus has at most 16384 bits: Chrome (BoringSSL)
+  # and Firefox (NSS) have the same limit. The public exponent has at most
+  # 64 bits: Firefox (NSS) and OpenSSL have this limit; Chrome refuses an
+  # exponent of more than 33 bits. The cost of an operation grows faster
+  # than the size of the key: with no limit, one public key of an attacker
+  # costs seconds of work for each verification. A generation of a larger
+  # key also takes minutes.
   @max_modulus 16_384
+  @max_n (1 <<< @max_modulus) - 1
+  @max_exponent 0xFFFF_FFFF_FFFF_FFFF
 
   # The usages of the public key and of the private key.
   defp usages("RSA-OAEP"), do: {["encrypt", "wrapKey"], ["decrypt", "unwrapKey"]}
@@ -43,14 +51,15 @@ defmodule Web.Internal.Crypto.RSA do
   #
   # The generation follows the steps "validate RSA key generation
   # parameters" of the Standard, with the limits of the library: a
-  # modulus from 512 to 16384 bits, in whole bytes.
+  # modulus from 512 to 16384 bits, in whole bytes, and a public exponent
+  # of at most 64 bits.
   def check!("generateKey", %{modulus_length: bits, public_exponent: exponent} = algorithm, _) do
     hash!(algorithm.hash)
     e = :binary.decode_unsigned(exponent)
 
     # The check of the size comes first: `1 <<< bits` needs a small `bits`.
-    if bits < 512 or bits > @max_modulus or rem(bits, 8) != 0 or e < 3 or (e &&& 1) == 0 or
-         e >= (1 <<< bits) - 1 do
+    if bits < 512 or bits > @max_modulus or rem(bits, 8) != 0 or e < 3 or e > @max_exponent or
+         (e &&& 1) == 0 or e >= (1 <<< bits) - 1 do
       Crypto.error!(
         "OperationError",
         "The library cannot generate an RSA key with these parameters."
@@ -223,7 +232,18 @@ defmodule Web.Internal.Crypto.RSA do
     end
   end
 
+  # The checks of a public key. The checks of the limits come first, and
+  # cost little: the work of the other checks and of the operations then
+  # has a limit.
   defp public!(%{n: n, e: e} = key) do
+    if n > @max_n or e > @max_exponent do
+      Crypto.error!(
+        "DataError",
+        "The library does not support an RSA key with a modulus of more than " <>
+          "#{@max_modulus} bits or a public exponent of more than 64 bits."
+      )
+    end
+
     if n > 0 and (n &&& 1) == 1 and e > 1 and (e &&& 1) == 1 and e < n do
       key
     else
@@ -232,15 +252,19 @@ defmodule Web.Internal.Crypto.RSA do
   end
 
   # The checks of the parts of a private key with two primes (RFC 8017,
-  # section 3.2).
-  defp private!(%{n: n, e: e, d: d, p: p, q: q, dp: dp, dq: dq, qi: qi} = key) do
+  # section 3.2). Each part is less than the modulus: the check comes before
+  # the products, thus their work has a limit.
+  defp private!(%{n: n} = key) do
     public!(Map.take(key, [:n, :e]))
 
-    valid? =
-      p > 1 and q > 1 and p * q == n and dp == rem(d, p - 1) and dq == rem(d, q - 1) and
-        rem(e * dp, p - 1) == 1 and rem(e * dq, q - 1) == 1 and rem(qi * q, p) == 1
+    if Enum.all?(@private_fields, &(Map.fetch!(key, &1) < n)) and parts?(key),
+      do: key,
+      else: Crypto.error!("DataError", "The RSA key is not valid.")
+  end
 
-    if valid?, do: key, else: Crypto.error!("DataError", "The RSA key is not valid.")
+  defp parts?(%{n: n, e: e, d: d, p: p, q: q, dp: dp, dq: dq, qi: qi}) do
+    p > 1 and q > 1 and p * q == n and dp == rem(d, p - 1) and dq == rem(d, q - 1) and
+      rem(e * dp, p - 1) == 1 and rem(e * dq, q - 1) == 1 and rem(qi * q, p) == 1
   end
 
   defp bit_length(n) do

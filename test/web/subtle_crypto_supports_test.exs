@@ -88,7 +88,7 @@ defmodule Web.SubtleCryptoSupportsTest do
 
     test "generateKey of RSA validates the parameters, with the limits of the library" do
       assert SubtleCrypto.supports("generateKey", rsa(1024, 3))
-      assert SubtleCrypto.supports("generateKey", rsa(1024, (1 <<< 1024) - 3))
+      assert SubtleCrypto.supports("generateKey", rsa(1024, (1 <<< 64) - 1))
 
       # The Standard: an exponent less than 3, even, or from 2^n - 1.
       refute SubtleCrypto.supports("generateKey", rsa(1024, 1))
@@ -96,8 +96,10 @@ defmodule Web.SubtleCryptoSupportsTest do
       refute SubtleCrypto.supports("generateKey", rsa(1024, (1 <<< 1024) - 1))
       refute SubtleCrypto.supports("generateKey", rsa(1024, (1 <<< 1024) + 1))
 
-      # The library: a modulus from 512 to 16384 bits, in whole bytes, and
-      # a hash of SHA-1 or SHA-2.
+      # The library: a modulus from 512 to 16384 bits, in whole bytes, a
+      # public exponent of at most 64 bits, and a hash of SHA-1 or SHA-2.
+      refute SubtleCrypto.supports("generateKey", rsa(1024, (1 <<< 64) + 1))
+      refute SubtleCrypto.supports("generateKey", rsa(1024, (1 <<< 1024) - 3))
       refute SubtleCrypto.supports("generateKey", rsa(256, 65_537))
       refute SubtleCrypto.supports("generateKey", rsa(1028, 65_537))
       refute SubtleCrypto.supports("generateKey", rsa(16_392, 65_537))

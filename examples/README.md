@@ -6,22 +6,51 @@ Each example is a script that runs in this project:
 mix run examples/demo.exs
 ```
 
-Start with `demo.exs`. The examples that need the network or a server say
-so.
+Start with `demo.exs`. Each script tells what it shows in its first
+comment, and each step has a comment.
+
+Most examples need no network. An example that needs an HTTP server or a
+WebSocket server starts it on `127.0.0.1`, on a free port, with Bandit and
+Plug. Bandit and Plug are dependencies of the `dev` and `test`
+environments of this project, not of the package. In the tables, "Nothing"
+means no network and no server outside the script.
+
+## Fetch and streams
 
 | Example | What it shows | Needs |
 | --- | --- | --- |
 | `demo.exs` | A short tour: `fetch`, a body as a stream, `tee` and `pipe_through`, an abort signal, and a governor. | Nothing |
-| `fetch_pool.exs` | Four requests with two at a time, with `Web.CountingGovernor`. | The network |
-| `stream/byte_counter_stream.exs` | A response body through a writable stream that counts its bytes and through a transform stream. | The network |
+| `fetch_pool.exs` | `CountingGovernor` limits the requests that run at the same time. Many processes share a governor that has a name in a supervision tree. | Nothing |
+| `stream/byte_counter_stream.exs` | A response body goes through `tee` to a writable stream and to a transform stream. Each one counts the bytes. | Nothing. With a URL as the argument, the network. |
 | `stream/live_round_trip.exs` | A pipeline of transform streams: compress, decompress, and decode. | Nothing |
-| `stream/hardened_pipeline.exs` | An abort signal stops a pipeline whose source has no end. | Nothing |
+| `stream/hardened_pipeline.exs` | An abort signal stops a pipeline whose source has no end, and cancels the source. | Nothing |
 | `secure_byob_stream.exs` | A byte stream with a BYOB reader: the consumer gives the buffer, and each read fills it. | Nothing |
-| `streaming_upload_proxy.exs` | A multipart upload of 1 GiB through `Web.FormData`: the file is a stream, and the memory stays flat. | Nothing |
-| `async_runtime_power.exs` | `Web.AsyncContext`: the values, the logger metadata, and the abort signal go into the callbacks of streams and promises. | Nothing |
-| `secure_worker.exs` | `Web.MessageChannel`: a worker gets a port, and its secrets stay behind that port. | Nothing |
-| `cluster_auth_sync.exs` | `Web.BroadcastChannel` between two nodes. | Erlang distribution |
-| `smtp_client.exs` | `Web.connect/2`: a TCP socket that starts TLS, with a line stream from `line_transform_stream.ex`. | An SMTP server |
+| `streaming_upload_proxy.exs` | A proxy reads a multipart upload of 1 GiB with `Web.FormData`, and sends the file to a server as a stream. The memory stays flat. | Nothing |
+
+## Network clients
+
+| Example | What it shows | Needs |
+| --- | --- | --- |
+| `web_socket.exs` | `WebSocket` with events, and `WebSocketStream` with a readable stream and a writable stream. | Nothing |
+| `event_source.exs` | `EventSource`: message events, an event type, and the new connection with `Last-Event-ID` after the server closes the stream. | Nothing |
+| `smtp_client.exs` | `Web.connect/2`: an SMTP login on a TCP socket that starts TLS, with a line stream from `line_transform_stream.ex`. | An SMTP server with `STARTTLS` and `AUTH LOGIN`, and the variables `SMTP_HOST`, `SMTP_USERNAME`, and `SMTP_PASSWORD`. See the first comment of the script. |
+
+## Messages and context
+
+| Example | What it shows | Needs |
+| --- | --- | --- |
+| `async_context.exs` | `Web.AsyncContext`: the value of a variable and the logger metadata go into the callbacks of promises and streams, and into `Snapshot.wrap/1`. | Nothing |
+| `secure_worker.exs` | `Web.MessageChannel`: a worker gets a port with a transfer, and its secrets stay behind that port. | Nothing |
+| `cluster_auth_sync.exs` | `Web.BroadcastChannel` between two nodes, with a structured clone of the message and the `AsyncContext` of the sender. | Erlang distribution: `epmd` (the script starts it when it is on the `PATH`), and a host name that the short names of Erlang can use. |
+
+## Other APIs of the platform
+
+| Example | What it shows | Needs |
+| --- | --- | --- |
+| `url_routing.exs` | `URLPattern` routes requests. `URL` and `URLSearchParams` read and change a URL. | Nothing |
+| `web_crypto.exs` | The Web Cryptography API: a digest, AES-GCM, Ed25519 signatures with a JSON Web Key, and an X25519 key agreement. | Nothing |
+| `performance_timing.exs` | Marks, measures, and the Resource Timing entries of `fetch`, with a `PerformanceObserver`. | Nothing |
 
 `line_transform_stream.ex` is a module, not a script: a transform stream
-that gives one chunk for each line.
+that gives one chunk for each line. `smtp_client.exs` loads it with
+`Code.require_file/2`.

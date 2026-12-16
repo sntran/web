@@ -95,7 +95,17 @@ examples.
 ---
 
 ## 🛠 The "Web-First" DSL
-If you’ve used the modern Web API in a browser, you already know how to use this library. We've mapped those standards to idiomatic Elixir.
+
+The functions have the names of the Web APIs, in Elixir form: the names are
+in snake_case, and the object is the first argument. For example,
+`params.set("q", query)` is `URLSearchParams.set(params, "q", query)`. A
+struct is a value: a function that changes an object returns a new struct.
+
+`use Web` imports `fetch/2`, `await/1`, `using/2`, `structured_clone/2`,
+`report_error/1`, `connect/2`, `atob/1`, `btoa/1`, and the timers. It also
+gives an alias to the modules of the interfaces, for example `URL` for
+`Web.URL`. `Web.URLPattern`, `Web.Event`, and
+`Web.TransformStreamDefaultController` have no alias.
 
 ```elixir
 defmodule GitHub do
@@ -104,8 +114,8 @@ defmodule GitHub do
   @spec repositories(String.t()) :: Promise.t()
   def repositories(query \\ "elixir") do
     url = URL.new("https://api.github.com/search/repositories")
-    
-    params = 
+
+    params =
       URL.search_params(url)
       |> URLSearchParams.set("q", query)
       |> URLSearchParams.append("sort", "stars")
@@ -116,24 +126,26 @@ defmodule GitHub do
       "Accept" => "application/vnd.github.v3+json"
     })
 
-    request = Request.new(url, 
+    request = Request.new(url,
       method: "GET",
       headers: headers,
       redirect: "follow",
       signal: AbortSignal.timeout(30_000)
     )
 
-    # 3. Fetch and return the Promise of the Response
+    # A promise of the JSON of the response.
     fetch(request) |> Promise.then(&Response.json/1)
   end
 end
 
-Web.await(GitHub.repositories())
+GitHub.repositories() |> Web.await() |> Map.keys()
+# => ["incomplete_results", "items", "total_count"]
 ```
 
-`use Web` also imports the macro `using`, which releases a resource at the
-end of its block, as the `using` declaration of ECMAScript. The resource is
-released also when the block raises.
+The macro `using` releases a resource at the end of its block, as the
+`using` declaration of ECMAScript. The resource is released also when the
+block raises. The forms are `using name <- expression do`,
+`using name = expression do`, and `using expression do`.
 
 ```elixir
 use Web
@@ -141,42 +153,52 @@ use Web
 using channel <- BroadcastChannel.new("audit-log") do
   BroadcastChannel.post_message(channel, %{status: "started"})
 end
+# => :ok
 ```
 
-A message port, a broadcast channel, a socket, a reader, a writer, and a
-`GovernorToken` are disposable: see `Web.Symbol`. A value that is not
-disposable raises `Web.TypeError` before the block runs. When the block and
-the disposal fail, the macro raises `Web.SuppressedError` with the two
-errors.
+A message port, a broadcast channel, an event source, a `WebSocket`, a
+`WebSocketStream`, a socket, a reader, a writer, a `GovernorToken`, and an
+Erlang port are disposable: see `Web.Symbol`. A value that is not
+disposable raises `Web.TypeError` before the block runs, and `nil` has no
+disposal. When the block and the disposal fail, the macro raises
+`Web.SuppressedError` with the two errors.
 
 📖 API Usage & Examples
 -----------------------
 
 ### ⚡ Concurrency & Async Logic
 
-`Web.fetch` remains spec-pure. To limit concurrency, apply the TC39 proposal-aligned `Governor` API to throttle your work explicitly.
+`Web.fetch/2` has no option for the number of requests that run at the
+same time, as in the Fetch Standard. To limit the work, use a governor of
+the TC39 proposal "concurrency control": `Web.Governor` and
+`Web.CountingGovernor`.
 
 ```elixir
 use Web
 
-# Limit to 2 concurrent operations globally
+# Two requests at the same time, at most.
 governor = CountingGovernor.new(2)
+urls = ["https://example.com", "https://example.net", "https://example.org"]
 
 requests =
-  for url <- ["https://a.com", "https://b.com", "https://c.com"] do
+  for url <- urls do
     Governor.with(governor, fn ->
       fetch(url)
     end)
   end
 
 responses = await(Promise.all(requests))
-
+Enum.map(responses, & &1.status)
+# => [200, 200, 200]
 ```
 
 `Governor.wrap/2` gives a function that holds a token for each call, and
 `Governor.wrap_iterator/2` gives a `Web.AsyncIterator` that holds a token
-for each step of an iterator, as `wrapIterator(it)`: see "Async Iterator
-Helpers".
+for each step of an iterator, as `wrapIterator(it)`: see
+[Async Iterator Helpers](#-async-iterator-helpers).
+`AbortableGovernor.acquire_abortable/1` gives the promise of a token and a
+function `abort`: an abort before the token comes rejects the promise with
+an `AbortError`.
 
 A token belongs to the process that acquired it. When that process stops,
 also with a failure, the governor takes the token back. Thus the capacity
@@ -194,7 +216,9 @@ children = [
 governor = Web.CountingGovernor.get(MyApp.FetchLimit)
 ```
 
-Async APIs return `%Web.Promise{}` values. Promise executors capture the current `Web.AsyncContext`, so logger metadata and signals flow into spawned tasks automatically.
+An async function returns a `Web.Promise`. The executor of a promise runs
+in a different process, with the `Web.AsyncContext` of the caller: the
+values of the variables, and the `Logger` metadata.
 
 ```elixir
 use Web
@@ -202,12 +226,11 @@ use Web
 response = await fetch("https://api.github.com/zen")
 text = await Response.text(response)
 
-# Composite multiple async operations
+# Wait for two promises. The result is the list [:ok, text].
 pair = await Promise.all([
   Promise.resolve(:ok),
   Promise.resolve(text)
 ])
-
 ```
 
 A promise behaves as it does on the Web. Any process can `await` it, and can
@@ -220,14 +243,13 @@ the callbacks `on_fulfilled` and `on_rejected`, and `nil` is `undefined`.
 
 The BEAM has one rule that the Web does not have: a pending promise has an
 owner, which is the process that made it. The promise stops when its owner
-stops. After a promise settles, it keeps its outcome until the first `await`,
-and then for a linger time (5000 ms by default,
-`config :web, linger: ms`). Keep the awaited value, not the promise,
-when you need the value later.
+stops. After a promise settles, it keeps its outcome until the first
+`await` or chained promise, and then for a linger time (5000 ms by default,
+`config :web, linger: ms`). Keep the awaited value, not the promise, when
+you need the value later.
 
-For externally controlled promise settlement, use
-`Promise.with_resolvers/0` to get a promise plus explicit `resolve` and
-`reject` functions.
+`Promise.with_resolvers/0` gives a promise, and the functions `resolve` and
+`reject` that settle it from any process.
 
 ```elixir
 use Web
@@ -242,7 +264,9 @@ await(promise)
 # => %{status: :ready}
 ```
 
-`Web.AsyncContext` carries scoped values across promise and stream task boundaries.
+A variable of `Web.AsyncContext` has a value while a function runs. The
+callbacks of the promises and the streams that the function starts get the
+same value, also in a different process.
 
 ```elixir
 use Web
@@ -250,8 +274,11 @@ use Web
 request_id = AsyncContext.Variable.new(name: "request_id")
 
 AsyncContext.Variable.run(request_id, "req-42", fn ->
-  # Spawning a task or promise here still has access to the request_id
-  await(Promise.resolve(AsyncContext.Variable.get(request_id)))
+  # The executor runs in a different process, and gets the value.
+  Promise.new(fn resolve, _reject ->
+    resolve.(AsyncContext.Variable.get(request_id))
+  end)
+  |> await()
 end)
 # => "req-42"
 ```
@@ -271,15 +298,15 @@ the iterator of `ReadableStream.values/2`, and the iterator of
 ```elixir
 use Web
 
-urls = ["https://a.com", "https://b.com", "https://c.com"]
+urls = ["https://example.com", "https://example.net", "https://example.org"]
 
 # Two fetches at the same time. The list has the sequence of the URLs.
-statuses =
-  urls
-  |> AsyncIterator.from()
-  |> AsyncIterator.map(fn url -> Promise.then(fetch(url), & &1.status) end)
-  |> AsyncIterator.to_array(2)
-  |> await()
+urls
+|> AsyncIterator.from()
+|> AsyncIterator.map(fn url -> Promise.then(fetch(url), & &1.status) end)
+|> AsyncIterator.to_array(2)
+|> await()
+# => [200, 200, 200]
 
 # A stream is a source, and an async iterator is an enumerable.
 ReadableStream.from(["a", "b", "c"])
@@ -391,19 +418,59 @@ or a limit that is not valid closes the iterator, and then raises. A
 `Web.Iterator` is an `Enumerable`: a halt of the enumeration closes the
 iterator.
 
+### 🛑 Abort Signals and Events
+
+`AbortController` and `AbortSignal` of the DOM Standard stop a fetch, a
+pipe, a lock request, the opening handshake of a `WebSocketStream`, and a
+listener. `AbortSignal.timeout/1` aborts with a `TimeoutError`, and
+`AbortSignal.any/1` aborts when one of its signals aborts. A signal is an
+`EventTarget`: the listeners of its event `abort` run in the process that
+aborts it, before `AbortController.abort/2` returns.
+
+```elixir
+use Web
+
+controller = AbortController.new()
+signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)])
+
+promise = fetch("https://example.com", signal: signal)
+AbortController.abort(controller)
+
+promise |> Promise.catch(fn error -> error.name end) |> await()
+# => "AbortError"
+```
+
+`EventTarget.new/0` makes a target for your own events. `dispatch_event/2`
+runs the listeners in the calling process, with the options `:capture`,
+`:passive`, `:once`, and `:signal` of the DOM Standard:
+
+```elixir
+use Web
+
+target =
+  EventTarget.new()
+  |> EventTarget.add_event_listener("ping", &IO.puts(&1.detail), once: true)
+
+EventTarget.dispatch_event(target, CustomEvent.new("ping", detail: "pong"))
+# => {target, true} (after it prints "pong")
+```
+
 ### 🌊 Zero-Buffer Streaming
 
-Managed processes that provide data with spec-compliant backpressure.
+A stream is a process with a queue. The high water mark of the queue is
+the limit: when the queue is full, the stream does not pull from its
+source. This is the backpressure of the Streams Standard.
 
-A stream is a process, and it has an owner: the process that made it. A
-stream stops after it is ended and all its chunks are read. It also stops
-when its owner stops and no process has locked it. A halt, such as
-`Enum.take/2`, cancels the stream.
+A stream has an owner: the process that made it. A stream stops after it
+is ended and all its chunks are read. It also stops when its owner stops
+and no process has locked it. A halt, such as `Enum.take/2`, cancels the
+stream.
 
 A stream of bytes in memory has no process until a stream read: the body of
-`Web.Response.new/1` for a binary, and the body of a small `fetch` response. The body functions, such as
-`Web.Response.text/1`, take its bytes with no process. `get_reader/1`, a
-pipe, and `Enum` start the stream process at that time.
+`Web.Response.new/1` for a binary, and the body of a small `fetch`
+response. The body functions, such as `Web.Response.text/1`, take its
+bytes with no process. `get_reader/1`, a pipe, and `Enum` start the stream
+process at that time.
 
 Read or cancel each response body that comes slowly. A body that no
 process starts to read releases its connection after 300 seconds
@@ -452,28 +519,31 @@ example `web/0.5.0 (Elixir 1.20.5; OTP 29)`. `navigator.userAgent`
 (`Web.Navigator.user_agent/0`) has the same value. The setting
 `config :web, user_agent: "MyApp/1.0"` gives another value. The application
 reads the setting at its start, and does not start with a value that does
-not follow the grammar of RFC 9110. A TLS connection offers the
-default cipher suites of Erlang/OTP, without the suites that RFC 9113
-prohibits for HTTP/2. Each origin (a scheme, a host, and a
-port) has a pool of 25 connections. A request waits for a free connection
-with no time limit, as in a browser, and its signal stops the wait. The
-process of the request owns the socket while the response comes, thus no
-other process is between the network and the response. With `[:http2]`, one
-process of the origin owns the shared connection. With `[:http1, :http2]`,
-the first new connection of a TLS origin that selects HTTP/2 becomes the
-shared connection, and the next requests of the origin use it. A request
-on an idle connection that the server closed, and a request that an HTTP/2 server did
-not process, go again on a new connection. A request with a body from a
-stream does not go again. An HTTP/2 server that refuses a request (a
-RST_STREAM frame with REFUSED_STREAM, or a connection that ends before the
-server accepted one of its streams) gets the request 3 times at most: then
-the fetch rejects with the error of the last attempt. The second attempt
-goes at once. The third attempt waits, as in the HTTP/2 client of Go: a
-server that refuses for a short time, for example while it opens a new
-connection, can then accept the request. The signal of the request stops
-the wait, and the receive timeout does not apply in the wait. A
-connection that closes for new streams after the server accepted a stream
-does not count.
+not follow the grammar of RFC 9110. A TLS connection that offers HTTP/2
+(ALPN `h2`) offers the default cipher suites of Erlang/OTP, without the
+suites that RFC 9113 prohibits for HTTP/2.
+
+Each origin (a scheme, a host, and a port) has a pool of 25 connections. A
+request waits for a free connection with no time limit, as in a browser,
+and its signal stops the wait. The process of the request owns the socket
+while the response comes, thus no other process is between the network
+and the response. With `[:http2]`, one process of the origin owns the
+shared connection. With `[:http1, :http2]`, the first new connection of a
+TLS origin that selects HTTP/2 becomes the shared connection, and the next
+requests of the origin use it. A request on an idle connection that the
+server closed, and a request that an HTTP/2 server did not process, go
+again on a new connection. A request with a body from a stream does not go
+again.
+
+An HTTP/2 server that refuses a request (a RST_STREAM frame with
+REFUSED_STREAM, or a connection that ends before the server accepted one of
+its streams) gets the request 3 times at most: then the fetch rejects with
+the error of the last attempt. The second attempt goes at once. The third
+attempt waits, as in the HTTP/2 client of Go: a server that refuses for a
+short time, for example while it opens a new connection, can then accept
+the request. The signal of the request stops the wait, and the receive
+timeout does not apply in the wait. A connection that closes for new
+streams after the server accepted a stream does not count.
 
 | Setting                                | Default | Time                                                                                                                           |
 | -------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------ |
@@ -494,7 +564,7 @@ field `cause` has the failure:
 | An error of the socket | The reason of Erlang/OTP: for example `:econnrefused`, `:nxdomain`, `:timeout`, `:closed`, or `{:tls_alert, {alert, text}}` for an alert of TLS. |
 | An error of HTTP/1.1 | `{:http1, reason}`: for example `{:http1, :invalid_status_line}`. |
 | An error of HTTP/2 | `{:http2, reason}`: for example `{:http2, {:server_closed_request, :cancel}}` for a RST_STREAM frame of the server, `{:http2, {:server_closed_connection, code, text}}` for a GOAWAY frame with an error code, `{:http2, {:flow_control_error, text}}` for a server that sends more data than a window, `{:http2, :refused}` for the third connection of a request that ended before the server accepted a stream, or `{:http2, {:settings_timeout, text}}` when the server did not acknowledge the SETTINGS frame of the client in the connect time limit. |
-| A failure of the proxy, or a response with the status 407 | `{:proxy, reason}`: for example `{:proxy, :econnrefused}` or `{:proxy, {:status, 407}}`. See "Proxy". |
+| A failure of the proxy, or a response with the status 407 | `{:proxy, reason}`: for example `{:proxy, :econnrefused}` or `{:proxy, {:status, 407}}`. See [Proxy](#proxy). |
 
 An HTTP/2 connection of the client permits no server push. It gives the
 server a window of 4 MiB for each stream and of 16 MiB for the connection,
@@ -547,34 +617,49 @@ not valid, and `:native` when the application does not have the package
 `brotli`, raise `ArgumentError`: `fetch` then rejects with a
 `Web.TypeError`, and the field `cause` has the error.
 
+A stream comes from an enumerable or from a source with the callbacks of
+the Streams Standard. `tee/1` gives two branches, and `pipe_through/3`
+sends a stream through a transform stream:
+
 ```elixir
-# Create a stream from any enumerable
+use Web
+alias Web.TransformStreamDefaultController
+
 source = ReadableStream.from(["chunk1", "chunk2"])
 
-# Split one stream into two independent branches (Zero-copy)
+# Two branches: each branch gets each chunk of the source.
 [branch_a, branch_b] = ReadableStream.tee(source)
 
-# Composable pipelines with pipe_through
 upper =
-  source
-  |> ReadableStream.pipe_through(TransformStream.new(%{
+  ReadableStream.pipe_through(
+    branch_a,
+    TransformStream.new(%{
       transform: fn chunk, controller ->
-        ReadableStreamDefaultController.enqueue(controller, String.upcase(chunk))
+        TransformStreamDefaultController.enqueue(controller, String.upcase(chunk))
       end
-     }))
+    })
+  )
 
+{Enum.to_list(upper), Enum.to_list(branch_b)}
+# => {["CHUNK1", "CHUNK2"], ["chunk1", "chunk2"]}
 ```
 
-Standard-compliant gzip/deflate and text encoding that works across streamed chunk boundaries.
-The readable side of a compression stream has the high water mark 0, as
-the Compression Standard specifies: a write waits until a reader asks for a
-chunk. Thus read and write at the same time, for example with a pipe, and do
-not await a write before the read.
-`TextDecoder` and `TextDecoderStream` decode UTF-8, UTF-16LE, UTF-16BE, and
-the single-byte encodings of the Encoding Standard, such as windows-1252
-(the label `latin1`), windows-1251, and KOI8-R.
+`CompressionStream` and `DecompressionStream` have the formats `"gzip"`,
+`"deflate"`, `"deflate-raw"`, and `"brotli"`. The readable side of a
+compression stream has the high water mark 0, as the Compression Standard
+specifies: a write waits until a reader asks for a chunk. Thus read and
+write at the same time, for example with a pipe, and do not await a write
+before the read.
+
+`TextDecoder` and `TextDecoderStream` decode each encoding that the
+Encoding Standard gives to `TextDecoder`: UTF-8, UTF-16LE and UTF-16BE, the
+single-byte encodings (for example windows-1252, with the label `latin1`),
+GBK, gb18030, Big5, EUC-JP, ISO-2022-JP, Shift_JIS, EUC-KR, and
+x-user-defined. A character that two chunks divide is joined.
 
 ```elixir
+use Web
+
 source = ReadableStream.from(["Hello, ", "🌍"])
 
 encoded =
@@ -596,12 +681,15 @@ standards specify. This applies to the body of a request or a response, to
 and of `TextEncoderStream`, and to a default read of a byte stream.
 
 ```elixir
-response = await(fetch("https://example.com/data"))
+use Web
 
 # All the bytes: use the functions of the body.
-text = await(Response.text(response))
+text = await(Response.text(await(fetch("https://example.com"))))
 
-# Chunk by chunk: each chunk is a `Uint8Array`.
+# Chunk by chunk: each chunk is a `Uint8Array`. A body can be read one time
+# only, thus this example makes a second fetch.
+response = await(fetch("https://example.com"))
+
 for chunk <- response.body do
   IO.write(to_string(chunk))
 end
@@ -611,15 +699,17 @@ Each consumer of bytes accepts a binary, a `Uint8Array`, or an
 `ArrayBuffer`: the body of a request, a write to a socket, and a chunk for
 a compression stream or for `TextDecoderStream`.
 
-Byte-oriented streams also support WHATWG-style BYOB reads. The reader
-gives a `Uint8Array` view, and each read gives not more bytes than the view
-can hold. The producer fills the view through a capability-scoped
-`ReadableStreamBYOBRequest`, and `ReadableByteStreamController` gives the
-active BYOB request and the desired size in bytes.
+A byte stream (`type: "bytes"`) also has the BYOB reads ("bring your own
+buffer") of the Streams Standard. The caller gives a `Uint8Array` view to
+`ReadableStreamBYOBReader.read/3`, and a read gives not more bytes than
+the view can hold. The source writes into the view through the
+`ReadableStreamBYOBRequest` of `ReadableByteStreamController.byob_request/1`.
+`ReadableStreamBYOBRequest.respond/2` takes the number of bytes that the
+source wrote, or a binary to copy into the view.
 
 As in the Streams Standard, a BYOB read moves the buffer into the stream:
 the buffer that you gave becomes detached, and the result has a new view in
-a buffer of the same length. Use `value.buffer` for the subsequent read.
+a buffer of the same length. Use `value.buffer` for the next read.
 
 ```elixir
 use Web
@@ -662,24 +752,33 @@ strategy can have its own `size` function. The function runs in the
 process that enqueues the chunk:
 
 ```elixir
+use Web
+
 iterator = ReadableStream.values(ReadableStream.from(["a", "b"]))
 await(ReadableStreamAsyncIterator.next(iterator))
 # => %{value: "a", done: false}
 
 # The limit is 10 bytes, and each chunk counts its bytes.
-stream =
-  ReadableStream.new(
-    %{start: fn c -> ReadableStreamDefaultController.enqueue(c, "abc") end},
-    high_water_mark: 10,
-    size: &byte_size/1
-  )
+ReadableStream.new(
+  %{
+    start: fn controller ->
+      ReadableStreamDefaultController.enqueue(controller, "abc")
+      ReadableStreamDefaultController.desired_size(controller) |> IO.inspect()
+    end
+  },
+  high_water_mark: 10,
+  size: &byte_size/1
+)
+# Prints 7.
 ```
 
 ### 🔌 Capability Sockets
 
-WINTERCG-style sockets expose a capability-safe handle plus WHATWG
-`ReadableStream` and `WritableStream` endpoints, so raw TCP/TLS sessions use
-the same backpressure-aware primitives as the rest of the runtime.
+`Web.connect/2` opens a TCP or TLS socket, as `connect()` of the Sockets
+API of WinterTC. The socket has a `ReadableStream` and a `WritableStream`,
+with the same backpressure as the other streams of the library. Only a
+process that has the struct of the socket can use it: the socket refuses a
+request without the token of the struct.
 
 ```elixir
 use Web
@@ -690,21 +789,25 @@ await(socket.opened)
 writer = WritableStream.get_writer(socket.writable)
 reader = ReadableStream.get_reader(socket.readable)
 
-await(WritableStreamDefaultWriter.write(writer, "GET / HTTP/1.1\r\nhost: example.com\r\n\r\n"))
+request = "GET / HTTP/1.1\r\nhost: example.com\r\n\r\n"
+await(WritableStreamDefaultWriter.write(writer, request))
 chunk = await(ReadableStreamDefaultReader.read(reader))
 
 # Each chunk of bytes is a `Uint8Array`. `to_string/1` gives its bytes.
-to_string(chunk.value)
+binary_part(to_string(chunk.value), 0, 15)
+# => "HTTP/1.1 200 OK"
+
+Socket.close(socket)
 ```
 
 An IPv6 address has brackets, as in a URL: `Web.connect("[::1]:8080")`, or
 `Web.connect(%{hostname: "::1", port: 8080})`. For a name, the socket
 connects to each IPv4 address in sequence, and then to each IPv6 address,
 as `fetch` does. The socket sends each write at once (the option `nodelay`
-of TCP). The socket reads its connection only when the readable
-side wants data: it asks for one message of the connection for each pull
-of the stream. Thus the readable side keeps the bytes of its high water
-mark at most (64 KiB), and one message more.
+of TCP). The socket reads its connection only when the readable side wants
+data: it asks for one message of the connection for each pull of the
+stream. Thus the readable side keeps the bytes of its high water mark at
+most (64 KiB), and one message more.
 
 The socket closes as the Sockets API specifies. `Socket.close/2` cancels
 the readable side and aborts the writable side with its reason, and the
@@ -719,17 +822,19 @@ protocols of the TLS handshake, and `opened` gives the protocol that the
 server selected.
 
 A TLS socket verifies the certificate of the server and its host name,
-with the trust store of the operating system. `fetch` does the same: the
-two functions have one TLS client, with the default versions and cipher
-suites of Erlang/OTP (TLS 1.3 and TLS 1.2). A wildcard
-name of a certificate is for one label (`*.example.com` is for
-`a.example.com`, and not for `a.b.example.com`), with two or more labels
-after the wildcard (`*.com` is for no name). A host that is an IP
-address must be in an entry `iPAddress` of the certificate, and the
-handshake has no server name for it. The setting `:tls_options` gives TLS
-options to the two functions: a keyword list of options of the Erlang
-application `:ssl`. Each new connection reads the setting. For example,
-this setting names a file of private certificate authorities:
+with the trust store of the operating system, or of the package `castore`
+when the system has none. `fetch` does the same: the two functions have one
+TLS client, with the default versions and cipher suites of Erlang/OTP
+(TLS 1.3 and TLS 1.2). A wildcard name of a certificate is for one label
+(`*.example.com` is for `a.example.com`, and not for `a.b.example.com`),
+with two or more labels after the wildcard (`*.com` is for no name). A host
+that is an IP address must be in an entry `iPAddress` of the certificate,
+and the handshake has no server name for it.
+
+The setting `:tls_options` gives TLS options to the two functions: a
+keyword list of options of the Erlang application `:ssl`. Each new
+connection reads the setting. For example, this setting names a file of
+private certificate authorities:
 
 ```elixir
 config :web, tls_options: [cacertfile: "/etc/ssl/private-ca.pem"]
@@ -742,10 +847,12 @@ Use it only for a test.
 `Web.connect(address, secure_transport: "starttls")`, as `startTls()`. It
 returns the new TLS socket at once, and its promise `opened` fulfils after
 the handshake. The first socket closes, and `Socket.upgraded?/1` gives
-`true` for it. For a full SMTP handshake example, run:
+`true` for it. The example below logs in to an SMTP server with
+`STARTTLS`. It needs a server and an account:
 
 ```shell
-mix run examples/smtp_client.exs
+SMTP_HOST=smtp.example.com SMTP_USERNAME=user SMTP_PASSWORD=secret \
+  mix run examples/smtp_client.exs
 ```
 
 #### Proxy
@@ -850,7 +957,9 @@ of the connection to the proxy.
 `Web.WebSocket` and `Web.WebSocketStream` are clients of the WebSocket
 protocol (RFC 6455), as the WHATWG WebSockets Standard specifies them.
 `Web.WebSocket` gives events. `Web.WebSocketStream` gives a
-`ReadableStream` and a `WritableStream` with backpressure.
+`ReadableStream` and a `WritableStream` with backpressure. The examples
+need a WebSocket server at the URL. With a list of protocols, the server
+must select one of them, else the connection fails.
 
 ```elixir
 use Web
@@ -919,9 +1028,9 @@ The opening handshake is a fetch. A URL with a bad port of the Fetch
 Standard fails the connection with no connect, as for `fetch`. The user and
 the password of a URL (`wss://user:password@host/`) go in the header
 `Authorization: Basic` only after the server answers with the status 401,
-as the "authentication fetch" of the Fetch Standard specifies.
-On HTTP/1.1, that request goes on the connection of the 401 when the 401
-is persistent and its body (a `Content-Length` or the chunked coding, of
+as the "authentication fetch" of the Fetch Standard specifies. On
+HTTP/1.1, that request goes on the connection of the 401 when the 401 is
+persistent and its body (a `Content-Length` or the chunked coding, of
 64 KiB at most) came completely, as in a browser. Else it goes on a new
 connection.
 
@@ -992,30 +1101,34 @@ Enum.to_list(moved)
 ```
 
 A value that refers to something that runs cannot be cloned: a pid, a
-function, a promise. A struct of an interface that the Standards
-do not make serializable cannot be cloned, as in a browser: for example a
-`Web.Headers`, a `Web.URL`, or a `Web.URLSearchParams`. The function then
-raises `Web.DOMException` with the name `DataCloneError`, and changes
-nothing.
+port, a reference, a function, or a promise. A struct of an interface that
+the Standards do not make serializable cannot be cloned, as in a browser:
+for example a `Web.Headers`, a `Web.URL`, or a `Web.URLSearchParams`. The
+function then raises `Web.DOMException` with the name `DataCloneError`, and
+changes nothing.
 
 `Web.MessageChannel.new/0` makes a channel with two connected ports, in its
 fields `port1` and `port2`. A message that one port sends arrives at the
-other port as an event `message`. A port can move to
-the listener that gets a message: put it in the transfer list.
+other port as an event `message`. A port can move to the listener that
+gets a message: put it in the transfer list.
 
 ```elixir
 use Web
 
 %{port1: port1, port2: port2} = MessageChannel.new()
+test = self()
 
 MessagePort.onmessage(port2, fn event ->
   # Answer on the port that got the message.
   MessagePort.post_message(event.target, String.upcase(event.data))
 end)
 
-MessagePort.onmessage(port1, fn event -> IO.puts(event.data) end)
+MessagePort.onmessage(port1, fn event -> send(test, event.data) end)
 MessagePort.post_message(port1, "hello")
-# Prints "HELLO".
+
+# A closed port loses the messages that come later: wait for the answer.
+receive do: (answer -> answer)
+# => "HELLO"
 
 MessagePort.close(port1)
 ```
@@ -1042,8 +1155,8 @@ them stops. Close them, or use `using`.
 
 `Web.BroadcastChannel` sends a message to each other open channel with the
 same name, in this VM and on each connected node. The event has the node of
-the sender in `origin`, and the listeners run in the `AsyncContext` of the
-sender.
+the sender in `origin` (`"node://name@host"`), and the listeners run in the
+`AsyncContext` of the sender.
 
 ```elixir
 use Web
@@ -1055,17 +1168,19 @@ sender = BroadcastChannel.new("auth-sync")
 receiver =
   BroadcastChannel.new("auth-sync")
   |> BroadcastChannel.onmessage(fn event ->
-    {
+    IO.inspect({
       event.origin,
       event.data.token,
       AsyncContext.Variable.get(request_id)
-    }
+    })
   end)
 
 AsyncContext.Variable.run(request_id, "req-42", fn ->
   BroadcastChannel.post_message(sender, %{token: "token-A"})
 end)
+# Prints {"node://nonode@nohost", "token-A", "req-42"}.
 
+# The block closes `receiver` at its end.
 using receiver do
   BroadcastChannel.close(sender)
 end
@@ -1074,7 +1189,9 @@ end
 Each channel sends to the other channels with no process between them.
 Thus a slow listener delays only its channel, and the channels of a node
 continue when a different node stops. The messages of one channel arrive
-in their sequence.
+in their sequence. The setting `config :web, broadcast_governor: governor`
+limits the rate of `post_message/2`: the sender waits for a token of the
+governor.
 
 For a full cross-node example, run:
 
@@ -1109,6 +1226,7 @@ end)
 
 using source do
   # The work. The block closes the event source at its end.
+  Process.sleep(1_000)
 end
 ```
 
@@ -1138,9 +1256,9 @@ Console.log(["%s has %d rows", "users.csv", 1200])
 Console.table([%{name: "Ada", score: 10}, %{name: "Linus", score: 8}])
 
 Console.time_end("rows")
-# => rows: 3.214 ms
+# Logs "rows: 3.214 ms" at the level :info.
 Performance.measure("import", "start").duration
-# => 3.305
+# => 3.305 (the time changes from run to run)
 Console.group_end()
 ```
 
@@ -1171,12 +1289,16 @@ observer =
 PerformanceObserver.observe(observer, entry_types: ["measure"])
 
 Performance.mark("start")
-import_rows()
+Process.sleep(3)
 Performance.measure("import", "start")
-# => import took 3.305 ms (from the process of the observer)
+
+# Give time to the task of the observer.
+Process.sleep(100)
+# The process of the observer logs "import took 3.305 ms".
 
 # Takes the entries that no callback got. No callback gets them after this.
 PerformanceObserver.take_records(observer)
+# => [] (the callback got the measure)
 PerformanceObserver.disconnect(observer)
 ```
 
@@ -1184,10 +1306,11 @@ In the callback, `Performance.mark/2`, `measure/3`, the functions
 `get_entries*` and `clear_*`, and `now/0` act on the global object of the
 observer: its timeline, and its time origin, which is the same for each
 process. The observers of that global object get the entries that the
-callback makes. With `type: "mark", buffered: true`, the observer also gets the marks
-that its global object made before the call. `observe/2` from a different
-process registers the observer in its own global object, not in the calling
-process. The observer stops when its global object stops.
+callback makes. With `type: "mark", buffered: true`, the observer also
+gets the marks that its global object made before the call. A call of
+`observe/2` from a different process registers the observer in the global
+object of the observer, not of the calling process. The observer stops when
+its global object stops.
 
 A process keeps its entries in its process dictionary. The callback runs in
 a different process, thus the first observer also puts the timeline in an
@@ -1199,7 +1322,7 @@ callback changed the table. Thus `mark/2`, `measure/3`, `get_entries*`, and
 same process. A new entry also goes to the server, which gives it to the
 observers. The registry of the entry types gives "mark" and "measure" no
 buffer limit: no mark or measure is dropped. The "resource" entries have a
-limit: see "Resource Timing".
+limit: see [Resource Timing](#resource-timing).
 
 #### Resource Timing
 
@@ -1208,20 +1331,21 @@ Each `fetch/2` of an `http:` or `https:` URL adds a
 of the process that calls `fetch/2`, as the Resource Timing Standard
 specifies. The entry comes at the end of the body, or at the network error,
 and the entries of a process go away with the process. A fetch of a
-different scheme (`data:`, `blob:`, `about:`, `tcp:`, and `remote:path`)
+different scheme (`data:`, `blob:`, `about:`, `tcp:`, and the rclone form)
 adds no entry.
 
 ```elixir
 use Web
 
-response = await(fetch("https://example.com/report.json"))
-_report = await(Response.json(response))
+# The server sends JSON and the header `Server-Timing: db;dur=12`.
+url = "https://httpbin.org/response-headers?Server-Timing=db;dur=12"
+_json = await(Response.json(await(fetch(url))))
 
 [entry] = Performance.get_entries_by_type("resource")
 {entry.next_hop_protocol, entry.response_status, entry.content_type}
-# => {"h2", 200, "application/json"}
+# => {"http/1.1", 200, "application/json"}
 entry.response_end - entry.request_start
-# => 41.25
+# => 41.25 (the time changes from run to run)
 for metric <- entry.server_timing, do: {metric.name, metric.duration}
 # => [{"db", 12.0}]
 ```
@@ -1272,36 +1396,53 @@ global object starts a server only for an observer, a listener, or the
 handler `onresourcetimingbufferfull`. The observers get an entry when that
 server gets it.
 
-Strict WHATWG URL parsing with ordered search params, IDNA host handling, and rclone-style URL support.
+`Web.URL` parses a URL as the URL Standard specifies, with IDNA for the
+host. `Web.URLSearchParams` keeps the sequence of its pairs.
+`Web.URLPattern` matches URLs, as the URL Pattern Standard specifies.
 
 ```elixir
-# WHATWG-style URL parsing
-url = URL.new("https://user:pass@example.com:8080/p/a/t/h?query=string#hash")
+use Web
+alias Web.URLPattern
 
-# URLPattern for matching
+url = URL.new("https://user:pass@example.com:8080/p/a/t/h?query=string#hash")
+{URL.port(url), URL.pathname(url), URL.search(url)}
+# => {"8080", "/p/a/t/h", "?query=string"}
+
+URL.hostname(URL.new("https://münchen.example/"))
+# => "xn--mnchen-3ya.example"
+
 pattern = URLPattern.new(%{pathname: "/users/:id"})
 
 URLPattern.exec(pattern, "https://example.com/users/42").pathname.groups
 # => %{"id" => "42"}
 ```
 
-Standard containers for blobs, files, and forms.
+`Web.Blob`, `Web.File`, and `Web.FormData` are the containers of the File
+API and of the XMLHttpRequest Standard. `URL.create_object_url/1` gives a
+`blob:` URL that `fetch` can read.
 
 ```elixir
-# The type of a blob comes from the header `content-type`
+use Web
+
+# The type of a blob comes from the header `content-type`.
 html = Response.new("<!doctype html><html>...", headers: [{"content-type", "text/html"}])
 
-await(Response.blob(html)).type # => "text/html"
+await(Response.blob(html)).type
+# => "text/html"
 
-# The methods of a blob return promises, as the File API specifies
+# The methods of a blob return promises, as the File API specifies.
 blob = Blob.new(["line 1\r\nline 2"], type: "text/plain", endings: "native")
-await(Blob.text(blob)) # => "line 1\nline 2" (on each host but Windows)
+await(Blob.text(blob))
+# => "line 1\nline 2" (on each host but Windows)
 
-# Live FormData iteration with O(1) memory usage
+# A multipart body gives a live form: `Enum` reads its entries from the
+# body one at a time, and skips the bytes of a file that it passes.
+response = Response.new(FormData.append(FormData.new(), "name", "Ada"))
 form = await(Response.form_data(response))
 Enum.to_list(form)
+# => [["name", "Ada"]]
 
-# A form as the body of a request: `multipart/form-data`
+# A form as the body of a request: `multipart/form-data`.
 form =
   FormData.new()
   |> FormData.append("title", "Report")
@@ -1318,7 +1459,8 @@ length, and it can be sent again after a redirect.
 `Uint8Array` has the base64 and the hex of ECMAScript 2026, and an
 `ArrayBuffer` can be resizable, as in ECMAScript 2024. A view of a resizable
 buffer with no length tracks the length of the buffer. All the copies of a
-buffer on the node see its last resize.
+buffer on the node see its last resize. `btoa/1` and `atob/1` of the HTML
+Standard encode and decode base64 for a string of Latin-1 characters.
 
 ```elixir
 use Web
@@ -1353,6 +1495,8 @@ handle = set_interval(fn -> send(test, :tick) end, 10)
 receive do: (:tick -> clear_interval(handle))
 
 set_timeout(fn name -> send(test, {:hello, name}) end, 0, ["web"])
+receive do: (message -> message)
+# => {:hello, "web"}
 ```
 
 A process is a global object of the library, not an `EventTarget`. Thus, as
@@ -1362,9 +1506,9 @@ the WinterTC Minimum Common API permits, the events `error` and
 `:event`. The library has no `onerror` and no other `on*` global property.
 `report_error/1` reports an exception. A listener, a timer callback, or an
 observer callback that raises is reported in the same way. A rejected
-promise that no code handled is reported when the promise stops: at the
-stop of its owner, or at the end of the linger time. Until then, code can
-await it. A promise of `Promise.reject/1` is data, and has no report.
+promise that no code handled is reported when its owner stops. Until then,
+code can await it. A promise of `Promise.reject/1` is data, and has no
+report.
 
 The library has no `queue_microtask/1`, although the WinterTC Minimum Common
 API lists `queueMicrotask()`. In JavaScript, a microtask runs after the
@@ -1396,7 +1540,7 @@ await(LockManager.request("report", [mode: "shared"], fn lock -> lock.mode end))
 # => "shared"
 
 Navigator.user_agent()
-# => "web/0.5.0 (Elixir 1.20.5; OTP 29)"
+# => "web/0.5.0 (Elixir 1.20.5; OTP 29)" (the versions of the node)
 ```
 
 ### 🔐 Web Cryptography
@@ -1465,16 +1609,23 @@ QuickJS](#web-platform-tests-in-quickjs).
 🧪 Testing & Compliance
 -----------------------
 
-`Web` combines cached JSON fixtures and harvested JS batteries from
-**Web Platform Tests (WPT)** with property tests and strict coverage gates.
+The tests use the files of **web-platform-tests (WPT)**: the JavaScript
+files run in QuickJS (see below), and some files have a port to ExUnit,
+with the JSON data of WPT. Property tests, and conformance tests against
+the TLA+ specifications, examine the processes. The line coverage is
+100 %.
 
 ```shell
-# Run the full lint + test + coverage gate
-mix precommit
-
-# Run the compliance suite directly
-mix test --cover
+# The gate of CONTRIBUTING.md
+mix format --check-formatted
+MIX_ENV=test mix compile --warnings-as-errors
+mix credo --strict
+mix test --warnings-as-errors
+MIX_ENV=test mix coveralls
 ```
+
+`mix precommit` is a short form for a local check: it formats the code,
+and runs `mix credo --strict` and `mix test --cover`.
 
 ### Web Platform Tests in QuickJS
 
@@ -1515,40 +1666,43 @@ of its events to the runner as a task, and `fetch` gives its response or
 its network error as a task. The runner gives each task to JavaScript
 after the script and its microtasks, as a browser does. Thus a listener
 that the script adds after the constructor gets the events of a fetch that
-fails at once, and an abort after the call of `fetch` rejects its promise. A file with `META: variant` lines
-runs one time for each variant that the server can run, with the variant as
-the query of the page: `?default` on the port `ws`, and `?wss` on the port
-`wss`, with the authority of the test certificate in the setting
-`:tls_options`. The variants `?wpt_flags=h2` and `?wpt_flags=websocket-h3`
-do not run: the server has no HTTP/2 port and no HTTP/3 port. The host
-names of WPT (`web-platform.test` and
+fails at once, and an abort after the call of `fetch` rejects its promise.
+
+A file with `META: variant` lines runs one time for each variant that the
+server can run, with the variant as the query of the page: `?default` on
+the port `ws`, and `?wss` on the port `wss`, with the authority of the test
+certificate in the setting `:tls_options`. The variants `?wpt_flags=h2` and
+`?wpt_flags=websocket-h3` do not run: the server has no HTTP/2 port and no
+HTTP/3 port. The host names of WPT (`web-platform.test` and
 `not-web-platform.test`, with the subdomains `www`, `www1`, `www2`, and two
 IDN subdomains) resolve to 127.0.0.1: the test support adds them to the
 host table of `inet_db`, and puts the lookup in that table first. A file
-with `META: pac` runs with a proxy. QuickJS runs the proxy auto-config (PAC)
-file of the test for each host name of WPT, and the hosts that get "DIRECT"
-are the `no_proxy` list. For the time of the run, the setting `:proxy` sends
-the `http:` and `ws:` URLs of each other host to the first HTTP port of the
-server. The server is a proxy, as `wptserve` is: it serves a request in the
-absolute form, and it answers `CONNECT` with the status 200 and then reads
-the next requests of the connection. The
-server has two HTTP ports, two WebSocket ports (`ws`, and `wss` with TLS and
-a certificate that the runner makes), and an HTTPS port that closes each
-connection: it has no HTTPS and no HTTP/2. It gives the files of WPT with their
-`.headers` files, does the substitutions of a `.sub.` file and the pipes of
-the query (`sub`, `status`, `header`, `slice`, `trickle`, and `gzip`), and
-has the Python handlers that the tests use, written again in Elixir, with
-the stash of `wptserve`. The watchdog of the runner times out a test only
-when the server also has no request in progress. For a file that loads
-`idlharness.js`, the global object of the runner is a dedicated worker.
-For a `.window.js` file, the global object is a window: `window` and
-`self` are the global object, and `postMessage()` of the window fires the
-event `message` at the window in a later task. The global object of each run
-is an `EventTarget`: `reportError()`, and a listener that throws, fire the
-event `error` at it. A file with `.https.` in its path runs in a secure
-context. In the files of `html/webappapis/timers/`, `setTimeout()` and
-`setInterval()` are the timers of the library, and each callback is a task
-of the event loop of the run.
+with `META: pac` runs with a proxy. QuickJS runs the proxy auto-config
+(PAC) file of the test for each host name of WPT, and the hosts that get
+"DIRECT" are the `no_proxy` list. For the time of the run, the setting
+`:proxy` sends the `http:` and `ws:` URLs of each other host to the first
+HTTP port of the server. The server is a proxy, as `wptserve` is: it serves
+a request in the absolute form, and it answers `CONNECT` with the status
+200 and then reads the next requests of the connection.
+
+The server has two HTTP ports, two WebSocket ports (`ws`, and `wss` with
+TLS and a certificate that the runner makes), and an HTTPS port that closes
+each connection: it has no HTTPS and no HTTP/2. It gives the files of WPT
+with their `.headers` files, does the substitutions of a `.sub.` file and
+the pipes of the query (`sub`, `status`, `header`, `slice`, `trickle`, and
+`gzip`), and has the Python handlers that the tests use, written again in
+Elixir, with the stash of `wptserve`. The watchdog of the runner times out
+a test only when the server also has no request in progress.
+
+For a file that loads `idlharness.js`, the global object of the runner is a
+dedicated worker. For a `.window.js` file, the global object is a window:
+`window` and `self` are the global object, and `postMessage()` of the
+window fires the event `message` at the window in a later task. The global
+object of each run is an `EventTarget`: `reportError()`, and a listener
+that throws, fire the event `error` at it. A file with `.https.` in its
+path runs in a secure context. In the files of `html/webappapis/timers/`,
+`setTimeout()` and `setInterval()` are the timers of the library, and each
+callback is a task of the event loop of the run.
 
 | Suite | WPT tests | Pass | The runner lacks a feature | The library differs | The Standard changed the test | Not in the scope of the library |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -1574,15 +1728,15 @@ of the event loop of the run.
 | `navigator.locks`: `LockManager` and `Lock` | 134 | 112 | 7 | 0 | 0 | 15 |
 | `crypto`, `Crypto`, `SubtleCrypto`, and `CryptoKey` | 35487 | 31141 | 14 | 4329 | 0 | 3 |
 
-52723 of 57851 tests pass. The tests that are not in the scope of the library
-use `XMLHttpRequest` or `FileReader`, a typed array other than `Uint8Array`
-or a `DataView`, the guard of the forbidden headers of a browser, an HTTP
-cache, the `FileList` of HTML, the shared memory of JavaScript, the
-conversion of JavaScript of a value to a string, the origin
+52723 of 57851 tests pass. The tests that are not in the scope of the
+library use `XMLHttpRequest` or `FileReader`, a typed array other than
+`Uint8Array` or a `DataView`, the guard of the forbidden headers of a
+browser, an HTTP cache, the `FileList` of HTML, the shared memory of
+JavaScript, the conversion of JavaScript of a value to a string, the origin
 of a document and the header `Origin`, the CORS check, Local Network Access
 (`targetAddressSpace`), the mixed content check of a secure context, a
-cookie store, a canvas or an image of HTML, `FileList`, `Notification`,
-IndexedDB, user activation, the members of `navigator` for a browser, other
+cookie store, a canvas or an image of HTML, `Notification`, IndexedDB,
+user activation, the members of `navigator` for a browser, other
 windows, the back/forward cache, storage buckets, or a string of code as the
 handler of a timer. The library will not have them: `Web.fetch/2` and the
 functions of `Web.Blob` replace `XMLHttpRequest` and `FileReader`, and a
@@ -1600,36 +1754,43 @@ is relative to the page of the test: the runner gives the URL of the page,
 as a browser gives the base URL of a document.
 
 A test that the runner cannot run needs a feature that the runner does not
-have yet: a `Worker`, a `WorkerNavigator`, or the interface `WorkerGlobalScope`, the elements and the frames of a document, or the event `load` and `window.stop()` (1 test). A
-string of Elixir is UTF-8, thus a lone surrogate of JavaScript cannot come to
-the library. The runner answers a call when the library is at rest. Thus the
-library can do a step before the call returns, where JavaScript does it in a
-later microtask (4 stream tests), or in a later task (2 tests of a
-transferred stream), and the task of a `PerformanceObserver`
-runs before the call that made the entry returns, where a browser runs it
-after the script (4 tests). The layer
-calls an event listener or an event handler with the current target as
-`this`, and each other callback with no `this` value, and makes a new array at each read of
-a `FrozenArray`. The detail `nil` of an
-entry is `undefined` in JavaScript, where the Standard gives `null`. A
-value that a Standard serializes goes to the library as its parts, and the
-library makes the clone: a transfer detaches the JavaScript buffer. The
-layer reads a message, and runs its getters, before the library checks the
-transfer list (2 tests). The
-event `message` of a port or a channel is a task: the runner gives it to
-JavaScript after the script and its microtasks, before a later timer. The
-library fires the event of a `BroadcastChannel` before the call returns,
-thus a close after the post comes too late (1 test). A `DOMException` of
-the library has no stack of JavaScript (2 tests). The executors of a run act for one global object, as the code
-of one page. An object or a symbol of JavaScript is a
-reference in the library, thus its clone is the same value (5 tests). Each
-call of the runner takes some milliseconds: the result of a test that
-allows 20 ms between two calls, of a test of `EventSource` that allows
-250 ms more than the reconnection time, and of a test of timers of 0, 1,
-and 2 ms (1 test) can change from run to run. The differences of the library are:
+have yet: a `Worker`, a `WorkerNavigator`, or the interface
+`WorkerGlobalScope`, the elements and the frames of a document, or the
+event `load` and `window.stop()` (1 test). A string of Elixir is UTF-8,
+thus a lone surrogate of JavaScript cannot come to the library. The runner
+answers a call when the library is at rest. Thus the library can do a step
+before the call returns, where JavaScript does it in a later microtask
+(4 stream tests), or in a later task (2 tests of a transferred stream), and
+the task of a `PerformanceObserver` runs before the call that made the
+entry returns, where a browser runs it after the script (4 tests).
+
+The layer calls an event listener or an event handler with the current
+target as `this`, and each other callback with no `this` value, and makes a
+new array at each read of a `FrozenArray`. The detail `nil` of an entry is
+`undefined` in JavaScript, where the Standard gives `null`. A value that a
+Standard serializes goes to the library as its parts, and the library makes
+the clone: a transfer detaches the JavaScript buffer. The layer reads a
+message, and runs its getters, before the library checks the transfer list
+(2 tests). The event `message` of a port or a channel is a task: the runner
+gives it to JavaScript after the script and its microtasks, before a later
+timer. The library fires the event of a `BroadcastChannel` before the call
+returns, thus a close after the post comes too late (1 test). A
+`DOMException` of the library has no stack of JavaScript (2 tests). The
+executors of a run act for one global object, as the code of one page. An
+object or a symbol of JavaScript is a reference in the library, thus its
+clone is the same value (5 tests). Each call of the runner takes some
+milliseconds: the result of a test that allows 20 ms between two calls, of
+a test of `EventSource` that allows 250 ms more than the reconnection time,
+and of a test of timers of 0, 1, and 2 ms (1 test) can change from run to
+run.
+
+The differences of the library are:
 
 * A body accepts a binary of Elixir as a chunk of bytes. The Standard
   accepts only a `Uint8Array` (5 tests).
+* `json/1` of a body gives a JSON object as a map, and a map has no
+  sequence of its keys. Thus the keys of the object do not stay in the
+  sequence of the text (1 test).
 * `TextEncoderStream` converts a chunk with `String.Chars`, not with the
   rules of JavaScript: `nil` becomes `""`, not `"undefined"`.
 * `ByteLengthQueuingStrategy` gives the byte length of a binary of
@@ -1661,11 +1822,11 @@ and 2 ms (1 test) can change from run to run. The differences of the library are
   with a context: 31075 tests pass (66 fewer).
 
 The library has two extensions that no Standard has. `Web.fetch/2` also
-takes the scheme `tcp:` and the rclone form `remote:path` (a remote name
-with `_`): a TCP connection to the host and the port, where the request
-body goes to the peer, and the response body has the bytes that the peer
-sends until it closes the connection. The Fetch Standard gives a network
-error for these schemes.
+takes the scheme `tcp:` and the rclone form `my_remote:host:port/path` (a
+remote name with one `_` or more): a TCP connection to the host and the
+port (80 by default), where the request body goes to the peer, and the
+response body has the bytes that the peer sends until it closes the
+connection. The Fetch Standard gives a network error for these schemes.
 
 The pinned commit of WPT has two tests of the body of an empty `FormData`
 that disagree with a third test of WPT, with RFC 7578, and with each browser:
@@ -1679,6 +1840,11 @@ a second read of an aborted body. The first read disturbs the body, thus
 The pinned commit of WPT has two tests of `TextDecoder` that the current
 Encoding Standard changed: after a fatal error, `decode()` starts a new
 decoder. The library follows the current Standard.
+
+Four tests of `WebSocket` give an option bag to the constructor, which the
+WebSockets Standard does not have. Two tests of `WebSocketStream` expect
+that `close()` of the writable side waits for the closing handshake: in
+whatwg/websockets#48, it does not wait.
 
 `test/wpt/quickjs/expectations/` lists each test that does not pass, with
 the group of its cause. A new failure fails the test, and a listed test that
@@ -1766,6 +1932,8 @@ mix test test/tla
 
 `CONTRIBUTING.md` gives the rules for a change: the compliance with the Web
 Standards, the TLA+ specifications, the property tests, and the gate.
+`BENCHMARKS.md` gives the results of the scripts in `bench/`, and
+`CHANGELOG.md` gives the changes of each version.
 
 * * * * *
 

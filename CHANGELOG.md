@@ -15,7 +15,7 @@ All notable changes to this project are documented in this file.
   the body. The entry also has the sizes of the body, the status, the
   minimized MIME type, the content coding, and the metrics of the header
   `Server-Timing` (`Web.PerformanceServerTiming`). A fetch of a different
-  scheme (`data:`, `blob:`, `about:`, `tcp:`, `remote:path`) adds no entry.
+  scheme (`data:`, `blob:`, `about:`) adds no entry.
   `Web.PerformanceResourceTiming.to_json/1` and
   `Web.PerformanceServerTiming.to_json/1` give the JSON objects.
 - `Web.Performance.clear_resource_timings/0`,
@@ -597,12 +597,12 @@ All notable changes to this project are documented in this file.
   `:cluster`, and it does not run on a machine that cannot start Erlang
   distribution.
 - The setting `config :web, proxy: ...` gives an HTTP proxy to
-  `Web.fetch/2` (`http:`, `https:`, `tcp:`) and `Web.connect/2`. See
-  "Proxy" in README.md.
+  `Web.fetch/2` (`http:`, `https:`) and `Web.connect/2`. See "Proxy" in
+  README.md.
   - The values are `:system` (the default; it reads the environment
     variables), `nil` (no proxy), a proxy URL, or a keyword list with
-    `:http`, `:https`, `:tcp`, and `:no_proxy`.
-  - `https:`, `tcp:`, `Web.connect/2`, and `http:` with
+    `:http`, `:https`, `:tcp` (`Web.connect/2`), and `:no_proxy`.
+  - `https:`, `Web.connect/2`, and `http:` with
     `http_protocols: [:http2]` use a `CONNECT` tunnel. The TLS handshake
     (with ALPN), `Socket.start_tls/1`, and `secure_transport: "on"` run in
     the tunnel.
@@ -1101,11 +1101,11 @@ All notable changes to this project are documented in this file.
     `{:http2, {:flow_control_error, text}}`. A server that sends more DATA
     than the window of the connection gets a connection error (GOAWAY
     with FLOW_CONTROL_ERROR). Before, the client accepted the data.
-- `Web.connect/2`, `fetch` of a `tcp:` URL, and `fetch` of an `http:` or
-  `https:` URL open their connections with one internal TCP and TLS
-  client. It is the client of `Web.connect/2`: the HTTP client is an HTTP
-  codec on its sockets, with no stream and no process between. The three
-  functions have the same look-up of a name, the same time limit (the
+- `Web.connect/2` and `fetch` of an `http:` or `https:` URL open their
+  connections with one internal TCP and TLS client. It is the client of
+  `Web.connect/2`: the HTTP client is an HTTP codec on its sockets, with
+  no stream and no process between. The two functions have the same
+  look-up of a name, the same time limit (the
   setting `:connect_timeout` is for the look-ups, the connects, and the
   TLS handshake), and the same socket options. When no time stays for a
   connect, the client starts no connect, and the result is the timeout
@@ -1135,8 +1135,7 @@ All notable changes to this project are documented in this file.
   `Web.TypeError` (cause `:bad_port`) and makes no connection. Before, the
   library connected to each port. The check is also for the URL of each
   redirect. Node.js does the same. To speak to a service on such a port,
-  use `Web.connect/2`: `tcp:` URLs and a custom dispatcher do not get the
-  check.
+  use `Web.connect/2`: a custom dispatcher does not get the check.
 - `Web.fetch/2` sends the headers of the cache mode, as the steps
   "HTTP-network-or-cache fetch" of the Fetch Standard specify before the
   step for no HTTP cache: `"no-store"` and `"reload"` add
@@ -1388,8 +1387,7 @@ All notable changes to this project are documented in this file.
   - `Web.fetch/2` does "scheme fetch" of the Fetch Standard: `about:blank`
     gives an empty HTML response, a `data:` URL goes through the "data: URL
     processor", and `file:` and each scheme that the library does not know
-    give a network error. Before, such a URL went to the HTTP client. The
-    schemes of the library, `tcp:` and the form `remote:path`, stay.
+    give a network error. Before, such a URL went to the HTTP client.
   - A setter that gets `nil` takes the string `"null"`, as Web IDL converts
     `null`: `Web.URL.port(url, nil)` makes no change, and a name or a value
     `nil` of `Web.URLSearchParams`, `Web.Headers`, or `Web.FormData` is
@@ -2230,6 +2228,19 @@ All notable changes to this project are documented in this file.
   `Web.SyntaxError` has no alias: the alias would hide the `SyntaxError` of
   Elixir.
 
+### Removed
+
+- **Breaking:** `Web.fetch/2` does not accept a `tcp:` URL or a remote of
+  rclone (`remote:path`) now, as the Fetch Standard has no such scheme.
+  Such a URL gives a network error (`Web.TypeError` with the cause
+  `{:scheme_not_supported, scheme}`), and makes no connection. A name
+  with `_`, such as `my_remote:path`, is not a scheme: `Web.Request.new/2`
+  refuses it as a URL that is not valid. For a TCP connection, use
+  `Web.connect/2`, the Sockets API of WinterTC. `Web.Dispatcher.TCP`,
+  `Web.URL.rclone?/1`, and the field `kind` of `Web.URL` are removed.
+  The entries above of this release for `tcp:` URLs and rclone remotes
+  are for the versions before this removal.
+
 ### Security
 
 - The key material of a `Web.CryptoKey` never goes to `inspect`, to a
@@ -2503,6 +2514,81 @@ All notable changes to this project are documented in this file.
   bytes of a frame that came one byte at a time used 967,344 bytes of
   memory (48 bytes for each byte). Now they use no more memory than their
   bytes.
+- `Web.fetch/2` applies the rules of undici, the `fetch` of Node.js, to
+  the header fields of the caller that change the framing or the
+  connection of a request. Before, an application that copied a header
+  of its user to a request let the user change the framing of the
+  request on a connection of the pool (request smuggling, RFC 9112,
+  section 11.2): a `Content-Length` that was not the length of the body,
+  or `Transfer-Encoding: chunked` with a body in memory, made the server
+  read a part of the body as a second request, and the answer to that
+  request went to the next request of the application. On HTTP/2, a
+  `Content-Length` of the caller went with a body of a different length.
+  Now:
+  - A `Content-Length` must be a decimal number, with each value the
+    same. A body of a known length must have that length, and the request
+    has one field. A request with no body can have only `0`. Else the
+    fetch rejects with `Web.TypeError` (cause `:content_length_mismatch`
+    or `{:invalid_request_header, "content-length"}`), and makes no
+    connection.
+  - A body from a stream with a `Content-Length` goes with no chunked
+    coding, and the request counts its bytes. When the stream gives more
+    or fewer bytes, the request rejects with the cause
+    `:content_length_mismatch`, and its connection closes: on HTTP/1.1,
+    it does not go back to the pool, and on HTTP/2, the stream gets
+    RST_STREAM (RFC 9113, section 8.1.1). See `tla/RequestFraming.tla`.
+  - `Transfer-Encoding`, `Keep-Alive`, `Upgrade`, and `Expect` give a
+    `Web.TypeError` with the cause `{:invalid_request_header, name}`.
+    Before, these fields went to the server: `Connection: content-length`
+    told an intermediary to remove the `Content-Length` of the request,
+    `Upgrade` could change the protocol of the connection, and
+    `Expect: 100-continue` went with the body at once.
+  - `Connection` can be only `close` or `keep-alive`. With `close`, the
+    connection closes at the end of the response, and does not go back
+    to the pool.
+  The opening handshake of a WebSocket and the `CONNECT` of a proxy keep
+  their fields: the rules are in `fetch`, not in the encoders.
+- The option `:integrity` of `Web.fetch/2` checks the response body, as
+  the step "main fetch" of the Fetch Standard and W3C Subresource
+  Integrity specify. Before, the option had no effect: a server or a
+  network path that changed a script or a package that the application
+  checked with its digest was not found. Now the fetch reads the full
+  body, and the promise fulfils only when the body matches a digest of
+  the strongest algorithm of the metadata (`sha256`, `sha384`, or
+  `sha512`, in base64 or base64url). Else the fetch rejects with
+  `Web.TypeError` (cause `:integrity_mismatch`). A response with no body
+  also gives this error. Metadata with no known algorithm gives no check.
+- `Web.fetch/2` does not accept a `tcp:` URL or a remote of rclone now.
+  Before, an application that gave a URL of its user to `fetch`, as for a
+  webhook, let the user open a TCP connection to each host and port, also
+  a bad port of the Fetch Standard or a service of the internal network,
+  and send the request body to it (server-side request forgery). Now
+  such a URL gives a network error, and makes no connection.
+- A redirect to a URL with a user name or a password gives a network
+  error (`Web.TypeError` with the cause `:redirect_credentials`). Before,
+  the process of the request raised an exception: a server could write a
+  crash report to the log for each fetch, and the fetch rejected with the
+  text "The promise is not available" and no cause, thus the application
+  could not tell a network error from a fault of its own code. A remote
+  of rclone with a port that is not a number had the same crash. The
+  library has no remote of rclone now.
+- A redirect to a different origin removes a `Host` header field of the
+  caller, as undici does, with `Authorization`, `Cookie`, and
+  `Proxy-Authorization`. Before, the request to the new origin had the
+  `Host` of the first origin: the server of the redirect got the name of
+  an internal virtual host, and a shared host at the new address could
+  send the request to the virtual host of the first origin. A request to
+  the same origin keeps the `Host` of the caller.
+- A host with one dot at its end (a fully qualified name of DNS, such as
+  `internal.example.` or `localhost.`) is the same host as the name with
+  no dot for the proxy rules: `no_proxy` and the rule that a host of the
+  machine never uses a proxy. An entry of `no_proxy` with a dot at its
+  end also matches the name with no dot. Before, a URL of a user with
+  such a host went through the proxy, also for a host of `no_proxy`: for
+  `http:`, the proxy got the full request in clear text, with its
+  `Authorization` and `Cookie` fields, and for `localhost.`, the proxy
+  connected to its own services on the loopback address. The entry `.`
+  alone matches no host.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

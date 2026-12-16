@@ -36,7 +36,7 @@ The library is made for the BEAM:
 
 ### The APIs
 * **Fetch**: `fetch`, `Request`, `Response`, `Headers`, and the bodies as
-  streams. The library also takes `tcp:` URLs and rclone remotes.
+  streams.
 * **Streams**: `ReadableStream` (also of bytes, with BYOB readers),
   `WritableStream`, `TransformStream`, `TextEncoderStream`,
   `TextDecoderStream`, `CompressionStream`, and `DecompressionStream`.
@@ -486,6 +486,28 @@ reader took: a request holds one window (4 MiB) of a body at most, and a
 slow reader does not stop the other requests. The receive timeout does not
 apply while the server waits for the reader.
 
+A server runtime has no guard for the forbidden request-header names of
+the Fetch Standard. But a header field that changes the framing of a
+request can make the server read a part of the body as a second request
+(request smuggling). Thus `fetch` applies the rules of undici, the `fetch`
+of Node.js, to these fields of the caller. A request with
+`Transfer-Encoding`, `Keep-Alive`, `Upgrade`, or `Expect`, with a
+`Connection` that is not `close` or `keep-alive`, or with a
+`Content-Length` that is not the length of its body rejects with
+`Web.TypeError`, and makes no connection. A request with no body can have
+only `Content-Length: 0`. A body from a stream with a `Content-Length` goes
+with no chunked coding: when the stream gives more or fewer bytes, the
+request fails, and its connection closes. With `Connection: close`, the
+connection closes at the end of the response. A `Host` of the caller stays
+for the origin of the URL, and a redirect to a different origin removes
+it. A redirect to a URL with a user name or a password is a network error.
+
+The option `:integrity` is the integrity metadata of the Fetch Standard
+(W3C Subresource Integrity). The fetch reads the full body, and the promise
+fulfils only when the body matches a digest of the strongest algorithm of
+the metadata: `sha256`, `sha384`, or `sha512`. Else the fetch gives a
+network error. Metadata with no known algorithm gives no check.
+
 `fetch` has no time limit for a full request, as in the Fetch Standard. Use
 `AbortSignal.timeout/1` for that limit. Three settings limit the wait for
 the network:
@@ -519,7 +541,7 @@ The HTTP client of `fetch` is in the library. It has its own connection for
 HTTP/1.1 (RFC 9112) and for HTTP/2 (RFC 9113, with the header compression of
 RFC 7541): the library has no dependency for HTTP. Its sockets come from the
 TCP and TLS client of `Web.connect/2`: the library has one client for
-`connect`, for `fetch`, and for a `tcp:` URL. A request with no header
+`connect` and for `fetch`. A request with no header
 `User-Agent` gets the name and the version of the package, with the versions
 of Elixir and Erlang/OTP in a comment, as RFC 9110 gives for the header: for
 example `web/0.5.0 (Elixir 1.20.5; OTP 29)`. `navigator.userAgent`
@@ -873,7 +895,7 @@ the setting. A connection that is open keeps its path.
 | `config :web, proxy: :system` | The proxy of the environment variables. This is the default. |
 | `config :web, proxy: nil` | No proxy. |
 | `config :web, proxy: "http://user:password@proxy.example:3128"` | This proxy for each connection. |
-| `config :web, proxy: [https: "proxy.example:3128", no_proxy: "internal.example"]` | A proxy for each kind of connection: `:http`, `:https`, and `:tcp` (`tcp:` URLs and `Web.connect/2`). `:no_proxy` gives the hosts that do not use a proxy. |
+| `config :web, proxy: [https: "proxy.example:3128", no_proxy: "internal.example"]` | A proxy for each kind of connection: `:http`, `:https`, and `:tcp` (`Web.connect/2`). `:no_proxy` gives the hosts that do not use a proxy. |
 
 With `:system`, the library reads these variables:
 
@@ -881,13 +903,15 @@ With `:system`, the library reads these variables:
 | --- | --- |
 | `http:` | `http_proxy`, `all_proxy`, `ALL_PROXY` |
 | `https:` | `https_proxy`, `HTTPS_PROXY`, `all_proxy`, `ALL_PROXY` |
-| `tcp:` and `Web.connect/2` | `all_proxy`, `ALL_PROXY` |
+| `Web.connect/2` | `all_proxy`, `ALL_PROXY` |
 | Hosts with no proxy | `no_proxy`, `NO_PROXY` |
 
 The library does not read `HTTP_PROXY` in upper case, because a CGI server
 puts the request header `Proxy` in it ("httpoxy"). A variable with an empty
 value is not set. With `:system`, a connection to `localhost`, to a name
 that ends in `.localhost`, to 127.0.0.0/8, or to `::1` never uses a proxy.
+A name with a dot at its end is the same host as the name with no dot:
+`localhost.` also never uses a proxy.
 
 A proxy URL with no scheme has the scheme `http:`. A URL with no port has
 the port 80. The library has only the HTTP proxy. A proxy with a different
@@ -909,11 +933,14 @@ it can also be a list of texts. The case of a letter has no effect.
 | `example.com:8080`, `[::1]:443` | The entry, for this port only. |
 
 A name in the list does not match the addresses of the name: the library
-does not look up a name for the check.
+does not look up a name for the check. One dot at the end of a name, in the
+list or in the URL, has no effect, as in curl: the entry `example.com.`
+matches `example.com`, and the entry `example.com` matches
+`www.example.com.`. The entry `.` alone matches no host.
 
 How a connection goes through the proxy:
 
-- `https:`, `tcp:`, `Web.connect/2`, and `http:` with
+- `https:`, `Web.connect/2`, and `http:` with
   `http_protocols: [:http2]`: the library sends `CONNECT host:port` to the
   proxy, and a 2xx answer opens a tunnel. The TLS handshake with the host,
   with ALPN, is in the tunnel. The requests of an origin with HTTP/2 share
@@ -1361,8 +1388,7 @@ Each `fetch/2` of an `http:` or `https:` URL adds a
 of the process that calls `fetch/2`, as the Resource Timing Standard
 specifies. The entry comes at the end of the body, or at the network error,
 and the entries of a process go away with the process. A fetch of a
-different scheme (`data:`, `blob:`, `about:`, `tcp:`, and the rclone form)
-adds no entry.
+different scheme (`data:`, `blob:`, and `about:`) adds no entry.
 
 ```elixir
 use Web
@@ -1862,12 +1888,9 @@ The differences of the library are:
   library cannot export an ML-DSA private key that it generated, or sign
   with a context: 31075 tests pass (66 fewer).
 
-The library has two extensions that no Standard has. `Web.fetch/2` also
-takes the scheme `tcp:` and the rclone form `my_remote:host:port/path` (a
-remote name with one `_` or more): a TCP connection to the host and the
-port (80 by default), where the request body goes to the peer, and the
-response body has the bytes that the peer sends until it closes the
-connection. The Fetch Standard gives a network error for these schemes.
+`Web.fetch/2` has no scheme that the Fetch Standard does not have: a URL
+with a different scheme, such as `tcp:`, gives a network error, and makes
+no connection. For a TCP connection, use `Web.connect/2`.
 
 The pinned commit of WPT has two tests of the body of an empty `FormData`
 that disagree with a third test of WPT, with RFC 7578, and with each browser:
@@ -1923,6 +1946,7 @@ easy to make and hard to find with an example test:
 | `LazySignal.tla`     | The signal of a request: no process until a listener needs one, one process for all the copies, and the listener of each copy runs at the abort. |
 | `ResponseBody.tla`   | The body that a request holds: all its chunks, or an error. |
 | `ConnectionPool.tla` | The connections of an origin, and the slots of a counting governor: the limit, the queue, and the stops. |
+| `RequestFraming.tla` | A request body from a stream with a `Content-Length` of the caller: no byte after the length, a request that fails closes its connection, a connection in the pool is at the end of a request, `Connection: close` is not used again, and each request ends. |
 | `SocketFlow.tla`     | A request reads its socket one message at a time, at the limit. |
 | `SocketClose.tla`    | The close of a socket, the half close, and `startTls()`, as the Sockets API specifies. |
 | `SharedConnection.tla` | HTTP/2 streams: one run of each request, the limit, GOAWAY, the limit of the refusals, and the wait before the third attempt of a refused request, which an abort stops. |

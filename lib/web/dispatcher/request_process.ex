@@ -2,7 +2,7 @@ defmodule Web.Dispatcher.RequestProcess do
   @moduledoc false
 
   # The process of a request of a dispatcher, and the body that it holds.
-  # `Web.Dispatcher.HTTP` and `Web.Dispatcher.TCP` use it.
+  # `Web.Dispatcher.HTTP` uses it.
   #
   # The promise of `fetch` is a small process: the process of the request.
   # It owns the socket of its connection while the response comes, and

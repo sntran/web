@@ -146,6 +146,17 @@ defmodule Web.Socket.ProxyTest do
       end
     end
 
+    # A name with a dot at its end is the same host as the name with no dot.
+    test "a host of the machine with a dot at its end never uses a proxy" do
+      env = %{"all_proxy" => "c.test:3"}
+
+      for host <- ["localhost.", "LOCALHOST.", "app.localhost."] do
+        assert route(:system, :tcp, host, 25, env) == nil
+      end
+
+      assert proxy_host(route(:system, :tcp, "localhost.test.", 25, env)) == {"c.test", 3}
+    end
+
     test "the default setting :system reads the environment of the operating system" do
       # The test reads the environment, and does not change it.
       env = System.get_env()
@@ -179,6 +190,45 @@ defmodule Web.Socket.ProxyTest do
                {:name, ".10.0.0.0/-1", "10.0.0.0/-1", nil},
                {:name, ".host", "host", 443}
              ]
+    end
+
+    test "a dot at the end of an entry or of a host has no effect" do
+      assert Proxy.no_proxy("b.test., .sub.test., *.star.test.:80") == [
+               {:name, ".b.test", "b.test", nil},
+               {:name, ".sub.test", nil, nil},
+               {:name, ".star.test", nil, 80}
+             ]
+
+      env = %{"all_proxy" => "c.test:3", "no_proxy" => "a.test,.sub.test.,b.test."}
+
+      for host <- ["a.test.", "A.TEST.", "x.a.test.", "x.sub.test", "x.sub.test.", "b.test"] do
+        assert route(:system, :https, host, 443, env) == nil
+      end
+
+      for host <- ["sub.test.", "c.test.", "a.test.x."] do
+        assert proxy_host(route(:system, :https, host, 443, env)) == {"c.test", 3}
+      end
+    end
+
+    test "the entry \".\" is the root of DNS, and matches no host" do
+      assert Proxy.no_proxy(".,*.") == []
+
+      env = %{"all_proxy" => "c.test:3", "no_proxy" => "."}
+      assert proxy_host(route(:system, :https, "example.com.", 443, env)) == {"c.test", 3}
+    end
+
+    property "a dot at the end of the name of an entry or of the host has no effect" do
+      check all(
+              name <- domain(),
+              host <- one_of([constant(name), map(label(), &(&1 <> "." <> name)), domain()]),
+              entry_dot <- member_of(["", "."]),
+              host_dot <- member_of(["", "."])
+            ) do
+        env = %{"all_proxy" => "c.test:3", "no_proxy" => name <> entry_dot}
+        expected = route(:system, :https, host, 443, %{env | "no_proxy" => name})
+
+        assert route(:system, :https, host <> host_dot, 443, env) == expected
+      end
     end
 
     property "a name matches the host with the name, each subdomain, and no other host" do

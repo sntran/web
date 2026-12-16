@@ -177,31 +177,5 @@ defmodule Web.FetchPriorityTest do
         assert await(Response.text(response)) == "blob"
       end
     end
-
-    test "sends only the body to the peer of a `tcp:` URL" do
-      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false])
-      {:ok, port} = :inet.port(listener)
-      on_exit(fn -> :gen_tcp.close(listener) end)
-
-      for priority <- ["high", "low"] do
-        init = [method: "POST", body: "the body", priority: priority]
-        promise = fetch("tcp://localhost:#{port}", init)
-        {:ok, socket} = :gen_tcp.accept(listener, 1_000)
-        :ok = :gen_tcp.send(socket, "answer")
-        :ok = :gen_tcp.shutdown(socket, :write)
-        assert await(Response.text(await(promise))) == "answer"
-
-        # The fetch closed its socket at the end of the answer: the peer
-        # has each byte that the fetch sent.
-        assert read_to_end(socket, "") == "the body"
-      end
-    end
-
-    defp read_to_end(socket, acc) do
-      case :gen_tcp.recv(socket, 0, 1_000) do
-        {:ok, data} -> read_to_end(socket, acc <> data)
-        {:error, :closed} -> acc
-      end
-    end
   end
 end

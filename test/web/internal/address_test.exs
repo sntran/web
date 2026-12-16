@@ -65,11 +65,6 @@ defmodule Web.Internal.AddressTest do
       assert await(Web.Response.text(response)) == "ok"
     end
 
-    test "fetch of a tcp: URL", %{port: port} do
-      response = await(Web.fetch("tcp://127.0.0.1:#{port}"))
-      assert await(Web.Response.text(response)) =~ "ok"
-    end
-
     test "Web.connect/2", %{port: port} do
       socket = Web.connect("127.0.0.1:#{port}")
       assert %{remote_address: remote} = await(socket.opened)
@@ -100,16 +95,6 @@ defmodule Web.Internal.AddressTest do
       case {ipv6?, Web.Promise.wait(Web.fetch("http://[::1]:#{port}/"))} do
         {true, {:fulfilled, response}} ->
           assert await(Web.Response.text(response)) == "ok"
-
-        {false, {:rejected, %Web.TypeError{cause: reason}}} ->
-          refute reason == :nxdomain
-      end
-    end
-
-    test "fetch of a tcp: URL", %{port: port, ipv6?: ipv6?} do
-      case {ipv6?, Web.Promise.wait(Web.fetch("tcp://[::1]:#{port}"))} do
-        {true, {:fulfilled, response}} ->
-          assert await(Web.Response.text(response)) =~ "ok"
 
         {false, {:rejected, %Web.TypeError{cause: reason}}} ->
           refute reason == :nxdomain

@@ -95,8 +95,8 @@ defmodule Web.Socket do
     * `config :web, connect_timeout: ms` - the time to open the connection:
       the look-up of the name, the connects, and the TLS handshake of
       `secure_transport: "on"`;
-    * `config :web, proxy: ...` - the HTTP proxy of the connection, as for
-      a `tcp:` URL of `Web.fetch/2`. The socket asks the proxy for a tunnel
+    * `config :web, proxy: ...` - the HTTP proxy of the connection: the
+      proxy of the kind `:tcp`. The socket asks the proxy for a tunnel
       to the host and the port (the method `CONNECT`), and the bytes of
       the socket go through the tunnel. A failure before the tunnel is
       open has the cause `{:proxy, reason}`. Through a proxy, the

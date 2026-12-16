@@ -28,7 +28,13 @@ defmodule Web.Headers do
 
   A server runtime has no guard for the forbidden header names, as Node.js
   and Deno. Thus this library does not have the guards `"request"`,
-  `"request-no-cors"`, and `"response"`.
+  `"request-no-cors"`, and `"response"`. But `Web.fetch/2` refuses some
+  fields that change the framing or the connection of a request, as the
+  `fetch` of Node.js does: `Transfer-Encoding`, `Keep-Alive`, `Upgrade`,
+  `Expect`, a `Connection` that is not `close` or `keep-alive`, and a
+  `Content-Length` that is not the length of the body. The fetch then
+  rejects with `Web.TypeError`, and makes no connection. See "The header
+  fields" in `Web.fetch/2`.
 
   ## Elixir protocols
 

@@ -1,9 +1,9 @@
 defmodule Web.Socket.Transport do
   @moduledoc false
 
-  # The TCP and TLS client of the library. `Web.Socket` (`Web.connect/2`),
-  # the `tcp:` dispatcher, and the HTTP client of `Web.fetch/2` open and use
-  # their sockets with these functions. This module and `Web.Socket.TLS` are
+  # The TCP and TLS client of the library. `Web.Socket` (`Web.connect/2`)
+  # and the HTTP client of `Web.fetch/2` open and use their sockets with
+  # these functions. This module and `Web.Socket.TLS` are
   # the one place of the library that looks up a name, connects, does the
   # TLS handshake, and calls `:gen_tcp`, `:ssl`, and `:inet` for a client
   # socket.

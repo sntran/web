@@ -255,6 +255,18 @@ defmodule Web.FetchRulesTest do
       refute Map.has_key?(headers, "proxy-authorization")
       assert headers["x-other"] == "kept"
     end
+
+    # A `Host` of the caller is for the first origin, as in undici.
+    test "keeps a Host of the caller for the same origin only", %{port: port} do
+      headers = [{"host", "service.internal"}]
+
+      response = await(fetch(redirect(port, 302, "/echo"), headers: headers))
+      assert echo(response).headers["host"] == "service.internal"
+
+      location = url(port, "/echo", "127.0.0.1")
+      response = await(fetch(redirect(port, 302, location), headers: headers))
+      assert echo(response).headers["host"] == "127.0.0.1:#{port}"
+    end
   end
 
   describe "the location of a redirect" do
@@ -284,6 +296,18 @@ defmodule Web.FetchRulesTest do
     test "must have the scheme http or https", %{port: port} do
       promise = fetch(redirect(port, 302, "ftp://example.com/file"))
       assert %TypeError{cause: :redirect_unsupported_scheme} = catch_exit(await(promise))
+    end
+
+    test "must have no credentials", %{port: port} do
+      for userinfo <- ["user:secret@", "user@", ":secret@"] do
+        location = "http://#{userinfo}localhost:#{port}/echo"
+        promise = fetch(redirect(port, 302, location))
+
+        assert %TypeError{message: "fetch failed: the redirect URL includes credentials"} =
+                 error = catch_exit(await(promise))
+
+        assert error.cause == :redirect_credentials
+      end
     end
 
     test "must be a valid URL", %{port: port} do
@@ -442,6 +466,83 @@ defmodule Web.FetchRulesTest do
       request = Request.new(url(port, "/echo"), method: "POST", body: body, duplex: "half")
       assert %{body: "payload"} = echo(await(fetch(request)))
       assert_down(body.controller_pid)
+    end
+  end
+
+  describe "the option integrity" do
+    defp sri(algorithm, bytes),
+      do: "#{algorithm}-" <> (algorithm |> :crypto.hash(bytes) |> Base.encode64())
+
+    defp target_text(port), do: "/target\nlocalhost:#{port}"
+
+    test "gives the response when the body matches the metadata", %{port: port} do
+      for algorithm <- [:sha256, :sha384, :sha512] do
+        integrity = sri(algorithm, target_text(port))
+        response = await(fetch(url(port, "/target"), integrity: integrity))
+
+        assert response.status == 200
+        refute Response.body_used?(response)
+        assert await(Response.text(response)) == target_text(port)
+      end
+
+      response = await(fetch("data:,hello", integrity: sri(:sha256, "hello")))
+      assert await(Response.text(response)) == "hello"
+    end
+
+    test "rejects with a network error when the body does not match", %{port: port} do
+      for url <- [url(port, "/target"), "data:,other"] do
+        assert %TypeError{
+                 message: "fetch failed: the response body does not match the integrity metadata",
+                 cause: :integrity_mismatch
+               } = catch_exit(await(fetch(url, integrity: sri(:sha256, "expected"))))
+      end
+    end
+
+    test "uses the strongest algorithm of the metadata", %{port: port} do
+      text = target_text(port)
+
+      # A good digest of a weaker algorithm does not help.
+      integrity = sri(:sha256, text) <> " " <> sri(:sha512, "other")
+
+      assert %TypeError{cause: :integrity_mismatch} =
+               catch_exit(await(fetch(url(port, "/target"), integrity: integrity)))
+
+      integrity = sri(:sha512, "other") <> " " <> sri(:sha512, text) <> "?option"
+
+      assert await(Response.text(await(fetch(url(port, "/target"), integrity: integrity)))) ==
+               text
+    end
+
+    test "has no effect when the metadata has no known algorithm", %{port: port} do
+      for integrity <- ["md5-abc", "sha1-abc", "not metadata"] do
+        response = await(fetch(url(port, "/target"), integrity: integrity))
+        assert await(Response.text(response)) == target_text(port)
+      end
+    end
+
+    test "rejects a response with no body", %{port: port} do
+      promise = fetch(url(port, "/target"), method: "HEAD", integrity: sri(:sha256, ""))
+      assert %TypeError{cause: :integrity_mismatch} = catch_exit(await(promise))
+    end
+
+    test "reads the full body before the promise fulfils", %{port: port} do
+      # With no integrity metadata, the promise fulfils with the head, and
+      # the error of a short body comes with the read of the body.
+      response = await(fetch(url(port, "/truncated")))
+      assert catch_exit(await(Response.text(response)))
+
+      promise = fetch(url(port, "/truncated"), integrity: sri(:sha256, "partial"))
+      assert %TypeError{} = catch_exit(await(promise))
+    end
+
+    test "gives a large body, which the response keeps", %{port: port} do
+      body = :binary.copy("0123456789", 10_000)
+      init = [method: "POST", body: body]
+      expected = await(Response.text(await(fetch(url(port, "/echo"), init))))
+      assert byte_size(expected) > 65_536
+
+      response = await(fetch(url(port, "/echo"), [integrity: sri(:sha384, expected)] ++ init))
+      assert await(Response.text(response)) == expected
     end
   end
 end

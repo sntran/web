@@ -2,15 +2,15 @@ defmodule Web.Socket.Proxy do
   @moduledoc false
 
   # The HTTP proxy of the connections of the library: `Web.fetch/2` of an
-  # `http:`, `https:`, or `tcp:` URL, the shared HTTP/2 connection, and
+  # `http:` or `https:` URL, the shared HTTP/2 connection, and
   # `Web.connect/2`. A proxy is a setting of the user agent: no Standard
   # gives an option for it, and the Fetch Standard forbids the method
   # `CONNECT` in a request. Thus the proxy is the setting
   # `config :web, proxy: ...`, and the library has no public function or
   # option for it.
   #
-  # `Web.Dispatcher.HTTP.Conn`, `Web.Socket`, and the `tcp:` dispatcher
-  # call `route/3` and then `connect/4` in the place of
+  # `Web.Dispatcher.HTTP.Conn` and `Web.Socket` call `route/3` and then
+  # `connect/4` in the place of
   # `Web.Socket.Transport.connect/3`. The process that connects does the
   # exchange with the proxy, as it does the TLS handshake: the proxy adds no
   # process.
@@ -23,9 +23,9 @@ defmodule Web.Socket.Proxy do
   #     to `::1` never uses a proxy, as in Chrome and Go: see `loopback?/1`.
   #   * `nil`: no proxy.
   #   * a URL: the proxy of each connection.
-  #   * a keyword list: `:http`, `:https`, and `:tcp` give the proxy of
-  #     each kind of connection, and `:no_proxy` gives the hosts that do
-  #     not use a proxy.
+  #   * a keyword list: `:http`, `:https`, and `:tcp` (`Web.connect/2`)
+  #     give the proxy of each kind of connection, and `:no_proxy` gives
+  #     the hosts that do not use a proxy.
   #
   # A proxy URL with no scheme has the scheme `http:`, and a URL with no
   # port has the port 80. The library has only the HTTP proxy: a URL with
@@ -40,7 +40,7 @@ defmodule Web.Socket.Proxy do
   #
   #   * A tunnel: the client sends `CONNECT host:port` to the proxy (RFC
   #     9110, section 9.3.6), and a 2xx answer opens the tunnel. Then the
-  #     TLS handshake with the host runs in the tunnel. `https:`, `tcp:`,
+  #     TLS handshake with the host runs in the tunnel. `https:`,
   #     `Web.connect/2`, and `http:` with HTTP/2 use a tunnel.
   #   * A forward connection: `http:` with HTTP/1.1 connects to the proxy,
   #     and each request has the absolute form, with the credentials of the
@@ -82,7 +82,7 @@ defmodule Web.Socket.Proxy do
           authorization: (-> String.t()) | nil
         }
 
-  @typedoc "A kind of connection: the scheme of its URL, or `:tcp`."
+  @typedoc "A kind of connection: the scheme of its URL, or `:tcp` for `Web.connect/2`."
   @type kind :: :http | :https | :tcp
 
   @typedoc "An entry of a `no_proxy` list: see `no_proxy/1`."
@@ -177,14 +177,28 @@ defmodule Web.Socket.Proxy do
   defp get(:os, name), do: System.get_env(name)
   defp get(env, name), do: Map.get(env, name)
 
-  # The host in lower case, with no brackets.
+  # The host in lower case, with no brackets, and with no dot at its end.
+  # A name with a dot at its end is the same host as the name with no dot
+  # (a fully qualified name of DNS), thus the rules of the proxy apply to it
+  # as to the name with no dot, as in curl.
   defp name(host) when is_tuple(host), do: host |> :inet.ntoa() |> List.to_string()
-  defp name(host), do: host |> Address.hostname() |> Ascii.downcase()
+  defp name(host), do: host |> Address.hostname() |> Ascii.downcase() |> without_root()
+
+  # One dot at the end of a name goes away.
+  defp without_root(name) do
+    size = byte_size(name) - 1
+
+    case name do
+      <<rest::binary-size(^size), ?.>> -> rest
+      name -> name
+    end
+  end
 
   @doc """
-  Tells if a host (in lower case, with no brackets) is a host of the
-  machine: `localhost`, a name that ends in `.localhost`, 127.0.0.0/8, or
-  `::1`. With the setting `:system`, such a host never uses a proxy.
+  Tells if a host (in lower case, with no brackets, and with no dot at its
+  end) is a host of the machine: `localhost`, a name that ends in
+  `.localhost`, 127.0.0.0/8, or `::1`. With the setting `:system`, such a
+  host never uses a proxy.
   """
   @spec loopback?(String.t()) :: boolean()
   def loopback?("localhost"), do: true
@@ -229,7 +243,7 @@ defmodule Web.Socket.Proxy do
     * `*`: each host;
     * a name: the host with the name, and each subdomain of it. A name
       that starts with a dot (or with `*.`) is for the subdomains only, as
-      in Go;
+      in Go. One dot at the end of the name goes away, as in curl;
     * an IP address, or a CIDR block such as `10.0.0.0/8` or `fd00::/8`.
       An IPv6 address can have brackets;
     * and an optional `:port`: the entry is then only for that port.
@@ -303,12 +317,22 @@ defmodule Web.Socket.Proxy do
   end
 
   defp name_entry("*." <> name, port), do: name_entry("." <> name, port)
-  defp name_entry("." <> _rest = suffix, port), do: {:name, suffix, nil, port}
-  defp name_entry(name, port), do: {:name, "." <> name, name, port}
+  # The entry `.` alone is the root of DNS: it matches no host.
+  defp name_entry("." <> _rest = suffix, port) do
+    case without_root(suffix) do
+      "" -> nil
+      suffix -> {:name, suffix, nil, port}
+    end
+  end
+
+  defp name_entry(name, port) do
+    name = without_root(name)
+    {:name, "." <> name, name, port}
+  end
 
   @doc """
   Tells if an entry of a `no_proxy` list matches the host (in lower case,
-  with no brackets) and the port.
+  with no brackets, and with no dot at its end) and the port.
   """
   @spec no_proxy_match?([entry()], String.t(), :inet.port_number()) :: boolean()
   def no_proxy_match?(entries, name, port) do

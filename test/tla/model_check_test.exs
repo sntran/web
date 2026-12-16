@@ -1046,6 +1046,31 @@ defmodule Web.TLA.ModelCheckTest do
     end
   end
 
+  describe "RequestFraming" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("RequestFraming"))
+    end
+
+    test "a client that does not count the bytes of a body from a stream is found" do
+      assert_violates(SpecModel.check("RequestFraming", bug("no_count")), "NoExtraBytes")
+    end
+
+    test "a client that does not check the count at the end of the stream is found" do
+      assert_violates(
+        SpecModel.check("RequestFraming", bug("end_unchecked")),
+        "EachRequestEnds"
+      )
+    end
+
+    test "a connection with Connection: close that goes back to the pool is found" do
+      assert_violates(SpecModel.check("RequestFraming", bug("close_reused")), "CloseNotReused")
+    end
+
+    test "a request that fails and gives its connection back to the pool is found" do
+      assert_violates(SpecModel.check("RequestFraming", bug("fail_reused")), "FailClosed")
+    end
+  end
+
   describe "SocketFlow" do
     test "the design has all its properties" do
       assert_holds(SpecModel.check("SocketFlow"))

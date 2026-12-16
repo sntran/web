@@ -28,7 +28,10 @@ defmodule Web.Dispatcher.HTTP do
   alias Web.Internal.ResourceTiming
 
   @max_redirects 20
-  @credential_headers ["authorization", "cookie", "proxy-authorization"]
+  # The header fields that a redirect to a different origin removes: the
+  # credentials of the first origin, and its `Host`. See
+  # `redirect_headers/2`.
+  @origin_headers ["authorization", "cookie", "host", "proxy-authorization"]
   @request_body_headers [
     "content-encoding",
     "content-language",
@@ -317,12 +320,21 @@ defmodule Web.Dispatcher.HTTP do
   # The location is relative to the URL of the request. A location with no
   # fragment gets the fragment of the request. An empty fragment is a
   # fragment: the location "/a#" keeps its "#".
+  #
+  # A location with credentials (a user name or a password) is a network
+  # error. The Fetch Standard gives this error for a request with the mode
+  # "cors" to a different origin. The library has no such mode, and a
+  # `Web.Request` cannot have a URL with credentials. Thus the error applies
+  # to each redirect, as for a request of `Web.fetch/2`.
   defp redirect_url(request_url, location) do
     next_url = Web.URL.new(location, Web.URL.href(request_url))
 
     cond do
       Web.URL.protocol(next_url) not in ["http:", "https:"] ->
         {:error, :redirect_unsupported_scheme}
+
+      next_url.username != "" or next_url.password != "" ->
+        {:error, :redirect_credentials}
 
       next_url.fragment == nil ->
         {:ok, Web.URL.hash(next_url, fragment_text(request_url))}
@@ -363,12 +375,13 @@ defmodule Web.Dispatcher.HTTP do
   defp method_becomes_get?(_status, _method), do: false
 
   # A redirect to a different origin must not get the credentials of the
-  # first origin.
+  # first origin. A `Host` of the caller is for the first origin also: the
+  # request to the new origin gets the host of its URL, as in undici.
   defp redirect_headers(request, next_url) do
     if Web.URL.origin(request.url) == Web.URL.origin(next_url) do
       request.headers
     else
-      Enum.reduce(@credential_headers, request.headers, &Web.Headers.delete(&2, &1))
+      Enum.reduce(@origin_headers, request.headers, &Web.Headers.delete(&2, &1))
     end
   end
 

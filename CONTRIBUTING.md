@@ -38,9 +38,9 @@ does not specify.
   - a constant is a function with no argument and the snake_case name of
     the constant, for example `Web.Event.at_target/0` for
     `Event.AT_TARGET`.
-- The library has two extensions that no Standard has: the scheme `tcp:`
-  and the rclone form `remote:path` of `Web.fetch/2`. Add no other
-  extension unless the owner decides it.
+- The library has no extension that no Standard has. Add none unless the
+  owner decides it. For example, `Web.fetch/2` has no scheme that the Fetch
+  Standard does not have: a TCP connection is `Web.connect/2`.
 - Two kinds of Elixir glue stay public: `start_link/1` and `child_spec/1`,
   so that a supervisor can own a process, and the implementations of the
   Elixir protocols, for example `Enumerable`, `Inspect`, and

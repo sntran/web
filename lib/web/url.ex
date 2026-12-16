@@ -4,20 +4,6 @@ defmodule Web.URL do
 
   A URL is a struct: a value with no process. A setter returns a new URL.
 
-  ## rclone URLs
-
-  A text that starts with an rclone remote name, a `":"`, and no `"//"` is
-  an rclone URL, for example `"my_remote:path/to/file"`. The name has
-  letters, digits, `"."`, `"+"`, `"-"`, and one `"_"` or more. The URL
-  Standard does not permit `"_"` in a scheme, thus this form is not a URL
-  of the Standard: it is an addition of the library. The protocol of an
-  rclone URL is the name and `":"`, its origin is `"null"`, and it has no
-  host. `Web.fetch/2` sends it to the TCP dispatcher.
-
-      iex> url = Web.URL.new("my_remote:path/to/file")
-      iex> {Web.URL.protocol(url), Web.URL.pathname(url), Web.URL.origin(url)}
-      {"my_remote:", "path/to/file", "null"}
-
   ## The attributes
 
   Each attribute of the `URL` class has a getter `name/1`, for example
@@ -41,7 +27,6 @@ defmodule Web.URL do
       ~s(#Web.URL<"https://user:[REDACTED]@example.com/">)
   """
 
-  defguardp alpha?(char) when char in ?A..?Z or char in ?a..?z
   defguardp digit?(char) when char in ?0..?9
 
   alias Web.Internal.Ascii
@@ -59,8 +44,7 @@ defmodule Web.URL do
             search_params: Web.URLSearchParams.new(),
             authority_present?: false,
             search_present?: false,
-            hash_present?: false,
-            kind: :standard
+            hash_present?: false
 
   @typedoc "A URL. The fields are private: use the functions."
   @type t :: %__MODULE__{
@@ -76,8 +60,7 @@ defmodule Web.URL do
           search_params: Web.URLSearchParams.t(),
           authority_present?: boolean(),
           search_present?: boolean(),
-          hash_present?: boolean(),
-          kind: :standard | :rclone
+          hash_present?: boolean()
         }
 
   @doc """
@@ -108,18 +91,12 @@ defmodule Web.URL do
 
   def new(url, base) when is_binary(url) do
     # The parser checks that the text is valid UTF-8, and removes the C0
-    # characters again. This trim is for the short parse and for the check
-    # of an rclone URL.
+    # characters again. This trim is for the short parse.
     trimmed = Encoding.trim_c0(url)
 
     case base == nil and FastPath.parse(trimmed) do
-      {:ok, fields} ->
-        Map.merge(%__MODULE__{}, fields)
-
-      _other ->
-        if rclone_url?(trimmed),
-          do: trimmed |> Encoding.valid_utf8!() |> parse_rclone(),
-          else: parse_standard(trimmed, base)
+      {:ok, fields} -> Map.merge(%__MODULE__{}, fields)
+      _other -> parse_standard(trimmed, base)
     end
   end
 
@@ -191,24 +168,18 @@ defmodule Web.URL do
     search = serialize_search(url)
     hash = serialize_fragment(url)
 
-    case url.kind do
-      :rclone ->
-        url.protocol <> url.pathname <> search <> hash
+    path = standard_path_for_href(url) || ""
+    authority_prefix = credentials_prefix(url)
 
-      :standard ->
-        path = standard_path_for_href(url) || ""
-        authority_prefix = credentials_prefix(url)
+    cond do
+      has_authority?(url) ->
+        url.protocol <> "//" <> authority_prefix <> host(url) <> path <> search <> hash
 
-        cond do
-          has_authority?(url) ->
-            url.protocol <> "//" <> authority_prefix <> host(url) <> path <> search <> hash
+      url.protocol != "" ->
+        url.protocol <> path <> search <> hash
 
-          url.protocol != "" ->
-            url.protocol <> path <> search <> hash
-
-          true ->
-            path <> search <> hash
-        end
+      true ->
+        path <> search <> hash
     end
   end
 
@@ -399,7 +370,6 @@ defmodule Web.URL do
       %{
         url
         | username: encoded,
-          kind: :standard,
           authority_present?: authority_present_after_update?(url, encoded)
       }
     else
@@ -426,7 +396,6 @@ defmodule Web.URL do
       %{
         url
         | password: encoded,
-          kind: :standard,
           authority_present?: authority_present_after_update?(url, encoded)
       }
     else
@@ -466,7 +435,7 @@ defmodule Web.URL do
   @spec port(t(), String.t() | integer() | nil) :: t()
   def port(%__MODULE__{} = url, value) do
     if url.protocol == "file:" or url.hostname == "" do
-      %{url | kind: :standard, port: ""}
+      %{url | port: ""}
     else
       port =
         case usv_string(value) do
@@ -474,7 +443,7 @@ defmodule Web.URL do
           text -> normalize_port_setter_value(url.port, text)
         end
 
-      %{url | kind: :standard, port: normalize_default_port_for_setter(url.protocol, port)}
+      %{url | port: normalize_default_port_for_setter(url.protocol, port)}
     end
   end
 
@@ -611,8 +580,6 @@ defmodule Web.URL do
       "https://example.com:4000"
   """
   @spec origin(t()) :: String.t()
-  def origin(%__MODULE__{kind: :rclone}), do: "null"
-
   def origin(%__MODULE__{protocol: "blob:", pathname: pathname}) do
     embedded = new(pathname)
 
@@ -654,25 +621,6 @@ defmodule Web.URL do
   @spec search_params(t()) :: Web.URLSearchParams.t()
   def search_params(%__MODULE__{} = url), do: url.search_params
 
-  @doc false
-  # `true` for an rclone URL, such as `remote:path`. The dispatcher of
-  # `Web.fetch/2` uses it.
-  @spec rclone?(t()) :: boolean()
-  def rclone?(%__MODULE__{} = url), do: url.kind == :rclone
-
-  # An rclone URL starts with a remote name: letters, digits, ".", "+", "-",
-  # and "_", with one "_" or more. Then ":" comes, and not "//".
-  defp rclone_url?(value), do: rclone_remote?(value, false)
-
-  defp rclone_remote?(<<char, rest::binary>>, underscore?)
-       when alpha?(char) or digit?(char) or char in [?., ?+, ?-],
-       do: rclone_remote?(rest, underscore?)
-
-  defp rclone_remote?(<<?_, rest::binary>>, _underscore?), do: rclone_remote?(rest, true)
-  defp rclone_remote?(<<?:, ?/, ?/, _rest::binary>>, _underscore?), do: false
-  defp rclone_remote?(<<?:, _rest::binary>>, underscore?), do: underscore?
-  defp rclone_remote?(_value, _underscore?), do: false
-
   # The conversion of Web IDL to a `USVString` for a setter: `nil` is the
   # JavaScript `null`, which becomes the text "null".
   defp usv_string(nil), do: "null"
@@ -693,40 +641,6 @@ defmodule Web.URL do
     value
     |> Parser.parse!(base)
     |> then(&struct(__MODULE__, &1))
-  end
-
-  defp parse_rclone(value) do
-    [scheme, rest] = String.split(value, ":", parts: 2)
-    {path_and_search, hash} = split_once(rest, "#")
-    {path, search} = split_once(path_and_search, "?")
-    search_value = search_value(path_and_search, search)
-    fragment_value = fragment_value(rest, hash)
-    protocol = normalize_protocol(scheme)
-    normalized_search = normalize_search_value(search_value, protocol)
-
-    %__MODULE__{
-      kind: :rclone,
-      protocol: protocol,
-      username: "",
-      password: "",
-      hostname: "",
-      port: "",
-      pathname: path,
-      search: normalized_search,
-      fragment: normalize_fragment_value(fragment_value),
-      search_params: Web.URLSearchParams.__parse__(normalized_search || ""),
-      hash: hash_value(normalize_fragment_value(fragment_value)),
-      authority_present?: false,
-      search_present?: String.contains?(path_and_search, "?"),
-      hash_present?: String.contains?(rest, "#")
-    }
-  end
-
-  defp split_once(value, separator) do
-    case String.split(value, separator, parts: 2) do
-      [left, right] -> {left, right}
-      [left] -> {left, ""}
-    end
   end
 
   defp standard_path_for_href(%{pathname: pathname, protocol: protocol}) when pathname == "" do
@@ -785,20 +699,6 @@ defmodule Web.URL do
     %{url | fragment: fragment, hash: hash_value(fragment), hash_present?: true}
   end
 
-  defp search_value(input, search) do
-    if String.contains?(input, "?"), do: search, else: nil
-  end
-
-  defp fragment_value(input, fragment) do
-    if String.contains?(input, "#"), do: fragment, else: nil
-  end
-
-  defp normalize_search_value(nil, _protocol), do: nil
-
-  defp normalize_search_value(search, protocol) do
-    Encoding.encode_query_component(search, Parser.special_scheme?(protocol))
-  end
-
   # The query of the URL, after the changes of its URLSearchParams. A change
   # runs the "update steps" of the URL Standard: the query is the
   # serialization of the list, and an empty serialization is no query.
@@ -813,18 +713,8 @@ defmodule Web.URL do
     end
   end
 
-  defp normalize_fragment_value(nil), do: nil
-  defp normalize_fragment_value(fragment), do: Encoding.encode_fragment_component(fragment)
-
-  defp hash_value(nil), do: ""
   defp hash_value(""), do: ""
   defp hash_value(fragment), do: "#" <> fragment
-
-  defp normalize_protocol(value) do
-    protocol = to_string(value || "")
-
-    protocol <> String.duplicate(":", min(byte_size(protocol), 1))
-  end
 
   defp normalize_path(%{protocol: "file:", hostname: hostname}, path) do
     path
@@ -1006,8 +896,7 @@ defmodule Web.URL do
 
       normalized = %{
         url
-        | kind: :standard,
-          hostname: normalized_host,
+        | hostname: normalized_host,
           port: normalize_default_port_for_setter(url.protocol, normalized_port),
           authority_present?: authority_present_after_update?(url, normalized_host)
       }
@@ -1024,8 +913,7 @@ defmodule Web.URL do
 
       normalized = %{
         url
-        | kind: :standard,
-          hostname: normalized_host,
+        | hostname: normalized_host,
           authority_present?: authority_present_after_update?(url, normalized_host)
       }
 
@@ -1039,8 +927,7 @@ defmodule Web.URL do
     if hostname == "" or IP.valid_opaque_host?(hostname) do
       normalized = %{
         url
-        | kind: :standard,
-          hostname: IP.normalize_opaque_host(hostname),
+        | hostname: IP.normalize_opaque_host(hostname),
           port: if(hostname == "", do: "", else: normalized_port),
           authority_present?: true
       }
@@ -1055,8 +942,7 @@ defmodule Web.URL do
     if candidate == "" or IP.valid_opaque_host?(candidate) do
       normalized = %{
         url
-        | kind: :standard,
-          hostname: IP.normalize_opaque_host(candidate),
+        | hostname: IP.normalize_opaque_host(candidate),
           port: if(candidate == "", do: "", else: url.port),
           authority_present?: true
       }

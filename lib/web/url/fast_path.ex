@@ -41,7 +41,6 @@ defmodule Web.URL.FastPath do
          {:ok, fragment} <- fragment(rest) do
       {:ok,
        %{
-         kind: :standard,
          protocol: scheme <> ":",
          username: "",
          password: "",

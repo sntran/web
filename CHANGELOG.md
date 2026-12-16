@@ -2417,6 +2417,9 @@ All notable changes to this project are documented in this file.
   `Web.TypeError`, and the parser does not wait for its end. The setting
   `config :web, form_data_max_header_size: bytes` changes the limit, and
   `:infinity` removes it.
+- A part header of a multipart body that is not UTF-8 rejects
+  `form_data/1` with `Web.TypeError`. Before, the parser process failed:
+  the call got an exit, and the log got a crash report.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

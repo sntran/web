@@ -1471,6 +1471,7 @@ of a file when it goes past it.
 A body that is not valid rejects `form_data/1` with `Web.TypeError`. These
 limits also reject it: a boundary of more than 70 bytes (RFC 2046), and a
 header section of a part that is too large.
+A part header that is not UTF-8 also rejects it.
 
 | Setting | Default | Effect |
 | --- | --- | --- |

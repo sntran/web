@@ -1666,6 +1666,50 @@ defmodule Web.FormDataTest do
         refute ReadableStream.locked?(stream)
       end
     end
+
+    test "a part header that is not UTF-8 raises TypeError, with no crash report" do
+      boundary = "header-utf8-boundary"
+      bad_name = <<"n", 0xFF>>
+      bad_file = <<"f", 0xC3, ".txt">>
+
+      log =
+        capture_log(fn ->
+          # The first part: the parse finds its headers before it returns.
+          payload = multipart_payload(boundary, [%{name: bad_name, value: "v"}])
+
+          assert_raise Web.TypeError, ~r/a part header is not UTF-8/, fn ->
+            Web.FormData.parse(payload, boundary)
+          end
+
+          # A part after a file part: the parse stops at the file part. Then
+          # a get, and the iteration, raise.
+          for bad_part <- [
+                %{name: bad_name, value: "w"},
+                %{name: "f", filename: bad_file, value: "x"}
+              ] do
+            payload =
+              multipart_payload(boundary, [
+                %{name: "a", filename: "a.txt", value: "v"},
+                bad_part
+              ])
+
+            form = Web.FormData.parse(payload, boundary)
+
+            assert_raise Web.TypeError, ~r/a part header is not UTF-8/, fn ->
+              Web.FormData.get(form, "missing")
+            end
+
+            form = Web.FormData.parse(payload, boundary)
+
+            assert_raise Web.TypeError, ~r/a part header is not UTF-8/, fn ->
+              Enum.to_list(form)
+            end
+          end
+        end)
+
+      refute log =~ "terminating"
+      refute log =~ "[error]"
+    end
   end
 
   test "multipart parser implementation is no longer public" do

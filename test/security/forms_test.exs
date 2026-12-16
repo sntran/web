@@ -10,6 +10,8 @@ defmodule Web.Security.FormsTest do
   use ExUnit.Case, async: false
   use Web
 
+  import ExUnit.CaptureLog
+
   @mib 1_048_576
 
   # ---------------------------------------------------------------------------
@@ -268,6 +270,24 @@ defmodule Web.Security.FormsTest do
 
       assert match?({:rejected, %Web.TypeError{}}, outcome),
              "The parser takes a boundary of #{byte_size(boundary)} bytes: #{inspect(outcome)}"
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # FB-10: a part header that is not UTF-8 stops the parser
+  # ---------------------------------------------------------------------------
+
+  describe "FB-10: the bytes of a part header" do
+    test "a name that is not UTF-8 rejects form_data/1 with TypeError" do
+      body = multipart([field(<<"n", 0xFF>>, "v")])
+
+      {outcome, log} =
+        with_log(fn -> Web.Promise.wait(Response.form_data(form(body))) end)
+
+      assert match?({:rejected, %Web.TypeError{}}, outcome),
+             "The outcome is #{inspect(outcome, limit: 5, printable_limit: 80)}"
+
+      refute log =~ "terminating"
     end
   end
 end

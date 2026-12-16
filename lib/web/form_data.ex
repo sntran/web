@@ -80,7 +80,8 @@ defmodule Web.FormData do
           config :web, form_data_max_header_size: 65_536
 
       The value is a positive number of bytes, or `:infinity`. A
-      different value raises `ArgumentError`.
+      different value raises `ArgumentError`;
+    * each header of a part is UTF-8.
 
   The process of a live form, and the streams of its files, stop when the
   process that called `form_data/1` stops. A body of the type
@@ -1266,7 +1267,19 @@ defmodule Web.FormData do
       end
     end
 
+    # A header section with bytes that are not UTF-8 is not valid: the name
+    # of an entry, and the name of a file, must be text. The parse fails
+    # with a `TypeError`, as each failure of `formData()` in the Fetch
+    # Standard.
     defp parse_part_headers(headers_binary) do
+      if String.valid?(headers_binary) do
+        parse_valid_part_headers(headers_binary)
+      else
+        {:error, TypeError.exception("Malformed multipart body: a part header is not UTF-8")}
+      end
+    end
+
+    defp parse_valid_part_headers(headers_binary) do
       headers =
         headers_binary
         |> String.split("\r\n", trim: true)

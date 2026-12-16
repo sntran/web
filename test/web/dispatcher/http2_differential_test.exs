@@ -107,8 +107,6 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
       pings: 0,
       # The requests whose body is open.
       streaming: [],
-      # The server sent a GOAWAY frame.
-      goaway?: false,
       # The encoder of the header blocks of the server.
       encoder: HPACK.encoder(),
       # The socket of the server, and the bytes that it read.
@@ -213,8 +211,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
     {frames, encoder} =
       Enum.flat_map_reduce(templates, state.encoder, &frames(&1, &2, state.module))
 
-    goaway? = state.goaway? or Enum.any?(frames, &match?({:goaway, _last, _code, _debug}, &1))
-    state = %{state | encoder: encoder, goaway?: goaway?}
+    state = %{state | encoder: encoder}
     bytes = frames |> Enum.map(&Frame.encode/1) |> IO.iodata_to_binary()
     {first, second} = :erlang.split_binary(bytes, rem(split, byte_size(bytes)))
     deliver([first, second], state)
@@ -497,23 +494,14 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
   # - the sizes of the DATA frames of a body, and a DATA frame with no
   #   data and no END_STREAM flag
   # - the last stream and the text of a GOAWAY frame
-  # - the RST_STREAM frames after a GOAWAY frame of the server: Mint
-  #   sends none
   defp normal_frames(frames, state) do
     frames
     |> Enum.reject(&match?({:window_update, _id, _increment}, &1))
     |> join_blocks()
     |> Enum.map(&normal(&1, state.module))
     |> join_data()
-    |> Enum.reject(&dropped?(&1, state))
+    |> Enum.reject(&match?({:data, _number, "", false}, &1))
   end
-
-  defp dropped?({:data, _number, "", false}, _state), do: true
-  defp dropped?({:rst_stream, _number, _code}, state), do: resets?(state)
-  defp dropped?(_frame, _state), do: false
-
-  # A test of a known difference sets `:all_frames` to see these frames.
-  defp resets?(state), do: state.goaway? and not Process.get(:all_frames, false)
 
   defp join_blocks([
          {:headers, id, fragment, end_stream?, false, nil, nil},
@@ -591,9 +579,9 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
         {:body, _pick, _chunk}, %{goaway?: true} = state ->
           {[], state}
 
-        # A known difference: Mint sends no DATA frame with no data when
-        # the window of the stream is negative.
-        {:body, _pick, chunk}, %{negative?: true} = state when chunk in [:eof, ""] ->
+        # A known difference: Mint gives an error for a part of a body
+        # with no data when the window of the stream is negative.
+        {:body, _pick, ""}, %{negative?: true} = state ->
           {[], state}
 
         {:body, pick, chunk}, state ->
@@ -647,11 +635,9 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
   defp one_of_two(template, _stream_updates?), do: template
 
   # A known difference: Mint accepts the acknowledgment of a SETTINGS
-  # frame, and a frame of an unknown type, as the first frame of the
-  # server.
-  defp first_frame([first | templates], false)
-       when first == :settings_ack or elem(first, 0) == :unknown,
-       do: [{:ping, false, "aaaaaaaa"} | templates]
+  # frame as the first frame of the server.
+  defp first_frame([:settings_ack | templates], false),
+    do: [{:ping, false, "aaaaaaaa"} | templates]
 
   defp first_frame(templates, _started?), do: templates
 
@@ -1419,6 +1405,44 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
              ]
     end
 
+    test "send a RST_STREAM frame also after a GOAWAY frame (sections 5.4.2 and 6.8)",
+         context do
+      script = [
+        @start,
+        {:request, "POST", "/", [], :stream},
+        {:request, "GET", "/", [], nil},
+        {:frames, [{:goaway, 2, :no_error, ""}], 0},
+        {:cancel, 1},
+        {:frames, [{:data, 2, "abc", false, nil}], 0}
+      ]
+
+      assert [_start, _first, _second, _goaway, cancel, error] = compare(script, context)
+      assert {:ok, _view, [{:rst_stream, 1, :cancel}]} = cancel
+      assert {{:ok, [{:error, 2, _reason}]}, _view, [{:rst_stream, 2, :protocol_error}]} = error
+    end
+
+    test "refuse a first frame of the server that is not a SETTINGS frame (section 3.4)",
+         context do
+      for frame <- [{:unknown, 0}, {:ping, false, "aaaaaaaa"}] do
+        assert [result] = compare([{:frames, [frame], 0}], context)
+
+        assert {{:error, {:http2, :protocol_error}, []}, %{read: false},
+                [{:goaway, :protocol_error}]} = result
+      end
+    end
+
+    test "end a request body also with a negative window (section 6.9.1)", context do
+      script = [
+        @start,
+        {:request, "POST", "/", [], :stream},
+        {:body, 1, "abc"},
+        {:frames, [{:settings, [initial_window_size: 0]}], 0},
+        {:body, 1, :eof}
+      ]
+
+      assert {:ok, _view, [{:data, 1, "", true}]} = script |> compare(context) |> List.last()
+    end
+
     test "give the close of the socket as an error only with an open request", context do
       assert [_start, {{:ok, []}, %{read: false}, []}] = compare([@start, :closed], context)
 
@@ -1432,6 +1456,31 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
   # Each test shows the result of the library, the result of Mint, and
   # the section of RFC 9113 for the result of the library.
   describe "a known difference from Mint:" do
+    test "the acknowledgment of a SETTINGS frame is not a first frame of the server (section 3.4)",
+         context do
+      {library, reference} = last_of([{:frames, [:settings_ack], 0}], context)
+
+      assert {{:error, {:http2, :protocol_error}, []}, %{read: false},
+              [{:goaway, :protocol_error}]} = library
+
+      assert {{:ok, []}, %{read: true}, []} = reference
+    end
+
+    test "a part of a request body with no data is not an error with a negative window (section 6.9.1)",
+         context do
+      script = [
+        @start,
+        {:request, "POST", "/", [], :stream},
+        {:body, 1, "abc"},
+        {:frames, [{:settings, [initial_window_size: 0]}], 0},
+        {:body, 1, ""}
+      ]
+
+      {library, reference} = last_of(script, context)
+      assert {:ok, _view, []} = library
+      assert {{:error, {:http2, {:exceeds_window_size, :request, 0}}}, _view, []} = reference
+    end
+
     test "a PRIORITY frame of a wrong size is an error of the stream (section 6.3)", context do
       script = [@start, {:request, "GET", "/", [], nil}, {:bytes, <<4::24, 2, 0, 1::32, 0::32>>}]
       {library, reference} = last_of(script, context)
@@ -1495,43 +1544,6 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
       assert {{:error, {:http2, :closed_for_writing}}, _view, []} = reference
     end
 
-    test "a stream gets a RST_STREAM frame also after a GOAWAY frame (sections 5.4.2 and 6.8)",
-         context do
-      Process.put(:all_frames, true)
-
-      script = [
-        @start,
-        {:request, "POST", "/", [], :stream},
-        {:request, "GET", "/", [], nil},
-        {:frames, [{:goaway, 2, :no_error, ""}], 0},
-        {:cancel, 1},
-        {:frames, [{:data, 2, "abc", false, nil}], 0}
-      ]
-
-      [_start, _first, _second, _goaway, library_cancel, library_error] =
-        run(HTTP2, script, context)
-
-      [_start, _first, _second, _goaway, cancel, error] = run(Mint.HTTP2, script, context)
-      assert {:ok, _view, [{:rst_stream, 1, :cancel}]} = library_cancel
-      assert {:ok, _view, []} = cancel
-
-      assert {{:ok, [{:error, 2, _reason}]}, _view, [{:rst_stream, 2, :protocol_error}]} =
-               library_error
-
-      assert {{:ok, [{:error, 2, _reason}]}, _view, []} = error
-    end
-
-    test "the first frame of the server must be a SETTINGS frame (section 3.4)", context do
-      for frame <- [:settings_ack, {:unknown, 0}] do
-        {library, reference} = last_of([{:frames, [frame], 0}], context)
-
-        assert {{:error, {:http2, :protocol_error}, []}, %{read: false},
-                [{:goaway, :protocol_error}]} = library
-
-        assert {{:ok, []}, %{read: true}, []} = reference
-      end
-    end
-
     test "a change of the initial window size changes each stream (section 6.9.2)", context do
       # The body of the request ended. The window of its stream is 0
       # after the SETTINGS frame in the library, and 65,535 in Mint: the
@@ -1567,20 +1579,6 @@ defmodule Web.Dispatcher.HTTP.HTTP2DifferentialTest do
 
       assert {{:ok, [_status, _headers, {:data, 1, "abc"}, ^error]}, %{requests: 0}, []} =
                reference
-    end
-
-    test "the end of a request body goes also with a negative window (section 6.9.1)", context do
-      script = [
-        @start,
-        {:request, "POST", "/", [], :stream},
-        {:body, 1, "abc"},
-        {:frames, [{:settings, [initial_window_size: 0]}], 0},
-        {:body, 1, :eof}
-      ]
-
-      {library, reference} = last_of(script, context)
-      assert {:ok, _view, [{:data, 1, "", true}]} = library
-      assert {{:error, {:http2, {:exceeds_window_size, :request, 0}}}, _view, []} = reference
     end
 
     test "a request has no connection-specific field, and `host` is its authority (sections 8.2.2 and 8.3.1)",

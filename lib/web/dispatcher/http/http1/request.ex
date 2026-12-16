@@ -21,6 +21,8 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Request do
   alias Web.Dispatcher.HTTP.HTTP1
   alias Web.Internal.Ascii
 
+  require Ascii
+
   @typedoc "The framing of a request body from a stream."
   @type framing :: :identity | :chunked
 
@@ -99,6 +101,9 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Request do
   # stream has the chunked framing, unless the header list gives the
   # framing: a `Content-Length`, or a `Transfer-Encoding` with `chunked` or
   # `identity`. Another transfer coding gets `chunked` as its last coding.
+  # A body of known length whose last transfer coding is `chunked` has its
+  # framing from the caller: a message with `Transfer-Encoding` has no
+  # `Content-Length` (RFC 9112, section 6.2).
   defp framing(headers, nil), do: {:ok, headers, :identity}
 
   defp framing(headers, :stream) do
@@ -106,9 +111,8 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Request do
       List.keymember?(headers, "content-length", 0) ->
         {:ok, headers, :identity}
 
-      found = List.keyfind(headers, "transfer-encoding", 0) ->
-        {_name, value} = found
-        with {:ok, codings} <- HTTP1.Response.tokens(value), do: codings(headers, value, codings)
+      List.keymember?(headers, "transfer-encoding", 0) ->
+        with {:ok, codings} <- transfer_codings(headers), do: stream_framing(headers, codings)
 
       true ->
         {:ok, [{"transfer-encoding", "chunked"} | headers], :chunked}
@@ -116,21 +120,115 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Request do
   end
 
   defp framing(headers, body) do
-    if List.keymember?(headers, "content-length", 0),
+    if List.keymember?(headers, "content-length", 0) or chunked_last?(headers),
       do: {:ok, headers, :identity},
       else:
         {:ok, [{"content-length", Integer.to_string(IO.iodata_length(body))} | headers],
          :identity}
   end
 
-  defp codings(headers, value, codings) do
-    if "chunked" in codings or "identity" in codings do
-      {:ok, headers, :identity}
-    else
-      entry = {"transfer-encoding", value <> ",chunked"}
-      {:ok, List.keyreplace(headers, "transfer-encoding", 0, entry), :chunked}
+  defp stream_framing(headers, codings) do
+    if "chunked" in codings or "identity" in codings,
+      do: {:ok, headers, :identity},
+      else: {:ok, put_chunked(headers), :chunked}
+  end
+
+  defp chunked_last?(headers) do
+    case transfer_codings(headers) do
+      {:ok, codings} -> List.last(codings) == "chunked"
+      {:error, _reason} -> false
     end
   end
+
+  # `chunked` goes after the codings of the last field. A last field with
+  # no coding gets the value `chunked`.
+  defp put_chunked(headers) do
+    reversed = Enum.reverse(headers)
+    {"transfer-encoding", value} = List.keyfind(reversed, "transfer-encoding", 0)
+    value = if codings(value, []) == {:ok, []}, do: "chunked", else: value <> ",chunked"
+
+    reversed
+    |> List.keyreplace("transfer-encoding", 0, {"transfer-encoding", value})
+    |> Enum.reverse()
+  end
+
+  # The names of the transfer codings of the fields `Transfer-Encoding`.
+  # The field lines become one value, with ", " between them (RFC 9110,
+  # section 5.3): thus a quoted string can continue in the next line. A
+  # transfer coding is a token with parameters (RFC 9110, section 10.1.4),
+  # and `chunked` has no parameter (RFC 9112, section 7.1). The list can
+  # have no element (RFC 9110, section 5.6.1).
+  defp transfer_codings(headers) do
+    value =
+      headers
+      |> Enum.flat_map(fn {name, value} ->
+        if name == "transfer-encoding", do: [value], else: []
+      end)
+      |> Enum.join(", ")
+
+    with :error <- codings(value, []), do: {:error, {:invalid_token_list, value}}
+  end
+
+  defp codings(<<>>, acc), do: {:ok, :lists.reverse(acc)}
+
+  defp codings(<<char, rest::binary>>, acc) when char in [?\s, ?\t, ?,],
+    do: codings(rest, acc)
+
+  defp codings(<<char, _rest::binary>> = value, acc) when Ascii.tchar?(char) do
+    {coding, rest} = token(value, "")
+    parameters(skip_space(rest), [Ascii.downcase(coding) | acc])
+  end
+
+  defp codings(_value, _acc), do: :error
+
+  # The parameters of the last coding, and then the next coding.
+  defp parameters(<<>>, acc), do: {:ok, :lists.reverse(acc)}
+  defp parameters(<<?,, rest::binary>>, acc), do: codings(rest, acc)
+
+  defp parameters(<<?;, rest::binary>>, [coding | _codings] = acc) when coding != "chunked" do
+    with {:ok, rest} <- parameter(skip_space(rest)), do: parameters(skip_space(rest), acc)
+  end
+
+  defp parameters(_value, _acc), do: :error
+
+  defp parameter(<<char, _rest::binary>> = value) when Ascii.tchar?(char) do
+    {_name, rest} = token(value, "")
+
+    case skip_space(rest) do
+      <<?=, rest::binary>> -> parameter_value(skip_space(rest))
+      _value -> :error
+    end
+  end
+
+  defp parameter(_value), do: :error
+
+  defp parameter_value(<<?", rest::binary>>), do: quoted(rest)
+
+  defp parameter_value(<<char, _rest::binary>> = value) when Ascii.tchar?(char),
+    do: {:ok, value |> token("") |> elem(1)}
+
+  defp parameter_value(_value), do: :error
+
+  # The rest of a quoted string after its first quote (RFC 9110, section
+  # 5.6.4): qdtext and quoted-pair.
+  defp quoted(<<?", rest::binary>>), do: {:ok, rest}
+
+  defp quoted(<<?\\, char, rest::binary>>) when char == ?\t or char in 0x20..0x7E or char >= 0x80,
+    do: quoted(rest)
+
+  defp quoted(<<char, rest::binary>>)
+       when char in [?\t, ?\s, ?!] or char in 0x23..0x5B or char in 0x5D..0x7E or char >= 0x80,
+       do: quoted(rest)
+
+  defp quoted(_value), do: :error
+
+  defp token(<<char, rest::binary>>, acc) when Ascii.tchar?(char),
+    do: token(rest, <<acc::binary, char>>)
+
+  defp token(rest, acc), do: {acc, rest}
+
+  defp skip_space(<<char, rest::binary>>) when char in [?\s, ?\t], do: skip_space(rest)
+  defp skip_space(value), do: value
 
   # A name is a token (RFC 9110, section 5.1), and a value has no NUL, CR,
   # or LF.

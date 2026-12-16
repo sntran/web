@@ -15,9 +15,9 @@ defmodule Web.Internal.Ascii do
   defguardp hex?(char) when char in ?0..?9 or char in ?A..?F or char in ?a..?f
 
   # A character of a token of HTTP (RFC 9110, section 5.6.2).
-  defguardp tchar?(char)
-            when char in ?0..?9 or char in ?A..?Z or char in ?a..?z or
-                   char in [?!, ?#, ?$, ?%, ?&, ?', ?*, ?+, ?-, ?., ?^, ?_, ?`, ?|, ?~]
+  defguard tchar?(char)
+           when char in ?0..?9 or char in ?A..?Z or char in ?a..?z or
+                  char in [?!, ?#, ?$, ?%, ?&, ?', ?*, ?+, ?-, ?., ?^, ?_, ?`, ?|, ?~]
 
   @doc "Tells if `value` has one or more bytes, and each one is a digit."
   @spec digits?(binary()) :: boolean()

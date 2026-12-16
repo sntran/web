@@ -1743,7 +1743,7 @@ All notable changes to this project are documented in this file.
   clock, usually below zero. A mark that does not exist raises
   `Web.DOMException` with the name `SyntaxError`, not `ArgumentError`. The
   entries are in the sequence of their start times.
-- The packages `mint` (1.11.0), `hpax` (1.1.0), and `idna` (8.0.0) are
+- The packages `mint` (1.12.1), `hpax` (1.1.1), and `idna` (8.0.0) are
   updated, because `mix hex.audit` reported security advisories for the
   versions before. `idna` 8.0.0 has the tables of Unicode 18.0. Only the
   tests and the benchmarks use `mint` and `hpax` now.
@@ -2271,6 +2271,16 @@ All notable changes to this project are documented in this file.
   system, or `cacertfile` or `cacerts` in the setting
   `config :web, tls_options: [...]`. To stop the verification, put
   `verify: :verify_none` in that setting.
+- An HTTP/1.1 request with a body of known length and a
+  `Transfer-Encoding` whose last coding is `chunked` has no
+  `Content-Length`, as RFC 9112 (section 6.2) specifies: the body has the
+  framing of the caller. Before, the request had the two header fields,
+  thus a server and a proxy could find a different end of the body. For a
+  body from a stream, the codings of all the `Transfer-Encoding` fields are
+  one list (RFC 9110, section 5.3), a coding can have parameters (RFC
+  9110, section 10.1.4), and `chunked` goes after the codings of the last
+  field. Before, only the first field counted. The rules are the rules of
+  Mint 1.12.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

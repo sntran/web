@@ -623,6 +623,12 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
 
       functions = [:partial_chain, :customize_hostname_check]
 
+      # Mint 1.12 gives `:ssl` the address family of an IP address: the
+      # option `:inet`. The library connects to the address tuple, and
+      # `:gen_tcp` finds the family from the tuple.
+      assert :inet in mint
+      mint = List.delete(mint, :inet)
+
       # The library gives no cipher suites: the connect uses the default
       # suites of Erlang/OTP. Mint gives each suite of the versions. A
       # caller that gives the option `:ciphers` gets it with no change. An
@@ -693,13 +699,15 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
         end
       end
 
-      # The functions give the same results.
-      chain = for {:Certificate, der, _} <- server_chain(), do: der
+      # The functions give the same results. `:ssl` gives the chain from
+      # the root end: the certificate of the server is the last one.
+      [server, authority] = for {:Certificate, der, _} <- server_chain(), do: der
+      ^der = authority
 
-      for {transport, expected} <- [
-            {[cacertfile: @cacertfile], {:trusted_ca, der}},
-            {[cacerts: [der]], {:trusted_ca, der}},
-            {[], :unknown_ca}
+      for {transport, chain, expected} <- [
+            {[cacertfile: @cacertfile], [authority, server], {:trusted_ca, authority}},
+            {[cacerts: [authority]], [authority, server], {:trusted_ca, authority}},
+            {[], [authority, server], :unknown_ca}
           ] do
         {library, mint} = compare(context, transport)
         assert library[:partial_chain].(chain) == expected

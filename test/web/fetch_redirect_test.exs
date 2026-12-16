@@ -92,9 +92,10 @@ defmodule Web.FetchRedirectTest do
       send_echo_response(socket, method, body)
     end
 
-    defp handle_request_path(socket, port, parent, _method, "/redirect-stream", _body) do
+    # Only the loop of the connection reads the socket: a second reader
+    # makes one of the two reads fail with `:ealready`.
+    defp handle_request_path(socket, port, _parent, _method, "/redirect-stream", _body) do
       send_response(socket, 301, %{"location" => url(port, "/success")}, "chunk")
-      watch_for_redirect_body_close(socket, parent)
     end
 
     defp handle_request_path(socket, _port, _parent, _method, _path, _body) do
@@ -107,15 +108,6 @@ defmodule Web.FetchRedirectTest do
 
     defp send_echo_response(socket, method, body) do
       send_response(socket, 200, %{}, "#{method}:#{body}")
-    end
-
-    defp watch_for_redirect_body_close(socket, parent) do
-      Task.start(fn ->
-        case :gen_tcp.recv(socket, 0, 2000) do
-          {:error, :closed} -> send(parent, :redirect_body_closed)
-          _ -> :ok
-        end
-      end)
     end
 
     defp read_request(socket, data \\ "") do

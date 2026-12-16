@@ -92,6 +92,15 @@ defmodule Web.Internal.LockManager do
   #     their releases have no effect.
   #   * The lock manager stops each monitor and each subscription of a
   #     request that it removes. Thus no message of a removed request comes.
+  #
+  # ## The cost
+  #
+  # The lock manager is one process for the node: each lock operation of
+  # the node waits for its work. Thus it adds a request to the end of a
+  # queue in constant time: the queue of each name is a `:queue`, and a
+  # grant puts the request at the start of the list of the held locks of
+  # its name. With a list and `++`, each add copied the queue, and many
+  # requests of one name cost time that grows as the square of their count.
 
   use GenServer
 
@@ -188,9 +197,10 @@ defmodule Web.Internal.LockManager do
 
   @impl true
   def init(nil) do
-    # `queues` and `held` map each name to a list, the first request first.
-    # `index` maps the reference of each known request to its place (or,
-    # for a request with `if_available` that got `nil`, to the request).
+    # `queues` maps each name to a `:queue`, the first request first, and
+    # `held` maps each name to a list, the last grant first. `index` maps
+    # the reference of each known request to its place (or, for a request
+    # with `if_available` that got `nil`, to the request).
     # `watch` maps each monitor of a callback process or of a signal to its
     # request, and `clients` maps each client to its monitor and its number
     # of known requests.
@@ -209,7 +219,7 @@ defmodule Web.Internal.LockManager do
     pending =
       state.queues
       |> Enum.sort_by(&elem(&1, 0))
-      |> Enum.flat_map(fn {_name, queue} -> queue end)
+      |> Enum.flat_map(fn {_name, queue} -> :queue.to_list(queue) end)
 
     {:reply, %{held: held, pending: Enum.map(pending, &info/1)}, state}
   end
@@ -257,7 +267,7 @@ defmodule Web.Internal.LockManager do
   def handle_info({:abort, signal_ref, reason}, state) do
     aborted =
       for {_name, queue} <- state.queues,
-          request <- queue,
+          request <- :queue.to_list(queue),
           signal_ref(request.subscription) == signal_ref,
           do: request.ref
 
@@ -330,7 +340,10 @@ defmodule Web.Internal.LockManager do
     end
 
     waiting =
-      for {_name, queue} <- state.queues, request <- queue, request.client == client, do: request
+      for {_name, queue} <- state.queues,
+          request <- :queue.to_list(queue),
+          request.client == client,
+          do: request
 
     Enum.reduce(waiting, state, fn request, state ->
       {request, state} = take(state, :queued, request.name, request.ref)
@@ -339,9 +352,10 @@ defmodule Web.Internal.LockManager do
   end
 
   # The steps of `steal`: the held locks of the name go away, and their
-  # promises reject. The request goes to the start of the queue.
+  # promises reject, in the sequence of their grants. The request goes to
+  # the start of the queue.
   defp steal(state, request) do
-    stolen = Map.get(state.held, request.name, [])
+    stolen = state.held |> Map.get(request.name, []) |> Enum.reverse()
     state = %{state | held: Map.delete(state.held, request.name)}
 
     state =
@@ -351,11 +365,11 @@ defmodule Web.Internal.LockManager do
         forget(%{state | index: Map.delete(state.index, lock.ref)}, lock, lock.monitor)
       end)
 
-    queue = Map.get(state.queues, request.name, [])
+    queue = queue(state, request.name)
 
     %{
       state
-      | queues: Map.put(state.queues, request.name, [request | queue]),
+      | queues: Map.put(state.queues, request.name, :queue.in_r(request, queue)),
         index: Map.put(state.index, request.ref, {:queued, request.name})
     }
     |> process(request.name)
@@ -366,7 +380,7 @@ defmodule Web.Internal.LockManager do
   # monitors its callback process until it stops, as for the stop of its
   # client.
   defp request_if_available(state, request) do
-    if Map.get(state.queues, request.name, []) == [] and
+    if :queue.is_empty(queue(state, request.name)) and
          grantable?(request, Map.get(state.held, request.name, [])) do
       state |> enqueue(request) |> process(request.name)
     else
@@ -382,7 +396,7 @@ defmodule Web.Internal.LockManager do
   end
 
   defp enqueue(state, request) do
-    queue = Map.get(state.queues, request.name, [])
+    queue = queue(state, request.name)
 
     watch =
       case signal_monitor(request.subscription) do
@@ -392,7 +406,7 @@ defmodule Web.Internal.LockManager do
 
     %{
       state
-      | queues: Map.put(state.queues, request.name, queue ++ [request]),
+      | queues: Map.put(state.queues, request.name, :queue.in(request, queue)),
         index: Map.put(state.index, request.ref, {:queued, request.name}),
         watch: watch
     }
@@ -402,17 +416,28 @@ defmodule Web.Internal.LockManager do
   # queue gets the lock while it is grantable. Only the first request can
   # be grantable.
   defp process(state, name) do
-    case Map.get(state.queues, name, []) do
-      [request | rest] ->
+    queue = queue(state, name)
+
+    case :queue.peek(queue) do
+      {:value, request} ->
         if grantable?(request, Map.get(state.held, name, [])) do
-          state |> put_list(:queues, name, rest) |> grant(request) |> process(name)
+          state |> put_queue(name, :queue.drop(queue)) |> grant(request) |> process(name)
         else
           state
         end
 
-      [] ->
+      :empty ->
         state
     end
+  end
+
+  # The queue of a name: a name with no request that waits has no key.
+  defp queue(state, name), do: Map.get(state.queues, name, :queue.new())
+
+  defp put_queue(state, name, queue) do
+    if :queue.is_empty(queue),
+      do: %{state | queues: Map.delete(state.queues, name)},
+      else: %{state | queues: Map.put(state.queues, name, queue)}
   end
 
   # The steps "lock request is grantable", for the first request of the
@@ -431,7 +456,7 @@ defmodule Web.Internal.LockManager do
 
     %{
       state
-      | held: Map.update(state.held, request.name, [request], &(&1 ++ [request])),
+      | held: Map.update(state.held, request.name, [request], &[request | &1]),
         index: Map.put(state.index, request.ref, {:held, request.name}),
         watch: Map.put(state.watch, monitor, {:holder, request.ref}),
         seq: state.seq + 1
@@ -439,17 +464,22 @@ defmodule Web.Internal.LockManager do
   end
 
   # Removes a known request from its queue or from the held locks.
-  defp take(state, place, name, ref) do
-    key = if place == :held, do: :held, else: :queues
+  defp take(state, :held, name, ref) do
+    {[request], rest} = state.held |> Map.fetch!(name) |> Enum.split_with(&(&1.ref == ref))
 
-    {[request], rest} =
-      state |> Map.fetch!(key) |> Map.fetch!(name) |> Enum.split_with(&(&1.ref == ref))
+    held =
+      if rest == [], do: Map.delete(state.held, name), else: Map.put(state.held, name, rest)
 
-    {request, %{put_list(state, key, name, rest) | index: Map.delete(state.index, ref)}}
+    {request, %{state | held: held, index: Map.delete(state.index, ref)}}
   end
 
-  defp put_list(state, key, name, []), do: Map.update!(state, key, &Map.delete(&1, name))
-  defp put_list(state, key, name, list), do: Map.update!(state, key, &Map.put(&1, name, list))
+  defp take(state, :queued, name, ref) do
+    {[request], rest} =
+      state.queues |> Map.fetch!(name) |> :queue.to_list() |> Enum.split_with(&(&1.ref == ref))
+
+    {request,
+     %{put_queue(state, name, :queue.from_list(rest)) | index: Map.delete(state.index, ref)}}
+  end
 
   # The lock manager monitors each client with a known request: one monitor
   # for each client.

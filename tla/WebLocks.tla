@@ -37,7 +37,8 @@
 (* no callback runs after an abort rejected its promise, that the promise  *)
 (* of a lock settles after the release, that the processes of a client     *)
 (* that stopped stop, that the lock manager gets no monitor message of a   *)
-(* request that it removed, and that each request ends.                    *)
+(* request that it removed, that each request ends, and that an add to the *)
+(* queue costs constant time.                                              *)
 (*                                                                          *)
 (* The constant Bug is "none" for the design. Each other value removes one *)
 (* rule of the design.                                                     *)
@@ -95,11 +96,13 @@ VARIABLES
     outcome,   \* outcome[r] is the promise of r: "none", "fulfilled",
                \* "rejected", or "aborted" (rejected with the abort reason)
     gone,      \* the clients whose stop the lock manager got
-    crashed    \* TRUE when the lock manager got a monitor message that it
+    crashed,   \* TRUE when the lock manager got a monitor message that it
                \* does not know: the lock manager then stops
+    made       \* the new cells of the queue that the last add of a request
+               \* to the queue made
 
 vars == <<alive, called, cm, entered, queue, held, unavail, msub, sm, aborted,
-          phase, xrej, xm, mon, killed, stolen, outcome, gone, crashed>>
+          phase, xrej, xm, mon, killed, stolen, outcome, gone, crashed, made>>
 
 Range(s) == {s[i] : i \in DOMAIN s}
 
@@ -134,6 +137,11 @@ GrantPlaces == {i \in 1..Len(queue) : (i = 1 \/ Bug = "grant_any") /\ Grantable(
 \* queue: it takes no message while it can grant.
 Ready == ~crashed /\ GrantPlaces = {}
 
+\* The new cells of the queue for an add at its end. A `:queue` of Erlang/OTP
+\* makes one cell. A list with `++` copies each request of the queue: the
+\* adds of many requests cost time that grows as the square of their count.
+AddCells == IF Bug = "append_copies" THEN Len(queue) + 1 ELSE 1
+
 Init ==
     /\ alive = [c \in Clients |-> TRUE]
     /\ called = <<>>
@@ -154,6 +162,7 @@ Init ==
     /\ outcome = [r \in Requests |-> "none"]
     /\ gone = {}
     /\ crashed = FALSE
+    /\ made = 0
 
 -----------------------------------------------------------------------------
 \* The clients and the signals
@@ -169,7 +178,7 @@ Request(r) ==
             /\ cm' = [cm EXCEPT ![Client(r)] = Append(@, <<"request", r>>)]
             /\ UNCHANGED outcome
     /\ UNCHANGED <<alive, entered, queue, held, unavail, msub, sm, aborted, phase,
-                   xrej, xm, mon, killed, stolen, gone, crashed>>
+                   xrej, xm, mon, killed, stolen, gone, crashed, made>>
 
 \* The signal of r aborts. Its subscribers get a message.
 Abort(r) ==
@@ -177,7 +186,7 @@ Abort(r) ==
     /\ aborted' = [aborted EXCEPT ![r] = TRUE]
     /\ sm' = [sm EXCEPT ![r] = msub[r]]
     /\ UNCHANGED <<alive, called, cm, entered, queue, held, unavail, msub, phase,
-                   xrej, xm, mon, killed, stolen, outcome, gone, crashed>>
+                   xrej, xm, mon, killed, stolen, outcome, gone, crashed, made>>
 
 \* A client stops. The monitor message of the lock manager comes after the
 \* requests of the client.
@@ -186,7 +195,7 @@ ClientStop(c) ==
     /\ alive' = [alive EXCEPT ![c] = FALSE]
     /\ cm' = [cm EXCEPT ![c] = Append(@, <<"down", "client">>)]
     /\ UNCHANGED <<called, entered, queue, held, unavail, msub, sm, aborted, phase,
-                   xrej, xm, mon, killed, stolen, outcome, gone, crashed>>
+                   xrej, xm, mon, killed, stolen, outcome, gone, crashed, made>>
 
 -----------------------------------------------------------------------------
 \* The lock manager
@@ -206,15 +215,17 @@ MGrant ==
                  THEN [xm EXCEPT ![r] = <<<<"release", "outcome">>>>]
                  ELSE xm
     /\ UNCHANGED <<alive, called, cm, entered, unavail, sm, aborted, xrej, killed,
-                   stolen, outcome, gone, crashed>>
+                   stolen, outcome, gone, crashed, made>>
 
 \* The steps of `steal`: the held locks go away, and their promises reject.
 \* The lock manager stops the monitors of their callback processes.
 MSteal(r) ==
     IF Bug = "steal_keeps_held"
     THEN /\ queue' = <<r>> \o queue
+         /\ made' = 1
          /\ UNCHANGED <<held, unavail, msub, phase, mon, xm, stolen, outcome>>
     ELSE /\ queue' = <<r>> \o queue
+         /\ made' = 1
          /\ held' = {}
          /\ stolen' = stolen \cup held
          /\ outcome' = [s \in Requests |->
@@ -229,16 +240,18 @@ MSteal(r) ==
 MIfAvailable(r) ==
     IF Bug = "if_available_waits" \/ (queue = <<>> /\ Grantable(r))
     THEN /\ queue' = Append(queue, r)
+         /\ made' = AddCells
          /\ UNCHANGED <<held, unavail, msub, phase, mon, xm, stolen, outcome>>
     ELSE /\ unavail' = unavail \cup {r}
          /\ phase' = [phase EXCEPT ![r] = "nil"]
          /\ mon' = [mon EXCEPT ![r] = TRUE]
-         /\ UNCHANGED <<queue, held, msub, xm, stolen, outcome>>
+         /\ UNCHANGED <<queue, held, msub, xm, stolen, outcome, made>>
 
 \* A request with no option waits in the queue. The lock manager subscribes
 \* to its signal.
 MEnqueue(r) ==
     /\ queue' = Append(queue, r)
+    /\ made' = AddCells
     /\ msub' = [msub EXCEPT ![r] = r \in Signal]
     /\ UNCHANGED <<held, unavail, phase, mon, xm, stolen, outcome>>
 
@@ -254,7 +267,8 @@ MRequest(c) ==
            /\ entered' = Append(entered, r)
            /\ IF r \in Signal /\ aborted[r]
               THEN /\ outcome' = [outcome EXCEPT ![r] = Settle(r, "aborted")]
-                   /\ UNCHANGED <<queue, held, unavail, msub, phase, mon, xm, stolen>>
+                   /\ UNCHANGED <<queue, held, unavail, msub, phase, mon, xm, stolen,
+                                  made>>
               ELSE IF r \in Steal THEN MSteal(r)
               ELSE IF r \in IfAvailable THEN MIfAvailable(r)
               ELSE MEnqueue(r)
@@ -281,7 +295,7 @@ MClientDown(c) ==
                /\ xm' = [r \in Requests |-> IF r \in holding THEN Flush(xm[r]) ELSE xm[r]]
           ELSE UNCHANGED <<held, mon, xm>>
     /\ UNCHANGED <<alive, called, entered, unavail, sm, aborted, phase, xrej, stolen,
-                   outcome, crashed>>
+                   outcome, crashed, made>>
 
 \* The abort message of the signal of r: the steps "abort the request" for a
 \* request that waits.
@@ -294,7 +308,7 @@ MSignal(r) ==
             /\ outcome' = [outcome EXCEPT ![r] = Settle(r, "aborted")]
        ELSE UNCHANGED <<queue, msub, outcome>>
     /\ UNCHANGED <<alive, called, cm, entered, held, unavail, aborted, phase, xrej, xm,
-                   mon, killed, stolen, gone, crashed>>
+                   mon, killed, stolen, gone, crashed, made>>
 
 \* The next message of the callback process of r: its release, or its
 \* monitor message. The release of a stolen lock has no effect. A monitor
@@ -327,7 +341,7 @@ MCallback(r) ==
                                ELSE outcome
                  /\ UNCHANGED crashed
     /\ UNCHANGED <<alive, called, cm, entered, queue, msub, sm, aborted, phase, xrej,
-                   killed, stolen, gone>>
+                   killed, stolen, gone, made>>
 
 -----------------------------------------------------------------------------
 \* The callback processes
@@ -339,7 +353,7 @@ XAbort(r) ==
     /\ xrej' = [xrej EXCEPT ![r] = TRUE]
     /\ outcome' = [outcome EXCEPT ![r] = Settle(r, "aborted")]
     /\ UNCHANGED <<alive, called, cm, entered, queue, held, unavail, msub, sm, aborted,
-                   phase, xm, mon, killed, stolen, gone, crashed>>
+                   phase, xm, mon, killed, stolen, gone, crashed, made>>
 
 \* The task of the lock starts. After an abort, the lock is released and the
 \* callback does not run.
@@ -351,7 +365,7 @@ XRun(r) ==
        ELSE /\ phase' = [phase EXCEPT ![r] = "run"]
             /\ UNCHANGED xm
     /\ UNCHANGED <<alive, called, cm, entered, queue, held, unavail, msub, sm, aborted,
-                   xrej, mon, killed, stolen, outcome, gone, crashed>>
+                   xrej, mon, killed, stolen, outcome, gone, crashed, made>>
 
 \* The result of the callback settles: the process sends the release with
 \* the outcome, and stops.
@@ -368,7 +382,7 @@ XEnd(r) ==
               /\ xm' = [xm EXCEPT ![r] = @ \o <<<<"release", "outcome">>>> \o Exit(r, "normal")]
               /\ UNCHANGED outcome
     /\ UNCHANGED <<alive, called, cm, entered, queue, held, unavail, msub, sm, aborted,
-                   xrej, mon, killed, stolen, gone, crashed>>
+                   xrej, mon, killed, stolen, gone, crashed, made>>
 
 \* The callback with no lock ends: the process settles the promise, and
 \* stops.
@@ -378,7 +392,7 @@ XNil(r) ==
     /\ outcome' = [outcome EXCEPT ![r] = Settle(r, "fulfilled")]
     /\ xm' = [xm EXCEPT ![r] = @ \o Exit(r, "normal")]
     /\ UNCHANGED <<alive, called, cm, entered, queue, held, unavail, msub, sm, aborted,
-                   xrej, mon, killed, stolen, gone, crashed>>
+                   xrej, mon, killed, stolen, gone, crashed, made>>
 
 \* The stop of the lock manager comes to a callback process of a client
 \* that stopped. With an event loop of the host, the client is the event
@@ -388,7 +402,7 @@ XKilled(r) ==
     /\ phase' = [phase EXCEPT ![r] = "dead"]
     /\ xm' = [xm EXCEPT ![r] = @ \o Exit(r, "abnormal")]
     /\ UNCHANGED <<alive, called, cm, entered, queue, held, unavail, msub, sm, aborted,
-                   xrej, mon, killed, stolen, outcome, gone, crashed>>
+                   xrej, mon, killed, stolen, outcome, gone, crashed, made>>
 
 \* A callback process stops by an other cause while its callback runs.
 Crash(r) ==
@@ -396,7 +410,7 @@ Crash(r) ==
     /\ phase' = [phase EXCEPT ![r] = "dead"]
     /\ xm' = [xm EXCEPT ![r] = @ \o Exit(r, "abnormal")]
     /\ UNCHANGED <<alive, called, cm, entered, queue, held, unavail, msub, sm, aborted,
-                   xrej, mon, killed, stolen, outcome, gone, crashed>>
+                   xrej, mon, killed, stolen, outcome, gone, crashed, made>>
 
 -----------------------------------------------------------------------------
 
@@ -436,6 +450,7 @@ TypeOK ==
     /\ killed \subseteq Requests
     /\ stolen \subseteq Requests
     /\ gone \subseteq Clients
+    /\ made \in Nat
 
 \* An exclusive lock has one holder.
 OneExclusiveHolder == Cardinality({r \in held : Mode(r) = "exclusive"}) <= 1
@@ -488,6 +503,10 @@ AbortEndsWait ==
 
 \* The promise of a request fulfills after the release of its lock.
 ReleaseBeforeSettle == \A r \in held : outcome[r] # "fulfilled"
+
+\* The lock manager adds a request to the queue in constant time: an add
+\* makes one new cell, whatever the length of the queue.
+ConstantAdd == made <= 1
 
 \* Each request that a client sent settles, or its client stopped.
 NoLostRequest ==

@@ -2678,6 +2678,12 @@ defmodule Web.TLA.ModelCheckTest do
     test "a callback that runs after an abort before its task is found" do
       assert_violates(web_locks([bug("no_abort_check") | @locks_loop]), "NoCallbackAfterAbort")
     end
+
+    # BR-8 of the security audit: the lock manager added a request to the end
+    # of a list with `++`, which copies the list.
+    test "an add to the queue that copies the queue is found" do
+      assert_violates(web_locks([bug("append_copies")]), "ConstantAdd")
+    end
   end
 
   describe "Timers" do

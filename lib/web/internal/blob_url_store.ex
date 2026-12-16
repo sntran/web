@@ -15,6 +15,12 @@ defmodule Web.Internal.BlobURLStore do
   # removes its entries when it stops. Thus a URL that a process forgets to
   # revoke does not stay.
   #
+  # A second table of the store keeps the URLs of each process, as keys
+  # `{owner, url}` in sequence (`:ordered_set`). At the stop of a process,
+  # the store reads only the keys of that process: the work is for its own
+  # entries, not for each entry of the table. The state of the process
+  # stays small: a crash report or a call of `:sys` copies it.
+  #
   # The design has no race of two writers: only the store writes, and it
   # does the requests one at a time. A process that stops while its add
   # waits in the mailbox: the store then monitors a process that stopped,
@@ -60,24 +66,41 @@ defmodule Web.Internal.BlobURLStore do
   @impl true
   def init(nil) do
     :ets.new(@table, [:named_table, :protected, :set, read_concurrency: true])
-    {:ok, %{monitors: %{}}}
+    owners = :ets.new(:web_blob_url_owners, [:private, :ordered_set])
+    {:ok, %{monitors: %{}, owners: owners}}
   end
 
   @impl true
   def handle_call({:add, url, blob, owner}, _from, state) do
+    forget(state, url)
     true = :ets.insert(@table, {url, blob, owner})
+    true = :ets.insert(state.owners, {{owner, url}})
     monitors = Map.put_new_lazy(state.monitors, owner, fn -> Process.monitor(owner) end)
     {:reply, :ok, %{state | monitors: monitors}}
   end
 
   def handle_call({:remove, url}, _from, state) do
+    forget(state, url)
     true = :ets.delete(@table, url)
     {:reply, :ok, state}
   end
 
+  # The key of the second table is bound in part: the store reads only the
+  # keys of `owner`.
   @impl true
   def handle_info({:DOWN, _ref, :process, owner, _reason}, state) do
-    true = :ets.match_delete(@table, {:_, :_, owner})
+    urls = :ets.select(state.owners, [{{{owner, :"$1"}}, [], [:"$1"]}])
+    Enum.each(urls, &:ets.delete(@table, &1))
+    _count = :ets.select_delete(state.owners, [{{{owner, :_}}, [], [true]}])
     {:noreply, %{state | monitors: Map.delete(state.monitors, owner)}}
+  end
+
+  # Removes the key of the owner of the entry of `url`, before a revoke, or
+  # before an add that replaces the entry.
+  defp forget(state, url) do
+    case :ets.lookup(@table, url) do
+      [{^url, _object, owner}] -> true = :ets.delete(state.owners, {owner, url})
+      [] -> true
+    end
   end
 end

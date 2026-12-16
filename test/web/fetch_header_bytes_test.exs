@@ -54,7 +54,9 @@ defmodule Web.FetchHeaderBytesTest do
 
   describe "HTTP/1.1" do
     setup do
-      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, listener} =
+        :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
       {:ok, port} = :inet.port(listener)
       server = spawn_link(fn -> accept(listener) end)
 
@@ -86,7 +88,8 @@ defmodule Web.FetchHeaderBytesTest do
           alpn_preferred_protocols: ["h2"],
           mode: :binary,
           active: false,
-          reuseaddr: true
+          reuseaddr: true,
+          ip: {127, 0, 0, 1}
         )
 
       {:ok, {_address, port}} = :ssl.sockname(listener)

@@ -53,7 +53,9 @@ defmodule Web.Internal.AddressTest do
 
   describe "a connection to an IPv4 address" do
     setup do
-      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, listener} =
+        :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
       {:ok, port} = :inet.port(listener)
 
       spawn_link(fn -> serve(listener) end)
@@ -78,7 +80,13 @@ defmodule Web.Internal.AddressTest do
   # before, the result was `:nxdomain`, with no try.
   describe "a connection to an IPv6 address" do
     setup do
-      case :gen_tcp.listen(0, [:binary, :inet6, active: false, reuseaddr: true]) do
+      case :gen_tcp.listen(0, [
+             :binary,
+             :inet6,
+             active: false,
+             reuseaddr: true,
+             ip: {0, 0, 0, 0, 0, 0, 0, 1}
+           ]) do
         {:ok, listener} ->
           {:ok, port} = :inet.port(listener)
           spawn_link(fn -> serve(listener) end)

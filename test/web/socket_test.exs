@@ -550,10 +550,11 @@ defmodule Web.SocketTest do
     # server stays in operation when the client refuses the handshake.
     defp start_verified_server(parent) do
       options =
-        server_ssl_options(
-          fixture_path("test_server_cert.pem"),
-          fixture_path("test_server_key.pem")
-        )
+        [ip: {127, 0, 0, 1}] ++
+          server_ssl_options(
+            fixture_path("test_server_cert.pem"),
+            fixture_path("test_server_key.pem")
+          )
 
       {:ok, _task} =
         Task.start_link(fn ->
@@ -990,7 +991,7 @@ defmodule Web.SocketTest do
 
   test "a write that the transport refuses rejects, and the socket closes with the error" do
     # A socket of Erlang/OTP that is closed: each send gives an error.
-    {:ok, closed} = :gen_tcp.listen(0, [:binary])
+    {:ok, closed} = :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}])
     :ok = :gen_tcp.close(closed)
 
     socket =
@@ -1265,7 +1266,8 @@ defmodule Web.SocketTest do
             packet: :raw,
             active: false,
             reuseaddr: true,
-            exit_on_close: false
+            exit_on_close: false,
+            ip: {127, 0, 0, 1}
           ])
 
         {:ok, port} = :inet.port(listen_socket)
@@ -1297,7 +1299,9 @@ defmodule Web.SocketTest do
 
     {:ok, task} =
       Task.start_link(fn ->
-        {:ok, listen_socket} = :ssl.listen(0, server_ssl_options(certfile, keyfile) ++ options)
+        {:ok, listen_socket} =
+          :ssl.listen(0, [ip: {127, 0, 0, 1}] ++ server_ssl_options(certfile, keyfile) ++ options)
+
         {:ok, {_address, port}} = :ssl.sockname(listen_socket)
         send(parent, {:ssl_server_port, self(), port})
 

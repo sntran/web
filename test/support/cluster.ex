@@ -6,6 +6,11 @@ defmodule Web.TestCluster do
   # The tests need Erlang distribution. `start_distribution/0` returns
   # `false` when the machine cannot start it. The test helper then excludes
   # the tests with the tag.
+  #
+  # The cookie is in this file. Thus each node listens only on the loopback
+  # address 127.0.0.1: a different host cannot connect to it. The name of
+  # each node has the host 127.0.0.1. The epmd that this module starts also
+  # listens only on the loopback address.
 
   @cookie :web_test_cluster
 
@@ -16,9 +21,10 @@ defmodule Web.TestCluster do
     else
       start_epmd()
       # Two test runs on one machine at the same time need different names.
-      name = String.to_atom("web_test_#{System.pid()}")
+      name = String.to_atom("web_test_#{System.pid()}@127.0.0.1")
+      Application.put_env(:kernel, :inet_dist_use_interface, {127, 0, 0, 1})
 
-      case Node.start(name, :shortnames) do
+      case Node.start(name, :longnames) do
         {:ok, _pid} ->
           Node.set_cookie(@cookie)
           true
@@ -32,7 +38,7 @@ defmodule Web.TestCluster do
   defp start_epmd do
     case System.find_executable("epmd") do
       nil -> :ok
-      epmd -> System.cmd(epmd, ["-daemon"])
+      epmd -> System.cmd(epmd, ["-address", "127.0.0.1", "-daemon"])
     end
   end
 
@@ -44,7 +50,9 @@ defmodule Web.TestCluster do
     name = String.to_atom("web_test_peer_#{System.pid()}_#{System.unique_integer([:positive])}")
     cookie = Atom.to_charlist(Node.get_cookie())
 
-    {:ok, peer, node} = :peer.start_link(%{name: name, args: [~c"-setcookie", cookie]})
+    # The peer also listens only on the loopback address.
+    args = [~c"-setcookie", cookie, ~c"-kernel", ~c"inet_dist_use_interface", ~c"{127,0,0,1}"]
+    {:ok, peer, node} = :peer.start_link(%{name: name, host: ~c"127.0.0.1", args: args})
     :ok = :erpc.call(node, :code, :add_paths, [:code.get_path()])
     {:ok, _apps} = :erpc.call(node, Application, :ensure_all_started, [:web])
 

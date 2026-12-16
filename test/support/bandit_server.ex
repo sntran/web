@@ -16,6 +16,10 @@ defmodule Web.Test.BanditServer do
   #     for a connection: each acceptor sent the telemetry event
   #     `[:thousand_island, :acceptor, :start]`, which comes after its call
   #     `acceptor_info`.
+  #
+  # The server listens on 127.0.0.1, not on each address of the machine.
+  # The option `:ip` sets a different address, for example the IPv6
+  # loopback address. Bandit gives it to the listener of ThousandIsland.
 
   @event [:thousand_island, :acceptor, :start]
 
@@ -29,11 +33,12 @@ defmodule Web.Test.BanditServer do
 
   @doc """
   Starts Bandit with `options`, linked to the caller, and returns when each
-  acceptor waits for a connection. The result is the result of
-  `Bandit.start_link/1`.
+  acceptor waits for a connection. The server listens on 127.0.0.1 when
+  `options` has no `:ip`. The result is the result of `Bandit.start_link/1`.
   """
   @spec start_link(keyword()) :: Supervisor.on_start()
   def start_link(options) do
+    options = Keyword.put_new(options, :ip, {127, 0, 0, 1})
     island = Keyword.get(options, :thousand_island_options, [])
     acceptors = Keyword.get(island, :num_acceptors, 1)
     island = Keyword.put(island, :num_acceptors, acceptors)

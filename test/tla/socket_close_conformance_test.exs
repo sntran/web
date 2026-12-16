@@ -115,7 +115,13 @@ defmodule Web.TLA.SocketCloseConformanceTest do
     pid =
       spawn_link(fn ->
         {:ok, listener} =
-          :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, exit_on_close: false])
+          :gen_tcp.listen(0, [
+            :binary,
+            active: false,
+            reuseaddr: true,
+            exit_on_close: false,
+            ip: {127, 0, 0, 1}
+          ])
 
         {:ok, port} = :inet.port(listener)
         send(test, {:peer_port, self(), port})

@@ -182,6 +182,11 @@ connections of an origin, and the reads of a socket.
 - A test server must read the request until the client closes the
   connection. A socket that closes with bytes that it did not read sends a
   reset, and the reset can drop the end of the response.
+- A test server listens only on the loopback address: give it
+  `ip: {127, 0, 0, 1}`, or `ip: {0, 0, 0, 0, 0, 0, 0, 1}` for IPv6. With no
+  `ip`, a server listens on each address of the machine, and a different
+  host on the network can connect to it while the tests run.
+  `Web.Test.BanditServer` and `Web.TestCluster` set the loopback address.
 - A process that a test starts with a name must have a new name in each
   run: the operating system can give the same port to a later run.
 - A test that measures the memory of the VM must not run at the same time

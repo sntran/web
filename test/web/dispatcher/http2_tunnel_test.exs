@@ -14,7 +14,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2TunnelTest do
   @preface "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
   setup do
-    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false])
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
     {:ok, port} = :inet.port(listener)
     on_exit(fn -> :gen_tcp.close(listener) end)
     %{listener: listener, port: port}

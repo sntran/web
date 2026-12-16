@@ -31,7 +31,13 @@ defmodule Web.FetchTimeoutTest do
   # socket. Returns the port.
   defp start_server(script) do
     {:ok, listener} =
-      :gen_tcp.listen(0, [:binary, packet: :raw, active: false, reuseaddr: true])
+      :gen_tcp.listen(0, [
+        :binary,
+        packet: :raw,
+        active: false,
+        reuseaddr: true,
+        ip: {127, 0, 0, 1}
+      ])
 
     {:ok, port} = :inet.port(listener)
 
@@ -199,7 +205,7 @@ defmodule Web.FetchTimeoutTest do
       # A port that the system gave, and that is closed again, refuses the
       # connection immediately. Port 1 is a bad port of the Fetch Standard:
       # the fetch makes no connection to it.
-      {:ok, listener} = :gen_tcp.listen(0, [])
+      {:ok, listener} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
       {:ok, port} = :inet.port(listener)
       :ok = :gen_tcp.close(listener)
 
@@ -211,7 +217,14 @@ defmodule Web.FetchTimeoutTest do
   describe "the wait for a connection" do
     test "has no time limit: more requests than connections are all answered" do
       {:ok, listener} =
-        :gen_tcp.listen(0, [:binary, packet: :raw, active: false, reuseaddr: true, backlog: 128])
+        :gen_tcp.listen(0, [
+          :binary,
+          packet: :raw,
+          active: false,
+          reuseaddr: true,
+          backlog: 128,
+          ip: {127, 0, 0, 1}
+        ])
 
       {:ok, port} = :inet.port(listener)
 

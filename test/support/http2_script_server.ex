@@ -53,7 +53,10 @@ defmodule Web.Test.HTTP2ScriptServer do
   @spec start(keyword() | :later, keyword()) :: {pid(), :inet.port_number()}
   def start(settings \\ [], options \\ []) do
     owner = self()
-    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+
+    {:ok, listener} =
+      :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
     {:ok, port} = :inet.port(listener)
     connections = Keyword.get(options, :connections, 1)
 

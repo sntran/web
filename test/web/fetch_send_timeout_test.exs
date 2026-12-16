@@ -56,7 +56,9 @@ defmodule Web.FetchSendTimeoutTest do
   end
 
   defp listen do
-    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+    {:ok, listener} =
+      :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
     {:ok, port} = :inet.port(listener)
     on_exit(fn -> :gen_tcp.close(listener) end)
     %{listener: listener, port: port, base: "http://localhost:#{port}"}

@@ -96,7 +96,10 @@ defmodule Web.TLA.ConnectionPoolConformanceTest do
 
   defp start_system do
     test = self()
-    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+
+    {:ok, listener} =
+      :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
     {:ok, port} = :inet.port(listener)
     server = spawn(fn -> server(listener, test) end)
 

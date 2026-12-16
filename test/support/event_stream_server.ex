@@ -23,7 +23,13 @@ defmodule Web.Test.EventStreamServer do
   @spec start(pid()) :: non_neg_integer()
   def start(parent) do
     {:ok, listen_socket} =
-      :gen_tcp.listen(0, [:binary, packet: :raw, active: false, reuseaddr: true])
+      :gen_tcp.listen(0, [
+        :binary,
+        packet: :raw,
+        active: false,
+        reuseaddr: true,
+        ip: {127, 0, 0, 1}
+      ])
 
     {:ok, port} = :inet.port(listen_socket)
     # The links stop the server and its connections at the end of the

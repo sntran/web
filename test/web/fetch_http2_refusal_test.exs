@@ -91,7 +91,8 @@ defmodule Web.FetchHTTP2RefusalTest do
     if transport == :ssl, do: "https://localhost:#{port}/", else: "http://localhost:#{port}/"
   end
 
-  defp listen(:gen_tcp), do: :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+  defp listen(:gen_tcp),
+    do: :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
 
   defp listen(:ssl) do
     :ssl.listen(0,
@@ -100,7 +101,8 @@ defmodule Web.FetchHTTP2RefusalTest do
       reuseaddr: true,
       certfile: Path.join(@ssl_directory, "test_server_cert.pem"),
       keyfile: Path.join(@ssl_directory, "test_server_key.pem"),
-      alpn_preferred_protocols: ["h2"]
+      alpn_preferred_protocols: ["h2"],
+      ip: {127, 0, 0, 1}
     )
   end
 

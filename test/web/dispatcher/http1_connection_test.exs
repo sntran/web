@@ -17,7 +17,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
   @cacertfile Path.join(@ssl_directory, "test_ca.pem")
 
   setup do
-    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false])
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
     {:ok, port} = :inet.port(listener)
     on_exit(fn -> :gen_tcp.close(listener) end)
     %{listener: listener, port: port}
@@ -406,7 +406,8 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
         options = [
           certfile: Path.join(@ssl_directory, "test_server_cert.pem"),
           keyfile: Path.join(@ssl_directory, "test_server_key.pem"),
-          reuseaddr: true
+          reuseaddr: true,
+          ip: {127, 0, 0, 1}
         ]
 
         options = if alpn, do: [alpn_preferred_protocols: alpn] ++ options, else: options
@@ -466,7 +467,8 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
           certfile: Path.join(@ssl_directory, "test_server_cert.pem"),
           keyfile: Path.join(@ssl_directory, "test_server_key.pem"),
           active: false,
-          reuseaddr: true
+          reuseaddr: true,
+          ip: {127, 0, 0, 1}
         )
 
       {:ok, {_address, port}} = :ssl.sockname(listener)
@@ -545,7 +547,8 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
           certfile: Path.join(@ssl_directory, "test_server_cert.pem"),
           keyfile: Path.join(@ssl_directory, "test_server_key.pem"),
           active: false,
-          reuseaddr: true
+          reuseaddr: true,
+          ip: {127, 0, 0, 1}
         )
 
       {:ok, {_address, port}} = :ssl.sockname(listener)
@@ -802,7 +805,8 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
         :ssl.listen(0,
           certfile: Path.join(@ssl_directory, "test_server_cert.pem"),
           keyfile: Path.join(@ssl_directory, "test_server_key.pem"),
-          reuseaddr: true
+          reuseaddr: true,
+          ip: {127, 0, 0, 1}
         )
 
       {:ok, {_address, port}} = :ssl.sockname(server)
@@ -913,7 +917,8 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
         versions: [:"tlsv1.2"],
         ciphers: old,
         mode: :binary,
-        active: false
+        active: false,
+        ip: {127, 0, 0, 1}
       )
 
     {:ok, {_address, port}} = :ssl.sockname(listener)

@@ -334,7 +334,9 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
     test "stops the connect of an aborted request, and gets back its slot" do
       # The server accepts the connection, and does not answer: the TLS
       # connect waits.
-      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, listener} =
+        :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
       {:ok, port} = :inet.port(listener)
       spawn_link(fn -> silent_server(listener) end)
 
@@ -417,7 +419,10 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
         ] do
       test "does not give a connection with #{name}" do
         set_env(:receive_timeout, 5_000)
-        {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+
+        {:ok, listener} =
+          :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
         {:ok, port} = :inet.port(listener)
         test = self()
 
@@ -514,7 +519,9 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
     test "keeps no small piece of the body as a part of a large message of the socket" do
       # Each chunk has 65 bytes of data after a chunk extension of 4 KiB: a
       # message of the socket has much more extension than data.
-      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, listener} =
+        :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
       {:ok, port} = :inet.port(listener)
       data = :binary.copy("d", 65)
       chunk = "41;a=" <> :binary.copy("e", 4_096) <> "\r\n" <> data <> "\r\n"
@@ -631,7 +638,10 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
     # on a new connection.
     defp closing_server do
       test = self()
-      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+
+      {:ok, listener} =
+        :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
       {:ok, port} = :inet.port(listener)
 
       spawn_link(fn ->
@@ -689,7 +699,9 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
     # the second with bytes that are no response. It answers a request on a
     # new connection.
     defp bad_answer_server do
-      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, listener} =
+        :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
       {:ok, port} = :inet.port(listener)
 
       spawn_link(fn ->
@@ -737,7 +749,10 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
     # in one write. Then it keeps the connection open.
     defp held_server do
       test = self()
-      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+
+      {:ok, listener} =
+        :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
       {:ok, port} = :inet.port(listener)
 
       spawn_link(fn ->
@@ -1052,7 +1067,9 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
     # and it answers each later stream with the status 200 and the body
     # "again".
     defp refusing_server(code) do
-      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, listener} =
+        :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
       {:ok, port} = :inet.port(listener)
 
       spawn_link(fn ->
@@ -1124,7 +1141,9 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
     # the body: it gives no message to the process of the request, and the
     # receive timeout does not start again.
     test "gives no message to a request for DATA frames with no data" do
-      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, listener} =
+        :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
       {:ok, port} = :inet.port(listener)
       test = self()
 
@@ -1279,7 +1298,9 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
 
       # The server accepts the connection, and does not answer.
       # A TLS connect waits for the answer of the server.
-      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, listener} =
+        :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
       {:ok, port} = :inet.port(listener)
       server = spawn_link(fn -> silent_server(listener) end)
       %{base: "https://localhost:#{port}", server: server, origin: origin(port, :https)}

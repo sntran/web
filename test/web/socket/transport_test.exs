@@ -96,11 +96,13 @@ defmodule Web.Socket.TransportTest do
     end)
   end
 
-  # A TLS server. It gives the server name of each handshake to the test
-  # (`nil` with no Server Name Indication), and keeps each connection open.
+  # A TLS server on 127.0.0.1, or on the address of the option `:ip`. It
+  # gives the server name of each handshake to the test (`nil` with no
+  # Server Name Indication), and keeps each connection open.
   defp tls_server(certificate, options \\ []) do
     test = self()
-    listen = [mode: :binary, active: false, reuseaddr: true] ++ options
+    {address, options} = Keyword.pop(options, :ip, {127, 0, 0, 1})
+    listen = [mode: :binary, active: false, reuseaddr: true, ip: address] ++ options
 
     {:ok, listener} = :ssl.listen(0, TestCertificates.listen_options(certificate) ++ listen)
     {:ok, {_address, port}} = :ssl.sockname(listener)
@@ -696,9 +698,12 @@ defmodule Web.Socket.TransportTest do
       assert {:error, {:tls_alert, {:bad_certificate, _text}}} =
                Transport.connect({127, 0, 0, 1}, port, [host: "example.com"] ++ options)
 
-      # The certificate does not have the address 127.0.0.2.
+      # The certificate does not have the address 127.0.0.2. A second
+      # server listens on that address.
+      other = tls_server(context.certificate, ip: {127, 0, 0, 2})
+
       assert {:error, {:tls_alert, {:bad_certificate, _text}}} =
-               Transport.connect({127, 0, 0, 2}, port, options)
+               Transport.connect({127, 0, 0, 2}, other, options)
 
       # The certificate authority is not a trusted authority.
       assert {:error, {:tls_alert, {:unknown_ca, _text}}} =
@@ -735,9 +740,9 @@ defmodule Web.Socket.TransportTest do
     end
 
     test "stops at a failure of the handshake", context do
-      # The server has each address of the loopback interface. Its
-      # certificate does not have the name `other.test`.
-      port = tls_server(context.certificate)
+      # The server has the first address, 127.0.0.2. Its certificate does
+      # not have the name `other.test`.
+      port = tls_server(context.certificate, ip: {127, 0, 0, 2})
       options = [tls: true, tls_options: context.trust]
 
       {result, calls} =

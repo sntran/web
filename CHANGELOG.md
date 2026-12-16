@@ -2436,6 +2436,73 @@ All notable changes to this project are documented in this file.
 - The CI workflow gives the token of each job only the permission to read
   the repository. Each action of the workflow has a full commit SHA, not a
   tag, because a tag can move to a different commit.
+- `Web.EventSource`: the field `retry` of an event stream does not convert
+  a value of more than 10 digits (after its leading zeros) to an integer.
+  Such a value gives 4294967295 ms, the longest reconnection time, as a
+  shorter value that is larger than 4294967295 ms. Before, a server could
+  send a value of more than approximately 1,262,000 digits: the
+  conversion stopped the event source with `SystemLimitError`, with no
+  event `error`, and the ready state stayed OPEN. The cost of the
+  conversion also grew faster than the length: 1,000,000 digits used the
+  processor for approximately 0.2 seconds.
+- `Web.EventSource` waits before each new connection for 500 ms at least,
+  the setting `config :web, event_source_min_reconnection_time: ms`.
+  After a network error before the response, each next failed attempt in
+  a row doubles the wait, up to the setting
+  `config :web, event_source_max_backoff: ms` (60000 ms by default), as
+  the exponential backoff that the HTML Standard permits. Before, a
+  server that sent `retry: 0` and ended each body at once, or a server
+  that closed each connection, got a new request with no wait: the event
+  source used the processor and the network with no stop. In a test with
+  `retry: 0`, 4 new connections took 4 ms before, and 2 seconds now.
+  `tla/EventSource.tla` has the backoff, and its
+  model check finds a wait with no backoff, a backoff with no limit, and
+  a count that an open connection does not start again.
+- `Web.EventSource` has a setting for the size of an event:
+  `config :web, event_source_max_event_size: bytes`. A line of the stream,
+  or the data of one event, that is larger than the setting fails the
+  connection: the ready state becomes CLOSED, the event `error` fires, the
+  connection closes, and the event source keeps none of its bytes. The
+  default is `:infinity`, thus the behavior does not change: a server can
+  send a line with no end, or an event with no end, that fills the memory
+  of the event source. The data buffer of the parser is now one binary,
+  with no list of the values of the fields `data`.
+- `Web.WebSocket` and `Web.WebSocketStream` keep one pong at most in the
+  writer, as RFC 6455 permits (section 5.5.3): a ping that comes while
+  the pong waits gets the pong of the last ping, when the writer sent the
+  pong before it. Before, the client wrote one pong for each ping: a
+  server that sent pings and did not read the pongs filled the mailbox of
+  the writer. In a test, 100,000 pings of 2 bytes gave 63,228 pongs that
+  waited, and a writer of 19 MB; now no pong waits, and the writer has
+  3 KB. `tla/WebSocket.tla` has the pong, and its model check finds a
+  pong in the writer for each ping, and a ping that waits and gets no
+  pong.
+- The data of a WebSocket message in fragments is one binary: each
+  fragment appends a copy of its bytes. Before, the client kept the
+  payload of each fragment as a part of the read of the socket: a server
+  could send a small fragment in each large read, and the message then
+  kept all the reads in memory, far more than the limit of
+  `web_socket_max_message_size`. In a test with a fragment of 65 bytes in
+  each read of 64 KiB, 32 reads kept 2,065,620 bytes before, and 2,129
+  bytes now. A message in one frame is a copy when its payload is less
+  than half of its read.
+- An empty continuation frame does not add to the memory of a WebSocket
+  message. Before, each empty fragment added to a list, with no limit,
+  because the size of the message did not change: 100,000 empty
+  fragments (200,000 bytes) gave 4 MB of memory to the process. Now they
+  give no memory.
+- The WebSocket client makes the deflate context of `permessage-deflate`
+  (approximately 256 KiB of zlib outside the heap) when it sends its first
+  message. Before, each connection with the extension made it at the
+  open: a server that accepted the extension on many connections that
+  send no message used 275,869 bytes for each one. Now a connection with
+  the extension and no send uses approximately 8 KiB more than a
+  connection without it.
+- The decoder of the WebSocket frames keeps the bytes of a frame that is
+  not complete in one binary. Before, it kept a list of the reads: 20,000
+  bytes of a frame that came one byte at a time used 967,344 bytes of
+  memory (48 bytes for each byte). Now they use no more memory than their
+  bytes.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

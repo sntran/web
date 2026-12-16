@@ -69,6 +69,13 @@ defmodule Web.Internal.WebSocket do
   # than the limit, and the decompression stops at the limit. The messages
   # of the client have no limit.
   #
+  # The memory of a message is near its size. The decoder keeps the bytes
+  # of a frame that is not complete in one binary (see
+  # `Web.Internal.WebSocket.Frame`), and the data of a message in
+  # fragments is one binary: each fragment appends a copy of its bytes.
+  # Thus a fragment does not keep the read of the socket that had it, and
+  # an empty fragment adds nothing.
+  #
   # ## The writes
   #
   # `send/2` adds the bytes to `bufferedAmount` and sends one message to
@@ -76,6 +83,10 @@ defmodule Web.Internal.WebSocket do
   # writer, which subtracts the bytes when the operating system took them.
   # A write of the writable stream of a `Web.WebSocketStream` is a call to
   # the engine: the writer answers it when the bytes left.
+  #
+  # The frames that the server causes have a limit in the writer: one pong
+  # (see `pong/2`) and one close frame. A server that sends pings and does
+  # not read the pongs thus cannot fill the mailbox of the writer.
   #
   # ## The closing handshake
   #
@@ -493,6 +504,8 @@ defmodule Web.Internal.WebSocket do
       failed: false,
       decoder: Frame.new(),
       message: nil,
+      # The pong in the writer: `nil`, `:sent`, or `{:next, payload}`.
+      pong: nil,
       max_message_size: limit,
       deflate: nil,
       active: false,
@@ -521,7 +534,8 @@ defmodule Web.Internal.WebSocket do
   # A write of the writable stream of a WebSocketStream.
   def handle_call({:write, opcode, bytes}, from, state) do
     if writable?(state) do
-      conn = Connection.write(state.conn, encode(state, opcode, bytes), {:reply, from})
+      {frame, state} = encode(state, opcode, bytes)
+      conn = Connection.write(state.conn, frame, {:reply, from})
       {:noreply, %{state | conn: conn}}
     else
       {:reply, :ok, state}
@@ -548,7 +562,8 @@ defmodule Web.Internal.WebSocket do
   def handle_cast({:send, opcode, bytes}, state) do
     if writable?(state) do
       done = {:sent, state.cells, @buffered, byte_size(bytes)}
-      conn = Connection.write(state.conn, encode(state, opcode, bytes), done)
+      {frame, state} = encode(state, opcode, bytes)
+      conn = Connection.write(state.conn, frame, done)
       {:noreply, %{state | conn: conn}}
     else
       {:noreply, state}
@@ -626,6 +641,9 @@ defmodule Web.Internal.WebSocket do
 
       {:done, :flush} ->
         finish(closed(state, false, 1006, "", true))
+
+      {:done, :pong} ->
+        finish(pong_sent(state))
 
       :unknown ->
         {:noreply, state}
@@ -964,7 +982,7 @@ defmodule Web.Internal.WebSocket do
   defp frame(state, {_fin, _rsv1, 0xA, _payload}), do: state
 
   defp frame(%{message: nil} = state, {fin, rsv1, opcode, payload}) when opcode in [1, 2] do
-    message = %{opcode: opcode, compressed: rsv1, parts: [], size: 0, tail: ""}
+    message = %{opcode: opcode, compressed: rsv1, data: "", size: 0, tail: ""}
 
     if rsv1 and state.deflate == nil,
       do: fail(state, 1002),
@@ -978,13 +996,28 @@ defmodule Web.Internal.WebSocket do
   # on a continuation.
   defp frame(state, _frame), do: fail(state, 1002)
 
-  # An automatic pong for each ping, until the client sent its close
-  # frame.
+  # An automatic pong, until the client sent its close frame. The writer
+  # has one pong at most, as RFC 6455 permits (section 5.5.3): a ping that
+  # comes while the writer has a pong waits, and a later ping takes its
+  # place. When the writer sent the pong, the engine gives it the pong of
+  # the ping that waits. Thus a server that sends pings and does not read
+  # cannot fill the writer. The payload that waits is a copy: it does not
+  # keep the bytes of the read.
   defp pong(%{sent_close: true} = state, _payload), do: state
+  defp pong(%{pong: nil} = state, payload), do: write_pong(state, payload)
+  defp pong(state, payload), do: %{state | pong: {:next, :binary.copy(payload)}}
 
-  defp pong(state, payload) do
-    %{state | conn: Connection.write(state.conn, Frame.encode(Frame.opcode(:pong), payload), nil)}
+  defp write_pong(state, payload) do
+    frame = Frame.encode(Frame.opcode(:pong), payload)
+    %{state | conn: Connection.write(state.conn, frame, {:notify, :pong}), pong: :sent}
   end
+
+  # The writer sent the pong. After the close frame of the client, the
+  # ping that waits gets no pong.
+  defp pong_sent(%{pong: {:next, payload}, sent_close: false} = state),
+    do: write_pong(state, payload)
+
+  defp pong_sent(state), do: %{state | pong: nil}
 
   # A text message is UTF-8: the check examines each fragment, thus it
   # fails at the first bad fragment. The size of a message is the size of
@@ -993,7 +1026,7 @@ defmodule Web.Internal.WebSocket do
     with {:ok, data} <- decompress(state, message, payload, fin),
          {:ok, tail} <- utf8(message, data) do
       size = message.size + byte_size(data)
-      message = %{message | parts: [data | message.parts], size: size, tail: tail}
+      message = %{message | data: append(message.data, data, fin), size: size, tail: tail}
 
       cond do
         not fin -> %{state | message: message}
@@ -1003,6 +1036,22 @@ defmodule Web.Internal.WebSocket do
     else
       {:error, code} -> fail(state, code)
     end
+  end
+
+  # The data of a message is one binary, not a list of the fragments. The
+  # first fragment is a copy, and each next fragment appends its bytes: the
+  # runtime appends in place. Thus a message keeps no read of the socket,
+  # its memory is near its size, and an empty fragment adds nothing. The
+  # payload of a frame is a part of the read of the socket, with no copy:
+  # a message in one frame is a copy only when its payload is less than
+  # half of that read.
+  defp append("", data, true), do: own(data)
+  defp append(message_data, data, _fin), do: <<message_data::binary, data::binary>>
+
+  defp own(data) do
+    if :binary.referenced_byte_size(data) > 2 * byte_size(data),
+      do: :binary.copy(data),
+      else: data
   end
 
   defp decompress(_state, %{compressed: false}, payload, _fin), do: {:ok, payload}
@@ -1037,14 +1086,12 @@ defmodule Web.Internal.WebSocket do
   # when the ready state is not OPEN. After the stop of the holder, the
   # ready state is not OPEN.
   defp deliver(%{mode: :socket} = state, message) do
-    data = message.parts |> Enum.reverse() |> IO.iodata_to_binary()
-    queue_task(state, {:message, message.opcode, data})
+    queue_task(state, {:message, message.opcode, message.data})
   end
 
   defp deliver(state, message) do
     if ready_state(state.cells) == @open do
-      data = message.parts |> Enum.reverse() |> IO.iodata_to_binary()
-      deliver(state, message.opcode, data)
+      deliver(state, message.opcode, message.data)
     else
       state
     end
@@ -1133,10 +1180,15 @@ defmodule Web.Internal.WebSocket do
     do: state.phase == :open and not state.sent_close and state.received_close == nil
 
   # One frame for each message, compressed when the extension is in use.
+  # The first compressed message makes the deflate context: see
+  # `Web.Internal.WebSocket.Deflate`.
   defp encode(state, opcode, bytes) do
     case state.deflate && Deflate.compress(state.deflate, bytes) do
-      {:ok, compressed} -> Frame.encode(opcode, compressed, true)
-      _no_compression -> Frame.encode(opcode, bytes)
+      {:ok, compressed, deflate} ->
+        {Frame.encode(opcode, compressed, true), %{state | deflate: deflate}}
+
+      _no_compression ->
+        {Frame.encode(opcode, bytes), state}
     end
   end
 end

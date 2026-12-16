@@ -22,6 +22,13 @@
 (* "pong", "close", and "flush" (a notice to the engine after the frames     *)
 (* before it). The writer sends them in sequence (the sequence sent).        *)
 (*                                                                           *)
+(* The writer has one pong at most (RFC 6455, section 5.5.3). The engine    *)
+(* gives a pong to the writer, and the writer tells the engine when it sent *)
+(* it (the notice of the pong). A ping that comes before the notice waits   *)
+(* (the variable pong is "next"): at the notice, the engine gives the pong  *)
+(* of the last ping that waits. Thus a server that sends pings and does not *)
+(* read the pongs cannot fill the writer.                                   *)
+(*                                                                           *)
 (* The variable phase is the engine:                                        *)
 (*                                                                           *)
 (*   "connecting" - the handshake runs;                                     *)
@@ -68,11 +75,20 @@ VARIABLES
     wasClean,     \* the field wasClean of the event close
     closeCalled,  \* TRUE after a close/3 that changed the ready state
     pull,         \* Mode "stream": TRUE while a pull waits for a chunk
-    queued        \* Mode "stream": the chunks in the queue of the readable
+    queued,       \* Mode "stream": the chunks in the queue of the readable
+    pong,         \* the pong of the engine: "none", "sent" (in the writer),
+                  \* or "next" (a ping waits for the notice of the pong)
+    pongDone,     \* TRUE while the notice of the pong is in the mailbox
+    unanswered    \* TRUE when the writer did not send a pong after the
+                  \* last ping that the engine read
 
 vars == <<ready, phase, answer, wire, frames, inbox, out, sent, sends, buffered,
           sentClose, receivedClose, failed, timer, flushDone, holderAlive,
-          holderDown, events, wasClean, closeCalled, pull, queued>>
+          holderDown, events, wasClean, closeCalled, pull, queued, pong, pongDone,
+          unanswered>>
+
+\* The variables of the pong.
+pongVars == <<pong, pongDone, unanswered>>
 
 Init ==
     /\ ready = "connecting"
@@ -97,6 +113,9 @@ Init ==
     /\ closeCalled = FALSE
     /\ pull = FALSE
     /\ queued = 0
+    /\ pong = "none"
+    /\ pongDone = FALSE
+    /\ unanswered = FALSE
 
 Running == phase # "stopped"
 
@@ -157,12 +176,14 @@ Opened ==
             /\ UNCHANGED pull
     /\ UNCHANGED <<answer, wire, frames, inbox, sent, sends, sentClose, receivedClose,
                    failed, flushDone, holderAlive, holderDown, closeCalled, queued>>
+    /\ UNCHANGED pongVars
 
 Refused ==
     /\ phase = "connecting" /\ answer = "refuse"
     /\ Closed(FALSE, TRUE)
     /\ UNCHANGED <<answer, wire, frames, inbox, sent, sends, sentClose, receivedClose,
                    failed, flushDone, holderAlive, holderDown, closeCalled, pull, queued>>
+    /\ UNCHANGED pongVars
 
 \* A message of close/3 or send/2.
 HandleInbox ==
@@ -180,6 +201,7 @@ HandleInbox ==
        ELSE UNCHANGED <<ready, phase, timer, out, buffered, sentClose, events, wasClean>>
     /\ UNCHANGED <<answer, wire, frames, sent, sends, receivedClose, failed, flushDone,
                    holderAlive, holderDown, closeCalled, pull, queued>>
+    /\ UNCHANGED pongVars
 
 \* The backpressure: a Web.WebSocket reads each frame; a Web.WebSocketStream
 \* reads a frame for a pull, or when the messages are discarded.
@@ -195,11 +217,20 @@ Deliver ==
             /\ pull' = FALSE
        ELSE UNCHANGED <<events, queued, pull>>
     /\ UNCHANGED <<ready, phase, out, sentClose, receivedClose, failed, timer, buffered,
-                   wasClean>>
+                   wasClean, pong, unanswered>>
 
-\* An automatic pong, until the client sent its close frame.
+\* An automatic pong, until the client sent its close frame. When the writer
+\* has a pong, the ping waits for the notice of that pong.
 Pong ==
-    /\ out' = IF sentClose /\ Bug # "pong_after_close" THEN out ELSE Append(out, "pong")
+    /\ IF sentClose /\ Bug # "pong_after_close"
+       THEN UNCHANGED <<out, pong, unanswered>>
+       ELSE IF pong = "none" \/ Bug = "pong_each_ping"
+       THEN /\ out' = Append(out, "pong")
+            /\ pong' = "sent"
+            /\ unanswered' = TRUE
+       ELSE /\ pong' = "next"
+            /\ unanswered' = TRUE
+            /\ UNCHANGED out
     /\ UNCHANGED <<ready, phase, sentClose, receivedClose, failed, timer, buffered,
                    events, wasClean, pull, queued>>
 
@@ -212,7 +243,8 @@ CloseFrame ==
     /\ out' = IF sentClose /\ Bug # "echo_after_close" THEN out ELSE Append(out, "close")
     /\ sentClose' = TRUE
     /\ timer' = IF Bug = "no_linger_timer" THEN timer ELSE "linger"
-    /\ UNCHANGED <<phase, failed, buffered, events, wasClean, pull, queued>>
+    /\ UNCHANGED <<phase, failed, buffered, events, wasClean, pull, queued, pong,
+                   unanswered>>
 
 \* The steps "fail the WebSocket connection": a close frame when the client
 \* sent none, then the notice. The engine closes the connection at the
@@ -223,7 +255,8 @@ Fail ==
     /\ sentClose' = TRUE
     /\ Closing
     /\ timer' = "flush"
-    /\ UNCHANGED <<phase, receivedClose, buffered, events, wasClean, pull, queued>>
+    /\ UNCHANGED <<phase, receivedClose, buffered, events, wasClean, pull, queued, pong,
+                   unanswered>>
 
 \* The close of the TCP connection. After the two close frames, the close
 \* is clean.
@@ -231,7 +264,7 @@ Lost ==
     /\ IF receivedClose /\ sentClose /\ Bug # "unclean_after_handshake"
        THEN Closed(TRUE, FALSE)
        ELSE Closed(FALSE, failed)
-    /\ UNCHANGED <<sentClose, receivedClose, failed, pull, queued>>
+    /\ UNCHANGED <<sentClose, receivedClose, failed, pull, queued, pong, unanswered>>
 
 \* The engine reads the next frame. After the close frame of the server, or
 \* after a failure, the frames go: the engine reads only to see the close
@@ -244,15 +277,16 @@ ReadFrame ==
        IF f = "eof" THEN Lost
        ELSE IF receivedClose \/ failed
        THEN UNCHANGED <<ready, phase, out, sentClose, receivedClose, failed, timer,
-                        buffered, events, wasClean, pull, queued>>
+                        buffered, events, wasClean, pull, queued, pong, unanswered>>
        ELSE IF f = "msg" THEN Deliver
        ELSE IF f = "ping" THEN Pong
        ELSE IF f = "close" THEN CloseFrame
        ELSE Fail
     /\ UNCHANGED <<answer, frames, inbox, sent, sends, flushDone, holderAlive,
-                   holderDown, closeCalled>>
+                   holderDown, closeCalled, pongDone>>
 
-\* The writer sends the next frame. A message leaves bufferedAmount.
+\* The writer sends the next frame. A message leaves bufferedAmount. After a
+\* pong, the writer sends the notice of the pong to the engine.
 WriterStep ==
     /\ out # <<>>
     /\ out' = Tail(out)
@@ -262,9 +296,27 @@ WriterStep ==
        ELSE /\ sent' = Append(sent, Head(out))
             /\ buffered' = IF Head(out) = "msg" THEN buffered - 1 ELSE buffered
             /\ UNCHANGED flushDone
+    /\ IF Head(out) = "pong"
+       THEN /\ pongDone' = TRUE
+            /\ unanswered' = (pong = "next" \/ Count(Tail(out), "pong") > 0)
+       ELSE UNCHANGED <<pongDone, unanswered>>
     /\ UNCHANGED <<ready, phase, answer, wire, frames, inbox, sends, sentClose,
                    receivedClose, failed, timer, holderAlive, holderDown, events,
-                   wasClean, closeCalled, pull, queued>>
+                   wasClean, closeCalled, pull, queued, pong>>
+
+\* The notice of the pong: the pong of the last ping that waits goes to the
+\* writer, unless the client sent its close frame.
+HandlePongDone ==
+    /\ pongDone /\ Running
+    /\ pongDone' = FALSE
+    /\ IF pong = "next" /\ ~sentClose /\ Bug # "drop_next_pong"
+       THEN /\ out' = Append(out, "pong")
+            /\ pong' = "sent"
+       ELSE /\ pong' = "none"
+            /\ UNCHANGED out
+    /\ UNCHANGED <<ready, phase, answer, wire, frames, inbox, sent, sends, buffered,
+                   sentClose, receivedClose, failed, timer, flushDone, holderAlive,
+                   holderDown, events, wasClean, closeCalled, pull, queued, unanswered>>
 
 \* The notice of the writer after the close frame of a failure.
 HandleFlush ==
@@ -273,6 +325,7 @@ HandleFlush ==
     /\ Closed(FALSE, TRUE)
     /\ UNCHANGED <<answer, wire, frames, inbox, sent, sends, sentClose, receivedClose,
                    failed, holderAlive, holderDown, closeCalled, pull, queued>>
+    /\ UNCHANGED pongVars
 
 \* The end of the timer: after the two close frames the close is clean.
 TimerFires ==
@@ -280,6 +333,7 @@ TimerFires ==
     /\ IF timer = "linger" THEN Closed(TRUE, FALSE) ELSE Closed(FALSE, failed)
     /\ UNCHANGED <<answer, wire, frames, inbox, sent, sends, sentClose, receivedClose,
                    failed, flushDone, holderAlive, holderDown, closeCalled, pull, queued>>
+    /\ UNCHANGED pongVars
 
 \* The engine gets the stop of the holder: during the connect, it stops;
 \* else it starts the closing handshake, when it did not send its close
@@ -299,6 +353,7 @@ HandleHolderDown ==
     /\ UNCHANGED <<answer, wire, frames, inbox, sent, sends, buffered, receivedClose,
                    failed, flushDone, holderAlive, events, wasClean, closeCalled,
                    pull, queued>>
+    /\ UNCHANGED pongVars
 
 -----------------------------------------------------------------------------
 \* The steps of the server
@@ -309,6 +364,7 @@ ServerAnswer(a) ==
     /\ UNCHANGED <<ready, phase, wire, frames, inbox, out, sent, sends, buffered,
                    sentClose, receivedClose, failed, timer, flushDone, holderAlive,
                    holderDown, events, wasClean, closeCalled, pull, queued>>
+    /\ UNCHANGED pongVars
 
 \* A frame, or the close of the TCP connection (no frame after it).
 ServerSends(f) ==
@@ -320,6 +376,7 @@ ServerSends(f) ==
     /\ UNCHANGED <<ready, phase, answer, inbox, out, sent, sends, buffered, sentClose,
                    receivedClose, failed, timer, flushDone, holderAlive, holderDown,
                    events, wasClean, closeCalled, pull, queued>>
+    /\ UNCHANGED pongVars
 
 -----------------------------------------------------------------------------
 \* The steps of the other processes
@@ -334,6 +391,7 @@ CallClose ==
     /\ UNCHANGED <<phase, answer, wire, frames, out, sent, sends, buffered, sentClose,
                    receivedClose, failed, timer, flushDone, holderAlive, holderDown,
                    events, wasClean, pull, queued>>
+    /\ UNCHANGED pongVars
 
 \* send/2: an error in the state CONNECTING. Else the bytes go to
 \* bufferedAmount, and the message goes to the engine only in the state
@@ -346,6 +404,7 @@ CallSend ==
     /\ UNCHANGED <<ready, phase, answer, wire, frames, out, sent, sentClose,
                    receivedClose, failed, timer, flushDone, holderAlive, holderDown,
                    events, wasClean, closeCalled, pull, queued>>
+    /\ UNCHANGED pongVars
 
 \* Mode "stream": a read of the readable stream. Then its queue has space,
 \* and it pulls, unless it closed.
@@ -356,6 +415,7 @@ ReaderRead ==
     /\ UNCHANGED <<ready, phase, answer, wire, frames, inbox, out, sent, sends,
                    buffered, sentClose, receivedClose, failed, timer, flushDone,
                    holderAlive, holderDown, events, wasClean, closeCalled>>
+    /\ UNCHANGED pongVars
 
 HolderStops ==
     /\ holderAlive
@@ -363,10 +423,11 @@ HolderStops ==
     /\ UNCHANGED <<ready, phase, answer, wire, frames, inbox, out, sent, sends,
                    buffered, sentClose, receivedClose, failed, timer, flushDone,
                    holderDown, events, wasClean, closeCalled, pull, queued>>
+    /\ UNCHANGED pongVars
 
 Next ==
     \/ Opened \/ Refused \/ HandleInbox \/ ReadFrame \/ WriterStep
-    \/ HandleFlush \/ TimerFires \/ HandleHolderDown
+    \/ HandleFlush \/ HandlePongDone \/ TimerFires \/ HandleHolderDown
     \/ \E a \in {"accept", "refuse"} : ServerAnswer(a)
     \/ \E f \in {"msg", "ping", "close", "bad", "eof"} : ServerSends(f)
     \/ CallClose \/ CallSend \/ ReaderRead \/ HolderStops
@@ -378,7 +439,7 @@ Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(Opened) /\ WF_vars(Refused) /\ WF_vars(HandleInbox)
     /\ WF_vars(ReadFrame) /\ WF_vars(WriterStep) /\ WF_vars(HandleFlush)
-    /\ WF_vars(TimerFires) /\ WF_vars(HandleHolderDown)
+    /\ WF_vars(HandlePongDone) /\ WF_vars(TimerFires) /\ WF_vars(HandleHolderDown)
 
 -----------------------------------------------------------------------------
 \* Properties
@@ -390,6 +451,9 @@ TypeOK ==
     /\ timer \in {"none", "closing", "linger", "flush"}
     /\ buffered \in 0..MaxSends
     /\ queued \in 0..(MaxFrames + 1)
+    /\ pong \in {"none", "sent", "next"}
+    /\ pongDone \in BOOLEAN
+    /\ unanswered \in BOOLEAN
 
 \* The ready state agrees with the engine.
 ReadyState ==
@@ -429,6 +493,9 @@ BufferedCount == buffered = sends - Count(sent, "msg")
 \* Mode "stream": the queue of the readable has one chunk at most.
 QueueBound == queued <= 1
 
+\* The writer has one pong at most: the pings of the server do not fill it.
+OnePong == Count(out, "pong") <= 1
+
 \* A message only in the state OPEN.
 NoMessageAfterOpen ==
     [][Len(events') > Len(events) /\ events'[Len(events')] = "message"
@@ -444,4 +511,8 @@ CloseEnds == ready = "closing" ~> ready = "closed"
 
 \* The stop of the holder stops the process.
 HolderStopEnds == ~holderAlive ~> ~Running
+
+\* The writer sends a pong after the last ping that the engine read, unless
+\* the client sent its close frame, or the process stopped.
+PingAnswered == unanswered ~> (~unanswered \/ sentClose \/ ~Running)
 =============================================================================

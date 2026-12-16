@@ -21,8 +21,13 @@ defmodule Web.Internal.WebSocket.Frame do
   #
   # The decoder keeps the bytes of a frame that is not complete. The bytes
   # come in pieces of any size: each split of the same bytes gives the same
-  # frames and the same error. The pieces of a large frame stay in a list
-  # until the frame is complete: then the decoder joins them one time.
+  # frames and the same error. The bytes are one binary: each piece appends
+  # its bytes. The runtime appends in place, thus the cost is linear in the
+  # size of the frame, and a piece of one byte costs one byte. A list of the
+  # pieces would cost a list cell and a binary for each piece: a server
+  # that sends a large frame one byte at a time would make the memory grow
+  # to many times the size of the bytes. The decoder examines the bytes
+  # only when it has the size that the next examination needs.
   #
   # `next/3` gives one frame at a time. It examines the header of a frame
   # before its payload arrives, thus a bad header fails at once. The
@@ -44,20 +49,13 @@ defmodule Web.Internal.WebSocket.Frame do
   # The size of the key block of the mask: 2048 copies of the key.
   @block_size 8192
 
-  defstruct buffer: "", queue: [], queued: 0, need: 2
+  defstruct buffer: "", need: 2
 
   @typedoc """
-  The state of the decoder: `buffer` has the bytes that the decoder
-  examines, `queue` the pieces that came after them (in reverse sequence),
-  `queued` their size, and `need` the size of `buffer` and `queue` that
-  the next examination needs.
+  The state of the decoder: `buffer` has the bytes that the decoder did not
+  decode, and `need` the size of `buffer` that the next examination needs.
   """
-  @type t :: %__MODULE__{
-          buffer: binary(),
-          queue: [binary()],
-          queued: non_neg_integer(),
-          need: pos_integer()
-        }
+  @type t :: %__MODULE__{buffer: binary(), need: pos_integer()}
 
   @typedoc "A frame: the bit FIN, the bit RSV1, the opcode, and the payload."
   @type frame :: {boolean(), boolean(), 0..15, binary()}
@@ -130,17 +128,10 @@ defmodule Web.Internal.WebSocket.Frame do
   @doc "Adds bytes from the server."
   @spec feed(t(), binary()) :: t()
   def feed(decoder, ""), do: decoder
+  def feed(%__MODULE__{buffer: ""} = decoder, data), do: %{decoder | buffer: data}
 
-  def feed(%__MODULE__{} = decoder, data) do
-    queued = decoder.queued + byte_size(data)
-
-    if byte_size(decoder.buffer) + queued >= decoder.need do
-      buffer = IO.iodata_to_binary([decoder.buffer | Enum.reverse([data | decoder.queue])])
-      %{decoder | buffer: buffer, queue: [], queued: 0}
-    else
-      %{decoder | queue: [data | decoder.queue], queued: queued}
-    end
-  end
+  def feed(%__MODULE__{buffer: buffer} = decoder, data),
+    do: %{decoder | buffer: <<buffer::binary, data::binary>>}
 
   @doc """
   Gives the next frame. `{:more, decoder}` tells that the frame is not

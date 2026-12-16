@@ -66,6 +66,18 @@ defmodule Web.WebSocketDeflateTest do
       assert inflate(z, third) == <<1, 2, 3>>
     end
 
+    # The deflate context of zlib has approximately 256 KiB: a connection
+    # that sends no message does not keep one.
+    test "the deflate context comes with the first message", %{url: url} do
+      {socket, conn} = open(url, "permessage-deflate")
+      assert %{deflate: {:unused, 15}} = :sys.get_state(socket.address).deflate
+      WebSocket.send(socket, "first")
+      assert_receive {:client_frame, ^conn, %{rsv: 4, payload: payload}}
+      assert inflate(server_inflate(), payload) == "first"
+      assert %{deflate: deflate} = :sys.get_state(socket.address).deflate
+      assert is_reference(deflate)
+    end
+
     test "client_no_context_takeover: each message has a new context", %{url: url} do
       {socket, conn} = open(url, "permessage-deflate; client_no_context_takeover")
       text = :binary.copy("compress me ", 50)

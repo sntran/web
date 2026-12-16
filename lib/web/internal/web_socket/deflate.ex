@@ -24,6 +24,13 @@ defmodule Web.Internal.WebSocket.Deflate do
   # bits), thus with `client_max_window_bits=8` the client sends each
   # message with no compression: the RFC permits it (section 6).
   #
+  # The deflate context uses approximately 256 KiB of memory outside the
+  # heap (zlib allocates its window and its hash tables at
+  # `deflateInit`). Thus the client makes it only for its first message: a
+  # connection that sends no message does not keep it. A server that opens
+  # many connections with the extension, and a client that only reads,
+  # then use the memory of the inflate context only.
+  #
   # The inflate context has a window of 15 bits. It decompresses the data
   # of each smaller window, thus `server_max_window_bits` has no effect on
   # it. It keeps its history between the messages: with
@@ -48,8 +55,16 @@ defmodule Web.Internal.WebSocket.Deflate do
           client_max_window_bits: nil | 8..15
         }
 
-  @typedoc "The compression contexts of one connection."
-  @type t :: %{deflate: reference() | nil, inflate: reference(), reset?: boolean()}
+  @typedoc """
+  The compression contexts of one connection. `deflate` is the deflate
+  context, `{:unused, bits}` before the first message of the client, or
+  `nil` when the client sends each message with no compression.
+  """
+  @type t :: %{
+          deflate: reference() | {:unused, 9..15} | nil,
+          inflate: reference(),
+          reset?: boolean()
+        }
 
   @doc "The value of the header `Sec-WebSocket-Extensions` of the request."
   @spec offer() :: String.t()
@@ -207,34 +222,39 @@ defmodule Web.Internal.WebSocket.Deflate do
   # The contexts
   # ---------------------------------------------------------------------------
 
-  @doc "The contexts of a connection with the parameters of the response."
+  @doc """
+  The contexts of a connection with the parameters of the response. The
+  deflate context comes with the first message: see `compress/2`.
+  """
   @spec new(params()) :: t()
   def new(params) do
     inflate = :zlib.open()
     :ok = :zlib.inflateInit(inflate, -15)
     reset? = params.client_no_context_takeover
-    %{deflate: deflate(params.client_max_window_bits), inflate: inflate, reset?: reset?}
+    %{deflate: deflate_bits(params.client_max_window_bits), inflate: inflate, reset?: reset?}
   end
 
-  defp deflate(8), do: nil
-
-  defp deflate(bits) do
-    deflate = :zlib.open()
-    :ok = :zlib.deflateInit(deflate, :default, :deflated, -(bits || 15), 8, :default)
-    deflate
-  end
+  defp deflate_bits(8), do: nil
+  defp deflate_bits(bits), do: {:unused, bits || 15}
 
   @doc """
-  Compresses the payload of one message. Returns `:none` when the client
+  Compresses the payload of one message, and gives the new contexts. The
+  first message makes the deflate context. Returns `:none` when the client
   sends the message with no compression.
   """
-  @spec compress(t(), binary()) :: {:ok, binary()} | :none
+  @spec compress(t(), binary()) :: {:ok, binary(), t()} | :none
   def compress(%{deflate: nil}, _data), do: :none
+
+  def compress(%{deflate: {:unused, bits}} = contexts, data) do
+    deflate = :zlib.open()
+    :ok = :zlib.deflateInit(deflate, :default, :deflated, -bits, 8, :default)
+    compress(%{contexts | deflate: deflate}, data)
+  end
 
   def compress(%{deflate: deflate} = contexts, data) do
     output = IO.iodata_to_binary(:zlib.deflate(deflate, data, :sync))
     if contexts.reset?, do: :ok = :zlib.deflateReset(deflate)
-    {:ok, binary_part(output, 0, byte_size(output) - 4)}
+    {:ok, binary_part(output, 0, byte_size(output) - 4), contexts}
   end
 
   @doc """
@@ -278,7 +298,7 @@ defmodule Web.Internal.WebSocket.Deflate do
 
   def close(contexts) do
     :zlib.close(contexts.inflate)
-    if contexts.deflate, do: :zlib.close(contexts.deflate)
+    if is_reference(contexts.deflate), do: :zlib.close(contexts.deflate)
     :ok
   end
 end

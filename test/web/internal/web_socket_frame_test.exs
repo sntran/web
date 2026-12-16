@@ -95,6 +95,33 @@ defmodule Web.Internal.WebSocket.FrameTest do
       end
     end
 
+    test "a frame in pieces of one byte is one binary, not a list of the pieces" do
+      bytes = <<0x82, 126, 1_000::16>> <> :binary.copy("b", 1_000)
+      <<pieces::binary-size(1_003), last>> = bytes
+
+      decoder =
+        for <<byte <- pieces>>, reduce: Frame.new() do
+          decoder ->
+            {:more, decoder} = Frame.next(Frame.feed(decoder, <<byte>>))
+            decoder
+        end
+
+      assert byte_size(decoder.buffer) == 1_003
+      # The words of the decoder on the heap: the bytes are outside it.
+      assert :erts_debug.flat_size(decoder) < 100
+
+      assert {:ok, {true, false, 2, payload}, _decoder} =
+               Frame.next(Frame.feed(decoder, <<last>>))
+
+      assert payload == :binary.copy("b", 1_000)
+    end
+
+    test "the first piece is the buffer, with no copy" do
+      piece = <<0x81, 126, 1_000::16>> <> :binary.copy("a", 500)
+      assert :erts_debug.same(Frame.feed(Frame.new(), piece).buffer, piece)
+      assert Frame.feed(Frame.new(), "") == Frame.new()
+    end
+
     test "waits for the bytes of an extended length" do
       assert decode([<<0x82, 126, 0>>]) == []
       assert decode([<<0x82, 127, 0, 0>>]) == []
@@ -389,8 +416,8 @@ defmodule Web.Internal.WebSocket.FrameTest do
       contexts = Deflate.new(params())
       z = server_inflate()
       text = :binary.copy("hello websocket ", 20)
-      {:ok, first} = Deflate.compress(contexts, text)
-      {:ok, second} = Deflate.compress(contexts, text)
+      {:ok, first, contexts} = Deflate.compress(contexts, text)
+      {:ok, second, contexts} = Deflate.compress(contexts, text)
       assert byte_size(second) < byte_size(first)
       # The client removes the last four bytes 00 00 FF FF (RFC 7692,
       # section 7.2.1).
@@ -403,11 +430,22 @@ defmodule Web.Internal.WebSocket.FrameTest do
     test "client_no_context_takeover starts the context again for each message" do
       contexts = Deflate.new(params(client_no_context_takeover: true))
       text = :binary.copy("hello websocket ", 20)
-      {:ok, first} = Deflate.compress(contexts, text)
-      {:ok, second} = Deflate.compress(contexts, text)
+      {:ok, first, contexts} = Deflate.compress(contexts, text)
+      {:ok, second, contexts} = Deflate.compress(contexts, text)
       assert first == second
       assert inflate(server_inflate(), second) == text
       Deflate.close(contexts)
+    end
+
+    test "the deflate context comes with the first message" do
+      contexts = Deflate.new(params())
+      assert contexts.deflate == {:unused, 15}
+      assert Deflate.new(params(client_max_window_bits: 10)).deflate == {:unused, 10}
+      {:ok, _data, contexts} = Deflate.compress(contexts, "a")
+      assert is_reference(contexts.deflate)
+      {:ok, _data, ^contexts} = Deflate.compress(contexts, "b")
+      assert Deflate.close(contexts) == :ok
+      assert Deflate.close(Deflate.new(params())) == :ok
     end
 
     test "client_max_window_bits=8 sends the messages with no compression" do
@@ -424,7 +462,7 @@ defmodule Web.Internal.WebSocket.FrameTest do
       # time, thus it must find each earlier byte in its window of 9 bits.
       block = :crypto.strong_rand_bytes(1_000)
       text = block <> block
-      {:ok, data} = Deflate.compress(contexts, text)
+      {:ok, data, contexts} = Deflate.compress(contexts, text)
       z = :zlib.open()
       :ok = :zlib.inflateInit(z, -9)
 

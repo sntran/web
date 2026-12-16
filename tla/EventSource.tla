@@ -19,6 +19,14 @@
 (* the body, a network error) is the step of the process that gets its      *)
 (* message. The listeners run in that step.                                 *)
 (*                                                                           *)
+(* The wait before a new connection is a number of reconnection times. An   *)
+(* attempt fails when its fetch gives a network error before a response.    *)
+(* The first failed attempt waits one reconnection time; each next failed   *)
+(* attempt in a row doubles the wait, up to Cap reconnection times. A       *)
+(* response that opens the connection starts the count again. A line or    *)
+(* the data of an event that is larger than the limit of the setting        *)
+(* event_source_max_event_size fails the connection.                        *)
+(*                                                                           *)
 (* The constant Bug is "none" for the design. Each other value removes one  *)
 (* rule of the design.                                                       *)
 EXTENDS Naturals, Sequences
@@ -27,6 +35,7 @@ CONSTANTS
     Ids,          \* the values of the fields id of the stream; "" clears the ID
     MaxFetches,   \* the largest number of fetches
     MaxEvents,    \* the largest number of blocks of the streams
+    Cap,          \* the longest wait of the backoff, in reconnection times
     Bug           \* "none", or the name of a rule to remove
 
 VARIABLES
@@ -43,10 +52,26 @@ VARIABLES
     blocks,       \* the number of blocks of the streams
     closeCalled,  \* TRUE after close/1 returned
     closeSent,    \* TRUE while the message of close/1 is in the mailbox
-    refused       \* TRUE after a response that is not an event stream
+    refused,      \* TRUE after a failure of the connection
+    failures,     \* the count of failed attempts in a row of the process
+    wait,         \* the time of the last wait, in reconnection times
+    lastFailed    \* TRUE when the last attempt failed (for the properties)
 
 vars == <<ready, phase, fetches, timer, events, lastId, streamId, header,
-          requests, blocks, closeCalled, closeSent, refused>>
+          requests, blocks, closeCalled, closeSent, refused, failures, wait,
+          lastFailed>>
+
+RECURSIVE Pow2(_)
+Pow2(n) == IF n = 0 THEN 1 ELSE 2 * Pow2(n - 1)
+
+Min(a, b) == IF a < b THEN a ELSE b
+Max(a, b) == IF a > b THEN a ELSE b
+
+\* The wait after `n` failed attempts in a row, in reconnection times.
+Delay(n) ==
+    CASE Bug = "no_backoff" -> 1
+      [] Bug = "no_cap" -> Pow2(Max(n - 1, 0))
+      [] OTHER -> Max(1, Min(Pow2(Max(n - 1, 0)), Cap))
 
 Init ==
     /\ ready = "connecting"
@@ -62,6 +87,9 @@ Init ==
     /\ closeCalled = FALSE
     /\ closeSent = FALSE
     /\ refused = FALSE
+    /\ failures = 0
+    /\ wait = 1
+    /\ lastFailed = FALSE
 
 \* The process does a step: it did not stop.
 Running == phase # "stopped"
@@ -74,10 +102,10 @@ Announce ==
          /\ events' = Append(events, <<"open", "">>)
     ELSE UNCHANGED <<ready, events>>
 
-\* The steps "fail the connection": a compare-exchange from CONNECTING to
-\* CLOSED. The process does not connect again.
-FailSteps ==
-    /\ IF ready = "connecting"
+\* The steps "fail the connection": a compare-exchange from the ready state
+\* `from` to CLOSED. The process does not connect again.
+FailSteps(from) ==
+    /\ IF ready = from
        THEN /\ ready' = "closed"
             /\ events' = Append(events, <<"error", "">>)
        ELSE UNCHANGED <<ready, events>>
@@ -86,37 +114,47 @@ FailSteps ==
     /\ UNCHANGED timer
 
 \* The steps "reestablish the connection" from the ready state `from`: the
-\* fetch ends, the event error fires, and the wait starts. A ready state of
+\* fetch ends, the event error fires, and the wait starts. Its time comes
+\* from `n`, the count of failed attempts after the step. A ready state of
 \* CLOSED stops the two tasks.
-Reestablish(from) ==
+Reestablish(from, n) ==
     /\ fetches' = IF Bug = "keep_fetch" /\ from = "open" THEN fetches ELSE 0
     /\ IF ready = from
        THEN /\ ready' = IF Bug = "no_connecting_on_error" THEN ready ELSE "connecting"
             /\ events' = Append(events, <<"error", "">>)
             /\ phase' = "waiting"
             /\ timer' = TRUE
+            /\ wait' = Delay(n)
        ELSE /\ phase' = "idle"
-            /\ UNCHANGED <<ready, events, timer>>
+            /\ UNCHANGED <<ready, events, timer, wait>>
 
-\* The response is the status 200 with the MIME type text/event-stream.
+\* The response is the status 200 with the MIME type text/event-stream. The
+\* count of failed attempts starts again.
 RespondOk ==
     /\ Running /\ phase = "fetching"
     /\ Announce
     /\ phase' = "reading"
+    /\ failures' = IF Bug = "no_reset" THEN failures ELSE 0
+    /\ lastFailed' = FALSE
     /\ UNCHANGED <<fetches, timer, lastId, streamId, header, requests, blocks,
-                   closeCalled, closeSent, refused>>
+                   closeCalled, closeSent, refused, wait>>
 
 \* A different response fails the connection.
 RespondBad ==
     /\ Running /\ phase = "fetching"
     /\ refused' = TRUE
-    /\ IF Bug = "reconnect_after_fail" THEN Reestablish("connecting") ELSE FailSteps
-    /\ UNCHANGED <<lastId, streamId, header, requests, blocks, closeCalled, closeSent>>
+    /\ IF Bug = "reconnect_after_fail" THEN Reestablish("connecting", failures) ELSE FailSteps("connecting")
+    /\ IF Bug = "reconnect_after_fail" THEN TRUE ELSE UNCHANGED wait
+    /\ UNCHANGED <<lastId, streamId, header, requests, blocks, closeCalled, closeSent,
+                   failures, lastFailed>>
 
-\* A network error before the response reestablishes the connection.
+\* A network error before the response is a failed attempt: it
+\* reestablishes the connection.
 NetworkError ==
     /\ Running /\ phase = "fetching"
-    /\ Reestablish("connecting")
+    /\ failures' = failures + 1
+    /\ lastFailed' = TRUE
+    /\ Reestablish("connecting", failures + 1)
     /\ UNCHANGED <<lastId, streamId, header, requests, blocks, closeCalled, closeSent,
                    refused>>
 
@@ -124,9 +162,9 @@ NetworkError ==
 \* HTTP(S): it fails the connection.
 Futile ==
     /\ Running /\ phase = "fetching"
-    /\ FailSteps
+    /\ FailSteps("connecting")
     /\ UNCHANGED <<lastId, streamId, header, requests, blocks, closeCalled, closeSent,
-                   refused>>
+                   refused, failures, wait, lastFailed>>
 
 \* The steps "dispatch the event" for a block with data. `id` is the value
 \* of its field id, or "none" for a block with no field id. The last event
@@ -142,7 +180,7 @@ Message(id) ==
                  THEN Append(events, <<"message", lastId'>>)
                  ELSE events
     /\ UNCHANGED <<ready, phase, fetches, timer, header, requests, closeCalled,
-                   closeSent, refused>>
+                   closeSent, refused, failures, wait, lastFailed>>
 
 \* A block with a field id and no data: the last event ID string changes
 \* (step 1 of "dispatch the event"), and no event fires (step 2).
@@ -152,14 +190,24 @@ NoData(id) ==
     /\ lastId' = IF Bug = "id_after_empty_check" THEN lastId ELSE id
     /\ streamId' = id
     /\ UNCHANGED <<ready, phase, fetches, timer, events, header, requests,
-                   closeCalled, closeSent, refused>>
+                   closeCalled, closeSent, refused, failures, wait, lastFailed>>
 
 \* The end of the body, or a network error in the body.
 BodyEnd ==
     /\ Running /\ phase = "reading"
-    /\ Reestablish("open")
+    /\ Reestablish("open", failures)
     /\ UNCHANGED <<lastId, streamId, header, requests, blocks, closeCalled, closeSent,
-                   refused>>
+                   refused, failures, lastFailed>>
+
+\* A line or the data of an event that is larger than the limit: the steps
+\* "fail the connection". A new connection would give the same stream.
+TooLarge ==
+    /\ Running /\ phase = "reading"
+    /\ refused' = TRUE
+    /\ IF Bug = "reconnect_after_too_large" THEN Reestablish("open", failures) ELSE FailSteps("open")
+    /\ IF Bug = "reconnect_after_too_large" THEN TRUE ELSE UNCHANGED wait
+    /\ UNCHANGED <<lastId, streamId, header, requests, blocks, closeCalled, closeSent,
+                   failures, lastFailed>>
 
 \* The end of the wait: a fetch of the request if the ready state is still
 \* CONNECTING, with the header Last-Event-ID when the last event ID string
@@ -176,7 +224,7 @@ Timeout ==
        ELSE /\ phase' = "idle"
             /\ UNCHANGED <<header, requests, fetches>>
     /\ UNCHANGED <<ready, events, lastId, streamId, blocks, closeCalled, closeSent,
-                   refused>>
+                   refused, failures, wait, lastFailed>>
 
 \* close/1 in a process: CLOSED, then the message. A second call does the
 \* same.
@@ -186,7 +234,7 @@ Close ==
     /\ closeCalled' = TRUE
     /\ closeSent' = Running
     /\ UNCHANGED <<phase, fetches, timer, events, lastId, streamId, header,
-                   requests, blocks, refused>>
+                   requests, blocks, refused, failures, wait, lastFailed>>
 
 \* The process gets the message of close/1: it stops the fetch and the
 \* timer, and stops.
@@ -197,7 +245,7 @@ HandleClose ==
     /\ fetches' = 0
     /\ timer' = (Bug = "timer_after_close" /\ timer)
     /\ UNCHANGED <<ready, events, lastId, streamId, header, requests, blocks,
-                   closeCalled, refused>>
+                   closeCalled, refused, failures, wait, lastFailed>>
 
 \* The holder stopped: the process writes CLOSED, stops the fetch and the
 \* timer, and stops.
@@ -209,13 +257,13 @@ HolderStops ==
     /\ timer' = FALSE
     /\ closeSent' = FALSE
     /\ UNCHANGED <<events, lastId, streamId, header, requests, blocks, closeCalled,
-                   refused>>
+                   refused, failures, wait, lastFailed>>
 
 Next ==
     \/ RespondOk \/ RespondBad \/ NetworkError \/ Futile
     \/ \E id \in Ids \cup {"none"} : Message(id)
     \/ \E id \in Ids : NoData(id)
-    \/ BodyEnd \/ Timeout \/ Close \/ HandleClose \/ HolderStops
+    \/ BodyEnd \/ TooLarge \/ Timeout \/ Close \/ HandleClose \/ HolderStops
     \/ UNCHANGED vars
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(HandleClose)
@@ -231,6 +279,8 @@ TypeOK ==
     /\ lastId \in Ids
     /\ header \in Ids
     /\ blocks \in 0..MaxEvents
+    /\ failures \in 0..MaxFetches
+    /\ wait \in 1..Pow2(MaxFetches)
 
 \* At each time one fetch at most runs.
 OneFetch == fetches <= 1
@@ -267,7 +317,8 @@ EventOrder ==
 NoEventAfterClose ==
     [][(closeCalled \/ ~Running) => events' = events]_vars
 
-\* A response that is not an event stream gives no other request.
+\* A failure of the connection gives no other request: a response that is
+\* not an event stream, or a line or an event that is too large.
 NoReconnectAfterFail ==
     [][refused => requests' = requests]_vars
 
@@ -280,4 +331,17 @@ StoppedIsClean == ~Running => (fetches = 0 /\ ~timer)
 
 \* After close/1, the process stops.
 CloseStops == closeCalled ~> ~Running
+
+\* The first wait after a connection that opened is one reconnection time.
+WaitAfterOpen == (phase = "waiting" /\ ~lastFailed) => wait = 1
+
+\* The backoff: a failed attempt after a failed attempt doubles the wait, up
+\* to Cap reconnection times. The first failed attempt waits one
+\* reconnection time.
+Backoff ==
+    [][(phase = "fetching" /\ phase' = "waiting" /\ lastFailed')
+       => wait' = IF lastFailed THEN Min(2 * wait, Cap) ELSE 1]_vars
+
+\* The backoff stops at Cap reconnection times.
+WaitBound == wait <= Cap
 =============================================================================

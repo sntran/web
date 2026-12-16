@@ -319,6 +319,52 @@ defmodule Web.WebSocketTest do
       assert_receive {:client_frame, ^conn, %{opcode: 0xA, payload: "ping data", masked: true}}
     end
 
+    # A message is one binary: each fragment appends a copy of its bytes.
+    # The payload of a frame is a part of the read of the socket.
+    test "a fragmented message keeps no read of the socket", %{url: url} do
+      {socket, conn} = open(url)
+      padding = :binary.copy(Server.frame(0xA, :binary.copy("p", 125)), 400)
+
+      :ok =
+        Server.send_bytes(conn, [
+          Server.frame(0x1, :binary.copy("a", 100), fin: false),
+          padding,
+          Server.frame(0x9, "marker")
+        ])
+
+      assert_receive {:client_frame, ^conn, %{opcode: 0xA, payload: "marker"}}
+      %{message: message} = :sys.get_state(socket.address)
+      assert message.size == 100
+      assert message.data == :binary.copy("a", 100)
+      assert :binary.referenced_byte_size(message.data) < 1_000
+
+      :ok = Server.send_bytes(conn, [Server.frame(0x0, :binary.copy("b", 100)), padding])
+      assert_receive {:event, "message", %{data: data}, 1}
+      assert data == :binary.copy("a", 100) <> :binary.copy("b", 100)
+      assert :binary.referenced_byte_size(data) < 1_000
+    end
+
+    test "a message in one frame of a large read is a copy", %{url: url} do
+      {_socket, conn} = open(url)
+      padding = :binary.copy(Server.frame(0xA, :binary.copy("p", 125)), 400)
+      text = :binary.copy("t", 100)
+      :ok = Server.send_bytes(conn, [Server.frame(0x1, text), padding])
+      assert_receive {:event, "message", %{data: ^text = data}, 1}
+      assert :binary.referenced_byte_size(data) == 100
+    end
+
+    test "empty fragments do not change the message", %{url: url} do
+      {socket, conn} = open(url)
+      empty = :binary.copy(Server.frame(0x0, "", fin: false), 10_000)
+      :ok = Server.send_bytes(conn, [Server.frame(0x1, "a", fin: false), empty])
+      :ok = Server.send_bytes(conn, Server.frame(0x9, "marker"))
+      assert_receive {:client_frame, ^conn, %{opcode: 0xA, payload: "marker"}}
+      %{message: message} = :sys.get_state(socket.address)
+      assert {message.data, message.size} == {"a", 1}
+      :ok = Server.send_bytes(conn, [empty, Server.frame(0x0, "b")])
+      assert_receive {:event, "message", %{data: "ab"}, 1}
+    end
+
     test "accept a character of UTF-8 across two fragments", %{url: url} do
       {_socket, conn} = open(url)
       <<first, rest::binary>> = "€"
@@ -942,6 +988,54 @@ defmodule Web.WebSocketTest do
       refute_received {:event, "message", _event, _state}
     end
 
+    # RFC 6455, section 5.5.3: a client that did not send the pong of a
+    # ping can send one pong for the last ping. The writer stops here, as
+    # for a server that does not read.
+    test "the writer has one pong: the pings that come while it waits get one pong",
+         %{url: url} do
+      {socket, conn} = open(url)
+      writer = :sys.get_state(socket.address).conn.pid
+      true = :erlang.suspend_process(writer)
+      payloads = for n <- 1..4, do: :binary.copy(Integer.to_string(n), 100)
+      pings = for payload <- payloads, do: Server.frame(0x9, payload)
+      :ok = Server.send_bytes(conn, [pings, Server.frame(0x1, "after")])
+      assert_receive {:event, "message", %{data: "after"}, 1}
+
+      assert {:next, last} = :sys.get_state(socket.address).pong
+      assert last == List.last(payloads)
+      # The pong that waits is a copy: it does not keep the read.
+      assert :binary.referenced_byte_size(last) == 100
+      assert Process.info(writer, :message_queue_len) == {:message_queue_len, 1}
+
+      true = :erlang.resume_process(writer)
+      [first, _second, _third, fourth] = payloads
+      assert_receive {:client_frame, ^conn, %{opcode: 0xA, payload: ^first}}
+      assert_receive {:client_frame, ^conn, %{opcode: 0xA, payload: ^fourth}}
+      refute_received {:client_frame, ^conn, %{opcode: 0xA}}
+      await_pong(socket, nil)
+
+      # A ping after the notice of the pong gets its pong at once.
+      :ok = Server.send_bytes(conn, Server.frame(0x9, "5"))
+      assert_receive {:client_frame, ^conn, %{opcode: 0xA, payload: "5"}}
+    end
+
+    test "after its close frame, the ping that waits gets no pong", %{url: url} do
+      {socket, conn} = open(url)
+      writer = :sys.get_state(socket.address).conn.pid
+      true = :erlang.suspend_process(writer)
+      :ok = Server.send_bytes(conn, [Server.frame(0x9, "1"), Server.frame(0x9, "2")])
+      await_pong(socket, {:next, "2"})
+      :ok = WebSocket.close(socket)
+      true = :erlang.resume_process(writer)
+      assert_receive {:client_frame, ^conn, %{opcode: 0xA, payload: "1"}}
+      assert_receive {:client_frame, ^conn, %{opcode: 0x8}}
+      await_pong(socket, nil)
+      refute_received {:client_frame, ^conn, %{opcode: 0xA}}
+      :ok = Server.send_bytes(conn, close_frame(1000))
+      :ok = Server.close_conn(conn)
+      assert_receive {:event, "close", %{was_clean: true}, 3}
+    end
+
     test "sends no pong after its close frame", %{url: url} do
       {socket, conn} = open(url)
       :ok = WebSocket.close(socket)
@@ -953,6 +1047,11 @@ defmodule Web.WebSocketTest do
       refute_received {:client_frame, ^conn, %{opcode: 0xA}}
       assert_failed()
     end
+  end
+
+  # Waits until the pong of the engine has the value.
+  defp await_pong(socket, pong) do
+    if :sys.get_state(socket.address).pong != pong, do: await_pong(socket, pong)
   end
 
   # Waits until the mailbox of the process has a message that the function

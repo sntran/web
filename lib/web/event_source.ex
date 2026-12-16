@@ -42,16 +42,32 @@ defmodule Web.EventSource do
     * a network error, the end of the body, and a network error in the
       body reestablish the connection: the ready state becomes
       `connecting/0`, the event `error` fires, and the event source
-      connects again after the reconnection time. The request of a new
-      connection has the header `Last-Event-ID` when the last event ID is
-      not empty;
+      connects again after a wait. The request of a new connection has the
+      header `Last-Event-ID` when the last event ID is not empty;
     * a network error for a URL whose scheme is not `http:` or `https:`, or
       for a URL with a bad port, fails the connection: each new connection
-      would give the same error.
+      would give the same error;
+    * a line or the data of one event that is larger than the setting
+      `event_source_max_event_size` fails the connection. There is no
+      limit by default.
+
+  ## The wait before a new connection
 
   The reconnection time is 3000 ms. The field `retry` of the stream
-  changes it. A wait longer than 4294967295 ms (about 49 days) is that
-  time.
+  changes it. A value larger than 4294967295 ms (about 49 days) gives that
+  time. The HTML Standard permits a user agent to wait more, and an
+  exponential backoff after a failed attempt:
+
+    * the wait is never shorter than the setting
+      `event_source_min_reconnection_time` (500 ms by default). Thus a
+      stream with `retry: 0` that ends at once does not make a new
+      connection with no wait;
+    * a failed attempt is a network error before the response. The first
+      failed attempt waits the reconnection time. Each next failed attempt
+      in a row doubles the wait, up to the setting
+      `event_source_max_backoff` (60000 ms by default), but never to a
+      wait shorter than the reconnection time. A response that opens the
+      connection starts the count again.
 
   ## Events
 
@@ -112,6 +128,22 @@ defmodule Web.EventSource do
       `Web.fetch/2`. A stream that gives no bytes for this time is a
       network error: the event source connects again. A server that sends
       a comment line (`:`) more often keeps the connection.
+    * `config :web, event_source_min_reconnection_time: ms` - the shortest
+      wait before a new connection, 500 ms by default. `0` gives the
+      reconnection time of the stream with no minimum.
+    * `config :web, event_source_max_backoff: ms` - the longest wait of the
+      backoff after failed attempts in a row, 60000 ms by default. `0`
+      gives no backoff: each wait is the reconnection time.
+    * `config :web, event_source_max_event_size: bytes` - the largest size
+      of a line of the stream and of the data of one event, in bytes,
+      before "UTF-8 decode". A larger one fails the connection: the ready
+      state becomes `closed/0`, the event `error` fires, the connection
+      closes, and the event source keeps none of its bytes. `:infinity`
+      (the default) gives no limit: a server can then send a line that
+      fills the memory.
+
+  The event source reads the settings when `new/2` makes it. A value that
+  is not valid raises `ArgumentError` in `new/2`.
   """
 
   alias Web.EventTarget

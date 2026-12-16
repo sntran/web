@@ -352,21 +352,28 @@ defmodule WebTest do
   end
 
   test "Web.btoa rejects codepoints outside the latin1 range" do
-    assert_raise Web.TypeError, ~r/outside the Latin1 range/, fn ->
-      Web.btoa("snowman ☃")
-    end
+    error =
+      assert_raise Web.DOMException, ~r/outside the Latin1 range/, fn ->
+        Web.btoa("snowman ☃")
+      end
+
+    assert error.name == "InvalidCharacterError"
+    assert error.code == 5
   end
 
   test "Web.atob rejects malformed input" do
-    assert_raise Web.TypeError, ~r/malformed base64 input/, fn ->
+    error = assert_raise Web.DOMException, fn -> Web.atob("@") end
+    assert error.name == "InvalidCharacterError"
+
+    assert_raise Web.DOMException, ~r/malformed base64 input/, fn ->
       Web.atob("abcde")
     end
 
-    assert_raise Web.TypeError, ~r/malformed base64 input/, fn ->
+    assert_raise Web.DOMException, ~r/malformed base64 input/, fn ->
       Web.atob("ab=c")
     end
 
-    assert_raise Web.TypeError, ~r/malformed base64 input/, fn ->
+    assert_raise Web.DOMException, ~r/malformed base64 input/, fn ->
       Web.atob("A===")
     end
   end

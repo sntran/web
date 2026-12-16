@@ -104,8 +104,8 @@ struct is a value: a function that changes an object returns a new struct.
 `use Web` imports `fetch/2`, `await/1`, `using/2`, `structured_clone/2`,
 `report_error/1`, `connect/2`, `atob/1`, `btoa/1`, and the timers. It also
 gives an alias to the modules of the interfaces, for example `URL` for
-`Web.URL`. `Web.URLPattern`, `Web.Event`, and
-`Web.TransformStreamDefaultController` have no alias.
+`Web.URL`. `Web.SyntaxError` has no alias: the alias would hide the
+`SyntaxError` of Elixir.
 
 ```elixir
 defmodule GitHub do

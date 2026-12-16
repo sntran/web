@@ -144,7 +144,7 @@ defmodule Web.URL.RegexEquivalenceTest do
           (Regex.match?(~r/[^A-Za-z0-9+\/=]/, trimmed) or Regex.match?(~r/=.+[^=]/, trimmed))
 
       if invalid? do
-        assert_raise Web.TypeError, fn -> Web.atob(value) end
+        assert_raise Web.DOMException, fn -> Web.atob(value) end
       end
     end
   end

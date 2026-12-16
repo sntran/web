@@ -2223,6 +2223,12 @@ All notable changes to this project are documented in this file.
   write, each flush, and each zlib failure when the logger metadata of the
   process has `web_runtime_observe: true`. No Standard has this log, and no
   document told about it.
+- `use Web` also gives an alias to `Web.AggregateError`, `Web.Event`,
+  `Web.GovernorToken`, `Web.PerformanceResourceTiming`,
+  `Web.PerformanceServerTiming`, `Web.RangeError`, `Web.SuppressedError`,
+  `Web.TransformStreamDefaultController`, and `Web.URLPattern`.
+  `Web.SyntaxError` has no alias: the alias would hide the `SyntaxError` of
+  Elixir.
 
 ### Security
 
@@ -2690,6 +2696,9 @@ All notable changes to this project are documented in this file.
   response, as `Response.json(data)`.
 - `Web.Uint8Array.new/3` raises `Web.RangeError`, not `ArgumentError`, for
   an offset or a length out of the buffer, as ECMAScript specifies.
+- `Web.atob/1` and `Web.btoa/1` raise a `Web.DOMException` with the name
+  `"InvalidCharacterError"`, not `Web.TypeError`, as the HTML Standard
+  specifies.
 
 ## [0.4.0] - 2026-04-17
 

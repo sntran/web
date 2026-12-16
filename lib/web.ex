@@ -20,7 +20,9 @@ defmodule Web do
   ## `use Web`
 
   `use Web` imports the functions of this module, and adds an alias for
-  each module of the API, for example `Request` for `Web.Request`:
+  each module of the API, for example `Request` for `Web.Request`.
+  `Web.SyntaxError` has no alias: the alias would hide the `SyntaxError` of
+  Elixir.
 
       defmodule MyApp.Status do
         use Web
@@ -78,6 +80,7 @@ defmodule Web do
       alias Web.AbortableGovernor
       alias Web.AbortController
       alias Web.AbortSignal
+      alias Web.AggregateError
       alias Web.ArrayBuffer
       alias Web.AsyncContext
       alias Web.AsyncIterator
@@ -95,11 +98,13 @@ defmodule Web do
       alias Web.DecompressionStream
       alias Web.DOMException
       alias Web.ErrorEvent
+      alias Web.Event
       alias Web.EventSource
       alias Web.EventTarget
       alias Web.File
       alias Web.FormData
       alias Web.Governor
+      alias Web.GovernorToken
       alias Web.Headers
       alias Web.Iterator
       alias Web.Lock
@@ -111,9 +116,12 @@ defmodule Web do
       alias Web.Performance
       alias Web.PerformanceObserver
       alias Web.PerformanceObserverEntryList
+      alias Web.PerformanceResourceTiming
+      alias Web.PerformanceServerTiming
       alias Web.Promise
       alias Web.PromiseRejectionEvent
       alias Web.QuotaExceededError
+      alias Web.RangeError
       alias Web.ReadableByteStreamController
       alias Web.ReadableStream
       alias Web.ReadableStreamAsyncIterator
@@ -125,15 +133,18 @@ defmodule Web do
       alias Web.Response
       alias Web.Socket
       alias Web.SubtleCrypto
+      alias Web.SuppressedError
       alias Web.Symbol
       alias Web.TextDecoder
       alias Web.TextDecoderStream
       alias Web.TextEncoder
       alias Web.TextEncoderStream
       alias Web.TransformStream
+      alias Web.TransformStreamDefaultController
       alias Web.TypeError
       alias Web.Uint8Array
       alias Web.URL
+      alias Web.URLPattern
       alias Web.URLSearchParams
       alias Web.WebSocket
       alias Web.WebSocketError
@@ -225,8 +236,8 @@ defmodule Web do
   the result is a UTF-8 string, as a JavaScript string with one code unit
   for each byte.
 
-  Raises `Web.TypeError` for a string that is not valid Base64. The HTML
-  Standard throws a `DOMException` with the name `InvalidCharacterError`.
+  Raises a `Web.DOMException` with the name `"InvalidCharacterError"` for
+  a string that is not valid Base64, as the HTML Standard specifies.
 
   ## Examples
 
@@ -247,11 +258,11 @@ defmodule Web do
       |> :binary.bin_to_list()
       |> List.to_string()
     else
-      :error ->
-        raise TypeError.exception("Failed to execute atob: malformed base64 input")
-
-      {:error, :invalid} ->
-        raise TypeError.exception("Failed to execute atob: malformed base64 input")
+      _error ->
+        raise Web.DOMException.new(
+                "Failed to execute atob: malformed base64 input",
+                "InvalidCharacterError"
+              )
     end
   end
 
@@ -259,9 +270,9 @@ defmodule Web do
   Encodes a string as Base64, as `btoa(data)` of the HTML Standard.
 
   Each code point of `string` must be from U+0000 to U+00FF: the function
-  encodes one byte for each code point. Raises `Web.TypeError` for a code
-  point above U+00FF. The HTML Standard throws a `DOMException` with the
-  name `InvalidCharacterError`.
+  encodes one byte for each code point. Raises a `Web.DOMException` with
+  the name `"InvalidCharacterError"` for a code point above U+00FF, as the
+  HTML Standard specifies.
 
   ## Examples
 
@@ -740,8 +751,9 @@ defmodule Web do
         [codepoint | acc]
 
       _codepoint, _acc ->
-        raise TypeError.exception(
-                "Failed to execute btoa: input contains characters outside the Latin1 range"
+        raise Web.DOMException.new(
+                "Failed to execute btoa: input contains characters outside the Latin1 range",
+                "InvalidCharacterError"
               )
     end)
     |> Enum.reverse()

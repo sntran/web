@@ -32,12 +32,13 @@ defmodule Web.Internal.Secret do
   #     with `handle_sasl_reports: true`, and shows the dictionary and the
   #     messages only at the level `:debug`.
   #
-  # ## The Inspect output
+  # ## The Inspect output and the errors
   #
   # The `Inspect` of `Web.URL`, `Web.WebSocket`, `Web.WebSocketStream`, and
   # `Web.EventSource` uses `url/1` and `term/1`: a log or the crash report
   # of a process of the application that keeps such a value shows no
-  # password.
+  # password. The message of an error uses `text/1` for a URL, `field_value/2`
+  # for a header value, and `shown/1` for an input of a wrong type.
 
   alias Web.Internal.Ascii
 
@@ -93,6 +94,34 @@ defmodule Web.Internal.Secret do
 
   defp hide(value) when is_binary(value), do: @hidden
   defp hide(values), do: Enum.map(values, fn _value -> @hidden end)
+
+  @doc """
+  The text of a value of a header field for the message of an error: the
+  fixed text for a field with credentials, and `shown/1` for a value that is
+  not a string. `name` is in lower case.
+  """
+  @spec field_value(String.t(), term()) :: String.t()
+  def field_value(name, value) when is_binary(name) do
+    cond do
+      name in @fields -> inspect(@hidden)
+      is_binary(value) -> inspect(value)
+      true -> shown(value)
+    end
+  end
+
+  @doc """
+  The text of an input of a wrong type for the message of an error: a
+  number, an atom, a pid, a reference, a port, or a function as `inspect/1`
+  gives it, and the type of each other term. A charlist, a `URI`, a map, or
+  a tuple can have a password or a header value with credentials.
+  """
+  @spec shown(term()) :: String.t()
+  def shown(%module{}), do: "a struct " <> inspect(module)
+  def shown(term) when is_bitstring(term), do: "a bitstring"
+  def shown(term) when is_list(term), do: "a list"
+  def shown(term) when is_map(term), do: "a map"
+  def shown(term) when is_tuple(term), do: "a tuple"
+  def shown(term), do: inspect(term)
 
   @doc "The URL with the fixed text in the place of its password."
   @spec url(Web.URL.t()) :: Web.URL.t()

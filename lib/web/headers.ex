@@ -37,7 +37,9 @@ defmodule Web.Headers do
     * `Enumerable` - the pairs of `entries/1`, as `{name, value}` tuples;
     * `Access` - `headers[name]` is `get/2`, and `put_in/2` is `set/3`;
     * `Inspect` - the values of `authorization`, `cookie`, `set-cookie`,
-      and `proxy-authorization` show as `"[REDACTED]"`.
+      and `proxy-authorization` show as `"[REDACTED]"`. The message of an
+      error for a value of these fields that is not valid also shows
+      `"[REDACTED]"`.
 
   ## Examples
 
@@ -62,6 +64,7 @@ defmodule Web.Headers do
 
   alias Web.Internal.Ascii
   alias Web.Internal.Iterable
+  alias Web.Internal.Secret
 
   @set_cookie "set-cookie"
 
@@ -100,14 +103,14 @@ defmodule Web.Headers do
 
       other, _acc ->
         raise Web.TypeError,
-              "Each header must be a pair of a name and a value, got: #{inspect(other)}"
+              "Each header must be a pair of a name and a value, got: #{Secret.shown(other)}"
     end)
   end
 
   def new(headers) do
     raise Web.TypeError,
           "Headers must be a Web.Headers struct, a map, or a list of pairs, " <>
-            "got: #{inspect(headers)}"
+            "got: #{Secret.shown(headers)}"
   end
 
   @doc false
@@ -151,7 +154,7 @@ defmodule Web.Headers do
   @spec append(t(), term(), term()) :: t()
   def append(%__MODULE__{data: data} = headers, name, value) do
     normalized_name = normalize_name(name)
-    normalized_value = normalize_value(value)
+    normalized_value = normalize_value(normalized_name, value)
     :ok = check_guard!(headers)
 
     updated_data =
@@ -230,7 +233,7 @@ defmodule Web.Headers do
   @spec set(t(), term(), term()) :: t()
   def set(%__MODULE__{data: data} = headers, name, value) do
     normalized_name = normalize_name(name)
-    normalized_value = normalize_value(value)
+    normalized_value = normalize_value(normalized_name, value)
     :ok = check_guard!(headers)
     %{headers | data: Map.put(data, normalized_name, [normalized_value])}
   end
@@ -395,24 +398,27 @@ defmodule Web.Headers do
 
   @http_whitespace [?\t, ?\n, ?\r, ?\s]
 
-  defp normalize_value(value) when is_binary(value) do
+  # The message of an error shows no value of a field with credentials
+  # (`Authorization`, `Proxy-Authorization`, `Cookie`, and `Set-Cookie`):
+  # see `Web.Internal.Secret`.
+  defp normalize_value(name, value) when is_binary(value) do
     value = value |> trim_leading_whitespace() |> trim_trailing_whitespace()
 
     if forbidden_value_byte?(value) do
-      raise Web.TypeError, "Invalid header value: #{inspect(value)}"
+      raise Web.TypeError, "Invalid header value: #{Secret.field_value(name, value)}"
     else
       value
     end
   end
 
-  defp normalize_value(nil), do: "null"
+  defp normalize_value(_name, nil), do: "null"
 
-  defp normalize_value(value) when is_number(value) or is_atom(value) do
-    value |> to_string() |> normalize_value()
+  defp normalize_value(name, value) when is_number(value) or is_atom(value) do
+    normalize_value(name, to_string(value))
   end
 
-  defp normalize_value(value) do
-    raise Web.TypeError, "Invalid header value: #{inspect(value)}"
+  defp normalize_value(name, value) do
+    raise Web.TypeError, "Invalid header value: #{Secret.field_value(name, value)}"
   end
 
   # One search of the binary, with no function call for each byte.

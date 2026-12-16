@@ -220,6 +220,23 @@ defmodule Web.RequestTest do
     end
   end
 
+  # A URL of a different type can have a password, and the init can have a
+  # header with credentials: the message gives the type of the input.
+  test "the message of an error of new/2 gives the type of the input, with no secret" do
+    for {input, type} <- [
+          {~c"https://user:secret@example.com/", "a list"},
+          {URI.parse("https://user:secret@example.com/"), "a struct URI"},
+          {123, "123"}
+        ] do
+      error = assert_raise TypeError, fn -> Request.new(dynamic(input), []) end
+      assert error.message =~ ~r/Request input must be .*, got: #{type}$/
+    end
+
+    init = %{headers: [{"authorization", "Bearer secret"}]}
+    error = assert_raise TypeError, fn -> Request.new("https://example.com", dynamic(init)) end
+    assert error.message == "Request init must be a keyword list, got: a map"
+  end
+
   describe "the checks of the Request constructor" do
     test "refuse a URL that is not valid" do
       for input <- ["", " ", "not a url", "/relative-only", "?query", "example.com/path"] do
@@ -601,6 +618,25 @@ defmodule Web.RequestTest do
         assert_raise TypeError, ~r/referrer/, fn ->
           Request.new("https://example.com/", referrer: referrer)
         end
+      end
+    end
+
+    # The message of an error has no password: see `Web.Internal.Secret`.
+    test "the message of an error for a referrer has no password" do
+      error =
+        assert_raise TypeError, fn ->
+          Request.new("https://example.com/", referrer: "https://u:secret@exa mple.com/")
+        end
+
+      assert error.message == ~s(Invalid referrer URL: "https://u:[REDACTED]@exa mple.com/")
+
+      for {referrer, text} <- [{~c"https://u:secret@a.example/", "a list"}, {1, "1"}] do
+        error =
+          assert_raise TypeError, fn ->
+            Request.new("https://example.com/", referrer: dynamic(referrer))
+          end
+
+        assert error.message == "#{text} is not a valid referrer"
       end
     end
 

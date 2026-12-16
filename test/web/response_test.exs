@@ -317,6 +317,27 @@ defmodule Web.ResponseTest do
         end
       end
     end
+
+    # A URL of a different type can have a password: the message gives its
+    # type.
+    test "the message of an error for a URL of a different type gives its type" do
+      for {url, type} <- [
+            {~c"https://user:secret@example.com/", "a list"},
+            {URI.parse("https://user:secret@example.com/"), "a struct URI"}
+          ] do
+        assert_raise TypeError, "Invalid URL: #{type}", fn -> Response.redirect(dynamic(url)) end
+      end
+    end
+  end
+
+  describe "the message of an error of new/2" do
+    test "gives the type of the init, with no header value" do
+      init = %{headers: [{"cookie", "id=secret"}]}
+
+      assert_raise TypeError, "Response init must be a keyword list, got: a map", fn ->
+        Response.new("body", dynamic(init))
+      end
+    end
   end
 
   describe "the body of a response" do

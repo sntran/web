@@ -1327,7 +1327,10 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
            [{":status", "200"}, {"content-length", "1x"}],
            {:invalid_content_length_header, "1x"}},
           {"with an empty `content-length`", [{":status", "200"}, {"content-length", ""}],
-           {:invalid_content_length_header, ""}}
+           {:invalid_content_length_header, ""}},
+          {"with a `content-length` of 20 digits",
+           [{":status", "200"}, {"content-length", "00000000000000000001"}],
+           {:invalid_content_length_header, "00000000000000000001"}}
         ] do
       test "#{name} is a stream error", context do
         {conn, server} = ready(context)
@@ -1429,6 +1432,21 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
 
       {_conn, {:protocol_error, _text}, _events} =
         stream_error(conn, server, ref, 5, frames, :protocol_error)
+    end
+
+    test "a `content-length` of 19 digits is valid, and the text of an error does not have it",
+         context do
+      {conn, server} = ready(context)
+      {conn, ref, 1, _fields} = get(conn, server)
+      frames = [ok(1, [{"content-length", "9999999999999999999"}]), {:data, 1, "abc", true, nil}]
+      {conn, reason, events} = stream_error(conn, server, ref, 1, frames, :protocol_error)
+      assert reason == {:protocol_error, "the body has 3 bytes, less than its content-length"}
+      assert List.last(events) == {:data, ref, "abc"}
+
+      {conn, ref, 3, _fields} = get(conn, server)
+      frames = [ok(3, [{"content-length", "0000000000000000002"}]), {:data, 3, "abc", true, nil}]
+      {_conn, reason, _events} = stream_error(conn, server, ref, 3, frames, :protocol_error)
+      assert reason == {:protocol_error, "the body is longer than its content-length"}
     end
 
     test "a body of the size of its `content-length` is complete", context do

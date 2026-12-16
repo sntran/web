@@ -2284,6 +2284,50 @@ All notable changes to this project are documented in this file.
   most, and a server that sends more than a window gets the error
   FLOW_CONTROL_ERROR. A server that refuses a request gets it 3 times at
   most.
+- The HTTP/1.1 response parser has a cost that is linear in the size of a
+  line that comes in many small reads. Before, a status line copied all
+  its bytes again for each read: a status line of 256 KiB that came one
+  byte at a time used the processor for 1 second (now 0.08 seconds), and
+  each interim response could start a new status line. Now the bytes of
+  the reads stay in a list until the line can end. The header lines, the
+  chunk lines, and the trailer lines also use this list: their cost does
+  not depend on an optimization of the runtime for the append of a
+  binary.
+- The HTTP/1.1 response parser has a cost that is linear in the number of
+  the field lines `Connection` and `Transfer-Encoding`. Before, each line
+  copied the list of the tokens of the lines before it: a header section
+  of 256 KiB with 20,000 such lines used the processor for 0.5 seconds
+  (now 0.01 seconds), and each interim response could send a new section.
+- The HTTP/1.1 response parser has a cost that is linear in the number of
+  the obs-fold lines of a field. Before, each line copied the value: a
+  header section of 256 KiB with 65,000 such lines used the processor for
+  0.12 seconds (now 0.016 seconds). The value does not change.
+- A header name or a header value of an HTTP/1.1 response that is longer
+  than 64 bytes is a copy, as on HTTP/2. Before, it was a part of the
+  message of the socket: a header that a program kept also kept all the
+  bytes of that message in memory, for example a part of the body. The
+  parse of a small response takes approximately 0.1 µs more.
+- A `content-length` of more than 19 digits makes a response malformed,
+  on HTTP/1.1 and on HTTP/2 (RFC 9113, section 8.1.1). Before, the client
+  converted a number of any length to an integer, and the error for a body
+  of a different length on HTTP/2 changed that integer back to text: a
+  value of 256 KiB used the processor for approximately 0.13 seconds for
+  each stream. The text of that error does not have the length now.
+- The dynamic table of the HPACK encoder of an HTTP/2 connection keeps a
+  copy of each name and value. Before, it kept the strings of the request
+  headers with no copy: a value that was a part of a larger binary, for
+  example a header of a response, kept that binary in memory as long as
+  the connection.
+- The pieces of a response body that `fetch` keeps for a reader do not
+  keep much more memory than their size. The pieces of one message of the
+  socket are parts of that message, with no copy. When they have less
+  than 1/4 of the bytes of the message, they become copies now. Before, a
+  server could send a small piece in each large message, for example
+  HTTP/1.1 chunks with long chunk extensions or small HTTP/2 DATA frames
+  with other frames: with a slow reader, the limit of 64 KiB of the body
+  then kept approximately 1,000 messages. In a test with chunks of 65
+  bytes and chunk extensions of 64 KiB, the request kept 70 MB before and
+  4 MB after: the pieces, and the message of the line that did not end.
 - **Breaking:** a TLS socket from `Web.connect/2` or
   `Web.Socket.start_tls/1` verifies the certificate of the server and its
   host name. Before, the default was `verify: :verify_none`: the socket

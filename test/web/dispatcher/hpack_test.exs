@@ -469,6 +469,26 @@ defmodule Web.Dispatcher.HTTP.HPACKTest do
       assert {<<0x82>>, _table} = encode([{":method", "GET"}], table)
     end
 
+    test "keeps a copy of each string in its table" do
+      # The runtime system copies a part of 64 bytes or less itself. Thus
+      # the name and the value are longer.
+      message =
+        String.duplicate("n", 70) <> String.duplicate("v", 100) <> :binary.copy(<<0>>, 10_000)
+
+      <<name::binary-size(70), value::binary-size(100), _rest::binary>> = message
+      {_block, table} = encode([{name, value}, {"x-a", value}], HPACK.encoder())
+      assert HPACK.entries(table) == [{"x-a", value}, {name, value}]
+
+      for {name, value} <- HPACK.entries(table) ++ Map.keys(table.pairs),
+          string <- [name, value] do
+        assert :binary.referenced_byte_size(string) == byte_size(string)
+      end
+
+      for name <- Map.keys(table.names) do
+        assert :binary.referenced_byte_size(name) == byte_size(name)
+      end
+    end
+
     test "uses the Huffman code only when the result is not longer" do
       table = HPACK.encoder(huffman: true)
       # The code of "#" has 12 bits: 3 bytes for "##", and 2 bytes with no code.

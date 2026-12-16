@@ -48,12 +48,14 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Response do
   #
   # `buffer` has the bytes of a line that did not end, and `scan` is the
   # position in it where the search for the end of the line continues.
-  # `size` is the size of the lines of the current section. After the end
-  # of the response, `buffer` has the bytes after it.
+  # `tail` has the next bytes of that line as iodata, with no copy: see
+  # `parse/2`. `size` is the size of the lines of the current section.
+  # After the end of the response, `buffer` has the bytes after it.
   defstruct ref: nil,
             method: "GET",
             phase: :status,
             buffer: "",
+            tail: [],
             scan: 0,
             size: 0,
             version: nil,
@@ -82,8 +84,42 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Response do
   @spec parse(t(), binary()) :: {:ok, t(), [event()]} | {:error, term(), [event()]}
   def parse(%__MODULE__{buffer: ""} = parser, data), do: step(parser, data, [])
 
-  def parse(%__MODULE__{buffer: buffer} = parser, data),
-    do: step(%{parser | buffer: ""}, buffer <> data, [])
+  # A line that did not end. When the new bytes cannot end it, they go in
+  # `tail` with no copy. Thus the bytes of a long line that comes a few
+  # bytes at a time are copied a few times, not one time for each read.
+  def parse(%__MODULE__{buffer: buffer, tail: tail} = parser, data) do
+    if wait?(parser, data),
+      do: {:ok, hold(parser, data), []},
+      else: step(%{parser | buffer: "", tail: []}, IO.iodata_to_binary([buffer, tail | data]), [])
+  end
+
+  # The new bytes cannot end the line, and `step/3` with all the bytes
+  # would give the same result: the new bytes have no CR, LF, or NUL, the
+  # line does not end with a CR, the line is in its limit, and the status
+  # line has its first 12 bytes. The size of the section is 0 in the
+  # phases `:status` and `:chunk_size`.
+  defp wait?(%{phase: phase} = parser, data)
+       when phase in [:status, :headers, :chunk_size, :trailers] do
+    %{buffer: buffer, tail: tail, scan: scan} = parser
+
+    (tail != [] or scan == byte_size(buffer)) and (phase != :status or scan >= 12) and
+      parser.size + scan + byte_size(data) <= @max and
+      :binary.match(data, HTTP1.pattern()) == :nomatch
+  end
+
+  defp wait?(_parser, _data), do: false
+
+  # The new bytes go at the end of `tail`. When `tail` has 1/16 of the size
+  # of `buffer`, the two become one binary. Thus the copies of a line have
+  # 17 times its size at most, and the list uses less than 3 times the
+  # memory of the line, also for reads of one byte.
+  defp hold(%{buffer: buffer, tail: tail, scan: scan} = parser, data) do
+    scan = scan + byte_size(data)
+
+    if (scan - byte_size(buffer)) * 16 >= byte_size(buffer),
+      do: %{parser | buffer: IO.iodata_to_binary([buffer, tail | data]), tail: [], scan: scan},
+      else: %{parser | tail: [tail | data], scan: scan}
+  end
 
   @doc """
   The connection closed. A body that ends when the connection closes is
@@ -380,9 +416,17 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Response do
   defp phrase?(_rest), do: false
 
   # A field line: a token, ":", and the value. A line that starts with
-  # whitespace is an obs-fold of the previous field.
-  defp field(<<char, _rest::binary>> = line, [{name, value} | fields]) when space?(char),
-    do: {:ok, [{name, trim(value <> " " <> trim_leading(line))} | fields]}
+  # whitespace is an obs-fold of the previous field: one SP and the line
+  # with no whitespace at its ends go after the value, when the line is
+  # not empty. The parts stay as iodata until the end of the section (see
+  # `fields/2`): a copy of the value for each line costs quadratic time.
+  defp field(<<char, _rest::binary>> = line, [{name, value} | fields]) when space?(char) do
+    case trim(line) do
+      "" -> {:ok, [{name, value} | fields]}
+      part when value == "" -> {:ok, [{name, part} | fields]}
+      part -> {:ok, [{name, [value, ?\s | part]} | fields]}
+    end
+  end
 
   defp field(<<char, _rest::binary>>, []) when space?(char), do: :error
 
@@ -427,12 +471,30 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Response do
     end
   end
 
+  # The fields in their sequence, with the parts of a folded value as one
+  # binary. A name or a value that is a part of a larger binary, for
+  # example of a message of the socket, becomes a copy: a header that the
+  # caller keeps does not keep the full message in memory. The decoder of
+  # HTTP/2 also copies its fields.
+  defp fields([{name, value} | rest], acc) when is_list(value),
+    do: fields(rest, [{own(name), IO.iodata_to_binary(value)} | acc])
+
+  defp fields([{name, value} | rest], acc), do: fields(rest, [{own(name), own(value)} | acc])
+  defp fields([], acc), do: acc
+
+  # The binary, or a copy when it refers to a larger binary.
+  defp own(binary) do
+    if :binary.referenced_byte_size(binary) > byte_size(binary),
+      do: :binary.copy(binary),
+      else: binary
+  end
+
   # ---------------------------------------------------------------------------
   # The length of the body (RFC 9112, section 6.3)
   # ---------------------------------------------------------------------------
 
   defp head(parser, rest, events) do
-    headers = :lists.reverse(parser.headers)
+    headers = fields(parser.headers, [])
 
     case framing(headers, [], [], []) do
       {:ok, length, codings, connection} ->
@@ -504,33 +566,39 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Response do
     end
   end
 
+  # The codings and the connection options are in the reverse sequence
+  # until the end: an append to the end of a list copies the list, thus
+  # many field lines would cost quadratic time.
   defp framing([{"content-length", value} | rest], lengths, codings, connection),
     do: framing(rest, [value | lengths], codings, connection)
 
   defp framing([{"transfer-encoding", value} | rest], lengths, codings, connection) do
     with {:ok, tokens} <- tokens(value),
-         do: framing(rest, lengths, codings ++ tokens, connection)
+         do: framing(rest, lengths, :lists.reverse(tokens, codings), connection)
   end
 
   defp framing([{"connection", value} | rest], lengths, codings, connection) do
     with {:ok, tokens} <- tokens(value),
-         do: framing(rest, lengths, codings, connection ++ tokens)
+         do: framing(rest, lengths, codings, :lists.reverse(tokens, connection))
   end
 
   defp framing([_field | rest], lengths, codings, connection),
     do: framing(rest, lengths, codings, connection)
 
   defp framing([], lengths, codings, connection) do
-    with {:ok, length} <- content_length(lengths), do: {:ok, length, codings, connection}
+    with {:ok, length} <- content_length(lengths),
+         do: {:ok, length, :lists.reverse(codings), :lists.reverse(connection)}
   end
 
   # A `Content-Length` is a list of the same decimal number (RFC 9112,
   # section 6.3, step 5). As in the step "extract a length" of the Fetch
-  # Standard, the elements are compared as text: "030, 30" is an error.
+  # Standard, the elements are compared as text: "030, 30" is an error. A
+  # number of more than 19 digits is an error: no body is so large, and
+  # the conversion of a very long number to an integer costs much time.
   defp content_length([]), do: {:ok, nil}
 
   defp content_length([value]) do
-    if Ascii.digits?(value), do: {:ok, String.to_integer(value)}, else: same_length([value])
+    if length?(value), do: {:ok, String.to_integer(value)}, else: same_length([value])
   end
 
   defp content_length(values), do: same_length(:lists.reverse(values))
@@ -544,7 +612,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Response do
 
     case elements do
       [element] ->
-        if Ascii.digits?(element),
+        if length?(element),
           do: {:ok, String.to_integer(element)},
           else: {:error, {:invalid_content_length_header, Enum.join(values, ", ")}}
 
@@ -552,6 +620,8 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Response do
         {:error, {:invalid_content_length_header, Enum.join(values, ", ")}}
     end
   end
+
+  defp length?(value), do: byte_size(value) <= 19 and Ascii.digits?(value)
 
   # The chunk size has 1 to 16 hexadecimal digits, and the chunk extensions
   # follow it (RFC 9112, section 7.1.1):

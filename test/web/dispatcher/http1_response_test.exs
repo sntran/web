@@ -6,6 +6,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1.ResponseTest do
   use ExUnitProperties
 
   alias Web.Dispatcher.HTTP.HTTP1.Response
+  alias Web.Test.Cost
 
   @max 262_144
 
@@ -131,6 +132,33 @@ defmodule Web.Dispatcher.HTTP.HTTP1.ResponseTest do
       assert headers == [{"x-a", "b c d"}, {"x-b", "e"}, {"x-c", "f"}]
     end
 
+    property "an obs-fold gives the value of RFC 9112, section 5.2" do
+      check all(
+              first <- value(),
+              folds <-
+                list_of(
+                  tuple({member_of([" ", "\t", " \t "]), value(), member_of(["", " ", "\t "])}),
+                  max_length: 6
+                ),
+              cuts <- list_of(non_negative_integer(), max_length: 6)
+            ) do
+        lines = Enum.map(folds, fn {before, value, later} -> before <> value <> later end)
+        folded = Enum.map_join(lines, &(&1 <> "\r\n"))
+        bytes = "HTTP/1.1 204 No Content\r\nx-a: #{first}\r\n#{folded}\r\n"
+
+        # The rule for each line, as the parser had it before: one SP, and
+        # the line with no whitespace at its start, go after the value, and
+        # the whitespace at the ends of the result goes away.
+        expected =
+          Enum.reduce(lines, first, fn line, value ->
+            trim(value <> " " <> String.replace(line, ~r/^[ \t]+/, ""))
+          end)
+
+        assert {{:done, true, ""}, [{:status, 204}, {:headers, [{"x-a", ^expected}]}, :done]} =
+                 run(pieces(bytes, cuts))
+      end
+    end
+
     test "accepts a status line with an empty reason, and a reason with obs-text and HTAB" do
       for line <- ["HTTP/1.1 299", "HTTP/1.1 299 ", "HTTP/1.0 299 a\tb\x80\xFF", "HTTP/1.9 999 x"] do
         assert {{:done, _persistent?, ""}, [{:status, status}, {:headers, [_length]}, :done]} =
@@ -251,11 +279,20 @@ defmodule Web.Dispatcher.HTTP.HTTP1.ResponseTest do
        {:error, {:invalid_content_length_header, "-1"}}},
       {"HEAD", "HTTP/1.1 200 OK\r\ncontent-length: 0x10\r\n\r\n",
        {:error, {:invalid_content_length_header, "0x10"}}},
+      # A number of more than 19 digits.
+      {"GET", "HTTP/1.1 200 OK\r\ncontent-length: 00000000000000000002\r\n\r\nab",
+       {:error, {:invalid_content_length_header, "00000000000000000002"}}},
+      {"GET",
+       "HTTP/1.1 200 OK\r\ncontent-length: 00000000000000000002, 00000000000000000002\r\n\r\nab",
+       {:error, {:invalid_content_length_header, "00000000000000000002, 00000000000000000002"}}},
       # 5. A valid Content-Length: a list of the same number.
       {"GET", "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nabcd", {"ab", true, "cd"}},
       {"GET", "HTTP/1.1 200 OK\r\ncontent-length: 2 , 2\r\ncontent-length: 2\r\n\r\nab",
        {"ab", true}},
       {"GET", "HTTP/1.1 200 OK\r\ncontent-length: 03\r\n\r\nabc", {"abc", true}},
+      {"GET", "HTTP/1.1 200 OK\r\ncontent-length: 0000000000000000003\r\n\r\nabc", {"abc", true}},
+      {"GET", "HTTP/1.1 200 OK\r\ncontent-length: 3, 0000000000000000003\r\n\r\nabc",
+       {:error, {:invalid_content_length_header, "3, 0000000000000000003"}}},
       {"GET", "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", {"", true}},
       # 7. Each other response reads until the close.
       {"GET", "HTTP/1.1 200 OK\r\n\r\nabc", {:close, "abc"}},
@@ -508,6 +545,145 @@ defmodule Web.Dispatcher.HTTP.HTTP1.ResponseTest do
         assert rest == if(data == "", do: [:done], else: [{:data, data}, :done])
       end
     end
+  end
+
+  describe "the memory" do
+    test "a header does not refer to the message of the socket" do
+      name = "x-" <> String.duplicate("n", 100)
+      value = String.duplicate("v", 100)
+
+      head =
+        "HTTP/1.1 200 OK\r\n#{name}: #{value}\r\nX-#{name}: #{value} \r\ncontent-length: 70000\r\n\r\n"
+
+      read = head <> String.duplicate("b", 70_000)
+
+      assert {:ok, _parser, [_status, {:headers, _, headers}, {:data, _, _data}, _done]} =
+               Response.parse(Response.new(make_ref(), "GET"), read)
+
+      assert [{^name, ^value}, {"x-" <> ^name, ^value}, {"content-length", "70000"}] = headers
+
+      for {name, value} <- headers, binary <- [name, value] do
+        assert :binary.referenced_byte_size(binary) == byte_size(binary)
+      end
+    end
+
+    property "no header refers to a larger binary, for each split" do
+      check all(
+              fields <-
+                list_of(
+                  tuple(
+                    {string(?a..?z, min_length: 1, max_length: 100),
+                     string(?!..?~, max_length: 200)}
+                  ),
+                  min_length: 1,
+                  max_length: 4
+                ),
+              cuts <- list_of(non_negative_integer(), max_length: 6)
+            ) do
+        head = Enum.map_join(fields, fn {name, value} -> "#{name}: #{value}\r\n" end)
+        bytes = "HTTP/1.1 200 OK\r\n#{head}content-length: 3\r\n\r\nabc"
+
+        assert {{:done, true, ""}, [_status, {:headers, headers}, {:data, "abc"}, :done]} =
+                 run(pieces(bytes, cuts))
+
+        assert headers == fields ++ [{"content-length", "3"}]
+
+        for {name, value} <- headers, binary <- [name, value] do
+          assert :binary.referenced_byte_size(binary) == byte_size(binary)
+        end
+      end
+    end
+  end
+
+  describe "the cost" do
+    # A cost that is linear in the size n is 4 times larger for 4n. The
+    # limit 6 is far from 4, and far from the cost of a copy of the line for
+    # each read: that cost is more than 10 times larger for 4n.
+    @n 32_768
+
+    # The reductions of the parse of the bytes after `prefix`, in reads of
+    # one byte.
+    defp byte_reads(prefix, bytes) do
+      Cost.reductions(fn ->
+        {:ok, parser, _events} = Response.parse(Response.new(make_ref(), "GET"), prefix)
+
+        Enum.reduce(bytes_one_by_one(bytes), parser, fn byte, parser ->
+          {:ok, parser, _events} = Response.parse(parser, byte)
+          parser
+        end)
+      end)
+    end
+
+    test "a line that comes one byte at a time costs linear time" do
+      chunked = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
+
+      # A status line, a header line, a chunk line, and a trailer line.
+      for {prefix, start} <- [
+            {"", "HTTP/1.1 200 "},
+            {"HTTP/1.1 200 OK\r\n", "x-a: "},
+            {chunked, "1;a="},
+            {chunked <> "0\r\n", "x-t: "}
+          ] do
+        line = fn size -> start <> String.duplicate("x", size) end
+        small = byte_reads(prefix, line.(@n))
+        assert byte_reads(prefix, line.(4 * @n)) < 6 * small, start
+      end
+    end
+
+    test "many field lines of `Connection` or `Transfer-Encoding` cost linear time" do
+      for line <- ["connection: a\r\n", "transfer-encoding: a\r\n"] do
+        # An interim response: its fields are read, and it has no body.
+        parse = fn count ->
+          bytes = "HTTP/1.1 100 Continue\r\n" <> String.duplicate(line, count) <> "\r\n"
+
+          Cost.reductions(fn ->
+            {:ok, _parser, [_status, _headers]} =
+              Response.parse(Response.new(make_ref(), "GET"), bytes)
+          end)
+        end
+
+        assert parse.(10_000) < 6 * parse.(2_500), line
+      end
+    end
+
+    test "many obs-fold lines cost linear time" do
+      parse = fn count ->
+        bytes =
+          "HTTP/1.1 204 No Content\r\nx-a: b\r\n" <> String.duplicate(" c\r\n", count) <> "\r\n"
+
+        Cost.reductions(fn ->
+          {:ok, _parser, [_status, {:headers, _ref, [{"x-a", _value}]}, _done]} =
+            Response.parse(Response.new(make_ref(), "GET"), bytes)
+        end)
+      end
+
+      assert parse.(60_000) < 6 * parse.(15_000)
+    end
+
+    property "a long line in many small reads gives the same result as the bytes at once" do
+      check all(
+              sizes <- list_of(integer(0..300), length: 4),
+              reads <- list_of(integer(1..40), min_length: 1, max_length: 20)
+            ) do
+        [reason, value, extension, trailer] = Enum.map(sizes, &String.duplicate("r", &1))
+
+        bytes =
+          "HTTP/1.1 200 #{reason}\r\nx-a: #{value}\r\ntransfer-encoding: chunked\r\n\r\n" <>
+            "2;a=#{extension}\r\nok\r\n0\r\nx-t: #{trailer}\r\n\r\n"
+
+        assert run(reads(bytes, reads, reads)) == run([bytes])
+      end
+    end
+  end
+
+  # The bytes in reads of the sizes in the list, again and again.
+  defp reads("", _sizes, _all), do: []
+  defp reads(bytes, [], all), do: reads(bytes, all, all)
+
+  defp reads(bytes, [size | sizes], all) do
+    size = min(size, byte_size(bytes))
+    <<read::binary-size(^size), rest::binary>> = bytes
+    [read | reads(rest, sizes, all)]
   end
 
   test "tokens/1 gives the tokens of a list in lower case" do

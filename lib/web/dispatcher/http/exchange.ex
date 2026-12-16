@@ -556,7 +556,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # The events of a response on a shared connection.
   defp handle({ref, :events, events}, %{request_ref: ref, multiplex: pid} = state)
        when is_pid(pid) do
-    case events |> Enum.reduce(state, &response_event/2) |> drain() do
+    case events |> compact() |> Enum.reduce(state, &response_event/2) |> drain() do
       %{failure: nil} = state -> state |> flow() |> watch_time() |> put()
       %{failure: reason} = state -> stream_failure(state, reason)
     end
@@ -787,10 +787,36 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   defp responses(state, responses) do
     ref = state.request_ref
 
-    for response <- responses, {^ref, event} <- [event(response)], reduce: state do
-      state -> response_event(event, state)
-    end
+    for(response <- responses, {^ref, event} <- [event(response)], do: event)
+    |> compact()
+    |> Enum.reduce(state, &response_event/2)
   end
+
+  # The pieces of the body in the events of one message of the network are
+  # parts of the binary of the message, with no copy. When they have less
+  # than 1/4 of that binary, they become copies. Else a server that sends a
+  # small piece in each large message makes the request keep many large
+  # messages: the limit of the bytes that no reader took counts only the
+  # bytes of the pieces. Thus the pieces keep approximately 4 times their
+  # size at most, and the pieces of a usual message, which is mostly body,
+  # go with no copy.
+  defp compact(events) do
+    {size, referenced} =
+      Enum.reduce(events, {0, 0}, fn
+        {:data, data}, {size, referenced} ->
+          {size + byte_size(data), max(referenced, :binary.referenced_byte_size(data))}
+
+        _event, acc ->
+          acc
+      end)
+
+    if referenced > 4 * size,
+      do: Enum.map(events, &copy_data/1),
+      else: events
+  end
+
+  # A data event with a copy of its piece. Each other event stays.
+  defp copy_data(event), do: with({:data, data} <- event, do: {:data, :binary.copy(data)})
 
   # After the responses of a message: at the end of the response, the
   # connection waits for `finish/0`, or closes at a failure.

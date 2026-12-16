@@ -1394,7 +1394,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
 
       # Section 8.1.1: the body is not longer than its `content-length`.
       stream.length != nil and received > stream.length ->
-        text = "the body is longer than its content-length of #{stream.length}"
+        text = "the body is longer than its content-length"
         stream_error(conn, id, stream, :protocol_error, {:protocol_error, text}, events)
 
       end_stream? ->
@@ -1450,7 +1450,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   end
 
   defp end_stream(conn, id, stream, events) do
-    text = "the body has #{stream.received} bytes, and its content-length is #{stream.length}"
+    text = "the body has #{stream.received} bytes, less than its content-length"
     stream_error(conn, id, stream, :protocol_error, {:protocol_error, text}, events)
   end
 
@@ -1647,6 +1647,9 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   defp head(%{head?: true}, _status, _fields, _end_stream?), do: {:ok, 0}
   defp head(_stream, status, _fields, _end_stream?) when status in [204, 304], do: {:ok, 0}
 
+  # A `content-length` of more than 19 digits makes the response malformed
+  # (section 8.1.1): no body is so large, and the conversion of a very long
+  # number to an integer costs much time.
   defp head(_stream, _status, fields, _end_stream?) do
     case for {"content-length", value} <- fields, do: value do
       [] ->
@@ -1654,9 +1657,14 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
 
       [value | rest] ->
         cond do
-          Enum.any?(rest, &(&1 != value)) -> {:error, :disagreeing_content_length_headers}
-          not Ascii.digits?(value) -> {:error, {:invalid_content_length_header, value}}
-          true -> {:ok, String.to_integer(value)}
+          Enum.any?(rest, &(&1 != value)) ->
+            {:error, :disagreeing_content_length_headers}
+
+          byte_size(value) > 19 or not Ascii.digits?(value) ->
+            {:error, {:invalid_content_length_header, value}}
+
+          true ->
+            {:ok, String.to_integer(value)}
         end
     end
   end

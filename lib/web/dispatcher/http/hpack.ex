@@ -522,13 +522,17 @@ defmodule Web.Dispatcher.HTTP.HPACK do
     end
   end
 
-  defp literal(rest, table, acc, {name, value} = pair, index) do
+  # The table keeps a copy of the name and the value: a string of the
+  # caller can be a part of a much larger binary, for example of a message
+  # of a socket, and the table lives as long as the connection.
+  defp literal(rest, table, acc, {name, value}, index) do
     size = byte_size(name) + byte_size(value) + 32
 
     if size * 4 > table.max * 3 do
       encode(rest, table, [acc, name(0x00, 0x0F, index, name, table), put_string(value, table)])
     else
       field = [name(0x40, 0x3F, index, name, table), put_string(value, table)]
+      pair = {:binary.copy(name), :binary.copy(value)}
       encode(rest, remember(table, pair, size), [acc | field])
     end
   end

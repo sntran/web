@@ -2062,6 +2062,25 @@ defmodule Web.TLA.ModelCheckTest do
         "StreamEndsWithParser"
       )
     end
+
+    # The defect FB-7: the parser started a file stream, a process, at the
+    # headers of each file part. A get that went past many file parts
+    # started a process for each part.
+    test "a file stream that the parser makes for a part that no caller has is found" do
+      assert_violates(
+        SpecModel.check("FormDataParser", bug("eager_stream")),
+        "StreamOnlyForCaller"
+      )
+    end
+
+    # The iteration kept the stream of each complete file part that it went
+    # past: an iteration of many file parts kept a process for each part.
+    test "an iteration that keeps the stream of a file part that it went past is found" do
+      assert_violates(
+        SpecModel.check("FormDataParser", bug("iteration_keeps_stream")),
+        "IterationStopsItsStream"
+      )
+    end
   end
 
   describe "AsyncIteratorHelper" do

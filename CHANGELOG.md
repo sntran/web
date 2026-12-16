@@ -2640,6 +2640,61 @@ All notable changes to this project are documented in this file.
   the request uses a different one. Before, the next request could read
   these bytes as the start of its response, for example a body that the
   server sent late after the response to a HEAD request.
+- The parse of an `application/x-www-form-urlencoded` body by
+  `form_data/1` does work that grows linearly with the size of the body.
+  Before, the parse copied the list of the entries for each pair: a body
+  of 120 KB with 40,000 pairs used 4 seconds of CPU, and a body of 1 MB
+  about 5 minutes. A client could thus stop a server that called
+  `form_data/1` on its body. Now the form gets its entries in one step.
+  `Web.URLSearchParams.new/1` and a body in many small chunks also do work
+  that grows linearly.
+- The live parser of a `multipart/form-data` body does work that grows
+  linearly with the number of parts. Before, the parser copied the list of
+  the entries for each part, and searched the list for each call. It also
+  hibernated after each call, and each hibernation collected all the
+  entries: an iteration of a form with many parts did work that grew as
+  the square of their number. Now the parser keeps the entries in an
+  index, and hibernates only after 1 second with no message. The search
+  for the end of a header section does not go back to its start for each
+  chunk: a body in chunks of one byte also does work that grows linearly.
+- A file part of a multipart body starts no process when no caller gets
+  the file. Before, the parser started a file stream, with two processes,
+  at the headers of each file part. A get that went past many file parts
+  kept two processes for each part, until the stop of the owner of the
+  form: a body of 68 KB with 1,000 empty file parts kept 2,005 processes,
+  and a body of about 36 MB could fill the process table of the node. An
+  iteration kept the stream of each complete file part that it went past.
+  Now the parser makes the stream of a file only when a caller gets the
+  file before the end of its part. A file part that a get goes past, and that no caller
+  has, keeps its bytes in memory, in the file, as a file of the File API.
+  The iteration stops the stream that it made when it goes past the file,
+  also when the part is complete. Thus a parse keeps a bounded number of
+  processes. `tla/FormDataParser.tla` has the properties
+  `StreamOnlyForCaller` and `IterationStopsItsStream`, and the `Bug`
+  values `"eager_stream"` and `"iteration_keeps_stream"`.
+- The multipart parser has limits. A boundary of more than 70 bytes
+  rejects `form_data/1` with `Web.TypeError`, as RFC 2046 and RFC 7578
+  specify. Before, the parser took a boundary of any size, and kept the
+  bytes of one delimiter from each chunk to scan them again. The header
+  section of a part has 256 KiB at most: the limit of the header section
+  of an HTTP/1.1 response. Before, a header section with no end kept all
+  the body in memory. Now a larger section rejects `form_data/1` with
+  `Web.TypeError`, and the parser does not wait for its end. The setting
+  `config :web, form_data_max_header_size: bytes` changes the limit, and
+  `:infinity` removes it.
+- A part header of a multipart body that is not UTF-8 rejects
+  `form_data/1` with `Web.TypeError`. Before, the parser process failed:
+  the call got an exit, and the log got a crash report.
+- The value of a field of a multipart body is the UTF-8 decode without
+  BOM of its bytes, as the Fetch Standard specifies: each sequence of
+  bytes that is not valid UTF-8 becomes U+FFFD, and a byte order mark
+  stays as U+FEFF, as in browsers. Before, the value kept the bytes: a
+  value that was not a valid string went to the code that expects text.
+- The entries of a multipart body do not change with its chunks. Before,
+  a "\r\n--" and the boundary with other bytes after it, in the value of
+  a part, could make the parse fail when the body ended in the same
+  chunk, also when the body was valid. Now the parser scans the rest of
+  the chunk after the false delimiter, before it reads more.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

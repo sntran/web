@@ -4,7 +4,8 @@ defmodule Web.TLA.FormDataParserPropertyTest do
   #
   # The body has a file part and then a field, in random chunks. The source
   # can stall or have an error at a random chunk. A reader holds the file
-  # stream. A random list of operations runs on the form: a get of the
+  # stream, or no caller gets the file before the operations. A random list
+  # of operations runs on the form: a get of the
   # field, an iteration, a freeze (an append), reads and a cancel of the file
   # stream, a cancel of the form, an abort of the signal, a stop of the
   # owner, and a kill of the parser. Each call gets its answer before the
@@ -21,7 +22,12 @@ defmodule Web.TLA.FormDataParserPropertyTest do
   #   * FileIntegrity: a file stream that ends has all the bytes of its part;
   #   * KeepsFileBytes: with no cancel of the file stream, no iteration, and
   #     a parse that does not fail, the file stream gets all the bytes of its
-  #     part, also after a freeze;
+  #     part, also after a freeze. A file with no stream has all the bytes
+  #     of its part in memory;
+  #   * StreamOnlyForCaller: when no caller gets the file, the parser starts
+  #     no file stream, thus no process;
+  #   * IterationStopsItsStream: the stream that the iteration made stops
+  #     when the iteration goes past the file;
   #   * PromptStop and StreamEndsWithParser: a cancel, an abort, and a stop
   #     of the owner stop the parser, also when the source stalls, and the
   #     file stream is not readable after the stop.
@@ -70,9 +76,10 @@ defmodule Web.TLA.FormDataParserPropertyTest do
             source_end <-
               one_of([constant(:none), tuple({member_of([:stall, :error]), integer(1..8)})]),
             operations <- list_of(operation(), max_length: 6),
+            holder <- member_of([:get, :none]),
             max_runs: 80
           ) do
-      run_operations(file, value, sizes, source_end, operations)
+      run_operations(file, value, sizes, source_end, operations, holder)
     end
   end
 
@@ -84,14 +91,15 @@ defmodule Web.TLA.FormDataParserPropertyTest do
             value <- string(:alphanumeric, max_length: 10),
             sizes <- list_of(integer(1..12), max_length: 12),
             operations <- list_of(keeping_operation(), min_length: 1, max_length: 4),
+            holder <- member_of([:get, :none]),
             max_runs: 40
           ) do
-      run_operations(file, value, sizes, :none, operations)
+      run_operations(file, value, sizes, :none, operations, holder)
     end
   end
 
-  defp run_operations(file, value, sizes, source_end, operations) do
-    run = start(file, value, sizes, source_end)
+  defp run_operations(file, value, sizes, source_end, operations, holder) do
+    run = start(file, value, sizes, source_end, holder)
 
     try do
       run = Enum.reduce(operations, run, &operate/2)
@@ -172,7 +180,7 @@ defmodule Web.TLA.FormDataParserPropertyTest do
   defp enqueue(controller, chunk),
     do: Web.ReadableStreamDefaultController.enqueue(controller, chunk)
 
-  defp start(file, value, sizes, source_end) do
+  defp start(file, value, sizes, source_end, holder) do
     owner = spawn(fn -> receive(do: (:never -> :ok)) end)
     controller = Web.AbortController.new()
     {:ok, queue} = Agent.start(fn -> {chunks(payload(file, value), sizes), 0} end)
@@ -184,6 +192,7 @@ defmodule Web.TLA.FormDataParserPropertyTest do
       form: form,
       parser: form.coordinator,
       parser_monitor: Process.monitor(form.coordinator),
+      source: stream.controller_pid,
       file_stream: nil,
       reader: nil,
       owner: owner,
@@ -193,9 +202,24 @@ defmodule Web.TLA.FormDataParserPropertyTest do
       calls: [],
       stops: [],
       froze: false,
-      file_canceled: false
+      file_canceled: false,
+      holder: holder
     }
 
+    # With no holder, no reader reads the file: the run is as a run with a
+    # file stream that its reader cancelled. StreamOnlyForCaller: the parse
+    # found the headers of the file part, and it started no file stream.
+    if holder == :get do
+      get_file(run)
+    else
+      assert file_streams(run) == [], "a file that no caller has has a stream"
+      %{run | file_canceled: true}
+    end
+  end
+
+  # A get of the file before the other calls: the parser makes the file
+  # stream, and a reader holds it.
+  defp get_file(%{form: form} = run) do
     # The file stream pulls a piece when it starts: the source can stall or
     # fail before the parser answers the get of the file. Then the get is a
     # call that waits, as the other calls.
@@ -448,7 +472,8 @@ defmodule Web.TLA.FormDataParserPropertyTest do
     if not run.file_canceled, do: send(run.reader, :read_all)
     {file_kind, file_result} = file_result(run)
     stopped? = stopped?(run, Enum.any?(run.stops, &(&1 in [:cancel, :abort, :owner, :kill])))
-    Enum.each(results, &check_call(&1, run, value))
+    Enum.each(results, &check_call(&1, run, file, value))
+    check_no_stream(run, results)
 
     # FileIntegrity: an end of the stream comes only with all the bytes.
     if file_kind == :done, do: assert(file_result == file)
@@ -469,13 +494,23 @@ defmodule Web.TLA.FormDataParserPropertyTest do
     end
   end
 
-  defp check_call({kind, result, before_freeze?}, run, value) do
+  # StreamOnlyForCaller: with no holder and no iteration, no caller got the
+  # file, and the parser started no file stream.
+  defp check_no_stream(%{holder: :none} = run, results) do
+    if not Enum.any?(results, &match?({:iter, _result, _before?}, &1)),
+      do: assert(file_streams(run) == [], "a file that no caller has has a stream")
+  end
+
+  defp check_no_stream(_run, _results), do: :ok
+
+  defp check_call({kind, result, before_freeze?}, run, file, value) do
     refute otp_exit?(result), "the call #{kind} got an exit of OTP: #{inspect(result)}"
 
     if run.stops == [] and no_source_error?(run),
       do: assert_no_error(kind, result, before_freeze?)
 
     assert_answer(kind, result, value)
+    check_file(kind, result, run, file)
   end
 
   # A run with no file stream has no reader.
@@ -544,4 +579,57 @@ defmodule Web.TLA.FormDataParserPropertyTest do
   end
 
   defp assert_answer(_kind, _result, _value), do: :ok
+
+  defp check_file(:iter, {:ok, [["upload", upload], _after]}, run, file) do
+    check_iteration_stream(upload, run)
+    check_memory_file(upload, file)
+  end
+
+  defp check_file(:freeze, {:ok, form}, _run, file) do
+    [{"upload", upload} | _entries] = form.entries
+    check_memory_file(upload, file)
+  end
+
+  defp check_file(_kind, _result, _run, _file), do: :ok
+
+  # IterationStopsItsStream: with no holder, a file stream of the iteration
+  # is the stream that the iteration made. The iteration got the entries
+  # after the file, thus that stream stopped.
+  defp check_iteration_stream(%Web.File{stream: %ReadableStream{} = stream}, %{holder: :none}) do
+    monitor = Process.monitor(stream.controller_pid)
+
+    assert_receive {:DOWN, ^monitor, :process, _pid, _reason},
+                   @answer_time,
+                   "the stream that the iteration made stays after the iteration"
+  end
+
+  defp check_iteration_stream(_upload, _run), do: :ok
+
+  # KeepsFileBytes: a file with no stream has all the bytes of its part in
+  # memory.
+  defp check_memory_file(%Web.File{stream: nil} = upload, file) do
+    assert IO.iodata_to_binary(upload.parts) == file
+    assert upload.size == byte_size(file)
+  end
+
+  defp check_memory_file(_upload, _file), do: :ok
+
+  # The file streams of the parser: each stream that the parser made
+  # monitors the parser, its owner. The source also monitors the parser:
+  # the parser holds its reader lock.
+  defp file_streams(run) do
+    case Process.info(run.parser, :monitored_by) do
+      {:monitored_by, pids} -> Enum.filter(pids, &(&1 != run.source and stream_process?(&1)))
+      nil -> []
+    end
+  end
+
+  defp stream_process?(pid) when is_pid(pid) do
+    case Process.info(pid, :dictionary) do
+      {:dictionary, dictionary} -> dictionary[:"$initial_call"] == {Web.Stream, :init, 1}
+      nil -> false
+    end
+  end
+
+  defp stream_process?(_port_or_resource), do: false
 end

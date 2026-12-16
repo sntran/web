@@ -41,27 +41,53 @@ defmodule Web.FormData do
   only when a function needs the next entry. Thus a large file does not
   go into memory when you read the entries in their sequence:
 
-    * the value of a file entry is a `Web.File` with a stream. You can
-      read the stream only one time. Read it before you ask for a later
-      entry;
+    * the value of a file entry is a `Web.File`. When you get the file
+      before the end of its part, the file has a stream. You can read the
+      stream only one time. Read it before you ask for a later entry. The
+      process makes the stream only for a caller that gets the file:
+      a file part that no caller gets starts no process;
     * the enumeration of the form discards a file that is not read, when
-      it goes to the next entry. A later read of that file rejects with
-      `Web.TypeError`;
+      it goes to the next entry, and it stops the stream that it made for
+      the file, also when the file part is complete. A later read of that
+      file rejects with `Web.TypeError`. Thus an enumeration keeps one
+      file stream at most;
     * `get/2`, `get_all/2`, and `has/2` read the body until they have the
       answer. They wait for the body, but not for a reader of a file. When
-      the answer comes after a file that no reader read, the process puts
-      the rest of the bytes of that file in the queue of its stream, in
-      memory: the file keeps its bytes. `get_all/2` needs all the body, and
-      so does a name that the form does not have;
+      the answer comes after a file that no reader read, the process keeps
+      the rest of the bytes of that file in memory: in the queue of the
+      stream of the file, or, when no caller got the file, in the file, as
+      a file of the File API. The file keeps its bytes. `get_all/2` needs
+      all the body, and so does a name that the form does not have;
     * `append/4`, `set/4`, `delete/2`, and `Enum.into/2` first read the
       rest of the body, and give a form with no process, as the Standard.
       Each file keeps the bytes that no reader took, in memory:
-        * a file that the read finds has its bytes in memory, as a file
-          of the File API. You can read it more than one time;
+        * a file that has no stream has its bytes in memory, as a file of
+          the File API. You can read it more than one time;
         * a file that has a stream keeps its stream. The read puts the
           rest of the bytes of the file in the queue of the stream;
         * a file that a reader read, or that the enumeration discarded,
           has no more bytes. A read of it rejects with `Web.TypeError`.
+
+  The value of a field is the UTF-8 decode without BOM of its bytes, as
+  the Fetch Standard specifies: each sequence of bytes that is not valid
+  UTF-8 becomes U+FFFD, and a byte order mark stays as U+FEFF. The bytes
+  of a file stay as they are.
+  The entries do not change with the chunks of the body.
+
+  The parse of a body that is not valid fails with `Web.TypeError`. These
+  limits also make the parse fail:
+
+    * the boundary has 1 to 70 bytes, as RFC 2046 and RFC 7578 specify;
+    * the header section of a part has 256 KiB (262144 bytes) at most,
+      without the empty line at its end: the limit of the header section
+      of an HTTP/1.1 response. The setting `form_data_max_header_size`
+      changes it:
+
+          config :web, form_data_max_header_size: 65_536
+
+      The value is a positive number of bytes, or `:infinity`. A
+      different value raises `ArgumentError`;
+    * each header of a part is UTF-8.
 
   The process of a live form, and the streams of its files, stop when the
   process that called `form_data/1` stops. A body of the type
@@ -325,9 +351,21 @@ defmodule Web.FormData do
     do: Iterable.for_each(form, form, callback)
 
   @doc false
+  # A form with the entries of a parse, in their sequence: the parser of
+  # `application/x-www-form-urlencoded` gives each name and each value as a
+  # string. The function makes the form in one step: an `append/4` for
+  # each entry copies the list of the entries each time.
+  @spec __new__([{String.t(), String.t()}]) :: t()
+  def __new__(entries) when is_list(entries), do: %{new() | entries: entries}
+
+  @doc false
   # Parses a `multipart/form-data` body into a form that a coordinator
   # process backs: the step of `formData()` of the Fetch Standard for a
   # multipart body. See `Web.Request.form_data/1`.
+  #
+  # Raises `Web.TypeError` for a boundary that is empty or longer than 70
+  # bytes: RFC 2046, section 5.1.1, gives a boundary of 1 to 70
+  # characters, and each character is ASCII.
   @spec parse(Web.ReadableStream.t() | binary() | iodata(), String.t(), keyword()) :: t()
   def parse(stream_or_binary, boundary, opts \\ []) do
     normalized_boundary = normalize_boundary(boundary)
@@ -404,10 +442,24 @@ defmodule Web.FormData do
     %{form | entries: entries, coordinator: nil}
   end
 
+  # The parser keeps the bytes of one delimiter from each chunk, and scans
+  # them again with the next chunk. The limit of RFC 2046 thus also limits
+  # this work.
+  @max_boundary_size 70
+
   defp normalize_boundary(boundary) do
-    boundary
-    |> to_string()
-    |> String.trim()
+    normalized =
+      boundary
+      |> to_string()
+      |> String.trim()
+
+    if byte_size(normalized) in 1..@max_boundary_size do
+      normalized
+    else
+      raise Web.TypeError,
+            "The boundary of a multipart/form-data body must have 1 to " <>
+              "#{@max_boundary_size} bytes, not #{byte_size(normalized)}."
+    end
   end
 
   defp default_boundary do
@@ -433,7 +485,34 @@ defmodule Web.FormData do
 
     @header_separator "\r\n\r\n"
 
+    # The parser hibernates when it gets no message for this time: the
+    # garbage collection then frees the memory of the reads, also the
+    # binaries of the body that the garbage refers to. A hibernation after
+    # each call collects all the entries each time: an iteration of many
+    # entries then does work that grows as the square of their number.
+    @hibernate_after 1_000
+
+    # The limit of the header section of one part: the limit of the header
+    # section of an HTTP/1.1 response of the library.
+    @default_max_header_size 262_144
+
+    # The setting `form_data_max_header_size`: a positive integer, or
+    # `:infinity`. Raises `ArgumentError` for a different value.
+    defp max_header_size! do
+      case Application.get_env(:web, :form_data_max_header_size, @default_max_header_size) do
+        size when (is_integer(size) and size > 0) or size == :infinity ->
+          size
+
+        size ->
+          raise ArgumentError,
+                "The setting :form_data_max_header_size of :web must be a positive " <>
+                  "integer or :infinity, got: #{inspect(size)}"
+      end
+    end
+
+    # The parser reads the setting when it starts, in the calling process.
     def start_link(source, boundary, opts \\ []) do
+      opts = Keyword.put_new_lazy(opts, :max_header_size, &max_header_size!/0)
       caller = self()
       owner = Keyword.get(opts, :owner, self())
       reply_ref = make_ref()
@@ -533,7 +612,7 @@ defmodule Web.FormData do
 
       init_args = {source, boundary, Keyword.put(opts, :owner, owner), snapshot, self()}
 
-      case :gen_statem.start_link(__MODULE__, init_args, []) do
+      case :gen_statem.start_link(__MODULE__, init_args, hibernate_after: @hibernate_after) do
         {:ok, pid} = result ->
           send(caller, {reply_ref, result})
           owner_loop(pid, owner, owner_ref)
@@ -586,14 +665,23 @@ defmodule Web.FormData do
             opening_boundary: "--" <> boundary,
             delimiter_prefix: "\r\n--" <> boundary,
             retain_bytes: byte_size("\r\n--" <> boundary) + 1,
+            max_header_size: Keyword.fetch!(opts, :max_header_size),
             buffer: "",
             phase: :opening,
             ready?: false,
-            entries: [],
+            # The entries by their index, the number of entries, and the
+            # index of the first entry of each name. Thus a parse with many
+            # parts does not copy a list for each part.
+            entries: %{},
+            count: 0,
+            first: %{},
             current_field: nil,
             current_file: nil,
             next_part_id: 1,
-            materializing?: false
+            materializing?: false,
+            # The index of the file that the iteration got, and the process
+            # of the stream that the parser made for it, or `nil`.
+            iteration_stream: nil
           }
 
           case lock_source(source) do
@@ -645,7 +733,11 @@ defmodule Web.FormData do
     end
 
     def handle_event({:call, from}, {:next_entry, index}, :running, data) do
-      data = maybe_discard_before_index(data, index)
+      data =
+        data
+        |> maybe_discard_before_index(index)
+        |> stop_iteration_stream(index)
+
       serve_query(from, {:next_entry, index}, data)
     end
 
@@ -680,7 +772,7 @@ defmodule Web.FormData do
           abort_later(reason, data)
 
         :ignore ->
-          {:keep_state_and_data, hibernate_actions()}
+          :keep_state_and_data
       end
     end
 
@@ -697,14 +789,14 @@ defmodule Web.FormData do
     end
 
     defp ensure_answer(request, data) do
-      case maybe_reply(request, data) do
-        {:reply, reply} ->
-          {:reply, reply, data}
-
+      case answer(request, data) do
         :need_more ->
           data
           |> advance()
           |> ensure_answer_after_advance(request)
+
+        reply ->
+          reply
       end
     end
 
@@ -714,25 +806,45 @@ defmodule Web.FormData do
     # The parser stops in a file part that no reader pulls. A query that
     # needs a later entry does not wait for a reader of the file: the process
     # that holds the file can be the caller, which waits for the answer. The
-    # parser puts the rest of the bytes of the part in the queue of the file
-    # stream, thus the file keeps its bytes, as in the Standard.
+    # parser keeps the rest of the bytes of the part, thus the file keeps
+    # its bytes, as in the Standard: see `buffer_file_part/1`.
     defp ensure_answer_after_advance({:blocked, next_data}, request) do
-      case maybe_reply(request, next_data) do
-        {:reply, reply} -> {:reply, reply, next_data}
+      case answer(request, next_data) do
         :need_more -> ensure_answer(request, buffer_file_part(next_data))
+        reply -> reply
       end
     end
 
     defp ensure_answer_after_advance({:error, reason, next_data}, _request),
       do: {:error, reason, next_data}
 
+    # The answer of a query with the entries that the parse found, or
+    # `:need_more`. A caller that gets the file of the part that the parser
+    # reads gets the stream of the file: see `take_entry/3`.
+    defp answer(request, data) do
+      case maybe_reply(request, data) do
+        {:entry, index, kind} ->
+          {entry, next_data} = take_entry(data, index, kind)
+          {:reply, entry_reply(kind, entry), next_data}
+
+        {:reply, reply} ->
+          {:reply, reply, data}
+
+        :need_more ->
+          :need_more
+      end
+    end
+
+    defp entry_reply(:next_entry, entry), do: {:found, entry}
+    defp entry_reply(:get, {_name, value}), do: value
+
     defp reply_or_stop(data, reply_actions) do
-      {:keep_state, data, reply_actions ++ hibernate_actions()}
+      {:keep_state, data, reply_actions}
     end
 
     defp maybe_reply({:next_entry, index}, data) do
       cond do
-        index < length(data.entries) -> {:reply, {:found, Enum.at(data.entries, index)}}
+        index < data.count -> {:entry, index, :next_entry}
         data.phase == :done -> {:reply, :done}
         true -> :need_more
       end
@@ -741,33 +853,73 @@ defmodule Web.FormData do
     defp maybe_reply(:await_ready, %{ready?: true}), do: {:reply, :ok}
 
     defp maybe_reply({:get, name}, data) do
-      case Enum.find(data.entries, fn {entry_name, _value} -> entry_name == name end) do
-        nil when data.phase == :done -> {:reply, nil}
-        nil -> :need_more
-        {_name, value} -> {:reply, value}
+      case data.first do
+        %{^name => index} -> {:entry, index, :get}
+        _first when data.phase == :done -> {:reply, nil}
+        _first -> :need_more
       end
     end
 
     defp maybe_reply({:has, name}, data) do
-      case maybe_reply({:get, name}, data) do
-        {:reply, nil} -> {:reply, false}
-        {:reply, _value} -> {:reply, true}
-        :need_more -> :need_more
+      cond do
+        Map.has_key?(data.first, name) -> {:reply, true}
+        data.phase == :done -> {:reply, false}
+        true -> :need_more
       end
     end
 
-    defp maybe_reply({:get_all, name}, %{phase: :done, entries: entries}) do
-      values =
-        entries
-        |> Enum.filter(fn {entry_name, _value} -> entry_name == name end)
-        |> Enum.map(&elem(&1, 1))
-
+    defp maybe_reply({:get_all, name}, %{phase: :done} = data) do
+      values = for {^name, value} <- entry_list(data), do: value
       {:reply, values}
     end
 
-    defp maybe_reply(:entries, %{phase: :done, entries: entries}), do: {:reply, entries}
-    defp maybe_reply(:materialize, %{phase: :done, entries: entries}), do: {:reply, entries}
+    defp maybe_reply(:entries, %{phase: :done} = data), do: {:reply, entry_list(data)}
+    defp maybe_reply(:materialize, %{phase: :done} = data), do: {:reply, entry_list(data)}
     defp maybe_reply(_request, _data), do: :need_more
+
+    # The entries in the sequence of the body.
+    defp entry_list(%{count: count, entries: entries}) do
+      for index <- 0..(count - 1)//1, do: Map.fetch!(entries, index)
+    end
+
+    defp add_entry(data, name, value) do
+      index = data.count
+
+      %{
+        data
+        | entries: Map.put(data.entries, index, {name, value}),
+          count: index + 1,
+          first: Map.put_new(data.first, name, index)
+      }
+    end
+
+    # A caller gets an entry. The file of the part that the parser reads has
+    # no stream while no caller has it: the stream, and its process, start
+    # now. A file part that a query goes past, and that no caller got, thus
+    # has no process: see `buffer_file_part/1`.
+    defp take_entry(
+           %{current_file: %{entry_index: index, stream_pid: nil, mode: :await_pull}} = data,
+           index,
+           kind
+         ) do
+      %{current_file: current_file, entries: %{^index => {name, _file}}} = data
+      {file, next_file} = start_file_stream(current_file, data.async_context)
+      entry = {name, file}
+
+      next_data = %{
+        data
+        | entries: Map.put(data.entries, index, entry),
+          current_file: next_file,
+          iteration_stream: iteration_stream(kind, index, next_file, data)
+      }
+
+      {entry, next_data}
+    end
+
+    defp take_entry(data, index, _kind), do: {Map.fetch!(data.entries, index), data}
+
+    defp iteration_stream(:next_entry, index, file, _data), do: {index, file.stream_pid}
+    defp iteration_stream(_kind, _index, _file, data), do: data.iteration_stream
 
     defp advance(%{phase: :done} = data), do: {:ok, data}
 
@@ -811,25 +963,48 @@ defmodule Web.FormData do
       end
     end
 
-    defp consume_headers(data) do
-      case :binary.match(data.buffer, @header_separator) do
+    # The header section of a part ends at the first empty line. The search
+    # starts at `from`: the bytes before it have no end of the section. Thus
+    # a body in many small chunks does not make the parser scan the same
+    # bytes again for each chunk.
+    defp consume_headers(data, from \\ 0) do
+      size = byte_size(data.buffer)
+
+      case :binary.match(data.buffer, @header_separator, scope: {from, size - from}) do
+        {header_end, _length} when header_end > data.max_header_size ->
+          header_size_error(data)
+
         {header_end, header_len} ->
           headers_binary = binary_part(data.buffer, 0, header_end)
           rest_offset = header_end + header_len
-          rest = binary_part(data.buffer, rest_offset, byte_size(data.buffer) - rest_offset)
+          rest = binary_part(data.buffer, rest_offset, size - rest_offset)
 
           case parse_part_headers(headers_binary) do
             {:ok, part_info} -> consume_part_headers(data, rest, part_info)
             {:error, reason} -> {:error, reason, data}
           end
 
+        # The end of the section can start in the last 3 bytes. When it
+        # starts after the limit, the section is too large: the parser
+        # does not wait for it.
+        :nomatch when size - 3 > data.max_header_size ->
+          header_size_error(data)
+
         :nomatch ->
           continue_after_read(
             data,
-            &consume_headers/1,
+            &consume_headers(&1, max(size - 3, 0)),
             "Malformed multipart body: part headers are incomplete"
           )
       end
+    end
+
+    defp header_size_error(data) do
+      malformed(
+        "Malformed multipart body: the header section of a part is larger than " <>
+          "#{data.max_header_size} bytes",
+        data
+      )
     end
 
     defp consume_field_body(%{current_field: current_field} = data) do
@@ -844,11 +1019,11 @@ defmodule Web.FormData do
           )
 
         {:boundary, emit, rest, transition} ->
-          value = IO.iodata_to_binary([current_field.chunks, emit])
+          value = utf8_decode_without_bom(IO.iodata_to_binary([current_field.chunks, emit]))
 
           next_data =
             data
-            |> Map.put(:entries, data.entries ++ [{current_field.name, value}])
+            |> add_entry(current_field.name, value)
             |> Map.put(:current_field, nil)
             |> Map.put(:ready?, true)
             |> transition_after_boundary(rest, transition)
@@ -963,11 +1138,9 @@ defmodule Web.FormData do
     defp end_file_stream(_current_file), do: :ok
 
     defp finalize_file_part(%{current_file: current_file} = data, rest, transition) do
-      finished_file = finished_file(current_file)
-      {field_name, _old_value} = Enum.at(data.entries, current_file.entry_index)
-
-      updated_entries =
-        List.replace_at(data.entries, current_file.entry_index, {field_name, finished_file})
+      index = current_file.entry_index
+      %{^index => {field_name, _old_value}} = data.entries
+      updated_entries = Map.put(data.entries, index, {field_name, finished_file(current_file)})
 
       data
       |> Map.put(:entries, updated_entries)
@@ -1014,27 +1187,43 @@ defmodule Web.FormData do
     defp maybe_mark_file_discard(data, _part_id), do: data
 
     # The iteration discards a file part that no reader read, when it asks
-    # for a later entry.
+    # for a later entry. The iteration got the file, thus the file has its
+    # stream.
     defp maybe_discard_before_index(
-           %{phase: :file, current_file: %{entry_index: ei, mode: :await_pull} = cf} = data,
+           %{
+             phase: :file,
+             current_file: %{entry_index: ei, mode: :await_pull, stream_pid: pid} = cf
+           } = data,
            index
          )
-         when ei < index do
+         when ei < index and is_pid(pid) do
       discard_child_stream(cf.stream_pid, discard_error())
       %{data | current_file: %{cf | mode: :discard}}
     end
 
     defp maybe_discard_before_index(data, _index), do: data
 
+    # The iteration goes past the file that it got, also when the part of
+    # the file is complete. The stream that the parser made for the
+    # iteration stops: a file that the iteration gave does not keep a
+    # process. Thus the number of the processes of a parse does not grow
+    # with the number of the file parts. A reader that did not read all the
+    # file gets an error.
+    defp stop_iteration_stream(%{iteration_stream: {ei, stream_pid}} = data, index)
+         when ei < index do
+      discard_child_stream(stream_pid, discard_error())
+      %{data | iteration_stream: nil}
+    end
+
+    defp stop_iteration_stream(data, _index), do: data
+
     defp discard_error do
       TypeError.exception("The file part is not complete: a read of its form went past it.")
     end
 
     # A change of the form reads the rest of the body, and keeps the bytes of
-    # each file. The file part that the parser reads has a stream that a
-    # process can hold: the parser puts the rest of its bytes in the queue
-    # of that stream. Each later file part gets its bytes in memory: see
-    # `build_file_entry/4`.
+    # each file: see `buffer_file_part/1`. Each later file part gets its
+    # bytes in memory: see `build_file_entry/4`.
     defp begin_materialization(%{materializing?: true} = data), do: data
 
     defp begin_materialization(%{current_file: %{mode: :await_pull}} = data) do
@@ -1043,39 +1232,72 @@ defmodule Web.FormData do
 
     defp begin_materialization(data), do: %{data | materializing?: true}
 
+    # A query goes past the file part that the parser reads, and the file
+    # keeps the rest of its bytes. A file that a caller got has a stream
+    # that a process can hold: the parser puts the bytes in the queue of
+    # that stream. A file that no caller got has no stream: the parser
+    # keeps the bytes in memory, and the file has them as a file of the File
+    # API. Thus such a file part starts no process.
+    defp buffer_file_part(%{current_file: %{stream_pid: nil} = current_file} = data),
+      do: %{data | current_file: %{current_file | mode: :collect, chunks: []}}
+
     defp buffer_file_part(%{current_file: current_file} = data),
       do: %{data | current_file: %{current_file | mode: :buffer}}
 
-    defp scan_body(buffer, delimiter_prefix, retain_bytes),
-      do:
-        scan_body_match(
-          :binary.match(buffer, delimiter_prefix),
-          buffer,
-          delimiter_prefix,
-          retain_bytes
-        )
+    # The value of a field is the UTF-8 decode without BOM of its bytes, as
+    # the steps of `formData()` of the Fetch Standard specify: each
+    # sequence of bytes that is not valid UTF-8 becomes U+FFFD, and a byte
+    # order mark stays.
+    defp utf8_decode_without_bom(bytes) do
+      if String.valid?(bytes), do: bytes, else: String.replace_invalid(bytes, "\uFFFD")
+    end
+
+    # Finds the first delimiter in the buffer: "\r\n--" and the boundary,
+    # and then "--" (the close delimiter) or "\r\n". The bytes before it are
+    # data of the part. A match with other bytes after it is data: the scan
+    # goes on after it, in the same buffer, before the parser reads more.
+    # Thus the result does not depend on the chunks of the body.
+    defp scan_body(buffer, delimiter_prefix, retain_bytes, from \\ 0) do
+      size = byte_size(buffer)
+
+      :binary.match(buffer, delimiter_prefix, scope: {from, size - from})
+      |> scan_body_match(buffer, delimiter_prefix, retain_bytes)
+    end
 
     defp scan_body_match(:nomatch, buffer, _delimiter_prefix, retain_bytes),
       do: emit_without_boundary(buffer, retain_bytes)
 
-    defp scan_body_match(
-           {match_start, _length},
-           buffer,
-           delimiter_prefix,
-           _retain_bytes
-         ) do
-      prefix_size = byte_size(delimiter_prefix)
+    defp scan_body_match({match_start, prefix_size}, buffer, delimiter_prefix, retain_bytes) do
       after_prefix_start = match_start + prefix_size
-      after_prefix_bytes = byte_size(buffer) - after_prefix_start
 
-      case after_prefix_bytes do
-        bytes when bytes < 2 and match_start > 0 -> emit_before_match(buffer, match_start)
-        bytes when bytes < 2 -> :need_more
-        _bytes -> classify_boundary_match(buffer, match_start, after_prefix_start)
+      case byte_size(buffer) - after_prefix_start do
+        bytes when bytes < 2 and match_start > 0 ->
+          emit_before_match(buffer, match_start)
+
+        bytes when bytes < 2 ->
+          :need_more
+
+        _bytes ->
+          case classify_boundary_match(buffer, match_start, after_prefix_start) do
+            :data -> scan_body(buffer, delimiter_prefix, retain_bytes, match_start + 1)
+            boundary -> boundary
+          end
       end
     end
 
+    # A header section with bytes that are not UTF-8 is not valid: the name
+    # of an entry, and the name of a file, must be text. The parse fails
+    # with a `TypeError`, as each failure of `formData()` in the Fetch
+    # Standard.
     defp parse_part_headers(headers_binary) do
+      if String.valid?(headers_binary) do
+        parse_valid_part_headers(headers_binary)
+      else
+        {:error, TypeError.exception("Malformed multipart body: a part header is not UTF-8")}
+      end
+    end
+
+    defp parse_valid_part_headers(headers_binary) do
       headers =
         headers_binary
         |> String.split("\r\n", trim: true)
@@ -1532,16 +1754,14 @@ defmodule Web.FormData do
 
     defp consume_part_headers(data, rest, {:file, file_info}) do
       part_id = data.next_part_id
-      entry_index = length(data.entries)
-      {file, current_file} = build_file_entry(data, file_info, part_id, entry_index)
+      {file, current_file} = build_file_entry(data, file_info, part_id, data.count)
 
       {:ok,
        %{
-         data
+         add_entry(data, file_info.name, file)
          | buffer: rest,
            phase: :file,
            ready?: true,
-           entries: data.entries ++ [{file_info.name, file}],
            current_file: current_file,
            next_part_id: part_id + 1
        }}
@@ -1551,27 +1771,19 @@ defmodule Web.FormData do
     # part with a file name is a new File object with that name and the
     # type of the part. The name of the field is the name of the entry. The
     # bytes come later, from the body.
+    #
+    # The file has no stream yet: its stream starts when a caller gets the
+    # file (see `take_entry/3`). In a change of the form, the parser keeps
+    # the bytes of the file in memory.
     defp build_file_entry(data, %{filename: filename, type: type}, part_id, entry_index) do
-      file = File.new([], filename, type: type)
-
-      case data.materializing? do
-        true ->
-          build_materialized_file_entry(file, part_id, entry_index)
-
-        false ->
-          build_live_file_entry(file, part_id, entry_index, data.async_context)
-      end
-    end
-
-    defp build_materialized_file_entry(file, part_id, entry_index) do
-      file = %{file | size: nil}
+      file = %{File.new([], filename, type: type) | size: nil}
 
       current_file = %{
         id: part_id,
         file: file,
         entry_index: entry_index,
         stream_pid: nil,
-        mode: :collect,
+        mode: if(data.materializing?, do: :collect, else: :await_pull),
         chunks: [],
         size: 0
       }
@@ -1579,8 +1791,11 @@ defmodule Web.FormData do
       {file, current_file}
     end
 
-    defp build_live_file_entry(file, part_id, entry_index, %Snapshot{} = snapshot) do
+    # The stream of the file of the part that the parser reads. Its pulls
+    # come to the parser.
+    defp start_file_stream(current_file, %Snapshot{} = snapshot) do
       coordinator_pid = self()
+      part_id = current_file.id
       complete = :atomics.new(1, [])
 
       stream =
@@ -1591,19 +1806,15 @@ defmodule Web.FormData do
           })
         end)
 
-      file = %{file | size: nil, stream: stream}
+      file = %{current_file.file | stream: stream}
 
-      current_file = %{
-        id: part_id,
-        file: file,
-        entry_index: entry_index,
-        stream_pid: stream.controller_pid,
-        complete: complete,
-        mode: :await_pull,
-        size: 0
-      }
+      next_file =
+        current_file
+        |> Map.put(:file, file)
+        |> Map.put(:stream_pid, stream.controller_pid)
+        |> Map.put(:complete, complete)
 
-      {file, current_file}
+      {file, next_file}
     end
 
     defp emit_without_boundary(buffer, retain_bytes) do
@@ -1623,7 +1834,7 @@ defmodule Web.FormData do
       case binary_part(buffer, after_prefix_start, 2) do
         "--" -> emit_boundary(buffer, match_start, after_prefix_start, :final)
         "\r\n" -> emit_boundary(buffer, match_start, after_prefix_start, :part)
-        _other -> emit_chunk(buffer, match_start + 1)
+        _other -> :data
       end
     end
 
@@ -1694,8 +1905,6 @@ defmodule Web.FormData do
     defp normalize_stop_reason({:shutdown, reason}), do: reason
     defp normalize_stop_reason(:normal), do: nil
     defp normalize_stop_reason(reason), do: reason
-
-    defp hibernate_actions, do: [:hibernate]
   end
 end
 

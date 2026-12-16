@@ -592,11 +592,10 @@ defmodule Web.Body do
   # "?" at the start is a part of the first name. Only the constructor of
   # `URLSearchParams` removes it.
   defp parse_urlencoded_form_data(binary) do
-    params = Web.URLSearchParams.__parse__(binary)
-
-    Enum.reduce(Web.URLSearchParams.to_list(params), Web.FormData.new(), fn {name, value}, form ->
-      Web.FormData.append(form, name, value)
-    end)
+    binary
+    |> Web.URLSearchParams.__parse__()
+    |> Web.URLSearchParams.to_list()
+    |> Web.FormData.__new__()
   end
 
   defp multipart_boundary(content_type) do

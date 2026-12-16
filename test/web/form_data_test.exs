@@ -1642,6 +1642,195 @@ defmodule Web.FormDataTest do
     end
   end
 
+  # ---------------------------------------------------------------------------
+  # The boundary, the part headers, the field values, and the chunks
+  # ---------------------------------------------------------------------------
+
+  describe "the limits and the decode of a multipart body" do
+    # RFC 2046, section 5.1.1, and RFC 7578: a boundary has 1 to 70
+    # characters.
+    test "parse takes a boundary of 1 to 70 bytes, and raises TypeError for a different size" do
+      for boundary <- ["b", String.duplicate("b", 70)] do
+        payload = multipart_payload(boundary, [%{name: "a", value: "v"}])
+        assert Web.FormData.get(Web.FormData.parse(payload, boundary), "a") == "v"
+      end
+
+      for boundary <- ["", "  ", String.duplicate("b", 71), String.duplicate("b", 10_000)] do
+        stream = ReadableStream.from(["--b--\r\n"])
+
+        assert_raise Web.TypeError, ~r/must have 1 to 70 bytes/, fn ->
+          Web.FormData.parse(stream, boundary)
+        end
+
+        # The parse does not take the lock of the source.
+        refute ReadableStream.locked?(stream)
+      end
+    end
+
+    test "a part header that is not UTF-8 raises TypeError, with no crash report" do
+      boundary = "header-utf8-boundary"
+      bad_name = <<"n", 0xFF>>
+      bad_file = <<"f", 0xC3, ".txt">>
+
+      log =
+        capture_log(fn ->
+          # The first part: the parse finds its headers before it returns.
+          payload = multipart_payload(boundary, [%{name: bad_name, value: "v"}])
+
+          assert_raise Web.TypeError, ~r/a part header is not UTF-8/, fn ->
+            Web.FormData.parse(payload, boundary)
+          end
+
+          # A part after a file part: the parse stops at the file part. Then
+          # a get, and the iteration, raise.
+          for bad_part <- [
+                %{name: bad_name, value: "w"},
+                %{name: "f", filename: bad_file, value: "x"}
+              ] do
+            payload =
+              multipart_payload(boundary, [
+                %{name: "a", filename: "a.txt", value: "v"},
+                bad_part
+              ])
+
+            form = Web.FormData.parse(payload, boundary)
+
+            assert_raise Web.TypeError, ~r/a part header is not UTF-8/, fn ->
+              Web.FormData.get(form, "missing")
+            end
+
+            form = Web.FormData.parse(payload, boundary)
+
+            assert_raise Web.TypeError, ~r/a part header is not UTF-8/, fn ->
+              Enum.to_list(form)
+            end
+          end
+        end)
+
+      refute log =~ "terminating"
+      refute log =~ "[error]"
+    end
+
+    # The steps of `formData()` of the Fetch Standard: the value of a field
+    # is the UTF-8 decode without BOM of its bytes. The bytes of a file stay
+    # as they are.
+    property "the value of a field is the UTF-8 decode of its bytes, and a file keeps its bytes" do
+      boundary = "decode-boundary"
+
+      check all(
+              bytes <-
+                one_of([
+                  binary(),
+                  map(binary(), &(<<0xEF, 0xBB, 0xBF>> <> &1)),
+                  map(
+                    list_of(member_of([<<0xC3>>, <<0xA9>>, <<0xED, 0xA0, 0x80>>, "a"])),
+                    &Enum.join/1
+                  )
+                ]),
+              :binary.match(bytes, "\r\n--" <> boundary) == :nomatch
+            ) do
+        payload =
+          multipart_payload(boundary, [
+            %{name: "field", value: bytes},
+            %{name: "upload", filename: "f.bin", value: bytes}
+          ])
+
+        form = Web.FormData.parse(payload, boundary)
+        assert Web.FormData.get(form, "field") == String.replace_invalid(bytes, "�")
+        assert read_file(Web.FormData.get(form, "upload")) == {:ok, bytes}
+      end
+    end
+
+    # The parser finds the same parts in each split of the body into
+    # chunks: a delimiter that is split, a "\r\n--" and the boundary with
+    # other bytes after it (data, not a delimiter), and a body that is not
+    # valid.
+    property "the result of a parse does not depend on the chunks of the body" do
+      boundary = "Bx"
+
+      check all(
+              parts <- list_of(form_part(), min_length: 1, max_length: 4),
+              mutation <- body_mutation(),
+              sizes <- list_of(integer(1..12), min_length: 1, max_length: 20),
+              max_runs: 200
+            ) do
+        payload = parts |> then(&multipart_payload(boundary, &1)) |> mutate(mutation)
+        names = parts |> Enum.map(& &1.name) |> Enum.uniq()
+        chunks = chunk_binary(payload, sizes)
+
+        assert iteration_outcome(chunks, boundary) == iteration_outcome([payload], boundary)
+        assert get_outcome(chunks, boundary, names) == get_outcome([payload], boundary, names)
+      end
+    end
+  end
+
+  # A part with a value that has many false delimiters: "\r\n--" and the
+  # boundary "Bx", with other bytes after it.
+  defp form_part do
+    gen all(
+          name <- member_of(["a", "b"]),
+          file? <- boolean(),
+          pieces <- list_of(member_of(["\r\n--Bx", "\r\n--B", "\r\n", "-", "x", "\r", "Bx-"]))
+        ) do
+      value = Enum.join(pieces)
+
+      if file?,
+        do: %{name: name, filename: "f.bin", value: value},
+        else: %{name: name, value: value}
+    end
+  end
+
+  # A body that is not valid: a cut, or a byte that changes.
+  defp body_mutation do
+    frequency([
+      {3, constant(:none)},
+      {1, tuple({constant(:cut), integer(0..10_000)})},
+      {1, tuple({constant(:flip), integer(0..10_000), integer(0..255)})}
+    ])
+  end
+
+  defp mutate(payload, :none), do: payload
+  defp mutate(payload, {:cut, at}), do: binary_part(payload, 0, rem(at, byte_size(payload)))
+
+  defp mutate(payload, {:flip, at, byte}) do
+    at = rem(at, byte_size(payload))
+    <<before::binary-size(^at), _old, rest::binary>> = payload
+    <<before::binary, byte, rest::binary>>
+  end
+
+  # The entries of an iteration. The iteration reads each file before the
+  # next entry. A parse that fails gives a TypeError. Its message can
+  # change with the time of a pull of the file stream: the pull or the
+  # call can find the failure first. Thus the outcome has only the kind of
+  # the failure.
+  defp iteration_outcome(chunks, boundary) do
+    form = Web.FormData.parse(ReadableStream.from(chunks), boundary)
+    {:ok, Enum.map(form, fn [name, value] -> {name, entry_outcome(value)} end)}
+  rescue
+    Web.TypeError -> :type_error
+  end
+
+  # The values of a get of each name. A get goes past the file parts.
+  defp get_outcome(chunks, boundary, names) do
+    form = Web.FormData.parse(ReadableStream.from(chunks), boundary)
+
+    values =
+      for name <- names, do: {name, Enum.map(Web.FormData.get_all(form, name), &entry_outcome/1)}
+
+    {:ok, values}
+  rescue
+    Web.TypeError -> :type_error
+  end
+
+  defp entry_outcome(%Web.File{} = file) do
+    case read_file(file) do
+      {:ok, bytes} -> {:file, bytes}
+      {:error, _reason} -> :file_error
+    end
+  end
+
+  defp entry_outcome(value), do: value
+
   test "multipart parser implementation is no longer public" do
     assert Code.ensure_loaded?(Web.Multipart.Parser) == false
   end
@@ -1784,8 +1973,6 @@ defmodule Web.FormDataTest do
                end) do
             :blocked ->
               send(parent, :parser_entries_pull)
-              # A slow source: the parser waits for the second chunk.
-              Process.sleep(100)
               Web.ReadableStreamDefaultController.enqueue(controller, second_chunk)
 
             :released ->
@@ -1812,10 +1999,14 @@ defmodule Web.FormDataTest do
     :erlang.resume_process(coordinator)
     entries = Web.FormData.Parser.entries(coordinator)
 
-    # The parse found the file part before the calls: the file keeps its
-    # stream, with all its bytes.
-    assert [{"field", "1"}, {"upload", %Web.File{name: "file.txt"} = file}, {"after", "done"}] =
-             Task.await(waiter)
+    # The first call reads the rest of the body for each caller. No caller
+    # got the file before: the file has all its bytes in memory, and no
+    # stream.
+    assert [
+             {"field", "1"},
+             {"upload", %Web.File{name: "file.txt", stream: nil} = file},
+             {"after", "done"}
+           ] = Task.await(waiter)
 
     assert [{"field", "1"}, {"upload", ^file}, {"after", "done"}] = Task.await(concurrent_waiter)
     assert [{"field", "1"}, {"upload", ^file}, {"after", "done"}] = entries
@@ -2193,12 +2384,71 @@ defmodule Web.FormDataTest do
       assert [["upload", %Web.File{} = file], ["after", "done"]] = Enum.to_list(form)
       assert {:error, _reason} = read_file(file)
 
-      # A get of the field put the bytes of the file in its stream before
-      # the iteration: the file keeps them.
+      # A get of the field went past the file before the iteration: the
+      # file keeps its bytes. No caller had the file, thus it has its bytes
+      # in memory, and no stream.
       form = Web.FormData.parse(byte_chunks(payload), boundary)
       assert Web.FormData.get(form, "after") == "done"
-      assert [["upload", %Web.File{} = file], ["after", "done"]] = Enum.to_list(form)
+      assert [["upload", %Web.File{stream: nil} = file], ["after", "done"]] = Enum.to_list(form)
       assert read_file(file) == {:ok, String.duplicate("a", 200)}
+    end
+
+    # StreamOnlyForCaller: the parser makes the stream of a file, a process,
+    # only for a caller that gets the file before the end of its part.
+    test "a file part that no caller gets starts no process, and its file keeps its bytes" do
+      boundary = "lazy-stream-boundary"
+
+      payload =
+        multipart_payload(boundary, [
+          %{name: "first", filename: "1.txt", value: "one"},
+          %{name: "second", filename: "2.txt", value: "two"},
+          %{name: "after", value: "done"}
+        ])
+
+      source = ReadableStream.from(byte_chunks(payload))
+      form = Web.FormData.parse(source, boundary)
+      assert file_streams(form, source) == []
+
+      # A get of the field goes past the file parts.
+      assert Web.FormData.get(form, "after") == "done"
+      assert file_streams(form, source) == []
+
+      assert [%Web.File{stream: nil} = first] = Web.FormData.get_all(form, "first")
+      assert %Web.File{stream: nil, size: 3} = second = Web.FormData.get(form, "second")
+      assert read_file(first) == {:ok, "one"}
+      assert read_file(second) == {:ok, "two"}
+
+      # A get of the file before the end of its part makes its stream.
+      form = Web.FormData.parse(ReadableStream.from(byte_chunks(payload)), boundary)
+      assert %Web.File{stream: %ReadableStream{}} = first = Web.FormData.get(form, "first")
+      assert Web.FormData.get(form, "after") == "done"
+      assert read_file(first) == {:ok, "one"}
+    end
+
+    # IterationStopsItsStream: the iteration stops the stream that it made
+    # when it asks for a later entry, also when the part is complete. Thus
+    # an iteration keeps one file stream at most.
+    test "the iteration stops the stream that it made when it goes past the file" do
+      boundary = "iteration-stop-boundary"
+
+      payload =
+        multipart_payload(boundary, [
+          %{name: "upload", filename: "f.txt", value: "abc"},
+          %{name: "after", value: "done"}
+        ])
+
+      form = Web.FormData.parse(ReadableStream.from(byte_chunks(payload)), boundary)
+      assert [["upload", %Web.File{stream: %ReadableStream{} = stream}]] = Enum.take(form, 1)
+      monitor = Process.monitor(stream.controller_pid)
+
+      # The get puts the rest of the file part in the queue of the stream:
+      # the part is complete, and the stream stays.
+      assert Web.FormData.get(form, "after") == "done"
+      refute_received {:DOWN, ^monitor, :process, _pid, _reason}
+      assert Process.alive?(stream.controller_pid)
+
+      assert [["upload", %Web.File{stream: ^stream}], ["after", "done"]] = Enum.to_list(form)
+      assert_receive {:DOWN, ^monitor, :process, _pid, _reason}
     end
 
     # A pull that the file stream started before a change of the form comes
@@ -2234,10 +2484,10 @@ defmodule Web.FormDataTest do
     end
   end
 
-  # Reads the file stream to its end: `{:ok, bytes}`, or the error of the
-  # stream.
-  defp read_file(%Web.File{stream: stream}) do
-    reader = ReadableStream.get_reader(stream)
+  # Reads the stream of the file to its end: `{:ok, bytes}`, or the error
+  # of the stream.
+  defp read_file(%Web.File{} = file) do
+    reader = ReadableStream.get_reader(Web.File.stream(file))
     {:ok, read_rest(reader)}
   rescue
     error -> {:error, error}
@@ -2420,6 +2670,23 @@ defmodule Web.FormDataTest do
     end)
   end
 
+  # The file streams of the parser of `form`: each stream that the parser
+  # made monitors the parser, its owner. The source also monitors the
+  # parser: the parser holds its reader lock.
+  defp file_streams(form, source) do
+    {:monitored_by, pids} = Process.info(form.coordinator, :monitored_by)
+    Enum.filter(pids, &(&1 != source.controller_pid and stream_process?(&1)))
+  end
+
+  defp stream_process?(pid) when is_pid(pid) do
+    case Process.info(pid, :dictionary) do
+      {:dictionary, dictionary} -> dictionary[:"$initial_call"] == {Web.Stream, :init, 1}
+      nil -> false
+    end
+  end
+
+  defp stream_process?(_port_or_resource), do: false
+
   defp monitors(pid) do
     {:monitors, monitors} = Process.info(pid, :monitors)
     monitors
@@ -2487,6 +2754,119 @@ defmodule Web.FormDataEdgeTest do
 
   alias Web.FormData.Parser
   alias Web.ReadableStream
+
+  # ---------------------------------------------------------------------------
+  # The setting form_data_max_header_size
+  # ---------------------------------------------------------------------------
+
+  describe "the limit of the header section of a part" do
+    setup do
+      previous = Application.fetch_env(:web, :form_data_max_header_size)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:web, :form_data_max_header_size, value)
+          :error -> Application.delete_env(:web, :form_data_max_header_size)
+        end
+      end)
+    end
+
+    test "a header section of 256 KiB parses, and a larger section raises TypeError" do
+      Application.delete_env(:web, :form_data_max_header_size)
+
+      for chunks <- [&[&1], &chunk_binary(&1, [1_000])] do
+        payload = header_payload(262_144)
+        form = Web.FormData.parse(ReadableStream.from(chunks.(payload)), "limit")
+        assert Web.FormData.get(form, "a") == "v"
+
+        payload = header_payload(262_145)
+
+        assert_raise Web.TypeError,
+                     ~r/header section of a part is larger than 262144 bytes/,
+                     fn ->
+                       Web.FormData.parse(ReadableStream.from(chunks.(payload)), "limit")
+                     end
+      end
+    end
+
+    test "the setting sets the limit, and each split of the body gives the same result" do
+      Application.put_env(:web, :form_data_max_header_size, 64)
+
+      for {size, outcome} <- [{40, :ok}, {64, :ok}, {65, :error}, {200, :error}] do
+        payload = header_payload(size)
+        splits = for at <- 0..byte_size(payload), do: split_at(payload, at)
+
+        for chunks <- [byte_chunks(payload) | splits] do
+          assert header_outcome(chunks) == outcome, "#{size} bytes in #{inspect(chunks)}"
+        end
+      end
+    end
+
+    test "the parser does not wait for the end of a header section that is too large" do
+      Application.put_env(:web, :form_data_max_header_size, 64)
+      payload = header_payload(200)
+      first = binary_part(payload, 0, 100)
+
+      # The source gives 100 bytes, and then no more: the parser cannot find
+      # the end of the section.
+      source =
+        ReadableStream.new(%{
+          start: fn controller ->
+            Web.ReadableStreamDefaultController.enqueue(controller, first)
+          end,
+          pull: fn _controller -> :ok end
+        })
+
+      assert_raise Web.TypeError, ~r/larger than 64 bytes/, fn ->
+        Web.FormData.parse(source, "limit")
+      end
+    end
+
+    test "the setting takes :infinity, and a value that is not a positive integer raises ArgumentError" do
+      Application.put_env(:web, :form_data_max_header_size, :infinity)
+      form = Web.FormData.parse(header_payload(300_000), "limit")
+      assert Web.FormData.get(form, "a") == "v"
+
+      for value <- [0, -1, 1.5, "64", nil] do
+        Application.put_env(:web, :form_data_max_header_size, value)
+        source = ReadableStream.from([header_payload(40)])
+
+        assert_raise ArgumentError, ~r/setting :form_data_max_header_size/, fn ->
+          Web.FormData.parse(source, "limit")
+        end
+      end
+    end
+  end
+
+  # A body with one field: its header section has `size` bytes, without the
+  # empty line at its end. The smallest section has 40 bytes.
+  defp header_payload(size) do
+    case size - 40 do
+      0 ->
+        header_section_payload(~s(Content-Disposition: form-data; name="a"))
+
+      pad ->
+        header_section_payload(
+          ~s(Content-Disposition: form-data; name="a"\r\nX-Pad: ) <> :binary.copy("p", pad - 9)
+        )
+    end
+  end
+
+  defp header_section_payload(headers),
+    do: "--limit\r\n" <> headers <> "\r\n\r\nv\r\n--limit--\r\n"
+
+  defp header_outcome(chunks) do
+    form = Web.FormData.parse(ReadableStream.from(chunks), "limit")
+    if Web.FormData.get(form, "a") == "v", do: :ok, else: :wrong_value
+  rescue
+    error in Web.TypeError ->
+      if error.message =~ "larger than 64 bytes", do: :error, else: {:error, error.message}
+  end
+
+  defp split_at(payload, at) do
+    <<left::binary-size(^at), right::binary>> = payload
+    Enum.reject([left, right], &(&1 == ""))
+  end
 
   test "caller death tears down the live coordinator tree" do
     parent = self()

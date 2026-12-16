@@ -20,6 +20,7 @@ defmodule Web.Governor do
   alias Web.Internal.Arity
   alias Web.Promise
 
+  @typedoc "A governor: a struct of a module of a governor."
   @type t :: struct()
 
   @doc """
@@ -33,7 +34,8 @@ defmodule Web.Governor do
 
   @doc """
   Runs `fun` with no argument while the work holds a token, as `with(fn)`.
-  Returns a promise of the result of `fun`.
+  Returns a promise of the result of `fun`. When `fun` returns a
+  `Web.Promise`, the promise of `with/2` settles as that promise.
 
   The token is released after `fun` settles, also when the callback raises
   or returns a `Web.Promise` that rejects.

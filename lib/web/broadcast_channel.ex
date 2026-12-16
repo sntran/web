@@ -70,11 +70,12 @@ defmodule Web.BroadcastChannel do
   @type t :: %__MODULE__{address: pid(), token: reference(), name: String.t()}
 
   @doc """
-  Makes a channel with the given name.
+  Makes a channel with the given name, as the constructor
+  `new BroadcastChannel(name)`.
 
-  The name becomes a string with `to_string/1`, as the constructor of
-  ECMAScript changes its argument to a string. The process that calls this
-  function is the holder of the channel.
+  The name becomes a string with `to_string/1`, as Web IDL converts the
+  argument to a `DOMString`: `nil` gives `"null"`. The process that calls
+  this function is the holder of the channel.
 
   ## Examples
 
@@ -92,20 +93,25 @@ defmodule Web.BroadcastChannel do
   end
 
   @doc """
-  Returns the callback of the event `message`, or `nil`.
+  Returns the callback of the event `message`, as the attribute
+  `onmessage`, or `nil`.
   """
   @spec onmessage(t()) :: callback() | nil
   def onmessage(%__MODULE__{} = channel), do: MessageTarget.get_handler(channel, "message")
 
   @doc """
-  Sets the callback of the event `message`. `nil` removes the callback.
-  Returns the channel.
+  Sets the callback of the event `message`, as the setter of the attribute
+  `onmessage`. `nil` removes the callback. Returns the channel.
+
+  Raises `Web.TypeError` for a value that is not `nil` or a function with
+  0 or 1 arguments.
   """
   @spec onmessage(t(), callback() | nil) :: t()
   def onmessage(%__MODULE__{} = channel, callback), do: set_handler(channel, "message", callback)
 
   @doc """
-  Returns the callback of the event `messageerror`, or `nil`.
+  Returns the callback of the event `messageerror`, as the attribute
+  `onmessageerror`, or `nil`.
   """
   @spec onmessageerror(t()) :: callback() | nil
   def onmessageerror(%__MODULE__{} = channel) do
@@ -113,7 +119,9 @@ defmodule Web.BroadcastChannel do
   end
 
   @doc """
-  Sets the callback of the event `messageerror`. Returns the channel.
+  Sets the callback of the event `messageerror`, as the setter of the
+  attribute `onmessageerror`. `nil` removes the callback. Returns the
+  channel.
   """
   @spec onmessageerror(t(), callback() | nil) :: t()
   def onmessageerror(%__MODULE__{} = channel, callback) do
@@ -163,7 +171,7 @@ defmodule Web.BroadcastChannel do
 
   @doc """
   Sends a structured clone of `message` to each other channel with the same
-  name.
+  name, as `postMessage(message)`. Returns `:ok`.
 
   The function does not wait for the delivery.
 
@@ -194,8 +202,9 @@ defmodule Web.BroadcastChannel do
   end
 
   @doc """
-  Dispatches an event to the channel, as `dispatchEvent()`. Returns the
-  channel, and `false` when a listener canceled the event.
+  Dispatches an event to the channel, as `dispatchEvent()`. Returns
+  `{channel, result}`: the result is `false` when a listener canceled the
+  event, and `true` in each other case.
 
   The listeners run in the calling process, before the function returns.
   See `Web.EventTarget.dispatch_event/2`.
@@ -206,7 +215,7 @@ defmodule Web.BroadcastChannel do
   end
 
   @doc """
-  Closes the channel.
+  Closes the channel, as `close()`. Returns `:ok`.
 
   The channel delivers no event after this function returns. A second call
   has no effect.

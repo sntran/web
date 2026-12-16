@@ -1,30 +1,43 @@
 defmodule Web do
   @moduledoc """
-  A Universal Fetch Library for Elixir.
+  The APIs of the Web platform on the BEAM: the functions of the global
+  object, and the macro `use Web`.
 
-  This module provides a Web-compliant Fetch API for Elixir, matching the WHATWG Fetch standard.
-  It supports zero-buffer streaming and abort signals.
+  This module has the functions of the global object of the Standards:
 
-  ## The "Web-First" DSL
+    * `fetch/2` of the Fetch Standard, and `connect/2` of the Sockets API
+      of WinterTC;
+    * `structured_clone/2`, `report_error/1`, `atob/1`, `btoa/1`, and the
+      timers `set_timeout/3`, `set_interval/3`, `clear_timeout/1`, and
+      `clear_interval/1` of the HTML Standard;
+    * `await/1` and `using/2`, for `await` and the declaration `using` of
+      ECMAScript.
 
-  The `Web` module provides a `__using__` macro that imports common functions and aliases:
+  The other APIs are in the modules of the library, for example
+  `Web.Request`, `Web.ReadableStream`, and `Web.SubtleCrypto`. Each
+  object with a state is a process, or a set of processes.
 
-  ```elixir
-  use Web
+  ## `use Web`
 
-  # Now you can use:
-  # fetch/1, fetch/2, await/1
-  # URL.new, Request.new, Response.new, AbortController.new, etc.
-  ```
+  `use Web` imports the functions of this module, and adds an alias for
+  each module of the API, for example `Request` for `Web.Request`:
+
+      defmodule MyApp.Status do
+        use Web
+
+        def status(url) do
+          response = await(fetch(url, headers: Headers.new([{"accept", "text/html"}])))
+          response.status
+        end
+      end
 
   ## Examples
 
-      promise = Web.fetch("https://api.github.com/zen")
-      response = Web.await(promise)
-      is_struct(response, Web.Response)
-      true
+      iex> response = Web.await(Web.fetch("data:text/plain,hello"))
+      iex> {response.status, Web.await(Web.Response.text(response))}
+      {200, "hello"}
 
-      catch_exit(Web.await(Web.Promise.reject(:boom)))
+      iex> catch_exit(Web.await(Web.Promise.reject(:boom)))
       :boom
   """
 
@@ -204,7 +217,27 @@ defmodule Web do
   end
 
   @doc """
-  Decodes a Base64 string using forgiving Base64 semantics.
+  Decodes a string of Base64, as `atob(data)` of the HTML Standard.
+
+  The steps "forgiving-base64 decode" of the Infra Standard apply: the
+  function removes ASCII whitespace, and the padding `=` is optional. Each
+  byte of the result becomes one code point from U+0000 to U+00FF. Thus
+  the result is a UTF-8 string, as a JavaScript string with one code unit
+  for each byte.
+
+  Raises `Web.TypeError` for a string that is not valid Base64. The HTML
+  Standard throws a `DOMException` with the name `InvalidCharacterError`.
+
+  ## Examples
+
+      iex> Web.atob("aGVsbG8=")
+      "hello"
+
+      iex> Web.atob(" aGk ")
+      "hi"
+
+      iex> Web.atob("/w==")
+      "ÿ"
   """
   @spec atob(String.t()) :: String.t()
   def atob(string) when is_binary(string) do
@@ -223,7 +256,20 @@ defmodule Web do
   end
 
   @doc """
-  Encodes a byte string into Base64.
+  Encodes a string as Base64, as `btoa(data)` of the HTML Standard.
+
+  Each code point of `string` must be from U+0000 to U+00FF: the function
+  encodes one byte for each code point. Raises `Web.TypeError` for a code
+  point above U+00FF. The HTML Standard throws a `DOMException` with the
+  name `InvalidCharacterError`.
+
+  ## Examples
+
+      iex> Web.btoa("hello")
+      "aGVsbG8="
+
+      iex> Web.btoa("ÿ")
+      "/w=="
   """
   @spec btoa(String.t()) :: String.t()
   def btoa(string) when is_binary(string) do
@@ -461,19 +507,22 @@ defmodule Web do
     do: options |> Map.new() |> Map.take([:secure_transport, :allow_half_open, :sni, :alpn])
 
   @doc """
-  Initiates a network fetch, as `fetch(input, init)` of the Fetch Standard.
+  Starts a fetch, as `fetch(input, init)` of the Fetch Standard.
 
-  ## Parameters
-    - `input`: A string representing the URL, a `Web.URL`, OR a pre-constructed `Web.Request` struct.
-    - `init`: A keyword list of options, the members of `RequestInit`: see
-      `Web.Request.new/2`. Each option replaces the value of an input request.
-      - `:method` (String.t | atom) - HTTP method (default: "GET").
-      - `:headers` (Map.t | List.t | Web.Headers.t) - Request headers.
-      - `:body` (any) - Request payload.
-      - `:redirect` (`"follow" | "error" | "manual"`) - Redirect handling mode.
-      - `:signal` (`Web.AbortSignal.t()`) - Optional abort signal. `nil` is
-        `null`: the fetch does not follow the signal of an input request.
-        Each other value gives a rejection with `Web.TypeError`.
+  ## Arguments
+
+    - `input` - a URL as a string, a `Web.URL`, or a `Web.Request`.
+    - `init` - a keyword list with the members of `RequestInit`: see
+      `Web.Request.new/2`. Each option replaces the value of an input
+      request. For example:
+      - `:method` - the HTTP method, a string or an atom. The default is
+        `"GET"`.
+      - `:headers` - a `Web.Headers`, a map, or a list of pairs.
+      - `:body` - the body of the request: see `Web.Request.new/2`.
+      - `:redirect` - `"follow"` (the default), `"error"`, or `"manual"`.
+      - `:signal` - a `Web.AbortSignal`. `nil` is `null`: the fetch does
+        not follow the signal of an input request. Each other value gives a
+        rejection with `Web.TypeError`.
 
   ## The schemes
 
@@ -502,24 +551,42 @@ defmodule Web do
       response body has the bytes that the peer sends until it closes the
       connection.
 
-  ## Returns
-    - `%Web.Promise{}` resolving to `Web.Response.t()` on success.
-    - The function does not raise. Each failure is a rejection of the
-      promise:
-      - `Web.TypeError` for input that `Web.Request.new/2` refuses. The
-        function then makes no connection.
-      - The reason of the signal, when the signal aborts the request.
-      - `Web.TypeError` with the failure in the field `cause`, for each
-        network failure. An error of the socket has the reason of
-        Erlang/OTP: for example `:econnrefused`, `:timeout`, `:closed`, or
-        `{:tls_alert, {alert, text}}`. An error of the HTTP protocol is
-        `{:http1, reason}` or `{:http2, reason}`. A failure of the proxy
-        of the setting `:proxy` before its tunnel is open is
-        `{:proxy, reason}`: for example `{:proxy, :econnrefused}`, or
-        `{:proxy, {:status, 407}}` for an answer that is not 2xx. A
-        response with the status 407 is also `{:proxy, {:status, 407}}`:
-        the Fetch Standard makes it a network error when no user can
-        give the credentials of the proxy.
+  ## Result
+
+  A `Web.Promise` that fulfils with a `Web.Response`. The function does
+  not raise. Each failure is a rejection of the promise:
+
+    - `Web.TypeError` for input that `Web.Request.new/2` refuses. The
+      function then makes no connection.
+    - The reason of the signal, when the signal aborts the request.
+    - `Web.TypeError` with the failure in the field `cause`, for each
+      network failure. An error of the socket has the reason of
+      Erlang/OTP: for example `:econnrefused`, `:timeout`, `:closed`, or
+      `{:tls_alert, {alert, text}}`. An error of the HTTP protocol is
+      `{:http1, reason}` or `{:http2, reason}`. A failure of the proxy
+      of the setting `:proxy` before its tunnel is open is
+      `{:proxy, reason}`: for example `{:proxy, :econnrefused}`, or
+      `{:proxy, {:status, 407}}` for an answer that is not 2xx. A
+      response with the status 407 is also `{:proxy, {:status, 407}}`:
+      the Fetch Standard makes it a network error when no user can
+      give the credentials of the proxy.
+
+  ## Settings
+
+  The Fetch Standard has no time limit for a request. Use
+  `Web.AbortSignal.timeout/1` for a limit. These settings limit the wait
+  for the network. A request that waits longer rejects with the cause
+  `:timeout`, and the value `:infinity` removes a limit:
+
+    - `config :web, connect_timeout: ms` - the time to open a connection:
+      the look-up, the connects, and TLS. The default is 10000 ms.
+    - `config :web, receive_timeout: ms` - the time to wait for the
+      response headers, or for the next part of a body. The default is
+      300000 ms.
+
+  The setting `config :web, proxy: proxy` selects an HTTP proxy. The
+  default `:system` reads the environment variables of the proxy. See the
+  README for the other settings of the HTTP client.
 
   ## Examples
 

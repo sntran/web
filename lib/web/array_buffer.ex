@@ -1,7 +1,7 @@
 defmodule Web.ArrayBuffer do
   @moduledoc """
-  An `ArrayBuffer`: a sequence of bytes with a fixed length, or a
-  resizable length.
+  A sequence of bytes with a fixed length, or a resizable length, as
+  `ArrayBuffer` of ECMAScript.
 
   A buffer is a struct around a binary. The BEAM shares a large binary
   between processes by reference, thus a buffer needs no table and no
@@ -12,7 +12,7 @@ defmodule Web.ArrayBuffer do
   A buffer can be detached, as in ECMAScript. These operations detach a
   buffer:
 
-    * `transfer/1` and `transfer/2`;
+    * `transfer/2` and `transfer_to_fixed_length/2`;
     * a transfer with `Web.structured_clone/2` or with a message port;
     * a read with `Web.ReadableStreamBYOBReader`.
 
@@ -78,6 +78,10 @@ defmodule Web.ArrayBuffer do
   # maximum length. The array has one slot: 0 when the buffer is detached,
   # else the length plus 1. A buffer with a fixed length has an array with
   # the detached flag.
+  @typedoc """
+  A buffer. The field `id` is private. Use `to_string/1` and
+  `byte_length/1` to read the bytes and the length.
+  """
   @type t :: %__MODULE__{
           id: reference() | {reference(), non_neg_integer()} | nil,
           data: binary(),
@@ -90,7 +94,15 @@ defmodule Web.ArrayBuffer do
   @max_index 2 ** 53 - 1
 
   @doc """
-  Creates a new ArrayBuffer from a binary or from a byte length.
+  Makes a buffer with a fixed length, as the constructor
+  `new ArrayBuffer(length)`.
+
+  The argument is a byte length: the buffer then has that number of zero
+  bytes. The argument can also be a binary: the buffer then has these
+  bytes. ECMAScript has no such argument.
+
+  Raises `Web.TypeError` for each other value, also for a negative
+  integer. ECMAScript throws a `RangeError` for a negative length.
 
   ## Examples
 
@@ -117,8 +129,9 @@ defmodule Web.ArrayBuffer do
   end
 
   @doc """
-  Creates a new ArrayBuffer from a binary or a byte length, with the
-  options of `new ArrayBuffer(length, options)`.
+  Makes a buffer from a binary or a byte length, with the options of
+  `new ArrayBuffer(length, options)`. The options are a keyword list or a
+  map.
 
   The option `:max_byte_length` (`maxByteLength`) makes a resizable buffer
   with that maximum length. With no option, or `nil`, the buffer has a
@@ -126,6 +139,9 @@ defmodule Web.ArrayBuffer do
 
   Raises `Web.RangeError` when the length is larger than the maximum
   length, and when the maximum length is negative or above 2^53 - 1.
+  Raises `Web.TypeError` for a maximum length that is not an integer, and
+  for options that are not a keyword list or a map. A first argument that
+  is not valid raises as for `new/1`.
 
   ## Examples
 
@@ -211,8 +227,8 @@ defmodule Web.ArrayBuffer do
   buffers" above.
 
   Raises `Web.TypeError` for a buffer with a fixed length and for a
-  detached buffer, and `Web.RangeError` when `new_length` is larger than
-  the maximum length.
+  detached buffer. Raises `Web.RangeError` when `new_length` is negative,
+  or larger than the maximum length.
 
   ## Examples
 
@@ -304,7 +320,8 @@ defmodule Web.ArrayBuffer do
   end
 
   @doc """
-  Returns the byte length of the buffer. A detached buffer has the length 0.
+  Returns the length of the buffer in bytes, as the getter `byteLength`. A
+  detached buffer has the length 0.
   """
   @spec byte_length(t()) :: non_neg_integer()
   def byte_length(%__MODULE__{id: id} = buffer) when not is_tuple(id) do
@@ -320,7 +337,7 @@ defmodule Web.ArrayBuffer do
   end
 
   @doc """
-  Returns `true` if the buffer is detached.
+  Returns `true` if the buffer is detached, as the getter `detached`.
   """
   @spec detached?(t()) :: boolean()
   def detached?(%__MODULE__{id: id}) when is_reference(id) do
@@ -358,7 +375,9 @@ defmodule Web.ArrayBuffer do
 
   Raises `Web.TypeError` when the buffer is detached, and `Web.RangeError`
   when `new_length` is larger than the maximum length of a resizable
-  buffer.
+  buffer. Raises `Web.TypeError` for a `new_length` that is not `nil` or
+  an integer that is not negative. ECMAScript throws a `RangeError` for a
+  negative length.
 
   ## Examples
 
@@ -393,7 +412,8 @@ defmodule Web.ArrayBuffer do
   ECMAScript 2024.
 
   With `new_length`, the new buffer has that length, as with `transfer/2`.
-  Raises `Web.TypeError` when the buffer is detached.
+  Raises `Web.TypeError` when the buffer is detached, and for a
+  `new_length` that is not `nil` or an integer that is not negative.
 
   ## Examples
 

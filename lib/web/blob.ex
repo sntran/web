@@ -2,6 +2,11 @@ defmodule Web.Blob do
   @moduledoc """
   An immutable sequence of bytes with a type, as `Blob` of the File API.
 
+  The fields `size` and `type` are the attributes of the Standard: the
+  number of bytes, and the MIME type in lower case, or `""`. The other
+  fields are private. The blob keeps its bytes in memory, and needs no
+  process.
+
   ## Examples
 
       iex> blob = Web.Blob.new(["hello", " ", "world"], type: "text/plain")
@@ -17,8 +22,11 @@ defmodule Web.Blob do
   @enforce_keys [:id, :parts, :size, :type]
   defstruct [:id, :parts, :size, :type]
 
+  @typedoc "A part of a blob: a binary, a blob, a file, a view, or a buffer."
   @type blob_part ::
           binary() | t() | Web.File.t() | Web.Uint8Array.t() | Web.ArrayBuffer.t()
+
+  @typedoc "A blob. The fields `id` and `parts` are private."
   @type t :: %__MODULE__{
           id: reference() | nil,
           parts: [binary() | t()],
@@ -30,11 +38,11 @@ defmodule Web.Blob do
   @chunk_size 65_536
 
   @doc """
-  Creates a new Blob from parts and optional content type, as the
-  constructor `new Blob(blobParts, options)` of the File API. With no
-  parts, the blob is empty.
+  Makes a blob from a list of parts, as the constructor
+  `new Blob(blobParts, options)` of the File API. With no parts, the blob
+  is empty.
 
-  The options are the members of `BlobPropertyBag`:
+  The options are a keyword list with the members of `BlobPropertyBag`:
 
     * `:type` - the type of the blob. The default is the empty string.
     * `:endings` - `"transparent"` (the default) or `"native"`. With
@@ -90,8 +98,8 @@ defmodule Web.Blob do
   def identity(%__MODULE__{} = blob), do: blob.id
 
   @doc """
-  Returns a new Blob with the bytes from `start` up to, but not including,
-  `finish`, as `slice()` of the File API.
+  Returns a new blob with the bytes from `start` up to, but not including,
+  `finish`, as `slice(start, end, contentType)` of the File API.
 
   A negative index counts from the end. An index that is `nil` is not
   given: the start is 0, and the end is the size. The content type

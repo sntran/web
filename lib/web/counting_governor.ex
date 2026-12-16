@@ -4,6 +4,17 @@ defmodule Web.CountingGovernor do
   TC39 proposal "concurrency control": a counting semaphore. Use it with
   the functions of `Web.Governor` and `Web.AbortableGovernor`.
 
+  The field `capacity` is the number of tokens. An acquisition gets a
+  token when a token is free. Else it waits in a queue, and gets the token
+  of the next release, in the sequence of the acquisitions.
+
+      iex> governor = Web.CountingGovernor.new(1)
+      iex> token = Web.await(Web.Governor.acquire(governor))
+      iex> waiting = Web.Governor.acquire(governor)
+      iex> Web.GovernorToken.release(token)
+      :ok
+      iex> %Web.GovernorToken{} = Web.await(waiting)
+
   ## The holder of a token
 
   A token belongs to the owner of the process that called
@@ -50,6 +61,7 @@ defmodule Web.CountingGovernor do
 
   defstruct [:pid, :capacity]
 
+  @typedoc "A governor. The field `pid` is private."
   @type t :: %__MODULE__{
           pid: GenServer.server(),
           capacity: non_neg_integer()
@@ -77,8 +89,12 @@ defmodule Web.CountingGovernor do
         }
 
   @doc """
-  Makes a governor with a fixed capacity. The governor belongs to the process
+  Makes a governor with a fixed capacity, as the constructor
+  `new CountingGovernor(capacity)`. The governor belongs to the process
   that calls this function. See the section "The life of a governor".
+
+  Raises `ArgumentError` for a capacity that is not an integer, or that is
+  negative.
   """
   @spec new(non_neg_integer()) :: t()
   def new(capacity) do
@@ -101,6 +117,8 @@ defmodule Web.CountingGovernor do
 
     * `:capacity` - the number of tokens. This option is necessary.
     * `:name` - a name for the process, as for `GenServer.start_link/3`.
+
+  The proposal has no such function: see "The life of a governor".
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) when is_list(opts) do

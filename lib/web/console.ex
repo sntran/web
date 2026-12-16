@@ -1,7 +1,7 @@
 defmodule Web.Console do
   @moduledoc """
-  The functions of `console` of the Console Standard, for the `Logger` of
-  Elixir.
+  The functions of the namespace `console` of the Console Standard, for the
+  `Logger` of Elixir.
 
       Web.Console.log("The server started")
       Web.Console.warn(["The disk is %d%% full", 91])
@@ -26,6 +26,10 @@ defmodule Web.Console do
   A string is written as it is. Each other argument is written with
   `inspect/2`. The arguments have a space between them.
 
+      iex> log = ExUnit.CaptureLog.capture_log(fn -> Web.Console.log(["user", %{id: 7}]) end)
+      iex> log =~ "user %{id: 7}"
+      true
+
   When there are two or more arguments and the first one is a string, the
   string is a format, as in the Standard:
 
@@ -36,6 +40,13 @@ defmodule Web.Console do
     * `%c` - uses one argument and writes nothing. It is for CSS in a
       browser;
     * `%%` - the character `%`.
+
+  ## The output
+
+  A log has no screen. Thus `clear/0` closes the groups and clears no
+  screen, and `group_collapsed/1` is `group/1`. `dir/2` writes the value
+  with `inspect/2`, and `dirxml/1` is `log/1`. The Standard leaves the
+  format of the output to the implementation.
 
   ## The levels
 
@@ -78,41 +89,43 @@ defmodule Web.Console do
   # Logging
   # ---------------------------------------------------------------------------
 
-  @doc "Writes a message."
+  @doc "Writes a message, as `console.log(...data)`."
   @spec log(data()) :: :ok
   def log(data \\ []), do: write(:notice, :log, data)
 
-  @doc "Writes a message of information."
+  @doc "Writes a message of information, as `console.info(...data)`."
   @spec info(data()) :: :ok
   def info(data \\ []), do: write(:info, :info, data)
 
-  @doc "Writes a warning."
+  @doc "Writes a warning, as `console.warn(...data)`."
   @spec warn(data()) :: :ok
   def warn(data \\ []), do: write(:warning, :warn, data)
 
-  @doc "Writes an error."
+  @doc "Writes an error, as `console.error(...data)`."
   @spec error(data()) :: :ok
   def error(data \\ []), do: write(:error, :error, data)
 
-  @doc "Writes a message for a developer."
+  @doc "Writes a message for a developer, as `console.debug(...data)`."
   @spec debug(data()) :: :ok
   def debug(data \\ []), do: write(:debug, :debug, data)
 
   @doc """
-  Writes one value with `inspect/2`, with no limit of length. The format of
-  `log/1` does not apply.
+  Writes one value with `inspect/2`, with no limit of length, as
+  `console.dir(item, options)`. The format of `log/1` does not apply, and
+  the function ignores the options.
   """
   @spec dir(term(), keyword()) :: :ok
   def dir(item, _options \\ []) do
     emit(:notice, :dir, inspect(item, pretty: true, limit: :infinity))
   end
 
-  @doc "Writes a message, as `log/1`."
+  @doc "Writes a message, as `log/1`. This is `console.dirxml(...data)`."
   @spec dirxml(data()) :: :ok
   def dirxml(data \\ []), do: write(:notice, :dirxml, data)
 
   @doc """
-  Writes an error when the condition is `false` or `nil`.
+  Writes an error when the condition is `false` or `nil`, as
+  `console.assert(condition, ...data)`.
 
   The message starts with `Assertion failed`.
   """
@@ -132,13 +145,15 @@ defmodule Web.Console do
   defp assertion(args), do: ["Assertion failed" | args]
 
   @doc """
-  Closes all the groups. A log has no screen to clear.
+  Closes all the groups, as `console.clear()`. A log has no screen to
+  clear.
   """
   @spec clear() :: :ok
   def clear, do: put_group_depth(0)
 
   @doc """
-  Writes the stack of the process, after the line `Trace`.
+  Writes the stack of the process, after the line `Trace`, as
+  `console.trace(...data)`.
   """
   @spec trace(data()) :: :ok
   def trace(data \\ []) do
@@ -165,7 +180,7 @@ defmodule Web.Console do
   # ---------------------------------------------------------------------------
 
   @doc """
-  Writes data as a table.
+  Writes data as a table, as `console.table(tabularData, properties)`.
 
   The rows are the elements of a list, or the pairs of a map. The columns
   are the keys of each row. A row that is not a map or a list is in the
@@ -280,8 +295,9 @@ defmodule Web.Console do
   # ---------------------------------------------------------------------------
 
   @doc """
-  Opens a group. The messages after it have two more spaces at the start
-  of each line, until `group_end/0`. `data` is the label of the group.
+  Opens a group, as `console.group(...data)`. The messages after it have
+  two more spaces at the start of each line, until `group_end/0`. `data`
+  is the label of the group.
   """
   @spec group(data()) :: :ok
   def group(data \\ []) do
@@ -293,11 +309,17 @@ defmodule Web.Console do
     put_group_depth(group_depth() + 1)
   end
 
-  @doc "Opens a group, as `group/1`. A log cannot collapse a group."
+  @doc """
+  Opens a group, as `group/1`. This is `console.groupCollapsed(...data)`:
+  a log cannot collapse a group.
+  """
   @spec group_collapsed(data()) :: :ok
   def group_collapsed(data \\ []), do: group(data)
 
-  @doc "Closes the group that was opened last. With no open group, it has no effect."
+  @doc """
+  Closes the group that was opened last, as `console.groupEnd()`. With no
+  open group, it has no effect.
+  """
   @spec group_end() :: :ok
   def group_end, do: put_group_depth(max(group_depth() - 1, 0))
 
@@ -306,8 +328,8 @@ defmodule Web.Console do
   # ---------------------------------------------------------------------------
 
   @doc """
-  Starts a timer. A timer that runs is not started again: the function
-  writes a warning.
+  Starts a timer, as `console.time(label)`. A timer that runs is not
+  started again: the function writes a warning.
   """
   @spec time(label()) :: :ok
   def time(label \\ "default") do
@@ -323,8 +345,9 @@ defmodule Web.Console do
   end
 
   @doc """
-  Writes the time of a timer, and the data. The timer continues. With no
-  such timer, the function writes a warning.
+  Writes the time of a timer in milliseconds, and the data, as
+  `console.timeLog(label, ...data)`. The timer continues. With no such
+  timer, the function writes a warning.
   """
   @spec time_log(label(), data()) :: :ok
   def time_log(label \\ "default", data \\ []) do
@@ -337,8 +360,9 @@ defmodule Web.Console do
   end
 
   @doc """
-  Writes the time of a timer, and stops it. With no such timer, the
-  function writes a warning.
+  Writes the time of a timer in milliseconds, and stops the timer, as
+  `console.timeEnd(label)`. With no such timer, the function writes a
+  warning.
   """
   @spec time_end(label()) :: :ok
   def time_end(label \\ "default") do
@@ -368,7 +392,7 @@ defmodule Web.Console do
   # Counters
   # ---------------------------------------------------------------------------
 
-  @doc "Adds one to a counter, and writes its value."
+  @doc "Adds one to a counter, and writes its value, as `console.count(label)`."
   @spec count(label()) :: :ok
   def count(label \\ "default") do
     label = label(label)
@@ -379,8 +403,8 @@ defmodule Web.Console do
   end
 
   @doc """
-  Sets a counter to zero. With no such counter, the function writes a
-  warning.
+  Sets a counter to zero, as `console.countReset(label)`. With no such
+  counter, the function writes a warning.
   """
   @spec count_reset(label()) :: :ok
   def count_reset(label \\ "default") do

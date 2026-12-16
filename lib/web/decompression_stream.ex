@@ -1,10 +1,12 @@
 defmodule Web.DecompressionStream do
   @moduledoc """
-  WHATWG-compliant `DecompressionStream`.
+  A transform stream that decompresses bytes, as `DecompressionStream` of
+  the Compression Standard.
 
-  Decompresses a stream of binary data using the specified format, backed by
-  Erlang's native `:zlib` module. The format `"brotli"` has a decoder in
-  Elixir: Erlang/OTP has no brotli.
+  Write compressed bytes to the field `writable`, and read the bytes from
+  the field `readable`. The two fields are the attributes of the Standard:
+  a `Web.WritableStream` and a `Web.ReadableStream`. The stream is a
+  process.
 
   The stream gives its output in chunks of approximately 64 KiB, and makes
   the next chunk only when a read asks for a chunk. Thus a small compressed
@@ -15,12 +17,33 @@ defmodule Web.DecompressionStream do
   handle in the worker process of the stream, which runs each callback: the
   handle belongs to that process, and closes when the stream stops.
 
-  ## Supported formats
+  Data that is not valid, and an end of the writable side before the end
+  of the compressed data, error the stream with `Web.TypeError`, as the
+  Compression Standard specifies.
 
-    * `"brotli"` — brotli decompression (RFC 7932)
-    * `"gzip"` — gzip decompression (window bits 31)
-    * `"deflate"` — zlib-wrapped deflate (window bits 15)
-    * `"deflate-raw"` — raw deflate without zlib wrapper (window bits −15)
+  ## The formats
+
+    * `"brotli"` - the brotli format (RFC 7932). The decoder is in Elixir by
+      default: see "Settings";
+    * `"gzip"` - the gzip format (RFC 1952), from `:zlib` (window bits 31);
+    * `"deflate"` - the zlib format (RFC 1950), from `:zlib` (window bits
+      15);
+    * `"deflate-raw"` - the deflate format (RFC 1951) with no wrapper, from
+      `:zlib` (window bits -15).
+
+  ## Settings
+
+    * `config :web, brotli: :elixir` - the decoder of `"brotli"` in Elixir.
+      This is the default;
+    * `config :web, brotli: :native` - the C decoder of the Hex package
+      `brotli`. Add the package to the dependencies of the application: the
+      library does not depend on it;
+    * `config :web, brotli: :not_requested` - the decoder in Elixir. A
+      request of `Web.fetch/2` then does not accept `br`.
+
+  The setting also selects the decoder of the content coding `br` of
+  `Web.fetch/2`. A value that is not valid, and `:native` with no package,
+  error the stream with `ArgumentError` at the first chunk.
 
   ## Example
 
@@ -57,6 +80,7 @@ defmodule Web.DecompressionStream do
 
   defstruct [:readable, :writable]
 
+  @typedoc "A decompression stream: the two sides of the transform."
   @type t :: %__MODULE__{
           readable: Web.ReadableStream.t(),
           writable: Web.WritableStream.t()
@@ -76,7 +100,8 @@ defmodule Web.DecompressionStream do
   ]
 
   @doc """
-  Creates a new `DecompressionStream` for the given `format`.
+  Makes a stream that decompresses the given `format`, as the constructor
+  `new DecompressionStream(format)`.
 
   Raises `Web.TypeError` if `format` is not one of `"brotli"`, `"gzip"`,
   `"deflate"`, or `"deflate-raw"`.

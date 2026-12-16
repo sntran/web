@@ -125,6 +125,7 @@ defmodule Web.Performance do
 
     defstruct name: "", entry_type: "mark", start_time: 0.0, duration: 0.0, detail: nil
 
+    @typedoc "A mark. The fields are the attributes of the Standard."
     @type t :: %__MODULE__{
             name: String.t(),
             entry_type: String.t(),
@@ -166,6 +167,7 @@ defmodule Web.Performance do
 
     defstruct name: "", entry_type: "measure", start_time: 0.0, duration: 0.0, detail: nil
 
+    @typedoc "A measure. The fields are the attributes of the Standard."
     @type t :: %__MODULE__{
             name: String.t(),
             entry_type: String.t(),
@@ -186,6 +188,7 @@ defmodule Web.Performance do
 
   @full "resourcetimingbufferfull"
 
+  @typedoc "An entry of the timeline of a global object."
   @type entry :: Mark.t() | Measure.t() | Web.PerformanceResourceTiming.t()
 
   @typedoc "A name. An atom and a number become a string."
@@ -213,7 +216,8 @@ defmodule Web.Performance do
   end
 
   @doc """
-  Returns the milliseconds from the time origin.
+  Returns the milliseconds from the time origin, as `performance.now()`.
+  See "Time".
 
   ## Examples
 
@@ -229,7 +233,8 @@ defmodule Web.Performance do
   end
 
   @doc """
-  Returns the time origin, in milliseconds of Unix time.
+  Returns the time origin, in milliseconds of Unix time, as
+  `performance.timeOrigin`.
   """
   @spec time_origin() :: float()
   def time_origin do
@@ -238,7 +243,7 @@ defmodule Web.Performance do
   end
 
   @doc """
-  Returns the data of `toJSON()`: a map with the time origin.
+  Returns the data of `performance.toJSON()`: a map with the time origin.
   """
   @spec to_json() :: %{String.t() => float()}
   def to_json, do: %{"timeOrigin" => time_origin()}
@@ -262,7 +267,7 @@ defmodule Web.Performance do
 
   @doc """
   Makes a mark, adds it to the entries of the global object of the
-  process, and returns it.
+  process, and returns it, as `performance.mark(markName, markOptions)`.
 
   ## Options
 
@@ -318,9 +323,10 @@ defmodule Web.Performance do
 
   @doc """
   Makes a measure, adds it to the entries of the global object of the
-  process, and returns it.
+  process, and returns it, as `performance.measure(measureName,
+  startOrMeasureOptions, endMark)`.
 
-  The three forms are:
+  The forms are:
 
       measure(name)                        # from the time origin to now
       measure(name, start_mark)            # from a mark to now
@@ -428,21 +434,23 @@ defmodule Web.Performance do
 
   @doc """
   Returns the entries of the global object of the process, in the
-  sequence of their start times.
+  sequence of their start times, as `getEntries()`.
   """
   @spec get_entries() :: [entry()]
   def get_entries, do: __filter__(Timeline.entries(), nil, nil)
 
   @doc """
   Returns the entries of the global object of the process with the given
-  type: `"mark"`, `"measure"`, or `"resource"`.
+  type: `"mark"`, `"measure"`, or `"resource"`, as
+  `getEntriesByType(type)`.
   """
   @spec get_entries_by_type(name()) :: [entry()]
   def get_entries_by_type(type), do: __filter__(Timeline.entries(), nil, text(type))
 
   @doc """
   Returns the entries of the global object of the process with the given
-  name, and with the given type when there is one.
+  name, and with the given type when there is one, as
+  `getEntriesByName(name, type)`.
   """
   @spec get_entries_by_name(name(), name() | nil) :: [entry()]
   def get_entries_by_name(name, type \\ nil) do
@@ -462,14 +470,15 @@ defmodule Web.Performance do
 
   @doc """
   Removes the marks of the global object of the process with the given
-  name, or all its marks.
+  name, or all its marks, as `clearMarks(markName)`. Returns `:ok`.
   """
   @spec clear_marks(name() | nil) :: :ok
   def clear_marks(name \\ nil), do: clear_entries("mark", name)
 
   @doc """
   Removes the measures of the global object of the process with the given
-  name, or all its measures.
+  name, or all its measures, as `clearMeasures(measureName)`. Returns
+  `:ok`.
   """
   @spec clear_measures(name() | nil) :: :ok
   def clear_measures(name \\ nil), do: clear_entries("measure", name)
@@ -529,7 +538,7 @@ defmodule Web.Performance do
   @doc """
   Adds a listener to the `Performance` object of the global object of the
   process, as `addEventListener(type, callback, options)`. The options are
-  those of `Web.EventTarget.add_event_listener/4`.
+  those of `Web.EventTarget.add_event_listener/4`. Returns `:ok`.
 
   The listeners of `resourcetimingbufferfull` run in the callback process
   of the global object, with the global object: see "Events".
@@ -546,7 +555,8 @@ defmodule Web.Performance do
 
   @doc """
   Removes a listener from the `Performance` object of the global object of
-  the process, as `removeEventListener(type, callback, options)`.
+  the process, as `removeEventListener(type, callback, options)`. Returns
+  `:ok`.
   """
   @spec remove_event_listener(
           String.t() | atom(),
@@ -561,7 +571,8 @@ defmodule Web.Performance do
   @doc """
   Dispatches an event to the `Performance` object of the global object of
   the process, as `dispatchEvent(event)`. The listeners run in the calling
-  process. Returns `false` when a listener canceled the event.
+  process. Returns `false` when a listener canceled the event, and `true`
+  in each other case.
   """
   @spec dispatch_event(Web.EventTarget.event()) :: boolean()
   def dispatch_event(event) do

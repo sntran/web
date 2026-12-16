@@ -63,9 +63,10 @@ defmodule Web.LockManager do
 
   The promise of `request/3` rejects, and no request is made:
 
-    * with `Web.TypeError` for a callback that is not a function, a mode
-      that is not `"exclusive"` or `"shared"`, or a signal that is not a
-      `Web.AbortSignal`;
+    * with `Web.TypeError` for a name that `to_string/1` cannot convert,
+      options that are not a list, a callback that is not a function with 0
+      or 1 arguments, a mode that is not `"exclusive"` or `"shared"`, or a
+      signal that is not a `Web.AbortSignal`;
     * with a `Web.DOMException` `"NotSupportedError"` for a name that
       starts with `"-"`, the options `steal` and `if_available` together,
       the option `steal` with the mode `"shared"`, and the option `signal`
@@ -137,7 +138,9 @@ defmodule Web.LockManager do
   the result of the callback. See "Errors" for the promises that reject at
   once.
 
-  The name becomes a string with `to_string/1`.
+  The name becomes a string with `to_string/1`. The Standard converts the
+  name to a `DOMString`. The library is different for `nil`: it becomes
+  `""`, not `"null"`.
 
   ## Examples
 

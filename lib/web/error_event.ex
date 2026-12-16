@@ -56,6 +56,7 @@ defmodule Web.ErrorEvent do
             time_stamp: 0.0,
             flags: nil
 
+  @typedoc "An event of an error."
   @type t :: %__MODULE__{
           type: String.t(),
           message: String.t(),

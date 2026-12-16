@@ -26,6 +26,7 @@ defmodule Web.Crypto do
 
   defstruct []
 
+  @typedoc "The object `crypto`."
   @type t :: %__MODULE__{}
 
   # The limit of `getRandomValues()`, in bytes.

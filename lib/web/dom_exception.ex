@@ -75,6 +75,7 @@ defmodule Web.DOMException do
     def unquote(function)(), do: unquote(code)
   end
 
+  @typedoc "An exception with a name and a legacy code."
   @type t :: %__MODULE__{
           name: String.t(),
           message: String.t(),

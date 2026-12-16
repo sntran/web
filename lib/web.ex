@@ -595,6 +595,15 @@ defmodule Web do
       response headers, or for the next part of a body. The default is
       300000 ms.
 
+  This setting limits the memory of a response body:
+
+    - `config :web, max_content_codings: count` - the largest number of
+      content codings in the headers `Content-Encoding` of a response,
+      also codings that the library does not know. The default is 5, as
+      in curl. A response with more codings rejects with the cause
+      `:too_many_content_codings`: each coding has a decoder, and each
+      decoder takes memory.
+
   A `zstd` body with a window larger than 8 MiB is not valid, as RFC 9659
   specifies for HTTP: a read of the body rejects with `Web.TypeError`.
 
@@ -701,6 +710,9 @@ defmodule Web do
   defp fetch_error_detail(:data_url_not_valid), do: ": the data: URL is not valid"
 
   defp fetch_error_detail(:timeout), do: ": the server did not answer in time"
+
+  defp fetch_error_detail(:too_many_content_codings),
+    do: ": the response has more content codings than the setting max_content_codings"
 
   defp fetch_error_detail(_reason), do: ""
 

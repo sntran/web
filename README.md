@@ -479,12 +479,19 @@ process starts to read releases its connection after 300 seconds
 The process of a request stops to read its connection while it has
 64 KiB of the body that no reader took: the backpressure. The content
 decoder also gives its output only as the reader takes it, thus a small
-compressed body that expands much does not fill the memory. A connection
-of HTTP/2 that the requests share does not stop for one request. There,
-the window of a stream goes back to the server only for the bytes that a
-reader took: a request holds one window (4 MiB) of a body at most, and a
-slow reader does not stop the other requests. The receive timeout does not
-apply while the server waits for the reader.
+compressed body that expands much does not fill the memory.
+
+The content decoder has this limit:
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `config :web, max_content_codings: count` | 5 | The largest number of content codings in the headers `Content-Encoding` of a response, also codings that the library does not know. A response with more codings is a network error: `fetch` rejects with `Web.TypeError`, and the field `cause` is `:too_many_content_codings`. curl has the same limit. |
+
+A connection of HTTP/2 that the requests share does not stop for one
+request. There, the window of a stream goes back to the server only for
+the bytes that a reader took: a request holds one window (4 MiB) of a body
+at most, and a slow reader does not stop the other requests. The receive
+timeout does not apply while the server waits for the reader.
 
 `fetch` has no time limit for a full request, as in the Fetch Standard. Use
 `AbortSignal.timeout/1` for that limit. Three settings limit the wait for

@@ -166,6 +166,10 @@ defmodule Web.Dispatcher.HTTP.Exchange do
       ack?: false
     }
 
+    # The setting is checked before the request goes on the network, as the
+    # setting `:brotli`: a value that is not valid rejects the fetch.
+    _limit = Web.Application.max_content_codings()
+
     Process.put(@events, :queue.new())
     Process.put(@inflight, 0)
     Process.put(@decoded, 0)
@@ -1186,18 +1190,12 @@ defmodule Web.Dispatcher.HTTP.Exchange do
       end
 
     kind = response_kind(state, location)
-    emit({:head, kind, state.status, headers, location, state.protocol})
 
-    case kind do
-      :body ->
-        put_times(%{codings: ResourceTiming.values(headers, "content-encoding")})
-        %{state | kind: :body, decoder: ContentDecoder.new(headers)}
-
-      :redirect_error ->
-        stop(state)
-
-      kind ->
-        %{state | kind: kind}
+    # A response with more content codings than the setting
+    # `:max_content_codings` is a network error: the request gets no head.
+    case if(kind == :body, do: ContentDecoder.new(headers)) do
+      {:error, reason} -> state |> stop() |> failed(reason)
+      decoder -> head(kind, decoder, headers, location, state)
     end
   end
 
@@ -1254,6 +1252,24 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   # Trailers, data of a response with no body, and each event after a stop.
   defp response_event(_event, state), do: state
+
+  # The head of a response goes to the request. The decoder of a body
+  # starts with it.
+  defp head(kind, decoder, headers, location, state) do
+    emit({:head, kind, state.status, headers, location, state.protocol})
+
+    case kind do
+      :body ->
+        put_times(%{codings: ResourceTiming.values(headers, "content-encoding")})
+        %{state | kind: :body, decoder: decoder}
+
+      :redirect_error ->
+        stop(state)
+
+      kind ->
+        %{state | kind: kind}
+    end
+  end
 
   defp finished(%{multiplex: pid} = state) when is_pid(pid) do
     emit(:done)

@@ -104,6 +104,56 @@ defmodule Web.Internal.ContentDecoderTest do
     end
   end
 
+  # The setting `max_content_codings` is 5 by default, as in curl. See
+  # `Web.FetchContentEncodingTest` for a change of the setting.
+  describe "new/1 and the limit of the codings" do
+    test "accepts 5 codings, and refuses 6 codings" do
+      assert [_, _, _, _, _] = Decoder.new([{"content-encoding", codings(5)}])
+
+      assert Decoder.new([{"content-encoding", codings(6)}]) ==
+               {:error, :too_many_content_codings}
+    end
+
+    test "counts the codings of all the fields together" do
+      assert [_, _, _, _, _] =
+               Decoder.new([
+                 {"content-encoding", "gzip, br"},
+                 {"Content-Encoding", "zstd, br, gzip"}
+               ])
+
+      assert Decoder.new([
+               {"content-encoding", "gzip, br, zstd"},
+               {"content-encoding", "br, gzip, br"}
+             ]) ==
+               {:error, :too_many_content_codings}
+    end
+
+    test "does not count identity and empty items, and counts the codings that it does not know" do
+      header = "identity, , gzip,identity,gzip , , gzip, gzip, gzip, identity"
+      assert [_, _, _, _, _] = Decoder.new([{"content-encoding", header}])
+
+      assert Decoder.new([{"content-encoding", Enum.join(List.duplicate("compress", 5), ",")}]) ==
+               nil
+
+      assert Decoder.new([{"content-encoding", Enum.join(List.duplicate("compress", 6), ",")}]) ==
+               {:error, :too_many_content_codings}
+    end
+
+    test "the parse of a long header costs time linear in its size" do
+      cost = fn count ->
+        header = [{"content-encoding", String.duplicate("identity, ", count)}]
+        {:reductions, before} = Process.info(self(), :reductions)
+        nil = Decoder.new(header)
+        {:reductions, later} = Process.info(self(), :reductions)
+        later - before
+      end
+
+      small = cost.(20_000)
+      large = cost.(40_000)
+      assert large < 2.5 * small, "20,000 items cost #{small}, and 40,000 items cost #{large}"
+    end
+  end
+
   # RFC 9659, section 3: a decoder of zstd in HTTP needs a window of 8 MB
   # at most, and can refuse a larger window.
   describe "the window of zstd" do
@@ -120,6 +170,8 @@ defmodule Web.Internal.ContentDecoderTest do
       end
     end
   end
+
+  defp codings(count), do: Enum.join(List.duplicate("gzip", count), ", ")
 
   # A zstd frame with the window of the descriptor, and one raw block.
   defp zstd_window(exponent, mantissa, data) do

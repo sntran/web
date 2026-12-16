@@ -25,6 +25,9 @@ defmodule Web.Internal.ContentDecoder do
   #
   # ## The limits
   #
+  #   * A response with more than `Web.Application.max_content_codings/0`
+  #     codings (5 by default, as curl) is a network error: see `new/1`.
+  #     Each coding has a decoder, and each decoder takes memory.
   #   * The window of `zstd` is 8 MiB at most, as RFC 9659 (section 3)
   #     specifies for HTTP. A frame with a larger window is not valid. The
   #     default of the module `:zstd` is 128 MiB.
@@ -48,6 +51,8 @@ defmodule Web.Internal.ContentDecoder do
 
   # The window of zstd in HTTP, RFC 9659: 2^23 bytes (8 MiB).
   @zstd_window_log_max 23
+
+  @codings ["gzip", "x-gzip", "deflate", "br", "zstd"]
 
   @zstd_magic 0xFD2FB528
   @skippable_magic 0x184D2A50..0x184D2A5F
@@ -112,21 +117,59 @@ defmodule Web.Internal.ContentDecoder do
   @doc """
   Makes the decoder for the headers of a response. Returns `nil` when the
   body needs no decoding, or has a coding that the decoder does not know.
+
+  Returns `{:error, :too_many_content_codings}` when the headers have more
+  codings than the setting `max_content_codings`, also codings that the
+  decoder does not know. Each coding has a decoder, and each decoder takes
+  memory: curl has the same limit (CVE-2023-23916). The parse stops at the
+  first coding after the limit, thus its time is linear in the size of the
+  headers.
   """
-  @spec new([{String.t(), String.t()}]) :: [map()] | nil
+  @spec new([{String.t(), String.t()}]) :: [map()] | nil | {:error, :too_many_content_codings}
   def new(headers) do
-    codings =
-      for {name, value} <- headers,
-          content_encoding?(name),
-          coding <- String.split(value, ","),
-          coding = coding |> String.trim() |> String.downcase(),
-          coding not in ["", "identity"],
-          do: coding
+    case codings(headers, Web.Application.max_content_codings()) do
+      :too_many -> {:error, :too_many_content_codings}
+      [] -> nil
+      codings -> if Enum.all?(codings, &(&1 in @codings)), do: stages(codings)
+    end
+  end
+
+  # The codings of all the fields `Content-Encoding`, in their sequence,
+  # with no empty item and no `identity`. Returns `:too_many` at the first
+  # coding after `limit`.
+  defp codings(headers, limit) do
+    result =
+      Enum.reduce_while(headers, {[], 0}, fn {name, value}, acc ->
+        if content_encoding?(name),
+          do: add_codings(value, acc, limit),
+          else: {:cont, acc}
+      end)
+
+    case result do
+      :too_many -> :too_many
+      {codings, _count} -> :lists.reverse(codings)
+    end
+  end
+
+  # One item of the list at a time: `:binary.split/2` stops at the first
+  # comma, thus each byte of the value is read one time.
+  defp add_codings(value, {codings, count}, limit) do
+    {item, rest} =
+      case :binary.split(value, ",") do
+        [item, rest] -> {item, rest}
+        [item] -> {item, nil}
+      end
+
+    acc =
+      case item |> String.trim() |> String.downcase(:ascii) do
+        coding when coding in ["", "identity"] -> {codings, count}
+        coding -> {[coding | codings], count + 1}
+      end
 
     cond do
-      codings == [] -> nil
-      Enum.all?(codings, &(&1 in ["gzip", "x-gzip", "deflate", "br", "zstd"])) -> stages(codings)
-      true -> nil
+      elem(acc, 1) > limit -> {:halt, :too_many}
+      rest == nil -> {:cont, acc}
+      true -> add_codings(rest, acc, limit)
     end
   end
 

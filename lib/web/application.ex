@@ -46,6 +46,7 @@ defmodule Web.Application do
   @default_connect_timeout 10_000
   @default_send_timeout 30_000
   @default_unread_body_timeout 300_000
+  @default_max_content_codings 5
   @default_http_protocols [:http1]
   @http_protocols_key {__MODULE__, :http_protocols}
 
@@ -151,6 +152,25 @@ defmodule Web.Application do
   @spec unread_body_timeout() :: non_neg_integer() | :infinity
   def unread_body_timeout do
     Application.get_env(:web, :unread_body_timeout, @default_unread_body_timeout)
+  end
+
+  @doc false
+  # The largest number of content codings of a `Web.fetch/2` response, from
+  # the setting `:max_content_codings`: 5 by default, as in curl
+  # (CVE-2023-23916). A response with more codings is a network error. Each
+  # coding has a decoder, and each decoder takes memory. Raises
+  # `ArgumentError` for a value that is not a positive integer.
+  @spec max_content_codings() :: pos_integer()
+  def max_content_codings do
+    case Application.get_env(:web, :max_content_codings, @default_max_content_codings) do
+      limit when is_integer(limit) and limit > 0 ->
+        limit
+
+      limit ->
+        raise ArgumentError,
+              "The setting :max_content_codings of :web must be a positive integer, " <>
+                "got: #{inspect(limit)}"
+    end
   end
 
   @doc false

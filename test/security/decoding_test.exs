@@ -1,6 +1,6 @@
 defmodule Web.Security.DecodingTest do
   # The reproductions of the audit of the content codings of a response
-  # body (FB-3) and of the brotli decoder (FB-9).
+  # body (FB-1, FB-3) and of the brotli decoder (FB-9).
   #
   # Each test asserts the safe behavior. A malicious server is a `:gen_tcp`
   # listener of the test.
@@ -79,6 +79,36 @@ defmodule Web.Security.DecodingTest do
   end
 
   # ---------------------------------------------------------------------------
+  # Measures
+  # ---------------------------------------------------------------------------
+
+  # Fetches the URL and reads the first chunk of the body. Returns the
+  # outcome of the read, and the reductions of the process of the request:
+  # that process decodes the body. The server does not end the body, thus
+  # the process stays after the read.
+  defp first_chunk_cost(url) do
+    promise = fetch(url)
+
+    case Web.Promise.wait(promise) do
+      {:fulfilled, response} ->
+        reader = ReadableStream.get_reader(response.body)
+        outcome = Web.Promise.wait(ReadableStreamDefaultReader.read(reader))
+
+        count =
+          case Process.info(promise.pid, :reductions) do
+            {:reductions, count} -> count
+            nil -> 0
+          end
+
+        stop_request(promise)
+        {outcome, count}
+
+      rejected ->
+        {rejected, 0}
+    end
+  end
+
+  # ---------------------------------------------------------------------------
   # Data
   # ---------------------------------------------------------------------------
 
@@ -98,6 +128,61 @@ defmodule Web.Security.DecodingTest do
     descriptor = (window_log - 10) <<< 3
     block_header = byte_size(inner) <<< 3 ||| 1
     <<0xFD2FB528::32-little, 0x00, descriptor, block_header::24-little, inner::binary>>
+  end
+
+  # ---------------------------------------------------------------------------
+  # FB-1: the number of content codings has no limit
+  # ---------------------------------------------------------------------------
+
+  describe "FB-1: the number of content codings" do
+    test "a response with 2,000 codings does not make the client keep 2,000 decoders" do
+      codings = Enum.join(List.duplicate("zstd", 2_000), ", ")
+      {url, server} = serve(open_response([{"content-encoding", codings}], ""))
+
+      :erlang.garbage_collect()
+      before = :erlang.memory(:total)
+      promise = fetch(url)
+      outcome = Web.Promise.wait(promise)
+      grown = :erlang.memory(:total) - before
+      send(server, :close)
+      stop_request(promise)
+
+      # The client can refuse the response, as curl and undici refuse more
+      # than five codings. Else the decoders must not take much memory.
+      case outcome do
+        {:rejected, %Web.TypeError{}} ->
+          :ok
+
+        {:fulfilled, _response} ->
+          assert grown < 16 * @mib,
+                 "The client keeps #{grown} bytes for the decoders of one response head"
+      end
+    end
+
+    test "the work for stacked codings grows linearly with the number of codings" do
+      cost = fn count ->
+        body = Enum.reduce(1..count, "hello", fn _level, data -> :zlib.gzip(data) end)
+        codings = Enum.join(List.duplicate("gzip", count), ", ")
+        {url, server} = serve(open_response([{"content-encoding", codings}], body))
+        {outcome, reductions} = first_chunk_cost(url)
+        send(server, :close)
+        {outcome, reductions}
+      end
+
+      {small_outcome, small} = cost.(500)
+      {large_outcome, large} = cost.(1_000)
+
+      case {small_outcome, large_outcome} do
+        {{:rejected, %Web.TypeError{}}, {:rejected, %Web.TypeError{}}} ->
+          :ok
+
+        _decoded ->
+          assert {:fulfilled, %{value: _hello}} = large_outcome
+
+          assert large < 2.5 * small,
+                 "500 codings cost #{small} reductions, and 1,000 codings cost #{large}"
+      end
+    end
   end
 
   # ---------------------------------------------------------------------------

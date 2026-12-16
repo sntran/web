@@ -2375,6 +2375,17 @@ All notable changes to this project are documented in this file.
   on the network. The limit applies to `fetch`, `Web.EventSource`,
   `Web.WebSocket`, and `Web.WebSocketStream`. A socket of `Web.connect/2`
   has no limit. This is the class of defect of CVE-2026-143856 in Mint.
+- A response with more than 5 content codings is a network error: `fetch`
+  rejects with `Web.TypeError`, and the cause is
+  `:too_many_content_codings`. The count includes the codings of all the
+  `Content-Encoding` fields, also codings that the library does not know.
+  The setting `config :web, max_content_codings: count` changes the
+  limit. Before, a server could send a head with thousands of codings: the
+  client made a decoder for each coding, for example 199 MB for 2,000
+  `zstd` decoders, and the work of each pull grew with the square of the
+  number of codings. The parse of the header now stops at the first coding
+  after the limit, thus its time is linear in the size of the header. This
+  is the limit of curl (CVE-2023-23916).
 - The decoder of `zstd` refuses a frame with a window larger than 8 MiB,
   as RFC 9659 (section 3) specifies for HTTP: a read of the body rejects
   with `Web.TypeError`. Before, the decoder accepted the window of 128 MiB

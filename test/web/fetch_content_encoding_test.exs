@@ -107,6 +107,18 @@ defmodule Web.FetchContentEncodingTest do
     B.bytes([B.window(16), blocks])
   end
 
+  defp set_env(key, value) do
+    previous = Application.fetch_env(:web, key)
+    Application.put_env(:web, key, value)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:web, key, value)
+        :error -> Application.delete_env(:web, key)
+      end
+    end)
+  end
+
   defp header("raw deflate"), do: "deflate"
   defp header(coding), do: coding
 
@@ -274,6 +286,48 @@ defmodule Web.FetchContentEncodingTest do
   # ---------------------------------------------------------------------------
   # The limits of the decoder
   # ---------------------------------------------------------------------------
+
+  describe "the setting max_content_codings" do
+    test "is 5 by default: a response with 6 codings is a network error", %{base: base} do
+      data = "five codings"
+      five = Enum.reduce(1..5, data, fn _level, data -> :zlib.gzip(data) end)
+      codings = fn count -> Enum.join(List.duplicate("gzip", count), ", ") end
+
+      url = serve(base, %{headers: [{"content-encoding", codings.(5)}], chunks: {:full, five}})
+      assert text(url) == data
+
+      url =
+        serve(base, %{
+          headers: [{"content-encoding", codings.(6)}],
+          chunks: {:full, :zlib.gzip(five)}
+        })
+
+      assert %TypeError{message: message, cause: :too_many_content_codings} =
+               catch_exit(await(fetch(url)))
+
+      assert message ==
+               "fetch failed: the response has more content codings than the setting " <>
+                 "max_content_codings"
+
+      # A response with no body has no decoder.
+      assert %Response{status: 200, body: nil} = await(fetch(url, method: "HEAD"))
+    end
+
+    test "changes the limit, and a value that is not valid rejects the request", %{base: base} do
+      set_env(:max_content_codings, 6)
+      six = Enum.reduce(1..6, "six", fn _level, data -> :zlib.gzip(data) end)
+      header = Enum.join(List.duplicate("gzip", 6), ", ")
+      url = serve(base, %{headers: [{"content-encoding", header}], chunks: {:full, six}})
+      assert text(url) == "six"
+
+      for value <- [0, :infinity, "5"] do
+        Application.put_env(:web, :max_content_codings, value)
+        error = catch_exit(await(fetch(base <> "/headers")))
+        assert %TypeError{cause: %ArgumentError{message: message}} = error
+        assert message =~ "The setting :max_content_codings of :web must be a positive integer"
+      end
+    end
+  end
 
   describe "a zstd response" do
     test "with a window larger than 8 MiB gives a TypeError to the reader", %{base: base} do

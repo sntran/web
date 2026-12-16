@@ -6,6 +6,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1.ResponseTest do
   use ExUnitProperties
 
   alias Web.Dispatcher.HTTP.HTTP1.Response
+  alias Web.Test.Cost
 
   @max 262_144
 
@@ -508,6 +509,67 @@ defmodule Web.Dispatcher.HTTP.HTTP1.ResponseTest do
         assert rest == if(data == "", do: [:done], else: [{:data, data}, :done])
       end
     end
+  end
+
+  describe "the cost" do
+    # A cost that is linear in the size n is 4 times larger for 4n. The
+    # limit 6 is far from 4, and far from the cost of a copy of the line for
+    # each read: that cost is more than 10 times larger for 4n.
+    @n 32_768
+
+    # The reductions of the parse of the bytes after `prefix`, in reads of
+    # one byte.
+    defp byte_reads(prefix, bytes) do
+      Cost.reductions(fn ->
+        {:ok, parser, _events} = Response.parse(Response.new(make_ref(), "GET"), prefix)
+
+        Enum.reduce(bytes_one_by_one(bytes), parser, fn byte, parser ->
+          {:ok, parser, _events} = Response.parse(parser, byte)
+          parser
+        end)
+      end)
+    end
+
+    test "a line that comes one byte at a time costs linear time" do
+      chunked = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
+
+      # A status line, a header line, a chunk line, and a trailer line.
+      for {prefix, start} <- [
+            {"", "HTTP/1.1 200 "},
+            {"HTTP/1.1 200 OK\r\n", "x-a: "},
+            {chunked, "1;a="},
+            {chunked <> "0\r\n", "x-t: "}
+          ] do
+        line = fn size -> start <> String.duplicate("x", size) end
+        small = byte_reads(prefix, line.(@n))
+        assert byte_reads(prefix, line.(4 * @n)) < 6 * small, start
+      end
+    end
+
+    property "a long line in many small reads gives the same result as the bytes at once" do
+      check all(
+              sizes <- list_of(integer(0..300), length: 4),
+              reads <- list_of(integer(1..40), min_length: 1, max_length: 20)
+            ) do
+        [reason, value, extension, trailer] = Enum.map(sizes, &String.duplicate("r", &1))
+
+        bytes =
+          "HTTP/1.1 200 #{reason}\r\nx-a: #{value}\r\ntransfer-encoding: chunked\r\n\r\n" <>
+            "2;a=#{extension}\r\nok\r\n0\r\nx-t: #{trailer}\r\n\r\n"
+
+        assert run(reads(bytes, reads, reads)) == run([bytes])
+      end
+    end
+  end
+
+  # The bytes in reads of the sizes in the list, again and again.
+  defp reads("", _sizes, _all), do: []
+  defp reads(bytes, [], all), do: reads(bytes, all, all)
+
+  defp reads(bytes, [size | sizes], all) do
+    size = min(size, byte_size(bytes))
+    <<read::binary-size(^size), rest::binary>> = bytes
+    [read | reads(rest, sizes, all)]
   end
 
   test "tokens/1 gives the tokens of a list in lower case" do

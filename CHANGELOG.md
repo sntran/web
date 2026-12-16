@@ -2274,6 +2274,15 @@ All notable changes to this project are documented in this file.
   most, and a server that sends more than a window gets the error
   FLOW_CONTROL_ERROR. A server that refuses a request gets it 3 times at
   most.
+- The HTTP/1.1 response parser has a cost that is linear in the size of a
+  line that comes in many small reads. Before, a status line copied all
+  its bytes again for each read: a status line of 256 KiB that came one
+  byte at a time used the processor for 1 second (now 0.08 seconds), and
+  each interim response could start a new status line. Now the bytes of
+  the reads stay in a list until the line can end. The header lines, the
+  chunk lines, and the trailer lines also use this list: their cost does
+  not depend on an optimization of the runtime for the append of a
+  binary.
 - **Breaking:** a TLS socket from `Web.connect/2` or
   `Web.Socket.start_tls/1` verifies the certificate of the server and its
   host name. Before, the default was `verify: :verify_none`: the socket

@@ -48,12 +48,14 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Response do
   #
   # `buffer` has the bytes of a line that did not end, and `scan` is the
   # position in it where the search for the end of the line continues.
-  # `size` is the size of the lines of the current section. After the end
-  # of the response, `buffer` has the bytes after it.
+  # `tail` has the next bytes of that line as iodata, with no copy: see
+  # `parse/2`. `size` is the size of the lines of the current section.
+  # After the end of the response, `buffer` has the bytes after it.
   defstruct ref: nil,
             method: "GET",
             phase: :status,
             buffer: "",
+            tail: [],
             scan: 0,
             size: 0,
             version: nil,
@@ -82,8 +84,42 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Response do
   @spec parse(t(), binary()) :: {:ok, t(), [event()]} | {:error, term(), [event()]}
   def parse(%__MODULE__{buffer: ""} = parser, data), do: step(parser, data, [])
 
-  def parse(%__MODULE__{buffer: buffer} = parser, data),
-    do: step(%{parser | buffer: ""}, buffer <> data, [])
+  # A line that did not end. When the new bytes cannot end it, they go in
+  # `tail` with no copy. Thus the bytes of a long line that comes a few
+  # bytes at a time are copied a few times, not one time for each read.
+  def parse(%__MODULE__{buffer: buffer, tail: tail} = parser, data) do
+    if wait?(parser, data),
+      do: {:ok, hold(parser, data), []},
+      else: step(%{parser | buffer: "", tail: []}, IO.iodata_to_binary([buffer, tail | data]), [])
+  end
+
+  # The new bytes cannot end the line, and `step/3` with all the bytes
+  # would give the same result: the new bytes have no CR, LF, or NUL, the
+  # line does not end with a CR, the line is in its limit, and the status
+  # line has its first 12 bytes. The size of the section is 0 in the
+  # phases `:status` and `:chunk_size`.
+  defp wait?(%{phase: phase} = parser, data)
+       when phase in [:status, :headers, :chunk_size, :trailers] do
+    %{buffer: buffer, tail: tail, scan: scan} = parser
+
+    (tail != [] or scan == byte_size(buffer)) and (phase != :status or scan >= 12) and
+      parser.size + scan + byte_size(data) <= @max and
+      :binary.match(data, HTTP1.pattern()) == :nomatch
+  end
+
+  defp wait?(_parser, _data), do: false
+
+  # The new bytes go at the end of `tail`. When `tail` has 1/16 of the size
+  # of `buffer`, the two become one binary. Thus the copies of a line have
+  # 17 times its size at most, and the list uses less than 3 times the
+  # memory of the line, also for reads of one byte.
+  defp hold(%{buffer: buffer, tail: tail, scan: scan} = parser, data) do
+    scan = scan + byte_size(data)
+
+    if (scan - byte_size(buffer)) * 16 >= byte_size(buffer),
+      do: %{parser | buffer: IO.iodata_to_binary([buffer, tail | data]), tail: [], scan: scan},
+      else: %{parser | tail: [tail | data], scan: scan}
+  end
 
   @doc """
   The connection closed. A body that ends when the connection closes is

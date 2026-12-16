@@ -4,6 +4,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
   # stop processes at a known time and change the settings, thus they do
   # not run at the same time as other tests.
   use ExUnit.Case, async: false
+  use ExUnitProperties
   use Web
 
   alias Web.Dispatcher.HTTP.Conn
@@ -981,6 +982,73 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
                catch_exit(await(fetch(url)))
     end
 
+    # Reads the frames of the client until the frame that `fun` accepts,
+    # or until the client closes the connection. The result is the bytes
+    # after that frame.
+    defp read_until(socket, fun, buffer) do
+      case Frame.decode(buffer, 16_384) do
+        {:ok, frame, rest} ->
+          if fun.(frame), do: rest, else: read_until(socket, fun, rest)
+
+        :more ->
+          case :gen_tcp.recv(socket, 0) do
+            {:ok, data} -> read_until(socket, fun, buffer <> data)
+            {:error, _reason} -> ""
+          end
+      end
+    end
+
+    # RFC 9113, section 10.5: a DATA frame with no data uses no window,
+    # thus a server can send many of them. Such a frame is not a part of
+    # the body: it gives no message to the process of the request, and the
+    # receive timeout does not start again.
+    test "gives no message to a request for DATA frames with no data" do
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, port} = :inet.port(listener)
+      test = self()
+
+      # The server sends the empty frames when the test tells it, and then
+      # a PING frame: the acknowledgement of the client comes after the
+      # client used the empty frames.
+      server =
+        spawn_link(fn ->
+          {:ok, socket} = :gen_tcp.accept(listener)
+          {:ok, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"} = :gen_tcp.recv(socket, 24)
+          :ok = :gen_tcp.send(socket, Frame.encode({:settings, []}))
+          rest = read_until(socket, &match?({:headers, 1, _, _, _, _, _}, &1), "")
+
+          :ok =
+            :gen_tcp.send(socket, Frame.encode({:headers, 1, <<0x88>>, false, true, nil, nil}))
+
+          receive do: ({^test, :empty} -> :ok)
+          empty = Frame.encode({:data, 1, "", false, nil})
+          for _index <- 1..1_000, do: :ok = :gen_tcp.send(socket, empty)
+          :ok = :gen_tcp.send(socket, Frame.encode({:ping, false, <<1::64>>}))
+          rest = read_until(socket, &match?({:ping, true, <<1::64>>}, &1), rest)
+          send(test, {self(), :pong})
+
+          receive do: ({^test, :end} -> :ok)
+          :ok = :gen_tcp.send(socket, Frame.encode({:data, 1, "end", true, nil}))
+          read_until(socket, fn _frame -> false end, rest)
+        end)
+
+      response = await(fetch("http://localhost:#{port}/"))
+      {:held, process} = response.body.lazy.source
+      %{deadline: deadline} = exchange(process)
+      assert is_integer(deadline)
+
+      :erlang.trace(process, true, [:receive])
+      send(server, {test, :empty})
+      assert_receive {^server, :pong}, 5_000
+      :erlang.trace(process, false, [:receive])
+
+      refute_received {:trace, ^process, :receive, {_ref, :events, _events}}
+      assert exchange(process).deadline == deadline
+
+      send(server, {test, :end})
+      assert await(Response.text(response)) == "end"
+    end
+
     test "stops when the server closes it for new streams, and the request goes on a new one" do
       context = start_server(refuse_second_stream())
       assert await(fetch(context.base <> "/")).status == 200
@@ -1131,6 +1199,47 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       ref = make_ref()
       assert Exchange.event({:error, ref, :reset}) == {ref, {:error, :reset}}
       assert Exchange.event({:pong, ref}) == nil
+    end
+
+    test "of the body join when they are small, and a piece with no data goes away" do
+      large = :binary.copy("l", 1_024)
+
+      assert Exchange.join_data([{:status, 200}, {:data, "a"}, {:data, ""}, {:data, "b"}, :done]) ==
+               [{:status, 200}, {:data, "ab"}, :done]
+
+      assert Exchange.join_data([{:data, "a"}, {:data, large}, {:data, "b"}, {:data, "c"}]) ==
+               [{:data, "a"}, {:data, large}, {:data, "bc"}]
+
+      assert Exchange.join_data([{:data, ""}, {:headers, []}, {:data, ""}]) == [{:headers, []}]
+      assert Exchange.join_data([]) == []
+    end
+
+    # A piece costs a list cell, a tuple, and a binary in the process of
+    # the request. A server that sends a body in small pieces must not make
+    # the memory of the body much larger than its bytes.
+    property "of the body keep their bytes and their sequence, with no two small pieces together" do
+      event =
+        one_of([
+          map(binary(max_length: 1_100), &{:data, &1}),
+          map(binary(min_length: 1_000, max_length: 3_000), &{:data, &1}),
+          constant({:data, ""}),
+          constant({:headers, []}),
+          constant(:done)
+        ])
+
+      check all(events <- list_of(event, max_length: 50)) do
+        joined = Exchange.join_data(events)
+        bytes = fn events -> for {:data, data} <- events, into: "", do: data end
+        others = fn events -> Enum.reject(events, &match?({:data, _data}, &1)) end
+
+        assert bytes.(joined) == bytes.(events)
+        assert others.(joined) == others.(events)
+        refute {:data, ""} in joined
+
+        for [{:data, first}, {:data, second}] <- Enum.chunk_every(joined, 2, 1, :discard) do
+          assert byte_size(first) >= 1_024 or byte_size(second) >= 1_024
+        end
+      end
     end
   end
 end

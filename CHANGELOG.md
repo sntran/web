@@ -2393,6 +2393,18 @@ All notable changes to this project are documented in this file.
   last stream identifier 1 and then one with 0 on each connection kept the
   request in a loop with no end and no wait: 2,000 connections in 1.1
   seconds.
+- A server cannot make the body that `fetch` keeps for a reader use much
+  more memory than the limit of its bytes: 64 KiB on HTTP/1.1, and one
+  window of the stream on HTTP/2. Before, the limit counted only the bytes
+  of the pieces, and each piece cost approximately 100 bytes more. A body
+  in HTTP/1.1 chunks of one byte kept 6.7 MB for one request, and a body
+  in HTTP/2 DATA frames of one byte kept 20 MB. A DATA frame with no data
+  uses no window, thus a server could send such frames with no limit: each
+  one was a piece of the body (11 MB in a test), and started the receive
+  timeout again. Now the adjacent pieces that are smaller than 1 KiB join
+  into one binary, also across the messages of the socket. A DATA frame
+  with no data gives no piece, and does not start the receive timeout
+  again.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

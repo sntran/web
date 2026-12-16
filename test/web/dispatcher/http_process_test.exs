@@ -184,6 +184,56 @@ defmodule Web.Dispatcher.HTTPProcessTest do
       assert read_byob(reader, []) == "datamore"
     end
 
+    # Each piece in the buffer of the process costs approximately 50 to
+    # 100 bytes more than its bytes, and the limit of a held body counts
+    # only the bytes. Small pieces join: a reader gets pieces of 1 KiB.
+    test "joins the small pieces of the messages of the network" do
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, port} = :inet.port(listener)
+      test = self()
+
+      # The server sends each chunk of one byte when the test tells it.
+      server =
+        spawn_link(fn ->
+          {:ok, socket} = :gen_tcp.accept(listener)
+          {:ok, _request} = :gen_tcp.recv(socket, 0)
+          :ok = :gen_tcp.send(socket, "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n")
+          send_chunks(socket, test)
+        end)
+
+      {resp, request} = fetch_with_process(Request.new("http://localhost:#{port}/"))
+      assert {:held, ^request} = resp.body.lazy.source
+
+      # The next chunk goes after the process of the request received the
+      # message of the socket with the chunk before it: each piece of one
+      # byte is in a message of its own.
+      :erlang.trace(request, true, [:receive])
+
+      for _index <- 1..2_500 do
+        send(server, {test, :chunk})
+        assert_receive {:trace, ^request, :receive, {:tcp, _socket, "1\r\nx\r\n"}}, 5_000
+      end
+
+      :erlang.trace(request, false, [:receive])
+      send(server, {test, :end})
+
+      pieces = Enum.map(resp.body, &Web.Uint8Array.to_binary/1)
+      assert IO.iodata_to_binary(pieces) == :binary.copy("x", 2_500)
+      assert Enum.map(pieces, &byte_size/1) == [1_024, 1_024, 452]
+    end
+
+    defp send_chunks(socket, test) do
+      receive do
+        {^test, :chunk} ->
+          :ok = :gen_tcp.send(socket, "1\r\nx\r\n")
+          send_chunks(socket, test)
+
+        {^test, :end} ->
+          :ok = :gen_tcp.send(socket, "0\r\n\r\n")
+          {:error, :closed} = :gen_tcp.recv(socket, 0)
+      end
+    end
+
     test "gives a body larger than its queue to a read of all the bytes" do
       body = :binary.copy("x", 200_000)
 

@@ -477,9 +477,13 @@ process starts to read releases its connection after 300 seconds
 (`config :web, unread_body_timeout: ms`), and a later read rejects.
 
 The process of a request stops to read its connection while it has
-64 KiB of the body that no reader took: the backpressure. The content
-decoder also gives its output only as the reader takes it, thus a small
-compressed body that expands much does not fill the memory. A connection
+64 KiB of the body that no reader took: the backpressure. The adjacent
+pieces of the body that are smaller than 1 KiB join into one binary, and a
+DATA frame of HTTP/2 with no data gives no piece: a server that sends a
+body in pieces of one byte does not make the memory much larger than the
+bytes. The content decoder also gives its output only as the reader takes
+it, thus a small compressed body that expands much does not fill the
+memory. A connection
 of HTTP/2 that the requests share does not stop for one request. There,
 the window of a stream goes back to the server only for the bytes that a
 reader took: a request holds one window (4 MiB) of a body at most, and a

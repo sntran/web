@@ -98,6 +98,10 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # end: a larger one closes its connection.
   @limit 65_536
 
+  # The pieces of the body that are smaller than this size join into one
+  # binary: see `join_data/1`.
+  @small_piece 1_024
+
   # The smallest credit that goes to the process of a shared connection.
   @credit_step HTTP2.credit_step()
 
@@ -805,8 +809,11 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # messages: the limit of the bytes that no reader took counts only the
   # bytes of the pieces. Thus the pieces keep approximately 4 times their
   # size at most, and the pieces of a usual message, which is mostly body,
-  # go with no copy.
+  # go with no copy. The small pieces of the message join first: see
+  # `join_data/1`.
   defp compact(events) do
+    events = join_data(events)
+
     {size, referenced} =
       Enum.reduce(events, {0, 0}, fn
         {:data, data}, {size, referenced} ->
@@ -823,6 +830,32 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   # A data event with a copy of its piece. Each other event stays.
   defp copy_data(event), do: with({:data, data} <- event, do: {:data, :binary.copy(data)})
+
+  @doc false
+  # The adjacent pieces of the body in the events of one message that are
+  # smaller than `@small_piece` join into one binary. Each other event
+  # stays. A piece costs a list cell, a tuple, and a binary in the process
+  # of the request: approximately 50 to 100 bytes. Thus a server that sends
+  # a body in pieces of one byte (chunks of HTTP/1.1, or DATA frames of
+  # HTTP/2) does not make the memory of the body much larger than its
+  # bytes: the limit of the bytes that no reader took counts only the
+  # bytes. A large piece goes with no copy. A piece with no data is not a
+  # part of the body: it goes away.
+  @spec join_data(list()) :: list()
+  def join_data(events), do: join_data(events, [], [])
+
+  # `run` has the small pieces that join, the last one first.
+  defp join_data([{:data, ""} | rest], run, acc), do: join_data(rest, run, acc)
+
+  defp join_data([{:data, data} | rest], run, acc) when byte_size(data) < @small_piece,
+    do: join_data(rest, [data | run], acc)
+
+  defp join_data([event | rest], run, acc), do: join_data(rest, [], [event | join_run(run, acc)])
+  defp join_data([], run, acc), do: :lists.reverse(join_run(run, acc))
+
+  defp join_run([], acc), do: acc
+  defp join_run([data], acc), do: [{:data, data} | acc]
+  defp join_run(run, acc), do: [{:data, IO.iodata_to_binary(:lists.reverse(run))} | acc]
 
   # After the responses of a message: at the end of the response, the
   # connection waits for `finish/0`, or closes at a failure.

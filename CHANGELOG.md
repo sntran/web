@@ -2424,6 +2424,9 @@ All notable changes to this project are documented in this file.
   groups in it (`(?:(a)|b)+` on `"ab"` gives no group 1, before `"a"`), and
   `^` and `$` with the modifier `m` find each line terminator of ECMAScript
   (before only the line feed).
+- The compile of a `Web.URLPattern` costs linear time in the count of its
+  groups. Before, each group looked for its name in the list of all the
+  parts: a pattern of 4,000 groups used the processor for 0.26 seconds.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

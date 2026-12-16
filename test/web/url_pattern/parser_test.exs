@@ -142,6 +142,13 @@ defmodule Web.URLPattern.ParserTest do
         assert_raise Web.TypeError, fn -> parse(input) end
       end
     end
+
+    test "raises TypeError for a group name that an earlier group has" do
+      many = Enum.map_join(1..2_000, &"/:n#{&1}")
+      assert length(parse(many)) == 2_000
+
+      assert_raise Web.TypeError, ~r/"n1" two times/, fn -> parse(many <> "/:n1") end
+    end
   end
 
   test "escape_regexp_string/1 escapes the syntax characters of a regular expression" do

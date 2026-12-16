@@ -2375,6 +2375,12 @@ All notable changes to this project are documented in this file.
   on the network. The limit applies to `fetch`, `Web.EventSource`,
   `Web.WebSocket`, and `Web.WebSocketStream`. A socket of `Web.connect/2`
   has no limit. This is the class of defect of CVE-2026-143856 in Mint.
+- The brotli decoder in Elixir gives the error of data that is not valid
+  for a meta-block with more commands than the block count of a category
+  with one block type. Before, it raised `KeyError`: `fetch` gave the
+  error to the reader with no clear cause, and a `Web.DecompressionStream`
+  errored with `KeyError`. Now each exception of the decoder is data that
+  is not valid: `fetch` and `Web.DecompressionStream` give `Web.TypeError`.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

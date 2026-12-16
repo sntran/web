@@ -367,6 +367,43 @@ defmodule Web.Internal.ContentDecoderTest do
     end
   end
 
+  # A valid brotli body with bytes that the test changed: the decoder of
+  # an HTTP body gives its output, or raises `Error`. It does not raise
+  # another exception.
+  property "a brotli body with changed bytes gives its output or raises Error" do
+    check all(
+            data <- binary(max_length: 2_000),
+            changes <- list_of(tuple({integer(0..10_000), byte()}), min_length: 1, max_length: 4),
+            max_runs: 200
+          ) do
+      encoded = brotli(data)
+
+      changed =
+        Enum.reduce(changes, encoded, fn {position, byte}, binary ->
+          position = rem(position, byte_size(binary))
+          <<before::binary-size(^position), _old, rest::binary>> = binary
+          <<before::binary, byte, rest::binary>>
+        end)
+
+      try do
+        bounded_pulls(Decoder.finish(Decoder.push(decoder("br"), changed)), 256)
+      rescue
+        error in Error ->
+          assert error.message in ["The br data is not valid.", "The br data is not complete."]
+      end
+    end
+  end
+
+  defp bounded_pulls(_stages, 0), do: :limit
+
+  defp bounded_pulls(stages, count) do
+    case Decoder.pull(stages) do
+      {:done, _stages} -> :done
+      {_piece_or_yield, stages} when is_list(stages) -> bounded_pulls(stages, count - 1)
+      {:piece, _piece, stages} -> bounded_pulls(stages, count - 1)
+    end
+  end
+
   # Pulls at most `count` pieces. The decoder keeps the rest.
   defp pull_times(stages, pieces, 0), do: {pieces, stages}
 

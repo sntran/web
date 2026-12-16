@@ -513,6 +513,96 @@ defmodule Web.Internal.BrotliTest do
         assert invalid?([B.window(16), fields])
       end
     end
+
+    # A category with one block type has no block switch command, and its
+    # block count is 2^24 (RFC 7932, section 6). Here each command copies a
+    # word of the dictionary that the transform "omit the first 4 bytes"
+    # makes empty: the meta-block gives no byte, and 2^24 + 3 commands are
+    # more than the count.
+    @tag timeout: 120_000
+    test "a meta-block with more commands than the block count of one block type" do
+      {code, {extra, bits}} = B.distance((34 <<< 10) + 1)
+      {literal, _literals} = B.simple([0], 256)
+      {command, _commands} = B.simple([130], 704)
+      {distance, _distances} = B.simple([code], 64)
+
+      fields = [
+        B.window(16),
+        B.header(false, 1 <<< 24),
+        B.one_of_each(literal, command, distance)
+      ]
+
+      # The 3 commands after the 78 bits of the header end at a byte
+      # boundary. Then each 7 bytes have 4 commands.
+      head = B.bytes([fields, List.duplicate({extra, bits}, 3)])
+      four = B.bytes(List.duplicate({extra, bits}, 4))
+
+      assert {:more, decoder} =
+               Decoder.run(
+                 Decoder.append(Decoder.new(), head <> :binary.copy(four, 4_194_303)),
+                 1
+               )
+
+      # 2^24 - 1 commands: the count has one command more.
+      assert {:error, :invalid} = Decoder.run(Decoder.append(decoder, four), 1)
+    end
+
+    test "a decoder that raises gives the error of data that is not valid" do
+      # The input controls the state: a state that the decoder cannot
+      # continue is data that it cannot decode.
+      assert Decoder.run(%{Decoder.new() | step: :unknown}, 1) == {:error, :invalid}
+    end
+
+    # Random bytes, and valid streams with bytes that a test changed. Each
+    # input ends in a result or in `{:error, :invalid}`, never in an
+    # exception. The output has a limit: a meta-block can give 16 MiB.
+    property "each input ends in a result or in the error of data that is not valid" do
+      check all(
+              input <-
+                one_of([
+                  binary(max_length: 400),
+                  bind(binary(max_length: 2_000), fn data ->
+                    encoded = encode([data])
+
+                    map(
+                      list_of(tuple({integer(0..(byte_size(encoded) - 1)), byte()}),
+                        min_length: 1,
+                        max_length: 4
+                      ),
+                      &mutate(encoded, &1)
+                    )
+                  end)
+                ]),
+              max_runs: 500
+            ) do
+        assert bounded_run(Decoder.append(Decoder.new(), input), 256) in [
+                 :more,
+                 :end,
+                 :invalid,
+                 :limit
+               ]
+      end
+    end
+  end
+
+  # Changes the byte at each position.
+  defp mutate(binary, changes) do
+    Enum.reduce(changes, binary, fn {position, byte}, binary ->
+      <<before::binary-size(^position), _old, rest::binary>> = binary
+      <<before::binary, byte, rest::binary>>
+    end)
+  end
+
+  # Runs the decoder for `pieces` pieces of 64 KiB at most.
+  defp bounded_run(_decoder, 0), do: :limit
+
+  defp bounded_run(decoder, pieces) do
+    case Decoder.run(decoder, 65_536) do
+      {:output, _piece, decoder} -> bounded_run(decoder, pieces - 1)
+      {:more, _decoder} -> :more
+      {:end, _decoder} -> :end
+      {:error, :invalid} -> :invalid
+    end
   end
 
   # The largest number of bytes that the decoder gives before the error,

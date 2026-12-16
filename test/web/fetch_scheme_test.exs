@@ -145,6 +145,33 @@ defmodule Web.FetchSchemeTest do
     end
   end
 
+  # The Fetch Standard has no tcp: scheme and no rclone remote. A URL of a
+  # user with such a scheme must not open a connection to a host and port
+  # that the user selects. For a connection of TCP, use `Web.connect/2`.
+  test "a tcp: URL and a remote of rclone give a network error and open no socket" do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listener)
+
+    for {input, scheme} <- [
+          {"tcp://127.0.0.1:1", "tcp:"},
+          {"tcp://127.0.0.1:#{port}/", "tcp:"},
+          {"remote:path", "remote:"},
+          {"remote:127.0.0.1:#{port}/path", "remote:"}
+        ] do
+      promise = fetch(input, method: "POST", body: "data")
+
+      assert %Web.TypeError{message: "fetch failed" <> _detail, cause: cause} =
+               catch_exit(await(promise))
+
+      assert {input, cause} == {input, {:scheme_not_supported, scheme}}
+    end
+
+    # A connection that a fetch opened is in the queue of the listener:
+    # an accept with no wait gets it.
+    assert :gen_tcp.accept(listener, 0) == {:error, :timeout}
+    :gen_tcp.close(listener)
+  end
+
   test "the dispatcher of the steps scheme fetch gives a result for a request" do
     request = Web.Request.new("data:,X")
     assert {:ok, %Response{status: 200}} = Scheme.fetch(request)

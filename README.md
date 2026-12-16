@@ -36,7 +36,7 @@ The library is made for the BEAM:
 
 ### The APIs
 * **Fetch**: `fetch`, `Request`, `Response`, `Headers`, and the bodies as
-  streams. The library also takes `tcp:` URLs and rclone remotes.
+  streams.
 * **Streams**: `ReadableStream` (also of bytes, with BYOB readers),
   `WritableStream`, `TransformStream`, `TextEncoderStream`,
   `TextDecoderStream`, `CompressionStream`, and `DecompressionStream`.
@@ -519,7 +519,7 @@ The HTTP client of `fetch` is in the library. It has its own connection for
 HTTP/1.1 (RFC 9112) and for HTTP/2 (RFC 9113, with the header compression of
 RFC 7541): the library has no dependency for HTTP. Its sockets come from the
 TCP and TLS client of `Web.connect/2`: the library has one client for
-`connect`, for `fetch`, and for a `tcp:` URL. A request with no header
+`connect` and for `fetch`. A request with no header
 `User-Agent` gets the name and the version of the package, with the versions
 of Elixir and Erlang/OTP in a comment, as RFC 9110 gives for the header: for
 example `web/0.5.0 (Elixir 1.20.5; OTP 29)`. `navigator.userAgent`
@@ -873,7 +873,7 @@ the setting. A connection that is open keeps its path.
 | `config :web, proxy: :system` | The proxy of the environment variables. This is the default. |
 | `config :web, proxy: nil` | No proxy. |
 | `config :web, proxy: "http://user:password@proxy.example:3128"` | This proxy for each connection. |
-| `config :web, proxy: [https: "proxy.example:3128", no_proxy: "internal.example"]` | A proxy for each kind of connection: `:http`, `:https`, and `:tcp` (`tcp:` URLs and `Web.connect/2`). `:no_proxy` gives the hosts that do not use a proxy. |
+| `config :web, proxy: [https: "proxy.example:3128", no_proxy: "internal.example"]` | A proxy for each kind of connection: `:http`, `:https`, and `:tcp` (`Web.connect/2`). `:no_proxy` gives the hosts that do not use a proxy. |
 
 With `:system`, the library reads these variables:
 
@@ -881,7 +881,7 @@ With `:system`, the library reads these variables:
 | --- | --- |
 | `http:` | `http_proxy`, `all_proxy`, `ALL_PROXY` |
 | `https:` | `https_proxy`, `HTTPS_PROXY`, `all_proxy`, `ALL_PROXY` |
-| `tcp:` and `Web.connect/2` | `all_proxy`, `ALL_PROXY` |
+| `Web.connect/2` | `all_proxy`, `ALL_PROXY` |
 | Hosts with no proxy | `no_proxy`, `NO_PROXY` |
 
 The library does not read `HTTP_PROXY` in upper case, because a CGI server
@@ -913,7 +913,7 @@ does not look up a name for the check.
 
 How a connection goes through the proxy:
 
-- `https:`, `tcp:`, `Web.connect/2`, and `http:` with
+- `https:`, `Web.connect/2`, and `http:` with
   `http_protocols: [:http2]`: the library sends `CONNECT host:port` to the
   proxy, and a 2xx answer opens a tunnel. The TLS handshake with the host,
   with ALPN, is in the tunnel. The requests of an origin with HTTP/2 share
@@ -1338,8 +1338,7 @@ Each `fetch/2` of an `http:` or `https:` URL adds a
 of the process that calls `fetch/2`, as the Resource Timing Standard
 specifies. The entry comes at the end of the body, or at the network error,
 and the entries of a process go away with the process. A fetch of a
-different scheme (`data:`, `blob:`, `about:`, `tcp:`, and the rclone form)
-adds no entry.
+different scheme (`data:`, `blob:`, and `about:`) adds no entry.
 
 ```elixir
 use Web
@@ -1828,12 +1827,9 @@ The differences of the library are:
   library cannot export an ML-DSA private key that it generated, or sign
   with a context: 31075 tests pass (66 fewer).
 
-The library has two extensions that no Standard has. `Web.fetch/2` also
-takes the scheme `tcp:` and the rclone form `my_remote:host:port/path` (a
-remote name with one `_` or more): a TCP connection to the host and the
-port (80 by default), where the request body goes to the peer, and the
-response body has the bytes that the peer sends until it closes the
-connection. The Fetch Standard gives a network error for these schemes.
+`Web.fetch/2` has no scheme that the Fetch Standard does not have: a URL
+with a different scheme, such as `tcp:`, gives a network error, and makes
+no connection. For a TCP connection, use `Web.connect/2`.
 
 The pinned commit of WPT has two tests of the body of an empty `FormData`
 that disagree with a third test of WPT, with RFC 7578, and with each browser:

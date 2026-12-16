@@ -2,15 +2,15 @@ defmodule Web.Socket.Proxy do
   @moduledoc false
 
   # The HTTP proxy of the connections of the library: `Web.fetch/2` of an
-  # `http:`, `https:`, or `tcp:` URL, the shared HTTP/2 connection, and
+  # `http:` or `https:` URL, the shared HTTP/2 connection, and
   # `Web.connect/2`. A proxy is a setting of the user agent: no Standard
   # gives an option for it, and the Fetch Standard forbids the method
   # `CONNECT` in a request. Thus the proxy is the setting
   # `config :web, proxy: ...`, and the library has no public function or
   # option for it.
   #
-  # `Web.Dispatcher.HTTP.Conn`, `Web.Socket`, and the `tcp:` dispatcher
-  # call `route/3` and then `connect/4` in the place of
+  # `Web.Dispatcher.HTTP.Conn` and `Web.Socket` call `route/3` and then
+  # `connect/4` in the place of
   # `Web.Socket.Transport.connect/3`. The process that connects does the
   # exchange with the proxy, as it does the TLS handshake: the proxy adds no
   # process.
@@ -23,9 +23,9 @@ defmodule Web.Socket.Proxy do
   #     to `::1` never uses a proxy, as in Chrome and Go: see `loopback?/1`.
   #   * `nil`: no proxy.
   #   * a URL: the proxy of each connection.
-  #   * a keyword list: `:http`, `:https`, and `:tcp` give the proxy of
-  #     each kind of connection, and `:no_proxy` gives the hosts that do
-  #     not use a proxy.
+  #   * a keyword list: `:http`, `:https`, and `:tcp` (`Web.connect/2`)
+  #     give the proxy of each kind of connection, and `:no_proxy` gives
+  #     the hosts that do not use a proxy.
   #
   # A proxy URL with no scheme has the scheme `http:`, and a URL with no
   # port has the port 80. The library has only the HTTP proxy: a URL with
@@ -40,7 +40,7 @@ defmodule Web.Socket.Proxy do
   #
   #   * A tunnel: the client sends `CONNECT host:port` to the proxy (RFC
   #     9110, section 9.3.6), and a 2xx answer opens the tunnel. Then the
-  #     TLS handshake with the host runs in the tunnel. `https:`, `tcp:`,
+  #     TLS handshake with the host runs in the tunnel. `https:`,
   #     `Web.connect/2`, and `http:` with HTTP/2 use a tunnel.
   #   * A forward connection: `http:` with HTTP/1.1 connects to the proxy,
   #     and each request has the absolute form, with the credentials of the
@@ -82,7 +82,7 @@ defmodule Web.Socket.Proxy do
           authorization: (-> String.t()) | nil
         }
 
-  @typedoc "A kind of connection: the scheme of its URL, or `:tcp`."
+  @typedoc "A kind of connection: the scheme of its URL, or `:tcp` for `Web.connect/2`."
   @type kind :: :http | :https | :tcp
 
   @typedoc "An entry of a `no_proxy` list: see `no_proxy/1`."

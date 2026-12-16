@@ -15,7 +15,7 @@ All notable changes to this project are documented in this file.
   the body. The entry also has the sizes of the body, the status, the
   minimized MIME type, the content coding, and the metrics of the header
   `Server-Timing` (`Web.PerformanceServerTiming`). A fetch of a different
-  scheme (`data:`, `blob:`, `about:`, `tcp:`, `remote:path`) adds no entry.
+  scheme (`data:`, `blob:`, `about:`) adds no entry.
   `Web.PerformanceResourceTiming.to_json/1` and
   `Web.PerformanceServerTiming.to_json/1` give the JSON objects.
 - `Web.Performance.clear_resource_timings/0`,
@@ -597,12 +597,12 @@ All notable changes to this project are documented in this file.
   `:cluster`, and it does not run on a machine that cannot start Erlang
   distribution.
 - The setting `config :web, proxy: ...` gives an HTTP proxy to
-  `Web.fetch/2` (`http:`, `https:`, `tcp:`) and `Web.connect/2`. See
-  "Proxy" in README.md.
+  `Web.fetch/2` (`http:`, `https:`) and `Web.connect/2`. See "Proxy" in
+  README.md.
   - The values are `:system` (the default; it reads the environment
     variables), `nil` (no proxy), a proxy URL, or a keyword list with
-    `:http`, `:https`, `:tcp`, and `:no_proxy`.
-  - `https:`, `tcp:`, `Web.connect/2`, and `http:` with
+    `:http`, `:https`, `:tcp` (`Web.connect/2`), and `:no_proxy`.
+  - `https:`, `Web.connect/2`, and `http:` with
     `http_protocols: [:http2]` use a `CONNECT` tunnel. The TLS handshake
     (with ALPN), `Socket.start_tls/1`, and `secure_transport: "on"` run in
     the tunnel.
@@ -1101,11 +1101,11 @@ All notable changes to this project are documented in this file.
     `{:http2, {:flow_control_error, text}}`. A server that sends more DATA
     than the window of the connection gets a connection error (GOAWAY
     with FLOW_CONTROL_ERROR). Before, the client accepted the data.
-- `Web.connect/2`, `fetch` of a `tcp:` URL, and `fetch` of an `http:` or
-  `https:` URL open their connections with one internal TCP and TLS
-  client. It is the client of `Web.connect/2`: the HTTP client is an HTTP
-  codec on its sockets, with no stream and no process between. The three
-  functions have the same look-up of a name, the same time limit (the
+- `Web.connect/2` and `fetch` of an `http:` or `https:` URL open their
+  connections with one internal TCP and TLS client. It is the client of
+  `Web.connect/2`: the HTTP client is an HTTP codec on its sockets, with
+  no stream and no process between. The two functions have the same
+  look-up of a name, the same time limit (the
   setting `:connect_timeout` is for the look-ups, the connects, and the
   TLS handshake), and the same socket options. When no time stays for a
   connect, the client starts no connect, and the result is the timeout
@@ -1135,8 +1135,7 @@ All notable changes to this project are documented in this file.
   `Web.TypeError` (cause `:bad_port`) and makes no connection. Before, the
   library connected to each port. The check is also for the URL of each
   redirect. Node.js does the same. To speak to a service on such a port,
-  use `Web.connect/2`: `tcp:` URLs and a custom dispatcher do not get the
-  check.
+  use `Web.connect/2`: a custom dispatcher does not get the check.
 - `Web.fetch/2` sends the headers of the cache mode, as the steps
   "HTTP-network-or-cache fetch" of the Fetch Standard specify before the
   step for no HTTP cache: `"no-store"` and `"reload"` add
@@ -1388,8 +1387,7 @@ All notable changes to this project are documented in this file.
   - `Web.fetch/2` does "scheme fetch" of the Fetch Standard: `about:blank`
     gives an empty HTML response, a `data:` URL goes through the "data: URL
     processor", and `file:` and each scheme that the library does not know
-    give a network error. Before, such a URL went to the HTTP client. The
-    schemes of the library, `tcp:` and the form `remote:path`, stay.
+    give a network error. Before, such a URL went to the HTTP client.
   - A setter that gets `nil` takes the string `"null"`, as Web IDL converts
     `null`: `Web.URL.port(url, nil)` makes no change, and a name or a value
     `nil` of `Web.URLSearchParams`, `Web.Headers`, or `Web.FormData` is
@@ -2230,6 +2228,19 @@ All notable changes to this project are documented in this file.
   `Web.SyntaxError` has no alias: the alias would hide the `SyntaxError` of
   Elixir.
 
+### Removed
+
+- **Breaking:** `Web.fetch/2` does not accept a `tcp:` URL or a remote of
+  rclone (`remote:path`) now, as the Fetch Standard has no such scheme.
+  Such a URL gives a network error (`Web.TypeError` with the cause
+  `{:scheme_not_supported, scheme}`), and makes no connection. A name
+  with `_`, such as `my_remote:path`, is not a scheme: `Web.Request.new/2`
+  refuses it as a URL that is not valid. For a TCP connection, use
+  `Web.connect/2`, the Sockets API of WinterTC. `Web.Dispatcher.TCP`,
+  `Web.URL.rclone?/1`, and the field `kind` of `Web.URL` are removed.
+  The entries above of this release for `tcp:` URLs and rclone remotes
+  are for the versions before this removal.
+
 ### Security
 
 - The key material of a `Web.CryptoKey` never goes to `inspect`, to a
@@ -2375,6 +2386,12 @@ All notable changes to this project are documented in this file.
   on the network. The limit applies to `fetch`, `Web.EventSource`,
   `Web.WebSocket`, and `Web.WebSocketStream`. A socket of `Web.connect/2`
   has no limit. This is the class of defect of CVE-2026-143856 in Mint.
+- `Web.fetch/2` does not accept a `tcp:` URL or a remote of rclone now.
+  Before, an application that gave a URL of its user to `fetch`, as for a
+  webhook, let the user open a TCP connection to each host and port, also
+  a bad port of the Fetch Standard or a service of the internal network,
+  and send the request body to it (server-side request forgery). Now
+  such a URL gives a network error, and makes no connection.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

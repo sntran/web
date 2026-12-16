@@ -45,9 +45,9 @@ defmodule Web.Performance do
       {entry.response_status, entry.encoded_body_size}
       #=> {200, 1256}
 
-  A fetch of a different scheme (`data:`, `blob:`, `about:`, and the
-  extensions `tcp:` and `remote:path`) adds no entry, as the report timing
-  steps of the Fetch Standard specify for a scheme that is not HTTP(S).
+  A fetch of a different scheme (`data:`, `blob:`, and `about:`) adds no
+  entry, as the report timing steps of the Fetch Standard specify for a
+  scheme that is not HTTP(S).
 
   The resource timing buffer has a size limit: 250 entries at the start, as
   the Standard recommends. `set_resource_timing_buffer_size/1` changes it,

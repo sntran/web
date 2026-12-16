@@ -108,9 +108,10 @@ defmodule WebTest do
   end
 
   test "Web.fetch finds the dispatcher of a request that has none" do
-    # Resolver.resolve("tcp://localhost:9999") -> Web.Dispatcher.TCP
-    # Attempting a real TCP fetch will result in :econnrefused or :nxdomain
-    assert _reason = catch_exit(await(Web.fetch("tcp://localhost:59999")))
+    # The resolver gives the steps "scheme fetch" for the scheme tcp: a
+    # network error.
+    assert %Web.TypeError{cause: {:scheme_not_supported, "tcp:"}} =
+             catch_exit(await(Web.fetch("tcp://localhost:59999")))
   end
 
   test "use Web imports fetch/1 and fetch/2" do

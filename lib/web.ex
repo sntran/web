@@ -44,7 +44,6 @@ defmodule Web do
   """
 
   alias Web.Dispatcher.HTTP
-  alias Web.Dispatcher.TCP
   alias Web.Internal.Report
   alias Web.Internal.StructuredData
   alias Web.Internal.Timer
@@ -552,15 +551,9 @@ defmodule Web do
       MIME type that ends with `;base64` gives the forgiving-base64 decode
       of the body. A URL with no `,` or with a body that is not valid
       base64 gives a network error.
-    - `file:` and each other scheme - a network error.
-
-  The library adds these schemes:
-
-    - `tcp:`, and an rclone URL such as `my_remote:host:port/path` (a
-      remote name with `_`) - a TCP connection to the host and the port. The
-      port 80 is the default. The request body goes to the peer, and the
-      response body has the bytes that the peer sends until it closes the
-      connection.
+    - `file:` and each other scheme, for example `tcp:` - a network error.
+      The fetch makes no connection. For a TCP connection with no HTTP, use
+      `connect/2`.
 
   ## Result
 
@@ -639,10 +632,10 @@ defmodule Web do
 
   defp abort_fetch(_request, reason), do: Web.Promise.reject(reason)
 
-  # The process of an HTTP or TCP request is the promise of `fetch`: see
+  # The process of an HTTP request is the promise of `fetch`: see
   # `Web.Dispatcher.RequestProcess`.
   defp fetch_request(%Web.Request{dispatcher: dispatcher} = request)
-       when dispatcher in [nil, HTTP, TCP] do
+       when dispatcher in [nil, HTTP] do
     module = dispatcher || Web.Resolver.resolve(request.url)
     module.__start__(request, &fetch_error(&1, request))
   end

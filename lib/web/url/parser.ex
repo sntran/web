@@ -129,7 +129,6 @@ defmodule Web.URL.Parser do
 
     {:ok,
      %{
-       kind: :standard,
        protocol: protocol,
        username: "",
        password: "",
@@ -168,7 +167,6 @@ defmodule Web.URL.Parser do
 
     {:ok,
      %{
-       kind: :standard,
        protocol: protocol,
        username: "",
        password: "",
@@ -456,7 +454,6 @@ defmodule Web.URL.Parser do
 
     {:ok,
      %{
-       kind: :standard,
        protocol: "file:",
        username: "",
        password: "",
@@ -777,7 +774,6 @@ defmodule Web.URL.Parser do
 
   defp standard_uri_fields(%{uri: uri} = context, hostname, port) do
     %{
-      kind: :standard,
       protocol: context.protocol,
       username: context.username,
       password: context.password,

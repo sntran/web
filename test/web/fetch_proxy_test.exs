@@ -263,19 +263,17 @@ defmodule Web.FetchProxyTest do
       assert TestProxy.heads(proxy) == [connect_head(authority)]
     end
 
-    test "tcp: sends the body and reads the bytes of the host through the tunnel" do
+    test "the kind tcp is the proxy of Web.connect/2" do
       {port, listener} = tcp_server(fn socket -> echo(socket) end)
       authority = "origin.test:#{port}"
       proxy = TestProxy.start(routes: %{authority => listener})
       # The setting for each kind of connection: `http:` has no proxy.
       set_env(:proxy, tcp: proxy.url)
 
-      response = await(fetch("tcp://#{authority}", method: "POST", body: "ping"))
-      reader = Web.ReadableStream.get_reader(response.body)
-      assert %{value: value} = await(ReadableStreamDefaultReader.read(reader))
-      assert to_string(value) == "ping"
-      ReadableStreamDefaultReader.cancel(reader)
+      socket = Web.connect(authority)
+      assert read_after_write(socket, "ping") == "ping"
       assert TestProxy.heads(proxy) == [connect_head(authority)]
+      Socket.close(socket)
     end
   end
 
@@ -500,7 +498,7 @@ defmodule Web.FetchProxyTest do
       assert {_error, {:proxy, {:status, 407}}} = failure(fetch(url))
 
       set_env(:proxy, TestProxy.start(refuse: true).url)
-      assert {_error, {:proxy, {:status, 403}}} = failure(fetch("tcp://localhost:7"))
+      assert {_error, {:proxy, {:status, 403}}} = failure(fetch(url))
 
       set_env(:proxy, TestProxy.start(answer: "nonsense\r\n").url)
       assert {_error, {:proxy, {:http_error, "nonsense\r\n"}}} = failure(fetch(url))

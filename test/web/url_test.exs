@@ -202,16 +202,16 @@ defmodule Web.URLTest do
     assert URL.href(URL.new("foo://[::1]:8080/")) == "foo://[::1]:8080/"
   end
 
-  test "rclone style urls are parsed as protocol plus pathname" do
-    url = URL.new("my_s3:bucket/file.txt?x=1#frag")
+  # The URL Standard permits no "_" in a scheme: a text such as the remote
+  # of rclone is a relative URL, and needs a base URL.
+  test "a scheme with \"_\" is not a scheme" do
+    assert_raise Web.TypeError, fn -> URL.new("my_s3:bucket/file.txt?x=1#frag") end
 
-    assert URL.rclone?(url)
-    assert URL.protocol(url) == "my_s3:"
-    assert URL.pathname(url) == "bucket/file.txt"
-    assert URL.search(url) == "?x=1"
-    assert URL.hash(url) == "#frag"
-    assert URL.origin(url) == "null"
-    assert URL.href(url) == "my_s3:bucket/file.txt?x=1#frag"
+    url = URL.new("my_s3:bucket/file.txt?x=1#frag", "https://example.com/dir/")
+    assert URL.href(url) == "https://example.com/dir/my_s3:bucket/file.txt?x=1#frag"
+
+    url = URL.new("my-s3:bucket/file.txt")
+    assert {URL.protocol(url), URL.pathname(url)} == {"my-s3:", "bucket/file.txt"}
   end
 
   test "serializes inspect output cleanly" do
@@ -226,7 +226,7 @@ defmodule Web.URLTest do
     assert URL.search(url) == ""
     assert URL.hash(url) == ""
 
-    for input <- ["https://example.com/a?#", "my_s3:bucket?#"] do
+    for input <- ["https://example.com/a?#", "my-s3:bucket?#"] do
       url = URL.new(input)
 
       assert URL.href(url) == input
@@ -318,25 +318,16 @@ defmodule Web.URLTest do
     url = URL.new("https://example.com/path")
 
     assert URL.new(url) == url
-    assert URL.href(%URL{pathname: "", kind: :standard}) == ""
-    assert URL.href(%URL{pathname: "folder", kind: :standard}) == "folder"
+    assert URL.href(%URL{pathname: ""}) == ""
+    assert URL.href(%URL{pathname: "folder"}) == "folder"
     assert Kernel.to_string(url) == "https://example.com/path"
-  end
-
-  test "rclone urls without query or hash keep absent markers distinct from empty ones" do
-    url = URL.new("my_s3:bucket/file.txt")
-
-    assert URL.href(url) == "my_s3:bucket/file.txt"
-    assert URL.search(url) == ""
-    assert URL.hash(url) == ""
-    assert URL.pathname(URL.href(url, "my_s3:next")) == "next"
   end
 
   test "non-special protocol setters preserve empty authority paths" do
     url = URL.new("foo://example.com/")
 
     assert URL.href(URL.protocol(url, "bar")) == "bar://example.com"
-    assert URL.href(%URL{protocol: "foo:", pathname: "", kind: :standard}) == "foo:"
+    assert URL.href(%URL{protocol: "foo:", pathname: ""}) == "foo:"
   end
 
   test "host and hostname setters clear credentials on empty non-special authorities" do
@@ -346,8 +337,7 @@ defmodule Web.URLTest do
       port: "",
       username: "user",
       password: "pass",
-      authority_present?: true,
-      kind: :standard
+      authority_present?: true
     }
 
     updated_host = URL.host(url, "")
@@ -373,12 +363,12 @@ defmodule Web.URLTest do
     assert URL.origin(URL.new("file:///tmp/test")) == "null"
     assert URL.pathname(URL.pathname(URL.new("file:///c:/dir"), "/c:/..")) == "/c:/"
 
-    assert URL.pathname(URL.pathname(%URL{protocol: "file:", kind: :standard}, "C|")) ==
+    assert URL.pathname(URL.pathname(%URL{protocol: "file:"}, "C|")) ==
              "/C:"
 
     assert URL.pathname(URL.pathname(URL.new("file://example.com"), "drive")) == "/drive"
 
-    assert URL.pathname(URL.pathname(%URL{protocol: "file:", kind: :standard}, "drive")) ==
+    assert URL.pathname(URL.pathname(%URL{protocol: "file:"}, "drive")) ==
              "/drive"
 
     assert URL.pathname(URL.pathname(URL.new("http://example.com/path"), "")) == "/"

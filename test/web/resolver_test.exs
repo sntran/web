@@ -12,12 +12,6 @@ defmodule Web.ResolverTest do
     end
   end
 
-  property "resolves the scheme tcp to the TCP dispatcher" do
-    check all(path <- string(:alphanumeric)) do
-      assert Resolver.resolve(URL.new("tcp://localhost/#{path}")) == Web.Dispatcher.TCP
-    end
-  end
-
   property "resolves a blob URL to the dispatcher of blob URLs" do
     check all(path <- string(:alphanumeric)) do
       assert Resolver.resolve(URL.new("blob:null/#{path}")) == Web.Dispatcher.Blob
@@ -25,10 +19,19 @@ defmodule Web.ResolverTest do
     end
   end
 
-  test "resolves an rclone URL to TCP, and each other scheme to the steps scheme fetch" do
-    assert Resolver.resolve(URL.new("my_s3:path/to/file")) == Web.Dispatcher.TCP
+  # The Fetch Standard has no scheme `tcp:` and no remote of rclone: such a
+  # URL goes to the steps "scheme fetch", which give a network error.
+  property "resolves each other scheme to the steps scheme fetch" do
+    check all(path <- string(:alphanumeric)) do
+      for scheme <- ["tcp", "remote", "foo", "ws", "file"] do
+        assert Resolver.resolve(URL.new("#{scheme}://localhost/#{path}")) ==
+                 Web.Dispatcher.Scheme
+      end
 
-    for url <- ["foo://example.com", "about:blank", "data:,x", "file:///etc/hosts", "ws://a/"] do
+      assert Resolver.resolve(URL.new("remote:#{path}")) == Web.Dispatcher.Scheme
+    end
+
+    for url <- ["about:blank", "data:,x", "file:///etc/hosts"] do
       assert Resolver.resolve(URL.new(url)) == Web.Dispatcher.Scheme
     end
   end

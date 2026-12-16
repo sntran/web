@@ -1,6 +1,6 @@
 defmodule Web.TLA.SocketFlowPropertyTest do
   # Checks the properties of `tla/SocketFlow.tla` on the real process of a
-  # request of `Web.Dispatcher.HTTP`, and of `Web.Dispatcher.TCP`.
+  # request of `Web.Dispatcher.HTTP`.
   #
   # A server sends a random body in random chunks, with random pauses. A
   # reader reads the body with random pauses. After each read, the test
@@ -12,7 +12,6 @@ defmodule Web.TLA.SocketFlowPropertyTest do
 
   alias Web.Dispatcher.HTTP.Conn
   alias Web.Dispatcher.HTTP.Exchange
-  alias Web.Dispatcher.TCP.Connection
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultReader
 
@@ -60,67 +59,6 @@ defmodule Web.TLA.SocketFlowPropertyTest do
         {:bytes, bytes} ->
           assert bytes == body
       end
-    end
-  end
-
-  property "a tcp: request reads one message at a time, and the reader gets the full body" do
-    check all(
-            body <- body(),
-            sizes <- list_of(integer(500..48_000), min_length: 1, max_length: 30),
-            pauses <- list_of(integer(0..3), min_length: 1, max_length: 30),
-            reads <- list_of(integer(0..4), min_length: 1, max_length: 30),
-            wait? <- boolean(),
-            max_runs: 40
-          ) do
-      {port, server} = start_tcp_server(body, sizes, pauses)
-
-      # The trace starts before the server sends: the test sees each
-      # message of the socket.
-      promise = Web.fetch("tcp://localhost:#{port}")
-      :erlang.trace(promise.pid, true, [:receive])
-      send(server, :go)
-      response = Web.await(promise)
-
-      case response.body.lazy.source do
-        {:held, process} ->
-          if wait?, do: wait_at_rest(process, port)
-          reader = ReadableStream.get_reader(response.body)
-          assert read_all(reader, {process, Connection}, reads, []) == body
-          assert_no_read_after_end(process, Connection)
-
-        {:bytes, bytes} ->
-          assert bytes == body
-          flush_trace(promise.pid)
-      end
-    end
-  end
-
-  # The reader waits until the server sent the full body, and until the
-  # process does not ask for more: at the limit, or at the end. Then the
-  # buffer has its largest size.
-  defp wait_at_rest(process, port) do
-    assert_receive {:tcp_server_done, ^port}, 5_000
-
-    at_rest = fn ->
-      case Process.info(process, :dictionary) do
-        {:dictionary, dictionary} ->
-          state = :proplists.get_value({Connection, :state}, dictionary)
-          state.phase != :open or not state.armed?
-
-        nil ->
-          true
-      end
-    end
-
-    eventually(at_rest)
-    assert_flow({process, Connection})
-  end
-
-  defp eventually(fun, attempts \\ 400) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && eventually(fun, attempts - 1)
     end
   end
 
@@ -198,7 +136,6 @@ defmodule Web.TLA.SocketFlowPropertyTest do
 
   defp socket(Exchange, %{conn: nil}), do: nil
   defp socket(Exchange, %{conn: conn}), do: Conn.get_socket(conn)
-  defp socket(Connection, %{socket: socket}), do: socket
 
   defp active(nil), do: false
 
@@ -210,7 +147,6 @@ defmodule Web.TLA.SocketFlowPropertyTest do
   end
 
   defp slack(Exchange, largest), do: max(largest, 200_000)
-  defp slack(Connection, largest), do: largest
 
   # The size of the largest message of the socket that the process got. The
   # trace events come after the messages: the test waits for each event of
@@ -286,50 +222,6 @@ defmodule Web.TLA.SocketFlowPropertyTest do
     case :gen_tcp.recv(socket, 0, 5_000) do
       {:ok, _data} -> drain(socket)
       {:error, _reason} -> :ok
-    end
-  end
-
-  # A server of bytes with no protocol: at the message `:go`, it sends the
-  # body in chunks, and closes the connection. The client sends nothing.
-  defp start_tcp_server(body, sizes, pauses) do
-    test = self()
-
-    server =
-      spawn_link(fn ->
-        {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
-        {:ok, port} = :inet.port(listener)
-        send(test, {:port, port})
-        {:ok, socket} = :gen_tcp.accept(listener)
-
-        receive do
-          :go -> send_chunks(socket, body, sizes, pauses)
-        end
-
-        send(test, {:tcp_server_done, port})
-        :gen_tcp.close(socket)
-      end)
-
-    receive do
-      {:port, port} -> {port, server}
-    end
-  end
-
-  # The trace messages of a process that stopped go away.
-  defp flush_trace(process) do
-    ref = :erlang.trace_delivered(process)
-
-    receive do
-      {:trace_delivered, ^process, ^ref} -> :ok
-    end
-
-    flush_trace_messages(process)
-  end
-
-  defp flush_trace_messages(process) do
-    receive do
-      {:trace, ^process, _event, _message} -> flush_trace_messages(process)
-    after
-      0 -> :ok
     end
   end
 

@@ -478,37 +478,6 @@ one connection for each request, up to 25: one becomes the shared
 connection, and the others close. Chrome holds the requests while the
 first connection opens.
 
-## A `tcp:` fetch
-
-```shell
-mix run bench/tcp_fetch.exs
-```
-
-The script starts a server on the machine, and fetches `tcp:` URLs. The
-old and the new code ran in turns, two times each.
-
-| Test | Before | After |
-| --- | --- | --- |
-| Processes for each body that no process reads, with a signal | 15 | 1 |
-| Small response (5 bytes, then the server closes) | 1416–1503 µs | 567–654 µs |
-| Small response to `127.0.0.1` | — | 317 µs, before the change of the address: 451 µs |
-| Stream read of 64 MiB | 119–122 MiB/s | 1685 MiB/s; with the default buffer of `:gen_tcp`, 468–600 MiB/s |
-
-Before, `Web.Dispatcher.TCP` used `Web.connect/2`. A bridge process read the
-socket stream, and gave each chunk to a second stream when it pulled. A
-process watched the abort signal, and examined it each 25 ms. Now the
-process of the request is the promise, as for HTTP: it opens the socket,
-writes the request body, and holds the response body. It reads one message
-of the socket at a time, and it gets the abort as a message. The holder of
-the body is the same code as for HTTP: see `Web.Dispatcher.RequestProcess`.
-
-A small response to `127.0.0.1` takes less time than to `localhost`: a
-connection gives an IP address to Erlang as a tuple, with no lookup. A
-lookup of `localhost` takes approximately 90 µs on this machine. The
-default buffer of `:gen_tcp` gives messages of approximately 9 KiB, and
-each message costs messages between processes: the process of the request
-uses a buffer of 64 KiB.
-
 ## A `Web.connect/2` socket
 
 `mix run bench/socket.exs` compares a read and a write of 64 MiB on a socket with raw

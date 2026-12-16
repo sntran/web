@@ -573,6 +573,9 @@ defmodule Web do
     - `Transfer-Encoding`, `Keep-Alive`, `Upgrade`, and `Expect` - refused.
     - `Connection` - only `close` or `keep-alive`. With `close`, the
       connection closes at the end of the response.
+    - `Host` - it stays for the origin of the URL. A redirect to a
+      different origin removes it, with `Authorization`, `Cookie`, and
+      `Proxy-Authorization`.
 
   ## Result
 
@@ -595,7 +598,8 @@ defmodule Web do
       give the credentials of the proxy.
     - `Web.TypeError` with the cause `{:invalid_request_header, name}` or
       `:content_length_mismatch` for a header field that `fetch` refuses
-      (see "The header fields").
+      (see "The header fields"), and `:redirect_credentials` for a redirect
+      to a URL with a user name or a password.
 
   ## Settings
 
@@ -704,6 +708,9 @@ defmodule Web do
     do: ": the redirect URL must be HTTP or HTTPS"
 
   defp fetch_error_detail(:redirect_invalid_location), do: ": the redirect URL is not valid"
+
+  defp fetch_error_detail(:redirect_credentials),
+    do: ": the redirect URL includes credentials"
 
   defp fetch_error_detail({:invalid_request_header, name}),
     do: ": fetch does not send the request header #{inspect(name)} with this value"

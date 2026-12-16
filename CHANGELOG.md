@@ -2426,6 +2426,21 @@ All notable changes to this project are documented in this file.
   a bad port of the Fetch Standard or a service of the internal network,
   and send the request body to it (server-side request forgery). Now
   such a URL gives a network error, and makes no connection.
+- A redirect to a URL with a user name or a password gives a network
+  error (`Web.TypeError` with the cause `:redirect_credentials`). Before,
+  the process of the request raised an exception: a server could write a
+  crash report to the log for each fetch, and the fetch rejected with the
+  text "The promise is not available" and no cause, thus the application
+  could not tell a network error from a fault of its own code. A remote
+  of rclone with a port that is not a number had the same crash. The
+  library has no remote of rclone now.
+- A redirect to a different origin removes a `Host` header field of the
+  caller, as undici does, with `Authorization`, `Cookie`, and
+  `Proxy-Authorization`. Before, the request to the new origin had the
+  `Host` of the first origin: the server of the redirect got the name of
+  an internal virtual host, and a shared host at the new address could
+  send the request to the virtual host of the first origin. A request to
+  the same origin keeps the `Host` of the caller.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

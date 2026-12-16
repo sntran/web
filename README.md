@@ -498,7 +498,9 @@ of Node.js, to these fields of the caller. A request with
 only `Content-Length: 0`. A body from a stream with a `Content-Length` goes
 with no chunked coding: when the stream gives more or fewer bytes, the
 request fails, and its connection closes. With `Connection: close`, the
-connection closes at the end of the response.
+connection closes at the end of the response. A `Host` of the caller stays
+for the origin of the URL, and a redirect to a different origin removes
+it. A redirect to a URL with a user name or a password is a network error.
 
 `fetch` has no time limit for a full request, as in the Fetch Standard. Use
 `AbortSignal.timeout/1` for that limit. Three settings limit the wait for

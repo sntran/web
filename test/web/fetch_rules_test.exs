@@ -255,6 +255,18 @@ defmodule Web.FetchRulesTest do
       refute Map.has_key?(headers, "proxy-authorization")
       assert headers["x-other"] == "kept"
     end
+
+    # A `Host` of the caller is for the first origin, as in undici.
+    test "keeps a Host of the caller for the same origin only", %{port: port} do
+      headers = [{"host", "service.internal"}]
+
+      response = await(fetch(redirect(port, 302, "/echo"), headers: headers))
+      assert echo(response).headers["host"] == "service.internal"
+
+      location = url(port, "/echo", "127.0.0.1")
+      response = await(fetch(redirect(port, 302, location), headers: headers))
+      assert echo(response).headers["host"] == "127.0.0.1:#{port}"
+    end
   end
 
   describe "the location of a redirect" do
@@ -284,6 +296,18 @@ defmodule Web.FetchRulesTest do
     test "must have the scheme http or https", %{port: port} do
       promise = fetch(redirect(port, 302, "ftp://example.com/file"))
       assert %TypeError{cause: :redirect_unsupported_scheme} = catch_exit(await(promise))
+    end
+
+    test "must have no credentials", %{port: port} do
+      for userinfo <- ["user:secret@", "user@", ":secret@"] do
+        location = "http://#{userinfo}localhost:#{port}/echo"
+        promise = fetch(redirect(port, 302, location))
+
+        assert %TypeError{message: "fetch failed: the redirect URL includes credentials"} =
+                 error = catch_exit(await(promise))
+
+        assert error.cause == :redirect_credentials
+      end
     end
 
     test "must be a valid URL", %{port: port} do

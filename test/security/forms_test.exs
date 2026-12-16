@@ -10,6 +10,8 @@ defmodule Web.Security.FormsTest do
   use ExUnit.Case, async: false
   use Web
 
+  @mib 1_048_576
+
   # ---------------------------------------------------------------------------
   # Measures
   # ---------------------------------------------------------------------------
@@ -220,6 +222,52 @@ defmodule Web.Security.FormsTest do
 
       assert added < 100,
              "An iteration of #{length(entries)} file parts keeps #{added} new processes"
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # FB-8: the part headers and the boundary have no limit
+  # ---------------------------------------------------------------------------
+
+  describe "FB-8: the limits of multipart/form-data" do
+    test "the parser refuses a part header section of 16 MiB" do
+      body =
+        multipart([
+          "--B\r\ncontent-disposition: form-data; name=\"a\"\r\nx-pad: ",
+          :binary.copy("a", 16 * @mib),
+          "\r\n\r\nv\r\n"
+        ])
+
+      outcome =
+        case Web.Promise.wait(Response.form_data(form(body))) do
+          {:fulfilled, form} -> {:fulfilled, FormData.get(form, "a")}
+          rejected -> rejected
+        end
+
+      assert match?({:rejected, %Web.TypeError{}}, outcome),
+             "The parser keeps a part header section of 16 MiB: #{inspect(outcome)}"
+    end
+
+    test "the parser refuses a boundary longer than 70 bytes, as RFC 2046 specifies" do
+      boundary = String.duplicate("b", 10_000)
+
+      body =
+        IO.iodata_to_binary([
+          "--",
+          boundary,
+          "\r\ncontent-disposition: form-data; name=\"a\"\r\n\r\nv\r\n--",
+          boundary,
+          "--\r\n"
+        ])
+
+      outcome =
+        case Web.Promise.wait(Response.form_data(form(body, boundary))) do
+          {:fulfilled, form} -> {:fulfilled, FormData.get(form, "a")}
+          rejected -> rejected
+        end
+
+      assert match?({:rejected, %Web.TypeError{}}, outcome),
+             "The parser takes a boundary of #{byte_size(boundary)} bytes: #{inspect(outcome)}"
     end
   end
 end

@@ -68,6 +68,20 @@ defmodule Web.FormData do
         * a file that a reader read, or that the enumeration discarded,
           has no more bytes. A read of it rejects with `Web.TypeError`.
 
+  The parse of a body that is not valid fails with `Web.TypeError`. These
+  limits also make the parse fail:
+
+    * the boundary has 1 to 70 bytes, as RFC 2046 and RFC 7578 specify;
+    * the header section of a part has 256 KiB (262144 bytes) at most,
+      without the empty line at its end: the limit of the header section
+      of an HTTP/1.1 response. The setting `form_data_max_header_size`
+      changes it:
+
+          config :web, form_data_max_header_size: 65_536
+
+      The value is a positive number of bytes, or `:infinity`. A
+      different value raises `ArgumentError`.
+
   The process of a live form, and the streams of its files, stop when the
   process that called `form_data/1` stops. A body of the type
   `application/x-www-form-urlencoded` gives a form with no process.
@@ -341,6 +355,10 @@ defmodule Web.FormData do
   # Parses a `multipart/form-data` body into a form that a coordinator
   # process backs: the step of `formData()` of the Fetch Standard for a
   # multipart body. See `Web.Request.form_data/1`.
+  #
+  # Raises `Web.TypeError` for a boundary that is empty or longer than 70
+  # bytes: RFC 2046, section 5.1.1, gives a boundary of 1 to 70
+  # characters, and each character is ASCII.
   @spec parse(Web.ReadableStream.t() | binary() | iodata(), String.t(), keyword()) :: t()
   def parse(stream_or_binary, boundary, opts \\ []) do
     normalized_boundary = normalize_boundary(boundary)
@@ -417,10 +435,24 @@ defmodule Web.FormData do
     %{form | entries: entries, coordinator: nil}
   end
 
+  # The parser keeps the bytes of one delimiter from each chunk, and scans
+  # them again with the next chunk. The limit of RFC 2046 thus also limits
+  # this work.
+  @max_boundary_size 70
+
   defp normalize_boundary(boundary) do
-    boundary
-    |> to_string()
-    |> String.trim()
+    normalized =
+      boundary
+      |> to_string()
+      |> String.trim()
+
+    if byte_size(normalized) in 1..@max_boundary_size do
+      normalized
+    else
+      raise Web.TypeError,
+            "The boundary of a multipart/form-data body must have 1 to " <>
+              "#{@max_boundary_size} bytes, not #{byte_size(normalized)}."
+    end
   end
 
   defp default_boundary do
@@ -453,7 +485,27 @@ defmodule Web.FormData do
     # entries then does work that grows as the square of their number.
     @hibernate_after 1_000
 
+    # The limit of the header section of one part: the limit of the header
+    # section of an HTTP/1.1 response of the library.
+    @default_max_header_size 262_144
+
+    # The setting `form_data_max_header_size`: a positive integer, or
+    # `:infinity`. Raises `ArgumentError` for a different value.
+    defp max_header_size! do
+      case Application.get_env(:web, :form_data_max_header_size, @default_max_header_size) do
+        size when (is_integer(size) and size > 0) or size == :infinity ->
+          size
+
+        size ->
+          raise ArgumentError,
+                "The setting :form_data_max_header_size of :web must be a positive " <>
+                  "integer or :infinity, got: #{inspect(size)}"
+      end
+    end
+
+    # The parser reads the setting when it starts, in the calling process.
     def start_link(source, boundary, opts \\ []) do
+      opts = Keyword.put_new_lazy(opts, :max_header_size, &max_header_size!/0)
       caller = self()
       owner = Keyword.get(opts, :owner, self())
       reply_ref = make_ref()
@@ -606,6 +658,7 @@ defmodule Web.FormData do
             opening_boundary: "--" <> boundary,
             delimiter_prefix: "\r\n--" <> boundary,
             retain_bytes: byte_size("\r\n--" <> boundary) + 1,
+            max_header_size: Keyword.fetch!(opts, :max_header_size),
             buffer: "",
             phase: :opening,
             ready?: false,
@@ -911,6 +964,9 @@ defmodule Web.FormData do
       size = byte_size(data.buffer)
 
       case :binary.match(data.buffer, @header_separator, scope: {from, size - from}) do
+        {header_end, _length} when header_end > data.max_header_size ->
+          header_size_error(data)
+
         {header_end, header_len} ->
           headers_binary = binary_part(data.buffer, 0, header_end)
           rest_offset = header_end + header_len
@@ -921,6 +977,12 @@ defmodule Web.FormData do
             {:error, reason} -> {:error, reason, data}
           end
 
+        # The end of the section can start in the last 3 bytes. When it
+        # starts after the limit, the section is too large: the parser
+        # does not wait for it.
+        :nomatch when size - 3 > data.max_header_size ->
+          header_size_error(data)
+
         :nomatch ->
           continue_after_read(
             data,
@@ -928,6 +990,14 @@ defmodule Web.FormData do
             "Malformed multipart body: part headers are incomplete"
           )
       end
+    end
+
+    defp header_size_error(data) do
+      malformed(
+        "Malformed multipart body: the header section of a part is larger than " <>
+          "#{data.max_header_size} bytes",
+        data
+      )
     end
 
     defp consume_field_body(%{current_field: current_field} = data) do

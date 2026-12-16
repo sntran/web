@@ -1642,6 +1642,32 @@ defmodule Web.FormDataTest do
     end
   end
 
+  # ---------------------------------------------------------------------------
+  # The boundary, the part headers, the field values, and the chunks
+  # ---------------------------------------------------------------------------
+
+  describe "the limits and the decode of a multipart body" do
+    # RFC 2046, section 5.1.1, and RFC 7578: a boundary has 1 to 70
+    # characters.
+    test "parse takes a boundary of 1 to 70 bytes, and raises TypeError for a different size" do
+      for boundary <- ["b", String.duplicate("b", 70)] do
+        payload = multipart_payload(boundary, [%{name: "a", value: "v"}])
+        assert Web.FormData.get(Web.FormData.parse(payload, boundary), "a") == "v"
+      end
+
+      for boundary <- ["", "  ", String.duplicate("b", 71), String.duplicate("b", 10_000)] do
+        stream = ReadableStream.from(["--b--\r\n"])
+
+        assert_raise Web.TypeError, ~r/must have 1 to 70 bytes/, fn ->
+          Web.FormData.parse(stream, boundary)
+        end
+
+        # The parse does not take the lock of the source.
+        refute ReadableStream.locked?(stream)
+      end
+    end
+  end
+
   test "multipart parser implementation is no longer public" do
     assert Code.ensure_loaded?(Web.Multipart.Parser) == false
   end
@@ -2565,6 +2591,119 @@ defmodule Web.FormDataEdgeTest do
 
   alias Web.FormData.Parser
   alias Web.ReadableStream
+
+  # ---------------------------------------------------------------------------
+  # The setting form_data_max_header_size
+  # ---------------------------------------------------------------------------
+
+  describe "the limit of the header section of a part" do
+    setup do
+      previous = Application.fetch_env(:web, :form_data_max_header_size)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:web, :form_data_max_header_size, value)
+          :error -> Application.delete_env(:web, :form_data_max_header_size)
+        end
+      end)
+    end
+
+    test "a header section of 256 KiB parses, and a larger section raises TypeError" do
+      Application.delete_env(:web, :form_data_max_header_size)
+
+      for chunks <- [&[&1], &chunk_binary(&1, [1_000])] do
+        payload = header_payload(262_144)
+        form = Web.FormData.parse(ReadableStream.from(chunks.(payload)), "limit")
+        assert Web.FormData.get(form, "a") == "v"
+
+        payload = header_payload(262_145)
+
+        assert_raise Web.TypeError,
+                     ~r/header section of a part is larger than 262144 bytes/,
+                     fn ->
+                       Web.FormData.parse(ReadableStream.from(chunks.(payload)), "limit")
+                     end
+      end
+    end
+
+    test "the setting sets the limit, and each split of the body gives the same result" do
+      Application.put_env(:web, :form_data_max_header_size, 64)
+
+      for {size, outcome} <- [{40, :ok}, {64, :ok}, {65, :error}, {200, :error}] do
+        payload = header_payload(size)
+        splits = for at <- 0..byte_size(payload), do: split_at(payload, at)
+
+        for chunks <- [byte_chunks(payload) | splits] do
+          assert header_outcome(chunks) == outcome, "#{size} bytes in #{inspect(chunks)}"
+        end
+      end
+    end
+
+    test "the parser does not wait for the end of a header section that is too large" do
+      Application.put_env(:web, :form_data_max_header_size, 64)
+      payload = header_payload(200)
+      first = binary_part(payload, 0, 100)
+
+      # The source gives 100 bytes, and then no more: the parser cannot find
+      # the end of the section.
+      source =
+        ReadableStream.new(%{
+          start: fn controller ->
+            Web.ReadableStreamDefaultController.enqueue(controller, first)
+          end,
+          pull: fn _controller -> :ok end
+        })
+
+      assert_raise Web.TypeError, ~r/larger than 64 bytes/, fn ->
+        Web.FormData.parse(source, "limit")
+      end
+    end
+
+    test "the setting takes :infinity, and a value that is not a positive integer raises ArgumentError" do
+      Application.put_env(:web, :form_data_max_header_size, :infinity)
+      form = Web.FormData.parse(header_payload(300_000), "limit")
+      assert Web.FormData.get(form, "a") == "v"
+
+      for value <- [0, -1, 1.5, "64", nil] do
+        Application.put_env(:web, :form_data_max_header_size, value)
+        source = ReadableStream.from([header_payload(40)])
+
+        assert_raise ArgumentError, ~r/setting :form_data_max_header_size/, fn ->
+          Web.FormData.parse(source, "limit")
+        end
+      end
+    end
+  end
+
+  # A body with one field: its header section has `size` bytes, without the
+  # empty line at its end. The smallest section has 40 bytes.
+  defp header_payload(size) do
+    case size - 40 do
+      0 ->
+        header_section_payload(~s(Content-Disposition: form-data; name="a"))
+
+      pad ->
+        header_section_payload(
+          ~s(Content-Disposition: form-data; name="a"\r\nX-Pad: ) <> :binary.copy("p", pad - 9)
+        )
+    end
+  end
+
+  defp header_section_payload(headers),
+    do: "--limit\r\n" <> headers <> "\r\n\r\nv\r\n--limit--\r\n"
+
+  defp header_outcome(chunks) do
+    form = Web.FormData.parse(ReadableStream.from(chunks), "limit")
+    if Web.FormData.get(form, "a") == "v", do: :ok, else: :wrong_value
+  rescue
+    error in Web.TypeError ->
+      if error.message =~ "larger than 64 bytes", do: :error, else: {:error, error.message}
+  end
+
+  defp split_at(payload, at) do
+    <<left::binary-size(^at), right::binary>> = payload
+    Enum.reject([left, right], &(&1 == ""))
+  end
 
   test "caller death tears down the live coordinator tree" do
     parent = self()

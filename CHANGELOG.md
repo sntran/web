@@ -2407,6 +2407,16 @@ All notable changes to this project are documented in this file.
   processes. `tla/FormDataParser.tla` has the properties
   `StreamOnlyForCaller` and `IterationStopsItsStream`, and the `Bug`
   values `"eager_stream"` and `"iteration_keeps_stream"`.
+- The multipart parser has limits. A boundary of more than 70 bytes
+  rejects `form_data/1` with `Web.TypeError`, as RFC 2046 and RFC 7578
+  specify. Before, the parser took a boundary of any size, and kept the
+  bytes of one delimiter from each chunk to scan them again. The header
+  section of a part has 256 KiB at most: the limit of the header section
+  of an HTTP/1.1 response. Before, a header section with no end kept all
+  the body in memory. Now a larger section rejects `form_data/1` with
+  `Web.TypeError`, and the parser does not wait for its end. The setting
+  `config :web, form_data_max_header_size: bytes` changes the limit, and
+  `:infinity` removes it.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

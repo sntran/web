@@ -1468,6 +1468,14 @@ when a caller gets the file before the end of its part: a file part that no
 caller gets keeps its bytes in memory, and an enumeration stops the stream
 of a file when it goes past it.
 
+A body that is not valid rejects `form_data/1` with `Web.TypeError`. These
+limits also reject it: a boundary of more than 70 bytes (RFC 2046), and a
+header section of a part that is too large.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `config :web, form_data_max_header_size: bytes` | 262144 (256 KiB) | The largest header section of one part of a `multipart/form-data` body, without the empty line at its end: the limit of the header section of an HTTP/1.1 response. A larger section rejects `form_data/1` with `Web.TypeError`, and the parser does not keep its bytes. `:infinity` gives no limit. |
+
 `Uint8Array` has the base64 and the hex of ECMAScript 2026, and an
 `ArrayBuffer` can be resizable, as in ECMAScript 2024. A view of a resizable
 buffer with no length tracks the length of the buffer. All the copies of a

@@ -1218,7 +1218,8 @@ defmodule Web.URL do
       iex> response = Web.await(Web.fetch(request))
       iex> Web.await(Web.Response.text(response))
       "hello"
-      iex> match?({:rejected, %Web.TypeError{}}, Web.Promise.wait(Web.fetch(url)))
+      iex> rejection = Web.await(Web.Promise.catch(Web.fetch(url), & &1))
+      iex> match?(%Web.TypeError{}, rejection)
       true
   """
   @spec revoke_object_url(String.t()) :: :ok

@@ -125,7 +125,8 @@ defmodule Web.WebSocketStream do
       iex> stream = Web.WebSocketStream.new("http://localhost:1/chat")
       iex> stream.url
       "ws://localhost:1/chat"
-      iex> match?({:rejected, %Web.WebSocketError{}}, Web.Promise.wait(stream.opened))
+      iex> rejection = Web.await(Web.Promise.catch(stream.opened, & &1))
+      iex> match?(%Web.WebSocketError{}, rejection)
       true
   """
   @spec new(String.t() | Web.URL.t(), keyword() | map()) :: t()

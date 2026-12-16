@@ -254,11 +254,12 @@ defmodule Web.Dispatcher.HTTP.Pool do
   # it was idle are not the response of the next request. They can be in a
   # message of the socket that the pool did not handle yet, or in the buffer
   # of the system after the switch to the passive mode. Then the connection
-  # cannot be used.
+  # cannot be used. A close of the server closes the socket of the active
+  # mode, thus `Conn.set_mode/2` fails before this check; a read of a
+  # socket that closed also gives an error that is not `:timeout`.
   defp stale?(socket) do
     receive do
       {tag, ^socket, _data} when tag in [:tcp, :ssl, :tcp_error, :ssl_error] -> true
-      {tag, ^socket} when tag in [:tcp_closed, :ssl_closed] -> true
     after
       0 -> Transport.recv(socket, 0, 0) != {:error, :timeout}
     end

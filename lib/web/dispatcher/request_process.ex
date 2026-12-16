@@ -44,9 +44,9 @@ defmodule Web.Dispatcher.RequestProcess do
   # the fetch() call" specify, and the connection closes. The task then does
   # nothing. With no event loop, the promise settles at once.
   #
-  # The context can have `:report`, a function that the process calls at
-  # the end of the body, before a reader gets the end: the HTTP dispatcher
-  # gives the entry of Resource Timing there.
+  # The context has `:report`, a function that the process calls at the end
+  # of the body, before a reader gets the end: the HTTP dispatcher gives the
+  # entry of Resource Timing there.
   #
   # The network side is a module with the callbacks below. Its functions
   # run in the process of the request, and keep their state in its process
@@ -481,7 +481,6 @@ defmodule Web.Dispatcher.RequestProcess do
 
   # The end of the body, before a reader gets it.
   defp report(%{report: report}), do: report.()
-  defp report(_context), do: :ok
 
   defp hold_or_stop(:stop), do: :ok
   defp hold_or_stop(body), do: hold(body)

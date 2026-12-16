@@ -125,9 +125,9 @@ defmodule Web.Uint8Array do
   view of a resizable buffer tracks the length of the buffer: see "Views of
   a resizable buffer" above.
 
-  Raises `Web.TypeError` for a detached buffer, and `ArgumentError` for an
-  offset or a length that goes out of the buffer. ECMAScript throws a
-  `RangeError` there.
+  Raises `Web.TypeError` for a detached buffer, and `Web.RangeError` for an
+  offset or a length that is not a non-negative integer or that goes out of
+  the buffer.
 
   ## Examples
 
@@ -246,7 +246,7 @@ defmodule Web.Uint8Array do
     if is_integer(offset) and offset >= 0 and offset <= max_length do
       :ok
     else
-      raise ArgumentError, "invalid byte offset"
+      raise Web.RangeError, "The byte offset #{inspect(offset)} is out of the buffer"
     end
   end
 
@@ -256,8 +256,8 @@ defmodule Web.Uint8Array do
        when is_integer(length) and length >= 0 and offset + length <= max_length,
        do: length
 
-  defp resolve_length(_offset, _length, _max_length) do
-    raise ArgumentError, "invalid byte length"
+  defp resolve_length(_offset, length, _max_length) do
+    raise Web.RangeError, "The length #{inspect(length)} is out of the buffer"
   end
 
   defp build_view(buffer, offset, byte_length) do

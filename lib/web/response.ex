@@ -241,10 +241,6 @@ defmodule Web.Response do
   header. The options of `init` are the options of `new/2`. Raises
   `Web.TypeError` if `data` cannot be changed to JSON.
 
-  A map with the key `:body` is a request or a response for `json/1`: the
-  function then reads that body. For such data, give the argument `init`,
-  for example `json(data, [])`.
-
   ## Examples
 
       iex> response = Web.Response.json(%{"ok" => true}, status: 201)

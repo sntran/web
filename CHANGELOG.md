@@ -2681,6 +2681,11 @@ All notable changes to this project are documented in this file.
 - `Web.structured_clone/2` and `Web.MessagePort.post_message/3`: a message
   port after a buffer in the transfer list became the wrong port, or no
   port, in the clone.
+- `Web.Response.json/1` with a map that has the key `:body` read the map as
+  a response, and rejected with `Web.SyntaxError`. It now makes a JSON
+  response, as `Response.json(data)`.
+- `Web.Uint8Array.new/3` raises `Web.RangeError`, not `ArgumentError`, for
+  an offset or a length out of the buffer, as ECMAScript specifies.
 
 ## [0.4.0] - 2026-04-17
 

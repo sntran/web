@@ -281,6 +281,16 @@ defmodule Web.ResponseTest do
         assert await(Response.json(Response.json(data))) == data
       end
     end
+
+    test "makes a JSON response also from a map with the key :body" do
+      # The body mixin also defines json/1. It must not read the map as a
+      # request or a response.
+      for data <- [%{body: "hello"}, %{body: nil, status: 1}] do
+        response = Response.json(data)
+        assert %Response{status: 200} = response
+        assert await(Response.json(response)) == Map.new(data, fn {k, v} -> {to_string(k), v} end)
+      end
+    end
   end
 
   describe "redirect/2" do

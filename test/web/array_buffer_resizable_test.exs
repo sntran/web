@@ -413,8 +413,14 @@ defmodule Web.ArrayBufferResizableTest do
     test "checks the offset and the length against the length of the buffer" do
       buffer = resizable("abcd", 8)
 
-      assert_raise ArgumentError, "invalid byte offset", fn -> Uint8Array.new(buffer, 5) end
-      assert_raise ArgumentError, "invalid byte length", fn -> Uint8Array.new(buffer, 2, 3) end
+      assert_raise Web.RangeError, "The byte offset 5 is out of the buffer", fn ->
+        Uint8Array.new(buffer, 5)
+      end
+
+      assert_raise Web.RangeError, "The length 3 is out of the buffer", fn ->
+        Uint8Array.new(buffer, 2, 3)
+      end
+
       assert Uint8Array.byte_length(Uint8Array.new(buffer, 4)) == 0
     end
 

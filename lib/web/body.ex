@@ -63,8 +63,11 @@ defmodule Web.Body do
       An object becomes a map with string keys, and `null` becomes `nil`.
       Text that is not JSON rejects with `Web.SyntaxError`.
       """
+      # Only the struct of the module: `Web.Response.json/2` is also the
+      # static method `Response.json(data)`, and its data can be a map with
+      # the key `:body`.
       @impl Web.Body
-      def json(%{body: _} = struct) do
+      def json(%__MODULE__{} = struct) do
         Web.Body.json(struct)
       end
 

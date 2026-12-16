@@ -16,7 +16,7 @@ defmodule Web.Uint8ArrayTest do
   test "new/3 raises on invalid offset" do
     buffer = ArrayBuffer.new("hello")
 
-    assert_raise ArgumentError, "invalid byte offset", fn ->
+    assert_raise Web.RangeError, "The byte offset 6 is out of the buffer", fn ->
       Uint8Array.new(buffer, 6)
     end
   end
@@ -30,7 +30,7 @@ defmodule Web.Uint8ArrayTest do
   test "new/3 raises on invalid length" do
     buffer = ArrayBuffer.new("hello")
 
-    assert_raise ArgumentError, "invalid byte length", fn ->
+    assert_raise Web.RangeError, "The length 2 is out of the buffer", fn ->
       Uint8Array.new(buffer, 4, 2)
     end
   end

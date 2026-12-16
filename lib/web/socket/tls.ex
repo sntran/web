@@ -81,12 +81,26 @@ defmodule Web.Socket.TLS do
     Record.extract(:TBSCertificate, from_lib: "public_key/include/OTP-PUB-KEY.hrl")
   )
 
+  Record.defrecordp(
+    :otp_certificate,
+    :OTPCertificate,
+    Record.extract(:OTPCertificate, from_lib: "public_key/include/OTP-PUB-KEY.hrl")
+  )
+
+  Record.defrecordp(
+    :otp_tbs_certificate,
+    :OTPTBSCertificate,
+    Record.extract(:OTPTBSCertificate, from_lib: "public_key/include/OTP-PUB-KEY.hrl")
+  )
+
   @socket_options [packet: :raw, mode: :binary, active: false]
 
   # The versions of TLS, from the highest, and the key exchanges of TLS
   # 1.2 that are ephemeral.
   @versions [:"tlsv1.3", :"tlsv1.2", :"tlsv1.1", :tlsv1]
   @ephemeral [:ecdhe_ecdsa, :ecdhe_rsa, :dhe_rsa, :dhe_dss, :ecdhe_psk, :dhe_psk]
+  # The extension basicConstraints (RFC 5280, section 4.2.1.9).
+  @basic_constraints {2, 5, 29, 19}
   @block_start "-----BEGIN CERTIFICATE-----"
   @block_end "-----END CERTIFICATE-----"
 
@@ -246,10 +260,10 @@ defmodule Web.Socket.TLS do
     end
   end
 
-  # The trusted CA certificates: the option `:cacerts` (DER, or the
-  # entries of `:public_key.cacerts_get/0`), or the file of `:cacertfile`.
-  # The function of the option keeps only the DER of each certificate:
-  # `:ssl` copies the function to the process of the connection.
+  # The trusted certificates: the option `:cacerts` (DER, or the entries
+  # of `:public_key.cacerts_get/0`), or the file of `:cacertfile`. The
+  # function of the option keeps only the DER of each certificate: `:ssl`
+  # copies the function to the process of the connection.
   defp trust(options) do
     case Keyword.fetch(options, :cacerts) do
       {:ok, cacerts} ->
@@ -267,22 +281,53 @@ defmodule Web.Socket.TLS do
   defp partial_chain(trust), do: &partial_chain(trust, &1)
 
   @doc false
-  # The function of the option `:partial_chain`. A chain that does not
-  # end at a trusted CA can start at a certificate that has the public key
-  # of a trusted CA: for example, a root CA that another root CA signed.
-  # The expired certificates at the start of the chain do not count.
+  # The function of the option `:partial_chain`. It finds the trust anchor
+  # of a chain that does not end at a trusted root: for example, a chain
+  # with an intermediate CA of the trust store, or with a root CA that
+  # another root CA signed.
+  #
+  # `:ssl` gives the chain from the root end to the certificate of the
+  # peer: the peer is the last certificate. The rules:
+  #
+  #   * the certificate of the peer is never the trust anchor. `:ssl` does
+  #     not examine the host name in the certificate of the anchor, thus
+  #     a server that has the key of a trusted certificate could use it
+  #     for each host name;
+  #   * a certificate of the trust store is an anchor only when it is a
+  #     CA certificate (basicConstraints with cA true) or a self-signed
+  #     certificate, and it is valid now. An end-entity certificate in
+  #     the trust store is not an anchor. A self-signed root of X.509
+  #     version 1 has no extensions;
+  #   * the expired certificates at the root end of the chain do not
+  #     count.
+  #
+  # The first certificate that stays can be a certificate of the trust
+  # store: the comparison of the bytes finds it. Else the first
+  # certificate that has the public key of an anchor of the trust store is
+  # the anchor: for example, a root CA that another root CA signed.
   #
   # `:ssl` calls the function for each handshake. The usual chain starts
   # at a trusted certificate: the comparison of the bytes finds it. Only
   # a chain that does not start there decodes the trusted certificates.
+  # A trusted certificate that does not decode as `:plain` is not an
+  # anchor: for example, `:public_key.cacerts_get/0` keeps the
+  # certificates of the system that decode only as `:otp`.
   @spec partial_chain({:cacerts, [binary()]} | {:file, Path.t()}, [binary()]) ::
           {:trusted_ca, binary()} | :unknown_ca
   def partial_chain(trust, chain) do
     now = :calendar.universal_time()
 
-    case Enum.drop_while(chain, &(not valid_at?(decode(&1), now))) do
-      [first | _rest] = chain ->
-        if trusted?(trust, first), do: {:trusted_ca, first}, else: trusted_key(trust, chain)
+    candidates =
+      chain
+      |> Enum.drop(-1)
+      |> Enum.map(&{&1, decode(&1)})
+      |> Enum.drop_while(fn {_der, cert} -> not valid_at?(cert, now) end)
+
+    case candidates do
+      [{der, _cert} | _rest] ->
+        if trusted?(trust, der) and authority?(der),
+          do: {:trusted_ca, der},
+          else: trusted_key(trust, candidates, now)
 
       [] ->
         :unknown_ca
@@ -313,22 +358,59 @@ defmodule Web.Socket.TLS do
     end
   end
 
-  defp trusted_key(trust, chain) do
-    keys = trust |> trusted_certificates() |> Enum.map(&public_key_info/1)
+  # The first certificate of the chain that has the public key of an
+  # anchor of the trust store. The comparison of the keys comes first:
+  # only a trusted certificate with the same key gets the other checks.
+  defp trusted_key(trust, candidates, now) do
+    trusted = trusted_certificates(trust)
 
-    Enum.find_value(chain, :unknown_ca, fn der ->
-      if public_key_info(decode(der)) in keys, do: {:trusted_ca, der}
+    Enum.find_value(candidates, :unknown_ca, fn {der, cert} ->
+      if anchor_key?(trusted, public_key_info(cert), now), do: {:trusted_ca, der}
     end)
   end
 
-  defp trusted_certificates({:cacerts, cacerts}), do: Enum.map(cacerts, &decode/1)
+  defp anchor_key?(trusted, key, now) do
+    Enum.any?(trusted, fn {der, cert} ->
+      public_key_info(cert) == key and valid_at?(cert, now) and authority?(der)
+    end)
+  end
+
+  defp trusted_certificates({:cacerts, cacerts}), do: Enum.flat_map(cacerts, &plain/1)
 
   defp trusted_certificates({:file, path}) do
-    for {:Certificate, _der, :not_encrypted} = entry <- :public_key.pem_decode(File.read!(path)),
-        do: :public_key.pem_entry_decode(entry)
+    for {:Certificate, der, :not_encrypted} <- :public_key.pem_decode(File.read!(path)),
+        entry <- plain(der),
+        do: entry
+  end
+
+  # The DER and the `:plain` record of a trusted certificate, or no entry
+  # for a certificate that does not decode as `:plain`.
+  defp plain(der) do
+    [{der, decode(der)}]
+  rescue
+    _error -> []
   end
 
   defp decode(der), do: :public_key.pkix_decode_cert(der, :plain)
+
+  # A certificate that can be a trust anchor: a CA certificate
+  # (basicConstraints with cA true), or a self-signed certificate. The
+  # check decodes the certificate as `:otp`, which gives the decoded
+  # extensions.
+  defp authority?(der) do
+    otp = :public_key.pkix_decode_cert(der, :otp)
+    extensions = otp |> otp_certificate(:tbsCertificate) |> otp_tbs_certificate(:extensions)
+
+    :public_key.pkix_is_self_signed(otp) or
+      (is_list(extensions) and
+         Enum.any?(
+           extensions,
+           &match?(
+             {:Extension, @basic_constraints, _critical, {:BasicConstraints, true, _path}},
+             &1
+           )
+         ))
+  end
 
   defp public_key_info(cert),
     do: cert |> certificate(:tbsCertificate) |> tbs_certificate(:subjectPublicKeyInfo)

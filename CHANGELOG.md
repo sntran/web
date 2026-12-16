@@ -1743,7 +1743,7 @@ All notable changes to this project are documented in this file.
   clock, usually below zero. A mark that does not exist raises
   `Web.DOMException` with the name `SyntaxError`, not `ArgumentError`. The
   entries are in the sequence of their start times.
-- The packages `mint` (1.11.0), `hpax` (1.1.0), and `idna` (8.0.0) are
+- The packages `mint` (1.12.1), `hpax` (1.1.1), and `idna` (8.0.0) are
   updated, because `mix hex.audit` reported security advisories for the
   versions before. `idna` 8.0.0 has the tables of Unicode 18.0. Only the
   tests and the benchmarks use `mint` and `hpax` now.
@@ -2339,6 +2339,42 @@ All notable changes to this project are documented in this file.
 - `Server-Timing`: an exponent of more than 9 digits in the value of `dur`
   is not converted to an integer. A server could send a long exponent, and
   the conversion took time that grows faster than the length.
+- An HTTP/1.1 request with a body of known length and a
+  `Transfer-Encoding` whose last coding is `chunked` has no
+  `Content-Length`, as RFC 9112 (section 6.2) specifies: the body has the
+  framing of the caller. Before, the request had the two header fields,
+  thus a server and a proxy could find a different end of the body. For a
+  body from a stream, the codings of all the `Transfer-Encoding` fields are
+  one list (RFC 9110, section 5.3), a coding can have parameters (RFC
+  9110, section 10.1.4), and `chunked` goes after the codings of the last
+  field. Before, only the first field counted. The rules are the rules of
+  Mint 1.12.
+- A certificate of the trust store is a trust anchor of a TLS connection
+  only when it is a CA certificate (basicConstraints with cA true) or a
+  self-signed certificate, and when it is valid now. The certificate of the
+  server is never a trust anchor. Before, the function `partial_chain` of
+  `fetch`, `Web.connect/2`, `Web.WebSocket`, `Web.WebSocketStream`, and
+  `Web.EventSource` accepted an end-entity certificate of `cacerts` or
+  `cacertfile` as a trust anchor, also when it was the certificate of the
+  server. Thus a holder of the key of a trusted end-entity certificate could
+  sign a certificate for a different host. Now a server whose end-entity
+  certificate is in the trust store, with no trusted CA, fails the
+  verification: put its CA in the trust store. An entry of the trust store
+  that does not decode is not a trust anchor, and does not cause an error.
+  This is the class of defect of CVE-2026-144982 in Mint.
+- A send of the HTTP client has a time limit: the setting
+  `config :web, send_timeout: ms`, 30000 ms by default. Before, a server
+  that did not read stopped a send with no limit. For example, a server
+  that sent PING frames and did not read the acknowledgements stopped the
+  shared HTTP/2 connection of its origin: the process did not answer its
+  messages, and its requests did not end. Now the send fails, the
+  connection closes, and its requests reject with `Web.TypeError`, with
+  the cause `:timeout`. The shared HTTP/2 connection leaves the registry
+  of its origin, thus the next request opens a new connection. A request
+  whose send failed for the limit does not go again: a part of it can be
+  on the network. The limit applies to `fetch`, `Web.EventSource`,
+  `Web.WebSocket`, and `Web.WebSocketStream`. A socket of `Web.connect/2`
+  has no limit. This is the class of defect of CVE-2026-143856 in Mint.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

@@ -428,11 +428,11 @@ defmodule Web.Socket.Proxy do
   `true`, the connection goes to the proxy, with no tunnel.
 
   With no proxy, the function is `Web.Socket.Transport.connect/3`. Through
-  a proxy, the connect to the proxy has the option `:tcp_options`, and the
-  TLS handshake in the tunnel has the TLS options. The times of the
-  connect start at the connect to the proxy, and end after the answer of
-  the proxy and the TLS handshake. With TLS, `secure_start` is the start of
-  the handshake.
+  a proxy, the connect to the proxy has the options `:tcp_options` and
+  `:send_timeout`, and the TLS handshake in the tunnel has the TLS
+  options. The times of the connect start at the connect to the proxy,
+  and end after the answer of the proxy and the TLS handshake. With TLS,
+  `secure_start` is the start of the handshake.
   """
   @spec connect(
           t() | nil | {:error, term()},
@@ -450,7 +450,7 @@ defmodule Web.Socket.Proxy do
 
     tcp =
       [tcp_options: Keyword.get(options, :tcp_options, []), timeout: timeout] ++
-        Keyword.take(options, [:connect_fun])
+        Keyword.take(options, [:connect_fun, :send_timeout])
 
     case Transport.connect(proxy.host, proxy.port, tcp) do
       {:ok, socket, times} ->

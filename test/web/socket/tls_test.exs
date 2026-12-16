@@ -5,6 +5,7 @@ defmodule Web.Socket.TLSTest do
   use ExUnit.Case, async: false
   use ExUnitProperties
 
+  alias Mint.Core.Transport.SSL, as: MintSSL
   alias Web.Socket.TLS
   alias Web.TestCertificates
 
@@ -217,16 +218,19 @@ defmodule Web.Socket.TLSTest do
     test "gives a partial chain function for the certificate authorities of the options" do
       root = TestCertificates.root("Chain Test CA")
       other = TestCertificates.root("Other Test CA")
+      peer = TestCertificates.server(other, names: ["example.com"]).cert
 
+      # `:ssl` gives the chain from the root end: the last certificate is
+      # the certificate of the peer.
       options = TLS.options("example.com", tls_options: [cacerts: [root.cert]])
-      assert options[:partial_chain].([other.cert, root.cert]) == {:trusted_ca, root.cert}
-      assert options[:partial_chain].([other.cert]) == :unknown_ca
+      assert options[:partial_chain].([root.cert, peer]) == {:trusted_ca, root.cert}
+      assert options[:partial_chain].([other.cert, peer]) == :unknown_ca
 
       file = Path.expand("../../support/ssl/test_ca.pem", __DIR__)
       [{:Certificate, authority, :not_encrypted}] = :public_key.pem_decode(File.read!(file))
       options = TLS.options("example.com", tls_options: [cacertfile: file])
-      assert options[:partial_chain].([authority]) == {:trusted_ca, authority}
-      assert options[:partial_chain].([root.cert]) == :unknown_ca
+      assert options[:partial_chain].([authority, peer]) == {:trusted_ca, authority}
+      assert options[:partial_chain].([root.cert, peer]) == :unknown_ca
     end
 
     test "gives a server name with no brackets and no dot at its end" do
@@ -269,34 +273,110 @@ defmodule Web.Socket.TLSTest do
       _error -> :ignored
     end
 
-    # An entry that is not a certificate stops the decode of the trusted
-    # certificates.
+    # The certificate of a server: the last certificate of a chain.
+    defp peer, do: TestCertificates.server(TestCertificates.root("Peer Test CA")).cert
+
+    # A self-signed certificate with the key of `root` and other bytes.
+    defp same_key(root, name),
+      do:
+        :public_key.pkix_test_root_cert(String.to_charlist(name), key: root.key, digest: :sha256)
+
+    # The answer of the function, and the certificates that it decoded. A
+    # different process calls the function: a process cannot trace its
+    # own calls.
+    defp decoded(trust, chain) do
+      session = :trace.session_create(:partial_chain, self(), [])
+      test = self()
+
+      pid =
+        spawn_link(fn ->
+          receive do
+            :go -> send(test, {:answer, self(), answer(trust, chain)})
+          end
+        end)
+
+      try do
+        1 = :trace.process(session, pid, true, [:call])
+        1 = :trace.function(session, {:public_key, :pkix_decode_cert, 2}, true, [])
+        send(pid, :go)
+        assert_receive {:answer, ^pid, answer}, 5_000
+        ref = :trace.delivered(session, pid)
+        assert_receive {:trace_delivered, ^pid, ^ref}, 5_000
+        {answer, decoded_certificates(pid, [])}
+      after
+        :trace.session_destroy(session)
+      end
+    end
+
+    defp decoded_certificates(pid, acc) do
+      receive do
+        {:trace, ^pid, :call, {:public_key, :pkix_decode_cert, [der, _type]}} ->
+          decoded_certificates(pid, [der | acc])
+      after
+        0 -> acc
+      end
+    end
+
+    # An entry that is not a certificate. It is not a trust anchor, and it
+    # does not stop the comparison of the keys.
     @bad "not a certificate"
 
     test "decodes no trusted certificate for a chain that starts at a trusted certificate" do
       root = TestCertificates.root("Trusted Test CA")
       other = TestCertificates.root("Other Test CA")
+      second = same_key(root, "Second Test CA")
+      peer = peer()
 
-      for trust <- [{:cacerts, [@bad, root.cert]}, trust_file(pem(@bad) <> pem(root.cert))] do
-        assert TLS.partial_chain(trust, [root.cert, other.cert]) == {:trusted_ca, root.cert}
+      for trust <- [
+            {:cacerts, [other.cert, root.cert]},
+            trust_file(pem(other.cert) <> pem(root.cert))
+          ] do
+        {answer, decoded} = decoded(trust, [root.cert, peer])
+        assert answer == {:trusted_ca, root.cert}
+        refute other.cert in decoded
+
         # Only a chain that does not start there decodes them.
-        assert answer(trust, [other.cert, root.cert]) == :ignored
+        {answer, decoded} = decoded(trust, [second.cert, peer])
+        assert answer == {:trusted_ca, second.cert}
+        assert other.cert in decoded
       end
     end
 
     test "keeps only the DER of the certificate authorities in the function of the options" do
       root = TestCertificates.root("Trusted Test CA")
-      other = TestCertificates.root("Other Test CA")
       entry = {:cert, root.cert, :public_key.pkix_decode_cert(root.cert, :otp)}
       function = TLS.options("example.com", tls_options: [cacerts: [@bad, entry]])[:partial_chain]
 
-      assert function.([root.cert, other.cert]) == {:trusted_ca, root.cert}
+      assert function.([root.cert, peer()]) == {:trusted_ca, root.cert}
       assert :erlang.fun_info(function, :env) == {:env, [{:cacerts, [@bad, root.cert]}]}
+    end
+
+    test "leaves out a trusted certificate that does not decode" do
+      root = TestCertificates.root("Trusted Test CA")
+      second = same_key(root, "Second Test CA")
+      peer = peer()
+
+      # An entry of `:public_key.cacerts_get/0` has the DER and the
+      # `:otp` record: the function keeps the DER.
+      entry = {:cert, @bad, :public_key.pkix_decode_cert(root.cert, :otp)}
+      function = TLS.options("example.com", tls_options: [cacerts: [entry, root.cert]])
+
+      for trust <- [
+            {:cacerts, [@bad, root.cert]},
+            {:cacerts, [root.cert, @bad]},
+            trust_file(pem(@bad) <> pem(root.cert))
+          ] do
+        assert TLS.partial_chain(trust, [second.cert, peer]) == {:trusted_ca, second.cert}
+      end
+
+      assert function[:partial_chain].([second.cert, peer]) == {:trusted_ca, second.cert}
+      assert TLS.partial_chain({:cacerts, [@bad]}, [second.cert, peer]) == :unknown_ca
     end
 
     test "finds a trusted certificate in a file with each line end and each line length" do
       root = TestCertificates.root("Trusted Test CA")
       other = TestCertificates.root("Other Test CA")
+      peer = peer()
 
       for line_end <- ["\n", "\r\n"], width <- [1, 64, 76, 10_000] do
         text =
@@ -308,8 +388,8 @@ defmodule Web.Socket.TLSTest do
             line_end <> pem(root.cert, line_end, width) <> "A text after."
 
         file = trust_file(text)
-        assert TLS.partial_chain(file, [root.cert]) == {:trusted_ca, root.cert}
-        assert TLS.partial_chain(file, [other.cert, root.cert]) == {:trusted_ca, other.cert}
+        assert TLS.partial_chain(file, [root.cert, peer]) == {:trusted_ca, root.cert}
+        assert TLS.partial_chain(file, [other.cert, root.cert, peer]) == {:trusted_ca, other.cert}
       end
     end
 
@@ -321,6 +401,7 @@ defmodule Web.Socket.TLSTest do
         |> Stream.repeatedly()
         |> Enum.find(&(rem(byte_size(&1.cert), 3) != 0))
 
+      peer = peer()
       [first, second | lines] = String.split(pem(root.cert), "\n", trim: true)
       last = List.last(lines)
 
@@ -339,7 +420,7 @@ defmodule Web.Socket.TLSTest do
             # The block is not a block of a certificate.
             String.replace(pem(root.cert), "CERTIFICATE", "X509 CRL")
           ] do
-        refute match?({:trusted_ca, _certificate}, answer(trust_file(text), [root.cert]))
+        refute match?({:trusted_ca, _certificate}, answer(trust_file(text), [root.cert, peer]))
       end
     end
 
@@ -348,38 +429,145 @@ defmodule Web.Socket.TLSTest do
       {:file, path} = trust_file("")
       File.rm!(path)
 
-      assert answer({:file, path}, [root.cert]) == :ignored
+      assert answer({:file, path}, [root.cert, peer()]) == :ignored
     end
 
     test "decodes the file when the comparison of the text does not find the certificate" do
       root = TestCertificates.root("Trusted Test CA")
       lines = String.split(pem(root.cert), "\n", trim: true)
+      peer = peer()
 
       # Space characters at the end of a line, empty lines, and lines that
       # end with a carriage return only.
       for line_end <- [" \n", "\t\n", "\n\n", "\r"] do
         file = trust_file(Enum.join(lines, line_end))
-        assert TLS.partial_chain(file, [root.cert]) == {:trusted_ca, root.cert}
+        assert TLS.partial_chain(file, [root.cert, peer]) == {:trusted_ca, root.cert}
       end
     end
 
     test "starts the chain at a certificate that has the key of a trusted CA and other bytes" do
       root = TestCertificates.root("Trusted Test CA")
       other = TestCertificates.root("Other Test CA")
-      # A second certificate of the key of the root.
-      second = :public_key.pkix_test_root_cert(~c"Second Test CA", key: root.key, digest: :sha256)
+      third = TestCertificates.root("Third Test CA")
+      second = same_key(root, "Second Test CA")
       refute second.cert == root.cert
+      peer = peer()
 
       for trust <- [
             {:cacerts, [other.cert, root.cert]},
             trust_file(pem(other.cert) <> pem(root.cert))
           ] do
-        assert TLS.partial_chain(trust, [second.cert]) == {:trusted_ca, second.cert}
-        assert TLS.partial_chain(trust, [second.cert, root.cert]) == {:trusted_ca, second.cert}
+        assert TLS.partial_chain(trust, [second.cert, peer]) == {:trusted_ca, second.cert}
+
+        # The comparison of the keys examines each certificate.
+        assert TLS.partial_chain(trust, [third.cert, second.cert, peer]) ==
+                 {:trusted_ca, second.cert}
       end
 
       for trust <- [{:cacerts, [other.cert]}, trust_file(pem(other.cert))] do
-        assert TLS.partial_chain(trust, [second.cert, root.cert]) == :unknown_ca
+        assert TLS.partial_chain(trust, [second.cert, peer]) == :unknown_ca
+      end
+    end
+
+    test "starts the chain at a root that a different root signed" do
+      root = TestCertificates.root("Trusted Test CA")
+      other = TestCertificates.root("Other Test CA")
+      cross = TestCertificates.cross_signed(root, other)
+      peer = TestCertificates.server(root, names: ["example.com"]).cert
+
+      for trust <- [{:cacerts, [root.cert]}, trust_file(pem(root.cert))] do
+        assert TLS.partial_chain(trust, [other.cert, cross, peer]) == {:trusted_ca, cross}
+        assert TLS.partial_chain(trust, [cross, peer]) == {:trusted_ca, cross}
+      end
+
+      assert TLS.partial_chain({:cacerts, [other.cert]}, [other.cert, cross, peer]) ==
+               {:trusted_ca, other.cert}
+
+      assert TLS.partial_chain({:cacerts, [peer]}, [other.cert, cross, peer]) == :unknown_ca
+    end
+
+    # Mint 1.12 has the same rules for the trust anchors. Its function is
+    # an oracle of the tests, with the decoded trusted certificates.
+    property "gives the answer of Mint 1.12 for each chain and each trust store" do
+      year = Date.utc_today().year
+      root = TestCertificates.root("Trusted Test CA")
+      other = TestCertificates.root("Other Test CA")
+      expired = TestCertificates.root("Expired Test CA", validity: {{2001, 1, 1}, {2002, 1, 1}})
+
+      later =
+        TestCertificates.root("Later Test CA", validity: {{year + 1, 1, 1}, {year + 2, 1, 1}})
+
+      chain = TestCertificates.server(root, names: ["example.com"], intermediates: 1)
+      leaf = TestCertificates.server(root, names: ["a.example.com"])
+
+      pool = [
+        root.cert,
+        other.cert,
+        expired.cert,
+        later.cert,
+        same_key(root, "Second Test CA").cert,
+        same_key(expired, "Valid Test CA").cert,
+        TestCertificates.cross_signed(root, other),
+        chain.cert,
+        hd(chain.chain),
+        leaf.cert,
+        TestCertificates.signed_by(leaf, names: ["example.com"]).cert,
+        TestCertificates.self_signed(names: ["b.example.com"]).cert
+      ]
+
+      check all(
+              chain <- list_of(member_of(pool), max_length: 5),
+              trusted <- list_of(member_of(pool), max_length: 4)
+            ) do
+        decoded = Enum.map(trusted, &:public_key.pkix_decode_cert(&1, :plain))
+        expected = MintSSL.partial_chain(decoded, chain)
+
+        assert TLS.partial_chain({:cacerts, trusted}, chain) == expected
+        assert TLS.partial_chain(trust_file(Enum.map_join(trusted, &pem/1)), chain) == expected
+      end
+    end
+
+    test "never gives the certificate of the peer" do
+      root = TestCertificates.root("Trusted Test CA")
+      other = TestCertificates.root("Other Test CA")
+      second = same_key(root, "Second Test CA")
+
+      for trust <- [{:cacerts, [root.cert]}, trust_file(pem(root.cert))] do
+        # The certificate of the peer is a trusted CA, or it has the key
+        # of a trusted CA.
+        for chain <- [
+              [root.cert],
+              [second.cert],
+              [other.cert, root.cert],
+              [other.cert, second.cert]
+            ] do
+          assert TLS.partial_chain(trust, chain) == :unknown_ca
+        end
+      end
+
+      assert TLS.partial_chain({:cacerts, [root.cert]}, []) == :unknown_ca
+    end
+
+    test "gives only a CA or a self-signed certificate of the trust store" do
+      root = TestCertificates.root("Trusted Test CA")
+      chain = TestCertificates.server(root, names: ["example.com"], intermediates: 1)
+      [intermediate | _root] = chain.chain
+      leaf = TestCertificates.server(root, names: ["a.example.com"])
+      self_signed = TestCertificates.self_signed(names: ["b.example.com"])
+      signed = TestCertificates.signed_by(leaf, names: ["example.com"])
+      peer = peer()
+
+      # An intermediate CA, and a self-signed certificate.
+      for anchor <- [intermediate, self_signed.cert],
+          trust <- [{:cacerts, [anchor]}, trust_file(pem(anchor))] do
+        assert TLS.partial_chain(trust, [anchor, peer]) == {:trusted_ca, anchor}
+      end
+
+      # An end-entity certificate: the comparison of the bytes and the
+      # comparison of the keys do not give it.
+      for trust <- [{:cacerts, [leaf.cert]}, trust_file(pem(leaf.cert))] do
+        assert TLS.partial_chain(trust, [leaf.cert, signed.cert]) == :unknown_ca
+        assert TLS.partial_chain(trust, [root.cert, leaf.cert, signed.cert]) == :unknown_ca
       end
     end
 
@@ -391,14 +579,32 @@ defmodule Web.Socket.TLSTest do
         TestCertificates.root("Later Test CA", validity: {{year + 1, 1, 1}, {year + 2, 1, 1}})
 
       root = TestCertificates.root("Trusted Test CA")
+      peer = peer()
 
       for certificate <- [expired, later],
           trust <- [
             {:cacerts, [certificate.cert, root.cert]},
             trust_file(pem(certificate.cert) <> pem(root.cert))
           ] do
-        assert TLS.partial_chain(trust, [certificate.cert]) == :unknown_ca
-        assert TLS.partial_chain(trust, [certificate.cert, root.cert]) == {:trusted_ca, root.cert}
+        assert TLS.partial_chain(trust, [certificate.cert, peer]) == :unknown_ca
+
+        assert TLS.partial_chain(trust, [certificate.cert, root.cert, peer]) ==
+                 {:trusted_ca, root.cert}
+      end
+    end
+
+    test "gives no trusted certificate that is not valid now" do
+      year = Date.utc_today().year
+      peer = peer()
+
+      for validity <- [{{2001, 1, 1}, {2002, 1, 1}}, {{year + 1, 1, 1}, {year + 2, 1, 1}}] do
+        trusted = TestCertificates.root("Trusted Test CA", validity: validity)
+        # A certificate with the same key that is valid now.
+        second = same_key(trusted, "Second Test CA")
+
+        for trust <- [{:cacerts, [trusted.cert]}, trust_file(pem(trusted.cert))] do
+          assert TLS.partial_chain(trust, [second.cert, peer]) == :unknown_ca
+        end
       end
     end
   end

@@ -46,6 +46,18 @@ defmodule Web.WebSocketNetworkTest do
     end)
   end
 
+  # The head of a request, with no blank line at its end.
+  defp read_head(server, head) do
+    case :binary.split(head, "\r\n\r\n") do
+      [head, ""] ->
+        head
+
+      [_partial] ->
+        {:ok, byte} = :gen_tcp.recv(server, 1, 5_000)
+        read_head(server, head <> byte)
+    end
+  end
+
   defp assert_failed do
     assert_receive {:event, "error", _error}
     assert_receive {:event, "close", %{was_clean: false, code: 1006}}
@@ -260,6 +272,31 @@ defmodule Web.WebSocketNetworkTest do
       assert_receive {:web_socket_request, conn, head}
       :ok = Server.send_bytes(conn, Server.response(head))
       assert_receive {:event, "open", _open}
+    end
+
+    # The server answers the handshake, and then does not read. The bytes
+    # of one send of TCP go to a queue, also when they are more than the
+    # buffers: the send of the second message waits, and fails at the
+    # limit.
+    test "send_timeout: a server that does not read fails the connection" do
+      set_env(:send_timeout, 100)
+      listen = [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}]
+      {:ok, listener} = :gen_tcp.listen(0, listen)
+      {:ok, port} = :inet.port(listener)
+      socket = WebSocket.new("ws://127.0.0.1:#{port}") |> listen()
+      {:ok, server} = :gen_tcp.accept(listener, 5_000)
+      :ok = :gen_tcp.send(server, server |> read_head("") |> Server.response())
+      assert_receive {:event, "open", _open}
+
+      message = :binary.copy("a", 32 * 1024 * 1024)
+      :ok = WebSocket.send(socket, message)
+      :ok = WebSocket.send(socket, message)
+
+      # The connection closes with no closing handshake: a close of the
+      # socket, as RFC 6455 gives for the code 1006.
+      assert_receive {:event, "close", %{was_clean: false, code: 1006}}, 5_000
+      assert WebSocket.ready_state(socket) == WebSocket.closed()
+      :gen_tcp.close(listener)
     end
 
     test "connect_timeout: the answer of the proxy must come in time" do

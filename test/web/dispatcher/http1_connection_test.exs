@@ -623,6 +623,12 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
 
       functions = [:partial_chain, :customize_hostname_check]
 
+      # Mint 1.12 gives `:ssl` the address family of an IP address: the
+      # option `:inet`. The library connects to the address tuple, and
+      # `:gen_tcp` finds the family from the tuple.
+      assert :inet in mint
+      mint = List.delete(mint, :inet)
+
       # The library gives no cipher suites: the connect uses the default
       # suites of Erlang/OTP. Mint gives each suite of the versions. A
       # caller that gives the option `:ciphers` gets it with no change. An
@@ -646,6 +652,16 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       assert Keyword.get(library, :nodelay) == Keyword.get(transport, :nodelay, true)
       assert Keyword.keys(library) == Enum.uniq(Keyword.keys(library))
       socket = if Keyword.has_key?(transport, :nodelay), do: [:buffer], else: [:buffer, :nodelay]
+
+      # The time limit of a send is the setting `:send_timeout`, with
+      # `send_timeout_close: true`. Mint 1.12 has the same defaults, and
+      # sets them with `:ssl.setopts/2` after the connect: they are not in
+      # the options of the connect.
+      assert Keyword.take(library, [:send_timeout, :send_timeout_close]) ==
+               [send_timeout: 30_000, send_timeout_close: true]
+
+      refute Keyword.has_key?(mint, :send_timeout)
+      socket = socket ++ [:send_timeout, :send_timeout_close]
 
       # The library gives no versions, and no options of the renegotiation
       # and of the reuse of sessions: the connect uses the defaults of
@@ -693,13 +709,18 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
         end
       end
 
-      # The functions give the same results.
-      chain = for {:Certificate, der, _} <- server_chain(), do: der
+      # The functions give the same results. `:ssl` gives the chain from
+      # the root end: the certificate of the server is the last one. A
+      # certificate of a server in the trust store is not a trust anchor.
+      [server, authority] = for {:Certificate, der, _} <- server_chain(), do: der
+      ^der = authority
 
-      for {transport, expected} <- [
-            {[cacertfile: @cacertfile], {:trusted_ca, der}},
-            {[cacerts: [der]], {:trusted_ca, der}},
-            {[], :unknown_ca}
+      for {transport, chain, expected} <- [
+            {[cacertfile: @cacertfile], [authority, server], {:trusted_ca, authority}},
+            {[cacerts: [authority]], [authority, server], {:trusted_ca, authority}},
+            {[], [authority, server], :unknown_ca},
+            {[cacerts: [authority]], [server, authority], :unknown_ca},
+            {[cacerts: [server]], [server, authority], :unknown_ca}
           ] do
         {library, mint} = compare(context, transport)
         assert library[:partial_chain].(chain) == expected
@@ -794,46 +815,56 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       der
     end
 
+    # The certificate of a server: `:ssl` gives it as the last certificate
+    # of the chain.
+    defp peer, do: root("Peer", {{2001, 1, 1}, {2049, 1, 1}})
+
     test "starts the chain at the first certificate with the key of a trusted CA" do
       year = Date.utc_today().year
       valid = {{year - 1, 1, 1}, {year + 1, 1, 1}}
       trusted = root("Trusted", valid)
       other = root("Other", valid)
       expired = root("Expired", {{2001, 1, 1}, {2002, 1, 1}})
+      peer = peer()
 
-      assert TLS.partial_chain({:cacerts, [trusted]}, [other, trusted]) ==
+      assert TLS.partial_chain({:cacerts, [trusted]}, [other, trusted, peer]) ==
                {:trusted_ca, trusted}
 
-      assert TLS.partial_chain({:cacerts, [trusted]}, [other]) == :unknown_ca
+      assert TLS.partial_chain({:cacerts, [trusted]}, [other, peer]) == :unknown_ca
 
       # An expired certificate at the start of the chain does not count.
-      assert TLS.partial_chain({:cacerts, [expired]}, [expired]) == :unknown_ca
+      assert TLS.partial_chain({:cacerts, [expired]}, [expired, peer]) == :unknown_ca
 
-      assert TLS.partial_chain({:cacerts, [trusted]}, [expired, trusted]) ==
+      assert TLS.partial_chain({:cacerts, [trusted]}, [expired, trusted, peer]) ==
                {:trusted_ca, trusted}
+
+      # The certificate of the peer is never the trust anchor.
+      assert TLS.partial_chain({:cacerts, [trusted]}, [other, trusted]) == :unknown_ca
 
       # The entries of the CA certificates of the system.
       entries = [{:cert, trusted, :public_key.pkix_decode_cert(trusted, :otp)}]
       options = TLS.options("localhost", tls_options: [cacerts: entries])
-      assert options[:partial_chain].([trusted]) == {:trusted_ca, trusted}
+      assert options[:partial_chain].([trusted, peer]) == {:trusted_ca, trusted}
 
       # A file of CA certificates.
       [{:Certificate, ca, :not_encrypted}] = :public_key.pem_decode(File.read!(@cacertfile))
-      assert TLS.partial_chain({:file, @cacertfile}, [ca]) == {:trusted_ca, ca}
+      assert TLS.partial_chain({:file, @cacertfile}, [ca, peer]) == {:trusted_ca, ca}
     end
 
     test "reads the years of UTCTime and GeneralizedTime (RFC 5280, section 4.1.2.5)" do
+      peer = peer()
+
       # 1990 is a UTCTime "90", and 2049 a GeneralizedTime.
       old = root("Old", {{1990, 1, 1}, {2049, 1, 1}})
-      assert TLS.partial_chain({:cacerts, [old]}, [old]) == {:trusted_ca, old}
+      assert TLS.partial_chain({:cacerts, [old]}, [old, peer]) == {:trusted_ca, old}
 
       # 1950 is a UTCTime "50": the first year of the UTCTime.
       first = root("First", {{1950, 1, 1}, {2049, 1, 1}})
-      assert TLS.partial_chain({:cacerts, [first]}, [first]) == {:trusted_ca, first}
+      assert TLS.partial_chain({:cacerts, [first]}, [first, peer]) == {:trusted_ca, first}
 
       # 2051 to 2060: the certificate is not valid yet.
       later = root("Later", {{2051, 1, 1}, {2060, 1, 1}})
-      assert TLS.partial_chain({:cacerts, [later]}, [later]) == :unknown_ca
+      assert TLS.partial_chain({:cacerts, [later]}, [later, peer]) == :unknown_ca
     end
   end
 

@@ -59,6 +59,17 @@ defmodule Web.Socket.Transport do
   # The connect has the time of the setting `config :web, connect_timeout`
   # (see `Web.Application.connect_timeout/0`), and the TLS handshake of
   # `upgrade/3` has 5 seconds. A caller can give a different time.
+  #
+  # A send has no time limit, unless the caller gives the option
+  # `:send_timeout` to `connect/3`. The socket then has the options
+  # `send_timeout` and `send_timeout_close: true` of `:gen_tcp`, also under
+  # TLS: a send that the peer does not take in the time gives
+  # `{:error, :timeout}`, and the socket closes. The HTTP client gives the
+  # setting `config :web, send_timeout` (see
+  # `Web.Application.send_timeout/0`). A socket of `Web.connect/2` has no
+  # limit: a peer that reads slowly is normal for a stream of bytes, and the
+  # worker of its writable stream sends the bytes, not the process of the
+  # socket.
 
   alias Web.Internal.Address
   alias Web.Socket.TLS
@@ -104,6 +115,9 @@ defmodule Web.Socket.Transport do
       option of them;
     * `:timeout` - the time for the look-ups and the connects, in
       milliseconds. The default is the setting `:connect_timeout`;
+    * `:send_timeout` - the time limit of each send, in milliseconds, or
+      `:infinity`. The default is no limit. A `send_timeout` in
+      `:tcp_options` or `:tls_options` comes first;
     * `:connect_fun` and `:ssl_connect_fun` - a function in the place of
       `:gen_tcp.connect/4` and of `:ssl.connect/4`, for the tests of the
       library. The function gets a name as `:gen_tcp.connect/4` does: the
@@ -139,7 +153,11 @@ defmodule Web.Socket.Transport do
         secure?: true,
         test?: Keyword.has_key?(options, :ssl_connect_fun),
         connect: Keyword.get(options, :ssl_connect_fun, &:ssl.connect/4),
-        options: put_defaults(Keyword.merge(tcp_options, TLS.options(host, options)))
+        options:
+          put_defaults(
+            Keyword.merge(tcp_options, TLS.options(host, options)),
+            send_options(options)
+          )
       }
     else
       %{
@@ -147,15 +165,24 @@ defmodule Web.Socket.Transport do
         secure?: false,
         test?: Keyword.has_key?(options, :connect_fun),
         connect: Keyword.get(options, :connect_fun, &:gen_tcp.connect/4),
-        options: put_defaults(tcp_options ++ @socket_options)
+        options: put_defaults(tcp_options ++ @socket_options, send_options(options))
       }
     end
   end
 
-  # The buffer and `nodelay` of the module, when the caller does not give
-  # them. The options of the caller stay first.
-  defp put_defaults(options) do
-    options ++ Enum.reject(@defaults, fn {key, _value} -> List.keymember?(options, key, 0) end)
+  # The buffer and `nodelay` of the module, and the options of the time
+  # limit of a send, when the caller does not give them. The options of
+  # the caller stay first.
+  defp put_defaults(options, send_options) do
+    defaults = @defaults ++ send_options
+    options ++ Enum.reject(defaults, fn {key, _value} -> List.keymember?(options, key, 0) end)
+  end
+
+  defp send_options(options) do
+    case Keyword.fetch(options, :send_timeout) do
+      {:ok, timeout} -> [send_timeout: timeout, send_timeout_close: true]
+      :error -> []
+    end
   end
 
   defp address(host) when is_tuple(host), do: {:ok, host}

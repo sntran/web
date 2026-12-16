@@ -121,14 +121,16 @@ defmodule Web.Internal.WebSocket.Connection do
   # ## The time limits
   #
   # The connect, the proxy, and the TLS handshake have the time of the
-  # setting `connect_timeout` (see `Web.Socket.Proxy.connect/4`). The
-  # response has the time of the setting `receive_timeout` from the send
-  # of the request. The body of a 401 and the request of an authentication
-  # fetch have the rest of the same time: a new connect has the time of
-  # `connect_timeout`. For a tunnel, the engine has the timer of the
-  # response: it starts at the start of the tunnel, and each new attempt
-  # and the authentication fetch keep it. An open connection has no time
-  # limit.
+  # setting `connect_timeout` (see `Web.Socket.Proxy.connect/4`). Each
+  # send of the connector and of the writer has the time of the setting
+  # `send_timeout`, as a send of `fetch`: a server that does not read
+  # fails the connection. The response has the time of the setting
+  # `receive_timeout` from the send of the request. The body of a 401 and
+  # the request of an authentication fetch have the rest of the same
+  # time: a new connect has the time of `connect_timeout`. For a tunnel,
+  # the engine has the timer of the response: it starts at the start of
+  # the tunnel, and each new attempt and the authentication fetch keep it.
+  # An open connection has no time limit for a read.
 
   alias Web.Dispatcher.HTTP
   alias Web.Dispatcher.HTTP.HTTP1.Response
@@ -454,7 +456,8 @@ defmodule Web.Internal.WebSocket.Connection do
   # a tunnel (RFC 6455, section 4.1).
   defp attempt(job) do
     {scheme, host, port} = Handshake.target(job.url)
-    options = if scheme == :https, do: [tls: true, host: host, alpn: ["http/1.1"]], else: []
+    tls = if scheme == :https, do: [tls: true, host: host, alpn: ["http/1.1"]], else: []
+    options = [send_timeout: Web.Application.send_timeout()] ++ tls
 
     with {:ok, socket, _times} <-
            Proxy.connect(Proxy.route(scheme, host, port), host, port, options) do

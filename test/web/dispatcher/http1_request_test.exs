@@ -56,20 +56,62 @@ defmodule Web.Dispatcher.HTTP.HTTP1.RequestTest do
                  {start <> defaults <> "transfer-encoding: #{value}\r\n\r\n", :identity}
       end
 
-      # The first Transfer-Encoding gets the chunked coding last.
+      # The fields of Transfer-Encoding are one list. The last field gets
+      # the chunked coding last.
       headers = [{"transfer-encoding", "gzip"}, {"x-a", "b"}, {"transfer-encoding", "br"}]
 
       assert encode("POST", "/", headers, :stream) ==
                {start <>
                   defaults <>
-                  "transfer-encoding: gzip,chunked\r\nx-a: b\r\ntransfer-encoding: br\r\n\r\n",
+                  "transfer-encoding: gzip\r\nx-a: b\r\ntransfer-encoding: br,chunked\r\n\r\n",
                 :chunked}
 
-      assert encode("POST", "/", [{"transfer-encoding", ","}], :stream) ==
-               {:error, :empty_token_list}
+      headers = [{"transfer-encoding", "gzip"}, {"transfer-encoding", "chunked"}]
 
-      assert encode("POST", "/", [{"transfer-encoding", "a b"}], :stream) ==
-               {:error, {:invalid_token_list, "a b"}}
+      assert encode("POST", "/", headers, :stream) ==
+               {start <>
+                  defaults <> "transfer-encoding: gzip\r\ntransfer-encoding: chunked\r\n\r\n",
+                :identity}
+
+      # A list with no coding (RFC 9110, section 5.6.1).
+      assert encode("POST", "/", [{"transfer-encoding", ", "}], :stream) ==
+               {start <> defaults <> "transfer-encoding: chunked\r\n\r\n", :chunked}
+
+      # A coding has parameters (RFC 9110, section 10.1.4). A quoted string
+      # can have a comma.
+      value = ~S(gzip ; a = b; q="x, \"y\"")
+
+      assert encode("POST", "/", [{"transfer-encoding", value}], :stream) ==
+               {start <> defaults <> "transfer-encoding: #{value},chunked\r\n\r\n", :chunked}
+
+      # The chunked coding has no parameter (RFC 9112, section 7.1).
+      for value <- ["a b", "chunked; a=b", "gzip; a", "gzip; a=", ~S(gzip; a="b), "gzip;; a=b"] do
+        assert encode("POST", "/", [{"transfer-encoding", value}], :stream) ==
+                 {:error, {:invalid_token_list, value}}
+      end
+
+      headers = [{"transfer-encoding", "gzip"}, {"transfer-encoding", "a b"}]
+
+      assert encode("POST", "/", headers, :stream) ==
+               {:error, {:invalid_token_list, "gzip, a b"}}
+    end
+
+    test "gives no Content-Length to a body whose last transfer coding is chunked (RFC 9112, section 6.2)" do
+      start = "POST / HTTP/1.1\r\nhost: example.com\r\nuser-agent: agent\r\n"
+      body = "3\r\nabc\r\n0\r\n\r\n"
+
+      for value <- ["chunked", "gzip, Chunked"] do
+        assert encode("POST", "/", [{"transfer-encoding", value}], body) ==
+                 {start <> "transfer-encoding: #{value}\r\n\r\n" <> body, :identity}
+      end
+
+      # The caller gives the framing of the body only with chunked as the
+      # last coding.
+      for value <- ["gzip", "chunked, gzip", "a b"] do
+        assert encode("POST", "/", [{"transfer-encoding", value}], "abc") ==
+                 {"POST / HTTP/1.1\r\ncontent-length: 3\r\nhost: example.com\r\n" <>
+                    "user-agent: agent\r\ntransfer-encoding: #{value}\r\n\r\nabc", :identity}
+      end
     end
 
     test "refuses a method that is not a token" do

@@ -602,7 +602,9 @@ as the Fetch Standard specifies: `gzip`, `x-gzip`, `deflate`, `br`, and
 `zstd`. The body is decoded chunk by chunk, and the headers of the response
 do not change. A request with no header `accept-encoding` sends the codings
 that the library can decode. A body with a coding that the library does
-not know is not changed.
+not know is not changed. The window of `zstd` is 8 MiB at most, as RFC 9659
+specifies for HTTP: a frame with a larger window is not valid, and a read
+of the body rejects with `Web.TypeError`.
 
 The default decoder of brotli is in Elixir. It is approximately 5 to 7
 times slower than the C decoder of brotli: on one core it gives 30 to 45 MB

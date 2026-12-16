@@ -22,6 +22,12 @@ defmodule Web.Internal.ContentDecoder do
   # compressed form, raise `Web.Internal.ContentDecoder.Error`. The pieces
   # before the error come first: a pull that finds an error after a part of
   # a piece gives that part, and the next pull raises.
+  #
+  # ## The limits
+  #
+  #   * The window of `zstd` is 8 MiB at most, as RFC 9659 (section 3)
+  #     specifies for HTTP. A frame with a larger window is not valid. The
+  #     default of the module `:zstd` is 128 MiB.
 
   import Bitwise
 
@@ -39,6 +45,9 @@ defmodule Web.Internal.ContentDecoder do
   end
 
   @piece_size 65_536
+
+  # The window of zstd in HTTP, RFC 9659: 2^23 bytes (8 MiB).
+  @zstd_window_log_max 23
 
   @zstd_magic 0xFD2FB528
   @skippable_magic 0x184D2A50..0x184D2A5F
@@ -158,8 +167,11 @@ defmodule Web.Internal.ContentDecoder do
 
   defp stage("br"), do: brotli_stage("br", false)
 
+  # The context refuses a frame with a window larger than 8 MiB: the
+  # stream raises, and the stage gives "not valid". The parameter
+  # `windowLogMax` is in the module `:zstd` of Erlang/OTP 28 and 29.
   defp stage("zstd") do
-    {:ok, context} = :zstd.context(:decompress)
+    {:ok, context} = :zstd.context(:decompress, %{windowLogMax: @zstd_window_log_max})
 
     %{
       coding: "zstd",

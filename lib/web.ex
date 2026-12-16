@@ -595,6 +595,9 @@ defmodule Web do
       response headers, or for the next part of a body. The default is
       300000 ms.
 
+  A `zstd` body with a window larger than 8 MiB is not valid, as RFC 9659
+  specifies for HTTP: a read of the body rejects with `Web.TypeError`.
+
   The setting `config :web, proxy: proxy` selects an HTTP proxy. The
   default `:system` reads the environment variables of the proxy. See the
   README for the other settings of the HTTP client.

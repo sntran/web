@@ -272,6 +272,22 @@ defmodule Web.FetchContentEncodingTest do
   end
 
   # ---------------------------------------------------------------------------
+  # The limits of the decoder
+  # ---------------------------------------------------------------------------
+
+  describe "a zstd response" do
+    test "with a window larger than 8 MiB gives a TypeError to the reader", %{base: base} do
+      # RFC 9659: the window of zstd in HTTP is 8 MB at most. The frame has
+      # a window of 16 MiB, and one raw block.
+      frame = <<0xFD2FB528::32-little, 0x00, 14 <<< 3, 5 <<< 3 ||| 1::24-little, "hello">>
+      url = serve(base, %{headers: [{"content-encoding", "zstd"}], chunks: {:full, frame}})
+
+      assert %TypeError{cause: %ContentDecoder.Error{message: "The zstd data is not valid."}} =
+               catch_exit(text(url))
+    end
+  end
+
+  # ---------------------------------------------------------------------------
   # The request header
   # ---------------------------------------------------------------------------
 

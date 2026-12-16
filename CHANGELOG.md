@@ -2375,6 +2375,11 @@ All notable changes to this project are documented in this file.
   on the network. The limit applies to `fetch`, `Web.EventSource`,
   `Web.WebSocket`, and `Web.WebSocketStream`. A socket of `Web.connect/2`
   has no limit. This is the class of defect of CVE-2026-143856 in Mint.
+- The decoder of `zstd` refuses a frame with a window larger than 8 MiB,
+  as RFC 9659 (section 3) specifies for HTTP: a read of the body rejects
+  with `Web.TypeError`. Before, the decoder accepted the window of 128 MiB
+  of the module `:zstd`. A server could send a frame of a few bytes that
+  made the client keep 135 MB, and 1 GB with 8 `zstd` codings.
 - The brotli decoder in Elixir gives the error of data that is not valid
   for a meta-block with more commands than the block count of a category
   with one block type. Before, it raised `KeyError`: `fetch` gave the

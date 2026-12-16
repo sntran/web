@@ -2,6 +2,8 @@ defmodule Web.Internal.ContentDecoderTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  import Bitwise
+
   alias Web.Internal.Brotli.Encoder, as: Brotli
   alias Web.Internal.ContentDecoder, as: Decoder
   alias Web.Internal.ContentDecoder.Error
@@ -100,6 +102,29 @@ defmodule Web.Internal.ContentDecoderTest do
     test "the request header has the codings that the decoder knows" do
       assert Decoder.accept_encoding() == "gzip, deflate, br, zstd"
     end
+  end
+
+  # RFC 9659, section 3: a decoder of zstd in HTTP needs a window of 8 MB
+  # at most, and can refuse a larger window.
+  describe "the window of zstd" do
+    test "a frame with a window of 8 MiB is valid" do
+      for {exponent, mantissa} <- [{12, 7}, {13, 0}] do
+        assert decode(decoder("zstd"), [zstd_window(exponent, mantissa, "hello")]) == "hello"
+      end
+    end
+
+    test "a frame with a window larger than 8 MiB is not valid" do
+      for {exponent, mantissa} <- [{13, 1}, {14, 0}, {17, 0}] do
+        error = decode_error("zstd", zstd_window(exponent, mantissa, "hello"))
+        assert error.message == "The zstd data is not valid."
+      end
+    end
+  end
+
+  # A zstd frame with the window of the descriptor, and one raw block.
+  defp zstd_window(exponent, mantissa, data) do
+    block = byte_size(data) <<< 3 ||| 1
+    <<0xFD2FB528::32-little, 0x00, exponent <<< 3 ||| mantissa, block::24-little, data::binary>>
   end
 
   describe "push/2 and pull/1" do

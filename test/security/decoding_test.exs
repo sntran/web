@@ -1,5 +1,6 @@
 defmodule Web.Security.DecodingTest do
-  # The reproductions of the audit of the brotli decoder (FB-9).
+  # The reproductions of the audit of the content codings of a response
+  # body (FB-3) and of the brotli decoder (FB-9).
   #
   # Each test asserts the safe behavior. A malicious server is a `:gen_tcp`
   # listener of the test.
@@ -13,6 +14,146 @@ defmodule Web.Security.DecodingTest do
   import ExUnit.CaptureLog
 
   alias Web.TestBrotliWriter, as: B
+
+  @mib 1_048_576
+
+  # ---------------------------------------------------------------------------
+  # A malicious server
+  # ---------------------------------------------------------------------------
+
+  # A server that reads one request and sends `response`. The connection
+  # stays open: the message `:close` closes it. Returns the URL and the pid
+  # of the server.
+  defp serve(response) do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+    {:ok, port} = :inet.port(listener)
+    server = spawn_link(fn -> accept(listener, response) end)
+
+    on_exit(fn ->
+      Process.exit(server, :kill)
+      :gen_tcp.close(listener)
+    end)
+
+    {"http://127.0.0.1:#{port}/", server}
+  end
+
+  defp accept(listener, response) do
+    {:ok, socket} = :gen_tcp.accept(listener)
+    :ok = read_request(socket, "")
+    :ok = :gen_tcp.send(socket, response)
+
+    receive do
+      :close -> :gen_tcp.close(socket)
+    end
+  end
+
+  defp read_request(socket, data) do
+    if String.contains?(data, "\r\n\r\n") do
+      :ok
+    else
+      {:ok, more} = :gen_tcp.recv(socket, 0)
+      read_request(socket, data <> more)
+    end
+  end
+
+  # The head of a chunked response, and its first chunk. The body does not
+  # end: the server keeps the connection open.
+  defp open_response(headers, first_chunk) do
+    [
+      "HTTP/1.1 200 OK\r\n",
+      Enum.map(headers, fn {name, value} -> [name, ": ", value, "\r\n"] end),
+      "transfer-encoding: chunked\r\n\r\n",
+      if(first_chunk == "",
+        do: [],
+        else: [Integer.to_string(byte_size(first_chunk), 16), "\r\n", first_chunk, "\r\n"]
+      )
+    ]
+  end
+
+  # Stops the process of a request, and waits for its end. Thus its
+  # decoders release their memory before the next test.
+  defp stop_request(promise) do
+    ref = Process.monitor(promise.pid)
+    Process.exit(promise.pid, :kill)
+    assert_receive {:DOWN, ^ref, :process, _pid, _reason}
+  end
+
+  # ---------------------------------------------------------------------------
+  # Data
+  # ---------------------------------------------------------------------------
+
+  # A zstd frame (RFC 8878) with the window `1 <<< window_log` and no
+  # content size, and `count` blocks of 128 KiB of one repeated byte. Each
+  # block has 4 bytes. The frame does not end.
+  defp zstd_frame(window_log, count) do
+    descriptor = (window_log - 10) <<< 3
+    block_header = 131_072 <<< 3 ||| 1 <<< 1
+    blocks = :binary.copy(<<block_header::24-little, ?a>>, count)
+    <<0xFD2FB528::32-little, 0x00, descriptor, blocks::binary>>
+  end
+
+  # A zstd frame with the window `1 <<< window_log` and one raw block that
+  # holds `inner`: a layer of zstd around other data.
+  defp zstd_wrap(inner, window_log) do
+    descriptor = (window_log - 10) <<< 3
+    block_header = byte_size(inner) <<< 3 ||| 1
+    <<0xFD2FB528::32-little, 0x00, descriptor, block_header::24-little, inner::binary>>
+  end
+
+  # ---------------------------------------------------------------------------
+  # FB-3: the window of zstd has the limit of zstd, not of RFC 9659
+  # ---------------------------------------------------------------------------
+
+  describe "FB-3: the window of zstd" do
+    test "a zstd response does not make the client keep a window of 128 MiB" do
+      frame = zstd_frame(27, 16)
+      {url, server} = serve(open_response([{"content-encoding", "zstd"}], frame))
+
+      :erlang.garbage_collect()
+      before = :erlang.memory(:total)
+      promise = fetch(url)
+      {:fulfilled, response} = Web.Promise.wait(promise)
+      reader = ReadableStream.get_reader(response.body)
+      outcome = Web.Promise.wait(ReadableStreamDefaultReader.read(reader))
+      grown = :erlang.memory(:total) - before
+      send(server, :close)
+      stop_request(promise)
+
+      # RFC 9659 gives zstd in HTTP a window of 8 MB at most. A client can
+      # refuse a larger window, as the browsers do.
+      case outcome do
+        {:rejected, %Web.TypeError{}} ->
+          :ok
+
+        {:fulfilled, %{value: _chunk}} ->
+          assert grown < 32 * @mib,
+                 "A frame of #{byte_size(frame)} bytes makes the client keep #{grown} bytes"
+      end
+    end
+
+    test "8 zstd codings with a body of 133 bytes do not make the client keep 512 MiB" do
+      body = Enum.reduce(2..8, zstd_frame(27, 16), fn _layer, inner -> zstd_wrap(inner, 27) end)
+      codings = Enum.join(List.duplicate("zstd", 8), ", ")
+      {url, server} = serve(open_response([{"content-encoding", codings}], body))
+
+      :erlang.garbage_collect()
+      before = :erlang.memory(:total)
+      promise = fetch(url)
+      outcome = Web.Promise.wait(promise)
+      grown = :erlang.memory(:total) - before
+      send(server, :close)
+      stop_request(promise)
+
+      case outcome do
+        {:rejected, %Web.TypeError{}} ->
+          :ok
+
+        {:fulfilled, _response} ->
+          assert grown < 64 * @mib,
+                 "A body of #{byte_size(body)} bytes makes the client keep #{grown} bytes"
+      end
+    end
+  end
 
   # ---------------------------------------------------------------------------
   # FB-9: the brotli decoder raises KeyError

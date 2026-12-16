@@ -14,6 +14,7 @@ defmodule Web.GovernorTest do
   doctest Web.Governor
   doctest Web.GovernorToken
   doctest Web.AbortableGovernor
+  doctest Web.CountingGovernor
 
   defmodule TrackingDispatcher do
     @behaviour Web.Dispatcher

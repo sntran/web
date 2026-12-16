@@ -11,6 +11,7 @@ defmodule Web.AsyncContextTest do
   alias Web.ReadableStreamDefaultReader
   alias Web.WritableStreamDefaultWriter
 
+  doctest Web.AsyncContext
   doctest Web.AsyncContext.Variable
   doctest Web.AsyncContext.Snapshot
 

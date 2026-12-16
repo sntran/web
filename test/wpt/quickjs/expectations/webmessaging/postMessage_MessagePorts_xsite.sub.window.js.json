@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Test Description: postMessage to cross-site iframe with MessagePort array containing 100 ports.": "runner: the document of a window file has only a title, thus no elements"
+  }
+}

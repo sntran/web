@@ -1,28 +1,36 @@
+# A pipeline of transform streams: compress, decompress, and decode.
+#
+# The script needs no network.
+#
+# Usage: mix run examples/stream/live_round_trip.exs
+
 use Web
 
-# 1. A producer that generates a "heartbeat" every 100ms
-# We use a 20-iteration limit so it finishes on its own if not aborted.
-source =
-  ReadableStream.from(
-    Stream.map(1..20, fn i ->
-      "Heartbeat #{i} [#{DateTime.utc_now()}]\n"
-    end)
-  )
+lines = for number <- 1..20, do: "heartbeat #{number}\n"
 
-IO.puts("--- STARTING ROUND-TRIP PIPELINE ---")
+# Each `pipe_through/3` gives the readable side of the next transform
+# stream. A pipe writes a chunk only when the next stream has space for it:
+# this is the backpressure. Thus the pipeline does not read all the source
+# at once.
+compressed =
+  lines
+  |> ReadableStream.from()
+  |> ReadableStream.pipe_through(CompressionStream.new("gzip"))
 
-# 2. Build the pipeline:
-# Producer -> Gzip -> Gunzip -> UTF-8 Decoder -> IO
-source
-|> ReadableStream.pipe_through(CompressionStream.new("gzip"))
-|> ReadableStream.pipe_through(DecompressionStream.new("gzip"))
-|> ReadableStream.pipe_through(TextDecoderStream.new())
-|> Enum.each(fn decoded_text ->
-  # Now you see the actual text immediately as it clears the engine
-  IO.write(decoded_text)
+# A tee gives two branches with the same chunks: one branch counts the
+# compressed bytes, and the other branch goes on through the pipeline.
+[to_count, to_decode] = ReadableStream.tee(compressed)
 
-  # Tiny sleep just to make the "streaming" effect visible to the eye
-  Process.sleep(50)
-end)
+# Each chunk of a compression stream is a `Uint8Array`.
+count = Task.async(fn -> Enum.reduce(to_count, 0, &(&1.byte_length + &2)) end)
 
-IO.puts("--- PIPELINE COMPLETED ---")
+text =
+  to_decode
+  |> ReadableStream.pipe_through(DecompressionStream.new("gzip"))
+  |> ReadableStream.pipe_through(TextDecoderStream.new())
+  |> Enum.join()
+
+IO.write(text)
+IO.puts("input:      #{IO.iodata_length(lines)} bytes")
+IO.puts("compressed: #{Task.await(count)} bytes")
+IO.puts("same text:  #{text == Enum.join(lines)}")

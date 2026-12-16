@@ -1,49 +1,49 @@
 defmodule Web.AsyncContext do
   @moduledoc """
-  Namespace for the TC39-style async-context primitives used by `Web`.
+  The asynchronous context of the TC39 proposal "AsyncContext".
 
-  Public user-facing APIs live on:
+  The API is in two modules:
 
-    * `Web.AsyncContext.Variable`
-    * `Web.AsyncContext.Snapshot`
+    * `Web.AsyncContext.Variable` - a variable with a value for a callback,
+      and for the work that the callback starts, as
+      `AsyncContext.Variable`;
+    * `Web.AsyncContext.Snapshot` - the values of all the variables at one
+      time, as `AsyncContext.Snapshot`.
 
-  The top-level module keeps internal plumbing used by the runtime to preserve
-  async context across BEAM process boundaries.
+  Each Erlang process has its own context. A `Web.Promise`, a stream, a
+  timer, and each other function of the library that runs a callback in a
+  different process take a snapshot: the callback then runs with the
+  values of the caller.
 
-  ## Overview
+  The library adds to a snapshot the parts of the context that Elixir and
+  Erlang have: the metadata of `Logger`, the list `$callers`, and the
+  abort signal of the request of `Web.fetch/2`. The proposal has no such
+  parts.
 
-  `Web.AsyncContext.Variable` provides scoped, named values that flow through
-  promises and streams when snapshots are captured and re-entered.
+  ## Examples
 
-  `Web.AsyncContext.Snapshot` captures those variable bindings along with
-  logger metadata, `$callers`, and the current ambient abort signal so they can
-  be re-entered later with `Snapshot.run/2`.
-
-  ## Example
-
-      use Web
-
-      request_id = Web.AsyncContext.Variable.new("request_id")
-
-      Web.AsyncContext.Variable.run(request_id, "req-42", fn ->
-        snapshot = Web.AsyncContext.Snapshot.take()
-
-        Task.async(fn ->
-          Web.AsyncContext.Snapshot.run(snapshot, fn ->
-            Web.AsyncContext.Variable.get(request_id)
-          end)
-        end)
-        |> Task.await()
-      end)
+      iex> request_id = Web.AsyncContext.Variable.new(name: "request_id")
+      iex> Web.AsyncContext.Variable.run(request_id, "req-42", fn ->
+      ...>   Web.Promise.new(fn resolve, _reject ->
+      ...>     resolve.(Web.AsyncContext.Variable.get(request_id))
+      ...>   end)
+      ...> end)
+      ...> |> Web.await()
+      "req-42"
   """
 
   @ambient_signal_key {__MODULE__, :ambient_signal}
 
   @doc false
-  @spec with_signal(Web.AbortSignal.t(), (-> result)) :: result when result: var
-  def with_signal(%Web.AbortSignal{} = signal, fun) when is_function(fun, 0) do
+  # With `nil`, the function runs with no ambient signal.
+  @spec with_signal(Web.AbortSignal.t() | nil, (-> result)) :: result when result: var
+  def with_signal(signal, fun)
+      when (is_nil(signal) or is_struct(signal, Web.AbortSignal)) and is_function(fun, 0) do
     previous = Process.get(@ambient_signal_key)
-    Process.put(@ambient_signal_key, signal)
+
+    if signal,
+      do: Process.put(@ambient_signal_key, signal),
+      else: Process.delete(@ambient_signal_key)
 
     try do
       fun.()

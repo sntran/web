@@ -1,57 +1,134 @@
-defmodule Web.Promise.AggregateError do
-  defexception [:errors]
-
-  @impl true
-  def message(%{errors: errors}) do
-    "All promises were rejected: #{inspect(errors)}"
-  end
-end
-
 defmodule Web.Promise do
   @moduledoc """
-  A minimalist WHATWG-style promise backed by a supervised task.
+  A promise, as `Promise` of ECMAScript (TC39).
 
-  Promises are one-shot and follow standard Elixir `Task` semantics: once awaited,
-  their result message is consumed.
+  A promise has one of three states: pending, fulfilled, or rejected. A
+  promise settles one time only. A subsequent call to `resolve` or `reject`
+  has no effect.
 
-  ## Synchronous Chaining Model
+  ECMAScript runs the callbacks in a job queue of one thread. This library
+  has no job queue: a pending promise is a process, and the callbacks run
+  in processes. `Web.await/1` waits for a promise, as `await` does.
 
-  Unlike JavaScript Promises, `.then/2` and `.catch/2` execute their callbacks
-  **synchronously in the caller's process**. The caller blocks on
-  `Task.await/2` until the upstream promise settles, then invokes the callback
-  inline — no new process is spawned.
+  ## Behavior
 
-  This means that any `Web.AsyncContext.Variable` values set via
-  `Variable.run/3` in the calling scope are naturally visible inside `.then`
-  and `.catch` callbacks because they share the same process dictionary. No
-  snapshot capture or restore is needed for chaining — only `Promise.new/1`
-  (which spawns a Task) requires snapshot propagation.
+    * Any process can await a promise, and can await it more than one time.
+    * The executor can call `resolve` or `reject` at a later time, from any
+      process.
+    * `then/3`, `catch/2`, and `finally/2` return a new promise immediately.
+      The callback runs in a different process, with the
+      `Web.AsyncContext` values of the caller.
+    * A rejection is a state. The value `{:error, reason}` is a usual value.
+
+  ## Lifetime
+
+  The BEAM does not collect a process when no one refers to it. Thus each
+  pending promise has an owner, which is the process that made the promise.
+
+    * A promise that is settled at creation (`resolve/1`, `reject/1`) is plain
+      data. It has no process and no lifetime limit.
+    * A pending promise is a small process. It stops when its owner stops.
+      The work of its executor stops at the same time.
+    * After a pending promise settles, it keeps its outcome until its first
+      delivery to a `Web.await/1` or to a chained promise. Then it keeps the
+      outcome for the linger time, and stops.
+    * A `Web.await/1` on a promise that stopped exits with a
+      `Web.TypeError`. A promise that is chained to it rejects with that
+      error.
+
+  The default linger time is 5000 ms. Set `config :web, linger: ms`
+  to change it. The value `:infinity` keeps each outcome until the owner
+  stops.
+
+  Keep the awaited value, not the promise, when you need the value later.
+
+  ## A rejection that no code handled
+
+  A promise is handled when a process awaits it, or when a chained
+  promise (`then/3`, `all/1`, a resolve with the promise, and so on) takes
+  its outcome. A rejected promise that is not handled keeps its outcome
+  until its owner stops, thus code can handle it until that time. When
+  the promise stops with a rejection that no code handled, the library
+  reports it, as the event `unhandledrejection` of the HTML Standard: see
+  `Web.PromiseRejectionEvent`. The report goes to `Logger` at the level
+  `:error`.
+
+  Thus a rejection that a long process does not handle has its report when
+  the process stops. No code can handle the promise after the report, thus
+  the library has no event `rejectionhandled`. A promise of `reject/1` is
+  data with no process: it has no report. A rejection that comes after the
+  stop of the owner, as the rejection of a promise of `detached/1`, has no
+  report: no code of the owner can handle it, and the stop is often the
+  cause of the rejection.
   """
 
+  alias Web.AggregateError
   alias Web.AsyncContext.Snapshot
+  alias Web.Internal.EventLoop
+  alias Web.Internal.Report
+  alias Web.TypeError
 
-  defstruct [:task]
+  defstruct [:pid, :state]
 
-  @type t :: %__MODULE__{task: Task.t()}
+  @typedoc "The outcome of a settled promise."
+  @type outcome :: {:fulfilled, term()} | {:rejected, term()}
 
-  @spec new(((... -> no_return()), (... -> no_return()) -> any())) :: t()
-  def new(executor) when is_function(executor, 2) do
-    snapshot = Snapshot.take()
+  @typedoc """
+  A promise. The fields are private: a settled promise from `resolve/1` or
+  `reject/1` has no process.
+  """
+  @type t :: %__MODULE__{pid: pid() | nil, state: outcome() | nil}
 
-    %__MODULE__{
-      task:
-        Task.Supervisor.async_nolink(Web.TaskSupervisor, fn ->
-          Snapshot.run(snapshot, fn ->
-            run_executor(executor)
-          end)
-        end)
-    }
+  @typedoc "A function `resolve` or `reject`: it settles the promise, and returns `:ok`."
+  @type resolver :: (term() -> :ok)
+
+  @typedoc "An executor of `new/1`: it gets the functions `resolve` and `reject`."
+  @type executor :: (resolver(), resolver() -> term())
+
+  @owner_key {__MODULE__, :owner}
+  @default_linger 5_000
+
+  # ---------------------------------------------------------------------------
+  # Constructors
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  Makes a promise and runs `executor` in a new process, as the constructor
+  `new Promise(executor)`.
+
+  The executor gets the functions `resolve` and `reject`. If the executor
+  raises, throws, or exits before it settles the promise, the promise rejects.
+
+  ## Examples
+
+      iex> promise = Web.Promise.new(fn resolve, _reject -> resolve.(:done) end)
+      iex> Web.await(promise)
+      :done
+      iex> Web.await(promise)
+      :done
+  """
+  @spec new(executor()) :: t()
+  def new(executor) when is_function(executor, 2), do: __new__(executor, [])
+
+  @doc false
+  # `new/1` with the options of the library:
+  #
+  #   * `:linger` - the time in milliseconds to keep the outcome after its
+  #     first delivery, or `:infinity`. The default is the setting
+  #     `config :web, linger: ms`.
+  #   * `:detached` - if `true`, the executor continues to its end when the
+  #     owner stops. The default is `false`.
+  #   * `:handled` - if `true`, a rejection has no report, as a promise of
+  #     a specification that is "marked as handled". The default is `false`.
+  @spec __new__(executor(), keyword()) :: t()
+  def __new__(executor, opts) when is_function(executor, 2) and is_list(opts) do
+    {promise, _token} = start_cell(executor, opts)
+    promise
   end
 
   @doc """
-  Returns a promise together with its external settlement functions.
-
-  Provides a snake_case Elixir API for external promise settlement.
+  Returns a promise together with the functions that settle it, as
+  `Promise.withResolvers()`.
 
   ## Examples
 
@@ -60,359 +137,737 @@ defmodule Web.Promise do
       iex> Web.await(promise)
       :hello
   """
-  @spec with_resolvers() :: {t(), (term() -> :ok), (term() -> :ok)}
-  def with_resolvers do
-    creator_pid = self()
-    ref = make_ref()
-    snapshot = Snapshot.take()
+  @spec with_resolvers() :: {t(), resolver(), resolver()}
+  def with_resolvers, do: __with_resolvers__([])
 
-    task =
-      Task.Supervisor.async_nolink(Web.TaskSupervisor, fn ->
-        Snapshot.run(snapshot, fn ->
-          creator_monitor = Process.monitor(creator_pid)
-
-          try do
-            receive do
-              {:promise_with_resolvers, ^ref, {:resolve, value}} ->
-                value
-
-              {:promise_with_resolvers, ^ref, {:reject, reason}} ->
-                exit({:shutdown, reason})
-
-              {:DOWN, ^creator_monitor, :process, ^creator_pid, _reason} ->
-                exit(:normal)
-            end
-          after
-            Process.demonitor(creator_monitor, [:flush])
-          end
-        end)
-      end)
-
-    promise = %__MODULE__{task: task}
-
-    resolve = fn value ->
-      send(promise.task.pid, {:promise_with_resolvers, ref, {:resolve, value}})
-      :ok
-    end
-
-    reject = fn reason ->
-      send(promise.task.pid, {:promise_with_resolvers, ref, {:reject, reason}})
-      :ok
-    end
-
-    {promise, resolve, reject}
+  @doc false
+  # `with_resolvers/0` with the options `:linger` and `:handled` of
+  # `__new__/2`.
+  @spec __with_resolvers__(keyword()) :: {t(), resolver(), resolver()}
+  def __with_resolvers__(opts) when is_list(opts) do
+    {%__MODULE__{pid: pid} = promise, token} = start_cell(nil, opts)
+    {promise, settle_fun(pid, token, :fulfilled), settle_fun(pid, token, :rejected)}
   end
 
-  @spec resolve(t() | Task.t() | any()) :: t()
+  @doc """
+  Returns a promise that is fulfilled with `value`, as `Promise.resolve()`.
+
+  If `value` is a promise, the function returns it without a change.
+
+  ## Examples
+
+      iex> Web.await(Web.Promise.resolve(:ok))
+      :ok
+  """
+  @spec resolve(term()) :: t()
   def resolve(%__MODULE__{} = promise), do: promise
-  def resolve(%Task{} = task), do: %__MODULE__{task: task}
+  def resolve(value), do: %__MODULE__{state: {:fulfilled, value}}
 
-  def resolve(value) do
-    %__MODULE__{task: Task.completed(value)}
+  @doc """
+  Returns a promise that is rejected with `reason`, as `Promise.reject()`.
+
+  The promise is data with no process: a rejection that no code handles
+  has no report. See "A rejection that no code handled".
+
+  ## Examples
+
+      iex> catch_exit(Web.await(Web.Promise.reject(:not_found)))
+      :not_found
+  """
+  @spec reject(term()) :: t()
+  def reject(reason), do: %__MODULE__{state: {:rejected, reason}}
+
+  @doc """
+  Calls `fun` with the arguments `args` now, in the calling process, and
+  returns a promise of its result, as `Promise.try(callbackfn, ...args)`.
+
+  If `fun` raises, throws, or exits, the promise rejects with that value.
+  If `fun` returns a promise, the result is that promise.
+
+  ## Examples
+
+      iex> Web.await(Web.Promise.try(fn a, b -> a + b end, [1, 2]))
+      3
+      iex> catch_exit(Web.await(Web.Promise.try(fn -> throw(:no) end)))
+      :no
+  """
+  @spec unquote(:try)(function(), list()) :: t()
+  def unquote(:try)(fun, args \\ []) when is_function(fun, length(args)) do
+    resolve(apply(fun, args))
+  catch
+    _kind, reason -> reject(reason)
   end
 
-  @spec reject(any()) :: t()
-  def reject(reason) do
-    new(fn _resolve, reject -> reject.(reason) end)
+  # ---------------------------------------------------------------------------
+  # Await
+  # ---------------------------------------------------------------------------
+
+  @doc false
+  # Waits for the promise and returns its value. If the promise rejects, the
+  # calling process exits with the reason. A caller of the library uses
+  # `Web.await/1`.
+  @spec await(t()) :: term()
+  def await(%__MODULE__{} = promise) do
+    case wait(promise) do
+      {:fulfilled, value} -> value
+      {:rejected, reason} -> exit(reason)
+    end
   end
 
-  @spec then(t() | Task.t() | any(), (any() -> any())) :: t()
-  def then(promise, on_fulfilled) when is_function(on_fulfilled, 1) do
-    %__MODULE__{task: original_task} = __MODULE__.resolve(promise)
+  @doc false
+  # Waits for the promise and returns its outcome as data:
+  # `{:fulfilled, value}` or `{:rejected, reason}`.
+  @spec wait(t()) :: outcome()
+  def wait(%__MODULE__{state: {status, _} = outcome}) when status in [:fulfilled, :rejected] do
+    outcome
+  end
 
-    try do
-      value = Task.await(original_task, :infinity)
+  def wait(%__MODULE__{pid: pid}) when is_pid(pid) do
+    ref = subscribe(pid)
 
-      case on_fulfilled.(value) do
-        %__MODULE__{} = chained -> chained
-        new_value -> resolve(new_value)
+    receive do
+      {:web_promise, ^ref, outcome} -> outcome
+      {:DOWN, ^ref, :process, _pid, _reason} -> {:rejected, released_error()}
+    end
+  end
+
+  @doc false
+  # Asks a promise with a process for its outcome, and does not wait. The
+  # calling process gets `{:web_promise, ref, outcome}`, or
+  # `{:DOWN, ref, :process, pid, reason}` when the promise stopped first:
+  # see `wait/1`. A `Web.EventSource` waits so for its fetch, thus it can
+  # answer its other messages.
+  @spec __subscribe__(t()) :: reference()
+  def __subscribe__(%__MODULE__{pid: pid}) when is_pid(pid), do: subscribe(pid)
+
+  # ---------------------------------------------------------------------------
+  # Chaining
+  # ---------------------------------------------------------------------------
+
+  @typedoc "A callback of `then/3`, or `nil` for `undefined`."
+  @type reaction :: (term() -> term()) | nil
+
+  @doc """
+  Returns a promise for the result of a callback, as
+  `then(onFulfilled, onRejected)`.
+
+  `on_fulfilled` gets the value of a fulfilled promise, and `on_rejected`
+  gets the reason of a rejected promise. The callback that runs gives the
+  value of the new promise. If it returns a promise, the new promise takes
+  its outcome. If it raises, the new promise rejects.
+
+  Each callback can be `nil`, as `undefined` in ECMAScript. With no
+  `on_fulfilled`, the new promise fulfils with the value of the first
+  promise. With no `on_rejected`, it rejects with the same reason.
+
+  ## Examples
+
+      iex> Web.Promise.reject(:bad) |> Web.Promise.then(nil, fn reason -> {:recovered, reason} end) |> Web.await()
+      {:recovered, :bad}
+  """
+  @spec then(t() | term(), reaction(), reaction()) :: t()
+  def then(promise, on_fulfilled, on_rejected \\ nil)
+      when (is_function(on_fulfilled, 1) or is_nil(on_fulfilled)) and
+             (is_function(on_rejected, 1) or is_nil(on_rejected)) do
+    case {resolve(promise), on_fulfilled, on_rejected} do
+      # A settled promise with no callback for its state: the new promise
+      # has the same outcome, and needs no process.
+      {%__MODULE__{state: {:rejected, _}} = rejected, _on_fulfilled, nil} ->
+        rejected
+
+      {%__MODULE__{state: {:fulfilled, _}} = fulfilled, nil, _on_rejected} ->
+        fulfilled
+
+      {upstream, on_fulfilled, on_rejected} ->
+        new(fn resolve, reject ->
+          upstream |> wait() |> react(on_fulfilled, on_rejected, resolve, reject)
+        end)
+    end
+  end
+
+  # The steps "PerformPromiseThen": a callback that is `undefined` passes
+  # the outcome on.
+  defp react({:fulfilled, value}, nil, _on_rejected, resolve, _reject), do: resolve.(value)
+
+  defp react({:fulfilled, value}, on_fulfilled, _on_rejected, resolve, _reject),
+    do: resolve.(on_fulfilled.(value))
+
+  defp react({:rejected, reason}, _on_fulfilled, nil, _resolve, reject), do: reject.(reason)
+
+  defp react({:rejected, reason}, _on_fulfilled, on_rejected, resolve, _reject),
+    do: resolve.(on_rejected.(reason))
+
+  @doc """
+  Returns a promise that recovers from a rejection with `on_rejected`, as
+  `catch()`. This is `then(promise, nil, on_rejected)`.
+
+  If the first promise is fulfilled, the new promise has the same value.
+  `nil` is `undefined`: the new promise has the outcome of the first
+  promise.
+
+  ## Examples
+
+      iex> Web.Promise.reject(:bad) |> Web.Promise.catch(fn reason -> {:handled, reason} end) |> Web.await()
+      {:handled, :bad}
+  """
+  @spec unquote(:catch)(t() | term(), reaction()) :: t()
+  def unquote(:catch)(promise, on_rejected)
+      when is_function(on_rejected, 1) or is_nil(on_rejected) do
+    then(promise, nil, on_rejected)
+  end
+
+  @doc """
+  Runs `on_finally` when the promise settles, and keeps the outcome, as
+  `finally()`.
+
+  If the callback raises, or returns a promise that rejects, the new promise
+  rejects with that reason. `nil` is `undefined`: the new promise has the
+  outcome of the first promise.
+
+  ## Examples
+
+      iex> test = self()
+      iex> promise = Web.Promise.resolve(:value) |> Web.Promise.finally(fn -> send(test, :done) end)
+      iex> Web.await(promise)
+      :value
+      iex> receive do
+      ...>   :done -> :done
+      ...> end
+      :done
+  """
+  @spec finally(t() | term(), (-> term()) | nil) :: t()
+  def finally(promise, nil), do: then(promise, nil, nil)
+
+  def finally(promise, on_finally) when is_function(on_finally, 0) do
+    upstream = resolve(promise)
+
+    new(fn resolve, reject ->
+      outcome = wait(upstream)
+
+      case wait(resolve(on_finally.())) do
+        {:rejected, reason} -> reject.(reason)
+        {:fulfilled, _} -> settle_with(outcome, resolve, reject)
       end
-    catch
-      :exit, reason -> reject(normalize_await_exit_reason(reason))
-    end
+    end)
   end
 
-  @spec unquote(:catch)(t() | Task.t() | any(), (any() -> any())) :: t()
-  def unquote(:catch)(promise, on_rejected) when is_function(on_rejected, 1) do
-    %__MODULE__{task: original_task} = __MODULE__.resolve(promise)
+  # ---------------------------------------------------------------------------
+  # Combinators
+  # ---------------------------------------------------------------------------
 
-    try do
-      value = Task.await(original_task, :infinity)
-      resolve(value)
-    catch
-      :exit, reason ->
-        case on_rejected.(normalize_await_exit_reason(reason)) do
-          %__MODULE__{} = chained -> chained
-          new_value -> resolve(new_value)
-        end
-    end
-  end
+  @doc """
+  Returns a promise for the list of all values, as `Promise.all()`.
 
-  defp normalize_await_exit_reason({{:shutdown, reason}, {Task, :await, _details}}), do: reason
-  # coveralls-ignore-next-line
-  defp normalize_await_exit_reason({:shutdown, reason}), do: reason
-  # coveralls-ignore-next-line
-  defp normalize_await_exit_reason(reason), do: reason
+  The values are in the sequence of the input. A value that is not a
+  promise is a fulfilled promise. The promise rejects when the first input
+  promise rejects.
 
+  ## Examples
+
+      iex> Web.await(Web.Promise.all([Web.Promise.resolve(1), 2]))
+      [1, 2]
+  """
   @spec all(Enumerable.t()) :: t()
   def all(enumerable) do
-    tasks =
-      enumerable
-      |> Enum.map(&__MODULE__.resolve/1)
-      |> Enum.map(fn %__MODULE__{task: task} -> task end)
+    promises = Enum.map(enumerable, &resolve/1)
 
-    results =
-      tasks
-      |> Task.yield_many(:infinity)
-      |> Enum.reduce_while([], fn {_task, result}, acc ->
-        case result do
-          {:ok, value} -> {:cont, [value | acc]}
-          {:exit, {:shutdown, reason}} -> {:halt, {:error, reason}}
-          # coveralls-ignore-next-line
-          {:exit, reason} -> {:halt, {:error, reason}}
-        end
-      end)
+    combine(promises, &decide_all/1)
+  end
 
-    case results do
-      {:error, reason} -> reject(reason)
-      list -> resolve(Enum.reverse(list))
+  defp decide_all(outcomes) do
+    cond do
+      rejected = Enum.find(outcomes, &match?({:rejected, _}, &1)) ->
+        rejected
+
+      Enum.member?(outcomes, :pending) ->
+        :pending
+
+      true ->
+        {:fulfilled, Enum.map(outcomes, fn {:fulfilled, value} -> value end)}
     end
   end
 
+  @doc """
+  Returns a promise for the list of all outcomes, as `Promise.allSettled()`.
+  It does not reject.
+
+  Each outcome is a map: `%{status: "fulfilled", value: value}` or
+  `%{status: "rejected", reason: reason}`.
+
+  ## Examples
+
+      iex> Web.await(Web.Promise.all_settled([Web.Promise.resolve(1), Web.Promise.reject(:no)]))
+      [%{status: "fulfilled", value: 1}, %{status: "rejected", reason: :no}]
+  """
   @spec all_settled(Enumerable.t()) :: t()
   def all_settled(enumerable) do
-    tasks =
-      enumerable
-      |> Enum.map(&__MODULE__.resolve/1)
-      |> Enum.map(fn %__MODULE__{task: task} -> task end)
+    promises = Enum.map(enumerable, &resolve/1)
 
-    results =
-      tasks
-      |> Task.yield_many(:infinity)
-      |> Enum.map(fn {_task, result} ->
-        case result do
-          {:ok, {:error, reason}} -> %{status: "rejected", reason: reason}
-          {:ok, value} -> %{status: "fulfilled", value: value}
-          {:exit, {:shutdown, reason}} -> %{status: "rejected", reason: reason}
-          # coveralls-ignore-next-line
-          {:exit, reason} -> %{status: "rejected", reason: reason}
-        end
-      end)
-
-    resolve(results)
+    combine(promises, &decide_all_settled/1)
   end
 
+  defp decide_all_settled(outcomes) do
+    if Enum.member?(outcomes, :pending) do
+      :pending
+    else
+      {:fulfilled, Enum.map(outcomes, &outcome_record/1)}
+    end
+  end
+
+  defp outcome_record({:fulfilled, value}), do: %{status: "fulfilled", value: value}
+  defp outcome_record({:rejected, reason}), do: %{status: "rejected", reason: reason}
+
+  @doc """
+  Returns a promise for the first value that is fulfilled, as
+  `Promise.any()`.
+
+  If all input promises reject, the promise rejects with
+  `Web.AggregateError`. Its field `errors` has the reasons, in the sequence
+  of the input.
+
+  ## Examples
+
+      iex> Web.await(Web.Promise.any([Web.Promise.reject(:a), Web.Promise.resolve(:b)]))
+      :b
+      iex> catch_exit(Web.await(Web.Promise.any([Web.Promise.reject(:a), Web.Promise.reject(:b)]))).errors
+      [:a, :b]
+  """
   @spec any(Enumerable.t()) :: t()
   def any(enumerable) do
-    new(fn resolve, reject ->
-      enumerable
-      |> promise_tasks()
-      |> settle_any(resolve, reject)
-    end)
+    promises = Enum.map(enumerable, &resolve/1)
+
+    combine(promises, &decide_any/1)
   end
 
+  defp decide_any(outcomes) do
+    cond do
+      fulfilled = Enum.find(outcomes, &match?({:fulfilled, _}, &1)) ->
+        fulfilled
+
+      Enum.member?(outcomes, :pending) ->
+        :pending
+
+      true ->
+        errors = Enum.map(outcomes, fn {:rejected, reason} -> reason end)
+        {:rejected, %AggregateError{errors: errors}}
+    end
+  end
+
+  @doc """
+  Returns a promise that takes the outcome of the first input promise that
+  settles, as `Promise.race()`.
+
+  The other input promises continue. An empty input gives a promise that
+  stays pending.
+
+  ## Examples
+
+      iex> slow = Web.Promise.new(fn _resolve, _reject -> :ok end)
+      iex> Web.await(Web.Promise.race([slow, Web.Promise.resolve(:fast)]))
+      :fast
+  """
   @spec race(Enumerable.t()) :: t()
   def race(enumerable) do
-    new(fn resolve, reject ->
-      enumerable
-      |> promise_tasks()
-      |> settle_race(resolve, reject)
+    promises = Enum.map(enumerable, &resolve/1)
+
+    combine(promises, &decide_race/1)
+  end
+
+  defp decide_race(outcomes), do: Enum.find(outcomes, :pending, &(&1 != :pending))
+
+  # ---------------------------------------------------------------------------
+  # Internal API for the other modules of the library
+  # ---------------------------------------------------------------------------
+
+  @doc false
+  # Makes a promise for a command to a stream or a socket. The command
+  # continues to its end when the owner stops.
+  @spec detached(executor()) :: t()
+  def detached(executor) when is_function(executor, 2), do: __new__(executor, detached: true)
+
+  @doc false
+  # Returns the process that owns the promises and the streams that the
+  # calling process makes.
+  @spec owner() :: pid()
+  def owner, do: Process.get(@owner_key) || self()
+
+  @doc false
+  # Makes `owner` the owner of the promises and the streams that the calling
+  # process makes. A process that runs callbacks for a different process
+  # uses this function.
+  @spec put_owner(pid()) :: :ok
+  def put_owner(owner) when is_pid(owner) do
+    Process.put(@owner_key, owner)
+    :ok
+  end
+
+  @doc false
+  # Runs `fun` with `owner` as the owner of the promises and the streams
+  # that it makes, and then restores the owner of the calling process.
+  @spec with_owner(pid(), (-> result)) :: result when result: term()
+  def with_owner(owner, fun) when is_pid(owner) and is_function(fun, 0) do
+    previous = Process.put(@owner_key, owner)
+
+    try do
+      fun.()
+    after
+      if previous, do: Process.put(@owner_key, previous), else: Process.delete(@owner_key)
+    end
+  end
+
+  @doc false
+  # The default time that a settled promise or an ended stream stays
+  # available.
+  @spec default_linger() :: non_neg_integer() | :infinity
+  def default_linger, do: Application.get_env(:web, :linger, @default_linger)
+
+  @doc false
+  # Returns the outcome if the promise is settled, or `:pending`.
+  @spec peek(t()) :: outcome() | :pending | :released
+  def peek(%__MODULE__{state: {status, _} = outcome}) when status in [:fulfilled, :rejected] do
+    outcome
+  end
+
+  def peek(%__MODULE__{pid: pid}) when is_pid(pid) do
+    ref = Process.monitor(pid, alias: :reply_demonitor)
+    send(pid, {:peek, ref})
+
+    receive do
+      {:web_promise, ^ref, state} -> state
+      {:DOWN, ^ref, :process, _pid, _reason} -> :released
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Combinator engine
+  # ---------------------------------------------------------------------------
+
+  # `decide` gets the list of outcomes, with `:pending` for each promise that
+  # is not settled. It returns the outcome of the combined promise, or
+  # `:pending` to continue.
+  defp combine(promises, decide) do
+    outcomes = Enum.map(promises, &settled_or_pending/1)
+
+    case decide.(outcomes) do
+      {:fulfilled, value} ->
+        mark_handled(promises)
+        resolve(value)
+
+      {:rejected, reason} ->
+        mark_handled(promises)
+        reject(reason)
+
+      :pending when promises == [] ->
+        # An empty input to `race/1`: the promise does not settle.
+        {promise, _resolve, _reject} = with_resolvers()
+        promise
+
+      :pending ->
+        new(fn resolve, reject ->
+          promises
+          |> Enum.zip(outcomes)
+          |> subscribe_to_pending()
+          |> combine_loop(decide)
+          |> settle_with(resolve, reject)
+        end)
+    end
+  end
+
+  # The combinator knows its outcome at once, and does not wait for the
+  # promises with a process. The Standard handles each input: see
+  # "A rejection that no code handled".
+  defp mark_handled(promises) do
+    for %__MODULE__{pid: pid} when is_pid(pid) <- promises, do: send(pid, :web_promise_handled)
+    :ok
+  end
+
+  defp settled_or_pending(%__MODULE__{state: {status, _} = outcome})
+       when status in [:fulfilled, :rejected],
+       do: outcome
+
+  defp settled_or_pending(%__MODULE__{}), do: :pending
+
+  # Returns `{waiting, results}`. `waiting` maps each subscription to the
+  # position of its promise. `results` maps each position to an outcome, or to
+  # `:pending`.
+  defp subscribe_to_pending(promises_and_outcomes) do
+    promises_and_outcomes
+    |> Enum.with_index()
+    |> Enum.reduce({%{}, %{}}, fn
+      {{%__MODULE__{pid: pid}, :pending}, index}, {waiting, results} ->
+        {Map.put(waiting, subscribe(pid), index), Map.put(results, index, :pending)}
+
+      {{_promise, outcome}, index}, {waiting, results} ->
+        {waiting, Map.put(results, index, outcome)}
     end)
   end
 
-  defp promise_tasks(enumerable) do
-    enumerable
-    |> Enum.map(&__MODULE__.resolve/1)
-    |> Enum.map(fn %__MODULE__{task: task} -> task end)
+  # Each step adds one outcome. To keep a large input fast, a step calls
+  # `decide` with the new outcome only. That is sufficient to find an early
+  # end: a rejection for `all/1`, a value for `any/1`, each outcome for
+  # `race/1`. The full list goes to `decide` one time, at the end.
+  defp combine_loop({waiting, results}, decide) when map_size(waiting) == 0 do
+    0..(map_size(results) - 1)//1
+    |> Enum.map(&Map.fetch!(results, &1))
+    |> decide.()
   end
 
-  defp settle_any([], _resolve, reject) do
-    reject.(%Web.Promise.AggregateError{errors: []})
-  end
+  defp combine_loop({waiting, results}, decide) do
+    {ref, outcome} = receive_outcome()
+    {index, waiting} = Map.pop!(waiting, ref)
 
-  defp settle_any(tasks, resolve, reject) do
-    case do_any(tasks, []) do
-      {:ok, value} -> resolve.(value)
-      {:error, errors} -> reject.(%Web.Promise.AggregateError{errors: errors})
+    case decide.([outcome, :pending]) do
+      :pending -> combine_loop({waiting, Map.put(results, index, outcome)}, decide)
+      early_end -> early_end
     end
   end
 
-  defp settle_race([], _resolve, _reject) do
-    # JS Promise.race([]) hangs forever in a pending state
-    # coveralls-ignore-next-line
-    Process.sleep(:infinity)
-  end
-
-  defp settle_race(tasks, resolve, reject) do
-    case do_race(tasks) do
-      {:ok, value} -> resolve.(value)
-      {:error, reason} -> reject.(reason)
+  defp receive_outcome do
+    receive do
+      {:web_promise, ref, outcome} when is_reference(ref) -> {ref, outcome}
+      {:DOWN, ref, :process, _pid, _reason} -> {ref, {:rejected, released_error()}}
     end
   end
 
-  defp run_executor(executor) do
-    # Using messages is the most "actor-model" way to capture results.
-    parent = self()
+  # ---------------------------------------------------------------------------
+  # Cell process
+  # ---------------------------------------------------------------------------
 
-    resolve = fn
-      %__MODULE__{task: inner_task} ->
-        # [JS Alignment]: Handle nested promises in resolve.
-        # We wait for the inner promise to settle and adopt its state.
+  defp start_cell(executor, opts) do
+    token = make_ref()
+    owner = owner()
+    detached? = Keyword.get(opts, :detached, false)
+    linger = Keyword.get_lazy(opts, :linger, &default_linger/0)
+    snapshot = Snapshot.new()
+    # The global object of the promise gets the report of a rejection that
+    # no code handled: see `report_unhandled/1`.
+    host = EventLoop.host()
+
+    # A cell has no supervisor: it monitors its owner, and it stops with its
+    # rules. A supervisor is one process for all the cells, and each start
+    # waits for it.
+    pid =
+      spawn(fn ->
+        cell_init(%{
+          token: token,
+          owner: owner,
+          detached?: detached?,
+          linger: linger,
+          handled?: Keyword.get(opts, :handled, false),
+          host: host,
+          executor: executor,
+          snapshot: snapshot
+        })
+      end)
+
+    {%__MODULE__{pid: pid}, token}
+  end
+
+  defp cell_init(%{owner: owner, executor: executor} = init) do
+    Process.flag(:trap_exit, true)
+
+    cell = %{
+      token: init.token,
+      linger: init.linger,
+      detached?: init.detached?,
+      owner: owner,
+      owner_ref: Process.monitor(owner),
+      owner_down?: false,
+      executor: nil,
+      status: :pending,
+      adopt_ref: nil,
+      waiters: [],
+      expiry_started?: false,
+      # A delivery of the outcome, or a waiter, handles the promise.
+      handled?: init.handled?,
+      host: init.host
+    }
+
+    cell =
+      if executor do
+        %{cell | executor: start_executor(executor, init, self())}
+      else
+        cell
+      end
+
+    cell_loop(cell)
+  end
+
+  defp start_executor(executor, %{token: token, snapshot: snapshot} = init, cell_pid) do
+    spawn_link(fn ->
+      # A detached executor can continue after the owner stops. Thus it owns
+      # the promises that it makes.
+      if not init.detached?, do: put_owner(init.owner)
+      resolve = settle_fun(cell_pid, token, :fulfilled)
+      reject = settle_fun(cell_pid, token, :rejected)
+
+      Snapshot.run(snapshot, fn ->
         try do
-          value = Task.await(inner_task, :infinity)
-          send(parent, {:promise_settled, {:ok, value}})
+          executor.(resolve, reject)
         catch
-          # coveralls-ignore-next-line
-          :exit, {:shutdown, reason} -> send(parent, {:promise_settled, {:error, reason}})
-          :exit, reason -> send(parent, {:promise_settled, {:error, reason}})
+          _kind, reason -> reject.(reason)
+        end
+      end)
+    end)
+  end
+
+  defp settle_fun(pid, token, status) do
+    fn value ->
+      send(pid, {:settle, token, {status, value}})
+      :ok
+    end
+  end
+
+  defp cell_loop(cell) do
+    receive do
+      {:settle, token, outcome} when token == cell.token ->
+        cell |> handle_settle(outcome) |> cell_loop()
+
+      {:subscribe, ref} ->
+        cell |> handle_subscribe(ref) |> cell_loop()
+
+      {:peek, ref} ->
+        send(ref, {:web_promise, ref, public_status(cell.status)})
+        cell_loop(cell)
+
+      :web_promise_handled ->
+        cell_loop(%{cell | handled?: true})
+
+      {:web_promise, ref, outcome} when ref == cell.adopt_ref ->
+        cell |> settle(outcome) |> cell_loop()
+
+      {:DOWN, ref, :process, _pid, _reason} when ref == cell.adopt_ref ->
+        cell |> settle({:rejected, released_error()}) |> cell_loop()
+
+      {:DOWN, ref, :process, _pid, _reason} when ref == cell.owner_ref ->
+        if cell.detached? and is_pid(cell.executor) do
+          cell_loop(%{cell | owner_down?: true})
+        else
+          stop_cell(cell)
         end
 
-      value ->
-        send(parent, {:promise_settled, {:ok, value}})
-    end
+      {:EXIT, pid, reason} when pid == cell.executor ->
+        cell |> handle_executor_exit(reason) |> cell_loop()
 
-    reject = fn reason -> send(parent, {:promise_settled, {:error, reason}}) end
+      {:EXIT, _pid, _reason} ->
+        stop_cell(cell)
 
-    try do
-      executor.(resolve, reject)
-    catch
-      _, reason -> send(parent, {:promise_settled, {:error, reason}})
-    end
+      {:expire, token} when token == cell.token ->
+        stop_cell(cell)
 
-    # Wait for either resolve or reject to be called, and return or exit accordingly
-    receive do
-      {:promise_settled, {:ok, value}} ->
-        value
-
-      {:promise_settled, {:error, reason}} ->
-        # Exit with :shutdown so Erlang does not report this as a crash in the logs
-        exit({:shutdown, reason})
-    after
-      0 -> nil
+      _other ->
+        cell_loop(cell)
     end
   end
 
-  # --- Simplified Async Event Loops for Any / Race ---
+  # A resolve with a promise: take the outcome of that promise.
+  defp handle_settle(%{status: :pending} = cell, {:fulfilled, %__MODULE__{} = inner}) do
+    cond do
+      inner.pid == self() ->
+        settle(cell, {:rejected, %TypeError{message: "A promise cannot resolve to itself."}})
 
-  defp do_any([], errors), do: {:error, Enum.reverse(errors)}
+      is_pid(inner.pid) ->
+        %{cell | status: :adopting, adopt_ref: subscribe(inner.pid)}
 
-  defp do_any(tasks, errors) do
-    # Poll tasks quietly without throwing exceptions on rejection
-    {settled, pending} =
-      Task.yield_many(tasks, 50)
-      |> Enum.split_with(fn {_task, result} -> result != nil end)
-
-    pending_tasks = Enum.map(pending, fn {t, _} -> t end)
-
-    # Check if ANY task succeeded
-    case Enum.find(settled, fn
-           {_t, {:ok, {:error, _reason}}} -> false
-           {_t, {:ok, _value}} -> true
-           # coveralls-ignore-next-line
-           _ -> false
-         end) do
-      {_task, {:ok, value}} ->
-        shutdown_tasks(pending_tasks)
-        {:ok, value}
-
-      nil ->
-        # Collect errors and continue waiting for pending tasks
-        new_errors =
-          Enum.map(settled, fn
-            # coveralls-ignore-next-line
-            {_t, {:exit, {:shutdown, reason}}} -> reason
-            # coveralls-ignore-next-line
-            {_t, {:exit, reason}} -> reason
-            {_t, {:ok, {:error, reason}}} -> reason
-          end)
-
-        do_any(pending_tasks, errors ++ new_errors)
+      true ->
+        settle(cell, inner.state)
     end
   end
 
-  defp do_race(tasks) do
-    {settled, pending} =
-      Task.yield_many(tasks, 50)
-      |> Enum.split_with(fn {_task, result} -> result != nil end)
+  defp handle_settle(%{status: :pending} = cell, outcome), do: settle(cell, outcome)
+  defp handle_settle(cell, _outcome), do: cell
 
-    pending_tasks = Enum.map(pending, fn {t, _} -> t end)
+  defp settle(cell, outcome) do
+    Enum.each(cell.waiters, &deliver(&1, outcome))
+    delivered? = cell.waiters != []
 
-    if Enum.empty?(settled) do
-      # coveralls-ignore-next-line
-      do_race(pending_tasks)
-    else
-      shutdown_tasks(pending_tasks)
-
-      [{_task, result} | _] = settled
-
-      case result do
-        {:ok, {:error, reason}} -> {:error, reason}
-        {:ok, value} -> {:ok, value}
-        # coveralls-ignore-next-line
-        {:exit, {:shutdown, reason}} -> {:error, reason}
-        # coveralls-ignore-next-line
-        {:exit, reason} -> {:error, reason}
-      end
-    end
+    %{cell | status: outcome, adopt_ref: nil, waiters: [], handled?: handled?(cell, outcome)}
+    |> maybe_start_expiry(delivered?)
   end
 
-  defp shutdown_tasks(tasks) do
-    Enum.each(tasks, fn task -> Task.shutdown(task, :brutal_kill) end)
+  # A rejection after the stop of the owner has no report: the global
+  # object stopped, and the rejection often comes from that stop, as the
+  # rejection of the operations of a stream of the owner.
+  defp handled?(%{handled?: true}, _outcome), do: true
+  defp handled?(cell, {:rejected, _reason}), do: not Process.alive?(cell.owner)
+  defp handled?(_cell, _fulfilled), do: false
+
+  defp handle_subscribe(%{status: {_, _} = outcome} = cell, ref) do
+    deliver(ref, outcome)
+    maybe_start_expiry(%{cell | handled?: true}, true)
+  end
+
+  defp handle_subscribe(cell, ref), do: %{cell | waiters: [ref | cell.waiters], handled?: true}
+
+  defp handle_executor_exit(%{owner_down?: true} = cell, _reason) do
+    stop_cell(%{cell | executor: nil})
+  end
+
+  defp handle_executor_exit(%{status: :pending} = cell, reason) when reason != :normal do
+    settle(%{cell | executor: nil}, {:rejected, reason})
+  end
+
+  defp handle_executor_exit(cell, _reason), do: %{cell | executor: nil}
+
+  defp deliver(ref, outcome), do: send(ref, {:web_promise, ref, outcome})
+
+  defp maybe_start_expiry(%{expiry_started?: false, linger: linger} = cell, true)
+       when is_integer(linger) do
+    Process.send_after(self(), {:expire, cell.token}, linger)
+    %{cell | expiry_started?: true}
+  end
+
+  defp maybe_start_expiry(cell, _delivered?), do: cell
+
+  defp stop_cell(%{executor: executor} = cell) do
+    if is_pid(executor), do: Process.exit(executor, :kill)
+    report_unhandled(cell)
+    exit(:normal)
+  end
+
+  # The steps "notify about rejected promises" of the HTML Standard, at the
+  # stop of the promise: after the stop, no code can handle it. A handled
+  # promise has no other step, and a promise with no rejection also. See
+  # `tla/Promise.tla`.
+  defp report_unhandled(%{status: {:rejected, reason}, handled?: false, host: host}),
+    do: Report.rejection(%__MODULE__{pid: self()}, reason, host)
+
+  defp report_unhandled(_cell), do: :ok
+
+  defp public_status({_, _} = outcome), do: outcome
+  defp public_status(_pending_or_adopting), do: :pending
+
+  # ---------------------------------------------------------------------------
+  # Helpers
+  # ---------------------------------------------------------------------------
+
+  defp subscribe(pid) do
+    ref = Process.monitor(pid, alias: :reply_demonitor)
+    send(pid, {:subscribe, ref})
+    ref
+  end
+
+  defp settle_with({:fulfilled, value}, resolve, _reject), do: resolve.(value)
+  defp settle_with({:rejected, reason}, _resolve, reject), do: reject.(reason)
+
+  defp released_error do
+    %TypeError{
+      message:
+        "The promise is not available. Its owner stopped, or it released its outcome. " <>
+          "Keep the awaited value, or set a longer time in `config :web, linger: ms`."
+    }
   end
 end
 
 defimpl Inspect, for: Web.Promise do
   import Inspect.Algebra
 
-  def inspect(%Web.Promise{task: task}, opts) do
-    if is_pid(task.pid) and Process.alive?(task.pid) do
-      "#Web.Promise<pending>"
-    else
-      inspect_completed_from_mailbox(task, opts)
-    end
-  end
-
-  defp inspect_completed_from_mailbox(task, opts) do
-    case find_task_message(task) do
-      {:ok, {:error, reason}} ->
-        concat(["#Web.Promise<rejected: ", to_doc(reason, opts), ">"])
-
-      {:ok, {:ok, value}} ->
-        concat(["#Web.Promise<resolved: ", to_doc(value, opts), ">"])
-
-      {:ok, value} ->
-        concat(["#Web.Promise<resolved: ", to_doc(value, opts), ">"])
-
-      {:down, reason} ->
-        concat(["#Web.Promise<rejected: ", to_doc(reason, opts), ">"])
-
-      :not_found ->
-        "#Web.Promise<pending>"
-    end
-  end
-
-  defp find_task_message(task) do
-    case Process.info(self(), :messages) do
-      {:messages, messages} ->
-        Enum.find_value(messages, :not_found, fn
-          {ref, result} when ref == task.ref ->
-            {:ok, result}
-
-          # Handle our customized :shutdown exits gracefully
-          {:DOWN, ref, :process, _pid, {:shutdown, reason}} when ref == task.ref ->
-            {:down, reason}
-
-          {:DOWN, ref, :process, _pid, reason} when ref == task.ref ->
-            {:down, reason}
-
-          _other ->
-            false
-        end)
-
-      # coveralls-ignore-next-line
-      _ ->
-        # coveralls-ignore-next-line
-        :not_found
+  def inspect(%Web.Promise{} = promise, opts) do
+    case Web.Promise.peek(promise) do
+      {:fulfilled, value} -> concat(["#Web.Promise<resolved: ", to_doc(value, opts), ">"])
+      {:rejected, reason} -> concat(["#Web.Promise<rejected: ", to_doc(reason, opts), ">"])
+      :pending -> "#Web.Promise<pending>"
+      :released -> "#Web.Promise<released>"
     end
   end
 end

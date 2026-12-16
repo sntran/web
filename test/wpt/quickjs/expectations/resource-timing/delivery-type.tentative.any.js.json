@@ -1,0 +1,7 @@
+{
+  "harness": "OK",
+  "failures": {
+    "PerformanceResourceTiming deliveryType test, cross origin, TAO passes.": "scope: the library has no HTTP cache",
+    "PerformanceResourceTiming deliveryType test, same origin.": "scope: the library has no HTTP cache"
+  }
+}

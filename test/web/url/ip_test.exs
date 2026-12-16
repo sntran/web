@@ -1,15 +1,7 @@
 defmodule Web.URL.IPTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   alias Web.URL.IP
-
-  setup do
-    on_exit(fn ->
-      stop_host_cache_owner()
-    end)
-
-    :ok
-  end
 
   test "ip helpers cover invalid bracketed and non-ipv6 colon hosts" do
     assert IP.split_host_and_port("[::1") == {"[::1", ""}
@@ -24,39 +16,27 @@ defmodule Web.URL.IPTest do
     assert IP.normalize_host("9999999999999", "http:") == "9999999999999"
   end
 
-  test "ip host cache tolerates concurrent table creation" do
-    stop_host_cache_owner()
+  test "an IPv4 number has its value also with many leading zeros" do
+    zeros = String.duplicate("0", 100)
 
-    parent = self()
-
-    tasks =
-      for _ <- 1..64 do
-        Task.async(fn ->
-          send(parent, {:ready, self()})
-
-          receive do
-            :go -> IP.normalize_host("example.com", "http:")
-          end
-        end)
-      end
-
-    Enum.each(1..64, fn _ ->
-      assert_receive {:ready, _pid}, 1_000
-    end)
-
-    Enum.each(tasks, fn task ->
-      send(task.pid, :go)
-    end)
-
-    assert Enum.all?(Enum.map(tasks, &Task.await(&1, 10_000)), &(&1 == "example.com"))
-  after
-    stop_host_cache_owner()
+    assert IP.normalize_host("0x" <> zeros <> "ffffffff", "http:") == "255.255.255.255"
+    assert IP.normalize_host("0" <> zeros <> "37777777777", "http:") == "255.255.255.255"
+    assert IP.normalize_host("4294967295", "http:") == "255.255.255.255"
+    assert IP.normalize_host("0x" <> zeros, "http:") == "0.0.0.0"
+    assert IP.valid_host?("0x" <> zeros <> "ffffffff", "http:")
   end
 
-  defp stop_host_cache_owner do
-    case Process.whereis(:web_url_host_cache_owner) do
-      nil -> :ok
-      pid -> Process.exit(pid, :kill)
+  test "an IPv4 number of more than 2^32 - 1 is a failure, also with many digits" do
+    for host <- [
+          "4294967296",
+          "0x100000000",
+          "040000000000",
+          "1.0x" <> String.duplicate("f", 9),
+          "1." <> String.duplicate("9", 11),
+          "1.0" <> String.duplicate("7", 12),
+          "1.2.3." <> String.duplicate("9", 2_100_000)
+        ] do
+      refute IP.valid_host?(host, "http:"), host
     end
   end
 end

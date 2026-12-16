@@ -1,34 +1,54 @@
 defmodule Web do
   @moduledoc """
-  A Universal Fetch Library for Elixir.
+  The APIs of the Web platform on the BEAM: the functions of the global
+  object, and the macro `use Web`.
 
-  This module provides a Web-compliant Fetch API for Elixir, matching the WHATWG Fetch standard.
-  It supports zero-buffer streaming, abort signals, and an extensible dispatcher architecture.
+  This module has the functions of the global object of the Standards:
 
-  ## The "Web-First" DSL
+    * `fetch/2` of the Fetch Standard, and `connect/2` of the Sockets API
+      of WinterTC;
+    * `structured_clone/2`, `report_error/1`, `atob/1`, `btoa/1`, and the
+      timers `set_timeout/3`, `set_interval/3`, `clear_timeout/1`, and
+      `clear_interval/1` of the HTML Standard;
+    * `await/1` and `using/2`, for `await` and the declaration `using` of
+      ECMAScript.
 
-  The `Web` module provides a `__using__` macro that imports common functions and aliases:
+  The other APIs are in the modules of the library, for example
+  `Web.Request`, `Web.ReadableStream`, and `Web.SubtleCrypto`. Each
+  object with a state is a process, or a set of processes.
 
-  ```elixir
-  use Web
+  ## `use Web`
 
-  # Now you can use:
-  # fetch/1, fetch/2, await/1
-  # URL.new, Request.new, Response.new, AbortController.new, etc.
-  ```
+  `use Web` imports the functions of this module, and adds an alias for
+  each module of the API, for example `Request` for `Web.Request`.
+  `Web.SyntaxError` has no alias: the alias would hide the `SyntaxError` of
+  Elixir.
+
+      defmodule MyApp.Status do
+        use Web
+
+        def status(url) do
+          response = await(fetch(url, headers: Headers.new([{"accept", "text/html"}])))
+          response.status
+        end
+      end
 
   ## Examples
 
-      promise = Web.fetch("https://api.github.com/zen")
-      response = Web.await(promise)
-      is_struct(response, Web.Response)
-      true
+      iex> response = Web.await(Web.fetch("data:text/plain,hello"))
+      iex> {response.status, Web.await(Web.Response.text(response))}
+      {200, "hello"}
 
-      catch_exit(Web.await(Web.Promise.reject(:boom)))
+      iex> catch_exit(Web.await(Web.Promise.reject(:boom)))
       :boom
   """
 
+  alias Web.Dispatcher.HTTP
+  alias Web.Internal.Integrity
+  alias Web.Internal.LazyStream
+  alias Web.Internal.Report
   alias Web.Internal.StructuredData
+  alias Web.Internal.Timer
   alias Web.TypeError
 
   defmacro __using__(_opts) do
@@ -44,7 +64,16 @@ defmodule Web do
           atob: 1,
           btoa: 1,
           structured_clone: 1,
-          structured_clone: 2
+          structured_clone: 2,
+          report_error: 1,
+          set_timeout: 1,
+          set_timeout: 2,
+          set_timeout: 3,
+          set_interval: 1,
+          set_interval: 2,
+          set_interval: 3,
+          clear_timeout: 1,
+          clear_interval: 1
         ]
 
       import Web.DSL, only: [new: 2]
@@ -52,44 +81,75 @@ defmodule Web do
       alias Web.AbortableGovernor
       alias Web.AbortController
       alias Web.AbortSignal
+      alias Web.AggregateError
       alias Web.ArrayBuffer
       alias Web.AsyncContext
+      alias Web.AsyncIterator
       alias Web.Blob
       alias Web.BroadcastChannel
+      alias Web.ByteLengthQueuingStrategy
+      alias Web.CloseEvent
       alias Web.CompressionStream
       alias Web.Console
       alias Web.CountingGovernor
+      alias Web.CountQueuingStrategy
+      alias Web.Crypto
+      alias Web.CryptoKey
       alias Web.CustomEvent
       alias Web.DecompressionStream
       alias Web.DOMException
+      alias Web.ErrorEvent
+      alias Web.Event
+      alias Web.EventSource
       alias Web.EventTarget
       alias Web.File
       alias Web.FormData
       alias Web.Governor
+      alias Web.GovernorToken
       alias Web.Headers
+      alias Web.Iterator
+      alias Web.Lock
+      alias Web.LockManager
       alias Web.MessageChannel
       alias Web.MessageEvent
       alias Web.MessagePort
+      alias Web.Navigator
       alias Web.Performance
+      alias Web.PerformanceObserver
+      alias Web.PerformanceObserverEntryList
+      alias Web.PerformanceResourceTiming
+      alias Web.PerformanceServerTiming
       alias Web.Promise
+      alias Web.PromiseRejectionEvent
+      alias Web.QuotaExceededError
+      alias Web.RangeError
       alias Web.ReadableByteStreamController
       alias Web.ReadableStream
+      alias Web.ReadableStreamAsyncIterator
       alias Web.ReadableStreamBYOBReader
       alias Web.ReadableStreamBYOBRequest
       alias Web.ReadableStreamDefaultController
+      alias Web.ReadableStreamDefaultReader
       alias Web.Request
       alias Web.Response
       alias Web.Socket
+      alias Web.SubtleCrypto
+      alias Web.SuppressedError
       alias Web.Symbol
       alias Web.TextDecoder
       alias Web.TextDecoderStream
       alias Web.TextEncoder
       alias Web.TextEncoderStream
       alias Web.TransformStream
+      alias Web.TransformStreamDefaultController
       alias Web.TypeError
       alias Web.Uint8Array
       alias Web.URL
+      alias Web.URLPattern
       alias Web.URLSearchParams
+      alias Web.WebSocket
+      alias Web.WebSocketError
+      alias Web.WebSocketStream
       alias Web.WritableStream
       alias Web.WritableStreamDefaultController
       alias Web.WritableStreamDefaultWriter
@@ -99,7 +159,10 @@ defmodule Web do
   end
 
   @doc """
-  Awaits a `Web.Promise` and returns its fulfilled value.
+  Waits for a `Web.Promise` and returns its value, as `await` of ECMAScript.
+
+  If the promise rejects, the calling process exits with the reason. A
+  value that is not a promise is returned with no change, as in ECMAScript.
 
   ## Examples
 
@@ -108,39 +171,85 @@ defmodule Web do
 
       iex> catch_exit(Web.await(Web.Promise.reject(:not_found)))
       :not_found
+
+      iex> Web.await(:not_a_promise)
+      :not_a_promise
   """
-  defmacro await(expr) do
-    quote do
-      case unquote(expr) do
-        %Web.Promise{task: task} ->
-          try do
-            Task.await(task, :infinity)
-          catch
-            :exit, {{:shutdown, reason}, {Task, :await, _details}} ->
-              exit(reason)
-
-            :exit, reason ->
-              exit(reason)
-          end
-
-        other ->
-          raise "await: unexpected result: #{inspect(other)}"
-      end
-    end
-  end
+  @spec await(term()) :: term()
+  def await(%Web.Promise{} = promise), do: Web.Promise.await(promise)
+  def await(value), do: value
 
   @doc """
-  Runs a block with a disposable resource and guarantees `:dispose` runs after.
+  Runs a block with a resource, and releases the resource at the end of the
+  block, as the `using` declaration of ECMAScript.
 
-  Supports `using resource <- expression do ... end`,
-  `using resource = expression do ... end`, and `using expression do ... end`.
+  The three forms are:
+
+      using resource <- expression do ... end
+      using resource = expression do ... end
+      using expression do ... end
+
+  The macro returns the value of the block.
+
+  ## Rules
+
+    * The value of the expression must be disposable, or `nil`. See
+      `Web.Symbol` for the disposable values. For each other value, the
+      macro raises `Web.TypeError` and does not run the block.
+    * A `nil` value has no disposal: the block runs.
+    * The resource is released also when the block raises, throws, or
+      exits. The value that the block threw is thrown again after the
+      disposal.
+    * When the disposal fails, its error is raised. When the block failed
+      too, the macro raises `Web.SuppressedError` with the two errors.
+    * A disposal that returns a `Web.Promise` is awaited.
+
+  For more than one resource, put one `using` in a different one. The
+  resources are then released in the opposite sequence.
+
+  ## Examples
+
+      iex> use Web
+      iex> channel =
+      ...>   using channel <- BroadcastChannel.new("example") do
+      ...>     BroadcastChannel.post_message(channel, %{status: "started"})
+      ...>     channel
+      ...>   end
+      iex> BroadcastChannel.post_message(channel, "after the block")
+      ** (Web.DOMException) The BroadcastChannel is closed.
+
+      iex> use Web
+      iex> using value <- 5 do
+      ...>   value
+      ...> end
+      ** (Web.TypeError) The value is not disposable: 5
   """
   defmacro using(binding, do: block) do
     build_using(binding, block, __CALLER__)
   end
 
   @doc """
-  Decodes a Base64 string using forgiving Base64 semantics.
+  Decodes a string of Base64, as `atob(data)` of the HTML Standard.
+
+  The steps "forgiving-base64 decode" of the Infra Standard apply: the
+  function removes ASCII whitespace, and the padding `=` is optional. Each
+  byte of the result becomes one code point from U+0000 to U+00FF. Thus
+  the result is a UTF-8 string, as a JavaScript string with one code unit
+  for each byte.
+
+  Raises a `Web.DOMException` with the name `"InvalidCharacterError"` for
+  a string that is not valid Base64, as the HTML Standard specifies.
+
+  ## Examples
+
+      iex> Web.atob("aGVsbG8=")
+      "hello"
+
+      iex> Web.atob(" aGk ")
+      "hi"
+
+      iex> Web.atob("/w==")
+      "ÿ"
   """
   @spec atob(String.t()) :: String.t()
   def atob(string) when is_binary(string) do
@@ -150,16 +259,29 @@ defmodule Web do
       |> :binary.bin_to_list()
       |> List.to_string()
     else
-      :error ->
-        raise TypeError.exception("Failed to execute atob: malformed base64 input")
-
-      {:error, :invalid} ->
-        raise TypeError.exception("Failed to execute atob: malformed base64 input")
+      _error ->
+        raise Web.DOMException.new(
+                "Failed to execute atob: malformed base64 input",
+                "InvalidCharacterError"
+              )
     end
   end
 
   @doc """
-  Encodes a byte string into Base64.
+  Encodes a string as Base64, as `btoa(data)` of the HTML Standard.
+
+  Each code point of `string` must be from U+0000 to U+00FF: the function
+  encodes one byte for each code point. Raises a `Web.DOMException` with
+  the name `"InvalidCharacterError"` for a code point above U+00FF, as the
+  HTML Standard specifies.
+
+  ## Examples
+
+      iex> Web.btoa("hello")
+      "aGVsbG8="
+
+      iex> Web.btoa("ÿ")
+      "/w=="
   """
   @spec btoa(String.t()) :: String.t()
   def btoa(string) when is_binary(string) do
@@ -169,13 +291,72 @@ defmodule Web do
   end
 
   @doc """
-  Returns a structured clone of `value`.
+  Returns a structured clone of `value`, as `structuredClone()` of the HTML
+  Standard.
+
+  A `Web.MessagePort` and a `Web.BroadcastChannel` use the same algorithm
+  for each message.
+
+  ## The values that can be cloned
+
+  All data can be cloned: numbers, atoms, binaries, lists, tuples, maps, and
+  structs that have only data. An Elixir term cannot change, thus the clone
+  of such data is the same term.
+
+  A value that has an identity gets a new identity:
+
+    * a `Web.ArrayBuffer` and a `Web.Uint8Array`. A change of the clone,
+      such as a detach, does not change the source;
+    * a `Web.Blob` and a `Web.File`.
+
+  Two references to one of these values are two references to one new
+  value in the clone. A `Regex` is compiled again.
+
+  ## The values that cannot be cloned
+
+  The function raises `Web.DOMException` with the name `DataCloneError` for
+  a value that refers to something that runs: a pid, a port, a reference,
+  or a function. A `Web.Promise`, a `Web.AbortSignal`, a
+  `Web.AbortController`, a `Web.Request`, and a `Web.Response` cannot be
+  cloned in each of their states. A `Web.MessagePort`, a
+  `Web.ReadableStream`, a `Web.WritableStream`, and a `Web.TransformStream`
+  can only be transferred.
+
+  A struct of an interface that the Standards do not make serializable
+  cannot be cloned, as in a browser: a `Web.Headers`, a `Web.FormData`, a
+  `Web.TextDecoder`, a `Web.TextEncoder`, a `Web.URL`, a `Web.URLPattern`,
+  a `Web.URLSearchParams`, `Web.Performance` and its entries, and a
+  `Web.PerformanceObserverEntryList`.
+
+  ## Options
+
+    * `:transfer` - a list of `Web.ArrayBuffer`, `Web.MessagePort`,
+      `Web.ReadableStream`, `Web.WritableStream`, and `Web.TransformStream`
+      values to move, not to copy. The function detaches each buffer and
+      each port: the clone has the bytes of a buffer, and a new handle to a
+      port. The clone has a new stream for each stream, and the stream of
+      the list is locked: see "Transfer" in `Web.ReadableStream`. A stream
+      that is locked cannot be transferred.
+
+  The function changes nothing when it raises.
 
   ## Examples
 
-      iex> clone = Web.structured_clone(%{"items" => [1, 2, 3]})
-      iex> clone
-      %{"items" => [1, 2, 3]}
+      iex> Web.structured_clone(%{status: :ok, items: [1, 2, {3, "four"}]})
+      %{status: :ok, items: [1, 2, {3, "four"}]}
+
+      iex> buffer = Web.ArrayBuffer.new("hello")
+      iex> clone = Web.structured_clone(buffer, transfer: [buffer])
+      iex> {to_string(clone), Web.ArrayBuffer.detached?(buffer)}
+      {"hello", true}
+
+      iex> stream = Web.ReadableStream.from(["a", "b"])
+      iex> clone = Web.structured_clone(stream, transfer: [stream])
+      iex> {Enum.to_list(clone), Web.ReadableStream.locked?(stream)}
+      {["a", "b"], true}
+
+      iex> Web.structured_clone(self())
+      ** (Web.DOMException) A pid cannot be cloned.
   """
   @spec structured_clone(term(), keyword()) :: term()
   def structured_clone(value, options \\ []) do
@@ -183,31 +364,294 @@ defmodule Web do
   end
 
   @doc """
-  Opens a capability-gated TCP or TLS socket.
+  Reports `error` as an exception that no code caught, as `reportError(e)`
+  of the HTML Standard. `error` can be each term, as JavaScript can throw
+  each value. Returns `:ok`.
+
+  The steps "report an exception" make a `Web.ErrorEvent` with the type
+  `"error"`. Its `error` is `error`, and its `filename` and `lineno` are
+  the place of the call. The library uses the same steps for a listener of
+  an event that raises, throws, or exits, and for a callback of a timer
+  that fails.
+
+  A process is a global object, but not an `EventTarget`: the library has
+  no event `error` on the global object, and no `onerror` property. Thus
+  the report goes to `Logger`, at the level `:error`, with the metadata
+  `event` (the `Web.ErrorEvent`) and `crash_reason`: see `Web.ErrorEvent`.
+  A host that runs a script language on the library, and whose global
+  object is an `EventTarget`, gets the report instead: the host fires the
+  event `error` at its global object before the function returns, as the
+  Standard specifies.
+
+  ## Examples
+
+      iex> log = ExUnit.CaptureLog.capture_log(fn -> Web.report_error(%RuntimeError{message: "boom"}) end)
+      iex> log =~ "(RuntimeError) boom"
+      true
+  """
+  @spec report_error(term()) :: :ok
+  def report_error(error), do: Report.error(error)
+
+  @typedoc """
+  The handle of a timer of `set_timeout/3` or `set_interval/3`.
+
+  The HTML Standard gives a positive integer. The handle of the library is
+  an opaque term with the reference of the Erlang timer: the library keeps
+  no table of the timers. `clear_timeout/1` and `clear_interval/1` accept
+  the handle of each of the two functions.
+  """
+  @opaque timer :: Timer.handle()
+
+  @doc """
+  Runs `callback` with `arguments` after `timeout` milliseconds, as
+  `setTimeout(handler, timeout, ...arguments)` of the HTML Standard.
+  Returns the handle of the timer, for `clear_timeout/1`.
+
+  `callback` is a function of the arity `length(arguments)`. The library
+  does not run a string of code: it raises `Web.TypeError` for each other
+  value. `timeout` becomes a `long` as Web IDL specifies (the integer
+  part, modulo 2^32, as a signed number), and a timeout below 0 is 0.
+
+  The timer is a thin wrapper of an Erlang timer:
+
+    * The callback runs in a new short process at the time of the timer.
+      It has the `Web.AsyncContext` values of the call, and acts for the
+      global object of the caller: for example, its promises and its
+      streams have the owner of the promises of the caller, and a timer
+      that it sets is a timer of the caller.
+    * When the caller stops, its timers do not run their callbacks.
+    * An exception of the callback is reported with the steps of
+      `report_error/1`, with no crash report of the process.
+    * The callbacks of two timers can run at the same time, in different
+      processes. A host that runs a script language on the library runs
+      each callback as a task of its event loop instead, one at a time,
+      in the sequence of the HTML Standard.
+    * The Standard sets a short timeout of a timer in a deep chain of
+      timers to 4 ms. The library does not: the Standard also lets a timer
+      wait longer than its timeout, thus no program can depend on it.
+
+  ## Examples
+
+      iex> test = self()
+      iex> _timer = Web.set_timeout(fn message -> send(test, message) end, 10, [:done])
+      iex> receive do
+      ...>   message -> message
+      ...> end
+      :done
+  """
+  @spec set_timeout(function(), number(), list()) :: timer()
+  def set_timeout(callback, timeout \\ 0, arguments \\ []),
+    do: Timer.start(callback, timeout, arguments, false)
+
+  @doc """
+  Runs `callback` with `arguments` each `timeout` milliseconds, until a
+  clear, as `setInterval(handler, timeout, ...arguments)` of the HTML
+  Standard. Returns the handle of the timer, for `clear_interval/1`.
+
+  The rules of `set_timeout/3` apply. The next timeout starts at the end of
+  the callback: two callbacks of one interval never run at the same time.
+
+  ## Examples
+
+      iex> test = self()
+      iex> timer = Web.set_interval(fn -> send(test, :tick) end, 5)
+      iex> receive do
+      ...>   :tick -> Web.clear_interval(timer)
+      ...> end
+      :ok
+  """
+  @spec set_interval(function(), number(), list()) :: timer()
+  def set_interval(callback, timeout \\ 0, arguments \\ []),
+    do: Timer.start(callback, timeout, arguments, true)
+
+  @doc """
+  Stops the timer of `handle`, as `clearTimeout(id)` of the HTML Standard:
+  its callback does not run, also when its time came and its callback
+  waits for its turn. Returns `:ok`.
+
+  The handle of a timer of `set_interval/3` is also correct. A handle of a
+  timer that is not active, and `nil`, change nothing. A callback that
+  runs now runs to its end.
+
+  ## Examples
+
+      iex> timer = Web.set_timeout(fn -> raise "not called" end, 60_000)
+      iex> Web.clear_timeout(timer)
+      :ok
+      iex> Web.clear_timeout(nil)
+      :ok
+  """
+  @spec clear_timeout(timer() | nil) :: :ok
+  def clear_timeout(handle), do: Timer.clear(handle)
+
+  @doc """
+  Stops the timer of `handle`, as `clearInterval(id)` of the HTML
+  Standard. This is `clear_timeout/1`.
+  """
+  @spec clear_interval(timer() | nil) :: :ok
+  def clear_interval(handle), do: Timer.clear(handle)
+
+  @doc """
+  Opens a TCP or TLS socket, as `connect(address, options)` of the Sockets
+  API of WinterTC.
+
+  `address` is a string `"host:port"`, or a `SocketAddress`: a map or a
+  keyword list with `:hostname` and `:port`. The options are the members
+  of `SocketOptions`: `:secure_transport` (`"off"`, the default, `"on"`,
+  or `"starttls"`), `:allow_half_open`, `:sni`, and `:alpn`. See
+  `Web.Socket` for each member and for the settings of the application. A
+  dictionary of Web IDL ignores each other member.
+
+  Raises a `SocketError` (a `Web.TypeError`) for an address or an option
+  that is not valid. The socket connects after the call: see the promise
+  `opened`.
   """
   @spec connect(String.t() | map() | keyword(), map() | keyword()) :: Web.Socket.t()
   def connect(address, options \\ %{}) do
+    # `Web.Socket` raises the `SocketError` for options that are not a
+    # dictionary.
+    options = if is_list(options) or is_map(options), do: socket_options(options), else: options
     Web.Socket.start_socket(self(), address, options)
   end
 
+  # The members of `SocketOptions` that the library has.
+  defp socket_options(options),
+    do: options |> Map.new() |> Map.take([:secure_transport, :allow_half_open, :sni, :alpn])
+
   @doc """
-  Initiates a network fetch.
+  Starts a fetch, as `fetch(input, init)` of the Fetch Standard.
 
-  Matches the Javascript Fetch API standard.
+  ## Arguments
 
-  ## Parameters
-    - `input`: A string representing the URL, OR a pre-constructed `Web.Request` struct.
-    - `init`: A keyword list of options (ignored if `input` is already a Request struct).
-      - `:method` (String.t | atom) - HTTP method (default: "GET").
-      - `:headers` (Map.t | List.t | Web.Headers.t) - Request headers.
-      - `:body` (any) - Request payload.
-      - `:redirect` (`"follow" | "error" | "manual"`) - Redirect handling mode.
-      - `:signal` (`Web.AbortSignal.t()` | pid | reference) - Optional abort signal.
-      - `:dispatcher` (module) - Optional override for the request handler.
+    - `input` - a URL as a string, a `Web.URL`, or a `Web.Request`.
+    - `init` - a keyword list with the members of `RequestInit`: see
+      `Web.Request.new/2`. Each option replaces the value of an input
+      request. For example:
+      - `:method` - the HTTP method, a string or an atom. The default is
+        `"GET"`.
+      - `:headers` - a `Web.Headers`, a map, or a list of pairs.
+      - `:body` - the body of the request: see `Web.Request.new/2`.
+      - `:redirect` - `"follow"` (the default), `"error"`, or `"manual"`.
+      - `:integrity` - the integrity metadata: see "Integrity".
+      - `:signal` - a `Web.AbortSignal`. `nil` is `null`: the fetch does
+        not follow the signal of an input request. Each other value gives a
+        rejection with `Web.TypeError`.
 
-  ## Returns
-    - `%Web.Promise{}` resolving to `Web.Response.t()` on success.
-    - The promise rejects with `reason` on failure.
+  ## The schemes
+
+  The steps "scheme fetch" of the Fetch Standard:
+
+    - `http:` and `https:` - an HTTP request on a pool of connections.
+    - `blob:` - the blob of a URL from `Web.URL.create_object_url/1`. A
+      `Range` header of one range gives the status 206 and the bytes of the
+      range.
+    - `about:` - `about:blank` gives the status 200, the header
+      `Content-Type: text/html;charset=utf-8`, and an empty body. Each
+      other `about:` URL gives a network error.
+    - `data:` - the steps "data: URL processor" give the body and the header
+      `Content-Type`: the MIME type of the URL, or
+      `text/plain;charset=US-ASCII`. The body is percent-decoded, and a
+      MIME type that ends with `;base64` gives the forgiving-base64 decode
+      of the body. A URL with no `,` or with a body that is not valid
+      base64 gives a network error.
+    - `file:` and each other scheme, for example `tcp:` - a network error.
+      The fetch makes no connection. For a TCP connection with no HTTP, use
+      `connect/2`.
+
+  ## The header fields
+
+  A server runtime has no guard for the forbidden request-header names of
+  the Fetch Standard, as Node.js and Deno. But a header field that changes
+  the framing of the request can make the server read a part of the body
+  as a second request (request smuggling). Thus `fetch` of an `http:` or
+  `https:` URL applies the rules of undici, the `fetch` of Node.js, before
+  it makes a connection. A request that does not obey them rejects with
+  `Web.TypeError`:
+
+    - `Content-Length` - a decimal number, and each value the same. A body
+      of a known length must have that length, and the request has one
+      field. A request with no body can have only `0`. A body from a stream
+      goes with no chunked coding: when the stream gives more or fewer
+      bytes, the request fails and its connection closes.
+    - `Transfer-Encoding`, `Keep-Alive`, `Upgrade`, and `Expect` - refused.
+    - `Connection` - only `close` or `keep-alive`. With `close`, the
+      connection closes at the end of the response.
+    - `Host` - it stays for the origin of the URL. A redirect to a
+      different origin removes it, with `Authorization`, `Cookie`, and
+      `Proxy-Authorization`.
+
+  ## Integrity
+
+  The option `:integrity` is the integrity metadata of the Fetch Standard,
+  for example `"sha256-" <> Base.encode64(:crypto.hash(:sha256, body))`.
+  When it is not `""`, the fetch reads the full body, and the promise
+  fulfils only when the body matches a digest of the strongest algorithm
+  of the metadata (`sha256`, `sha384`, or `sha512`), as W3C Subresource
+  Integrity specifies. The response then has the bytes as its body. A
+  body that does not match, and a response with no body, give a network
+  error. A digest can be base64 or base64url, and options after `?` have
+  no effect. Metadata with no known algorithm gives no check.
+
+  ## Result
+
+  A `Web.Promise` that fulfils with a `Web.Response`. The function does
+  not raise. Each failure is a rejection of the promise:
+
+    - `Web.TypeError` for input that `Web.Request.new/2` refuses. The
+      function then makes no connection.
+    - The reason of the signal, when the signal aborts the request.
+    - `Web.TypeError` with the failure in the field `cause`, for each
+      network failure. An error of the socket has the reason of
+      Erlang/OTP: for example `:econnrefused`, `:timeout`, `:closed`, or
+      `{:tls_alert, {alert, text}}`. An error of the HTTP protocol is
+      `{:http1, reason}` or `{:http2, reason}`. A failure of the proxy
+      of the setting `:proxy` before its tunnel is open is
+      `{:proxy, reason}`: for example `{:proxy, :econnrefused}`, or
+      `{:proxy, {:status, 407}}` for an answer that is not 2xx. A
+      response with the status 407 is also `{:proxy, {:status, 407}}`:
+      the Fetch Standard makes it a network error when no user can
+      give the credentials of the proxy.
+    - `Web.TypeError` with the cause `{:invalid_request_header, name}` or
+      `:content_length_mismatch` for a header field that `fetch` refuses
+      (see "The header fields"), `:redirect_credentials` for a redirect to
+      a URL with a user name or a password, and `:integrity_mismatch` for a
+      body that does not match the integrity metadata.
+
+  ## Settings
+
+  The Fetch Standard has no time limit for a request. Use
+  `Web.AbortSignal.timeout/1` for a limit. These settings limit the wait
+  for the network. A request that waits longer rejects with the cause
+  `:timeout`, and the value `:infinity` removes a limit:
+
+    - `config :web, connect_timeout: ms` - the time to open a connection:
+      the look-up, the connects, and TLS. The default is 10000 ms.
+    - `config :web, receive_timeout: ms` - the time to wait for the
+      response headers, or for the next part of a body. The default is
+      300000 ms.
+
+  These settings limit the memory of a response body:
+
+    - `config :web, max_content_codings: count` - the largest number of
+      content codings in the headers `Content-Encoding` of a response,
+      also codings that the library does not know. The default is 5, as
+      in curl. A response with more codings rejects with the cause
+      `:too_many_content_codings`: each coding has a decoder, and each
+      decoder takes memory.
+    - `config :web, max_body_size: bytes` - the largest body, after the
+      content decoding, that a read of all the bytes takes: for example
+      `Web.Response.text/1`. The default is `:infinity` (no limit). A
+      larger body rejects the read with `Web.TypeError`, and the read
+      cancels the body: the connection closes, and the decoder stops. A
+      read of the stream of the body has no limit, because it has
+      backpressure.
+
+  A `zstd` body with a window larger than 8 MiB is not valid, as RFC 9659
+  specifies for HTTP: a read of the body rejects with `Web.TypeError`.
+
+  The setting `config :web, proxy: proxy` selects an HTTP proxy. The
+  default `:system` reads the environment variables of the proxy. See the
+  README for the other settings of the HTTP client.
 
   ## Examples
 
@@ -221,85 +665,176 @@ defmodule Web do
   """
   @spec fetch(String.t() | Web.URL.t() | Web.Request.t(), keyword()) ::
           Web.Promise.t()
-  def fetch(input, init \\ [])
+  def fetch(input, init \\ []) do
+    request = Web.Request.new(input, init)
+    :ok = Web.Request.ensure_body_usable!(request)
 
-  def fetch(%Web.Request{} = request, _init) do
-    Web.AbortSignal.check!(request.signal)
-    fetch_request(request)
-  catch
-    :throw, {:abort, reason} ->
-      Web.Promise.reject(reason)
+    try do
+      Web.AbortSignal.check!(request.signal)
+    catch
+      :throw, {:abort, reason} -> abort_fetch(request, reason)
+    else
+      :ok -> request |> fetch_request() |> check_integrity(request)
+    end
+  rescue
+    # Input that the `Request` constructor refuses gives a rejection, as the
+    # Fetch Standard specifies. The function makes no connection.
+    error in [TypeError] -> Web.Promise.reject(error)
   end
 
-  def fetch(%Web.URL{} = input, init) do
-    fetch(Web.Request.new(input, init))
+  # The steps "abort the fetch() call" for a signal that is aborted before
+  # the fetch starts: the promise rejects with the abort reason, and a body
+  # of the request that is a stream gets a cancel with the same reason.
+  defp abort_fetch(%Web.Request{body: %Web.ReadableStream{} = body}, reason) do
+    promise = Web.Promise.reject(reason)
+    _cancel = Web.ReadableStream.cancel(body, reason)
+    promise
   end
 
-  def fetch(input, init) when is_binary(input) do
-    fetch(Web.Request.new(input, init))
+  defp abort_fetch(_request, reason), do: Web.Promise.reject(reason)
+
+  # The process of an HTTP request is the promise of `fetch`: see
+  # `Web.Dispatcher.RequestProcess`.
+  defp fetch_request(%Web.Request{dispatcher: dispatcher} = request)
+       when dispatcher in [nil, HTTP] do
+    module = dispatcher || Web.Resolver.resolve(request.url)
+    module.__start__(request, &fetch_error(&1, request))
   end
 
-  defp fetch_request(request) do
+  defp fetch_request(request), do: fetch_with_executor(request)
+
+  # The step of "main fetch" of the Fetch Standard for a request with
+  # integrity metadata: the fetch reads the full body, and the promise
+  # fulfils only when the bytes match the metadata (W3C Subresource
+  # Integrity, see `Web.Internal.Integrity`). A response with no body, or
+  # with bytes that do not match, is a network error. The response gets the
+  # bytes as its body. A failure of the body, or an abort, rejects the
+  # promise as the read of the body rejects.
+  defp check_integrity(promise, %Web.Request{integrity: ""}), do: promise
+
+  defp check_integrity(promise, request),
+    do: Web.Promise.then(promise, &integrity_response(&1, request))
+
+  defp integrity_response(%Web.Response{body: nil}, request),
+    do: Web.Promise.reject(fetch_error(:integrity_mismatch, request))
+
+  defp integrity_response(response, request) do
+    Web.Body.__read_all_bytes__(response.body, fn bytes ->
+      if Integrity.bytes_match?(bytes, request.integrity) do
+        lazy = LazyStream.new({:bytes, bytes}, request.signal)
+        {:ok, %{response | body: %Web.ReadableStream{lazy: lazy}}}
+      else
+        {:error, fetch_error(:integrity_mismatch, request)}
+      end
+    end)
+  end
+
+  defp fetch_with_executor(request) do
     Web.Promise.new(fn resolve, reject ->
       try do
         case do_fetch_with_signal(request) do
           {:ok, response} -> resolve.(response)
-          {:error, reason} -> reject.(reason)
+          {:error, reason} -> reject.(fetch_error(reason, request))
         end
       catch
-        # coveralls-ignore-next-line
+        # A dispatcher throws this when the signal aborts the request.
         :throw, {:abort, reason} -> reject.(reason)
       end
     end)
   end
 
-  defp do_fetch_with_signal(%Web.Request{signal: %Web.AbortSignal{} = signal} = request) do
-    Web.AsyncContext.with_signal(signal, fn ->
-      do_fetch(request)
-    end)
+  # The Fetch Standard has two forms of rejection: the abort reason of the
+  # signal, and `TypeError` for each other failure. The field `cause` of the
+  # `TypeError` has the failure of the dispatcher.
+  # The signal of a request is a `Web.AbortSignal`: see `Web.Request.new/2`.
+  defp fetch_error(:aborted, %Web.Request{signal: signal}) do
+    Web.AbortSignal.reason(signal) || Web.AbortSignal.default_reason()
   end
 
-  defp do_fetch_with_signal(%Web.Request{} = request) do
-    do_fetch(request)
+  defp fetch_error(%Web.DOMException{} = error, _request), do: error
+  defp fetch_error(%Web.WebSocketError{} = error, _request), do: error
+  defp fetch_error(%TypeError{} = error, _request), do: error
+
+  defp fetch_error(reason, _request) do
+    TypeError.exception(message: "fetch failed" <> fetch_error_detail(reason), cause: reason)
   end
 
-  defp do_fetch(request) do
+  defp fetch_error_detail(:redirect_error), do: ": the redirect mode is \"error\""
+  defp fetch_error_detail(:too_many_redirects), do: ": too many redirects"
+
+  defp fetch_error_detail(:redirect_stream_body),
+    do: ": a redirect cannot send a stream body again"
+
+  defp fetch_error_detail(:redirect_unsupported_scheme),
+    do: ": the redirect URL must be HTTP or HTTPS"
+
+  defp fetch_error_detail(:redirect_invalid_location), do: ": the redirect URL is not valid"
+
+  defp fetch_error_detail(:redirect_credentials),
+    do: ": the redirect URL includes credentials"
+
+  defp fetch_error_detail({:invalid_request_header, name}),
+    do: ": fetch does not send the request header #{inspect(name)} with this value"
+
+  defp fetch_error_detail(:content_length_mismatch),
+    do: ": the length of the request body is not its Content-Length"
+
+  defp fetch_error_detail(:integrity_mismatch),
+    do: ": the response body does not match the integrity metadata"
+
+  defp fetch_error_detail({:scheme_not_supported, scheme}),
+    do: ": the library cannot fetch a URL with the scheme #{inspect(scheme)}"
+
+  defp fetch_error_detail(:bad_port), do: ": the port of the URL is a bad port"
+  defp fetch_error_detail(:about_url_not_blank), do: ": the only about: URL is about:blank"
+  defp fetch_error_detail(:data_url_not_valid), do: ": the data: URL is not valid"
+
+  defp fetch_error_detail(:timeout), do: ": the server did not answer in time"
+
+  defp fetch_error_detail(:too_many_content_codings),
+    do: ": the response has more content codings than the setting max_content_codings"
+
+  defp fetch_error_detail(_reason), do: ""
+
+  # The streams that the dispatcher makes get the source of the signal of the
+  # request as their ambient signal: an abort puts them in the errored
+  # state. A signal that no abort can reach changes nothing.
+  defp do_fetch_with_signal(%Web.Request{signal: signal} = request) do
+    case Web.AbortSignal.__source__(signal) do
+      nil -> do_fetch(request)
+      source -> Web.AsyncContext.with_signal(source, fn -> do_fetch(request) end)
+    end
+  end
+
+  # A different dispatcher in the internal field `dispatcher` of the
+  # request. The field is not a part of the public API: the tests set it.
+  defp do_fetch(%Web.Request{dispatcher: dispatcher} = request) do
     Web.AbortSignal.check!(request.signal)
-
-    dispatcher =
-      request.dispatcher ||
-        Web.Resolver.resolve(request.url)
-
     dispatcher.fetch(request)
   end
 
   defp build_using({operator, _meta, [pattern, resource]}, block, caller)
        when operator in [:<-, :=] do
-    resource_var = Macro.unique_var(:using_resource, caller.module || __MODULE__)
-
-    quote do
-      unquote(resource_var) = unquote(resource)
-      unquote(pattern) = unquote(resource_var)
-
-      try do
-        unquote(block)
-      after
-        Web.Symbol.Protocol.symbol(unquote(resource_var), Web.Symbol.dispose(), [])
-      end
-    end
+    using_ast(pattern, resource, block, caller)
   end
 
   defp build_using(resource, block, caller) do
+    using_ast(quote(do: _), resource, block, caller)
+  end
+
+  # The match of the pattern is in the function: the resource is released
+  # also when the match fails.
+  defp using_ast(pattern, resource, block, caller) do
     resource_var = Macro.unique_var(:using_resource, caller.module || __MODULE__)
 
     quote do
       unquote(resource_var) = unquote(resource)
+      :ok = Web.Symbol.check_disposable!(unquote(resource_var))
 
-      try do
+      Web.Symbol.run_using(unquote(resource_var), fn ->
+        unquote(pattern) = unquote(resource_var)
         unquote(block)
-      after
-        Web.Symbol.Protocol.symbol(unquote(resource_var), Web.Symbol.dispose(), [])
-      end
+      end)
     end
   end
 
@@ -311,25 +846,48 @@ defmodule Web do
         [codepoint | acc]
 
       _codepoint, _acc ->
-        raise TypeError.exception(
-                "Failed to execute btoa: input contains characters outside the Latin1 range"
+        raise Web.DOMException.new(
+                "Failed to execute btoa: input contains characters outside the Latin1 range",
+                "InvalidCharacterError"
               )
     end)
     |> Enum.reverse()
     |> :erlang.list_to_binary()
   end
 
+  defp base64_text?(<<char, rest::binary>>)
+       when char in ?A..?Z or char in ?a..?z or char in ?0..?9 or char in [?+, ?/, ?=],
+       do: base64_text?(rest)
+
+  defp base64_text?(<<>>), do: true
+  defp base64_text?(_text), do: false
+
+  # A "=", one character or more, and then a character that is not "=".
+  defp data_after_padding?(text) do
+    case :binary.match(text, "=") do
+      :nomatch ->
+        false
+
+      {index, 1} ->
+        tail_start = index + 2
+
+        tail_start < byte_size(text) and
+          binary_part(text, tail_start, byte_size(text) - tail_start) |> String.replace("=", "") !=
+            ""
+    end
+  end
+
   defp normalize_base64(string) do
-    trimmed = String.replace(string, ~r/[\t\n\f\r ]+/, "")
+    trimmed = :binary.replace(string, ["\t", "\n", "\f", "\r", " "], "", [:global])
 
     cond do
       trimmed == "" ->
         {:ok, ""}
 
-      Regex.match?(~r/[^A-Za-z0-9+\/=]/, trimmed) ->
+      not base64_text?(trimmed) ->
         {:error, :invalid}
 
-      Regex.match?(~r/=.+[^=]/, trimmed) ->
+      data_after_padding?(trimmed) ->
         {:error, :invalid}
 
       true ->

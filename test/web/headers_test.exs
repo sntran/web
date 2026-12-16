@@ -2,6 +2,8 @@ defmodule Web.HeadersTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  import Web.Test.Dynamic, only: [dynamic: 1]
+
   alias Web.Headers
 
   describe "new/1" do
@@ -39,7 +41,64 @@ defmodule Web.HeadersTest do
       headers = Headers.new(%{key: :val})
       assert Headers.get(headers, "KEY") == "val"
     end
+
+    # The steps "fill" of the Fetch Standard append each pair in its
+    # sequence: new/1 gives the headers of append/3, pair by pair.
+    property "gives the headers of an append of each pair in its sequence" do
+      check all(pairs <- list_of(header_pair(), max_length: 30)) do
+        appended =
+          Enum.reduce(pairs, Headers.new(), fn {name, value}, headers ->
+            Headers.append(headers, name, value)
+          end)
+
+        assert Headers.new(pairs) == appended
+
+        assert Headers.new(Map.new(pairs)) ==
+                 Enum.reduce(Map.new(pairs), Headers.new(), &append/2)
+      end
+    end
+
+    test "raises at the first pair that is not valid, as append/3" do
+      assert_raise Web.TypeError, ~r/Invalid header name/, fn ->
+        Headers.new([{"a", "1"}, {"b c", "2"}, {"d", <<0>>}])
+      end
+
+      assert_raise Web.TypeError, ~r/Invalid header value/, fn ->
+        Headers.new([{"a", "1"}, {"d", "x\ny"}, {"b c", "2"}])
+      end
+    end
   end
+
+  describe "the headers of a response of the HTTP client" do
+    # The HTTP client gives the field lines of a response in their sequence,
+    # with each name in lower case. The values of a name keep their
+    # sequence, also when other names come between them.
+    property "keep the sequence of the values of each name" do
+      check all(lines <- list_of(network_line(), max_length: 40)) do
+        headers = Headers.__network__(lines)
+
+        for {name, _value} <- lines do
+          assert Map.fetch!(headers.data, name) == for({^name, value} <- lines, do: value)
+        end
+
+        assert map_size(headers.data) == length(Enum.uniq_by(lines, &elem(&1, 0)))
+        assert headers.guard == "none"
+      end
+    end
+
+    test "gives the values of set-cookie in their sequence" do
+      lines = [{"set-cookie", "a=1"}, {"x", "y"}, {"set-cookie", "b=2"}, {"set-cookie", "c=3"}]
+      assert Headers.get_set_cookie(Headers.__network__(lines)) == ["a=1", "b=2", "c=3"]
+    end
+  end
+
+  defp append({name, value}, headers), do: Headers.append(headers, name, value)
+
+  defp header_pair do
+    tuple({member_of(["a", "A", "b", "B", "set-cookie", "Set-Cookie"]), string(:alphanumeric)})
+  end
+
+  defp network_line, do: tuple({member_of(["a", "b", "set-cookie"]), string(:alphanumeric)})
 
   describe "header operations" do
     test "set/get/has/delete are case-insensitive" do
@@ -81,12 +140,42 @@ defmodule Web.HeadersTest do
 
       assert Headers.get(headers, "set-cookie") == "a=1, b=2"
       assert Headers.get_set_cookie(headers) == ["a=1", "b=2"]
-      assert Headers.getSetCookie(headers) == ["a=1", "b=2"]
     end
 
-    test "missing headers return nil by default" do
+    # The steps "sort and combine" of the Fetch Standard.
+    test "the iteration gives each set-cookie value as a pair, and joins the other values" do
+      headers =
+        Headers.new([
+          {"set-cookie", "b=2"},
+          {"x-list", "1"},
+          {"Set-Cookie", "a=1"},
+          {"x-list", "2"},
+          {"accept", "*/*"}
+        ])
+
+      expected = [
+        {"accept", "*/*"},
+        {"set-cookie", "b=2"},
+        {"set-cookie", "a=1"},
+        {"x-list", "1, 2"}
+      ]
+
+      assert Enum.to_list(Headers.entries(headers)) == expected
+      assert Enum.to_list(headers) == expected
+      assert Enum.count(headers) == 4
+
+      assert Enum.to_list(Headers.keys(headers)) == [
+               "accept",
+               "set-cookie",
+               "set-cookie",
+               "x-list"
+             ]
+
+      assert Enum.to_list(Headers.values(headers)) == ["*/*", "b=2", "a=1", "1, 2"]
+    end
+
+    test "a missing header gives nil (null)" do
       assert Headers.get(Headers.new(), "missing") == nil
-      assert Headers.get(Headers.new(), "missing", :default) == :default
     end
   end
 
@@ -159,6 +248,252 @@ defmodule Web.HeadersTest do
     end
   end
 
+  describe "the checks of the Fetch Standard" do
+    test "refuse a name that is not an HTTP token, in each function" do
+      headers = Headers.new(%{"a" => "1"})
+
+      for name <- ["", "bad name", "a:b", "a\r\n", "é", "a(b", %{}, {"a"}] do
+        for fun <- [
+              fn -> Headers.new([{name, "x"}]) end,
+              fn -> Headers.append(headers, name, "x") end,
+              fn -> Headers.set(headers, name, "x") end,
+              fn -> Headers.get(headers, name) end,
+              fn -> Headers.has(headers, name) end,
+              fn -> Headers.delete(headers, name) end
+            ] do
+          assert_raise Web.TypeError, ~r/Invalid header name/, fun
+        end
+      end
+    end
+
+    test "convert nil to the text \"null\" and a number to its text, as a ByteString" do
+      headers = Headers.new([{nil, nil}, {1, 2}])
+
+      assert Enum.to_list(Headers.entries(headers)) == [{"1", "2"}, {"null", "null"}]
+      assert Headers.get(headers, nil) == "null"
+      assert Headers.has(headers, 1)
+      assert headers |> Headers.set(nil, "x") |> Headers.get("null") == "x"
+      assert headers |> Headers.append("a", nil) |> Headers.get("a") == "null"
+      refute headers |> Headers.delete(nil) |> Headers.has("null")
+    end
+
+    test "accept each character of an HTTP token in a name" do
+      name = "!#$%&'*+-.^_`|~09AZaz"
+      headers = Headers.new([{name, "x"}])
+      assert Headers.get(headers, name) == "x"
+      assert Enum.to_list(Headers.keys(headers)) == [String.downcase(name)]
+    end
+
+    test "refuse a value with a NUL, CR, or LF character" do
+      for value <- ["a\r\nb: c", "a\nb", "a\rb", <<"a", 0, "b">>] do
+        assert_raise Web.TypeError, ~r/Invalid header value/, fn ->
+          Headers.new([{"x-test", value}])
+        end
+
+        assert_raise Web.TypeError, ~r/Invalid header value/, fn ->
+          Headers.set(Headers.new(), "x-test", value)
+        end
+      end
+
+      assert_raise Web.TypeError, ~r/Invalid header value/, fn ->
+        Headers.new([{"x-test", %{}}])
+      end
+    end
+
+    test "remove the HTTP whitespace at the two ends of a value" do
+      headers = Headers.new([{"x-test", " \t\r\n a  b \n\r\t "}, {"x-empty", " \t "}])
+      assert Headers.get(headers, "x-test") == "a  b"
+      assert Headers.get(headers, "x-empty") == ""
+    end
+
+    test "accept a value that is a number or an atom" do
+      headers = Headers.new([{"content-length", 12}, {"x-flag", true}])
+      assert Headers.get(headers, "content-length") == "12"
+      assert Headers.get(headers, "x-flag") == "true"
+    end
+
+    test "append the values of map keys that are the same name" do
+      headers = Headers.new(%{"X-Test" => "1", "x-test" => "2"})
+      assert Headers.get(headers, "x-test") |> String.split(", ") |> Enum.sort() == ["1", "2"]
+    end
+
+    test "refuse input that is not a collection of pairs" do
+      assert_raise Web.TypeError, ~r/Each header must be a pair/, fn ->
+        Headers.new(["a"])
+      end
+
+      assert_raise Web.TypeError, ~r/Headers must be/, fn -> Headers.new(dynamic("a: b")) end
+    end
+
+    # The input can have a value with credentials: the message shows its
+    # type.
+    test "the message of an error for input that is not a collection of pairs gives its type" do
+      for {input, type} <- [
+            {["authorization: secret"], "a bitstring"},
+            {[{"cookie", "secret", "x"}], "a tuple"},
+            {[%{"cookie" => "secret"}], "a map"},
+            {[7], "7"}
+          ] do
+        error = assert_raise Web.TypeError, fn -> Headers.new(input) end
+        assert error.message == "Each header must be a pair of a name and a value, got: #{type}"
+      end
+
+      for {input, type} <- [{"cookie: secret", "a bitstring"}, {{"cookie", "secret"}, "a tuple"}] do
+        error = assert_raise Web.TypeError, fn -> Headers.new(dynamic(input)) end
+        assert error.message =~ "got: #{type}"
+        refute error.message =~ "secret"
+      end
+    end
+
+    test "the message of an error shows no value of a field with credentials" do
+      for name <- ["Authorization", "proxy-authorization", "COOKIE", "Set-Cookie"],
+          value <- ["Bearer secret\nX-Injected: 1", <<"secret", 0>>, %{token: "secret"}] do
+        for fun <- [
+              fn -> Headers.new([{name, value}]) end,
+              fn -> Headers.set(Headers.new(), name, value) end,
+              fn -> Headers.append(Headers.new(), name, value) end
+            ] do
+          error = assert_raise Web.TypeError, fun
+          assert error.message == ~s(Invalid header value: "[REDACTED]")
+        end
+      end
+
+      # The value of another field shows.
+      error = assert_raise Web.TypeError, fn -> Headers.new([{"x-test", "a\nb"}]) end
+      assert error.message == ~s(Invalid header value: "a\\nb")
+      error = assert_raise Web.TypeError, fn -> Headers.new([{"x-test", {:a}}]) end
+      assert error.message == "Invalid header value: a tuple"
+    end
+
+    property "the message of an error has no value of a field with credentials, in each case" do
+      name =
+        member_of(["authorization", "proxy-authorization", "cookie", "set-cookie"])
+        |> bind(fn name ->
+          name
+          |> String.length()
+          |> then(&list_of(boolean(), length: &1))
+          |> map(&case_of(name, &1))
+        end)
+
+      check all(
+              name <- name,
+              secret <- string(:alphanumeric, min_length: 8),
+              forbidden <- member_of(["\n", "\r", <<0>>]),
+              prefix <- string([0x21..0x7E])
+            ) do
+        error =
+          assert_raise Web.TypeError, fn ->
+            Headers.new([{name, prefix <> secret <> forbidden <> "x"}])
+          end
+
+        refute error.message =~ secret
+      end
+    end
+
+    property "a valid name and value are kept, with the name in lowercase" do
+      token = string([?a..?z, ?A..?Z, ?0..?9, ?-, ?_], min_length: 1)
+      value = string([0x21..0x7E], min_length: 1)
+
+      check all(name <- token, value <- value) do
+        headers = Headers.new([{name, value}])
+        assert Headers.get(headers, name) == value
+        assert Headers.has(headers, String.upcase(name))
+        assert Enum.to_list(headers) == [{String.downcase(name), value}]
+      end
+    end
+
+    property "each text is accepted with the standard result, or raises TypeError" do
+      check all(name <- string(:printable), value <- string(:printable)) do
+        try do
+          Headers.new([{name, value}])
+        rescue
+          error in Web.TypeError -> assert error.message =~ "Invalid header"
+        else
+          headers ->
+            [{stored_name, stored_value}] = Enum.to_list(headers)
+            assert stored_name == String.downcase(name, :ascii)
+            assert stored_value == String.trim(value, " ") |> trim_http_whitespace()
+            refute stored_value =~ ~r/[\0\r\n]/
+        end
+      end
+    end
+
+    defp trim_http_whitespace(value) do
+      value
+      |> String.replace(~r/\A[\t\n\r ]+/, "")
+      |> String.replace(~r/[\t\n\r ]+\z/, "")
+    end
+  end
+
+  describe "the guard \"immutable\"" do
+    # The token characters of RFC 9110 for a header name.
+    defp token,
+      do: string(Enum.concat([?a..?z, ?A..?Z, ?0..?9, ~c"!#$%&'*+-.^_`|~"]), min_length: 1)
+
+    # The responses of the Fetch Standard with the guard "immutable".
+    defp immutable_headers do
+      [
+        Web.Response.error().headers,
+        Web.Response.redirect("https://example.com/").headers,
+        Web.Response.__network__(status: 200, headers: Headers.__network__([{"a", "1"}])).headers
+      ]
+    end
+
+    property "refuses each change, and a copy of the headers accepts it" do
+      check all(name <- token(), value <- string(:alphanumeric)) do
+        for headers <- immutable_headers() do
+          assert headers.guard == "immutable"
+
+          for change <- [
+                &Headers.append(&1, name, value),
+                &Headers.set(&1, name, value),
+                &Headers.delete(&1, name),
+                &put_in(&1[name], value),
+                &Headers.pop(&1, name)
+              ] do
+            assert_raise Web.TypeError, "The headers are immutable.", fn -> change.(headers) end
+          end
+
+          copy = Headers.new(headers)
+          assert copy.guard == "none"
+          assert copy |> Headers.append(name, value) |> Headers.get(name) =~ value
+        end
+      end
+    end
+
+    test "examines the name and the value before the guard, as the Fetch Standard" do
+      headers = Web.Response.error().headers
+
+      assert_raise Web.TypeError, ~r/Invalid header name/, fn ->
+        Headers.append(headers, "bad name", "x")
+      end
+
+      assert_raise Web.TypeError, ~r/Invalid header value/, fn ->
+        Headers.set(headers, "x", "a\nb")
+      end
+
+      assert_raise Web.TypeError, ~r/Invalid header name/, fn -> Headers.delete(headers, "") end
+    end
+
+    test "is not in the headers of a response, a request, or a JSON response" do
+      for headers <- [
+            Web.Response.new("x").headers,
+            Web.Response.json(%{}).headers,
+            Web.Request.new("https://example.com").headers,
+            Web.Response.new(nil, headers: Web.Response.error().headers).headers
+          ] do
+        assert headers.guard == "none"
+        assert %Headers{} = Headers.append(headers, "x", "1")
+      end
+    end
+
+    test "stays in the clone of a response" do
+      {original, clone} = Web.Response.clone(Web.Response.redirect("https://example.com/"))
+      assert original.headers.guard == "immutable"
+      assert clone.headers.guard == "immutable"
+    end
+  end
+
   describe "inspect" do
     test "redacts sensitive header values" do
       output =
@@ -178,5 +513,13 @@ defmodule Web.HeadersTest do
       refute output =~ "token"
       assert output =~ "ok"
     end
+  end
+
+  # The name with each letter in upper case where the flag is true.
+  defp case_of(name, flags) do
+    name
+    |> String.graphemes()
+    |> Enum.zip(flags)
+    |> Enum.map_join(fn {char, upper?} -> if upper?, do: String.upcase(char), else: char end)
   end
 end

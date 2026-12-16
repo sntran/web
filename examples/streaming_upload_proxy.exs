@@ -1,130 +1,124 @@
+# A proxy gets a multipart upload of 1 GiB, takes the file from the form,
+# and sends the file to an upstream server. The file is a stream from the
+# start to the end, thus the memory stays flat.
+#
+# The script starts the upstream server on this machine, thus it needs no
+# network.
+#
+# Usage: mix run examples/streaming_upload_proxy.exs
+
 use Web
 
-boundary = "proxy-boundary-1gb"
-chunk_size = 1_048_576
-chunk_count = 1024
-payload_bytes = chunk_size * chunk_count
+alias Web.TransformStreamDefaultController
 
-multipart_prefix =
-  "--#{boundary}\r\n" <>
-    "Content-Disposition: form-data; name=\"destination\"\r\n\r\n" <>
-    "archive\r\n" <>
-    "--#{boundary}\r\n" <>
-    "Content-Disposition: form-data; name=\"payload\"; filename=\"payload.bin\"\r\n" <>
-    "Content-Type: application/octet-stream\r\n\r\n"
+defmodule UploadProxy.Upstream do
+  # A plug for Bandit: it reads the body of the request in parts of 1 MiB,
+  # and answers with the number of bytes.
+  import Plug.Conn
 
-multipart_suffix = "\r\n--#{boundary}--\r\n"
+  def init(options), do: options
 
-{:ok, source_state} =
-  Agent.start_link(fn ->
-    %{phase: :prefix, emitted: 0}
-  end)
+  def call(conn, _options) do
+    {conn, bytes} = count(conn, 0)
+    send_resp(conn, 200, Integer.to_string(bytes))
+  end
 
-source =
-  ReadableStream.new(%{
-    pull: fn controller ->
-      event =
-        Agent.get_and_update(source_state, fn state ->
-          case state do
-            %{phase: :prefix} ->
-              {{:chunk, multipart_prefix}, %{state | phase: :file}}
-
-            %{phase: :file, emitted: emitted} when emitted < chunk_count ->
-              {{:chunk, :binary.copy(<<97>>, chunk_size)}, %{state | emitted: emitted + 1}}
-
-            %{phase: :file} ->
-              {{:chunk, multipart_suffix}, %{state | phase: :done}}
-
-            %{phase: :done} ->
-              {:close, state}
-          end
-        end)
-
-      case event do
-        {:chunk, chunk} -> ReadableStreamDefaultController.enqueue(controller, chunk)
-        :close -> ReadableStreamDefaultController.close(controller)
-      end
-    end,
-    cancel: fn _reason ->
-      :ok
+  defp count(conn, bytes) do
+    case read_body(conn, length: 1_048_576) do
+      {:more, data, conn} -> count(conn, bytes + byte_size(data))
+      {:ok, data, conn} -> {conn, bytes + byte_size(data)}
     end
-  })
+  end
+end
 
-IO.puts("[mem] start bytes=#{:erlang.memory(:total)}")
+defmodule UploadProxy do
+  @boundary "upload-boundary"
+  @chunk_bytes 1_048_576
+  @chunk_count 1024
 
-response =
-  Response.new(
-    body: source,
-    headers: %{"content-type" => "multipart/form-data; boundary=#{boundary}"}
+  # The body of the upload that the proxy gets: a stream that makes the
+  # multipart body chunk by chunk. A pull of the stream gives the next
+  # chunk, thus the 1 GiB is never in memory.
+  def upload_body do
+    parts =
+      Stream.concat([
+        [
+          "--#{@boundary}\r\n",
+          ~s(Content-Disposition: form-data; name="destination"\r\n\r\n),
+          "archive\r\n",
+          "--#{@boundary}\r\n",
+          ~s(Content-Disposition: form-data; name="payload"; filename="payload.bin"\r\n),
+          "Content-Type: application/octet-stream\r\n\r\n"
+        ],
+        Stream.map(1..@chunk_count, fn _index -> :binary.copy("a", @chunk_bytes) end),
+        ["\r\n--#{@boundary}--\r\n"]
+      ])
+
+    ReadableStream.from(parts)
+  end
+
+  def content_type, do: "multipart/form-data; boundary=#{@boundary}"
+
+  # A transform stream that gives each chunk with no change, and prints the
+  # memory of the VM after each 256 MiB.
+  def progress do
+    bytes = :counters.new(1, [])
+
+    TransformStream.new(%{
+      transform: fn chunk, controller ->
+        before = :counters.get(bytes, 1)
+        :counters.add(bytes, 1, chunk.byte_length)
+        now = :counters.get(bytes, 1)
+
+        if div(now, 268_435_456) > div(before, 268_435_456) do
+          IO.puts("sent #{div(now, 1_048_576)} MiB, memory #{memory()}")
+        end
+
+        TransformStreamDefaultController.enqueue(controller, chunk)
+      end
+    })
+  end
+
+  def memory, do: "#{div(:erlang.memory(:total), 1_048_576)} MiB"
+end
+
+{:ok, server} =
+  Bandit.start_link(plug: UploadProxy.Upstream, ip: :loopback, port: 0, startup_log: false)
+
+{:ok, {_address, port}} = ThousandIsland.listener_info(server)
+IO.puts("start: memory #{UploadProxy.memory()}")
+
+# 1. The proxy gets the upload as a request with a stream body. A request
+#    with a stream body needs `duplex: "half"`, as the Fetch Standard
+#    specifies.
+upload =
+  Request.new("http://proxy.example/upload",
+    method: "POST",
+    headers: %{"content-type" => UploadProxy.content_type()},
+    body: UploadProxy.upload_body(),
+    duplex: "half"
   )
 
-form_data = await(Response.form_data(response))
+# 2. The form reads the body as the code asks for its entries. A field
+#    that is text is a string. A field with a file name is a `Web.File`:
+#    its bytes stay in the body until a process reads its stream.
+form = await(Request.form_data(upload))
+destination = FormData.get(form, "destination")
+IO.puts("destination: #{destination}")
 
-route =
-  Enum.find(form_data, fn
-    ["destination", _] -> true
-    _ -> false
-  end)
+%File{} = file = FormData.get(form, "payload")
+IO.puts("file: #{file.name}, type #{file.type}")
 
-IO.puts("route=#{inspect(route)}")
+# 3. The proxy sends the stream of the file as the body of a new request.
+response =
+  await(
+    fetch("http://127.0.0.1:#{port}/#{destination}",
+      method: "POST",
+      headers: %{"content-type" => file.type},
+      body: file |> File.stream() |> ReadableStream.pipe_through(UploadProxy.progress()),
+      duplex: "half"
+    )
+  )
 
-%Web.File{} = payload = Web.FormData.get(form_data, "payload")
-payload_stream = Web.File.stream(payload)
-
-{:ok, sink_state} =
-  Agent.start_link(fn ->
-    %{bytes: 0, checkpoint: 128 * 1_048_576}
-  end)
-
-sink =
-  WritableStream.new(%{
-    write: fn chunk, _controller ->
-      size = byte_size(IO.iodata_to_binary(chunk))
-
-      Agent.get_and_update(sink_state, fn %{bytes: bytes, checkpoint: checkpoint} = state ->
-        next = bytes + size
-
-        if next >= checkpoint do
-          IO.puts("[mem] bytes=#{next} total=#{:erlang.memory(:total)}")
-          {:ok, %{state | bytes: next, checkpoint: checkpoint + 128 * 1_048_576}}
-        else
-          {:ok, %{state | bytes: next}}
-        end
-      end)
-
-      :ok
-    end
-  })
-
-await(ReadableStream.pipe_to(payload_stream, sink))
-
-total_written = Agent.get(sink_state, & &1.bytes)
-IO.puts("payload_bytes=#{payload_bytes} written_bytes=#{total_written}")
-IO.puts("[mem] end bytes=#{:erlang.memory(:total)}")
-
-Web.FormData.cancel(form_data, :normal)
-await(ReadableStream.cancel(source, :done))
-await(WritableStream.abort(sink, :done))
-
-Enum.each([source.controller_pid, sink.controller_pid], fn pid ->
-  if Process.alive?(pid) do
-    Process.unlink(pid)
-    Process.exit(pid, :shutdown)
-  end
-end)
-
-Process.sleep(50)
-
-cleanup_pids = [
-  {"source", source.controller_pid},
-  {"coordinator", form_data.coordinator},
-  {"payload_stream", payload_stream.controller_pid},
-  {"sink", sink.controller_pid}
-]
-
-Enum.each(cleanup_pids, fn {name, pid} ->
-  IO.puts("cleanup #{name}=#{inspect(pid)} alive?=#{Process.alive?(pid)}")
-end)
-
-Agent.stop(source_state)
-Agent.stop(sink_state)
+IO.puts("upstream got #{await(Response.text(response))} bytes")
+IO.puts("end: memory #{UploadProxy.memory()}")

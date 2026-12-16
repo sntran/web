@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "EventSource: close(), test events": "scope: the library has no cookie store"
+  }
+}

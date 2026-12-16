@@ -1,49 +1,186 @@
 defmodule Web.Headers do
   @moduledoc """
-  A case-insensitive, multi-value HTTP headers container.
+  A list of the headers of a request or a response, as `Headers` of the
+  Fetch Standard.
+
+  A header name is not case-sensitive: the struct keeps each name in lower
+  case. A name can have more than one value.
+
+  Each function validates its input as the Fetch Standard specifies:
+
+    * A name or a value becomes a string, as Web IDL converts a value to a
+      `ByteString`: `nil` is the JavaScript `null`, thus the text `"null"`,
+      and a number is its text.
+    * A header name must be an HTTP token. A name that is not a token raises
+      `Web.TypeError`.
+    * A header value has its leading and trailing HTTP whitespace removed.
+      A value that contains a NUL, CR, or LF character raises
+      `Web.TypeError`.
+
+  ## The guard
+
+  The field `guard` is the headers guard of the Fetch Standard: `"none"` or
+  `"immutable"`. The headers of `Web.Response.error/0`, of
+  `Web.Response.redirect/2`, and of a response of `Web.fetch/2` have the
+  guard `"immutable"`: `append/3`, `set/3`, and `delete/2` raise
+  `Web.TypeError` for them. `new/1` always gives the guard `"none"`, thus
+  `Web.Headers.new(response.headers)` is a copy that you can change.
+
+  A server runtime has no guard for the forbidden header names, as Node.js
+  and Deno. Thus this library does not have the guards `"request"`,
+  `"request-no-cors"`, and `"response"`. But `Web.fetch/2` refuses some
+  fields that change the framing or the connection of a request, as the
+  `fetch` of Node.js does: `Transfer-Encoding`, `Keep-Alive`, `Upgrade`,
+  `Expect`, a `Connection` that is not `close` or `keep-alive`, and a
+  `Content-Length` that is not the length of the body. The fetch then
+  rejects with `Web.TypeError`, and makes no connection. See "The header
+  fields" in `Web.fetch/2`.
+
+  ## Elixir protocols
+
+  The library adds these protocols to the Standard:
+
+    * `Enumerable` - the pairs of `entries/1`, as `{name, value}` tuples;
+    * `Access` - `headers[name]` is `get/2`, and `put_in/2` is `set/3`;
+    * `Inspect` - the values of `authorization`, `cookie`, `set-cookie`,
+      and `proxy-authorization` show as `"[REDACTED]"`. The message of an
+      error for a value of these fields that is not valid also shows
+      `"[REDACTED]"`.
+
+  ## Examples
+
+      iex> headers = Web.Headers.new(%{"Accept" => "text/html"})
+      iex> headers["accept"]
+      "text/html"
+      iex> put_in(headers["x-id"], 7) |> Enum.to_list()
+      [{"accept", "text/html"}, {"x-id", "7"}]
+      iex> inspect(Web.Headers.new([{"Authorization", "Bearer abc"}]))
+      ~s(#Web.Headers<[{"authorization", "[REDACTED]"}]>)
+
+      iex> headers = Web.Response.error().headers
+      iex> headers.guard
+      "immutable"
+      iex> Web.Headers.append(headers, "x-name", "value")
+      ** (Web.TypeError) The headers are immutable.
+      iex> Web.Headers.new(headers) |> Web.Headers.append("x-name", "value") |> Web.Headers.get("x-name")
+      "value"
   """
 
   @behaviour Access
 
+  alias Web.Internal.Ascii
+  alias Web.Internal.Iterable
+  alias Web.Internal.Secret
+
   @set_cookie "set-cookie"
 
-  defstruct data: %{}
+  defstruct data: %{}, guard: "none"
 
+  @typedoc "A header name, in lower case."
   @type header_name :: String.t()
+  @typedoc "A header value."
   @type header_value :: String.t()
+  @typedoc "The headers. The field `data` is private."
   @type t :: %__MODULE__{
-          data: %{header_name() => [header_value()]}
+          data: %{header_name() => [header_value()]},
+          guard: String.t()
         }
 
   @doc """
-  Creates a new headers struct from another `%Web.Headers{}`, a map, or a list of tuples.
+  Makes headers, as the constructor `new Headers(init)` of the Fetch
+  Standard. The argument is a `Web.Headers`, a map, or a list of
+  `{name, value}` tuples.
+
+  Raises `Web.TypeError` for a different argument, for an element of a
+  list that is not a tuple of two elements, and for a name or a value that
+  is not valid.
+
+  The new struct has the guard `"none"`, as the `Headers` constructor of the
+  Fetch Standard specifies: a copy of immutable headers can change.
   """
   @spec new(t() | map() | [{term(), term()}]) :: t()
   def new(headers \\ %{})
-  def new(%__MODULE__{} = headers), do: headers
+  def new(%__MODULE__{} = headers), do: %{headers | guard: "none"}
 
-  def new(headers) when is_map(headers) do
+  # The steps "fill" of the Fetch Standard append each pair in its
+  # sequence. The values of a name go first to the head of a list, and each
+  # list is reversed one time at the end: the cost is linear also for many
+  # pairs of one name.
+  def new(headers) when is_map(headers) or is_list(headers) do
     data =
-      Enum.reduce(headers, %{}, fn {name, value}, acc ->
-        Map.put(acc, normalize_name(name), [normalize_value(value)])
+      Enum.reduce(headers, %{}, fn
+        {name, value}, data ->
+          name = normalize_name(name)
+          prepend(data, name, normalize_value(name, value))
+
+        other, _data ->
+          raise Web.TypeError,
+                "Each header must be a pair of a name and a value, got: #{Secret.shown(other)}"
       end)
 
-    %__MODULE__{data: data}
+    %__MODULE__{data: reverse_values(data)}
   end
 
-  def new(headers) when is_list(headers) do
-    Enum.reduce(headers, %__MODULE__{}, fn {name, value}, acc ->
-      append(acc, name, value)
-    end)
+  def new(headers) do
+    raise Web.TypeError,
+          "Headers must be a Web.Headers struct, a map, or a list of pairs, " <>
+            "got: #{Secret.shown(headers)}"
+  end
+
+  @doc false
+  # The headers of a response from the HTTP client. The client gives each
+  # name in lower case, and it refuses a response with a name or a value
+  # that is not valid, for example a value with a NUL byte. Thus the names
+  # and the values need no second check.
+  #
+  # The cost is linear in the number of field lines, also for many lines of
+  # one name: see `new/1`.
+  @spec __network__([{String.t(), String.t()}]) :: t()
+  def __network__(list) when is_list(list) do
+    data = Enum.reduce(list, %{}, fn {name, value}, data -> prepend(data, name, value) end)
+    %__MODULE__{data: reverse_values(data)}
+  end
+
+  # A value goes to the head of the list of its name: the list is in the
+  # reverse sequence until `reverse_values/1`.
+  defp prepend(data, name, value) do
+    case data do
+      %{^name => values} -> %{data | name => [value | values]}
+      %{} -> Map.put(data, name, [value])
+    end
+  end
+
+  defp reverse_values(data),
+    do: Map.new(data, fn {name, values} -> {name, :lists.reverse(values)} end)
+
+  @doc false
+  # The headers with the guard "immutable", for a response of the Fetch
+  # Standard that the code must not change.
+  @spec __immutable__(t()) :: t()
+  def __immutable__(%__MODULE__{} = headers), do: %{headers | guard: "immutable"}
+
+  @doc false
+  # `has/2` and `set/3` for a name of this library, which is in lower case.
+  @spec __has_lower__(t(), String.t()) :: boolean()
+  def __has_lower__(%__MODULE__{data: data}, lower_name), do: Map.has_key?(data, lower_name)
+
+  @doc false
+  @spec __set_lower__(t(), String.t(), String.t()) :: t()
+  def __set_lower__(%__MODULE__{data: data} = headers, lower_name, value) do
+    %{headers | data: Map.put(data, lower_name, [value])}
   end
 
   @doc """
-  Appends a value to a header name.
+  Adds a value to a header name, as `append(name, value)` of the Fetch
+  Standard. The other values of the name stay. Returns the new headers.
+
+  Raises `Web.TypeError` for headers with the guard `"immutable"`.
   """
   @spec append(t(), term(), term()) :: t()
   def append(%__MODULE__{data: data} = headers, name, value) do
     normalized_name = normalize_name(name)
-    normalized_value = normalize_value(value)
+    normalized_value = normalize_value(normalized_name, value)
+    :ok = check_guard!(headers)
 
     updated_data =
       Map.update(data, normalized_name, [normalized_value], fn values ->
@@ -54,38 +191,57 @@ defmodule Web.Headers do
   end
 
   @doc """
-  Removes a header.
+  Removes each value of a header name, as `delete(name)` of the Fetch
+  Standard. Returns the new headers.
+
+  Raises `Web.TypeError` for headers with the guard `"immutable"`.
   """
   @spec delete(t(), term()) :: t()
   def delete(%__MODULE__{data: data} = headers, name) do
-    %{headers | data: Map.delete(data, normalize_name(name))}
+    normalized_name = normalize_name(name)
+    :ok = check_guard!(headers)
+    %{headers | data: Map.delete(data, normalized_name)}
   end
 
   @doc """
-  Returns a header value as a single string.
+  Returns the values of a header name as one string, joined with `", "`,
+  as `get(name)` of the Fetch Standard. Returns `nil` (null) when the headers
+  do not have the name.
+
+  ## Examples
+
+      iex> headers = Web.Headers.new([{"accept", "text/html"}, {"Accept", "*/*"}])
+      iex> {Web.Headers.get(headers, "ACCEPT"), Web.Headers.get(headers, "x-missing")}
+      {"text/html, */*", nil}
   """
-  @spec get(t(), term(), term()) :: String.t() | term()
-  def get(%__MODULE__{data: data}, name, default \\ nil) do
+  @spec get(t(), term()) :: String.t() | nil
+  def get(%__MODULE__{data: data}, name) do
     normalized_name = normalize_name(name)
 
     case Map.get(data, normalized_name) do
-      nil -> default
+      nil -> nil
       values -> join_values(normalized_name, values)
     end
   end
 
   @doc """
-  Returns all `set-cookie` header values without joining them.
+  Returns the values of the header `set-cookie` as a list, as
+  `getSetCookie()` of the Fetch Standard. The values are not joined.
+
+  ## Examples
+
+      iex> headers = Web.Headers.new([{"set-cookie", "a=1"}, {"set-cookie", "b=2"}])
+      iex> {Web.Headers.get_set_cookie(headers), Web.Headers.get(headers, "set-cookie")}
+      {["a=1", "b=2"], "a=1, b=2"}
   """
   @spec get_set_cookie(t()) :: [String.t()]
   def get_set_cookie(%__MODULE__{data: data}) do
     Map.get(data, @set_cookie, [])
   end
 
-  def unquote(:getSetCookie)(headers), do: get_set_cookie(headers)
-
   @doc """
-  Returns whether a header exists.
+  Returns `true` if the headers have the name, as `has(name)` of the Fetch
+  Standard.
   """
   @spec has(t(), term()) :: boolean()
   def has(%__MODULE__{data: data}, name) do
@@ -93,16 +249,32 @@ defmodule Web.Headers do
   end
 
   @doc """
-  Sets a header value, replacing any existing values.
+  Sets the value of a header name, as `set(name, value)` of the Fetch
+  Standard. The value replaces each other value of the name. Returns the
+  new headers.
+
+  Raises `Web.TypeError` for headers with the guard `"immutable"`.
   """
   @spec set(t(), term(), term()) :: t()
   def set(%__MODULE__{data: data} = headers, name, value) do
-    %{headers | data: Map.put(data, normalize_name(name), [normalize_value(value)])}
+    normalized_name = normalize_name(name)
+    normalized_value = normalize_value(normalized_name, value)
+    :ok = check_guard!(headers)
+    %{headers | data: Map.put(data, normalized_name, [normalized_value])}
   end
 
-  @doc """
-  Converts headers into a raw list of repeated tuples.
-  """
+  # The steps of `append`, `delete`, and `set` of the Fetch Standard: the
+  # name and the value are validated first, then the guard "immutable"
+  # throws a `TypeError`.
+  defp check_guard!(%__MODULE__{guard: "immutable"}) do
+    raise Web.TypeError, "The headers are immutable."
+  end
+
+  defp check_guard!(_headers), do: :ok
+
+  @doc false
+  # The header list with one tuple for each value, and no join of the
+  # values. The HTTP client sends each tuple as a field.
   @spec to_list(t()) :: [{String.t(), String.t()}]
   def to_list(%__MODULE__{data: data}) do
     data
@@ -113,7 +285,19 @@ defmodule Web.Headers do
   end
 
   @doc """
-  Returns a stream of `{name, value}` pairs using the combined header view.
+  Returns the headers as an enumerable of `{name, value}` tuples, as
+  `entries()` of the iterable of the Fetch Standard. The Standard gives
+  `[name, value]` arrays.
+
+  The steps "sort and combine" of the Standard make the pairs: the names
+  are in lower case and in their sort sequence. The values of a name are
+  joined with `", "`, but each value of `set-cookie` is a pair of its own.
+
+  ## Examples
+
+      iex> headers = Web.Headers.new([{"B", "2"}, {"a", "1"}, {"b", "3"}])
+      iex> headers |> Web.Headers.entries() |> Enum.to_list()
+      [{"a", "1"}, {"b", "2, 3"}]
   """
   @spec entries(t()) :: Enumerable.t()
   def entries(%__MODULE__{} = headers) do
@@ -123,7 +307,8 @@ defmodule Web.Headers do
   end
 
   @doc """
-  Returns a stream of header names.
+  Returns the names of the pairs of `entries/1`, as `keys()` of the
+  iterable of the Fetch Standard.
   """
   @spec keys(t()) :: Enumerable.t()
   def keys(%__MODULE__{} = headers) do
@@ -133,13 +318,37 @@ defmodule Web.Headers do
   end
 
   @doc """
-  Returns a stream of header values using the combined header view.
+  Returns the values of the pairs of `entries/1`, as `values()` of the
+  iterable of the Fetch Standard.
   """
   @spec values(t()) :: Enumerable.t()
   def values(%__MODULE__{} = headers) do
     headers
     |> normalized_entries()
     |> Stream.map(&elem(&1, 1))
+  end
+
+  @doc """
+  Calls `callback` for each pair of `entries/1`, as `forEach()` of the
+  iterable of the Fetch Standard. Returns `:ok`.
+
+  The callback gets the value, the name, and the headers, in this
+  sequence, as Web IDL specifies. A callback of arity 0, 1, or 2 gets the
+  first arguments, as a JavaScript function that ignores the other
+  arguments. Each other callback raises `Web.TypeError`.
+
+  ## Examples
+
+      iex> headers = Web.Headers.new([{"b", "2"}, {"A", "1"}])
+      iex> Web.Headers.for_each(headers, fn value, name -> send(self(), {name, value}) end)
+      :ok
+      iex> {:messages, messages} = Process.info(self(), :messages)
+      iex> messages
+      [{"a", "1"}, {"b", "2"}]
+  """
+  @spec for_each(t(), function()) :: :ok
+  def for_each(%__MODULE__{} = headers, callback) do
+    headers |> normalized_entries() |> Iterable.for_each(headers, callback)
   end
 
   @impl Access
@@ -172,25 +381,92 @@ defmodule Web.Headers do
     normalized_entries(headers)
   end
 
+  # The steps "sort and combine" of the Fetch Standard: the names in their
+  # sequence, each value of `set-cookie` as a pair of its own, and the values
+  # of each other name joined.
   defp normalized_entries(%__MODULE__{data: data}) do
     data
     |> Enum.sort_by(fn {name, _values} -> name end)
-    |> Enum.map(fn {name, values} -> {name, join_values(name, values)} end)
+    |> Enum.flat_map(fn
+      {@set_cookie, values} -> Enum.map(values, &{@set_cookie, &1})
+      {name, values} -> [{name, join_values(name, values)}]
+    end)
   end
 
   defp join_values(_name, [value]), do: value
-  defp join_values(@set_cookie, values), do: Enum.join(values, ", ")
   defp join_values(_name, values), do: Enum.join(values, ", ")
 
-  defp normalize_name(name) when is_binary(name), do: String.downcase(name)
-  defp normalize_name(name) when is_atom(name), do: name |> Atom.to_string() |> normalize_name()
+  @doc false
+  # Returns `true` if `value` is an HTTP token (RFC 9110).
+  @spec token?(term()) :: boolean()
+  def token?(value), do: Ascii.token?(value)
 
-  defp normalize_value(value) when is_binary(value), do: value
-  defp normalize_value(value), do: to_string(value)
+  # A header name is an HTTP token. The map keeps it in lower case. Web IDL
+  # converts a name to a `ByteString`: `nil` is the JavaScript `null`, thus
+  # the text "null", and a number is its text.
+  defp normalize_name(name) when is_binary(name) do
+    case Ascii.downcase_token(name) do
+      :error -> raise Web.TypeError, "Invalid header name: #{inspect(name)}"
+      lower -> lower
+    end
+  end
+
+  defp normalize_name(nil), do: "null"
+
+  defp normalize_name(name) when is_atom(name) or is_number(name) do
+    name |> to_string() |> normalize_name()
+  end
+
+  defp normalize_name(name) do
+    raise Web.TypeError, "Invalid header name: #{inspect(name)}"
+  end
+
+  @http_whitespace [?\t, ?\n, ?\r, ?\s]
+
+  # The message of an error shows no value of a field with credentials
+  # (`Authorization`, `Proxy-Authorization`, `Cookie`, and `Set-Cookie`):
+  # see `Web.Internal.Secret`.
+  defp normalize_value(name, value) when is_binary(value) do
+    value = value |> trim_leading_whitespace() |> trim_trailing_whitespace()
+
+    if forbidden_value_byte?(value) do
+      raise Web.TypeError, "Invalid header value: #{Secret.field_value(name, value)}"
+    else
+      value
+    end
+  end
+
+  defp normalize_value(_name, nil), do: "null"
+
+  defp normalize_value(name, value) when is_number(value) or is_atom(value) do
+    normalize_value(name, to_string(value))
+  end
+
+  defp normalize_value(name, value) do
+    raise Web.TypeError, "Invalid header value: #{Secret.field_value(name, value)}"
+  end
+
+  # One search of the binary, with no function call for each byte.
+  defp forbidden_value_byte?(value), do: :binary.match(value, [<<0>>, "\r", "\n"]) != :nomatch
+
+  defp trim_leading_whitespace(<<byte, rest::binary>>) when byte in @http_whitespace,
+    do: trim_leading_whitespace(rest)
+
+  defp trim_leading_whitespace(value), do: value
+
+  defp trim_trailing_whitespace(value) do
+    size = byte_size(value)
+
+    if size > 0 and :binary.last(value) in @http_whitespace do
+      value |> binary_part(0, size - 1) |> trim_trailing_whitespace()
+    else
+      value
+    end
+  end
 end
 
 defimpl Enumerable, for: Web.Headers do
-  def count(%Web.Headers{} = headers), do: {:ok, map_size(headers.data)}
+  def count(%Web.Headers{} = headers), do: {:ok, length(Web.Headers.enumerable_entries(headers))}
 
   def member?(%Web.Headers{} = headers, entry) do
     {:ok, entry in Web.Headers.enumerable_entries(headers)}

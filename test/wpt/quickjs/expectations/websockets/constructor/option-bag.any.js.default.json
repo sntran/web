@@ -1,0 +1,7 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Empty option bag should be accepted": "standard: the test checks an option bag of the constructor that the WebSockets Standard does not have",
+    "Option bag with protocols array should be accepted": "standard: the test checks an option bag of the constructor that the WebSockets Standard does not have"
+  }
+}

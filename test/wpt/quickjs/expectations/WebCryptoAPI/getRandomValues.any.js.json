@@ -1,0 +1,8 @@
+{
+  "harness": "OK",
+  "failures": {
+    "DataView": "scope: the library has only Uint8Array views",
+    "Float arrays": "scope: the library has only Uint8Array views",
+    "Float16 arrays": "scope: the library has only Uint8Array views"
+  }
+}

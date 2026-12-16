@@ -2406,6 +2406,16 @@ All notable changes to this project are documented in this file.
   send a line with no end, or an event with no end, that fills the memory
   of the event source. The data buffer of the parser is now one binary,
   with no list of the values of the fields `data`.
+- `Web.WebSocket` and `Web.WebSocketStream` keep one pong at most in the
+  writer, as RFC 6455 permits (section 5.5.3): a ping that comes while
+  the pong waits gets the pong of the last ping, when the writer sent the
+  pong before it. Before, the client wrote one pong for each ping: a
+  server that sent pings and did not read the pongs filled the mailbox of
+  the writer. In a test, 100,000 pings of 2 bytes gave 63,228 pongs that
+  waited, and a writer of 19 MB; now no pong waits, and the writer has
+  3 KB. `tla/WebSocket.tla` has the pong, and its model check finds a
+  pong in the writer for each ping, and a ping that waits and gets no
+  pong.
 - The data of a WebSocket message in fragments is one binary: each
   fragment appends a copy of its bytes. Before, the client kept the
   payload of each fragment as a part of the read of the socket: a server

@@ -7,8 +7,8 @@ defmodule Web.TLA.WebSocketConformanceTest do
   # specification. Then it lets the specification do the steps that the
   # engine and its writer do with no command, and waits for the events, the
   # frames of the client, and the stop that the specification gave. Then it
-  # compares the ready state, `bufferedAmount`, the state of the engine,
-  # the events, and the frames of the client.
+  # compares the ready state, `bufferedAmount`, the state of the engine
+  # (also its pong), the events, and the frames of the client.
   #
   # The timers of the engine are commands: the test sends the message of
   # the timer, and does not wait for time.
@@ -29,6 +29,7 @@ defmodule Web.TLA.WebSocketConformanceTest do
     {"HandleInbox", []},
     {"WriterStep", []},
     {"HandleFlush", []},
+    {"HandlePongDone", []},
     {"HandleHolderDown", []}
   ]
 
@@ -315,9 +316,14 @@ defmodule Web.TLA.WebSocketConformanceTest do
       received_close: state.received_close != nil,
       failed: state.failed,
       timer: timer_kind(state.timer),
-      holder_down: not state.holder?
+      holder_down: not state.holder?,
+      pong: pong_kind(state.pong)
     }
   end
+
+  defp pong_kind(nil), do: "none"
+  defp pong_kind(:sent), do: "sent"
+  defp pong_kind({:next, _payload}), do: "next"
 
   defp timer_kind(nil), do: "none"
   defp timer_kind({_ref, kind}), do: Atom.to_string(kind)
@@ -367,7 +373,8 @@ defmodule Web.TLA.WebSocketConformanceTest do
       received_close: SpecModel.get(model, "receivedClose"),
       failed: SpecModel.get(model, "failed"),
       timer: SpecModel.get(model, "timer"),
-      holder_down: SpecModel.get(model, "holderDown")
+      holder_down: SpecModel.get(model, "holderDown"),
+      pong: SpecModel.get(model, "pong")
     }
   end
 end

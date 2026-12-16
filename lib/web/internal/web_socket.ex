@@ -84,6 +84,10 @@ defmodule Web.Internal.WebSocket do
   # A write of the writable stream of a `Web.WebSocketStream` is a call to
   # the engine: the writer answers it when the bytes left.
   #
+  # The frames that the server causes have a limit in the writer: one pong
+  # (see `pong/2`) and one close frame. A server that sends pings and does
+  # not read the pongs thus cannot fill the mailbox of the writer.
+  #
   # ## The closing handshake
   #
   # The fields `sent_close` and `received_close` tell which close frames
@@ -500,6 +504,8 @@ defmodule Web.Internal.WebSocket do
       failed: false,
       decoder: Frame.new(),
       message: nil,
+      # The pong in the writer: `nil`, `:sent`, or `{:next, payload}`.
+      pong: nil,
       max_message_size: limit,
       deflate: nil,
       active: false,
@@ -633,6 +639,9 @@ defmodule Web.Internal.WebSocket do
 
       {:done, :flush} ->
         finish(closed(state, false, 1006, "", true))
+
+      {:done, :pong} ->
+        finish(pong_sent(state))
 
       :unknown ->
         {:noreply, state}
@@ -985,13 +994,28 @@ defmodule Web.Internal.WebSocket do
   # on a continuation.
   defp frame(state, _frame), do: fail(state, 1002)
 
-  # An automatic pong for each ping, until the client sent its close
-  # frame.
+  # An automatic pong, until the client sent its close frame. The writer
+  # has one pong at most, as RFC 6455 permits (section 5.5.3): a ping that
+  # comes while the writer has a pong waits, and a later ping takes its
+  # place. When the writer sent the pong, the engine gives it the pong of
+  # the ping that waits. Thus a server that sends pings and does not read
+  # cannot fill the writer. The payload that waits is a copy: it does not
+  # keep the bytes of the read.
   defp pong(%{sent_close: true} = state, _payload), do: state
+  defp pong(%{pong: nil} = state, payload), do: write_pong(state, payload)
+  defp pong(state, payload), do: %{state | pong: {:next, :binary.copy(payload)}}
 
-  defp pong(state, payload) do
-    %{state | conn: Connection.write(state.conn, Frame.encode(Frame.opcode(:pong), payload), nil)}
+  defp write_pong(state, payload) do
+    frame = Frame.encode(Frame.opcode(:pong), payload)
+    %{state | conn: Connection.write(state.conn, frame, {:notify, :pong}), pong: :sent}
   end
+
+  # The writer sent the pong. After the close frame of the client, the
+  # ping that waits gets no pong.
+  defp pong_sent(%{pong: {:next, payload}, sent_close: false} = state),
+    do: write_pong(state, payload)
+
+  defp pong_sent(state), do: %{state | pong: nil}
 
   # A text message is UTF-8: the check examines each fragment, thus it
   # fails at the first bad fragment. The size of a message is the size of

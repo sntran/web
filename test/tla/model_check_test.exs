@@ -2288,6 +2288,14 @@ defmodule Web.TLA.ModelCheckTest do
       assert_violates(SpecModel.check("WebSocket", bug("pong_after_close")), "NoFrameAfterClose")
     end
 
+    test "a pong in the writer for each ping is found" do
+      assert_violates(SpecModel.check("WebSocket", bug("pong_each_ping")), "OnePong")
+    end
+
+    test "a ping that waits and gets no pong is found" do
+      assert_violates(SpecModel.check("WebSocket", bug("drop_next_pong")), "PingAnswered")
+    end
+
     test "a message after the close frame of the client is found" do
       assert_violates(SpecModel.check("WebSocket", bug("send_after_close")), "NoFrameAfterClose")
     end

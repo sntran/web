@@ -54,6 +54,10 @@ defmodule Web.WebSocket do
   browsers do, and accepts each parameter of the RFC in the response.
   `extensions/1` then gives the extension and its parameters.
 
+  The socket answers each ping of the server with a pong. While the pong
+  waits for a server that does not read, the socket sends one pong for
+  the last ping that came, as RFC 6455 permits (section 5.5.3).
+
   ## Events
 
     * `open` - a `Web.Event`, when the connection is established;

@@ -153,6 +153,49 @@ defmodule Web.Security.WebSocketTest do
   # WebSocket
   # ---------------------------------------------------------------------------
 
+  describe "finding WS-1: the pongs of a server that does not read" do
+    # RFC 6455, section 5.5.3, lets a client send one pong for the last
+    # ping when it did not send the pongs of the earlier pings.
+    test "the pongs that wait for a server that does not read have a limit" do
+      results = for count <- [100_000, 200_000], do: pongs_that_wait(count)
+
+      for {count, queued, memory, status} <- results do
+        assert queued < 1_000,
+               "#{count} pings of 2 bytes (#{2 * count} bytes): #{queued} pongs wait " <>
+                 "in the writer (status #{status}), and the writer has #{memory} bytes. " <>
+                 "All results: #{inspect(results)}"
+      end
+    end
+  end
+
+  # The server does not read: its receive buffer is small. The writer
+  # sends one pong at a time, and it stops in `gen_tcp.send/2` when the
+  # buffers are full. The engine continues to read the pings. A different
+  # process sends the pings: a client that stops its reads also stops
+  # that process, and then the message "done" does not come.
+  defp pongs_that_wait(count) do
+    {listener, url} = listen(recbuf: 4 * @kib)
+    {socket, server} = open(listener, url)
+    writer = :sys.get_state(socket.address).conn.pid
+    pings = :binary.copy(Server.frame(0x9, ""), count)
+    sender = spawn(fn -> :gen_tcp.send(server, [pings, Server.frame(0x1, "done")]) end)
+
+    receive do
+      {:ws, "message", "done"} -> :ok
+    after
+      5_000 -> :reads_stopped
+    end
+
+    {:message_queue_len, queued} = Process.info(writer, :message_queue_len)
+    {:status, status} = Process.info(writer, :status)
+    memory = process_memory(writer)
+    Process.exit(sender, :kill)
+    Process.exit(socket.address, :kill)
+    :gen_tcp.close(server)
+    :gen_tcp.close(listener)
+    {count, queued, memory, status}
+  end
+
   describe "finding WS-2: a fragment keeps the read buffer of the socket" do
     test "the limit of the message size also limits the memory of a fragmented message" do
       put_setting(:web_socket_max_message_size, 64 * @kib)

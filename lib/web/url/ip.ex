@@ -190,11 +190,6 @@ defmodule Web.URL.IP do
 
   defp do_normalize_opaque_host("", acc), do: acc
 
-  defp do_normalize_opaque_host(<<"%", a::utf8, b::utf8, rest::binary>>, acc)
-       when a in ?0..?9 or a in ?a..?f or a in ?A..?F do
-    do_normalize_opaque_host(rest, [<<"%", a::utf8, b::utf8>> | acc])
-  end
-
   defp do_normalize_opaque_host(<<char::utf8, rest::binary>>, acc)
        when char <= 0x20 or char == 0x7F or char > 0x7F do
     encoded =
@@ -248,21 +243,26 @@ defmodule Web.URL.IP do
   end
 
   # A part of an IPv4 address: "0x" and hexadecimal digits, "0" and octal
-  # digits, or decimal digits.
+  # digits, or decimal digits. A number that is more than 2^32 - 1 is a
+  # failure of the IPv4 parser: thus a part with more digits gives the
+  # value 2^32, and not a conversion of all its digits.
   defp parse_ipv4_part(<<?0, x, digits::binary>>) when x in [?x, ?X] do
-    cond do
-      digits == "" -> {:ok, 0}
-      Ascii.hex_digits?(digits) -> {:ok, String.to_integer(digits, 16)}
-      true -> :error
-    end
+    if Ascii.hex_digits?(digits), do: ipv4_number(digits, 16, 8), else: :error
   end
 
   defp parse_ipv4_part(<<?0, _next, _rest::binary>> = part) do
-    if Ascii.octal_digits?(part), do: {:ok, String.to_integer(part, 8)}, else: :error
+    if Ascii.octal_digits?(part), do: ipv4_number(part, 8, 11), else: :error
   end
 
   defp parse_ipv4_part(part) do
-    if Ascii.digits?(part), do: {:ok, String.to_integer(part)}, else: :error
+    if Ascii.digits?(part), do: ipv4_number(part, 10, 10), else: :error
+  end
+
+  defp ipv4_number(digits, base, size) do
+    case Ascii.bounded_integer(digits, base, size) do
+      :overflow -> {:ok, 0x1_0000_0000}
+      number -> {:ok, number}
+    end
   end
 
   defp valid_ipv4_number_list?(numbers) do

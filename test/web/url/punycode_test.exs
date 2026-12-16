@@ -1,10 +1,124 @@
 defmodule Web.URL.PunycodeTest do
   use ExUnit.Case, async: false
 
+  alias Web.Test.Cost
   alias Web.URL.Punycode
 
+  defp encoded(label) do
+    {:ok, text} = Punycode.encode(label)
+    text
+  end
+
   test "encode/1 gives the Punycode form of a label" do
-    assert Punycode.encode("bücher") == "bcher-kva"
+    assert Punycode.encode("bücher") == {:ok, "bcher-kva"}
+    assert Punycode.encode("") == {:ok, ""}
+    assert Punycode.encode("abc") == {:ok, "abc-"}
+  end
+
+  # The samples of RFC 3492, section 7.1.
+  @samples [
+    {[
+       0x644,
+       0x64A,
+       0x647,
+       0x645,
+       0x627,
+       0x628,
+       0x62A,
+       0x643,
+       0x644,
+       0x645,
+       0x648,
+       0x634,
+       0x639,
+       0x631,
+       0x628,
+       0x64A,
+       0x61F
+     ], "egbpdaj6bu4bxfgehfvwxn"},
+    {[0x4ED6, 0x4EEC, 0x4E3A, 0x4EC0, 0x4E48, 0x4E0D, 0x8BF4, 0x4E2D, 0x6587],
+     "ihqwcrb4cv8a8dqg056pqjye"},
+    {[0x33, 0x5E74, 0x42, 0x7D44, 0x91D1, 0x516B, 0x5148, 0x751F], "3B-ww4c5e180e575a65lsy2b"},
+    {[0x2D, 0x3E, 0x20, 0x24, 0x31, 0x2E, 0x30, 0x30, 0x20, 0x3C, 0x2D], "-> $1.00 <--"}
+  ]
+
+  test "encode/1 and decode/1 give the samples of RFC 3492" do
+    for {code_points, text} <- @samples do
+      label = List.to_string(code_points)
+      assert Punycode.encode(label) == {:ok, text}
+      assert Punycode.decode(text) == {:ok, label}
+    end
+  end
+
+  test "decode/1 gives an error for text that is not valid Punycode" do
+    # A digit that is not valid, and a "-" at the start.
+    assert Punycode.decode("a!") == :error
+    assert Punycode.decode("-a") == :error
+    # A code point before the last "-" that is not ASCII.
+    assert Punycode.decode("é-a") == :error
+    # The text ends in a number.
+    assert Punycode.decode("b") == :error
+    # The code point is U+DCC1, a surrogate, or U+1C65146E, more than
+    # U+10FFFF.
+    assert Punycode.decode("999b") == :error
+    assert Punycode.decode("0000000b") == :error
+    # A number is more than 2^32 - 1. After 100,000 code points, the value
+    # gives a valid code point, but RFC 3492 refuses it.
+    assert Punycode.decode("99999999999") == :error
+    long = String.duplicate("a", 100_000) <> "-99999999a"
+    assert Punycode.decode(long) == :error
+    assert catch_exit(:punycode.decode(String.to_charlist(long))) == :overflow
+  end
+
+  test "encode/1 gives an error when a number is more than 2^32 - 1" do
+    # The first delta is (0x2B740 - 0x80) * 30,001, which is more than
+    # 2^32 - 1.
+    label = String.duplicate("a", 30_000) <> <<0x2B740::utf8>>
+    assert Punycode.encode(label) == :error
+    assert {:ok, _text} = Punycode.encode(String.duplicate("a", 20_000) <> <<0x2B740::utf8>>)
+
+    # The URL Standard: a failure of domain to ASCII is a host that is not
+    # valid.
+    assert Punycode.valid_host?(<<0x2B740::utf8>>)
+    refute Punycode.valid_host?(label)
+    assert Web.URL.parse("http://" <> label <> "/") == nil
+  end
+
+  test "encode/1 and decode/1 of a long label give the results of the idna package" do
+    code_points =
+      for index <- 1..3_000, do: Enum.at([?a, 0xE9, 0x4E00 + rem(index * 31, 500)], rem(index, 3))
+
+    label = List.to_string(code_points)
+    expected = code_points |> :punycode.encode() |> List.to_string()
+
+    assert Punycode.encode(label) == {:ok, expected}
+    assert Punycode.decode(expected) == {:ok, label}
+  end
+
+  # A label of `count` different code points.
+  defp long_label(count) do
+    for index <- 1..count, into: "", do: <<0x4E00 + rem(index * 7919, 20_000)::utf8>>
+  end
+
+  test "encode/1 and decode/1 cost O(n log n) time for a label of n code points" do
+    small = long_label(10_000)
+    large = long_label(20_000)
+    small_text = encoded(small)
+    large_text = encoded(large)
+
+    small_cost = Cost.reductions(fn -> Punycode.encode(small) end)
+    large_cost = Cost.reductions(fn -> Punycode.encode(large) end)
+    assert large_cost < 2.5 * small_cost, "encode: #{small_cost}, #{large_cost}"
+
+    small_cost = Cost.reductions(fn -> Punycode.decode(small_text) end)
+    large_cost = Cost.reductions(fn -> Punycode.decode(large_text) end)
+    assert large_cost < 2.5 * small_cost, "decode: #{small_cost}, #{large_cost}"
+
+    # A host with a label "xn--" and a label that is not ASCII decodes the
+    # Punycode.
+    small_cost = Cost.reductions(fn -> Punycode.valid_host?("é.xn--" <> small_text) end)
+    large_cost = Cost.reductions(fn -> Punycode.valid_host?("é.xn--" <> large_text) end)
+    assert large_cost < 2.5 * small_cost, "valid_host?: #{small_cost}, #{large_cost}"
   end
 
   test "host_to_ascii/1 converts a host to its ASCII form" do
@@ -59,9 +173,9 @@ defmodule Web.URL.PunycodeTest do
           # The decoded label is ASCII only.
           "xn--ascii-",
           # The decoded label starts with a combining mark.
-          "xn--" <> Punycode.encode(<<0x301::utf8, "a">>),
+          "xn--" <> encoded(<<0x301::utf8, "a">>),
           # The decoded label is not in the mapped form.
-          "xn--" <> Punycode.encode(<<0xFF41::utf8, 0xE9::utf8>>),
+          "xn--" <> encoded(<<0xFF41::utf8, 0xE9::utf8>>),
           # The decoded label has a value that is not a Unicode code point.
           "xn--0000000b"
         ] do
@@ -77,7 +191,7 @@ defmodule Web.URL.PunycodeTest do
     refute Punycode.valid_host?(<<"xn--0000000b.", 0xE9::utf8>>)
     # The first label decodes to a label that is not in the mapped form.
     refute Punycode.valid_host?(
-             "xn--" <> Punycode.encode(<<0xFF41::utf8, 0xE9::utf8>>) <> <<".", 0xE9::utf8>>
+             "xn--" <> encoded(<<0xFF41::utf8, 0xE9::utf8>>) <> <<".", 0xE9::utf8>>
            )
   end
 

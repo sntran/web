@@ -2736,6 +2736,58 @@ All notable changes to this project are documented in this file.
   The default is `:infinity` (no limit). A read of the body stream has no
   limit, because it has backpressure. A small compressed body can expand
   much: 75 bytes of brotli give 80 MiB. Before, the reads had no limit.
+- The host parser of `Web.URL` costs O(n log n) time for a label of n code
+  points. Before, the Punycode encoder of the dependency `idna` read all
+  the label for each different code point: a host of one label of 16,000
+  different code points used the processor for 1.2 seconds (now 0.1
+  seconds), and a server could send such a host in the field `location` of
+  a redirect. The library has its own Punycode encoder and decoder (RFC
+  3492) now, with the same results. The URL Standard does not limit the
+  length of a label, thus the parser does not refuse a long label. A label
+  whose Punycode number is more than 2^32 - 1 makes the host not valid, as
+  RFC 3492 specifies. Before, the parser stopped with an exit.
+- The percent-encoding of a URL costs linear time. Before, each "%" with
+  no two hex digits after it made a copy of the rest of the input: a URL
+  with 256,000 "%" signs used the processor for 0.85 seconds (now 0.06
+  seconds), and a server could send such a URL in a redirect. Also, a "%"
+  and one hex digit before a code point that is not ASCII do not stop the
+  encoding of that code point, in the path of a URL with an empty host and
+  in an opaque host: `foo://%1é/` is `foo://%1%C3%A9/` now, as the URL
+  Standard specifies.
+- The removal of the dot segments of a URL path costs linear time. Before,
+  each segment made a copy of the list of the segments: a relative URL of
+  100,000 segments used the processor for 54 seconds (now 0.1 seconds).
+  Also, a Windows drive letter `C|` that is the first segment of a file URL
+  stays after `..`, as the URL Standard specifies: `file:///C|/..` is
+  `file:///C:/` now (before `file:///`), and `file:///1:/..` is `file:///`
+  (before `file:///1:/`).
+- A number with very many digits in a URL or in a `Web.URLPattern` gives
+  the failure of the Standard: a part of an IPv4 address (decimal, octal,
+  or hexadecimal) or a port with more digits than a valid value has, after
+  the leading zeros. Before, the parser converted all the digits to an
+  integer: the cost grew faster than the length, and a number of 2,000,000
+  digits raised `SystemLimitError` in the process of the caller. Also, the
+  setters `port` and `host` of `Web.URL` remove the leading zeros of the
+  port: `"0081"` is `"81"`, and `"0080"` for `http:` is the default port
+  (`""`).
+- A match of `Web.URLPattern` costs time that is linear in the length of
+  the input: the regular expressions match with a Pike VM. Before, `:re`
+  (PCRE2) backtracked: a usual pattern such as `"/:name.:ext"` cost
+  quadratic time on a path of many dots, and a regular expression group
+  with nested quantifiers such as `"/((?:a+)+)"` cost exponential time. At
+  the step limit of PCRE2, `test/3` gave `false` and `exec/3` gave `nil`,
+  also for an input that matched. Now a regular expression with a
+  backreference, a lookaround, a string in a class, or a quantifier with a
+  large count uses `:re` with the step limit of the setting
+  `config :web, url_pattern_match_limit: steps` (1,000,000 by default),
+  and a match that needs more steps raises `Web.RangeError`. The groups are
+  the groups of ECMAScript: each iteration of a quantifier clears the
+  groups in it (`(?:(a)|b)+` on `"ab"` gives no group 1, before `"a"`), and
+  `^` and `$` with the modifier `m` find each line terminator of ECMAScript
+  (before only the line feed).
+- The compile of a `Web.URLPattern` costs linear time in the count of its
+  groups. Before, each group looked for its name in the list of all the
+  parts: a pattern of 4,000 groups used the processor for 0.26 seconds.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

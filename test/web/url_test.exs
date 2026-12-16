@@ -8,6 +8,7 @@ defmodule Web.URLTest do
     ],
     prefix: "URL WPT compliance"
 
+  alias Web.Test.Cost
   alias Web.URL
   alias Web.URL.Parser
   alias Web.URLSearchParams
@@ -427,5 +428,71 @@ defmodule Web.URLTest do
 
     assert Parser.parse("foo://[::1]:99999") == {:error, "Invalid URL host"}
     assert Parser.parse("foo://host:80:90") == {:error, "Invalid URL host"}
+  end
+
+  test "the dot segments of a path remove the segments before them" do
+    assert URL.new("http://a/b/c/../../d/./e/..").pathname == "/d/"
+    assert URL.new("http://a/../..").pathname == "/"
+    assert URL.new("../x/./y", "http://a/b/c").pathname == "/x/y"
+    # A Windows drive letter stays in a file URL.
+    assert URL.new("file:///C:/a/../../..").pathname == "/C:/"
+    assert URL.new("file:///C|/..").pathname == "/C:/"
+    assert URL.new("file:///ab/..").pathname == "/"
+    assert URL.new("file:///1:/..").pathname == "/"
+    assert URL.new("file:///a/C|/..").pathname == "/a/"
+    assert URL.new("file:///a/../C|/..").pathname == "/C:/"
+    # The setter of pathname removes the dot segments the same way.
+    assert URL.new("file:///") |> URL.pathname("C|/a/../..") |> URL.pathname() == "/C:/"
+    assert URL.new("http://a/") |> URL.pathname("/b/../../c/.") |> URL.pathname() == "/c/"
+  end
+
+  test "the parse of a path with many segments costs linear time" do
+    for make <- [
+          &("http://a.example/" <> String.duplicate("a/%/", &1)),
+          &("file:///" <> String.duplicate("a/%/", &1)),
+          &("http://a.example/" <> String.duplicate("a/%/../", &1))
+        ] do
+      small_cost = Cost.reductions(fn -> URL.parse(make.(10_000)) end)
+      large_cost = Cost.reductions(fn -> URL.parse(make.(20_000)) end)
+      assert large_cost < 2.5 * small_cost, "#{small_cost}, #{large_cost}"
+    end
+
+    small_cost = Cost.reductions(fn -> URL.parse(String.duplicate("a/", 10_000), "http://a/") end)
+    large_cost = Cost.reductions(fn -> URL.parse(String.duplicate("a/", 20_000), "http://a/") end)
+    assert large_cost < 2.5 * small_cost, "#{small_cost}, #{large_cost}"
+
+    url = URL.new("file:///")
+    small_cost = Cost.reductions(fn -> URL.pathname(url, String.duplicate("a/", 10_000)) end)
+    large_cost = Cost.reductions(fn -> URL.pathname(url, String.duplicate("a/", 20_000)) end)
+    assert large_cost < 2.5 * small_cost, "#{small_cost}, #{large_cost}"
+  end
+
+  test "an opaque host encodes each code point after a \"%\"" do
+    assert URL.hostname(URL.new("foo://%1é/")) == "%1%C3%A9"
+    assert URL.hostname(URL.new("foo://%41%zz/")) == "%41%zz"
+  end
+
+  test "the setters of port and host give the port with no leading zeros" do
+    url = URL.new("http://a/")
+
+    assert url |> URL.port("0081") |> URL.port() == "81"
+    assert url |> URL.port("0080") |> URL.port() == ""
+    assert url |> URL.port(String.duplicate("0", 100_000) <> "81") |> URL.port() == "81"
+    assert url |> URL.port("65536") |> URL.port() == ""
+    assert url |> URL.port("000065535") |> URL.port() == "65535"
+    assert url |> URL.host("b:0082") |> URL.host() == "b:82"
+    assert url |> URL.host("b:" <> String.duplicate("9", 100_000)) |> URL.host() == "b"
+  end
+
+  test "a host or a port with a very long number is a failure, not an exception" do
+    nines = String.duplicate("9", 2_100_000)
+    zeros = String.duplicate("0", 2_100_000)
+
+    assert URL.parse("http://" <> nines <> "/") == nil
+    assert URL.parse("http://0x" <> nines <> "/") == nil
+    assert URL.parse("http://0" <> String.duplicate("7", 2_100_000) <> "/") == nil
+    assert URL.parse("http://a:" <> nines <> "/") == nil
+    assert URL.hostname(URL.new("http://" <> zeros <> "1.0x" <> zeros <> "2/")) == "1.0.0.2"
+    assert URL.port(URL.new("http://a:" <> zeros <> "81/")) == "81"
   end
 end

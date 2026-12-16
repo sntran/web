@@ -7,7 +7,7 @@ defmodule Web.URLPattern.Compiler do
   #
   # A component is a map:
   #
-  #     %{pattern: String.t(), regex: :re.mp(), names: [String.t()],
+  #     %{pattern: String.t(), regex: RegExp.t(), names: [String.t()],
   #       optional: [boolean()], has_regexp_groups: boolean(),
   #       parts: [Parser.part()]}
   #
@@ -17,7 +17,7 @@ defmodule Web.URLPattern.Compiler do
 
   @type component :: %{
           pattern: String.t(),
-          regex: term(),
+          regex: RegExp.t(),
           names: [String.t()],
           optional: [boolean()],
           has_regexp_groups: boolean(),
@@ -49,7 +49,7 @@ defmodule Web.URLPattern.Compiler do
   # map of the groups, or `nil` when the input does not match.
   @spec match(component(), String.t()) :: %{optional(String.t()) => String.t() | nil} | nil
   def match(%{regex: regex, names: names, optional: optional}, input) do
-    case :re.run(input, regex, [{:capture, :all, :index}]) do
+    case RegExp.exec(regex, input) do
       {:match, [_whole | captures]} -> groups(Enum.zip(names, optional), captures, input, %{})
       :nomatch -> nil
     end
@@ -61,8 +61,8 @@ defmodule Web.URLPattern.Compiler do
   #
   # In ECMAScript, an iteration of a quantifier with a minimum of zero must
   # not match the empty string. Thus "(.*)?" at the end of the input does
-  # not take part in the match. PCRE2 accepts the empty iteration, and the
-  # group is "": this is `nil` here.
+  # not take part in the match. The Pike VM gives this result. PCRE2
+  # accepts the empty iteration, and the group is "": this is `nil` here.
   defp groups([], _captures, _input, acc), do: acc
 
   defp groups([{name, optional?} | names], [{start, length} | captures], input, acc)

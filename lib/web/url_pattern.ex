@@ -26,6 +26,23 @@ defmodule Web.URLPattern do
 
   An error of a pattern raises `Web.TypeError`, as the Standard specifies.
 
+  ## The time of a match
+
+  A match costs time that is linear in the length of the input. The
+  regular expressions match with a Pike VM (a Thompson NFA that keeps the
+  groups), not with backtracking: a pattern such as `"/:name.:ext"` or
+  `"/((?:a+)+)"` cannot use the processor for a long time, also with an
+  input from an attacker. The groups are the groups of ECMAScript.
+
+  A regular expression with a backreference (`\\1` or `\\k<name>`), a
+  lookahead, a lookbehind, or a string of more or less than one character
+  in a class (`[\\q{ab}]`) needs backtracking. A quantifier with a large
+  count, such as `(?:a{100}){100}`, also needs backtracking. For such a
+  pattern, a match has a limit of steps: the setting
+  `config :web, url_pattern_match_limit: steps`, 1,000,000 by default
+  (approximately 20 ms). A match that needs more steps raises
+  `Web.RangeError`. Thus `test/3` and `exec/3` never give a wrong result.
+
   ## Examples
 
       iex> pattern = Web.URLPattern.new(%{pathname: "/users/:id"})

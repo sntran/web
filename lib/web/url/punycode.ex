@@ -12,6 +12,11 @@ defmodule Web.URL.Punycode do
   # The data tables come from the `idna` package. This module does not use
   # the `encode` function of that package, because it applies the IDNA2008
   # rules, which are not the rules of the URL Standard.
+  #
+  # The Punycode encoder and decoder (RFC 3492) are in this module, not in
+  # the `idna` package: see the section "Punycode" below.
+
+  import Bitwise
 
   alias Web.Internal.Ascii
 
@@ -47,12 +52,24 @@ defmodule Web.URL.Punycode do
     match?({:ok, _ascii}, to_ascii(hostname))
   end
 
-  @spec encode(String.t()) :: String.t()
+  @doc false
+  # The Punycode form of `label`, with no prefix "xn--". The result is
+  # `:error` when a number of the encoder is more than 2^32 - 1.
+  @spec encode(String.t()) :: {:ok, String.t()} | :error
   def encode(label) do
-    label
-    |> String.to_charlist()
-    |> :punycode.encode()
-    |> List.to_string()
+    with {:ok, encoded} <- label |> String.to_charlist() |> punycode_encode() do
+      {:ok, List.to_string(encoded)}
+    end
+  end
+
+  @doc false
+  # The label that the Punycode text `encoded` gives, or `:error` for text
+  # that is not valid Punycode.
+  @spec decode(String.t()) :: {:ok, String.t()} | :error
+  def decode(encoded) do
+    with {:ok, decoded} <- encoded |> String.to_charlist() |> punycode_decode() do
+      {:ok, List.to_string(decoded)}
+    end
   end
 
   defp to_ascii(hostname) do
@@ -101,7 +118,7 @@ defmodule Web.URL.Punycode do
          normalized when is_list(normalized) <- :unicode.characters_to_nfc_list(mapped),
          {:ok, labels} <- normalized |> split_labels([], []) |> decode_labels([]),
          true <- valid_labels?(labels),
-         ascii = Enum.map_join(labels, ".", &label_to_ascii/1),
+         {:ok, ascii} <- labels_to_ascii(labels, []),
          false <- ascii == "",
          false <- forbidden_domain_text?(ascii) do
       {:ok, ascii}
@@ -182,12 +199,6 @@ defmodule Web.URL.Punycode do
   end
 
   defp decode_label(label), do: {:ok, label}
-
-  defp punycode_decode(encoded) do
-    {:ok, :punycode.decode(encoded)}
-  catch
-    _kind, _reason -> :error
-  end
 
   defp valid_labels?(labels) do
     bidi_domain? = Enum.any?(labels, &right_to_left?/1)
@@ -288,11 +299,15 @@ defmodule Web.URL.Punycode do
   # UTS #46 ToASCII
   # ---------------------------------------------------------------------------
 
-  defp label_to_ascii(label) do
+  defp labels_to_ascii([], acc), do: {:ok, acc |> Enum.reverse() |> Enum.join(".")}
+
+  defp labels_to_ascii([label | rest], acc) do
     if ascii?(label) do
-      List.to_string(label)
+      labels_to_ascii(rest, [List.to_string(label) | acc])
     else
-      "xn--" <> List.to_string(:punycode.encode(label))
+      with {:ok, encoded} <- punycode_encode(label) do
+        labels_to_ascii(rest, ["xn--" <> List.to_string(encoded) | acc])
+      end
     end
   end
 
@@ -306,4 +321,236 @@ defmodule Web.URL.Punycode do
       true -> :binary.replace(hostname, @separators, ".", [:global])
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # Punycode (RFC 3492)
+  # ---------------------------------------------------------------------------
+  #
+  # The encoder and the decoder of the `idna` package cost quadratic time in
+  # the length of a label: the encoder reads all the label for each
+  # different code point, and the decoder inserts each code point in a
+  # list. The URL Standard does not limit the length of a label
+  # (VerifyDnsLength is false), thus a long host was a large cost.
+  #
+  # The functions below give the same results with a cost of O(n log n) for
+  # a label of n code points. Each step uses a Fenwick tree (a binary
+  # indexed tree) in an `:atomics` array: a count of the code points before
+  # a position, and a search for the position of the k-th free slot, cost
+  # O(log n) each.
+
+  @base 36
+  @tmin 1
+  @tmax 26
+  @skew 38
+  @damp 700
+  @initial_bias 72
+  @initial_n 128
+  @maxint 0xFFFF_FFFF
+
+  # The encoder sends the code points that are not ASCII in the sequence of
+  # their values, and of their positions for equal values. For each one,
+  # the decoder inserts it in the output at an index: the count of the code
+  # points at a position before it that are ASCII or that the encoder sent
+  # before. The Fenwick tree has a 1 at the position of each such code
+  # point.
+  defp punycode_encode(code_points) do
+    size = length(code_points)
+    tree = :atomics.new(max(size, 1), signed: false)
+    {basic, others} = classify(code_points, 1, size, tree, [], [])
+    count = length(basic)
+    output = if count > 0, do: [?- | basic], else: []
+    state = {@initial_n, 0, @initial_bias, count}
+    others |> Enum.sort() |> encode_deltas(tree, size, count, state, output)
+  end
+
+  # The ASCII code points in reverse sequence, and the other code points
+  # with their positions.
+  defp classify([], _position, _size, _tree, basic, others), do: {basic, others}
+
+  defp classify([code_point | rest], position, size, tree, basic, others)
+       when code_point < @initial_n do
+    tree_add(tree, position, size, 1)
+    classify(rest, position + 1, size, tree, [code_point | basic], others)
+  end
+
+  defp classify([code_point | rest], position, size, tree, basic, others) do
+    classify(rest, position + 1, size, tree, basic, [{code_point, position} | others])
+  end
+
+  # The state is the code point and the index of the decoder after the
+  # last insertion, the bias, and the count of the code points in the
+  # output of the decoder. The output is in reverse sequence.
+  defp encode_deltas([], _tree, _size, _count, _state, output),
+    do: {:ok, Enum.reverse(output)}
+
+  defp encode_deltas([{code_point, position} | rest], tree, size, count, state, output) do
+    {n, i, bias, length} = state
+    index = tree_sum(tree, position - 1, 0)
+    delta = (code_point - n) * (length + 1) + index - i
+
+    if delta > @maxint do
+      :error
+    else
+      output = encode_integer(delta, bias, @base, output)
+      bias = adapt(delta, length + 1, length == count)
+      tree_add(tree, position, size, 1)
+      encode_deltas(rest, tree, size, count, {code_point, index + 1, bias, length + 1}, output)
+    end
+  end
+
+  # A variable-length integer with the digits in reverse sequence.
+  defp encode_integer(q, bias, k, output) do
+    t = threshold(k, bias)
+
+    if q < t do
+      [digit_char(q) | output]
+    else
+      digit = digit_char(t + rem(q - t, @base - t))
+      encode_integer(div(q - t, @base - t), bias, k + @base, [digit | output])
+    end
+  end
+
+  defp digit_char(value) when value < 26, do: ?a + value
+  defp digit_char(value), do: ?0 + value - 26
+
+  # The decoder finds the index of each insertion, and then puts the code
+  # points in their final positions. The last insertion is at its index.
+  # Each other insertion goes to the slot that is the (index + 1)-th free
+  # slot after the later insertions. The ASCII code points go to the slots
+  # that stay free.
+  defp punycode_decode(encoded) do
+    {basic, digits} = split_basic(encoded)
+
+    with true <- Enum.all?(basic, &(&1 < @initial_n)),
+         count = length(basic),
+         {:ok, inserts, size} <-
+           decode_deltas(digits, {@initial_n, 0, @initial_bias}, count, []) do
+      {:ok, place(inserts, basic, size)}
+    else
+      _error -> :error
+    end
+  end
+
+  # The code points before the last "-" are ASCII code points of the output.
+  # A "-" at the start is a digit, thus not valid.
+  defp split_basic(encoded) do
+    case :string.split(encoded, ~c"-", :trailing) do
+      [[_first | _rest] = basic, digits] -> {basic, digits}
+      _other -> {[], encoded}
+    end
+  end
+
+  # The insertions in reverse sequence, each one with its code point and
+  # index, and the length of the output.
+  defp decode_deltas([], _state, length, inserts), do: {:ok, inserts, length}
+
+  defp decode_deltas(digits, {n, i, bias}, length, inserts) do
+    points = length + 1
+
+    # RFC 3492 checks n + i div points for overflow. A value that is more
+    # than 2^32 - 1 is also more than U+10FFFF, thus the check of the code
+    # point is sufficient.
+    with {:ok, next_i, rest} <- decode_integer(digits, i, 1, @base, bias),
+         code_point = n + div(next_i, points),
+         true <- code_point <= 0x10FFFF and code_point not in 0xD800..0xDFFF do
+      index = rem(next_i, points)
+      bias = adapt(next_i - i, points, i == 0)
+      inserts = [{code_point, index} | inserts]
+      decode_deltas(rest, {code_point, index + 1, bias}, points, inserts)
+    end
+  end
+
+  # RFC 3492 also checks the weight for overflow. With the parameters of
+  # Punycode, that check cannot fail: the bias is never more than 204, thus
+  # a weight of more than (2^32 - 1) / 35 needs a digit of 26 or more, and
+  # the check of the digit fails first.
+  defp decode_integer([], _i, _weight, _k, _bias), do: :error
+
+  defp decode_integer([char | rest], i, weight, k, bias) do
+    with {:ok, digit} <- digit_value(char),
+         true <- digit <= div(@maxint - i, weight) do
+      i = i + digit * weight
+      t = threshold(k, bias)
+
+      if digit < t,
+        do: {:ok, i, rest},
+        else: decode_integer(rest, i, weight * (@base - t), k + @base, bias)
+    end
+  end
+
+  defp digit_value(char) when char in ?0..?9, do: {:ok, char - ?0 + 26}
+  defp digit_value(char) when char in ?A..?Z, do: {:ok, char - ?A}
+  defp digit_value(char) when char in ?a..?z, do: {:ok, char - ?a}
+  defp digit_value(_char), do: :error
+
+  # The Fenwick tree starts with a 1 for each free slot. The slots array
+  # has the code point plus 1 at each slot that has a code point.
+  defp place(inserts, basic, size) do
+    tree = :atomics.new(max(size, 1), signed: true)
+    Enum.each(1..size//1, &:atomics.put(tree, &1, &1 &&& -&1))
+    slots = :atomics.new(max(size, 1), signed: false)
+    step = if size > 0, do: 1 <<< (bit_length(size) - 1), else: 0
+
+    Enum.each(inserts, fn {code_point, index} ->
+      slot = tree_find(tree, size, step, index + 1, 0)
+      tree_add(tree, slot, size, -1)
+      :atomics.put(slots, slot, code_point + 1)
+    end)
+
+    fill(slots, 1, size, basic, [])
+  end
+
+  defp fill(_slots, slot, size, _basic, output) when slot > size, do: Enum.reverse(output)
+
+  defp fill(slots, slot, size, basic, output) do
+    case {:atomics.get(slots, slot), basic} do
+      {0, [code_point | rest]} -> fill(slots, slot + 1, size, rest, [code_point | output])
+      {value, _basic} -> fill(slots, slot + 1, size, basic, [value - 1 | output])
+    end
+  end
+
+  defp bit_length(value), do: bit_length(value, 0)
+  defp bit_length(0, bits), do: bits
+  defp bit_length(value, bits), do: bit_length(value >>> 1, bits + 1)
+
+  defp tree_add(tree, index, size, value) when index <= size do
+    :atomics.add(tree, index, value)
+    tree_add(tree, index + (index &&& -index), size, value)
+  end
+
+  defp tree_add(_tree, _index, _size, _value), do: :ok
+
+  # The sum of the values at the positions 1 to `index`.
+  defp tree_sum(_tree, 0, sum), do: sum
+
+  defp tree_sum(tree, index, sum),
+    do: tree_sum(tree, index - (index &&& -index), sum + :atomics.get(tree, index))
+
+  # The first position where the sum of the values at the positions 1 to
+  # that position is `rank`.
+  defp tree_find(_tree, _size, 0, _rank, position), do: position + 1
+
+  defp tree_find(tree, size, step, rank, position) do
+    next = position + step
+
+    if next <= size and :atomics.get(tree, next) < rank do
+      tree_find(tree, size, step >>> 1, rank - :atomics.get(tree, next), next)
+    else
+      tree_find(tree, size, step >>> 1, rank, position)
+    end
+  end
+
+  defp threshold(k, bias) when k <= bias, do: @tmin
+  defp threshold(k, bias) when k >= bias + @tmax, do: @tmax
+  defp threshold(k, bias), do: k - bias
+
+  defp adapt(delta, points, first?) do
+    delta = if first?, do: div(delta, @damp), else: div(delta, 2)
+    adapt_bias(delta + div(delta, points), 0)
+  end
+
+  defp adapt_bias(delta, k) when delta > div((@base - @tmin) * @tmax, 2),
+    do: adapt_bias(div(delta, @base - @tmin), k + @base)
+
+  defp adapt_bias(delta, k), do: k + div((@base - @tmin + 1) * delta, delta + @skew)
 end

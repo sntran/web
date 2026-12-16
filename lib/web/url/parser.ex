@@ -918,41 +918,52 @@ defmodule Web.URL.Parser do
     end
   end
 
-  defp remove_dot_segments(path, preserve_drive_root?) do
+  @doc false
+  # Removes the dot segments of a path, as the path state of the URL
+  # Standard. For a file URL (`file?` is true), a Windows drive letter
+  # "C|" or "C:" as the first segment changes to "C:", and ".." does not
+  # remove it.
+  #
+  # The segments stay in a list with the last segment first: an append and
+  # a pop cost constant time. Before, each segment copied the list, and the
+  # cost was quadratic in the count of the segments.
+  @spec remove_dot_segments(String.t(), boolean()) :: String.t()
+  def remove_dot_segments(path, file?) do
     raw_segments = String.split(path, "/", trim: false)
 
-    trailing_directory? = dot_segment_type(List.last(raw_segments) || "") in [:single, :double]
+    trailing_directory? = dot_segment_type(List.last(raw_segments)) in [:single, :double]
 
-    segments =
-      raw_segments
-      |> Enum.reduce([], fn
-        segment, acc ->
-          case dot_segment_type(segment) do
-            :single -> acc
-            :double -> pop_path_segment(acc, preserve_drive_root?)
-            :none -> acc ++ [segment]
-          end
+    reversed =
+      Enum.reduce(raw_segments, [], fn segment, acc ->
+        case dot_segment_type(segment) do
+          :single -> acc
+          :double -> pop_path_segment(acc, file?)
+          :none -> [path_segment(segment, acc, file?) | acc]
+        end
       end)
 
-    segments = if trailing_directory?, do: segments ++ [""], else: segments
-    Enum.join(segments, "/")
+    reversed = if trailing_directory?, do: ["" | reversed], else: reversed
+    reversed |> Enum.reverse() |> Enum.join("/")
   end
 
-  defp pop_path_segment([], _preserve_drive_root?), do: []
-  defp pop_path_segment([""], _preserve_drive_root?), do: [""]
+  # `segments` has the last segment first.
+  defguardp first_segment?(segments) when segments in [[], [""]]
+  defguardp drive_letter?(letter) when letter in ?A..?Z or letter in ?a..?z
 
-  defp pop_path_segment(segments, true) do
-    drive = List.last(segments) || ""
+  defp path_segment(<<letter, ?|>>, segments, true)
+       when drive_letter?(letter) and first_segment?(segments),
+       do: <<letter, ?:>>
 
-    if byte_size(drive) == 2 and binary_part(drive, 1, 1) == ":" and
-         (match?([_drive], segments) or match?(["", _drive], segments)) do
-      segments
-    else
-      Enum.drop(segments, -1)
-    end
-  end
+  defp path_segment(segment, _segments, _file?), do: segment
 
-  defp pop_path_segment(segments, _preserve_drive_root?), do: Enum.drop(segments, -1)
+  defp pop_path_segment([], _file?), do: []
+  defp pop_path_segment([""], _file?), do: [""]
+
+  defp pop_path_segment([<<letter, ?:>> | rest] = segments, true)
+       when drive_letter?(letter) and first_segment?(rest),
+       do: segments
+
+  defp pop_path_segment([_last | rest], _file?), do: rest
 
   defp dot_segment_type(segment), do: Encoding.dot_segment_type(segment)
 

@@ -237,6 +237,7 @@ defmodule Web.URLPattern.Parser do
       segment_wildcard: segment_wildcard_regexp(options),
       prefix_code_point: options.prefix,
       parts: [],
+      names: MapSet.new(),
       pending: "",
       next_numeric_name: 0
     }
@@ -398,7 +399,9 @@ defmodule Web.URLPattern.Parser do
     {type, regexp_value} = group_type(regexp_token, state.segment_wildcard)
     {name, state} = group_name(name_token, state)
 
-    if Enum.any?(state.parts, &(&1.name == name)) do
+    # A set of the names: a search in the part list costs quadratic time
+    # for a pattern with many groups.
+    if MapSet.member?(state.names, name) do
       raise Web.TypeError, "The pattern string has the group name #{inspect(name)} two times."
     end
 
@@ -411,7 +414,7 @@ defmodule Web.URLPattern.Parser do
       suffix: state.encode.(suffix)
     }
 
-    %{state | parts: [part | state.parts]}
+    %{state | parts: [part | state.parts], names: MapSet.put(state.names, name)}
   end
 
   # The regexp value goes to a part type first. Thus a "regexp" token that

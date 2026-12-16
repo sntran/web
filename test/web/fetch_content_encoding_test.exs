@@ -107,6 +107,65 @@ defmodule Web.FetchContentEncodingTest do
     B.bytes([B.window(16), blocks])
   end
 
+  # A brotli stream: a meta-block with `prefix` and no compression, then
+  # `count` meta-blocks of 16 MiB of zeros. With the codings `gzip, br`
+  # and a gzip member as the prefix, the coding gzip drops the zeros.
+  defp brotli_after(prefix, count) do
+    size = 1 <<< 24
+    {literal, _literals} = B.simple([0], 256)
+    {command, commands} = B.simple([399, 391], 704)
+    {distance, distances} = B.simple([16, 0], 64)
+
+    zeros =
+      for block <- 1..count do
+        [
+          B.header(block == count, size),
+          B.one_of_each(literal, command, distance),
+          if(block == 1,
+            do: [B.symbol(commands, 399), {size - 1 - 2118, 24}, B.symbol(distances, 16), {0, 1}],
+            else: [B.symbol(commands, 391), {size - 2118, 24}, B.symbol(distances, 0)]
+          )
+        ]
+      end
+
+    B.bytes([
+      B.window(16),
+      [B.header(false, byte_size(prefix), true), :align, {:bytes, prefix}],
+      zeros
+    ])
+  end
+
+  # A server of one request: it sends the response, and then tells the
+  # test when the client closes the connection.
+  defp serve_once(headers, body) do
+    test = self()
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+    {:ok, port} = :inet.port(listener)
+    head = Enum.map(headers, fn {name, value} -> [name, ": ", value, "\r\n"] end)
+
+    response = [
+      "HTTP/1.1 200 OK\r\n",
+      head,
+      "content-length: #{byte_size(body)}\r\n\r\n",
+      body
+    ]
+
+    server =
+      spawn_link(fn ->
+        {:ok, socket} = :gen_tcp.accept(listener)
+        {:ok, _request} = :gen_tcp.recv(socket, 0)
+        :ok = :gen_tcp.send(socket, response)
+        send(test, {:server, :gen_tcp.recv(socket, 0, 10_000)})
+      end)
+
+    on_exit(fn ->
+      Process.exit(server, :kill)
+      :gen_tcp.close(listener)
+    end)
+
+    "http://127.0.0.1:#{port}/"
+  end
+
   defp set_env(key, value) do
     previous = Application.fetch_env(:web, key)
     Application.put_env(:web, key, value)
@@ -339,6 +398,86 @@ defmodule Web.FetchContentEncodingTest do
       assert %TypeError{cause: %ContentDecoder.Error{message: "The zstd data is not valid."}} =
                catch_exit(text(url))
     end
+  end
+
+  # The body has the codings `gzip, br`: the coding br gives 1 GiB of zeros
+  # after a gzip member, and the coding gzip drops them. The decode takes
+  # some seconds, and gives no output after the member.
+  describe "a body whose decode takes long" do
+    test "an abort stops the decode at once", %{base: base} do
+      url =
+        serve(base, %{
+          headers: [{"content-encoding", "gzip, br"}],
+          chunks: {:full, brotli_after(:zlib.gzip("hello"), 64)}
+        })
+
+      controller = AbortController.new()
+      promise = fetch(url, signal: controller.signal)
+      response = await(promise)
+      reader = ReadableStream.get_reader(response.body)
+      assert %{value: hello} = await(ReadableStreamDefaultReader.read(reader))
+      assert to_string(hello) == "hello"
+
+      ref = Process.monitor(promise.pid)
+      AbortController.abort(controller)
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}, 2_000
+
+      assert {:rejected, %DOMException{name: "AbortError"}} =
+               Promise.wait(ReadableStreamDefaultReader.read(reader))
+    end
+
+    test "the promise of the fetch fulfils while the decoder works", %{base: base} do
+      url =
+        serve(base, %{
+          headers: [{"content-encoding", "gzip, br"}],
+          chunks: {:full, brotli_after(:zlib.gzip(""), 64)}
+        })
+
+      promise = fetch(url)
+      ref = Promise.__subscribe__(promise)
+      assert_receive {:web_promise, ^ref, {:fulfilled, response}}, 2_000
+
+      down = Process.monitor(promise.pid)
+      assert await(ReadableStream.cancel(response.body)) == :ok
+      assert_receive {:DOWN, ^down, :process, _pid, _reason}, 2_000
+    end
+
+    test "the time limit of a body that no process reads ends while the decoder works" do
+      set_env(:unread_body_timeout, 100)
+      url = serve_once([{"content-encoding", "gzip, br"}], brotli_after(:zlib.gzip(""), 64))
+
+      response = await(fetch(url))
+      assert_receive {:server, {:error, :closed}}, 2_000
+      assert %TypeError{} = catch_exit(await(Response.text(response)))
+    end
+
+    test "on a shared HTTP/2 connection gives the body", %{base: base} do
+      use_http2()
+
+      url =
+        serve(base, %{
+          headers: [{"content-encoding", "gzip, br"}],
+          chunks: {:full, brotli_after(:zlib.gzip("hello"), 4)}
+        })
+
+      response = await(fetch(url))
+      assert Headers.get(response.headers, "content-encoding") == "gzip, br"
+      assert await(Response.text(response)) == "hello"
+    end
+  end
+
+  # Sets the protocols to HTTP/2, and starts the pools again.
+  defp use_http2 do
+    restart = fn ->
+      :ok = Supervisor.terminate_child(Web.Supervisor, Web.Dispatcher.HTTP)
+      {:ok, _pid} = Supervisor.restart_child(Web.Supervisor, Web.Dispatcher.HTTP)
+    end
+
+    # The functions for the end of a test run in the opposite sequence: the
+    # pools start again after the setting is restored.
+    on_exit(restart)
+    set_env(:http_protocols, [:http2])
+    restart.()
   end
 
   # ---------------------------------------------------------------------------

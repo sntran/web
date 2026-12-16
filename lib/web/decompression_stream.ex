@@ -164,17 +164,26 @@ defmodule Web.DecompressionStream do
   defp decoder(%{decoder: decoder}), do: decoder
 
   # Each piece goes to the readable side when it has space. A piece is
-  # never empty.
+  # never empty. A pull that did its quantity of work with no output gives
+  # `:yield`: the worker pulls again. The stream stops the worker at a
+  # cancel or an abort, also between two pulls.
   defp drain(decoder, ctrl) do
-    case ContentDecoder.pull(decoder) do
+    case pull(decoder) do
       {:piece, piece, decoder} ->
         ReadableStreamDefaultController.wait_for_capacity(ctrl)
         ReadableStreamDefaultController.enqueue(ctrl, Uint8Array.from(piece))
         drain(decoder, ctrl)
 
+      {:yield, decoder} ->
+        drain(decoder, ctrl)
+
       {_more_or_done, decoder} ->
         decoder
     end
+  end
+
+  defp pull(decoder) do
+    ContentDecoder.pull(decoder)
   rescue
     error in ContentDecoder.Error ->
       reraise TypeError, [message: error_message(error)], __STACKTRACE__

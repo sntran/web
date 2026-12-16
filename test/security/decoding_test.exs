@@ -1,6 +1,6 @@
 defmodule Web.Security.DecodingTest do
   # The reproductions of the audit of the content codings of a response
-  # body (FB-1, FB-3) and of the brotli decoder (FB-9).
+  # body (FB-1, FB-2, FB-3) and of the brotli decoder (FB-9).
   #
   # Each test asserts the safe behavior. A malicious server is a `:gen_tcp`
   # listener of the test.
@@ -112,6 +112,36 @@ defmodule Web.Security.DecodingTest do
   # Data
   # ---------------------------------------------------------------------------
 
+  # A brotli stream (RFC 7932): a meta-block with the bytes `prefix` and
+  # no compression, then `count` meta-blocks of 16 MiB of zeros. A
+  # meta-block of zeros has approximately 15 bytes.
+  defp brotli(prefix, count) do
+    size = 1 <<< 24
+    {literal, _literals} = B.simple([0], 256)
+    {command, commands} = B.simple([399, 391], 704)
+    {distance, distances} = B.simple([16, 0], 64)
+
+    raw =
+      if prefix == "",
+        do: [],
+        else: [B.header(false, byte_size(prefix), true), :align, {:bytes, prefix}]
+
+    zeros =
+      for block <- 1..count//1 do
+        [
+          B.header(block == count, size),
+          B.one_of_each(literal, command, distance),
+          if(block == 1,
+            do: [B.symbol(commands, 399), {size - 1 - 2118, 24}, B.symbol(distances, 16), {0, 1}],
+            else: [B.symbol(commands, 391), {size - 2118, 24}, B.symbol(distances, 0)]
+          )
+        ]
+      end
+
+    last = if count == 0, do: B.last_empty(), else: []
+    B.bytes([B.window(16), raw, zeros, last])
+  end
+
   # A zstd frame (RFC 8878) with the window `1 <<< window_log` and no
   # content size, and `count` blocks of 128 KiB of one repeated byte. Each
   # block has 4 bytes. The frame does not end.
@@ -182,6 +212,35 @@ defmodule Web.Security.DecodingTest do
           assert large < 2.5 * small,
                  "500 codings cost #{small} reductions, and 1,000 codings cost #{large}"
       end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # FB-2: the earlier codings decode data that a later coding drops
+  # ---------------------------------------------------------------------------
+
+  describe "FB-2: data that a later coding drops" do
+    test "the client does not decode 64 MiB that the gzip coding drops after its end" do
+      cost = fn count ->
+        body = brotli(:zlib.gzip("hello"), count)
+        {url, server} = serve(open_response([{"content-encoding", "gzip, br"}], body))
+        {outcome, reductions} = first_chunk_cost(url)
+        send(server, :close)
+        {outcome, reductions, byte_size(body)}
+      end
+
+      {base_outcome, base, _base_size} = cost.(0)
+      {outcome, attack, size} = cost.(4)
+
+      assert {:fulfilled, %{value: hello}} = base_outcome
+      assert to_string(hello) == "hello"
+
+      assert match?({:fulfilled, _chunk}, outcome) or
+               match?({:rejected, %Web.TypeError{}}, outcome)
+
+      assert attack < 2 * base + 500_000,
+             "A body of #{size} bytes costs #{attack} reductions, and the same text " <>
+               "with no dropped data costs #{base}"
     end
   end
 

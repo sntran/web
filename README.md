@@ -478,8 +478,13 @@ process starts to read releases its connection after 300 seconds
 
 The process of a request stops to read its connection while it has
 64 KiB of the body that no reader took: the backpressure. The content
-decoder also gives its output only as the reader takes it, thus a small
-compressed body that expands much does not fill the memory.
+decoder also gives its output only as the reader takes it. Thus a read of
+the body stream, for example with `get_reader/1` or `Enum`, keeps a small
+compressed body that expands much in a small quantity of memory. Each
+stage of the decoder makes output only when the next stage or the reader
+takes it, and one pull of the decoder does a limited quantity of work.
+Thus a body whose decode gives much data that a later coding drops does
+not stop the process: an abort or a cancel stops the decode at once.
 
 The content decoder has this limit:
 
@@ -1899,6 +1904,7 @@ easy to make and hard to find with an example test:
 | `ResponseBody.tla`   | The body that a request holds: all its chunks, or an error. |
 | `ConnectionPool.tla` | The connections of an origin, and the slots of a counting governor: the limit, the queue, and the stops. |
 | `SocketFlow.tla`     | A request reads its socket one message at a time, at the limit. |
+| `DecoderWork.tla`    | The work of the content decoder of a request: one quantity of work for each message, one message `decode` at most in the mailbox, no read of the socket while the decoder has work, and an abort that waits for two messages at most. |
 | `SocketClose.tla`    | The close of a socket, the half close, and `startTls()`, as the Sockets API specifies. |
 | `SharedConnection.tla` | HTTP/2 streams: one run of each request, the limit, GOAWAY, the limit of the refusals, and the wait before the third attempt of a refused request, which an abort stops. |
 | `Http2Flow.tla`      | The flow control of an HTTP/2 connection: no DATA frame of the client above a window, no window above 2^31-1, and each byte that the client took back to the server as window. |

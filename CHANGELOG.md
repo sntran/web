@@ -2391,6 +2391,17 @@ All notable changes to this project are documented in this file.
   with `Web.TypeError`. Before, the decoder accepted the window of 128 MiB
   of the module `:zstd`. A server could send a frame of a few bytes that
   made the client keep 135 MB, and 1 GB with 8 `zstd` codings.
+- Each stage of the content decoder makes output only when the next stage
+  or the reader takes it, and one pull of the decoder does a limited
+  quantity of work, whatever the number of codings. A pull that did its
+  work and has no output gives the next pull to a message of the process
+  of the request. Thus the process answers an abort, a cancel, and the
+  time limits between two pulls, and it does not read its socket, or give
+  credit on a shared HTTP/2 connection, while the decoder has work. Before,
+  a body of a few hundred bytes with the codings `gzip, br` could make the
+  client decode 64 MiB that the coding `gzip` dropped in one pull, with no
+  answer to an abort. `Web.DecompressionStream` has the same rules. The
+  specification `tla/DecoderWork.tla` has the design.
 - The brotli decoder in Elixir gives the error of data that is not valid
   for a meta-block with more commands than the block count of a category
   with one block type. Before, it raised `KeyError`: `fetch` gave the

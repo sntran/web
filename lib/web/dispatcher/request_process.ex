@@ -389,8 +389,12 @@ defmodule Web.Dispatcher.RequestProcess do
   defp collect_event(:timeout, body, _until), do: settle_held(body)
 
   # A message of the network with no event, a message of the promise, or a
-  # message with no use.
-  defp collect_event(_other, body, until), do: collect(body, until)
+  # message with no use. The time can end while messages come: for example
+  # the content decoder sends a message to the process for each pull of a
+  # body that takes long to decode. The promise then settles at once.
+  defp collect_event(_other, body, until) do
+    if collect_wait(until) == 0, do: settle_held(body), else: collect(body, until)
+  end
 
   # The body failed before the promise settled: the response has the error
   # in its struct, and this process stops.
@@ -452,7 +456,11 @@ defmodule Web.Dispatcher.RequestProcess do
   defp hold_event(:timeout, body), do: stop_body(body)
 
   # A message of the network with no event, or a message of the promise.
-  defp hold_event(_other, body), do: hold(body)
+  # The time limit of a body that no process reads can end while messages
+  # come, as in `collect_event/3`.
+  defp hold_event(_other, body) do
+    if hold_timeout(body) == 0, do: stop_body(body), else: hold(body)
+  end
 
   # The end of the body, before a reader gets it.
   defp report(%{report: report}), do: report.()

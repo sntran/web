@@ -83,7 +83,7 @@ defmodule Web.ArrayBufferResizableTest do
       end
 
       # The length is checked first, as ToIndex(length) of the constructor.
-      assert_raise TypeError, ~r/ArrayBuffer input must be/, fn ->
+      assert_raise Web.RangeError, ~r/byte length must be/, fn ->
         ArrayBuffer.new(-1, max_byte_length: -1)
       end
     end

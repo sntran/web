@@ -101,8 +101,8 @@ defmodule Web.ArrayBuffer do
   bytes. The argument can also be a binary: the buffer then has these
   bytes. ECMAScript has no such argument.
 
-  Raises `Web.TypeError` for each other value, also for a negative
-  integer. ECMAScript throws a `RangeError` for a negative length.
+  Raises `Web.RangeError` for an integer that is not from 0 to 2^53 - 1,
+  as ECMAScript specifies, and `Web.TypeError` for each other value.
 
   ## Examples
 
@@ -119,8 +119,8 @@ defmodule Web.ArrayBuffer do
     %__MODULE__{id: new_flag(), data: data, byte_length: byte_size(data)}
   end
 
-  def new(byte_length) when is_integer(byte_length) and byte_length >= 0 do
-    new(:binary.copy(<<0>>, byte_length))
+  def new(byte_length) when is_integer(byte_length) do
+    new(:binary.copy(<<0>>, index!(byte_length, "byte length")))
   end
 
   def new(other) do

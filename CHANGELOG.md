@@ -2699,6 +2699,15 @@ All notable changes to this project are documented in this file.
 - `Web.atob/1` and `Web.btoa/1` raise a `Web.DOMException` with the name
   `"InvalidCharacterError"`, not `Web.TypeError`, as the HTML Standard
   specifies.
+- `Web.AbortSignal.timeout/1` converts the time as an `unsigned long long`
+  with `[EnforceRange]`: a float is truncated, and a value out of the range
+  raises `Web.TypeError` before a process starts. Before, such a value
+  raised `ArgumentError` after the signal process started. A time of more
+  than 2^42 ms gives a signal that does not abort.
+- `Web.ArrayBuffer.new/1` raises `Web.RangeError`, not `Web.TypeError`, for
+  a negative length, as ToIndex of ECMAScript specifies.
+- `Web.LockManager.request/2,3` converts the name `nil` to `"null"`, as
+  Web IDL converts `null` to a `DOMString`. Before, it became `""`.
 
 ## [0.4.0] - 2026-04-17
 

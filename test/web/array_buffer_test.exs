@@ -22,8 +22,15 @@ defmodule Web.ArrayBufferTest do
     end
 
     test "refuses input that is not a binary or a byte length" do
-      for input <- [-1, 1.5, :atom, [1, 2], nil] do
+      for input <- [1.5, :atom, [1, 2], nil] do
         assert_raise Web.TypeError, ~r/ArrayBuffer input must be/, fn ->
+          ArrayBuffer.new(input)
+        end
+      end
+
+      # ToIndex(length) of ECMAScript throws a RangeError.
+      for input <- [-1, 2 ** 53] do
+        assert_raise Web.RangeError, ~r/byte length must be from 0 to 2\^53 - 1/, fn ->
           ArrayBuffer.new(input)
         end
       end

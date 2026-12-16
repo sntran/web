@@ -138,9 +138,8 @@ defmodule Web.LockManager do
   the result of the callback. See "Errors" for the promises that reject at
   once.
 
-  The name becomes a string with `to_string/1`. The Standard converts the
-  name to a `DOMString`. The library is different for `nil`: it becomes
-  `""`, not `"null"`.
+  The name becomes a string with `to_string/1`, as the Standard converts
+  the name to a `DOMString`: `nil` becomes `"null"`, as `null` does.
 
   ## Examples
 
@@ -187,6 +186,7 @@ defmodule Web.LockManager do
   def query, do: Web.Promise.resolve(Manager.query())
 
   defp convert_name(name) when is_binary(name), do: name
+  defp convert_name(nil), do: "null"
 
   defp convert_name(name) do
     to_string(name)

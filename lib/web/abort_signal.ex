@@ -158,6 +158,10 @@ defmodule Web.AbortSignal do
 
   @handoff_linger 5_000
   @timeouts_key {__MODULE__, :timeouts}
+  # The largest safe integer of ECMAScript, and the largest time of a
+  # timer here: the timers of Erlang/OTP refuse a time near 2^43 ms.
+  @max_safe_integer 9_007_199_254_740_991
+  @max_timer 4_398_046_511_104
 
   # The processes of the lazy signals register themselves in the registry of
   # the stream processes, with the key `{Web.AbortSignal, ref}`.
@@ -218,10 +222,11 @@ defmodule Web.AbortSignal do
   `timeout/1` that one process made, with the same or a shorter time,
   abort in the sequence in which the process made them.
 
-  `ms` must be an integer that is not negative. Each other value raises
-  `ArgumentError`. The Standard converts the value as an `unsigned long
-  long` with `[EnforceRange]`: it truncates a float, and throws a
-  `TypeError` for a negative value.
+  `ms` is converted as an `unsigned long long` with `[EnforceRange]` of
+  Web IDL: a float is truncated, and a value that is not a number, or that
+  is not from 0 to 2^53 - 1 after the truncation, raises `Web.TypeError`.
+  A time of more than 2^42 ms (approximately 139 years) gives a signal
+  that does not abort: the timers of Erlang/OTP have a limit.
 
   ## Examples
 
@@ -230,6 +235,7 @@ defmodule Web.AbortSignal do
       {false, nil}
   """
   def timeout(ms) do
+    ms = enforce_range!(ms)
     controller = Web.AbortController.new()
     timeout_reason = DOMException.timeout_error()
 
@@ -240,17 +246,34 @@ defmodule Web.AbortSignal do
         # The signal keeps the earlier timeouts before its timer starts. See
         # `tla/AbortTimeouts.tla`.
         :ok = GenServer.call(controller.signal.pid, {:timeout_after, earlier})
-        Process.send_after(controller.signal.pid, {:abort_signal_timeout, timeout_reason}, ms)
+
+        if ms <= @max_timer,
+          do:
+            Process.send_after(controller.signal.pid, {:abort_signal_timeout, timeout_reason}, ms)
 
       {loop, _fire} = host ->
         # The global object has an event loop: the abort is a task of the
         # event loop, in the sequence of the steps "run steps after a
         # timeout". See `Web.Internal.EventLoop.task_after/3`.
         arguments = [controller.signal, timeout_reason, host, Process.group_leader()]
-        _timer = EventLoop.task_after(loop, ms, {__MODULE__, :__timeout_task__, arguments})
+
+        if ms <= @max_timer,
+          do: EventLoop.task_after(loop, ms, {__MODULE__, :__timeout_task__, arguments})
     end
 
     controller.signal
+  end
+
+  # The steps "convert to an unsigned long long" of Web IDL, with
+  # `[EnforceRange]`.
+  defp enforce_range!(ms) when is_integer(ms) and ms in 0..@max_safe_integer, do: ms
+
+  defp enforce_range!(ms) when is_float(ms) and ms > -1.0 and ms < @max_safe_integer + 1,
+    do: trunc(ms)
+
+  defp enforce_range!(ms) do
+    raise Web.TypeError,
+          "The time of AbortSignal.timeout must be from 0 to 2^53 - 1, got: #{inspect(ms)}"
   end
 
   @doc false

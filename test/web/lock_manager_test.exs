@@ -85,6 +85,8 @@ defmodule Web.LockManagerTest do
 
     test "the name becomes a string" do
       assert Web.await(LockManager.request(:atom_name, fn lock -> lock.name end)) == "atom_name"
+      # Web IDL converts null to the DOMString "null".
+      assert Web.await(LockManager.request(nil, fn lock -> lock.name end)) == "null"
     end
 
     test "the lock is held until the promise of the callback settles" do

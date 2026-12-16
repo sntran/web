@@ -98,6 +98,27 @@ defmodule Web.AbortSignalTest do
              Web.AbortSignal.reason(signal)
   end
 
+  test "timeout/1 converts the time as an unsigned long long with [EnforceRange]" do
+    # A float is truncated: -0.5 and 0.9 become 0.
+    for ms <- [-0.5, 0.9] do
+      signal = Web.AbortSignal.timeout(ms)
+      assert_down(signal.pid)
+      assert %Web.DOMException{name: "TimeoutError"} = Web.AbortSignal.reason(signal)
+    end
+
+    # A value out of the range raises before the signal starts.
+    for ms <- [-1, -1.0, 2 ** 53, 2.0 ** 53, "5", nil] do
+      assert_raise Web.TypeError, ~r/from 0 to 2\^53 - 1/, fn ->
+        Web.AbortSignal.timeout(ms)
+      end
+    end
+
+    # The timers of Erlang/OTP refuse a time near 2^43 ms: such a signal
+    # does not abort.
+    signal = Web.AbortSignal.timeout(2 ** 53 - 1)
+    refute Web.AbortSignal.aborted?(signal)
+  end
+
   test "throw_if_aborted/1 raises the reason of the signal" do
     assert_raise RuntimeError, "my reason", fn ->
       Web.AbortSignal.throw_if_aborted(

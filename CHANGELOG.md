@@ -2308,6 +2308,16 @@ All notable changes to this project are documented in this file.
   headers with no copy: a value that was a part of a larger binary, for
   example a header of a response, kept that binary in memory as long as
   the connection.
+- The pieces of a response body that `fetch` keeps for a reader do not
+  keep much more memory than their size. The pieces of one message of the
+  socket are parts of that message, with no copy. When they have less
+  than 1/4 of the bytes of the message, they become copies now. Before, a
+  server could send a small piece in each large message, for example
+  HTTP/1.1 chunks with long chunk extensions or small HTTP/2 DATA frames
+  with other frames: with a slow reader, the limit of 64 KiB of the body
+  then kept approximately 1,000 messages. In a test with chunks of 65
+  bytes and chunk extensions of 64 KiB, the request kept 70 MB before and
+  4 MB after: the pieces, and the message of the line that did not end.
 - **Breaking:** a TLS socket from `Web.connect/2` or
   `Web.Socket.start_tls/1` verifies the certificate of the server and its
   host name. Before, the default was `verify: :verify_none`: the socket

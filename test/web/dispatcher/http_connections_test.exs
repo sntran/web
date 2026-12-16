@@ -146,6 +146,11 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
     Enum.find(:erlang.ports(), &(Port.info(&1, :connected) == {:connected, pid}))
   end
 
+  # The binaries of iodata.
+  defp parts(binary) when is_binary(binary), do: [binary]
+  defp parts([head | tail]), do: parts(head) ++ parts(tail)
+  defp parts([]), do: []
+
   defp exchange(pid) do
     {:dictionary, dictionary} = Process.info(pid, :dictionary)
     :proplists.get_value({Exchange, :state}, dictionary)
@@ -382,6 +387,55 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       {:dictionary, dictionary} = Process.info(process, :dictionary)
       assert :proplists.get_value({Exchange, :inflight}, dictionary) < 200_000
       assert byte_size(await(Response.text(response))) == 5_000_000
+    end
+
+    test "keeps no small piece of the body as a part of a large message of the socket" do
+      # Each chunk has 65 bytes of data after a chunk extension of 4 KiB: a
+      # message of the socket has much more extension than data.
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, port} = :inet.port(listener)
+      data = :binary.copy("d", 65)
+      chunk = "41;a=" <> :binary.copy("e", 4_096) <> "\r\n" <> data <> "\r\n"
+      count = 1_200
+      test = self()
+
+      # The last chunk goes when the test tells it: the request stops to
+      # read its socket before the end of the body.
+      server =
+        spawn_link(fn ->
+          {:ok, socket} = :gen_tcp.accept(listener)
+          {:ok, _request} = :gen_tcp.recv(socket, 0)
+          :ok = :gen_tcp.send(socket, "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n")
+          for _index <- 1..count, do: :ok = :gen_tcp.send(socket, chunk)
+
+          receive do
+            {^test, :end} -> :ok = :gen_tcp.send(socket, "0\r\n\r\n")
+          end
+
+          # The server reads until the client closes the connection.
+          {:error, :closed} = :gen_tcp.recv(socket, 0)
+        end)
+
+      response = await(fetch("http://localhost:#{port}/"))
+      {:held, process} = response.body.lazy.source
+      eventually(fn -> exchange(process).paused? end)
+
+      # The binaries of the process, less the binaries of the line that the
+      # parser did not finish: the pieces have 4 times their size at most.
+      :erlang.garbage_collect(process)
+      {:binary, binaries} = Process.info(process, :binary)
+      kept = binaries |> Enum.uniq_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1)) |> Enum.sum()
+      %{buffer: buffer, tail: tail} = exchange(process).conn.request.parser
+
+      line = Enum.sum(for part <- parts([buffer | tail]), do: :binary.referenced_byte_size(part))
+
+      {:dictionary, dictionary} = Process.info(process, :dictionary)
+      inflight = :proplists.get_value({Exchange, :inflight}, dictionary)
+      assert inflight >= 65_536
+      assert kept - line <= 4 * inflight + 65_536
+
+      send(server, {test, :end})
+      assert byte_size(await(Response.text(response))) == count * 65
     end
 
     test "gives a full compressed body when the socket closes after the end", context do

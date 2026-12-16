@@ -929,10 +929,13 @@ defmodule Web.AbortSignal do
 
   ## Examples
 
-      iex> Web.AbortSignal.throw_if_aborted(Web.AbortController.new().signal)
+      iex> controller = Web.AbortController.new()
+      iex> Web.AbortSignal.throw_if_aborted(controller.signal)
+      :ok
+      iex> Web.AbortController.abort(controller, :stop)
       :ok
       iex> try do
-      ...>   Web.AbortSignal.throw_if_aborted(Web.AbortSignal.abort(:stop))
+      ...>   Web.AbortSignal.throw_if_aborted(controller.signal)
       ...> catch
       ...>   :error, reason -> reason
       ...> end

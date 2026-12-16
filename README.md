@@ -1463,6 +1463,11 @@ A `FormData` body is encoded as the HTML Standard specifies, and the header
 stream chunk by chunk. A form with all its data in memory has a content
 length, and it can be sent again after a redirect.
 
+The parse of a multipart body starts a file stream, and its process, only
+when a caller gets the file before the end of its part: a file part that no
+caller gets keeps its bytes in memory, and an enumeration stops the stream
+of a file when it goes past it.
+
 `Uint8Array` has the base64 and the hex of ECMAScript 2026, and an
 `ArrayBuffer` can be resizable, as in ECMAScript 2024. A view of a resizable
 buffer with no length tracks the length of the buffer. All the copies of a
@@ -1884,7 +1889,7 @@ easy to make and hard to find with an example test:
 | `AbortSteps.tla`     | The steps "signal abort": the dependent signals, the algorithms, then the events. |
 | `AbortTimeouts.tla`  | The timeouts of one process abort in their sequence. |
 | `EventTarget.tla`    | The listener steps of each event target, a dispatch, and the lifetime of a target of `EventTarget.new()`. |
-| `FormDataParser.tla` | The live parser of a multipart form: each call gets an answer and does not wait for the reader of a file, each file keeps its bytes, and a file part ends. |
+| `FormDataParser.tla` | The live parser of a multipart form: each call gets an answer and does not wait for the reader of a file, each file keeps its bytes, a file part ends, and a file stream starts only for a caller of the file and stops when the iteration goes past it. |
 | `AbortSignal.tla`    | Subscriptions, the abort message, and the stop of a signal. |
 | `LazySignal.tla`     | The signal of a request: no process until a listener needs one, one process for all the copies, and the listener of each copy runs at the abort. |
 | `ResponseBody.tla`   | The body that a request holds: all its chunks, or an error. |

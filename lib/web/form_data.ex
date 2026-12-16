@@ -41,23 +41,28 @@ defmodule Web.FormData do
   only when a function needs the next entry. Thus a large file does not
   go into memory when you read the entries in their sequence:
 
-    * the value of a file entry is a `Web.File` with a stream. You can
-      read the stream only one time. Read it before you ask for a later
-      entry;
+    * the value of a file entry is a `Web.File`. When you get the file
+      before the end of its part, the file has a stream. You can read the
+      stream only one time. Read it before you ask for a later entry. The
+      process makes the stream only for a caller that gets the file:
+      a file part that no caller gets starts no process;
     * the enumeration of the form discards a file that is not read, when
-      it goes to the next entry. A later read of that file rejects with
-      `Web.TypeError`;
+      it goes to the next entry, and it stops the stream that it made for
+      the file, also when the file part is complete. A later read of that
+      file rejects with `Web.TypeError`. Thus an enumeration keeps one
+      file stream at most;
     * `get/2`, `get_all/2`, and `has/2` read the body until they have the
       answer. They wait for the body, but not for a reader of a file. When
-      the answer comes after a file that no reader read, the process puts
-      the rest of the bytes of that file in the queue of its stream, in
-      memory: the file keeps its bytes. `get_all/2` needs all the body, and
-      so does a name that the form does not have;
+      the answer comes after a file that no reader read, the process keeps
+      the rest of the bytes of that file in memory: in the queue of the
+      stream of the file, or, when no caller got the file, in the file, as
+      a file of the File API. The file keeps its bytes. `get_all/2` needs
+      all the body, and so does a name that the form does not have;
     * `append/4`, `set/4`, `delete/2`, and `Enum.into/2` first read the
       rest of the body, and give a form with no process, as the Standard.
       Each file keeps the bytes that no reader took, in memory:
-        * a file that the read finds has its bytes in memory, as a file
-          of the File API. You can read it more than one time;
+        * a file that has no stream has its bytes in memory, as a file of
+          the File API. You can read it more than one time;
         * a file that has a stream keeps its stream. The read puts the
           rest of the bytes of the file in the queue of the stream;
         * a file that a reader read, or that the enumeration discarded,
@@ -613,7 +618,10 @@ defmodule Web.FormData do
             current_field: nil,
             current_file: nil,
             next_part_id: 1,
-            materializing?: false
+            materializing?: false,
+            # The index of the file that the iteration got, and the process
+            # of the stream that the parser made for it, or `nil`.
+            iteration_stream: nil
           }
 
           case lock_source(source) do
@@ -665,7 +673,11 @@ defmodule Web.FormData do
     end
 
     def handle_event({:call, from}, {:next_entry, index}, :running, data) do
-      data = maybe_discard_before_index(data, index)
+      data =
+        data
+        |> maybe_discard_before_index(index)
+        |> stop_iteration_stream(index)
+
       serve_query(from, {:next_entry, index}, data)
     end
 
@@ -717,14 +729,14 @@ defmodule Web.FormData do
     end
 
     defp ensure_answer(request, data) do
-      case maybe_reply(request, data) do
-        {:reply, reply} ->
-          {:reply, reply, data}
-
+      case answer(request, data) do
         :need_more ->
           data
           |> advance()
           |> ensure_answer_after_advance(request)
+
+        reply ->
+          reply
       end
     end
 
@@ -734,17 +746,37 @@ defmodule Web.FormData do
     # The parser stops in a file part that no reader pulls. A query that
     # needs a later entry does not wait for a reader of the file: the process
     # that holds the file can be the caller, which waits for the answer. The
-    # parser puts the rest of the bytes of the part in the queue of the file
-    # stream, thus the file keeps its bytes, as in the Standard.
+    # parser keeps the rest of the bytes of the part, thus the file keeps
+    # its bytes, as in the Standard: see `buffer_file_part/1`.
     defp ensure_answer_after_advance({:blocked, next_data}, request) do
-      case maybe_reply(request, next_data) do
-        {:reply, reply} -> {:reply, reply, next_data}
+      case answer(request, next_data) do
         :need_more -> ensure_answer(request, buffer_file_part(next_data))
+        reply -> reply
       end
     end
 
     defp ensure_answer_after_advance({:error, reason, next_data}, _request),
       do: {:error, reason, next_data}
+
+    # The answer of a query with the entries that the parse found, or
+    # `:need_more`. A caller that gets the file of the part that the parser
+    # reads gets the stream of the file: see `take_entry/3`.
+    defp answer(request, data) do
+      case maybe_reply(request, data) do
+        {:entry, index, kind} ->
+          {entry, next_data} = take_entry(data, index, kind)
+          {:reply, entry_reply(kind, entry), next_data}
+
+        {:reply, reply} ->
+          {:reply, reply, data}
+
+        :need_more ->
+          :need_more
+      end
+    end
+
+    defp entry_reply(:next_entry, entry), do: {:found, entry}
+    defp entry_reply(:get, {_name, value}), do: value
 
     defp reply_or_stop(data, reply_actions) do
       {:keep_state, data, reply_actions}
@@ -752,7 +784,7 @@ defmodule Web.FormData do
 
     defp maybe_reply({:next_entry, index}, data) do
       cond do
-        index < data.count -> {:reply, {:found, Map.fetch!(data.entries, index)}}
+        index < data.count -> {:entry, index, :next_entry}
         data.phase == :done -> {:reply, :done}
         true -> :need_more
       end
@@ -762,7 +794,7 @@ defmodule Web.FormData do
 
     defp maybe_reply({:get, name}, data) do
       case data.first do
-        %{^name => index} -> {:reply, elem(Map.fetch!(data.entries, index), 1)}
+        %{^name => index} -> {:entry, index, :get}
         _first when data.phase == :done -> {:reply, nil}
         _first -> :need_more
       end
@@ -800,6 +832,34 @@ defmodule Web.FormData do
           first: Map.put_new(data.first, name, index)
       }
     end
+
+    # A caller gets an entry. The file of the part that the parser reads has
+    # no stream while no caller has it: the stream, and its process, start
+    # now. A file part that a query goes past, and that no caller got, thus
+    # has no process: see `buffer_file_part/1`.
+    defp take_entry(
+           %{current_file: %{entry_index: index, stream_pid: nil, mode: :await_pull}} = data,
+           index,
+           kind
+         ) do
+      %{current_file: current_file, entries: %{^index => {name, _file}}} = data
+      {file, next_file} = start_file_stream(current_file, data.async_context)
+      entry = {name, file}
+
+      next_data = %{
+        data
+        | entries: Map.put(data.entries, index, entry),
+          current_file: next_file,
+          iteration_stream: iteration_stream(kind, index, next_file, data)
+      }
+
+      {entry, next_data}
+    end
+
+    defp take_entry(data, index, _kind), do: {Map.fetch!(data.entries, index), data}
+
+    defp iteration_stream(:next_entry, index, file, _data), do: {index, file.stream_pid}
+    defp iteration_stream(_kind, _index, _file, data), do: data.iteration_stream
 
     defp advance(%{phase: :done} = data), do: {:ok, data}
 
@@ -1050,27 +1110,43 @@ defmodule Web.FormData do
     defp maybe_mark_file_discard(data, _part_id), do: data
 
     # The iteration discards a file part that no reader read, when it asks
-    # for a later entry.
+    # for a later entry. The iteration got the file, thus the file has its
+    # stream.
     defp maybe_discard_before_index(
-           %{phase: :file, current_file: %{entry_index: ei, mode: :await_pull} = cf} = data,
+           %{
+             phase: :file,
+             current_file: %{entry_index: ei, mode: :await_pull, stream_pid: pid} = cf
+           } = data,
            index
          )
-         when ei < index do
+         when ei < index and is_pid(pid) do
       discard_child_stream(cf.stream_pid, discard_error())
       %{data | current_file: %{cf | mode: :discard}}
     end
 
     defp maybe_discard_before_index(data, _index), do: data
 
+    # The iteration goes past the file that it got, also when the part of
+    # the file is complete. The stream that the parser made for the
+    # iteration stops: a file that the iteration gave does not keep a
+    # process. Thus the number of the processes of a parse does not grow
+    # with the number of the file parts. A reader that did not read all the
+    # file gets an error.
+    defp stop_iteration_stream(%{iteration_stream: {ei, stream_pid}} = data, index)
+         when ei < index do
+      discard_child_stream(stream_pid, discard_error())
+      %{data | iteration_stream: nil}
+    end
+
+    defp stop_iteration_stream(data, _index), do: data
+
     defp discard_error do
       TypeError.exception("The file part is not complete: a read of its form went past it.")
     end
 
     # A change of the form reads the rest of the body, and keeps the bytes of
-    # each file. The file part that the parser reads has a stream that a
-    # process can hold: the parser puts the rest of its bytes in the queue
-    # of that stream. Each later file part gets its bytes in memory: see
-    # `build_file_entry/4`.
+    # each file: see `buffer_file_part/1`. Each later file part gets its
+    # bytes in memory: see `build_file_entry/4`.
     defp begin_materialization(%{materializing?: true} = data), do: data
 
     defp begin_materialization(%{current_file: %{mode: :await_pull}} = data) do
@@ -1078,6 +1154,15 @@ defmodule Web.FormData do
     end
 
     defp begin_materialization(data), do: %{data | materializing?: true}
+
+    # A query goes past the file part that the parser reads, and the file
+    # keeps the rest of its bytes. A file that a caller got has a stream
+    # that a process can hold: the parser puts the bytes in the queue of
+    # that stream. A file that no caller got has no stream: the parser
+    # keeps the bytes in memory, and the file has them as a file of the File
+    # API. Thus such a file part starts no process.
+    defp buffer_file_part(%{current_file: %{stream_pid: nil} = current_file} = data),
+      do: %{data | current_file: %{current_file | mode: :collect, chunks: []}}
 
     defp buffer_file_part(%{current_file: current_file} = data),
       do: %{data | current_file: %{current_file | mode: :buffer}}
@@ -1585,27 +1670,19 @@ defmodule Web.FormData do
     # part with a file name is a new File object with that name and the
     # type of the part. The name of the field is the name of the entry. The
     # bytes come later, from the body.
+    #
+    # The file has no stream yet: its stream starts when a caller gets the
+    # file (see `take_entry/3`). In a change of the form, the parser keeps
+    # the bytes of the file in memory.
     defp build_file_entry(data, %{filename: filename, type: type}, part_id, entry_index) do
-      file = File.new([], filename, type: type)
-
-      case data.materializing? do
-        true ->
-          build_materialized_file_entry(file, part_id, entry_index)
-
-        false ->
-          build_live_file_entry(file, part_id, entry_index, data.async_context)
-      end
-    end
-
-    defp build_materialized_file_entry(file, part_id, entry_index) do
-      file = %{file | size: nil}
+      file = %{File.new([], filename, type: type) | size: nil}
 
       current_file = %{
         id: part_id,
         file: file,
         entry_index: entry_index,
         stream_pid: nil,
-        mode: :collect,
+        mode: if(data.materializing?, do: :collect, else: :await_pull),
         chunks: [],
         size: 0
       }
@@ -1613,8 +1690,11 @@ defmodule Web.FormData do
       {file, current_file}
     end
 
-    defp build_live_file_entry(file, part_id, entry_index, %Snapshot{} = snapshot) do
+    # The stream of the file of the part that the parser reads. Its pulls
+    # come to the parser.
+    defp start_file_stream(current_file, %Snapshot{} = snapshot) do
       coordinator_pid = self()
+      part_id = current_file.id
       complete = :atomics.new(1, [])
 
       stream =
@@ -1625,19 +1705,15 @@ defmodule Web.FormData do
           })
         end)
 
-      file = %{file | size: nil, stream: stream}
+      file = %{current_file.file | stream: stream}
 
-      current_file = %{
-        id: part_id,
-        file: file,
-        entry_index: entry_index,
-        stream_pid: stream.controller_pid,
-        complete: complete,
-        mode: :await_pull,
-        size: 0
-      }
+      next_file =
+        current_file
+        |> Map.put(:file, file)
+        |> Map.put(:stream_pid, stream.controller_pid)
+        |> Map.put(:complete, complete)
 
-      {file, current_file}
+      {file, next_file}
     end
 
     defp emit_without_boundary(buffer, retain_bytes) do

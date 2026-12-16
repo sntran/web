@@ -2392,6 +2392,21 @@ All notable changes to this project are documented in this file.
   index, and hibernates only after 1 second with no message. The search
   for the end of a header section does not go back to its start for each
   chunk: a body in chunks of one byte also does work that grows linearly.
+- A file part of a multipart body starts no process when no caller gets
+  the file. Before, the parser started a file stream, with two processes,
+  at the headers of each file part. A get that went past many file parts
+  kept two processes for each part, until the stop of the owner of the
+  form: a body of 68 KB with 1,000 empty file parts kept 2,005 processes,
+  and a body of about 36 MB could fill the process table of the node. An
+  iteration kept the stream of each complete file part that it went past.
+  Now the parser makes the stream of a file only when a caller gets the
+  file before the end of its part. A file part that a get goes past, and that no caller
+  has, keeps its bytes in memory, in the file, as a file of the File API.
+  The iteration stops the stream that it made when it goes past the file,
+  also when the part is complete. Thus a parse keeps a bounded number of
+  processes. `tla/FormDataParser.tla` has the properties
+  `StreamOnlyForCaller` and `IterationStopsItsStream`, and the `Bug`
+  values `"eager_stream"` and `"iteration_keeps_stream"`.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

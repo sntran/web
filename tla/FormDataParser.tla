@@ -5,19 +5,25 @@
 (* The parser is a process. It holds the reader lock of the source, and it  *)
 (* reads the body only when a call needs more of it. The body has a file    *)
 (* part and then a field. The parse found the headers of the file part      *)
-(* before it gave the form: the file has its stream. The file stream sends  *)
-(* a pull to the parser when its queue has space for a piece, and the       *)
-(* parser reads a piece for the stream. The reader of the file stream can   *)
-(* cancel the stream. It can also read nothing: for example, the process    *)
-(* that holds the file waits for a get of the field.                        *)
+(* before it gave the form.                                                 *)
+(*                                                                          *)
+(* The file has no stream while no caller has it. Its stream, a process,    *)
+(* starts when a caller gets the file before the end of its part: a get of  *)
+(* the file before the other calls, or the iteration. Thus a file part that *)
+(* no caller gets starts no process, whatever the number of the parts. The  *)
+(* file stream sends a pull to the parser when its queue has space for a    *)
+(* piece, and the parser reads a piece for the stream. The reader of the    *)
+(* file stream can cancel the stream. It can also read nothing: for         *)
+(* example, the process that holds the file waits for a get of the field.   *)
 (*                                                                          *)
 (* The callers are a get of the field, an iteration with next_entry, and a  *)
 (* freeze into a static form (an append, a set, a delete, or Collectable).  *)
 (* The parser does one call at a time: it reads the body until it has the   *)
 (* answer. It waits for the source, but not for the reader of the file. The *)
-(* iteration discards a file part that it goes past. A get and a freeze     *)
-(* put the rest of the pieces of the file part in the file stream: the file *)
-(* keeps its bytes.                                                         *)
+(* iteration discards a file part that it goes past, and it stops the       *)
+(* stream that it made, also when the part is complete. A get and a freeze  *)
+(* keep the rest of the pieces of the file part: in the file stream, or in  *)
+(* memory when the file has no stream. The file keeps its bytes.            *)
 (*                                                                          *)
 (* The parser stops for a cancel, an abort of its signal, a stop of its     *)
 (* owner, an error of the source, a kill, and a freeze. The source can      *)
@@ -61,15 +67,22 @@ VARIABLES
     work,      \* the work of the parser in a call: "none", "query" (it reads
                \* for a query), or "pull" (it reads a piece for the file
                \* stream)
-    fs,        \* the file stream: "readable", "closed", "errored", or
-               \* "canceled" (its reader cancelled it)
-    fgot,      \* the pieces that the file stream got
+    fs,        \* the file stream: "none" (no stream), "readable", "closed",
+               \* "errored", or "canceled" (its reader cancelled it)
+    fgot,      \* the pieces that the file got: in its stream, or in memory
+               \* when it has no stream
     inflight,  \* TRUE when the file stream sent a pull that the parser did
                \* not take
     discard,   \* why the parser drops the bytes of the file part: "none",
                \* "cancel" (its reader cancelled the stream), "iter" (the
                \* iteration went past it), or "freeze" (only with
                \* Bug = "freeze_discards")
+    maker,     \* the caller that made the file stream: "none" (the file has
+               \* no stream), "get" (a get of the file before the other
+               \* calls), or "iter" (the iteration)
+    alive,     \* TRUE while the process of the file stream runs
+    iterPast,  \* TRUE after the parser took a call of the iteration for an
+               \* entry after the file
     cs,        \* cs[c] is the state of caller c
     nxt,       \* the index of the entry that the iteration asks for
     seen,      \* the indexes of the entries that the iteration got
@@ -78,10 +91,10 @@ VARIABLES
     failure    \* TRUE after a stop that is not a freeze
 
 posVars == <<part, off>>
-fileVars == <<fs, fgot, inflight, discard>>
-callVars == <<cs, nxt, seen>>
-vars == <<part, off, src, ps, work, fs, fgot, inflight, discard, cs, nxt, seen, stopReq,
-          freezing, failure>>
+fileVars == <<fs, fgot, inflight, discard, maker, alive>>
+callVars == <<cs, nxt, seen, iterPast>>
+vars == <<part, off, src, ps, work, fs, fgot, inflight, discard, maker, alive, iterPast, cs,
+          nxt, seen, stopReq, freezing, failure>>
 
 \* The parse is complete: the parser read the close delimiter.
 Done == part = N + 1 /\ off = 1
@@ -131,9 +144,16 @@ Init ==
     /\ part = 1 /\ off = 1
     /\ src = "open"
     /\ ps = "run" /\ work = "none"
+    \* A get of the file before the other calls made its stream, or no
+    \* caller has the file. With Bug = "eager_stream", the parser makes the
+    \* stream at the headers of the part, also when no caller has the file.
+    /\ maker \in {"none", "get"}
+    /\ fs = IF maker = "get" \/ Bug = "eager_stream" THEN "readable" ELSE "none"
+    /\ alive = (fs = "readable")
     \* The file stream pulls when it starts: the parser took that pull, or
     \* it is in the mailbox of the parser.
-    /\ fs = "readable" /\ fgot = 0 /\ inflight \in BOOLEAN /\ discard = "none"
+    /\ inflight \in IF alive THEN BOOLEAN ELSE {FALSE}
+    /\ fgot = 0 /\ discard = "none" /\ iterPast = FALSE
     /\ cs = [c \in Callers |-> "idle"] /\ nxt = 1 /\ seen = <<>>
     /\ stopReq = "none" /\ freezing = FALSE /\ failure = FALSE
 
@@ -170,7 +190,8 @@ StopFor(r) ==
                      THEN IF r = "owner" /\ Bug = "shutdown_exit" THEN "crash" ELSE "error"
                 ELSE cs[c]]
     /\ fs' = IF r = "kill" \/ (r = "owner" /\ Bug = "kill_on_owner_down") THEN fs ELSE Ended
-    /\ UNCHANGED <<posVars, src, fgot, inflight, discard, nxt, seen, freezing>>
+    /\ UNCHANGED <<posVars, src, fgot, inflight, discard, maker, alive, nxt, seen, iterPast,
+                   freezing>>
 
 Kill ==
     /\ ps = "run" /\ stopReq = "none"
@@ -187,15 +208,16 @@ Ask(c) ==
                 IF ps = "run" THEN "asked"
                 ELSE IF Bug = "noproc_exit" THEN "crash"
                 ELSE "gone"]
-    /\ UNCHANGED <<posVars, src, ps, work, fileVars, nxt, seen, stopReq, freezing, failure>>
+    /\ UNCHANGED <<posVars, src, ps, work, fileVars, nxt, seen, iterPast, stopReq, freezing,
+                   failure>>
 
 \* The file stream sends a pull: its queue has space, for example after a
 \* read of its reader. The reader can also read nothing.
 SendPull ==
     /\ fs = "readable" /\ ~inflight
     /\ inflight' = TRUE
-    /\ UNCHANGED <<posVars, src, ps, work, fs, fgot, discard, callVars, stopReq, freezing,
-                   failure>>
+    /\ UNCHANGED <<posVars, src, ps, work, fs, fgot, discard, maker, alive, callVars, stopReq,
+                   freezing, failure>>
 
 \* The parser takes the pull, and reads a piece for the stream. A pull of a
 \* part that is complete, or that the parser drops, has no effect.
@@ -203,7 +225,8 @@ TakePull ==
     /\ ps = "run" /\ work = "none" /\ inflight
     /\ inflight' = FALSE
     /\ work' = IF fs = "readable" /\ InFile /\ ~Dropping THEN "pull" ELSE "none"
-    /\ UNCHANGED <<posVars, src, ps, fs, fgot, discard, callVars, stopReq, freezing, failure>>
+    /\ UNCHANGED <<posVars, src, ps, fs, fgot, discard, maker, alive, callVars, stopReq,
+                   freezing, failure>>
 
 \* The pull gets no answer: the parser stopped. The stream gets an error, if
 \* it does not have its end: the parser cannot give the rest of the file. A
@@ -214,7 +237,8 @@ LosePull ==
     /\ fs' = CASE fs = "readable" -> IF Bug = "close_on_lost_parser" THEN "closed" ELSE "errored"
                [] fs = "closed" /\ Bug = "late_pull_errors" -> "errored"
                [] OTHER -> fs
-    /\ UNCHANGED <<posVars, src, ps, work, fgot, discard, callVars, stopReq, freezing, failure>>
+    /\ UNCHANGED <<posVars, src, ps, work, fgot, discard, maker, alive, callVars, stopReq,
+                   freezing, failure>>
 
 \* The reader cancels the file stream. The parser takes the cancel: it
 \* discards the rest of the file part, and the calls that wait continue.
@@ -226,7 +250,8 @@ CancelFile ==
                /\ discard' = IF InFile /\ ~Dropping THEN "cancel" ELSE discard
                /\ work' = IF Pending # {} THEN "query" ELSE "none"
           ELSE UNCHANGED <<discard, work>>
-    /\ UNCHANGED <<posVars, src, ps, fgot, inflight, callVars, stopReq, freezing, failure>>
+    /\ UNCHANGED <<posVars, src, ps, fgot, inflight, maker, alive, callVars, stopReq, freezing,
+                   failure>>
 
 -----------------------------------------------------------------------------
 \* The parser
@@ -237,6 +262,16 @@ TakeStop ==
     /\ StopFor(stopReq)
     /\ UNCHANGED stopReq
 
+\* The query of caller c stops the process of the file stream. d is TRUE
+\* when the query discards the file part. The iteration stops the stream of
+\* a file part that it discards. It also stops the stream that it made when
+\* the part is complete: with Bug = "iteration_keeps_stream", that stream
+\* stays.
+StopsStream(c, d) ==
+    /\ c = "iter" /\ nxt > 1 /\ alive
+    /\ \/ d /\ fs = "readable"
+       \/ maker = "iter" /\ Bug # "iteration_keeps_stream"
+
 \* The parser takes a query. The iteration discards a file part before the
 \* entry that it asks for. The freeze keeps the bytes of the file part: it
 \* discards them only with Bug = "freeze_discards". Then the parser does
@@ -245,13 +280,16 @@ TakeQuery(c) ==
     /\ ps = "run" /\ work = "none" /\ cs[c] = "asked"
     /\ LET d == InFile /\ ~Dropping
                 /\ ((c = "freeze" /\ Bug = "freeze_discards") \/ (c = "iter" /\ part < nxt))
+           stop == StopsStream(c, d)
        IN /\ discard' = IF d THEN IF c = "iter" THEN "iter" ELSE "freeze" ELSE discard
-          /\ fs' = IF d THEN Ended ELSE fs
+          /\ fs' = IF d \/ stop THEN Ended ELSE fs
+          /\ alive' = (alive /\ ~stop)
           /\ nxt' = IF d /\ Bug = "discard_skips_entry" THEN nxt + 1 ELSE nxt
+    /\ iterPast' = (iterPast \/ (c = "iter" /\ nxt > 1))
     /\ freezing' = (freezing \/ c = "freeze")
     /\ cs' = [cs EXCEPT ![c] = "pending"]
     /\ work' = "query"
-    /\ UNCHANGED <<posVars, src, ps, fgot, inflight, seen, stopReq, failure>>
+    /\ UNCHANGED <<posVars, src, ps, fgot, inflight, maker, seen, stopReq, failure>>
 
 \* The parser reads the next piece of the body. A piece of the file part
 \* goes to the file stream, for a pull or for a query, or the parser drops
@@ -261,8 +299,9 @@ Read ==
     /\ IF InFile
           THEN /\ IF Dropping \/ (work = "query" /\ ~Buffers)
                      THEN UNCHANGED <<fgot, fs>>
+                     \* A file with no stream keeps the piece in memory.
                      ELSE /\ fgot' = fgot + 1
-                          /\ fs' = IF off = FileSize THEN "closed" ELSE fs
+                          /\ fs' = IF off = FileSize /\ fs = "readable" THEN "closed" ELSE fs
                \* A get goes past the rest of the file part only with
                \* Bug = "no_buffer".
                /\ IF off = FileSize \/ (work = "query" /\ ~Dropping /\ ~Buffers)
@@ -276,7 +315,8 @@ Read ==
                      THEN part' = part + 1 /\ off' = 0
                      ELSE off' = 1 /\ UNCHANGED part
                /\ UNCHANGED <<fgot, fs, work>>
-    /\ UNCHANGED <<src, ps, inflight, discard, callVars, stopReq, freezing, failure>>
+    /\ UNCHANGED <<src, ps, inflight, discard, maker, alive, callVars, stopReq, freezing,
+                   failure>>
 
 \* The source has an error: the read of the parser fails.
 ReadError ==
@@ -291,6 +331,13 @@ AnswerOf(c) ==
 
 \* The iteration gets its entry when its answer is not the end.
 IterGets(c) == c = "iter" /\ nxt <= Found
+
+\* The iteration gets the file before the end of its part, and the file has
+\* no stream: the parser makes the stream now. The new stream pulls.
+MakeStream(c) ==
+    IF IterGets(c) /\ nxt = 1 /\ InFile /\ fs = "none"
+       THEN /\ fs' = "readable" /\ alive' = TRUE /\ maker' = "iter" /\ inflight' = TRUE
+       ELSE UNCHANGED <<fs, alive, maker, inflight>>
 
 \* The parser gives its answer to a call that it does or keeps. The freeze
 \* stops the parser: each other call that the parser keeps gets its answer,
@@ -307,12 +354,14 @@ Answer(c) ==
                /\ IF "iter" \in Pending /\ IterGets("iter")
                      THEN seen' = Append(seen, nxt) /\ nxt' = nxt + 1
                      ELSE UNCHANGED <<seen, nxt>>
+               /\ UNCHANGED <<fs, alive, maker, inflight>>
           ELSE /\ cs' = [cs EXCEPT ![c] = AnswerOf(c)]
                /\ IF IterGets(c)
                      THEN seen' = Append(seen, nxt) /\ nxt' = nxt + 1
                      ELSE UNCHANGED <<seen, nxt>>
+               /\ MakeStream(c)
                /\ UNCHANGED <<ps, work>>
-    /\ UNCHANGED <<posVars, src, fileVars, stopReq, freezing, failure>>
+    /\ UNCHANGED <<posVars, src, fgot, discard, iterPast, stopReq, freezing, failure>>
 
 \* The parser has no answer that it can give, and it cannot read for the
 \* calls: it waits for a message. With Bug = "wait_for_reader", it keeps a
@@ -353,9 +402,10 @@ TypeOK ==
     /\ part \in 1..N + 1 /\ off \in 0..FileSize
     /\ src \in {"open", "stalled", "errored"}
     /\ ps \in {"run", "stopped"} /\ work \in {"none", "query", "pull"}
-    /\ fs \in {"readable", "closed", "errored", "canceled"}
+    /\ fs \in {"none", "readable", "closed", "errored", "canceled"}
     /\ fgot \in 0..FileSize /\ inflight \in BOOLEAN
     /\ discard \in {"none", "cancel", "iter", "freeze"}
+    /\ maker \in {"none", "get", "iter"} /\ alive \in BOOLEAN /\ iterPast \in BOOLEAN
     /\ cs \in [Callers -> CallStates]
     /\ nxt \in 1..N + 2 /\ seen \in Seq(1..N)
     /\ stopReq \in StopRequests
@@ -372,6 +422,15 @@ EntriesInOrder ==
 \* the parser drop the rest of the part. Thus a get and a freeze keep the
 \* bytes of the file.
 KeepsFileBytes == part > 1 => (fgot = FileSize \/ discard \in {"cancel", "iter"})
+
+\* The parser makes the stream of a file, and its process, only for a caller
+\* that gets the file. Thus a file part that a get goes past, and that no
+\* caller has, starts no process: the file keeps its bytes in memory.
+StreamOnlyForCaller == alive => maker # "none"
+
+\* The iteration stops the stream that it made when it asks for a later
+\* entry. Thus the iteration of a form keeps one file stream at most.
+IterationStopsItsStream == (iterPast /\ maker = "iter") => ~alive
 
 \* A file stream that closes has each byte of its part. A stream that does
 \* not get each byte gets an error, or its reader cancelled it.

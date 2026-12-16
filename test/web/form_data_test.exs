@@ -1784,8 +1784,6 @@ defmodule Web.FormDataTest do
                end) do
             :blocked ->
               send(parent, :parser_entries_pull)
-              # A slow source: the parser waits for the second chunk.
-              Process.sleep(100)
               Web.ReadableStreamDefaultController.enqueue(controller, second_chunk)
 
             :released ->
@@ -1812,10 +1810,14 @@ defmodule Web.FormDataTest do
     :erlang.resume_process(coordinator)
     entries = Web.FormData.Parser.entries(coordinator)
 
-    # The parse found the file part before the calls: the file keeps its
-    # stream, with all its bytes.
-    assert [{"field", "1"}, {"upload", %Web.File{name: "file.txt"} = file}, {"after", "done"}] =
-             Task.await(waiter)
+    # The first call reads the rest of the body for each caller. No caller
+    # got the file before: the file has all its bytes in memory, and no
+    # stream.
+    assert [
+             {"field", "1"},
+             {"upload", %Web.File{name: "file.txt", stream: nil} = file},
+             {"after", "done"}
+           ] = Task.await(waiter)
 
     assert [{"field", "1"}, {"upload", ^file}, {"after", "done"}] = Task.await(concurrent_waiter)
     assert [{"field", "1"}, {"upload", ^file}, {"after", "done"}] = entries
@@ -2193,12 +2195,71 @@ defmodule Web.FormDataTest do
       assert [["upload", %Web.File{} = file], ["after", "done"]] = Enum.to_list(form)
       assert {:error, _reason} = read_file(file)
 
-      # A get of the field put the bytes of the file in its stream before
-      # the iteration: the file keeps them.
+      # A get of the field went past the file before the iteration: the
+      # file keeps its bytes. No caller had the file, thus it has its bytes
+      # in memory, and no stream.
       form = Web.FormData.parse(byte_chunks(payload), boundary)
       assert Web.FormData.get(form, "after") == "done"
-      assert [["upload", %Web.File{} = file], ["after", "done"]] = Enum.to_list(form)
+      assert [["upload", %Web.File{stream: nil} = file], ["after", "done"]] = Enum.to_list(form)
       assert read_file(file) == {:ok, String.duplicate("a", 200)}
+    end
+
+    # StreamOnlyForCaller: the parser makes the stream of a file, a process,
+    # only for a caller that gets the file before the end of its part.
+    test "a file part that no caller gets starts no process, and its file keeps its bytes" do
+      boundary = "lazy-stream-boundary"
+
+      payload =
+        multipart_payload(boundary, [
+          %{name: "first", filename: "1.txt", value: "one"},
+          %{name: "second", filename: "2.txt", value: "two"},
+          %{name: "after", value: "done"}
+        ])
+
+      source = ReadableStream.from(byte_chunks(payload))
+      form = Web.FormData.parse(source, boundary)
+      assert file_streams(form, source) == []
+
+      # A get of the field goes past the file parts.
+      assert Web.FormData.get(form, "after") == "done"
+      assert file_streams(form, source) == []
+
+      assert [%Web.File{stream: nil} = first] = Web.FormData.get_all(form, "first")
+      assert %Web.File{stream: nil, size: 3} = second = Web.FormData.get(form, "second")
+      assert read_file(first) == {:ok, "one"}
+      assert read_file(second) == {:ok, "two"}
+
+      # A get of the file before the end of its part makes its stream.
+      form = Web.FormData.parse(ReadableStream.from(byte_chunks(payload)), boundary)
+      assert %Web.File{stream: %ReadableStream{}} = first = Web.FormData.get(form, "first")
+      assert Web.FormData.get(form, "after") == "done"
+      assert read_file(first) == {:ok, "one"}
+    end
+
+    # IterationStopsItsStream: the iteration stops the stream that it made
+    # when it asks for a later entry, also when the part is complete. Thus
+    # an iteration keeps one file stream at most.
+    test "the iteration stops the stream that it made when it goes past the file" do
+      boundary = "iteration-stop-boundary"
+
+      payload =
+        multipart_payload(boundary, [
+          %{name: "upload", filename: "f.txt", value: "abc"},
+          %{name: "after", value: "done"}
+        ])
+
+      form = Web.FormData.parse(ReadableStream.from(byte_chunks(payload)), boundary)
+      assert [["upload", %Web.File{stream: %ReadableStream{} = stream}]] = Enum.take(form, 1)
+      monitor = Process.monitor(stream.controller_pid)
+
+      # The get puts the rest of the file part in the queue of the stream:
+      # the part is complete, and the stream stays.
+      assert Web.FormData.get(form, "after") == "done"
+      refute_received {:DOWN, ^monitor, :process, _pid, _reason}
+      assert Process.alive?(stream.controller_pid)
+
+      assert [["upload", %Web.File{stream: ^stream}], ["after", "done"]] = Enum.to_list(form)
+      assert_receive {:DOWN, ^monitor, :process, _pid, _reason}
     end
 
     # A pull that the file stream started before a change of the form comes
@@ -2234,10 +2295,10 @@ defmodule Web.FormDataTest do
     end
   end
 
-  # Reads the file stream to its end: `{:ok, bytes}`, or the error of the
-  # stream.
-  defp read_file(%Web.File{stream: stream}) do
-    reader = ReadableStream.get_reader(stream)
+  # Reads the stream of the file to its end: `{:ok, bytes}`, or the error
+  # of the stream.
+  defp read_file(%Web.File{} = file) do
+    reader = ReadableStream.get_reader(Web.File.stream(file))
     {:ok, read_rest(reader)}
   rescue
     error -> {:error, error}
@@ -2419,6 +2480,23 @@ defmodule Web.FormDataTest do
       not slots.pulling and (slots.state != :readable or slots.desired_size <= 0)
     end)
   end
+
+  # The file streams of the parser of `form`: each stream that the parser
+  # made monitors the parser, its owner. The source also monitors the
+  # parser: the parser holds its reader lock.
+  defp file_streams(form, source) do
+    {:monitored_by, pids} = Process.info(form.coordinator, :monitored_by)
+    Enum.filter(pids, &(&1 != source.controller_pid and stream_process?(&1)))
+  end
+
+  defp stream_process?(pid) when is_pid(pid) do
+    case Process.info(pid, :dictionary) do
+      {:dictionary, dictionary} -> dictionary[:"$initial_call"] == {Web.Stream, :init, 1}
+      nil -> false
+    end
+  end
+
+  defp stream_process?(_port_or_resource), do: false
 
   defp monitors(pid) do
     {:monitors, monitors} = Process.info(pid, :monitors)

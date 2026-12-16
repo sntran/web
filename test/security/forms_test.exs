@@ -175,4 +175,51 @@ defmodule Web.Security.FormsTest do
                "#{large} reductions"
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # FB-7: each file part keeps processes after a read goes past it
+  # ---------------------------------------------------------------------------
+
+  describe "FB-7: the file parts that a read goes past" do
+    test "a get after 1,000 empty file parts does not keep 2,000 processes" do
+      parts =
+        for i <- 1..1_000 do
+          ["--B\r\ncontent-disposition: form-data; name=\"f#{i}\"; filename=\"a\"\r\n\r\n\r\n"]
+        end
+
+      body = multipart(parts)
+      before = :erlang.system_info(:process_count)
+      {:fulfilled, form} = Web.Promise.wait(Response.form_data(form(body)))
+      assert FormData.get(form, "missing") == nil
+      added = :erlang.system_info(:process_count) - before
+
+      assert added < 100,
+             "A body of #{byte_size(body)} bytes keeps #{added} new processes"
+    end
+
+    test "an iteration of 1,000 file parts does not keep a process for each part" do
+      parts =
+        for i <- 1..1_000 do
+          ["--B\r\ncontent-disposition: form-data; name=\"f#{i}\"; filename=\"a\"\r\n\r\nx\r\n"]
+        end
+
+      body = multipart(parts)
+      before = :erlang.system_info(:process_count)
+      {:fulfilled, form} = Web.Promise.wait(Response.form_data(form(body)))
+      entries = Enum.to_list(form)
+      assert length(entries) == 1_000
+
+      # The iteration stops the stream of each file that it goes past. A
+      # stop is a signal: the test waits for the end of each stream.
+      for [_name, %Web.File{stream: %ReadableStream{controller_pid: pid}}] <- entries do
+        monitor = Process.monitor(pid)
+        assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}, 5_000
+      end
+
+      added = :erlang.system_info(:process_count) - before
+
+      assert added < 100,
+             "An iteration of #{length(entries)} file parts keeps #{added} new processes"
+    end
+  end
 end

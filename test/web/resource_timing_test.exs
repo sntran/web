@@ -76,7 +76,8 @@ defmodule Web.ResourceTimingTest do
     end
 
     # The server gives a part of the body, tells the test, and waits for
-    # `:go` before the rest.
+    # `:go` before the rest. A test can abort the fetch before `:go`: then
+    # the client closed the connection, and the second chunk can fail.
     def call(%{request_path: "/wait-body"} = conn, _options) do
       test = test_process(conn)
       conn = send_chunked(conn, 200)
@@ -85,8 +86,10 @@ defmodule Web.ResourceTimingTest do
 
       receive do
         :go ->
-          {:ok, conn} = chunk(conn, "second")
-          conn
+          case chunk(conn, "second") do
+            {:ok, conn} -> conn
+            {:error, :closed} -> conn
+          end
       end
     end
 

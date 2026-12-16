@@ -217,22 +217,26 @@ defmodule Web.StructuredCloneTest do
       assert Blob.to_binary(Blob.new(file_clone.parts)) == "hello world"
     end
 
-    test "a file of a parsed form keeps its name and its size with no bytes" do
+    test "a file of a parsed form keeps its name, its size, and its bytes" do
       body =
         ~s(--b\r\nContent-Disposition: form-data; name="field"\r\n\r\nvalue\r\n) <>
+          ~s(--b\r\nContent-Disposition: form-data; name="first"; filename="first.txt"\r\n) <>
+          "\r\nfirst file\r\n" <>
           ~s(--b\r\nContent-Disposition: form-data; name="upload"; filename="a.txt"\r\n) <>
           "Content-Type: text/plain\r\n\r\nhello\r\n" <>
           ~s(--b\r\nContent-Disposition: form-data; name="after"\r\n\r\ndone\r\n--b--\r\n)
 
-      # A change of a parsed form drops the bytes of its files that no
-      # reader took. Each file keeps its size.
+      # Before the change, the parse does not go past the first file part:
+      # no reader reads it. The change reads the rest of the body: the file
+      # that the change finds has its bytes in memory.
       form = body |> Web.FormData.parse("b") |> Web.FormData.append("extra", "x")
       file = Web.FormData.get(form, "upload")
-      assert %File{name: "a.txt", parts: [], stream: nil, size: 5} = file
+      assert %File{name: "a.txt", parts: ["hello"], stream: nil, size: 5} = file
 
       clone = Web.structured_clone(file)
       assert %File{name: "a.txt", type: "text/plain", size: 5} = clone
       assert clone.last_modified == file.last_modified
+      assert Blob.to_binary(Blob.new(clone.parts)) == "hello"
     end
 
     test "two equal blobs stay two blobs" do

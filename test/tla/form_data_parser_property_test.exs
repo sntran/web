@@ -7,17 +7,21 @@ defmodule Web.TLA.FormDataParserPropertyTest do
   # stream. A random list of operations runs on the form: a get of the
   # field, an iteration, a freeze (an append), reads and a cancel of the file
   # stream, a cancel of the form, an abort of the signal, a stop of the
-  # owner, and a kill of the parser. At the end, the reader reads the rest of
-  # the file. The test cannot control each message between the processes,
-  # thus it checks the properties of the specification in each run:
+  # owner, and a kill of the parser. Each call gets its answer before the
+  # reader reads the rest of the file. The test cannot control each message
+  # between the processes, thus it checks the properties of the
+  # specification in each run:
   #
   #   * NoCrash and NoLostReply: each call gets a value, a TypeError, or an
   #     exit with the reason of a failure, never an exit of OTP, and none
-  #     waits with no end;
+  #     waits with no end, also when the reader of the file does not read;
   #   * NoWrongError: a call gets an error only when the parse failed;
   #   * EntriesInOrder: the iteration gets the entries in the sequence of the
   #     body;
   #   * FileIntegrity: a file stream that ends has all the bytes of its part;
+  #   * KeepsFileBytes: with no cancel of the file stream, no iteration, and
+  #     a parse that does not fail, the file stream gets all the bytes of its
+  #     part, also after a freeze;
   #   * PromptStop and StreamEndsWithParser: a cancel, an abort, and a stop
   #     of the owner stop the parser, also when the source stalls, and the
   #     file stream is not readable after the stop.
@@ -49,6 +53,15 @@ defmodule Web.TLA.FormDataParserPropertyTest do
     ])
   end
 
+  # The operations that do not drop the bytes of the file.
+  defp keeping_operation do
+    frequency([
+      {2, constant(:get)},
+      {1, constant(:freeze)},
+      {2, tuple({constant(:read), integer(1..3)})}
+    ])
+  end
+
   property "each call gets an answer, a file ends with all its bytes or an error, and a stop is prompt" do
     check all(
             file <- binary(max_length: 40),
@@ -59,16 +72,34 @@ defmodule Web.TLA.FormDataParserPropertyTest do
             operations <- list_of(operation(), max_length: 6),
             max_runs: 80
           ) do
-      run = start(file, value, sizes, source_end)
+      run_operations(file, value, sizes, source_end, operations)
+    end
+  end
 
-      try do
-        run = Enum.reduce(operations, run, &operate/2)
-        run = finish(run)
-        check_properties(run, file, value)
-      after
-        Process.demonitor(run.parser_monitor, [:flush])
-        for pid <- [run.owner, run.reader, run.queue], is_pid(pid), do: Process.exit(pid, :kill)
-      end
+  # KeepsFileBytes in each run: a get and a freeze do not drop the bytes of
+  # the file part.
+  property "a get and a freeze keep the bytes of the file for its reader" do
+    check all(
+            file <- binary(min_length: 1, max_length: 40),
+            value <- string(:alphanumeric, max_length: 10),
+            sizes <- list_of(integer(1..12), max_length: 12),
+            operations <- list_of(keeping_operation(), min_length: 1, max_length: 4),
+            max_runs: 40
+          ) do
+      run_operations(file, value, sizes, :none, operations)
+    end
+  end
+
+  defp run_operations(file, value, sizes, source_end, operations) do
+    run = start(file, value, sizes, source_end)
+
+    try do
+      run = Enum.reduce(operations, run, &operate/2)
+      run = finish(run)
+      check_properties(run, file, value)
+    after
+      Process.demonitor(run.parser_monitor, [:flush])
+      for pid <- [run.owner, run.reader, run.queue], is_pid(pid), do: Process.exit(pid, :kill)
     end
   end
 
@@ -391,24 +422,22 @@ defmodule Web.TLA.FormDataParserPropertyTest do
     end
   end
 
-  # The reader reads the rest of the file. A source that stalls with no stop
-  # keeps a call: the test then cancels the form.
+  # A source that stalls with no stop keeps a call: the test then cancels
+  # the form.
   defp finish(run) do
-    run =
-      if match?({:stall, _at}, run.source_end) and run.stops == [] do
-        operate(:cancel, run)
-      else
-        run
-      end
-
-    if not run.file_canceled, do: send(run.reader, :read_all)
-    run
+    if match?({:stall, _at}, run.source_end) and run.stops == [] do
+      operate(:cancel, run)
+    else
+      run
+    end
   end
 
   # ---------------------------------------------------------------------------
   # The properties
   # ---------------------------------------------------------------------------
 
+  # NoLostReply: each call gets its answer before the reader reads the rest
+  # of the file. Then the reader reads the rest.
   defp check_properties(run, file, value) do
     results =
       for {kind, ref, _pid, before_freeze?} <- run.calls do
@@ -416,12 +445,17 @@ defmodule Web.TLA.FormDataParserPropertyTest do
         {kind, result, before_freeze?}
       end
 
+    if not run.file_canceled, do: send(run.reader, :read_all)
     {file_kind, file_result} = file_result(run)
     stopped? = stopped?(run, Enum.any?(run.stops, &(&1 in [:cancel, :abort, :owner, :kill])))
     Enum.each(results, &check_call(&1, run, value))
 
     # FileIntegrity: an end of the stream comes only with all the bytes.
     if file_kind == :done, do: assert(file_result == file)
+
+    # KeepsFileBytes: only a cancel of the file stream, the iteration, and a
+    # parse that fails drop the bytes of the file.
+    if keeps_file?(run), do: assert({file_kind, file_result} == {:done, file})
 
     # PromptStop: a cancel, an abort, and a stop of the owner stop the
     # parser, also when the source stalls.
@@ -466,6 +500,11 @@ defmodule Web.TLA.FormDataParserPropertyTest do
   end
 
   defp no_source_error?(run), do: not match?({:error, _at}, run.source_end)
+
+  defp keeps_file?(run) do
+    is_pid(run.reader) and not run.file_canceled and run.stops == [] and no_source_error?(run) and
+      not Enum.any?(run.calls, &match?({:iter, _ref, _pid, _before_freeze?}, &1))
+  end
 
   defp readable?(pid) do
     match?(%{state: :readable}, Web.Stream.call(pid, :get_slots, nil))

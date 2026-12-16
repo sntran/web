@@ -1941,14 +1941,34 @@ defmodule Web.TLA.ModelCheckTest do
       assert_violates(result, "PromptStop")
     end
 
-    test "a query that goes past a file part that its reader did not read is found" do
-      assert_violates(SpecModel.check("FormDataParser", bug("no_discard")), "FileBeforeNext")
+    test "a get that goes past a file part and drops its bytes is found" do
+      assert_violates(SpecModel.check("FormDataParser", bug("no_buffer")), "KeepsFileBytes")
     end
 
-    # The defect that the property test found: an iteration discarded the
-    # file part and read past it, and a get that waited got no answer.
-    test "a query that answers only its caller, while other calls wait, is found" do
-      assert_violates(SpecModel.check("FormDataParser", bug("serve_only_caller")), "NoLostReply")
+    # The defect of a live form: a get of an entry after a file part waited
+    # for the pulls of the reader of the file. The caller can be that
+    # reader: the get then waited with no end.
+    test "a get that waits for the reader of the file is found" do
+      assert_violates(SpecModel.check("FormDataParser", bug("wait_for_reader")), "NoLostReply")
+    end
+
+    # A pull that the file stream sent before a change of the form got no
+    # answer, and put the complete stream in the errored state: the stream
+    # discarded its bytes.
+    test "a pull with no answer that ends a complete file stream with an error is found" do
+      assert_violates(
+        SpecModel.check("FormDataParser", [bug("late_pull_errors"), @freeze]),
+        "ClosedStaysClosed"
+      )
+    end
+
+    # The defect of a change of a live form: the freeze discarded the bytes
+    # of the file part, and the file of the static form had no bytes.
+    test "a freeze that discards the bytes of the file part is found" do
+      assert_violates(
+        SpecModel.check("FormDataParser", [bug("freeze_discards"), @freeze]),
+        "KeepsFileBytes"
+      )
     end
 
     test "a stop that gives no answer to the calls that wait is found" do
@@ -1966,13 +1986,6 @@ defmodule Web.TLA.ModelCheckTest do
       assert_violates(
         SpecModel.check("FormDataParser", bug("kill_on_owner_down")),
         "StreamEndsWithParser"
-      )
-    end
-
-    test "a freeze that gives an error to the calls that wait is found" do
-      assert_violates(
-        SpecModel.check("FormDataParser", [bug("freeze_drops_pending"), @freeze]),
-        "NoWrongError"
       )
     end
   end

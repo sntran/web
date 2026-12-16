@@ -3,12 +3,12 @@ defmodule Web.FetchHTTP2RefusalTest do
   # tests examine the limit of the new attempts: a server that refuses each
   # attempt must not keep a request in a loop with no end.
   #
-  #   * A stream that the server stops with REFUSED_STREAM, and a request
-  #     on a connection whose server accepted no stream (the error
-  #     `:refused`), go again 2 times at most.
-  #   * A request on a connection whose server accepted a stream (the error
-  #     `:unprocessed`) goes again with no limit: each such connection did
-  #     work for a request.
+  #   * A stream that the server stops with REFUSED_STREAM, a request on a
+  #     connection whose server accepted no stream (the error `:refused`),
+  #     and a request that a GOAWAY frame takes back after the server
+  #     accepted a stream (the error `:unprocessed`), go again 2 times at
+  #     most. A server that sends a GOAWAY frame on each new connection
+  #     must not keep a request in a loop.
   #   * The first new attempt after a refusal goes at once. The second one
   #     comes after a wait: the setting `:refused_retry_delay` gives its
   #     base time. The tests of the limit use a small base time.
@@ -294,22 +294,35 @@ defmodule Web.FetchHTTP2RefusalTest do
     end
 
     # Each connection processes its first stream, and closes for new
-    # streams. A request can come back more than 2 times: the server
-    # accepted a stream of each connection, thus the request goes again.
-    test "goes again with no limit when each connection processes a stream" do
+    # streams. The GOAWAY frame takes back the other requests: each one
+    # counts, also when the server accepted a stream of the connection.
+    # The third request comes back 2 times, and the third connection
+    # answers it.
+    test "goes again 2 times when each connection processes one stream" do
       url =
         server(:gen_tcp, fn
           _connection, 1 -> [{:goaway, 1}, :answer]
           _connection, _id -> :nothing
         end)
 
-      promises = for _request <- 1..6, do: fetch(url)
+      promises = for _request <- 1..3, do: fetch(url)
       bodies = for promise <- promises, do: await(Response.text(await(promise)))
-      assert Enum.sort(bodies) == ~w(1 2 3 4 5 6)
+      assert Enum.sort(bodies) == ~w(1 2 3)
 
       # Each connection gave one response.
       first = for {connection, 1} <- streams(), do: connection
-      assert first == [1, 2, 3, 4, 5, 6]
+      assert first == [1, 2, 3]
+    end
+
+    # On each connection, the server sends a GOAWAY frame with the last
+    # stream identifier 1, and then a GOAWAY frame with the last stream
+    # identifier 0 (RFC 9113, section 6.8, permits a smaller identifier).
+    # The second frame takes back the stream of the request. The client
+    # saw an accepted stream: the error is `:unprocessed`.
+    test "fails when a GOAWAY frame takes back its stream a third time" do
+      url = server(:gen_tcp, fn _connection, _id -> [{:goaway, 1}, {:goaway, 0}] end)
+      assert cause(url) == {:http2, :unprocessed}
+      assert streams() == [{1, 1}, {2, 1}, {3, 1}]
     end
 
     # The server permits one stream at a time, and it closes each
@@ -585,9 +598,9 @@ defmodule Web.FetchHTTP2RefusalTest do
     end
 
     # The first connection processes a request, and closes for new streams
-    # at the second request: that attempt does not count. Then 2 connections
-    # accept no stream, and the request still goes again.
-    test "does not count a connection that processed a stream" do
+    # at the second request: that attempt counts also. Then 2 connections
+    # accept no stream: the second one is the limit.
+    test "counts a connection that processed a stream" do
       url =
         server(:ssl, fn
           1, 1 -> :answer
@@ -603,8 +616,8 @@ defmodule Web.FetchHTTP2RefusalTest do
       assert is_pid(Multiplex.lookup(origin))
       assert %{idle: []} = :sys.get_state(Pool.get(origin))
 
-      assert text(url) == "4"
-      assert streams() == [{1, 1}, {1, 3}, {2, 1}, {3, 1}, {4, 1}]
+      assert cause(url) == {:http2, :refused}
+      assert streams() == [{1, 1}, {1, 3}, {2, 1}, {3, 1}]
     end
   end
 

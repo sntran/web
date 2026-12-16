@@ -1214,10 +1214,13 @@ defmodule Web.TLA.ModelCheckTest do
       )
     end
 
-    test "a refusal that counts after the server accepted a stream is found" do
+    # The fault of a version before: a server that accepts a stream and
+    # takes back the next one on each new connection keeps a request in a
+    # loop.
+    test "a new attempt that does not count after the server accepted a stream is found" do
       assert_violates(
-        SpecModel.check("SharedConnection", bug("count_with_progress")),
-        "ErrorOnlyAfterFailure"
+        SpecModel.check("SharedConnection", bug("no_count_with_progress")),
+        "RefusalsBounded"
       )
     end
 

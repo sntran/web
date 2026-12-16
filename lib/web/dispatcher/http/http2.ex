@@ -193,11 +193,11 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
   # requests that the server did not process get the error `:unprocessed`
   # or `:refused`, see `unprocessed/1`. `accepted?` tells if the server
   # accepted a stream of the connection: a response head came, or a GOAWAY
-  # frame with a last stream identifier above 0. A request that a
-  # connection gives back can go again with no limit only when the server
-  # accepted a stream: such a connection did work for a request. A server
-  # that accepts no stream of each connection gives the error `:refused`,
-  # and the caller limits the new attempts.
+  # frame with a last stream identifier above 0. A server that accepts no
+  # stream of the connection gives the error `:refused`, else the error is
+  # `:unprocessed`. The caller limits the new attempts for the two errors:
+  # a server can take back a stream with a second GOAWAY frame, with a
+  # smaller last stream identifier.
   # A GOAWAY frame with an error code makes `stream/2` give the error
   # `{:server_closed_connection, code, debug}` for each message: the
   # caller asks the socket for the next message itself.

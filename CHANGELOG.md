@@ -2384,6 +2384,15 @@ All notable changes to this project are documented in this file.
   7.5 times), and each response could send a new section.
   `Web.Headers.new/1` with a list or a map of pairs has the linear cost
   also.
+- A request that an HTTP/2 server takes back with a GOAWAY frame (the
+  error `:unprocessed`) goes again 2 times at most, as a request that the
+  server refuses: the same count, and the same wait (the setting
+  `:refused_retry_delay`). Then the fetch rejects with `Web.TypeError`.
+  Before, these new attempts had no limit when the server accepted a
+  stream of the connection. A server that sent a GOAWAY frame with the
+  last stream identifier 1 and then one with 0 on each connection kept the
+  request in a loop with no end and no wait: 2,000 connections in 1.1
+  seconds.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

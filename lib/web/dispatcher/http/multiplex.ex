@@ -31,8 +31,8 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   #     that closes never takes new requests. A request in the queue did not
   #     go to the server: it gets `:unprocessed`, and goes again on a new
   #     connection. When the server accepted no stream of the connection,
-  #     the error is `:refused`, and the request goes again 2 times at
-  #     most: see `Web.Dispatcher.HTTP.HTTP2.unprocessed/1`, and
+  #     the error is `:refused`. For the two errors, the request goes again
+  #     2 times at most: see `Web.Dispatcher.HTTP.HTTP2.unprocessed/1`, and
   #     `tla/SharedConnection.tla`.
   #
   # The messages of a request: `{:request, pid, ref, {method, path,

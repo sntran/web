@@ -6,6 +6,7 @@ defmodule Web.WritableStreamDefaultController do
   """
   defstruct [:pid]
 
+  @typedoc "A controller. The field is private."
   @type t :: %__MODULE__{pid: pid()}
 
   alias Web.WritableStream

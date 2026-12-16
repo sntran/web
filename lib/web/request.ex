@@ -1,9 +1,9 @@
 defmodule Web.Request do
   @moduledoc """
-  An implementation of the WHATWG Request standard.
+  An HTTP request, as `Request` of the Fetch Standard.
 
-  Represents an HTTP request, including URL, method, headers, and body.
-  Compatible with standard Web API concepts.
+  A request has a URL, a method, headers, and an optional body.
+  `Web.fetch/2` sends it.
 
   ## The attributes
 
@@ -111,6 +111,7 @@ defmodule Web.Request do
     duplex: "half"
   ]
 
+  @typedoc "A request. See \"The attributes\" for the fields."
   @type t :: %__MODULE__{
           url: Web.URL.t(),
           method: String.t(),
@@ -194,6 +195,7 @@ defmodule Web.Request do
   request, as `signal: null` does.
 
   ## Examples
+
       iex> req = Web.Request.new("http://example.com")
       iex> copy = Web.Request.new(req, [])
       iex> {copy.url == req.url, copy.signal == req.signal}

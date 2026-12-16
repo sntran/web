@@ -1,10 +1,10 @@
 defmodule Web.Uint8Array do
   @moduledoc """
-  An immutable `Uint8Array` view of a part of a `Web.ArrayBuffer`.
+  A view of a part of a `Web.ArrayBuffer`, as `Uint8Array` of ECMAScript.
 
-  A view does not copy the bytes of its buffer. `to_string/1` gives the
-  bytes of the view as a binary. It raises `Web.TypeError` when the buffer
-  is detached.
+  A view is an immutable struct. A view does not copy the bytes of its
+  buffer. `to_string/1` gives the bytes of the view as a binary. It raises
+  `Web.TypeError` when the buffer is detached.
 
   ## Chunks of bytes
 
@@ -73,7 +73,7 @@ defmodule Web.Uint8Array do
       iex> Web.Uint8Array.from_base64("SGVsbG8gV29ybGQ=") |> to_string()
       "Hello World"
 
-  The base64 options are the members of the options of the proposal:
+  The base64 options are the members of the options of ECMAScript:
 
     * `:alphabet`: `"base64"` (the default) or `"base64url"`;
     * `:last_chunk_handling` (`lastChunkHandling`): `"loose"` (the
@@ -88,12 +88,12 @@ defmodule Web.Uint8Array do
   position. The hex decoder allows no whitespace.
 
   A view is an immutable struct, thus `set_from_base64/3` and
-  `set_from_hex/2` return the result of the proposal (`read` and
-  `written`) together with a new view, as `Web.TextEncoder.encode_into/3`
-  does. `read` counts the characters of the string. When the string is
-  not valid, the proposal writes the bytes before the error and then
-  throws: these functions raise, thus the caller keeps its view, with no
-  new bytes.
+  `set_from_hex/2` return the result of ECMAScript (`read` and `written`)
+  together with a new view, as `Web.TextEncoder.encode_into/3` does.
+  `read` counts the characters of the string. When the string is not
+  valid, ECMAScript writes the bytes before the error and then throws:
+  these functions raise, thus the caller keeps its view, with no new
+  bytes.
   """
 
   alias Web.ArrayBuffer
@@ -104,6 +104,11 @@ defmodule Web.Uint8Array do
   @enforce_keys [:id, :buffer, :byte_offset, :byte_length]
   defstruct [:id, :buffer, :byte_offset, :byte_length]
 
+  @typedoc """
+  A view. The fields `buffer`, `byte_offset`, and `byte_length` are the
+  attributes of ECMAScript; use `byte_offset/1` and `byte_length/1` for a
+  view of a resizable buffer. The field `id` is private.
+  """
   @type t :: %__MODULE__{
           id: reference() | nil,
           buffer: ArrayBuffer.t(),
@@ -112,10 +117,23 @@ defmodule Web.Uint8Array do
         }
 
   @doc """
-  Creates a new Uint8Array view over the given ArrayBuffer.
+  Makes a view of `buffer` from the byte `offset`, as
+  `new Uint8Array(buffer, byteOffset, length)`. The view does not copy the
+  bytes.
 
-  With no length, a view of a resizable buffer tracks the length of the
-  buffer: see "Views of a resizable buffer" above.
+  With no length, the view goes to the end of the buffer. With no length, a
+  view of a resizable buffer tracks the length of the buffer: see "Views of
+  a resizable buffer" above.
+
+  Raises `Web.TypeError` for a detached buffer, and `ArgumentError` for an
+  offset or a length that goes out of the buffer. ECMAScript throws a
+  `RangeError` there.
+
+  ## Examples
+
+      iex> view = Web.Uint8Array.new(Web.ArrayBuffer.new("hello"), 1)
+      iex> {view.byte_offset, to_string(view)}
+      {1, "ello"}
   """
   @spec new(ArrayBuffer.t(), non_neg_integer(), non_neg_integer() | nil) :: t()
   def new(%ArrayBuffer{} = buffer, offset \\ 0, length \\ nil) do

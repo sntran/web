@@ -1,9 +1,22 @@
 defmodule Web.URL do
   @moduledoc """
-  An implementation of the WHATWG URL standard.
+  A URL, as `URL` of the URL Standard.
 
-  Provides a pure data structure representing a URL, compatible with both standard URLs
-  and RClone-style URLs.
+  A URL is a struct: a value with no process. A setter returns a new URL.
+
+  ## rclone URLs
+
+  A text that starts with an rclone remote name, a `":"`, and no `"//"` is
+  an rclone URL, for example `"my_remote:path/to/file"`. The name has
+  letters, digits, `"."`, `"+"`, `"-"`, and one `"_"` or more. The URL
+  Standard does not permit `"_"` in a scheme, thus this form is not a URL
+  of the Standard: it is an addition of the library. The protocol of an
+  rclone URL is the name and `":"`, its origin is `"null"`, and it has no
+  host. `Web.fetch/2` sends it to the TCP dispatcher.
+
+      iex> url = Web.URL.new("my_remote:path/to/file")
+      iex> {Web.URL.protocol(url), Web.URL.pathname(url), Web.URL.origin(url)}
+      {"my_remote:", "path/to/file", "null"}
 
   ## The attributes
 
@@ -40,6 +53,7 @@ defmodule Web.URL do
             hash_present?: false,
             kind: :standard
 
+  @typedoc "A URL. The fields are private: use the functions."
   @type t :: %__MODULE__{
           protocol: String.t(),
           username: String.t(),
@@ -58,7 +72,9 @@ defmodule Web.URL do
         }
 
   @doc """
-  Creates a URL from a string and optional base URL.
+  Parses a string with an optional base URL, as the constructor
+  `new URL(url, base)`. A `Web.URL` as the first argument is returned with
+  no change.
 
   Raises `Web.TypeError` when the string is not a valid URL, or when the
   base URL is not valid.
@@ -69,9 +85,9 @@ defmodule Web.URL do
       iex> {Web.URL.protocol(url), Web.URL.pathname(url), Web.URL.hash(url)}
       {"https:", "/search", "#docs"}
 
-      iex> url = Web.URL.new("remote:path/to/file")
+      iex> url = Web.URL.new("urn:isbn:0451450523")
       iex> {Web.URL.protocol(url), Web.URL.pathname(url)}
-      {"remote:", "path/to/file"}
+      {"urn:", "isbn:0451450523"}
 
       iex> Web.URL.new("/path")
       ** (Web.TypeError) Invalid URL: relative URL without a base
@@ -99,8 +115,9 @@ defmodule Web.URL do
   end
 
   @doc """
-  Parses a string with an optional base URL, as `new/2` does. Returns the
-  URL, or `nil` when the string or the base URL is not valid.
+  Parses a string with an optional base URL, as `new/2` does and as the
+  static method `URL.parse(url, base)`. Returns the URL, or `nil` when the
+  string or the base URL is not valid.
 
   ## Examples
 
@@ -120,7 +137,8 @@ defmodule Web.URL do
 
   @doc """
   Returns `true` when `new/2` can parse the string with the optional base
-  URL. Returns `false` when `new/2` raises `Web.TypeError`.
+  URL, as the static method `URL.canParse(url, base)`. Returns `false` when
+  `new/2` raises `Web.TypeError`.
 
   ## Examples
 
@@ -137,8 +155,8 @@ defmodule Web.URL do
   def can_parse(url, base \\ nil), do: parse(url, base) != nil
 
   @doc """
-  Returns the serialized URL (href). `JSON.stringify` uses this value for a
-  URL.
+  Returns the serialized URL (href), as `toJSON()`. `JSON.stringify` uses
+  this value for a URL.
 
   ## Examples
 
@@ -150,7 +168,8 @@ defmodule Web.URL do
   def to_json(%__MODULE__{} = url), do: href(url)
 
   @doc """
-  Returns the serialized URL (href).
+  Returns the serialized URL, as the attribute `href`. `to_string/1` gives
+  the same text.
 
   ## Examples
 
@@ -185,8 +204,9 @@ defmodule Web.URL do
   end
 
   @doc """
-  Sets the URL from a serialized URL (href). Raises `Web.TypeError` when the
-  value is not a valid URL.
+  Sets the URL from a serialized URL, as the setter of the attribute
+  `href`: the result is the URL of the value. Raises `Web.TypeError` when
+  the value is not a valid URL.
 
   ## Examples
 
@@ -200,7 +220,7 @@ defmodule Web.URL do
   end
 
   @doc """
-  Returns the protocol portion of the URL.
+  Returns the scheme of the URL and `":"`, as the attribute `protocol`.
 
   ## Examples
 
@@ -254,7 +274,7 @@ defmodule Web.URL do
   end
 
   @doc """
-  Returns the host portion (hostname and port) of the URL.
+  Returns the host and the port of the URL, as the attribute `host`.
 
   ## Examples
 
@@ -305,7 +325,8 @@ defmodule Web.URL do
   end
 
   @doc """
-  Returns the hostname portion of the URL.
+  Returns the host of the URL, as the attribute `hostname`. An IPv6
+  address has brackets.
 
   ## Examples
 
@@ -351,7 +372,7 @@ defmodule Web.URL do
   end
 
   @doc """
-  Returns the username portion of the URL.
+  Returns the username of the URL, as the attribute `username`.
   """
   @spec username(t()) :: String.t()
   def username(%__MODULE__{} = url), do: url.username
@@ -378,7 +399,7 @@ defmodule Web.URL do
   end
 
   @doc """
-  Returns the password portion of the URL.
+  Returns the password of the URL, as the attribute `password`.
   """
   @spec password(t()) :: String.t()
   def password(%__MODULE__{} = url), do: url.password
@@ -405,7 +426,8 @@ defmodule Web.URL do
   end
 
   @doc """
-  Returns the port portion of the URL.
+  Returns the port of the URL as a string, as the attribute `port`. The
+  default port of the scheme gives `""`.
 
   ## Examples
 
@@ -448,7 +470,7 @@ defmodule Web.URL do
   end
 
   @doc """
-  Returns the pathname portion of the URL.
+  Returns the path of the URL, as the attribute `pathname`.
 
   ## Examples
 
@@ -483,7 +505,8 @@ defmodule Web.URL do
   end
 
   @doc """
-  Returns the search (query) portion of the URL, with the "?" at the start.
+  Returns the query of the URL with the "?" at the start, as the attribute
+  `search`.
   Returns `""` when the URL has no query, or when its query is empty.
 
   ## Examples
@@ -529,7 +552,8 @@ defmodule Web.URL do
   end
 
   @doc """
-  Returns the hash (fragment) portion of the URL, with the "#" at the start.
+  Returns the fragment of the URL with the "#" at the start, as the
+  attribute `hash`.
   Returns `""` when the URL has no fragment, or when its fragment is empty.
 
   ## Examples
@@ -568,7 +592,8 @@ defmodule Web.URL do
   end
 
   @doc """
-  Returns the origin of the URL.
+  Returns the serialized origin of the URL, as the attribute `origin`. An
+  opaque origin gives `"null"`.
 
   ## Examples
 
@@ -603,7 +628,12 @@ defmodule Web.URL do
   end
 
   @doc """
-  Returns the search params as a Web.URLSearchParams struct.
+  Returns the pairs of the query as a `Web.URLSearchParams` struct, as the
+  attribute `searchParams`.
+
+  The struct is a value: a change of it does not change the URL. To change
+  the query, give the text of `Web.URLSearchParams.to_string/1` to
+  `search/2`.
 
   ## Examples
 

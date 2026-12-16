@@ -59,6 +59,7 @@ defmodule Web.TransformStream do
   @enforce_keys [:readable, :writable]
   defstruct [:readable, :writable]
 
+  @typedoc "A transform stream: the attributes `readable` and `writable`."
   @type t :: %__MODULE__{readable: %Web.ReadableStream{}, writable: %Web.WritableStream{}}
 
   use Web.Stream

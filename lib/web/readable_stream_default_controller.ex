@@ -28,18 +28,20 @@ defmodule Web.ReadableStreamDefaultController do
       iex> Enum.to_list(stream)
       ["data"]
 
-  Raises `Web.TypeError` when the stream is closed or errored, as the
-  Streams Standard specifies.
+  Raises `Web.TypeError` when the stream has a close request, and when the
+  stream is closed or errored, as the Streams Standard specifies.
   """
   def enqueue(%_{pid: pid}, chunk \\ nil) do
     ReadableStream.controller_enqueue(pid, chunk)
   end
 
   @doc """
-  Closes the stream.
+  Closes the stream, as `close()`. A reader reads the chunks in the queue
+  before the end.
 
-  Once closed, no more data can be enqueued. Raises `Web.TypeError` when the
-  stream is closed or errored, as the Streams Standard specifies.
+  After the close, `enqueue/2` raises `Web.TypeError`. Raises
+  `Web.TypeError` when the stream has a close request, and when the stream
+  is closed or errored, as the Streams Standard specifies.
   """
   def close(%_{pid: pid}) do
     ReadableStream.controller_close(pid)
@@ -80,15 +82,19 @@ defmodule Web.ReadableStreamDefaultController do
 
   ## Examples
 
+  The function `start` runs in the process that makes the stream:
+
+      iex> test = self()
       iex> source = %{
       ...>   start: fn controller ->
-      ...>     # Desired size is positive by default
-      ...>     _size = Web.ReadableStreamDefaultController.desired_size(controller)
+      ...>     send(test, {:desired_size, Web.ReadableStreamDefaultController.desired_size(controller)})
       ...>   end
       ...> }
-      iex> _stream = Web.ReadableStream.new(source)
-      iex> :ok
-      :ok
+      iex> _stream = Web.ReadableStream.new(source, high_water_mark: 2)
+      iex> receive do
+      ...>   {:desired_size, size} -> size
+      ...> end
+      2
   """
   def desired_size(%_{pid: pid}) do
     ReadableStream.get_desired_size(pid)

@@ -11,11 +11,13 @@ defmodule Web.StreamDocTest do
   doctest Web.ReadableStreamBYOBRequest
   doctest Web.WritableStream
   doctest Web.WritableStreamDefaultController
+  doctest Web.WritableStreamDefaultWriter
   doctest Web.TransformStream
   doctest Web.TransformStreamDefaultController
   doctest Web.TextEncoderStream
   doctest Web.TextEncoder
   doctest Web.TextDecoder
+  doctest Web.TextDecoderStream
   doctest Web.CompressionStream
   doctest Web.DecompressionStream
 end

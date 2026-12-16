@@ -37,6 +37,10 @@ defmodule Web.WebSocketError do
 
   defexception name: "WebSocketError", message: "", code: 0, close_code: nil, reason: ""
 
+  @typedoc """
+  An error. The fields are the fields of `Web.DOMException`, and
+  `close_code` and `reason`.
+  """
   @type t :: %__MODULE__{
           name: String.t(),
           message: String.t(),

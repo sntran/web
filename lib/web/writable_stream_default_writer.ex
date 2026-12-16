@@ -1,8 +1,10 @@
 defmodule Web.WritableStreamDefaultWriter do
   @moduledoc """
-  A writer that allows exclusive access to a WritableStream's sink.
+  A writer of a `Web.WritableStream`, as `WritableStreamDefaultWriter` of
+  the Streams Standard.
 
-  The lock belongs to the writer, not to its process, as in the Streams
+  The writer locks the stream: only this writer can write to the stream
+  until `release_lock/1`. The lock belongs to the writer, not to its process, as in the Streams
   Standard: a writer that released its lock has no effect on the stream,
   also when the same process has a new writer.
   """
@@ -66,7 +68,11 @@ defmodule Web.WritableStreamDefaultWriter do
   def ready(%__MODULE__{} = writer), do: stream_promise(writer, :writer_ready)
 
   @doc """
-  Closes the stream after any pending writes finish.
+  Closes the stream, as `close()`. The close comes after the writes in the
+  queue. Returns a `Web.Promise` that fulfils when the sink closed.
+
+  The promise rejects with `Web.TypeError` when the stream is closing,
+  closed, or errored, and when the writer released its lock.
   """
   def close(%__MODULE__{owner_pid: owner_pid} = writer) do
     promise_call(writer, {:close, owner_pid})
@@ -144,7 +150,9 @@ defmodule Web.WritableStreamDefaultWriter do
     do: TypeError.exception("The stream is not available. It ended, or its owner stopped.")
 
   @doc """
-  Releases the writer's lock on the stream.
+  Releases the lock of the writer on the stream, as `releaseLock()`. After
+  the release, the functions of the writer reject with `Web.TypeError`, and
+  `desired_size/1` raises it.
 
   A second call, or a call after a new writer took the lock, has no
   effect, as in the Streams Standard.
@@ -163,9 +171,11 @@ defmodule Web.WritableStreamDefaultWriter do
   def closed(%__MODULE__{} = writer), do: stream_promise(writer, :writer_closed)
 
   @doc """
-  Returns the stream's desired size: `nil` when the stream is erroring or
-  errored, and 0 when it is closed. A writer that released its lock raises
-  `Web.TypeError`, as the Streams Standard specifies.
+  Returns the desired size of the stream, as the attribute `desiredSize`:
+  the high water mark less the size of the queue. It is `nil` when the
+  stream is erroring or errored, and 0 when it is closed. A writer that
+  released its lock raises `Web.TypeError`, as the Streams Standard
+  specifies.
   """
   def desired_size(%__MODULE__{controller_pid: pid, owner_pid: owner_pid} = writer) do
     case Web.Stream.call(pid, as_writer(writer, {:desired_size, :writer, owner_pid}), nil) do

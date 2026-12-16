@@ -243,6 +243,9 @@ defmodule Web.Socket do
   defp start_tls_message(:upgraded), do: "startTls() can start TLS only one time"
   defp start_tls_message(_closed_or_detached), do: "the socket is closed"
 
+  @doc false
+  # Starts the process of a socket. The argument is internal: see
+  # `start_socket/3`.
   def start_link(argument), do: GenServer.start_link(__MODULE__, argument)
 
   @doc false

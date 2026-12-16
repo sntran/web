@@ -1,8 +1,9 @@
 defmodule Web.URLSearchParams do
   @moduledoc """
-  An implementation of the WHATWG URLSearchParams standard.
+  The pairs of a query, as `URLSearchParams` of the URL Standard.
 
-  Provides a storage for ordered query parameters.
+  The struct is a value: each function that changes the pairs returns a
+  new struct. The pairs keep their sequence.
 
   The struct is an `Enumerable` of `{name, value}` tuples, as the iterable
   of the Standard. Thus `Enum.to_list/1` gives the pairs.
@@ -11,6 +12,9 @@ defmodule Web.URLSearchParams do
   `USVString`: `nil` is the JavaScript `null`, thus the text `"null"`. The
   optional value of `delete/3` and `has/3` is the exception: `nil` there is
   a value that is not given.
+
+  The struct also has the `Access` behaviour: `params["name"]` gives the
+  first value of the name, as `get/2`.
   """
 
   import Kernel, except: [to_string: 1]
@@ -28,11 +32,14 @@ defmodule Web.URLSearchParams do
   # list, and runs the "update steps" of the URL Standard.
   defstruct pairs: [], url_query: nil
 
+  @typedoc "A pair of a name and a value."
   @type pair :: {String.t(), String.t()}
+
+  @typedoc "The pairs of a query. The fields are private: use the functions."
   @type t :: %__MODULE__{pairs: [pair()], url_query: String.t() | nil}
 
   @doc """
-  Creates a URLSearchParams container.
+  Makes the pairs of a query, as the constructor `new URLSearchParams(init)`.
 
   The value can be one of these:
 
@@ -76,7 +83,7 @@ defmodule Web.URLSearchParams do
     do: %__MODULE__{pairs: form_parse(query), url_query: query}
 
   @doc """
-  Appends a new name/value pair to the end of the query parameters.
+  Adds a pair at the end, as `append(name, value)`.
 
   ## Examples
 
@@ -92,8 +99,8 @@ defmodule Web.URLSearchParams do
   end
 
   @doc """
-  Deletes each pair that has the given name. With a value, deletes only
-  each pair that has the name and the value. A `nil` value is the same as no
+  Deletes each pair that has the given name, as `delete(name, value)`.
+  With a value, deletes only each pair that has the name and the value. A `nil` value is the same as no
   value.
 
   ## Examples
@@ -113,7 +120,8 @@ defmodule Web.URLSearchParams do
   end
 
   @doc """
-  Returns the first value associated with the given name.
+  Returns the value of the first pair with the given name, as
+  `get(name)`, or `nil` when no pair has the name.
 
   ## Examples
 
@@ -132,7 +140,7 @@ defmodule Web.URLSearchParams do
   end
 
   @doc """
-  Returns all values associated with the given name.
+  Returns the values of the pairs with the given name, as `getAll(name)`.
 
   ## Examples
 
@@ -151,8 +159,8 @@ defmodule Web.URLSearchParams do
   end
 
   @doc """
-  Returns true if a pair has the given name. With a value, returns true only
-  if a pair has the name and the value. A `nil` value is the same as no
+  Returns `true` if a pair has the given name, as `has(name, value)`. With
+  a value, returns `true` only if a pair has the name and the value. A `nil` value is the same as no
   value.
 
   ## Examples
@@ -173,7 +181,7 @@ defmodule Web.URLSearchParams do
   end
 
   @doc """
-  Returns the number of pairs.
+  Returns the number of pairs, as the attribute `size`.
 
   ## Examples
 
@@ -185,8 +193,9 @@ defmodule Web.URLSearchParams do
   def size(%__MODULE__{} = params), do: length(params.pairs)
 
   @doc """
-  Sets the value associated with the given name. If multiple values exist, it deletes
-  the others and updates the first one.
+  Sets the value of the name, as `set(name, value)`. The first pair with
+  the name gets the value, and the other pairs with the name go away. With
+  no pair with the name, the function adds a pair at the end.
 
   ## Examples
 
@@ -212,7 +221,7 @@ defmodule Web.URLSearchParams do
   end
 
   @doc """
-  Sorts the query parameters by name. The sort compares the UTF-16 code
+  Sorts the pairs by name, as `sort()`. The sort compares the UTF-16 code
   units of the names, as JavaScript does. The pairs with the same name keep
   their sequence.
 
@@ -233,8 +242,8 @@ defmodule Web.URLSearchParams do
   end
 
   @doc """
-  Returns the serialized query parameters as a string, in the format
-  `application/x-www-form-urlencoded`. ASCII letters, digits, "*", "-", ".",
+  Returns the pairs as a string in the format
+  `application/x-www-form-urlencoded`, as the stringifier of the Standard. ASCII letters, digits, "*", "-", ".",
   and "_" stay. A space becomes "+". Each other byte of the UTF-8 text
   becomes "%" and two hexadecimal digits.
 

@@ -55,6 +55,10 @@ defmodule Web.PromiseRejectionEvent do
             time_stamp: 0.0,
             flags: nil
 
+  @typedoc """
+  An event. The fields are the fields of `Web.Event`, and `promise` and
+  `reason`.
+  """
   @type t :: %__MODULE__{
           type: String.t(),
           promise: term(),

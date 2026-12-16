@@ -35,6 +35,10 @@ defmodule Web.QuotaExceededError do
 
   defexception name: "QuotaExceededError", message: "", code: 22, quota: nil, requested: nil
 
+  @typedoc """
+  An error. The fields are the fields of `Web.DOMException`, and `quota`
+  and `requested`.
+  """
   @type t :: %__MODULE__{
           name: String.t(),
           message: String.t(),
@@ -56,7 +60,11 @@ defmodule Web.QuotaExceededError do
 
   Raises `Web.RangeError` for a quota or a requested amount that is less
   than 0, and for a requested amount that is less than the quota. Raises
-  `Web.TypeError` for a value that is not a number.
+  `Web.TypeError` for a value that is not a number, and for options that
+  are not a keyword list or a map.
+
+  `raise Web.QuotaExceededError, message: "Too large.", quota: 10` makes
+  the error with this function.
   """
   @spec new(String.t(), keyword() | map()) :: t()
   def new(message \\ "", options \\ []) when is_binary(message) do

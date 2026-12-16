@@ -141,6 +141,10 @@ defmodule Web.SubtleCrypto do
 
   defstruct []
 
+  @typedoc """
+  The object `crypto.subtle` (see `Web.Crypto.subtle/0`). It has no fields:
+  the functions of this module are its methods.
+  """
   @type t :: %__MODULE__{}
 
   @typedoc "An algorithm: a name, or a map with `:name` and the members of its dictionary."
@@ -218,8 +222,14 @@ defmodule Web.SubtleCrypto do
   end
 
   @doc """
-  The digest of `data`, as `digest()`. The promise gives a
+  Calculates the digest of `data`, as `digest()`. The promise gives a
   `Web.ArrayBuffer`.
+
+  ## Examples
+
+      iex> digest = Web.await(Web.SubtleCrypto.digest(%{name: "SHA-1"}, "abc"))
+      iex> Web.Uint8Array.to_hex(Web.Uint8Array.new(digest))
+      "a9993e364706816aba3e25717850c26c9cd0d89d"
   """
   @spec digest(algorithm(), buffer_source()) :: Promise.t()
   def digest(algorithm, data) do

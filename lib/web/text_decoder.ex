@@ -40,9 +40,8 @@ defmodule Web.TextDecoder do
   A decoder from bytes to text, as `TextDecoder` of the Encoding Standard.
 
   A decoder has the options `fatal` and `ignore_bom` (`ignoreBOM`). With
-  `stream: true`,
-  `decode/3` keeps the bytes of a character that is not complete for the
-  subsequent call.
+  `stream: true`, `decode/3` keeps the bytes of a character that is not
+  complete for the subsequent call.
 
   ## Encodings
 
@@ -92,6 +91,10 @@ defmodule Web.TextDecoder do
   @bom_kinds [:utf8, :utf16le, :utf16be]
   defstruct [:encoding, :state_pid, :fatal, :ignore_bom]
 
+  @typedoc """
+  A decoder. The fields `encoding`, `fatal`, and `ignore_bom` are the
+  attributes of the Standard. The field `state_pid` is private.
+  """
   @type t :: %__MODULE__{
           encoding: String.t(),
           state_pid: pid(),
@@ -99,23 +102,28 @@ defmodule Web.TextDecoder do
           ignore_bom: boolean()
         }
 
+  @typedoc "The options of `new/2`: the dictionary `TextDecoderOptions`."
   @type options ::
           %{
             optional(:fatal) => boolean(),
             optional(:ignore_bom) => boolean()
           }
           | keyword()
+
+  @typedoc "The options of `decode/3`: the dictionary `TextDecodeOptions`."
   @type decode_options :: %{optional(:stream) => boolean()}
 
   @doc """
-  Makes a decoder for the encoding of the label.
+  Makes a decoder for the encoding of the label, as the constructor
+  `new TextDecoder(label, options)`. The default label is `"utf-8"`.
 
   The options are `:fatal` and `:ignore_bom`, the members of
-  `TextDecoderOptions`. The field
-  `:encoding` of the result is the name of the encoding in lowercase.
+  `TextDecoderOptions`, as a map or a keyword list. The field `:encoding`
+  of the result is the name of the encoding in lowercase.
 
   Raises `Web.RangeError` for a label that is not known, and for the
-  encoding `replacement`.
+  encoding `replacement`. Raises `Web.TypeError` for a label that is not a
+  string.
   """
   @spec new(String.t(), options()) :: t()
   def new(label \\ "utf-8", options \\ %{}) do
@@ -149,7 +157,8 @@ defmodule Web.TextDecoder do
   Standard.
 
   The input is a binary, a `Web.Uint8Array`, or a `Web.ArrayBuffer`. With
-  no input, or with `nil`, the decoder decodes no bytes. With the option
+  no input, or with `nil`, the decoder decodes no bytes. The options are a
+  map, the dictionary `TextDecodeOptions`. With the option
   `stream: true`, the decoder keeps the bytes of a character that is not
   complete, and its state, for the subsequent call. A call with no `stream`
   option is the end of the data: the decoder decodes the bytes that it

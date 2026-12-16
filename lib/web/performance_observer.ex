@@ -14,7 +14,7 @@ defmodule Web.PerformanceObserver do
 
       Web.Performance.mark("start")
       Web.Performance.measure("query", "start")
-      # Prints "query: 0.012 ms" after the call.
+      # After the call, the callback prints a line such as "query: 0.012 ms".
 
   ## The global object
 
@@ -162,8 +162,9 @@ defmodule Web.PerformanceObserver do
   two. The observer ignores an entry type that is not in
   `supported_entry_types/0`, and writes a warning to the log.
 
-  Raises `Web.TypeError` when the options have no `:entry_types` and no
-  `:type`, or `:entry_types` with an other option. Raises
+  Raises `Web.TypeError` when the options are not a keyword list, when
+  they have no `:entry_types` and no `:type`, when `:entry_types` is not a
+  list, and when they have `:entry_types` and an other option. Raises
   `Web.DOMException` with the name `InvalidModificationError` when the
   observer observed with the other option before.
 

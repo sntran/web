@@ -1740,7 +1740,96 @@ defmodule Web.FormDataTest do
         assert read_file(Web.FormData.get(form, "upload")) == {:ok, bytes}
       end
     end
+
+    # The parser finds the same parts in each split of the body into
+    # chunks: a delimiter that is split, a "\r\n--" and the boundary with
+    # other bytes after it (data, not a delimiter), and a body that is not
+    # valid.
+    property "the result of a parse does not depend on the chunks of the body" do
+      boundary = "Bx"
+
+      check all(
+              parts <- list_of(form_part(), min_length: 1, max_length: 4),
+              mutation <- body_mutation(),
+              sizes <- list_of(integer(1..12), min_length: 1, max_length: 20),
+              max_runs: 200
+            ) do
+        payload = parts |> then(&multipart_payload(boundary, &1)) |> mutate(mutation)
+        names = parts |> Enum.map(& &1.name) |> Enum.uniq()
+        chunks = chunk_binary(payload, sizes)
+
+        assert iteration_outcome(chunks, boundary) == iteration_outcome([payload], boundary)
+        assert get_outcome(chunks, boundary, names) == get_outcome([payload], boundary, names)
+      end
+    end
   end
+
+  # A part with a value that has many false delimiters: "\r\n--" and the
+  # boundary "Bx", with other bytes after it.
+  defp form_part do
+    gen all(
+          name <- member_of(["a", "b"]),
+          file? <- boolean(),
+          pieces <- list_of(member_of(["\r\n--Bx", "\r\n--B", "\r\n", "-", "x", "\r", "Bx-"]))
+        ) do
+      value = Enum.join(pieces)
+
+      if file?,
+        do: %{name: name, filename: "f.bin", value: value},
+        else: %{name: name, value: value}
+    end
+  end
+
+  # A body that is not valid: a cut, or a byte that changes.
+  defp body_mutation do
+    frequency([
+      {3, constant(:none)},
+      {1, tuple({constant(:cut), integer(0..10_000)})},
+      {1, tuple({constant(:flip), integer(0..10_000), integer(0..255)})}
+    ])
+  end
+
+  defp mutate(payload, :none), do: payload
+  defp mutate(payload, {:cut, at}), do: binary_part(payload, 0, rem(at, byte_size(payload)))
+
+  defp mutate(payload, {:flip, at, byte}) do
+    at = rem(at, byte_size(payload))
+    <<before::binary-size(^at), _old, rest::binary>> = payload
+    <<before::binary, byte, rest::binary>>
+  end
+
+  # The entries of an iteration. The iteration reads each file before the
+  # next entry. A parse that fails gives a TypeError. Its message can
+  # change with the time of a pull of the file stream: the pull or the
+  # call can find the failure first. Thus the outcome has only the kind of
+  # the failure.
+  defp iteration_outcome(chunks, boundary) do
+    form = Web.FormData.parse(ReadableStream.from(chunks), boundary)
+    {:ok, Enum.map(form, fn [name, value] -> {name, entry_outcome(value)} end)}
+  rescue
+    Web.TypeError -> :type_error
+  end
+
+  # The values of a get of each name. A get goes past the file parts.
+  defp get_outcome(chunks, boundary, names) do
+    form = Web.FormData.parse(ReadableStream.from(chunks), boundary)
+
+    values =
+      for name <- names, do: {name, Enum.map(Web.FormData.get_all(form, name), &entry_outcome/1)}
+
+    {:ok, values}
+  rescue
+    Web.TypeError -> :type_error
+  end
+
+  defp entry_outcome(%Web.File{} = file) do
+    case read_file(file) do
+      {:ok, bytes} -> {:file, bytes}
+      {:error, _reason} -> :file_error
+    end
+  end
+
+  defp entry_outcome(value), do: value
 
   test "multipart parser implementation is no longer public" do
     assert Code.ensure_loaded?(Web.Multipart.Parser) == false

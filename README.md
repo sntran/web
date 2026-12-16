@@ -1470,6 +1470,7 @@ of a file when it goes past it.
 
 The value of a field is the UTF-8 decode of its bytes, as the Fetch Standard
 specifies: the bytes that are not UTF-8 become U+FFFD.
+The entries do not change with the chunks of the body.
 
 A body that is not valid rejects `form_data/1` with `Web.TypeError`. These
 limits also reject it: a boundary of more than 70 bytes (RFC 2046), and a

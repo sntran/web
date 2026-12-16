@@ -308,4 +308,29 @@ defmodule Web.Security.FormsTest do
       assert FormData.get(form, "b") == "\uFEFFw"
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # FB-12: the result of the multipart parser depends on the chunks
+  # ---------------------------------------------------------------------------
+
+  describe "FB-12: the chunks of a multipart body" do
+    test "the same bytes give the same form in one chunk and in small chunks" do
+      body = multipart([field("a", String.duplicate("\r\n--Bx", 3))])
+
+      parse = fn chunks ->
+        stream = ReadableStream.from(chunks)
+
+        response =
+          Response.new(stream, headers: [{"content-type", "multipart/form-data; boundary=B"}])
+
+        case Web.Promise.wait(Response.form_data(response)) do
+          {:fulfilled, form} -> {:ok, FormData.get(form, "a")}
+          {:rejected, reason} -> {:error, reason.__struct__}
+        end
+      end
+
+      small = for <<byte::binary-size(1) <- body>>, do: byte
+      assert parse.([body]) == parse.(small)
+    end
+  end
 end

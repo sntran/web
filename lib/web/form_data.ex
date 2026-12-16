@@ -72,6 +72,7 @@ defmodule Web.FormData do
   the Fetch Standard specifies: each sequence of bytes that is not valid
   UTF-8 becomes U+FFFD, and a byte order mark stays as U+FEFF. The bytes
   of a file stay as they are.
+  The entries do not change with the chunks of the body.
 
   The parse of a body that is not valid fails with `Web.TypeError`. These
   limits also make the parse fail:
@@ -1251,32 +1252,36 @@ defmodule Web.FormData do
       if String.valid?(bytes), do: bytes, else: String.replace_invalid(bytes, "\uFFFD")
     end
 
-    defp scan_body(buffer, delimiter_prefix, retain_bytes),
-      do:
-        scan_body_match(
-          :binary.match(buffer, delimiter_prefix),
-          buffer,
-          delimiter_prefix,
-          retain_bytes
-        )
+    # Finds the first delimiter in the buffer: "\r\n--" and the boundary,
+    # and then "--" (the close delimiter) or "\r\n". The bytes before it are
+    # data of the part. A match with other bytes after it is data: the scan
+    # goes on after it, in the same buffer, before the parser reads more.
+    # Thus the result does not depend on the chunks of the body.
+    defp scan_body(buffer, delimiter_prefix, retain_bytes, from \\ 0) do
+      size = byte_size(buffer)
+
+      :binary.match(buffer, delimiter_prefix, scope: {from, size - from})
+      |> scan_body_match(buffer, delimiter_prefix, retain_bytes)
+    end
 
     defp scan_body_match(:nomatch, buffer, _delimiter_prefix, retain_bytes),
       do: emit_without_boundary(buffer, retain_bytes)
 
-    defp scan_body_match(
-           {match_start, _length},
-           buffer,
-           delimiter_prefix,
-           _retain_bytes
-         ) do
-      prefix_size = byte_size(delimiter_prefix)
+    defp scan_body_match({match_start, prefix_size}, buffer, delimiter_prefix, retain_bytes) do
       after_prefix_start = match_start + prefix_size
-      after_prefix_bytes = byte_size(buffer) - after_prefix_start
 
-      case after_prefix_bytes do
-        bytes when bytes < 2 and match_start > 0 -> emit_before_match(buffer, match_start)
-        bytes when bytes < 2 -> :need_more
-        _bytes -> classify_boundary_match(buffer, match_start, after_prefix_start)
+      case byte_size(buffer) - after_prefix_start do
+        bytes when bytes < 2 and match_start > 0 ->
+          emit_before_match(buffer, match_start)
+
+        bytes when bytes < 2 ->
+          :need_more
+
+        _bytes ->
+          case classify_boundary_match(buffer, match_start, after_prefix_start) do
+            :data -> scan_body(buffer, delimiter_prefix, retain_bytes, match_start + 1)
+            boundary -> boundary
+          end
       end
     end
 
@@ -1829,7 +1834,7 @@ defmodule Web.FormData do
       case binary_part(buffer, after_prefix_start, 2) do
         "--" -> emit_boundary(buffer, match_start, after_prefix_start, :final)
         "\r\n" -> emit_boundary(buffer, match_start, after_prefix_start, :part)
-        _other -> emit_chunk(buffer, match_start + 1)
+        _other -> :data
       end
     end
 

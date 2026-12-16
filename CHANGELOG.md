@@ -2425,6 +2425,11 @@ All notable changes to this project are documented in this file.
   bytes that is not valid UTF-8 becomes U+FFFD, and a byte order mark
   stays as U+FEFF, as in browsers. Before, the value kept the bytes: a
   value that was not a valid string went to the code that expects text.
+- The entries of a multipart body do not change with its chunks. Before,
+  a "\r\n--" and the boundary with other bytes after it, in the value of
+  a part, could make the parse fail when the body ended in the same
+  chunk, also when the body was valid. Now the parser scans the rest of
+  the chunk after the false delimiter, before it reads more.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

@@ -8,6 +8,7 @@ defmodule Web.Internal.ContentDecoderBrotliTest do
   alias Web.Internal.Brotli.Encoder, as: Brotli
   alias Web.Internal.ContentDecoder, as: Decoder
   alias Web.Internal.ContentDecoder.Error
+  alias Web.TestBrotliWriter, as: B
   alias Web.TestFakeBrotliNif, as: FakeNif
 
   setup context do
@@ -54,9 +55,18 @@ defmodule Web.Internal.ContentDecoderBrotliTest do
     Enum.reverse(pieces)
   end
 
+  # The number of pulls with the result `:yield`, and the next result.
+  defp count_yields(stages, count \\ 0) do
+    case Decoder.pull(stages) do
+      {:yield, stages} -> count_yields(stages, count + 1)
+      other -> {count, other}
+    end
+  end
+
   defp drain(stages, pieces) do
     case Decoder.pull(stages) do
       {:piece, piece, stages} -> drain(stages, [piece | pieces])
+      {:yield, stages} -> drain(stages, pieces)
       {status, stages} -> {status, pieces, stages}
     end
   end
@@ -158,6 +168,23 @@ defmodule Web.Internal.ContentDecoderBrotliTest do
 
       assert {:done, stages} = Decoder.pull(Decoder.finish(br()))
       assert {:done, _stages} = Decoder.pull(stages)
+    end
+
+    # The C library uses all the input of a step and gives no output: the
+    # pull continues with the next step, and yields after its quantity of
+    # work.
+    test "skips a metadata block of 1 MiB in steps" do
+      metadata = :binary.copy(<<0>>, 1_048_576)
+
+      stream =
+        IO.iodata_to_binary([
+          B.bytes([B.window(16), {0, 1}, {3, 2}, {0, 1}, {3, 2}, {1_048_575, 24}, :align]),
+          metadata,
+          B.bytes([B.header(false, 5, true), :align, {:bytes, "hello"}, B.last_empty()])
+        ])
+
+      {yields, {:piece, "hello", _stages}} = count_yields(Decoder.push(br(), stream))
+      assert yields >= 3
     end
 
     test "drops the data after the end of an HTTP body" do

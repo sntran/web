@@ -12,9 +12,12 @@ defmodule Web.Dispatcher.HTTP.HTTP2CreditTest do
   use ExUnit.Case, async: false
   use Web
 
+  import Bitwise
+
   alias Web.Dispatcher.HTTP.Conn
   alias Web.Dispatcher.HTTP.HTTP2
   alias Web.Test.HTTP2ScriptServer, as: Server
+  alias Web.TestBrotliWriter, as: B
 
   # The numbers of the client: the window of a stream, the window of the
   # connection, and the smallest credit.
@@ -427,6 +430,57 @@ defmodule Web.Dispatcher.HTTP.HTTP2CreditTest do
       assert_received {:update, 1, @window}
       Server.send_body(context.server, windows, 1, rest, true, &record/2)
       assert await(text) == body
+    end
+
+    # The coding br gives 1 GiB of zeros after a gzip member, and the coding
+    # gzip drops them: the decode takes some seconds. Then a meta-block
+    # with no compression has 3 MiB of data.
+    test "do not go while the decoder has work", context do
+      size = 1 <<< 24
+      {literal, _literals} = B.simple([0], 256)
+      {command, commands} = B.simple([399, 391], 704)
+      {distance, distances} = B.simple([16, 0], 64)
+      prefix = :zlib.gzip("hello")
+      raw = 3 * 1_048_576
+
+      zeros =
+        for block <- 1..64 do
+          [
+            B.header(false, size),
+            B.one_of_each(literal, command, distance),
+            if(block == 1,
+              do: [
+                B.symbol(commands, 399),
+                {size - 1 - 2118, 24},
+                B.symbol(distances, 16),
+                {0, 1}
+              ],
+              else: [B.symbol(commands, 391), {size - 2118, 24}, B.symbol(distances, 0)]
+            )
+          ]
+        end
+
+      work =
+        B.bytes([
+          B.window(16),
+          [B.header(false, byte_size(prefix), true), :align, {:bytes, prefix}],
+          zeros,
+          [B.header(false, raw, true), :align]
+        ])
+
+      promise = request(context, 1)
+      Server.head(context.server, 1, @ok ++ [{"content-encoding", "gzip, br"}])
+      Server.frames(context.server, Server.data(1, work, false))
+      response = await(promise)
+
+      # The data is more than a step, and the decoder did not use it: the
+      # server gets no part of the window back.
+      Server.frames(context.server, Server.data(1, random(raw), false))
+      settle(context, [promise])
+      assert %{decoder: [_gzip, _br]} = state(promise)
+      refute_received {:frame, {:window_update, _stream, _increment}}
+
+      assert await(ReadableStream.cancel(response.body)) == :ok
     end
 
     test "do not go after the end of a compressed body", context do

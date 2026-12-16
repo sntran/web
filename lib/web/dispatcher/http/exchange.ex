@@ -37,6 +37,14 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # stream of the request goes back to the server only for the bytes that
   # left the process: see `flow/1`.
   #
+  # One pull of the content decoder does a limited quantity of work. A pull
+  # that did its work and has no output yet sends the message `@decode` to
+  # the process, and the next pull comes when the process handles that
+  # message. Thus the process answers the messages that came first, for
+  # example an abort, between two pulls. While the decoder has this work,
+  # the process does not read its socket: the decoder keeps one message of
+  # the network at most. See `tla/DecoderWork.tla`.
+  #
   # ## The times of Resource Timing
   #
   # The steps of the Fetch Standard record times for the entry of the fetch
@@ -100,6 +108,10 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # The caller gave `Connection: close`: the connection does not go back to
   # the pool. See `Web.Dispatcher.HTTP.Fields`.
   @close {__MODULE__, :close}
+  # `true` while the message `@decode` is in the mailbox of the process:
+  # the decoder has work. It is not in the state, which has 32 keys.
+  @decoding {__MODULE__, :decoding}
+  @decode {__MODULE__, :decode}
 
   # The bytes of the body that the process keeps while no reader takes
   # them, and the largest body of a redirect that the process reads to its
@@ -191,8 +203,13 @@ defmodule Web.Dispatcher.HTTP.Exchange do
       ack?: false
     }
 
+    # The setting is checked before the request goes on the network, as the
+    # setting `:brotli`: a value that is not valid rejects the fetch.
+    _limit = Web.Application.max_content_codings()
+
     Process.put(@events, :queue.new())
     Process.put(@inflight, 0)
+    Process.put(@decoding, false)
     Process.put(@decoded, 0)
     Process.put(@refusals, 0)
     Process.put(@unsent, framing.length)
@@ -304,7 +321,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
         end
 
       %{phase: :open, paused?: true} = state ->
-        if Process.get(@inflight) < @limit,
+        if may_read?(),
           do: state |> listen() |> watch_time() |> put(),
           else: put(state)
 
@@ -570,6 +587,15 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   defp handle({ref, :error, reason}, %{pump: {pid, ref}} = state) do
     Process.unlink(pid)
     %{state | pump: nil} |> stop() |> fail(reason)
+    :handled
+  end
+
+  # The next pull of the content decoder: see `yield/1`. The decoder
+  # continues as after a credit. A message after the end of the body finds
+  # no decoder, and does nothing.
+  defp handle(@decode, _state) do
+    Process.put(@decoding, false)
+    credit(0)
     :handled
   end
 
@@ -940,8 +966,12 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   defp next_message(%{received?: true} = state), do: state
 
   defp next_message(state) do
-    if Process.get(@inflight) >= @limit, do: %{state | paused?: true}, else: listen(state)
+    if may_read?(), do: listen(state), else: %{state | paused?: true}
   end
+
+  # The process reads its socket below the limit, and while the decoder has
+  # no work: thus the decoder keeps one message of the network at most.
+  defp may_read?, do: Process.get(@inflight) < @limit and not Process.get(@decoding)
 
   # The socket gives its next message, and then waits. The connection of
   # the HTTP client stays in its passive mode: the client reads each message
@@ -1022,7 +1052,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
       Process.put(@credited, credited + credit)
     end
 
-    paused? = inflight >= @limit
+    paused? = not may_read?()
     if state.paused? == paused?, do: state, else: %{state | paused?: paused?}
   end
 
@@ -1039,8 +1069,9 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   defp released(%{kind: :body, decoder: nil}, inflight, _credited),
     do: Process.get(@decoded) - inflight
 
-  defp released(%{kind: :body}, inflight, _credited) when inflight < @limit,
-    do: Process.get(@encoded) || 0
+  defp released(%{kind: :body}, inflight, credited) when inflight < @limit do
+    if Process.get(@decoding), do: credited, else: Process.get(@encoded) || 0
+  end
 
   defp released(%{kind: :body}, _inflight, credited), do: credited
   defp released(state, _inflight, _credited), do: state.discarded
@@ -1285,18 +1316,12 @@ defmodule Web.Dispatcher.HTTP.Exchange do
       end
 
     kind = response_kind(state, location)
-    emit({:head, kind, state.status, headers, location, state.protocol})
 
-    case kind do
-      :body ->
-        put_times(%{codings: ResourceTiming.values(headers, "content-encoding")})
-        %{state | kind: :body, decoder: ContentDecoder.new(headers)}
-
-      :redirect_error ->
-        stop(state)
-
-      kind ->
-        %{state | kind: kind}
+    # A response with more content codings than the setting
+    # `:max_content_codings` is a network error: the request gets no head.
+    case if(kind == :body, do: ContentDecoder.new(headers)) do
+      {:error, reason} -> state |> stop() |> failed(reason)
+      decoder -> head(kind, decoder, headers, location, state)
     end
   end
 
@@ -1354,6 +1379,24 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # Trailers, data of a response with no body, and each event after a stop.
   defp response_event(_event, state), do: state
 
+  # The head of a response goes to the request. The decoder of a body
+  # starts with it.
+  defp head(kind, decoder, headers, location, state) do
+    emit({:head, kind, state.status, headers, location, state.protocol})
+
+    case kind do
+      :body ->
+        put_times(%{codings: ResourceTiming.values(headers, "content-encoding")})
+        %{state | kind: :body, decoder: decoder}
+
+      :redirect_error ->
+        stop(state)
+
+      kind ->
+        %{state | kind: kind}
+    end
+  end
+
   defp finished(%{multiplex: pid} = state) when is_pid(pid) do
     emit(:done)
     Process.demonitor(state.monitor, [:flush])
@@ -1397,7 +1440,8 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   # The decoder gives its pieces while the process has less than the limit
   # of bytes that no reader took. Thus a small compressed chunk that expands
-  # much does not fill the memory.
+  # much does not fill the memory. A pull that did its work with no output
+  # gives the next pull to a message: see `yield/1`.
   defp drain(%{kind: :body, decoder: decoder} = state) when decoder != nil do
     if Process.get(@inflight) >= @limit do
       state
@@ -1412,6 +1456,9 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
         {:done, decoder} ->
           finished(%{state | decoder: decoder})
+
+        {:yield, decoder} ->
+          yield(%{state | decoder: decoder})
       end
     end
   rescue
@@ -1419,6 +1466,18 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   end
 
   defp drain(state), do: state
+
+  # The decoder has more work. The message `@decode` goes to the end of the
+  # mailbox: the process handles the messages before it first. The mailbox
+  # has one such message at most. The flag is set before the send.
+  defp yield(state) do
+    unless Process.get(@decoding) do
+      Process.put(@decoding, true)
+      send(self(), @decode)
+    end
+
+    state
+  end
 
   defp emit(event), do: Process.put(@events, :queue.in(event, Process.get(@events)))
 

@@ -2695,6 +2695,47 @@ All notable changes to this project are documented in this file.
   a part, could make the parse fail when the body ended in the same
   chunk, also when the body was valid. Now the parser scans the rest of
   the chunk after the false delimiter, before it reads more.
+- A response with more than 5 content codings is a network error: `fetch`
+  rejects with `Web.TypeError`, and the cause is
+  `:too_many_content_codings`. The count includes the codings of all the
+  `Content-Encoding` fields, also codings that the library does not know.
+  The setting `config :web, max_content_codings: count` changes the
+  limit. Before, a server could send a head with thousands of codings: the
+  client made a decoder for each coding, for example 199 MB for 2,000
+  `zstd` decoders, and the work of each pull grew with the square of the
+  number of codings. The parse of the header now stops at the first coding
+  after the limit, thus its time is linear in the size of the header. This
+  is the limit of curl (CVE-2023-23916).
+- The decoder of `zstd` refuses a frame with a window larger than 8 MiB,
+  as RFC 9659 (section 3) specifies for HTTP: a read of the body rejects
+  with `Web.TypeError`. Before, the decoder accepted the window of 128 MiB
+  of the module `:zstd`. A server could send a frame of a few bytes that
+  made the client keep 135 MB, and 1 GB with 8 `zstd` codings.
+- Each stage of the content decoder makes output only when the next stage
+  or the reader takes it, and one pull of the decoder does a limited
+  quantity of work, whatever the number of codings. A pull that did its
+  work and has no output gives the next pull to a message of the process
+  of the request. Thus the process answers an abort, a cancel, and the
+  time limits between two pulls, and it does not read its socket, or give
+  credit on a shared HTTP/2 connection, while the decoder has work. Before,
+  a body of a few hundred bytes with the codings `gzip, br` could make the
+  client decode 64 MiB that the coding `gzip` dropped in one pull, with no
+  answer to an abort. `Web.DecompressionStream` has the same rules. The
+  specification `tla/DecoderWork.tla` has the design.
+- The brotli decoder in Elixir gives the error of data that is not valid
+  for a meta-block with more commands than the block count of a category
+  with one block type. Before, it raised `KeyError`: `fetch` gave the
+  error to the reader with no clear cause, and a `Web.DecompressionStream`
+  errored with `KeyError`. Now each exception of the decoder is data that
+  is not valid: `fetch` and `Web.DecompressionStream` give `Web.TypeError`.
+- The setting `config :web, max_body_size: bytes` limits the decoded body
+  of a read of all the bytes: `array_buffer/1`, `blob/1`, `bytes/1`,
+  `form_data/1`, `json/1`, and `text/1` of `Web.Request` and
+  `Web.Response`. A larger body rejects the read with `Web.TypeError`, and
+  the read cancels the body: the connection closes, and the decoder stops.
+  The default is `:infinity` (no limit). A read of the body stream has no
+  limit, because it has backpressure. A small compressed body can expand
+  much: 75 bytes of brotli give 80 MiB. Before, the reads had no limit.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

@@ -267,10 +267,17 @@ defmodule Web.Internal.Brotli.Decoder do
   after the end of the stream, or `{:error, :invalid}` for data that is not
   valid.
   """
+  #
+  # An exception of the decoder is also `{:error, :invalid}`: the input
+  # controls the state, thus a decoder that cannot continue has data that
+  # it cannot decode. The caller then gives the error of data that is not
+  # valid, and its process does not stop.
   @spec run(t(), pos_integer()) ::
           {:output, binary(), t()} | {:more, t()} | {:end, t()} | {:error, :invalid}
   def run(state, limit) do
     loop(state, limit)
+  rescue
+    _exception -> {:error, :invalid}
   catch
     :throw, {:invalid, _reason} -> {:error, :invalid}
   end
@@ -1454,10 +1461,17 @@ defmodule Web.Internal.Brotli.Decoder do
   # ---------------------------------------------------------------------------
 
   # A block count of zero needs a block switch command: a block type and a
-  # block count. The count of a category with one block type does not end
-  # in a meta-block.
+  # block count. A category with one block type has no block switch
+  # command (RFC 7932, section 6), and its count is 2^24. Commands that give
+  # no byte, such as a word of the dictionary that a transform makes empty,
+  # can use all of that count in one meta-block: such data is not valid.
   defp switch(category, bits, nbits, bin, 0, state) do
-    {count, type_tree, count_tree} = Map.fetch!(state.mb.switch, category)
+    {count, type_tree, count_tree} =
+      case state.mb.switch do
+        %{^category => switch} -> switch
+        _one_type -> invalid("the block count of a category with one block type ends")
+      end
+
     {current, previous} = types(state, category)
     {code, bits, nbits, bin} = decode(type_tree, bits, nbits, bin)
     {blen, bits, nbits, bin} = block_count(count_tree, bits, nbits, bin)

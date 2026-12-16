@@ -348,6 +348,36 @@ defmodule Web.CompressionPBTTest do
       assert :ok = await(close)
     end
 
+    # A metadata block of 4 MiB gives no output: the decoder skips it in
+    # parts, and each part is a pull of limited work.
+    test "decodes a chunk whose decode gives no output for long" do
+      stream =
+        IO.iodata_to_binary([
+          Web.TestBrotliWriter.bytes([
+            Web.TestBrotliWriter.window(16),
+            [{0, 1}, {3, 2}, {0, 1}, {3, 2}, {4 * 1_048_576 - 1, 24}, :align]
+          ]),
+          :binary.copy(<<0>>, 4 * 1_048_576),
+          Web.TestBrotliWriter.bytes([
+            Web.TestBrotliWriter.header(false, 5, true),
+            :align,
+            {:bytes, "hello"},
+            Web.TestBrotliWriter.last_empty()
+          ])
+        ])
+
+      ds = DecompressionStream.new("brotli")
+      writer = WritableStream.get_writer(ds.writable)
+      reader = ReadableStream.get_reader(ds.readable)
+      write = WritableStreamDefaultWriter.write(writer, stream)
+      close = WritableStreamDefaultWriter.close(writer)
+
+      assert %{done: false, value: hello} = await(ReadableStreamDefaultReader.read(reader))
+      assert Uint8Array.to_binary(hello) == "hello"
+      assert %{done: true} = await(ReadableStreamDefaultReader.read(reader))
+      assert {await(write), await(close)} == {:ok, :ok}
+    end
+
     defp read_sizes(reader, sizes) do
       case await(ReadableStreamDefaultReader.read(reader)) do
         %{done: true} -> sizes

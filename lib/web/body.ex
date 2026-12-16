@@ -19,6 +19,14 @@ defmodule Web.Body do
   # is the usual form of bytes in Elixir. Each other chunk rejects with
   # `Web.TypeError`.
   #
+  # The setting `config :web, max_body_size: bytes` limits the bytes of a
+  # read of all the bytes: `array_buffer/1`, `blob/1`, `bytes/1`,
+  # `form_data/1`, `json/1`, and `text/1`. For `multipart/form-data`, the
+  # limit applies to all the bytes that the parser of the form takes. A
+  # larger body rejects with `Web.TypeError`, and the read cancels the body.
+  # The default `:infinity` gives no limit. `text_stream/1` and a read of
+  # the body stream have no limit, because they have backpressure.
+  #
   # The module also infers the header `Content-Type` for the constructors,
   # when the caller does not give that header: the step "extract a body".
   #
@@ -280,6 +288,8 @@ defmodule Web.Body do
             ensure_usable!(body)
             Web.AbortSignal.check!(signal)
 
+            body = limit_form(body, Web.Application.max_body_size())
+
             case parse_multipart(body, content_type, signal, struct_snapshot, owner) do
               {:ok, form_data} -> resolve.(form_data)
               {:error, reason} -> reject.(reason)
@@ -392,8 +402,19 @@ defmodule Web.Body do
 
   # `check` runs in the process of the promise before the read, and can
   # throw `{:abort, reason}`.
+  #
+  # The setting `:max_body_size` limits the bytes of the read. A larger body
+  # rejects with `Web.TypeError`, and the read cancels its stream: the
+  # process of a `fetch` response closes its connection and stops its
+  # decoder. The default `:infinity` is larger than each integer in the
+  # term order: it gives no limit.
   defp consume(body, convert, check) do
+    limit = Web.Application.max_body_size()
+
     case acquire(body) do
+      {:bytes, binary} when byte_size(binary) > limit ->
+        Web.Promise.reject(__size_error__(limit))
+
       {:bytes, binary} when byte_size(binary) <= @now_limit ->
         settle_now(binary, convert, check)
 
@@ -405,7 +426,7 @@ defmodule Web.Body do
           try do
             check.()
 
-            case read_acquired(acquired) do
+            case read_acquired(acquired, limit) do
               {:ok, binary} -> settle_with(convert.(binary), resolve, reject)
               {:error, reason} -> reject.(reason)
             end
@@ -491,11 +512,24 @@ defmodule Web.Body do
   defp used_if_released({:error, :released}), do: {:error, Web.TypeError.exception(@used_message)}
   defp used_if_released(acquired), do: acquired
 
+  @doc false
+  # The error of a read of all the bytes of a body that is larger than the
+  # setting `:max_body_size`.
+  @spec __size_error__(pos_integer()) :: Web.TypeError.t()
+  def __size_error__(limit) do
+    Web.TypeError.exception(
+      message: "The body is larger than the setting max_body_size (#{limit} bytes).",
+      cause: {:max_body_size, limit}
+    )
+  end
+
   # The steps of "consume body" in the process of the promise: "read all
-  # bytes".
-  defp read_acquired({:bytes, binary}), do: {:ok, binary}
-  defp read_acquired({:held, lazy}), do: LazyStream.take_held(lazy)
-  defp read_acquired({:reader, pid, owner}), do: read_stream_chunks(pid, owner, [])
+  # bytes". The process of a `fetch` response applies the limit itself.
+  defp read_acquired({:bytes, binary}, _limit), do: {:ok, binary}
+  defp read_acquired({:held, lazy}, _limit), do: LazyStream.take_held(lazy)
+
+  defp read_acquired({:reader, pid, owner}, limit),
+    do: read_stream_chunks(pid, owner, [], 0, limit)
 
   # A read from an errored stream rejects with the error of the stream, as
   # the Streams Standard specifies. A stream that stopped in the middle of a
@@ -509,26 +543,41 @@ defmodule Web.Body do
 
   # The body reads the chunks in batches of 64 at most: it reads all of
   # them, thus the source can work ahead. The reader keeps its lock at the
-  # end, as in the Fetch Standard.
-  defp read_stream_chunks(pid, owner, acc) do
+  # end, as in the Fetch Standard. `size` is the number of bytes that the
+  # read has. More bytes than the setting `:max_body_size` stop the read.
+  defp read_stream_chunks(pid, owner, acc, size, limit) do
     case Web.ReadableStream.read_batch(pid, owner, 64) do
-      {:chunks, chunks} -> add_chunks(pid, owner, chunks, acc)
-      {:ok, chunk} -> add_chunks(pid, owner, [chunk], acc)
+      {:chunks, chunks} -> add_chunks(pid, owner, chunks, acc, size, limit)
+      {:ok, chunk} -> add_chunks(pid, owner, [chunk], acc, size, limit)
       :done -> {:ok, join_chunks(acc)}
       {:error, reason} -> {:error, stream_error(reason)}
     end
   end
 
-  defp add_chunks(pid, owner, [], acc), do: read_stream_chunks(pid, owner, acc)
+  defp add_chunks(pid, owner, [], acc, size, limit),
+    do: read_stream_chunks(pid, owner, acc, size, limit)
 
   # The Fetch Standard requires a `Uint8Array` chunk. A binary and iodata
   # are the forms of bytes of Elixir, and a `Web.ArrayBuffer` is accepted
   # also: see `Web.Internal.Bytes`. Each other chunk gives a `TypeError`.
-  defp add_chunks(pid, owner, [chunk | chunks], acc) do
+  defp add_chunks(pid, owner, [chunk | chunks], acc, size, limit) do
     case Bytes.to_binary(chunk) do
-      {:ok, binary} -> add_chunks(pid, owner, chunks, [binary | acc])
-      :error -> {:error, chunk_error()}
+      {:ok, binary} when size + byte_size(binary) > limit ->
+        stop_read(pid, limit)
+
+      {:ok, binary} ->
+        add_chunks(pid, owner, chunks, [binary | acc], size + byte_size(binary), limit)
+
+      :error ->
+        {:error, chunk_error()}
     end
+  end
+
+  # The read drops its chunks, and the stream gets a cancel with the error.
+  defp stop_read(pid, limit) do
+    error = __size_error__(limit)
+    _result = Web.Stream.terminate_and_wait(pid, :cancel, error)
+    {:error, error}
   end
 
   # The chunks are in the sequence from the last to the first. A body with
@@ -574,6 +623,40 @@ defmodule Web.Body do
   defp infer_content_type(%Web.File{type: type}) when type != "", do: type
   defp infer_content_type(body) when is_binary(body), do: "text/plain;charset=UTF-8"
   defp infer_content_type(_body), do: nil
+
+  # The setting `:max_body_size` limits the bytes that the parser of a
+  # `multipart/form-data` body takes. A stream goes through a transform
+  # that counts its bytes: a larger body errors the transform, the parse
+  # rejects with `Web.TypeError`, and the pipe cancels the body.
+  defp limit_form(body, limit) when body == nil or limit == :infinity, do: body
+
+  defp limit_form(%Web.ReadableStream{} = stream, limit) do
+    count = :counters.new(1, [])
+
+    Web.ReadableStream.pipe_through(
+      stream,
+      Web.TransformStream.new(%{transform: &count_chunk(&1, &2, count, limit)})
+    )
+  end
+
+  defp limit_form(body, limit) do
+    binary = IO.iodata_to_binary(body)
+    if byte_size(binary) > limit, do: throw({:abort, __size_error__(limit)}), else: binary
+  end
+
+  defp count_chunk(chunk, controller, count, limit) do
+    size =
+      case Bytes.to_binary(chunk) do
+        {:ok, binary} -> byte_size(binary)
+        :error -> 0
+      end
+
+    :ok = :counters.add(count, 1, size)
+
+    if :counters.get(count, 1) > limit,
+      do: Web.TransformStreamDefaultController.error(controller, __size_error__(limit)),
+      else: Web.TransformStreamDefaultController.enqueue(controller, chunk)
+  end
 
   defp parse_multipart(body, content_type, signal, struct_snapshot, owner) do
     with {:ok, boundary} <- multipart_boundary(content_type) do

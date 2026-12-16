@@ -2,9 +2,12 @@ defmodule Web.Internal.ContentDecoderTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  import Bitwise
+
   alias Web.Internal.Brotli.Encoder, as: Brotli
   alias Web.Internal.ContentDecoder, as: Decoder
   alias Web.Internal.ContentDecoder.Error
+  alias Web.TestBrotliWriter, as: B
 
   @codings ["gzip", "x-gzip", "deflate", "raw deflate", "br", "zstd", "deflate, gzip", "gzip, br"]
 
@@ -51,6 +54,7 @@ defmodule Web.Internal.ContentDecoderTest do
   defp drain(stages, pieces) do
     case Decoder.pull(stages) do
       {:piece, piece, stages} -> drain(stages, [piece | pieces])
+      {:yield, stages} -> drain(stages, pieces)
       {status, stages} -> {status, pieces, stages}
     end
   end
@@ -100,6 +104,168 @@ defmodule Web.Internal.ContentDecoderTest do
     test "the request header has the codings that the decoder knows" do
       assert Decoder.accept_encoding() == "gzip, deflate, br, zstd"
     end
+  end
+
+  # The setting `max_content_codings` is 5 by default, as in curl. See
+  # `Web.FetchContentEncodingTest` for a change of the setting.
+  describe "new/1 and the limit of the codings" do
+    test "accepts 5 codings, and refuses 6 codings" do
+      assert [_, _, _, _, _] = Decoder.new([{"content-encoding", codings(5)}])
+
+      assert Decoder.new([{"content-encoding", codings(6)}]) ==
+               {:error, :too_many_content_codings}
+    end
+
+    test "counts the codings of all the fields together" do
+      assert [_, _, _, _, _] =
+               Decoder.new([
+                 {"content-encoding", "gzip, br"},
+                 {"Content-Encoding", "zstd, br, gzip"}
+               ])
+
+      assert Decoder.new([
+               {"content-encoding", "gzip, br, zstd"},
+               {"content-encoding", "br, gzip, br"}
+             ]) ==
+               {:error, :too_many_content_codings}
+    end
+
+    test "does not count identity and empty items, and counts the codings that it does not know" do
+      header = "identity, , gzip,identity,gzip , , gzip, gzip, gzip, identity"
+      assert [_, _, _, _, _] = Decoder.new([{"content-encoding", header}])
+
+      assert Decoder.new([{"content-encoding", Enum.join(List.duplicate("compress", 5), ",")}]) ==
+               nil
+
+      assert Decoder.new([{"content-encoding", Enum.join(List.duplicate("compress", 6), ",")}]) ==
+               {:error, :too_many_content_codings}
+    end
+
+    test "the parse of a long header costs time linear in its size" do
+      cost = fn count ->
+        header = [{"content-encoding", String.duplicate("identity, ", count)}]
+        {:reductions, before} = Process.info(self(), :reductions)
+        nil = Decoder.new(header)
+        {:reductions, later} = Process.info(self(), :reductions)
+        later - before
+      end
+
+      small = cost.(20_000)
+      large = cost.(40_000)
+      assert large < 2.5 * small, "20,000 items cost #{small}, and 40,000 items cost #{large}"
+    end
+  end
+
+  # RFC 9659, section 3: a decoder of zstd in HTTP needs a window of 8 MB
+  # at most, and can refuse a larger window.
+  describe "the window of zstd" do
+    test "a frame with a window of 8 MiB is valid" do
+      for {exponent, mantissa} <- [{12, 7}, {13, 0}] do
+        assert decode(decoder("zstd"), [zstd_window(exponent, mantissa, "hello")]) == "hello"
+      end
+    end
+
+    test "a frame with a window larger than 8 MiB is not valid" do
+      for {exponent, mantissa} <- [{13, 1}, {14, 0}, {17, 0}] do
+        error = decode_error("zstd", zstd_window(exponent, mantissa, "hello"))
+        assert error.message == "The zstd data is not valid."
+      end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # The work of a pull
+  # ---------------------------------------------------------------------------
+
+  # One pull does `@budget` units of work at most: a step of a stage takes
+  # 16 KiB of input at most, and costs 16 KiB and the bytes of its output.
+  @budget 262_144
+
+  describe "the work of a pull" do
+    test "a pull with no output gives :yield after its quantity of work" do
+      # zlib drops the data after the end of a gzip member.
+      dropped = 4 * 1_048_576
+      stages = Decoder.push(decoder("gzip"), :zlib.gzip("hello") <> :binary.copy(<<0>>, dropped))
+
+      assert {:piece, "hello", stages} = Decoder.pull(stages)
+      {yields, {:more, stages}} = count_yields(stages)
+      assert yields >= div(dropped, @budget) - 1
+
+      assert {:done, _stages} = Decoder.pull(Decoder.finish(stages))
+    end
+
+    test "a stage makes output only as the next stage takes it" do
+      # The coding br gives 64 MiB of zeros after the gzip member, and the
+      # coding gzip drops them.
+      stages = Decoder.push(decoder("gzip, br"), brotli_after(:zlib.gzip("hello"), 4))
+
+      assert {:piece, "hello", stages} = Decoder.pull(stages)
+      {yields, {:more, _stages}} = count_yields(stages)
+      assert yields >= div(64 * 1_048_576, 2 * @budget)
+    end
+
+    test "zstd skips a skippable frame, and brotli skips a metadata block, in steps" do
+      skippable =
+        <<0x184D2A50::32-little, 1_048_576::32-little>> <> :binary.copy(<<0>>, 1_048_576)
+
+      zstd = IO.iodata_to_binary([skippable, skippable, :zstd.compress("hello")])
+
+      # A metadata block of 1 MiB: its header ends at a byte boundary.
+      brotli =
+        IO.iodata_to_binary([
+          B.bytes([B.window(16), {0, 1}, {3, 2}, {0, 1}, {3, 2}, {1_048_575, 24}, :align]),
+          :binary.copy(<<0>>, 1_048_576),
+          B.bytes([B.header(false, 5, true), :align, {:bytes, "hello"}, B.last_empty()])
+        ])
+
+      for {coding, data} <- [{"zstd", zstd}, {"br", brotli}] do
+        {yields, {:piece, "hello", _stages}} = count_yields(Decoder.push(decoder(coding), data))
+        assert yields >= 3, coding
+      end
+    end
+  end
+
+  defp codings(count), do: Enum.join(List.duplicate("gzip", count), ", ")
+
+  # A zstd frame with the window of the descriptor, and one raw block.
+  defp zstd_window(exponent, mantissa, data) do
+    block = byte_size(data) <<< 3 ||| 1
+    <<0xFD2FB528::32-little, 0x00, exponent <<< 3 ||| mantissa, block::24-little, data::binary>>
+  end
+
+  # The number of pulls with the result `:yield`, and the next result.
+  defp count_yields(stages, count \\ 0) do
+    case Decoder.pull(stages) do
+      {:yield, stages} -> count_yields(stages, count + 1)
+      other -> {count, other}
+    end
+  end
+
+  # A brotli stream: a meta-block with `prefix` and no compression, then
+  # `count` meta-blocks of 16 MiB of zeros, the last one with ISLAST.
+  defp brotli_after(prefix, count) do
+    size = 1 <<< 24
+    {literal, _literals} = B.simple([0], 256)
+    {command, commands} = B.simple([399, 391], 704)
+    {distance, distances} = B.simple([16, 0], 64)
+
+    zeros =
+      for block <- 1..count do
+        [
+          B.header(block == count, size),
+          B.one_of_each(literal, command, distance),
+          if(block == 1,
+            do: [B.symbol(commands, 399), {size - 1 - 2118, 24}, B.symbol(distances, 16), {0, 1}],
+            else: [B.symbol(commands, 391), {size - 2118, 24}, B.symbol(distances, 0)]
+          )
+        ]
+      end
+
+    B.bytes([
+      B.window(16),
+      [B.header(false, byte_size(prefix), true), :align, {:bytes, prefix}],
+      zeros
+    ])
   end
 
   describe "push/2 and pull/1" do
@@ -367,12 +533,94 @@ defmodule Web.Internal.ContentDecoderTest do
     end
   end
 
+  # Data after the end of a gzip member, and a body with no change: the
+  # decoder drops the data, and each pull takes `@budget` bytes of the
+  # input at most. Thus the work of a pull has a limit, whatever the size
+  # of the chunk.
+  property "a pull takes a limited quantity of input, and the output stays the same" do
+    check all(
+            data <- binary(max_length: 5_000),
+            dropped <- integer(0..2_000_000),
+            sizes <- list_of(integer(1..1_000_000), max_length: 4),
+            max_runs: 30
+          ) do
+      body = :zlib.gzip(data) <> :binary.copy(<<7>>, dropped)
+
+      {pieces, stages} =
+        Enum.reduce(split(body, sizes), {[], decoder("gzip")}, fn chunk, {pieces, stages} ->
+          limited_drain(Decoder.push(stages, chunk), pieces)
+        end)
+
+      {pieces, _stages} = limited_drain(Decoder.finish(stages), pieces)
+      assert pieces |> Enum.reverse() |> IO.iodata_to_binary() == data
+    end
+  end
+
+  defp limited_drain(stages, pieces) do
+    before = input_size(stages)
+
+    case Decoder.pull(stages) do
+      {:piece, piece, stages} ->
+        assert before - input_size(stages) <= @budget
+        limited_drain(stages, [piece | pieces])
+
+      {:yield, stages} ->
+        assert before - input_size(stages) <= @budget
+        limited_drain(stages, pieces)
+
+      {status, stages} when status in [:more, :done] ->
+        {pieces, stages}
+    end
+  end
+
+  # The bytes in the input of the first stage.
+  defp input_size([%{input: input} | _rest]),
+    do: input |> :queue.to_list() |> IO.iodata_length()
+
+  # A valid brotli body with bytes that the test changed: the decoder of
+  # an HTTP body gives its output, or raises `Error`. It does not raise
+  # another exception.
+  property "a brotli body with changed bytes gives its output or raises Error" do
+    check all(
+            data <- binary(max_length: 2_000),
+            changes <- list_of(tuple({integer(0..10_000), byte()}), min_length: 1, max_length: 4),
+            max_runs: 200
+          ) do
+      encoded = brotli(data)
+
+      changed =
+        Enum.reduce(changes, encoded, fn {position, byte}, binary ->
+          position = rem(position, byte_size(binary))
+          <<before::binary-size(^position), _old, rest::binary>> = binary
+          <<before::binary, byte, rest::binary>>
+        end)
+
+      try do
+        bounded_pulls(Decoder.finish(Decoder.push(decoder("br"), changed)), 256)
+      rescue
+        error in Error ->
+          assert error.message in ["The br data is not valid.", "The br data is not complete."]
+      end
+    end
+  end
+
+  defp bounded_pulls(_stages, 0), do: :limit
+
+  defp bounded_pulls(stages, count) do
+    case Decoder.pull(stages) do
+      {:done, _stages} -> :done
+      {_piece_or_yield, stages} when is_list(stages) -> bounded_pulls(stages, count - 1)
+      {:piece, _piece, stages} -> bounded_pulls(stages, count - 1)
+    end
+  end
+
   # Pulls at most `count` pieces. The decoder keeps the rest.
   defp pull_times(stages, pieces, 0), do: {pieces, stages}
 
   defp pull_times(stages, pieces, count) do
     case Decoder.pull(stages) do
       {:piece, piece, stages} -> pull_times(stages, [piece | pieces], count - 1)
+      {:yield, stages} -> pull_times(stages, pieces, count - 1)
       {:more, stages} -> {pieces, stages}
     end
   end

@@ -1114,6 +1114,36 @@ defmodule Web.TLA.ModelCheckTest do
     end
   end
 
+  describe "DecoderWork" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("DecoderWork"))
+    end
+
+    test "the design has all its properties with more chunks" do
+      assert_holds(SpecModel.check("DecoderWork", [{"Chunks = 2", "Chunks = 3"}]))
+    end
+
+    test "a pull that does all the work of a chunk is found" do
+      assert_violates(SpecModel.check("DecoderWork", bug("no_yield")), "AbortPrompt")
+    end
+
+    test "a message decode that does not pull again is found" do
+      assert_violates(SpecModel.check("DecoderWork", bug("no_resume")), "DecodeEnds")
+    end
+
+    test "a yield that does not look at the flag is found" do
+      assert_violates(SpecModel.check("DecoderWork", bug("double_yield")), "MailboxBounded")
+    end
+
+    test "a yield that sets the flag and sends no message is found" do
+      assert_violates(SpecModel.check("DecoderWork", bug("lost_yield")), "FlagMatchesMailbox")
+    end
+
+    test "a process that reads its socket while the decoder has work is found" do
+      assert_violates(SpecModel.check("DecoderWork", bug("ask_while_busy")), "InputBounded")
+    end
+  end
+
   describe "SocketClose" do
     @half_open {"HalfOpen = FALSE", "HalfOpen = TRUE"}
 

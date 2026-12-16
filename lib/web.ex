@@ -630,6 +630,25 @@ defmodule Web do
       response headers, or for the next part of a body. The default is
       300000 ms.
 
+  These settings limit the memory of a response body:
+
+    - `config :web, max_content_codings: count` - the largest number of
+      content codings in the headers `Content-Encoding` of a response,
+      also codings that the library does not know. The default is 5, as
+      in curl. A response with more codings rejects with the cause
+      `:too_many_content_codings`: each coding has a decoder, and each
+      decoder takes memory.
+    - `config :web, max_body_size: bytes` - the largest body, after the
+      content decoding, that a read of all the bytes takes: for example
+      `Web.Response.text/1`. The default is `:infinity` (no limit). A
+      larger body rejects the read with `Web.TypeError`, and the read
+      cancels the body: the connection closes, and the decoder stops. A
+      read of the stream of the body has no limit, because it has
+      backpressure.
+
+  A `zstd` body with a window larger than 8 MiB is not valid, as RFC 9659
+  specifies for HTTP: a read of the body rejects with `Web.TypeError`.
+
   The setting `config :web, proxy: proxy` selects an HTTP proxy. The
   default `:system` reads the environment variables of the proxy. See the
   README for the other settings of the HTTP client.
@@ -771,6 +790,9 @@ defmodule Web do
   defp fetch_error_detail(:data_url_not_valid), do: ": the data: URL is not valid"
 
   defp fetch_error_detail(:timeout), do: ": the server did not answer in time"
+
+  defp fetch_error_detail(:too_many_content_codings),
+    do: ": the response has more content codings than the setting max_content_codings"
 
   defp fetch_error_detail(_reason), do: ""
 

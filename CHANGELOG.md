@@ -2386,6 +2386,40 @@ All notable changes to this project are documented in this file.
   on the network. The limit applies to `fetch`, `Web.EventSource`,
   `Web.WebSocket`, and `Web.WebSocketStream`. A socket of `Web.connect/2`
   has no limit. This is the class of defect of CVE-2026-143856 in Mint.
+- `Web.fetch/2` applies the rules of undici, the `fetch` of Node.js, to
+  the header fields of the caller that change the framing or the
+  connection of a request. Before, an application that copied a header
+  of its user to a request let the user change the framing of the
+  request on a connection of the pool (request smuggling, RFC 9112,
+  section 11.2): a `Content-Length` that was not the length of the body,
+  or `Transfer-Encoding: chunked` with a body in memory, made the server
+  read a part of the body as a second request, and the answer to that
+  request went to the next request of the application. On HTTP/2, a
+  `Content-Length` of the caller went with a body of a different length.
+  Now:
+  - A `Content-Length` must be a decimal number, with each value the
+    same. A body of a known length must have that length, and the request
+    has one field. A request with no body can have only `0`. Else the
+    fetch rejects with `Web.TypeError` (cause `:content_length_mismatch`
+    or `{:invalid_request_header, "content-length"}`), and makes no
+    connection.
+  - A body from a stream with a `Content-Length` goes with no chunked
+    coding, and the request counts its bytes. When the stream gives more
+    or fewer bytes, the request rejects with the cause
+    `:content_length_mismatch`, and its connection closes: on HTTP/1.1,
+    it does not go back to the pool, and on HTTP/2, the stream gets
+    RST_STREAM (RFC 9113, section 8.1.1). See `tla/RequestFraming.tla`.
+  - `Transfer-Encoding`, `Keep-Alive`, `Upgrade`, and `Expect` give a
+    `Web.TypeError` with the cause `{:invalid_request_header, name}`.
+    Before, these fields went to the server: `Connection: content-length`
+    told an intermediary to remove the `Content-Length` of the request,
+    `Upgrade` could change the protocol of the connection, and
+    `Expect: 100-continue` went with the body at once.
+  - `Connection` can be only `close` or `keep-alive`. With `close`, the
+    connection closes at the end of the response, and does not go back
+    to the pool.
+  The opening handshake of a WebSocket and the `CONNECT` of a proxy keep
+  their fields: the rules are in `fetch`, not in the encoders.
 - `Web.fetch/2` does not accept a `tcp:` URL or a remote of rclone now.
   Before, an application that gave a URL of its user to `fetch`, as for a
   webhook, let the user open a TCP connection to each host and port, also

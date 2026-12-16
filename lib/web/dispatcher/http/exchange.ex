@@ -58,6 +58,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   alias Web.Dispatcher.HTTP
   alias Web.Dispatcher.HTTP.Conn
+  alias Web.Dispatcher.HTTP.Fields
   alias Web.Dispatcher.HTTP.HTTP2
   alias Web.Dispatcher.HTTP.Multiplex
   alias Web.Dispatcher.HTTP.Pool
@@ -91,6 +92,13 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # The bytes of DATA of the response whose window went back to the server,
   # on a shared connection: see `flow/1`.
   @credited {__MODULE__, :credited}
+  # The bytes that a body from a stream must still give for the
+  # `Content-Length` of the caller, or `nil` for a body with no such field:
+  # see `counted?/1`. The count is not in the state, which has 32 keys.
+  @unsent {__MODULE__, :unsent}
+  # The caller gave `Connection: close`: the connection does not go back to
+  # the pool. See `Web.Dispatcher.HTTP.Fields`.
+  @close {__MODULE__, :close}
 
   # The bytes of the body that the process keeps while no reader takes
   # them, and the largest body of a redirect that the process reads to its
@@ -119,18 +127,30 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   @doc """
   Starts the request on the network. The response comes as events: see
   `next/0`. Returns an error when the request cannot be sent, for example
-  for a body that is not valid.
+  for a body that is not valid, or for a header field of the caller that
+  `Web.Dispatcher.HTTP.Fields` refuses. Then the request makes no
+  connection.
   """
   @spec start(Web.Request.t()) :: :ok | {:error, term()}
   def start(%Web.Request{} = request) do
+    headers = request_headers(request.headers, request.cache, request.options[:priority])
+    body = request_body(request)
+
+    with {:ok, headers, framing} <- Fields.check(headers, body),
+         do: start(request, headers, body, framing)
+  rescue
+    error -> {:error, error}
+  end
+
+  defp start(request, headers, body, framing) do
     url = request.url
 
     state = %{
       origin: {scheme(url), url.hostname, port(url)},
       method: request.method,
       path: url.pathname <> query(url),
-      headers: request_headers(request.headers, request.cache, request.options[:priority]),
-      body: request_body(request),
+      headers: headers,
+      body: body,
       redirect: redirect_mode(request),
       protocols: Web.Application.http_protocols(),
       protocol: :http1,
@@ -170,6 +190,8 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     Process.put(@inflight, 0)
     Process.put(@decoded, 0)
     Process.put(@refusals, 0)
+    Process.put(@unsent, framing.length)
+    Process.put(@close, framing.close?)
 
     # The times and the sizes of Resource Timing: see `timing/0`. The time
     # of the current message of the network, and of the first message of
@@ -186,8 +208,6 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     Process.put(@encoded, nil)
 
     attempt(state)
-  rescue
-    error -> {:error, error}
   end
 
   @doc """
@@ -520,30 +540,18 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     :handled
   end
 
-  # The pieces of a request body from a stream. On a shared connection,
-  # its process sends them, and answers `:sent`.
-  defp handle({ref, :chunk, chunk}, %{pump: {_pid, ref}, multiplex: pid} = state)
-       when is_pid(pid) do
-    send(pid, {:body, state.request_ref, chunk})
-    :handled
-  end
-
+  # The pieces of a request body from a stream, and its end. A stream that
+  # gives more or fewer bytes than its `Content-Length` makes the request
+  # fail: see `length_failure/1`.
   defp handle({ref, :chunk, chunk}, %{pump: {_pid, ref}} = state) do
-    %{state | pending: chunk, ack?: true} |> write_pending() |> put()
-    :handled
-  end
-
-  defp handle({ref, :eof}, %{pump: {pid, ref}, multiplex: multiplex} = state)
-       when is_pid(multiplex) do
-    Process.unlink(pid)
-    send(multiplex, {:body, state.request_ref, :eof})
-    %{state | pump: nil, body_end: :sent} |> watch_time() |> put()
+    if counted?(byte_size(chunk)), do: write_chunk(state, chunk), else: length_failure(state)
     :handled
   end
 
   defp handle({ref, :eof}, %{pump: {pid, ref}} = state) do
     Process.unlink(pid)
-    %{state | pump: nil, body_end: :ready} |> write_pending() |> watch_time() |> put()
+    state = %{state | pump: nil}
+    if Process.get(@unsent) in [nil, 0], do: write_end(state), else: length_failure(state)
     :handled
   end
 
@@ -822,10 +830,13 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   # After the responses of a message: at the end of the response, the
   # connection waits for `finish/0`, or closes at a failure.
+  # A connection goes back to the pool only when the request body is
+  # complete, and when the caller did not give `Connection: close`.
   defp after_batch(%{phase: :finished} = state, reason) do
-    if reason == nil and Conn.open?(state.conn) and state.body_end == :sent,
-      do: put(%{state | deadline: :infinity}),
-      else: state |> close_conn() |> release(:closed) |> kill_pump() |> done()
+    if reason == nil and Conn.open?(state.conn) and state.body_end == :sent and
+         not Process.get(@close),
+       do: put(%{state | deadline: :infinity}),
+       else: state |> close_conn() |> release(:closed) |> kill_pump() |> done()
   end
 
   defp after_batch(%{phase: :open} = state, nil), do: state |> drain() |> continue()
@@ -1042,6 +1053,49 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     send(pid, {ref, :next})
     state
   end
+
+  # A piece of the body from a stream. On a shared connection, its process
+  # sends it, and answers `:sent`.
+  defp write_chunk(%{multiplex: pid} = state, chunk) when is_pid(pid),
+    do: send(pid, {:body, state.request_ref, chunk})
+
+  defp write_chunk(state, chunk),
+    do: %{state | pending: chunk, ack?: true} |> write_pending() |> put()
+
+  # The end of the body from a stream.
+  defp write_end(%{multiplex: pid} = state) when is_pid(pid) do
+    send(pid, {:body, state.request_ref, :eof})
+    %{state | body_end: :sent} |> watch_time() |> put()
+  end
+
+  defp write_end(state),
+    do: %{state | body_end: :ready} |> write_pending() |> watch_time() |> put()
+
+  # The count of the bytes of a body from a stream with a `Content-Length`
+  # of the caller. Returns `false` for a piece that the length does not
+  # permit: the piece does not go.
+  defp counted?(size) do
+    case Process.get(@unsent) do
+      nil ->
+        true
+
+      unsent when size <= unsent ->
+        Process.put(@unsent, unsent - size)
+        true
+
+      _unsent ->
+        false
+    end
+  end
+
+  # The body from a stream gave more or fewer bytes than its
+  # `Content-Length`. The server would read the bytes of a later request
+  # as the rest of the body, or the rest of the body as a later request.
+  # Thus the request fails, and its connection closes: it does not go back
+  # to the pool. On a shared connection of HTTP/2, the stream of the
+  # request gets a RST_STREAM frame (RFC 9113, section 8.1.1). See
+  # `tla/RequestFraming.tla`.
+  defp length_failure(state), do: state |> stop() |> fail(:content_length_mismatch)
 
   # The request does not read its body to the end: the stream of the body
   # stops. The response can come before the end of the body, thus the

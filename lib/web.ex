@@ -555,6 +555,25 @@ defmodule Web do
       The fetch makes no connection. For a TCP connection with no HTTP, use
       `connect/2`.
 
+  ## The header fields
+
+  A server runtime has no guard for the forbidden request-header names of
+  the Fetch Standard, as Node.js and Deno. But a header field that changes
+  the framing of the request can make the server read a part of the body
+  as a second request (request smuggling). Thus `fetch` of an `http:` or
+  `https:` URL applies the rules of undici, the `fetch` of Node.js, before
+  it makes a connection. A request that does not obey them rejects with
+  `Web.TypeError`:
+
+    - `Content-Length` - a decimal number, and each value the same. A body
+      of a known length must have that length, and the request has one
+      field. A request with no body can have only `0`. A body from a stream
+      goes with no chunked coding: when the stream gives more or fewer
+      bytes, the request fails and its connection closes.
+    - `Transfer-Encoding`, `Keep-Alive`, `Upgrade`, and `Expect` - refused.
+    - `Connection` - only `close` or `keep-alive`. With `close`, the
+      connection closes at the end of the response.
+
   ## Result
 
   A `Web.Promise` that fulfils with a `Web.Response`. The function does
@@ -574,6 +593,9 @@ defmodule Web do
       response with the status 407 is also `{:proxy, {:status, 407}}`:
       the Fetch Standard makes it a network error when no user can
       give the credentials of the proxy.
+    - `Web.TypeError` with the cause `{:invalid_request_header, name}` or
+      `:content_length_mismatch` for a header field that `fetch` refuses
+      (see "The header fields").
 
   ## Settings
 
@@ -682,6 +704,12 @@ defmodule Web do
     do: ": the redirect URL must be HTTP or HTTPS"
 
   defp fetch_error_detail(:redirect_invalid_location), do: ": the redirect URL is not valid"
+
+  defp fetch_error_detail({:invalid_request_header, name}),
+    do: ": fetch does not send the request header #{inspect(name)} with this value"
+
+  defp fetch_error_detail(:content_length_mismatch),
+    do: ": the length of the request body is not its Content-Length"
 
   defp fetch_error_detail({:scheme_not_supported, scheme}),
     do: ": the library cannot fetch a URL with the scheme #{inspect(scheme)}"

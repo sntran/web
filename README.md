@@ -486,6 +486,20 @@ reader took: a request holds one window (4 MiB) of a body at most, and a
 slow reader does not stop the other requests. The receive timeout does not
 apply while the server waits for the reader.
 
+A server runtime has no guard for the forbidden request-header names of
+the Fetch Standard. But a header field that changes the framing of a
+request can make the server read a part of the body as a second request
+(request smuggling). Thus `fetch` applies the rules of undici, the `fetch`
+of Node.js, to these fields of the caller. A request with
+`Transfer-Encoding`, `Keep-Alive`, `Upgrade`, or `Expect`, with a
+`Connection` that is not `close` or `keep-alive`, or with a
+`Content-Length` that is not the length of its body rejects with
+`Web.TypeError`, and makes no connection. A request with no body can have
+only `Content-Length: 0`. A body from a stream with a `Content-Length` goes
+with no chunked coding: when the stream gives more or fewer bytes, the
+request fails, and its connection closes. With `Connection: close`, the
+connection closes at the end of the response.
+
 `fetch` has no time limit for a full request, as in the Fetch Standard. Use
 `AbortSignal.timeout/1` for that limit. Three settings limit the wait for
 the network:
@@ -1885,6 +1899,7 @@ easy to make and hard to find with an example test:
 | `LazySignal.tla`     | The signal of a request: no process until a listener needs one, one process for all the copies, and the listener of each copy runs at the abort. |
 | `ResponseBody.tla`   | The body that a request holds: all its chunks, or an error. |
 | `ConnectionPool.tla` | The connections of an origin, and the slots of a counting governor: the limit, the queue, and the stops. |
+| `RequestFraming.tla` | A request body from a stream with a `Content-Length` of the caller: no byte after the length, a request that fails closes its connection, a connection in the pool is at the end of a request, `Connection: close` is not used again, and each request ends. |
 | `SocketFlow.tla`     | A request reads its socket one message at a time, at the limit. |
 | `SocketClose.tla`    | The close of a socket, the half close, and `startTls()`, as the Sockets API specifies. |
 | `SharedConnection.tla` | HTTP/2 streams: one run of each request, the limit, GOAWAY, the limit of the refusals, and the wait before the third attempt of a refused request, which an abort stops. |

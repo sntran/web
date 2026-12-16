@@ -2375,6 +2375,16 @@ All notable changes to this project are documented in this file.
   on the network. The limit applies to `fetch`, `Web.EventSource`,
   `Web.WebSocket`, and `Web.WebSocketStream`. A socket of `Web.connect/2`
   has no limit. This is the class of defect of CVE-2026-143856 in Mint.
+- The host parser of `Web.URL` costs O(n log n) time for a label of n code
+  points. Before, the Punycode encoder of the dependency `idna` read all
+  the label for each different code point: a host of one label of 16,000
+  different code points used the processor for 1.2 seconds (now 0.1
+  seconds), and a server could send such a host in the field `location` of
+  a redirect. The library has its own Punycode encoder and decoder (RFC
+  3492) now, with the same results. The URL Standard does not limit the
+  length of a label, thus the parser does not refuse a long label. A label
+  whose Punycode number is more than 2^32 - 1 makes the host not valid, as
+  RFC 3492 specifies. Before, the parser stopped with an exit.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

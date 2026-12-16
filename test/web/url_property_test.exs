@@ -158,8 +158,39 @@ defmodule Web.URLPropertyTest do
             label <-
               string([?a..?z, ?à..?ö, ?α..?ω, ?一..?丁], min_length: 1, max_length: 10)
           ) do
-      decoded = label |> Punycode.encode() |> String.to_charlist() |> :punycode.decode()
+      {:ok, encoded} = Punycode.encode(label)
+      decoded = encoded |> String.to_charlist() |> :punycode.decode()
       assert List.to_string(decoded) == label
+      assert Punycode.decode(encoded) == {:ok, label}
+    end
+  end
+
+  # The dependency idna has a Punycode encoder and decoder with a cost
+  # that is quadratic in the length of a label. For short labels, the
+  # results of `Web.URL.Punycode` must be the same.
+  property "Punycode encode gives the result of the idna package" do
+    check all(
+            label <-
+              string(
+                [?a..?z, ?-, ?0..?9, ?à..?ö, ?α..?ω, ?一..?丁, 0x10000..0x10010, 0x10FFFD],
+                max_length: 16
+              )
+          ) do
+      expected = label |> String.to_charlist() |> :punycode.encode() |> List.to_string()
+      assert Punycode.encode(label) == {:ok, expected}
+    end
+  end
+
+  property "Punycode decode gives the result of the idna package" do
+    check all(text <- string([?a..?z, ?A..?Z, ?0..?9, ?-], max_length: 12)) do
+      expected =
+        try do
+          {:ok, text |> String.to_charlist() |> :punycode.decode() |> List.to_string()}
+        catch
+          :exit, _reason -> :error
+        end
+
+      assert Punycode.decode(text) == expected
     end
   end
 

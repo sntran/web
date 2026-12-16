@@ -2433,6 +2433,9 @@ All notable changes to this project are documented in this file.
   1.2 seconds, and each `create_object_url/1` and `revoke_object_url/1` of
   the node waited. Now 500 stops cost the same with 10,000 or 40,000
   other entries.
+- The CI workflow gives the token of each job only the permission to read
+  the repository. Each action of the workflow has a full commit SHA, not a
+  tag, because a tag can move to a different commit.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

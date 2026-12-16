@@ -1,9 +1,10 @@
 defmodule Web.Response do
   @moduledoc """
-  An implementation of the WHATWG Response standard.
+  An HTTP response, as `Response` of the Fetch Standard.
 
-  Represents an HTTP response, including status, headers, and a streamable body.
-  Matches the zero-buffer streaming rule.
+  A response has a status, headers, and an optional body. The body is a
+  `Web.ReadableStream`: a body from the network goes through the stream,
+  and the library does not keep all of it in memory.
 
   ## The attributes
 
@@ -57,6 +58,7 @@ defmodule Web.Response do
     headers: Web.Headers.new()
   ]
 
+  @typedoc "A response. See \"The attributes\" for the fields."
   @type t :: %__MODULE__{
           body: %Web.ReadableStream{} | nil,
           headers: Web.Headers.t(),
@@ -236,7 +238,20 @@ defmodule Web.Response do
   Makes a JSON response, as `Response.json()`.
 
   The header `content-type` is `application/json`, unless `init` has that
-  header. Raises `Web.TypeError` if `data` cannot be changed to JSON.
+  header. The options of `init` are the options of `new/2`. Raises
+  `Web.TypeError` if `data` cannot be changed to JSON.
+
+  A map with the key `:body` is a request or a response for `json/1`: the
+  function then reads that body. For such data, give the argument `init`,
+  for example `json(data, [])`.
+
+  ## Examples
+
+      iex> response = Web.Response.json(%{"ok" => true}, status: 201)
+      iex> {response.status, Web.Headers.get(response.headers, "content-type")}
+      {201, "application/json"}
+      iex> Web.await(Web.Response.text(response))
+      ~s({"ok":true})
   """
   @spec json(any(), keyword()) :: t()
   def json(data, init \\ []) do

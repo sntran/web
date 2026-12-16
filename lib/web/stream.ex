@@ -75,8 +75,10 @@ defmodule Web.Stream do
       @behaviour Web.Stream
 
       @doc """
-      Starts the stream process with the options of the stream engine, for
-      a supervisor. Returns `{:ok, pid}`.
+      Starts the process of a stream for a supervisor, and returns
+      `{:ok, pid}`. The options are the options of the stream engine of the
+      library. No Standard has this function: use the constructor of the
+      stream to make a stream.
       """
       def start_link(opts \\ []) do
         Web.Stream.start_link(__MODULE__, opts)

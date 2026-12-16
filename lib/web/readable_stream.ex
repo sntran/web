@@ -1,22 +1,42 @@
 defmodule Web.ReadableStream do
   @moduledoc """
-  An Elixir implementation of the WHATWG ReadableStream standard.
+  A readable stream, as `ReadableStream` of the Streams Standard.
 
-  Provides a way to represent a stream of data that can be consumed or multicasted (teed).
-  The implementation follows the Web API concepts, including:
+  A stream is a process: the process keeps the queue and the state of the
+  stream. The function `start` of the underlying source runs in the
+  process that makes the stream. The functions `pull` and `cancel` run in
+  the worker of the stream. The stream has these behaviors of the
+  Standard:
 
-  - **Backpressure**: The stream respects the consumption speed of its readers.
-  - **Locking**: A stream can be locked to a single reader using `get_reader/1`.
-  - **Teeing**: A stream can be split into two branches via `tee/1`.
+    * Backpressure: the stream pulls from its source when its queue is
+      below the high water mark, or when a read waits.
+    * Lock: a reader from `get_reader/2` locks the stream. Only that reader
+      can read the stream until it releases its lock.
+    * Tee: `tee/1` gives two branches of the stream.
 
-  ## Technical Implementation Notes
+  A stream of bytes that are all in memory has no process until a stream
+  read: see `t:t/0`.
 
-  ### [[disturbed]] slot
-  In the WHATWG spec, a stream is "disturbed" once data has been requested from it or it
-  has been cancelled. In this implementation, the `[[disturbed]]` state prevents certain
-  operations like `tee/1` if the stream has already been interacted with.
+  A stream is disturbed after its first read or its cancel. The body of a
+  `Web.Request` or of a `Web.Response` with a disturbed stream is used:
+  see `Web.Response.body_used?/1`.
 
-  ### Teeing and Backpressure
+  ## Enumerable
+
+  A stream is an `Enumerable` of its chunks: `Enum` and `Stream` functions
+  read it with a reader, and release the lock at the end. This is the usual
+  way to read all the chunks in Elixir. An enumeration that stops early,
+  for example `Enum.take/2`, cancels the stream with the reason `:halted`.
+  An error of the stream raises: an exception as it is, and each other
+  reason as the cause of a `Web.TypeError`.
+
+      iex> Web.ReadableStream.from(["a", "b", "c"]) |> Enum.take(2)
+      ["a", "b"]
+
+  `values/2` gives the asynchronous iterator of the Standard.
+
+  ## Teeing and backpressure
+
   `tee/1` follows the algorithm of the Streams Standard. A pull from one of the two branches
   starts one read from the source, and the chunk of that read goes to the two branches. Thus
   the faster branch sets the speed: a branch that no process reads keeps each chunk in its
@@ -174,7 +194,7 @@ defmodule Web.ReadableStream do
   # ---------------------------------------------------------------------------
 
   @doc """
-  Creates a new ReadableStream with the given underlying source, as
+  Makes a stream with the underlying source, as
   `new ReadableStream(underlyingSource, strategy)`.
 
   ## The underlying source
@@ -182,9 +202,12 @@ defmodule Web.ReadableStream do
   A map with the members of the dictionary `UnderlyingSource` of the
   Streams Standard: `:start`, `:pull`, and `:cancel` (functions), `:type`
   (`"bytes"` for a byte stream), and `:auto_allocate_chunk_size`. The
-  function `start` and `pull` get the controller: a
+  functions `start` and `pull` get the controller: a
   `Web.ReadableStreamDefaultController`, or a
-  `Web.ReadableByteStreamController` for a byte stream.
+  `Web.ReadableByteStreamController` for a byte stream. The function
+  `cancel` gets the reason of the cancel. Each function returns a value or
+  a `Web.Promise`. The function `start` runs in the calling process before
+  this function returns.
 
   ## The queuing strategy
 

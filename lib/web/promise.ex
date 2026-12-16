@@ -1,10 +1,14 @@
 defmodule Web.Promise do
   @moduledoc """
-  A promise in the style of the ECMAScript `Promise`.
+  A promise, as `Promise` of ECMAScript (TC39).
 
   A promise has one of three states: pending, fulfilled, or rejected. A
-  promise settles one time only. Subsequent calls to `resolve` or `reject` have
-  no effect.
+  promise settles one time only. A subsequent call to `resolve` or `reject`
+  has no effect.
+
+  ECMAScript runs the callbacks in a job queue of one thread. This library
+  has no job queue: a pending promise is a process, and the callbacks run
+  in processes. `Web.await/1` waits for a promise, as `await` does.
 
   ## Behavior
 
@@ -28,8 +32,9 @@ defmodule Web.Promise do
     * After a pending promise settles, it keeps its outcome until its first
       delivery to a `Web.await/1` or to a chained promise. Then it keeps the
       outcome for the linger time, and stops.
-    * A `Web.await/1` on a promise that stopped rejects with
-      `Web.TypeError`.
+    * A `Web.await/1` on a promise that stopped exits with a
+      `Web.TypeError`. A promise that is chained to it rejects with that
+      error.
 
   The default linger time is 5000 ms. Set `config :web, linger: ms`
   to change it. The value `:infinity` keeps each outcome until the owner
@@ -68,9 +73,16 @@ defmodule Web.Promise do
   @typedoc "The outcome of a settled promise."
   @type outcome :: {:fulfilled, term()} | {:rejected, term()}
 
+  @typedoc """
+  A promise. The fields are private: a settled promise from `resolve/1` or
+  `reject/1` has no process.
+  """
   @type t :: %__MODULE__{pid: pid() | nil, state: outcome() | nil}
 
+  @typedoc "A function `resolve` or `reject`: it settles the promise, and returns `:ok`."
   @type resolver :: (term() -> :ok)
+
+  @typedoc "An executor of `new/1`: it gets the functions `resolve` and `reject`."
   @type executor :: (resolver(), resolver() -> term())
 
   @owner_key {__MODULE__, :owner}
@@ -141,6 +153,11 @@ defmodule Web.Promise do
   Returns a promise that is fulfilled with `value`, as `Promise.resolve()`.
 
   If `value` is a promise, the function returns it without a change.
+
+  ## Examples
+
+      iex> Web.await(Web.Promise.resolve(:ok))
+      :ok
   """
   @spec resolve(term()) :: t()
   def resolve(%__MODULE__{} = promise), do: promise
@@ -148,6 +165,14 @@ defmodule Web.Promise do
 
   @doc """
   Returns a promise that is rejected with `reason`, as `Promise.reject()`.
+
+  The promise is data with no process: a rejection that no code handles
+  has no report. See "A rejection that no code handled".
+
+  ## Examples
+
+      iex> catch_exit(Web.await(Web.Promise.reject(:not_found)))
+      :not_found
   """
   @spec reject(term()) :: t()
   def reject(reason), do: %__MODULE__{state: {:rejected, reason}}
@@ -279,6 +304,11 @@ defmodule Web.Promise do
   If the first promise is fulfilled, the new promise has the same value.
   `nil` is `undefined`: the new promise has the outcome of the first
   promise.
+
+  ## Examples
+
+      iex> Web.Promise.reject(:bad) |> Web.Promise.catch(fn reason -> {:handled, reason} end) |> Web.await()
+      {:handled, :bad}
   """
   @spec unquote(:catch)(t() | term(), reaction()) :: t()
   def unquote(:catch)(promise, on_rejected)
@@ -293,6 +323,17 @@ defmodule Web.Promise do
   If the callback raises, or returns a promise that rejects, the new promise
   rejects with that reason. `nil` is `undefined`: the new promise has the
   outcome of the first promise.
+
+  ## Examples
+
+      iex> test = self()
+      iex> promise = Web.Promise.resolve(:value) |> Web.Promise.finally(fn -> send(test, :done) end)
+      iex> Web.await(promise)
+      :value
+      iex> receive do
+      ...>   :done -> :done
+      ...> end
+      :done
   """
   @spec finally(t() | term(), (-> term()) | nil) :: t()
   def finally(promise, nil), do: then(promise, nil, nil)
@@ -317,7 +358,14 @@ defmodule Web.Promise do
   @doc """
   Returns a promise for the list of all values, as `Promise.all()`.
 
-  The promise rejects when the first input promise rejects.
+  The values are in the sequence of the input. A value that is not a
+  promise is a fulfilled promise. The promise rejects when the first input
+  promise rejects.
+
+  ## Examples
+
+      iex> Web.await(Web.Promise.all([Web.Promise.resolve(1), 2]))
+      [1, 2]
   """
   @spec all(Enumerable.t()) :: t()
   def all(enumerable) do
@@ -342,6 +390,14 @@ defmodule Web.Promise do
   @doc """
   Returns a promise for the list of all outcomes, as `Promise.allSettled()`.
   It does not reject.
+
+  Each outcome is a map: `%{status: "fulfilled", value: value}` or
+  `%{status: "rejected", reason: reason}`.
+
+  ## Examples
+
+      iex> Web.await(Web.Promise.all_settled([Web.Promise.resolve(1), Web.Promise.reject(:no)]))
+      [%{status: "fulfilled", value: 1}, %{status: "rejected", reason: :no}]
   """
   @spec all_settled(Enumerable.t()) :: t()
   def all_settled(enumerable) do
@@ -366,7 +422,15 @@ defmodule Web.Promise do
   `Promise.any()`.
 
   If all input promises reject, the promise rejects with
-  `Web.AggregateError`.
+  `Web.AggregateError`. Its field `errors` has the reasons, in the sequence
+  of the input.
+
+  ## Examples
+
+      iex> Web.await(Web.Promise.any([Web.Promise.reject(:a), Web.Promise.resolve(:b)]))
+      :b
+      iex> catch_exit(Web.await(Web.Promise.any([Web.Promise.reject(:a), Web.Promise.reject(:b)]))).errors
+      [:a, :b]
   """
   @spec any(Enumerable.t()) :: t()
   def any(enumerable) do
@@ -395,6 +459,12 @@ defmodule Web.Promise do
 
   The other input promises continue. An empty input gives a promise that
   stays pending.
+
+  ## Examples
+
+      iex> slow = Web.Promise.new(fn _resolve, _reject -> :ok end)
+      iex> Web.await(Web.Promise.race([slow, Web.Promise.resolve(:fast)]))
+      :fast
   """
   @spec race(Enumerable.t()) :: t()
   def race(enumerable) do

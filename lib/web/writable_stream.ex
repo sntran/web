@@ -96,7 +96,7 @@ defmodule Web.WritableStream do
   # ---------------------------------------------------------------------------
 
   @doc """
-  Creates a new WritableStream with the given underlying sink, as
+  Makes a stream with the underlying sink, as
   `new WritableStream(underlyingSink, strategy)`.
 
   ## The underlying sink
@@ -123,6 +123,18 @@ defmodule Web.WritableStream do
   Raises `Web.RangeError` for a high water mark that is NaN or below zero,
   and for a sink with the key `:type`. Raises `Web.TypeError` for a size
   that is not a function, and for a sink that is not a map.
+
+  ## Examples
+
+      iex> test = self()
+      iex> stream = Web.WritableStream.new(%{write: fn chunk, _controller -> send(test, {:chunk, chunk}) end})
+      iex> writer = Web.WritableStream.get_writer(stream)
+      iex> Web.await(Web.WritableStreamDefaultWriter.write(writer, "a"))
+      :ok
+      iex> receive do
+      ...>   {:chunk, chunk} -> chunk
+      ...> end
+      "a"
   """
   def new(underlying_sink \\ %{}, strategy \\ [])
 

@@ -10,11 +10,16 @@ defmodule Web.SuppressedError do
     * `suppressed` - the value that the block threw.
 
   A value is an exception, or the value of a `throw`, or the reason of an
-  `exit`. When more than one disposal failed, `suppressed` is the
-  `Web.SuppressedError` of the disposal before.
+  `exit`. When the disposals of nested `Web.using/2` blocks fail,
+  `suppressed` is the `Web.SuppressedError` of the inner disposal.
+
+  The library has no constructor `new SuppressedError(error, suppressed,
+  message)`: only `Web.using/2` makes this error. The default message is
+  `"An error was suppressed during disposal."`.
   """
 
   defexception [:error, :suppressed, message: "An error was suppressed during disposal."]
 
+  @typedoc "An error with the value of the disposal and the value of the block."
   @type t :: %__MODULE__{error: term(), suppressed: term(), message: String.t()}
 end

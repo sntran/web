@@ -51,7 +51,8 @@ defmodule Web.TransformStreamDefaultController do
   end
 
   @doc """
-  Closes the readable side, and stops the writable side.
+  Closes the readable side, and puts the writable side in the errored
+  state, as `terminate()`.
 
   A reader gets the chunks that are in the queue, and then the end of the
   stream. A write that comes after this call rejects with `Web.TypeError`.

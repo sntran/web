@@ -1,9 +1,15 @@
 defmodule Web.ReadableStreamDefaultReader do
   @moduledoc """
-  A reader that allows exclusive access to a ReadableStream's data.
+  A reader of a `Web.ReadableStream`, as `ReadableStreamDefaultReader` of
+  the Streams Standard.
 
-  Follows WHATWG §3.5: `read/1` returns a `%Web.Promise{}` that resolves to a
-  `ReadableStreamReadResult` map (`%{value: term(), done: boolean()}`).
+  The reader locks the stream: only this reader can read the stream until
+  `release_lock/1`. `read/1` returns a `Web.Promise` that fulfils with a
+  map `ReadableStreamReadResult`: `%{value: chunk, done: boolean}`.
+
+  The lock belongs to the reader, not to its process: a reader that
+  released its lock has no effect on the stream, also when the same
+  process has a new reader.
   """
   defstruct [:controller_pid, :owner_pid, :lock]
 
@@ -33,14 +39,16 @@ defmodule Web.ReadableStreamDefaultReader do
   def new(value), do: raise(TypeError, "The value is not a ReadableStream: #{inspect(value)}")
 
   @doc """
-  Reads a chunk from the stream.
+  Reads a chunk from the stream, as `read()`.
 
-  Returns a `%Web.Promise{}` that resolves to a `ReadableStreamReadResult` map:
+  Returns a `Web.Promise` that fulfils with a map
+  `ReadableStreamReadResult`:
 
-    * `%{value: chunk, done: false}` — data is available
-    * `%{value: nil, done: true}` — the stream is closed
+    * `%{value: chunk, done: false}` - the next chunk of the stream;
+    * `%{value: nil, done: true}` - the stream is closed.
 
-  If the stream is errored, the promise is rejected with the error reason.
+  The promise rejects with the error of an errored stream, and with
+  `Web.TypeError` when the reader released its lock.
 
   ## Examples
 
@@ -123,7 +131,10 @@ defmodule Web.ReadableStreamDefaultReader do
   defp as_reader(%__MODULE__{lock: lock}, message), do: {:as_reader, lock, message}
 
   @doc """
-  Releases the reader's lock on the stream.
+  Releases the lock of the reader on the stream, as `releaseLock()`. The
+  reads that wait reject with `Web.TypeError`.
+
+  A second call, or a call after a new reader took the lock, has no effect.
   """
   def release_lock(%__MODULE__{lock: nil, controller_pid: pid} = reader) do
     ReadableStream.release_lock(pid, owner(reader))

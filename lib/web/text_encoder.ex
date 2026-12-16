@@ -19,6 +19,7 @@ defmodule Web.TextEncoder do
 
   defstruct encoding: "utf-8"
 
+  @typedoc "An encoder. The field `encoding` is the attribute of the Standard."
   @type t :: %__MODULE__{encoding: String.t()}
 
   @doc """
@@ -35,6 +36,9 @@ defmodule Web.TextEncoder do
 
   Each byte sequence of `input` that is not valid UTF-8 becomes U+FFFD, as
   a lone surrogate does in the Standard.
+
+  The Standard converts each input to a string. This function raises
+  `Web.TypeError` for an input that is not a string.
   """
   @spec encode(t(), String.t()) :: Uint8Array.t()
   def encode(encoder, input \\ "")
@@ -72,6 +76,10 @@ defmodule Web.TextEncoder do
 
   A detached destination has no space: the result is `read: 0` and
   `written: 0`.
+
+  Raises `Web.TypeError` for a source that is not a string, for a
+  destination that is not a `Web.Uint8Array`, and for a view of a
+  resizable `Web.ArrayBuffer`.
 
   ## Examples
 

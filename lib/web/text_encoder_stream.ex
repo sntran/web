@@ -31,6 +31,10 @@ defmodule Web.TextEncoderStream do
 
   defstruct [:readable, :writable, encoding: "utf-8"]
 
+  @typedoc """
+  An encoder stream: the fields `readable` and `writable` of a transform
+  stream, and the attribute `encoding`, which is always `"utf-8"`.
+  """
   @type t :: %__MODULE__{
           readable: %Web.ReadableStream{},
           writable: %Web.WritableStream{},

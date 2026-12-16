@@ -27,6 +27,7 @@ defmodule Web.PerformanceServerTiming do
 
   defstruct name: "", duration: 0.0, description: ""
 
+  @typedoc "A metric. The fields are the attributes: see above."
   @type t :: %__MODULE__{name: String.t(), duration: float(), description: String.t()}
 
   @doc """

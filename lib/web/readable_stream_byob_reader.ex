@@ -71,10 +71,12 @@ defmodule Web.ReadableStreamBYOBReader do
     * `:min` - the minimum number of bytes of the result. The default is 1.
       A closed stream can give fewer bytes.
 
-  The promise rejects with `Web.TypeError` when the view has no bytes, when
-  its buffer is detached, when `:min` is 0, and when the reader is
-  released. It rejects with `Web.RangeError` when `:min` is larger than the
-  view.
+  The view must be a `Web.Uint8Array`: the library has no other
+  `ArrayBufferView`. The promise rejects with `Web.TypeError` when the view
+  is not a `Web.Uint8Array`, when it has no bytes, when its buffer is
+  detached or resizable, when `:min` is not an integer above 0, and when
+  the reader is released. It rejects with `Web.RangeError` when `:min` is
+  larger than the view.
   """
   @spec read(t(), Uint8Array.t(), keyword()) :: Promise.t()
   def read(reader, view, opts \\ [])

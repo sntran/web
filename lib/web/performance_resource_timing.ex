@@ -12,7 +12,7 @@ defmodule Web.PerformanceResourceTiming do
       _text = Web.await(Web.Response.text(response))
       [entry] = Web.Performance.get_entries_by_type("resource")
       entry.response_end - entry.request_start
-      #=> 87.123
+      #=> 87.123 (the time changes for each fetch)
 
   The fields are the attributes of the Standard, in snake_case. The times
   are milliseconds from the time origin of `Web.Performance.now/0`, and 0
@@ -74,8 +74,9 @@ defmodule Web.PerformanceResourceTiming do
   specify.
 
   A network error gives an entry with only `start_time`, `fetch_start`,
-  `response_end`, and `duration`: each other time and size is 0, and the
-  strings are empty.
+  `response_end`, and `duration`: each other time and size is 0. The
+  strings other than `name`, `entry_type`, `initiator_type`, and
+  `render_blocking_status` are empty, and `server_timing` is `[]`.
   """
 
   # The fields are the 33 attributes of the Standard: the map of the
@@ -115,6 +116,7 @@ defmodule Web.PerformanceResourceTiming do
             content_encoding: "",
             server_timing: []
 
+  @typedoc "An entry of Resource Timing. The fields are the attributes: see above."
   @type t :: %__MODULE__{
           name: String.t(),
           entry_type: String.t(),

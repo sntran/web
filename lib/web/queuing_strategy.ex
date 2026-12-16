@@ -36,6 +36,7 @@ defmodule Web.ByteLengthQueuingStrategy do
 
   alias Web.Internal.QueuingStrategy
 
+  @typedoc "A strategy. The fields are the attributes: see above."
   @type t :: %__MODULE__{
           high_water_mark: Web.CountQueuingStrategy.high_water_mark(),
           size: (term() -> term())
@@ -115,6 +116,7 @@ defmodule Web.CountQueuingStrategy do
   """
   @type high_water_mark :: number() | :infinity | :neg_infinity | :nan
 
+  @typedoc "A strategy. The fields are the attributes: see above."
   @type t :: %__MODULE__{high_water_mark: high_water_mark(), size: (term() -> 1)}
 
   @doc """

@@ -22,26 +22,32 @@ defmodule Web.Symbol do
 
   The Streams Standard does not specify the disposal of a reader and a
   writer at this time. The library follows the proposal for that Standard.
+
+  ## Examples
+
+      iex> Web.Symbol.dispose()
+      :dispose
   """
 
+  @typedoc "A well-known symbol: an atom."
   @type t :: :dispose | :async_dispose | :iterator | :async_iterator
 
-  @doc "The symbol of the function that releases a resource."
+  @doc "The symbol of the function that releases a resource: `Symbol.dispose`."
   @spec dispose() :: :dispose
   def dispose, do: :dispose
 
   @doc """
   The symbol of the function that releases a resource and returns a
-  `Web.Promise`.
+  `Web.Promise`: `Symbol.asyncDispose`.
   """
   @spec async_dispose() :: :async_dispose
   def async_dispose, do: :async_dispose
 
-  @doc "The symbol of the function that returns an iterator."
+  @doc "The symbol of the function that returns an iterator: `Symbol.iterator`."
   @spec iterator() :: :iterator
   def iterator, do: :iterator
 
-  @doc "The symbol of the function that returns an async iterator."
+  @doc "The symbol of the function that returns an async iterator: `Symbol.asyncIterator`."
   @spec async_iterator() :: :async_iterator
   def async_iterator, do: :async_iterator
 

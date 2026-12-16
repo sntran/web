@@ -10,7 +10,15 @@ defmodule Web.TextDecoderStream do
 
   The options are the options of `Web.TextDecoder.new/2`: `:fatal` and
   `:ignore_bom`. The struct has the fields `:encoding`, `:fatal`, and
-  `:ignore_bom`, as the attributes of the Standard.
+  `:ignore_bom`, as the attributes of the Standard, and the fields
+  `:readable` and `:writable` of a transform stream. A chunk that is `nil`
+  puts the two sides in the errored state with `Web.TypeError`.
+
+  ## Examples
+
+      iex> bytes = Web.ReadableStream.from([<<0xE2, 0x82>>, <<0xAC>>])
+      iex> bytes |> Web.ReadableStream.pipe_through(Web.TextDecoderStream.new()) |> Enum.to_list()
+      ["€"]
   """
 
   alias Web.ReadableStreamDefaultController
@@ -19,6 +27,7 @@ defmodule Web.TextDecoderStream do
 
   defstruct [:readable, :writable, :encoding, :fatal, :ignore_bom]
 
+  @typedoc "A decoder stream. See the module documentation for the fields."
   @type t :: %__MODULE__{
           readable: %Web.ReadableStream{},
           writable: %Web.WritableStream{},
@@ -32,7 +41,7 @@ defmodule Web.TextDecoderStream do
 
   The options are the members of the dictionary `TextDecoderOptions`:
   `:fatal` and `:ignore_bom`. Raises `Web.RangeError` for a label that
-  names no encoding.
+  names no encoding, and `Web.TypeError` for a label that is not a string.
   """
   @spec new(String.t(), map() | keyword()) :: t()
   def new(label \\ "utf-8", options \\ %{}) do

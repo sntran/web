@@ -63,11 +63,19 @@ defmodule Web.URLPattern do
             compiled: %{},
             ignore_case: false
 
+  @typedoc """
+  The result of one component, as `URLPatternComponentResult`: the input
+  of the component, and the value of each group.
+  """
   @type component_result :: %{
           input: String.t(),
           groups: %{optional(String.t()) => String.t() | nil}
         }
 
+  @typedoc """
+  The result of `exec/3`, as `URLPatternResult`: the inputs, and the result
+  of each component.
+  """
   @type result :: %{
           protocol: component_result(),
           username: component_result(),
@@ -80,6 +88,11 @@ defmodule Web.URLPattern do
           inputs: list()
         }
 
+  @typedoc """
+  A pattern. The fields from `protocol` to `hash` are the attributes of the
+  Standard: the pattern string of each component. The fields `compiled`
+  and `ignore_case` are private.
+  """
   @type t :: %__MODULE__{
           protocol: String.t(),
           username: String.t(),

@@ -3,7 +3,7 @@ defmodule Web.ReadableByteStreamController do
   The controller of a readable byte stream, as `ReadableByteStreamController`
   of the Streams Standard.
 
-  The function `start` and `pull` of an underlying byte source get the
+  The functions `start` and `pull` of an underlying byte source get the
   controller: `Web.ReadableStream.new(%{type: "bytes", pull: fn controller -> ... end})`.
 
   ## BYOB requests
@@ -35,6 +35,7 @@ defmodule Web.ReadableByteStreamController do
   alias Web.TypeError
   alias Web.Uint8Array
 
+  @typedoc "A controller. The field is private."
   @type t :: %__MODULE__{pid: pid()}
 
   @doc """

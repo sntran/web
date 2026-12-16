@@ -1,17 +1,27 @@
 defmodule Web.AsyncContext.Snapshot do
   @moduledoc """
-  Captures and re-enters asynchronous execution context.
+  A snapshot of the asynchronous context, as `AsyncContext.Snapshot` of
+  the TC39 proposal "AsyncContext".
 
-  A snapshot is a lightweight, immutable record of:
+  A snapshot is an immutable struct. It keeps:
 
-    * All registered `Web.AsyncContext.Variable` values
-    * Erlang `:logger` metadata (OpenTelemetry trace IDs, custom fields, etc.)
-    * Elixir `$callers` — the supervision ancestry chain
+    * the values of the `Web.AsyncContext.Variable` variables;
+    * the `:logger` metadata of the process, for example a trace ID;
+    * the `$callers` of Elixir: the processes that started the work;
+    * the abort signal of the operation that runs, for example of a
+      `Web.fetch/2`.
 
-  Snapshots are the mechanism by which `Web.Promise` and the streams propagate
-  context invisibly across BEAM process boundaries.
+  The proposal has the variables only. The library adds the other values,
+  because a callback of the library runs in a different process.
+  `Web.Promise` and the streams take a snapshot, and run their callbacks in
+  it.
 
-  ## Taking a Snapshot
+  A snapshot keeps the values of the variables that the calling process
+  made, and, in the callback of `run/3`, of the variables of that
+  snapshot. A variable that a different process made has no value in a
+  snapshot of the calling process.
+
+  ## Take a snapshot
 
       iex> :logger.update_process_metadata(%{request_id: "abc"})
       :ok
@@ -22,25 +32,26 @@ defmodule Web.AsyncContext.Snapshot do
       iex> Task.await(task)
       "abc"
 
-  ## Running Inside a Snapshot
+  ## Run in a snapshot
 
-  `run/3` temporarily installs the snapshot's captured context for the duration
-  of a callback, then restores the previous process context afterward:
+  `run/3` puts the context of the snapshot in the process for the time of
+  a callback. Then it puts back the context of the process from before:
 
-      snapshot = Web.AsyncContext.Snapshot.new()
-
-      spawn(fn ->
-        Web.AsyncContext.Snapshot.run(snapshot, fn ->
-          # Logger metadata, $callers, and all Variables are now available.
-        end)
-      end)
+      iex> var = Web.AsyncContext.Variable.new(name: "request_id")
+      iex> snapshot = Web.AsyncContext.Variable.run(var, "abc", fn -> Web.AsyncContext.Snapshot.new() end)
+      iex> task = Task.async(fn ->
+      ...>   Web.AsyncContext.Snapshot.run(snapshot, fn -> Web.AsyncContext.Variable.get(var) end)
+      ...> end)
+      iex> Task.await(task)
+      "abc"
+      iex> Web.AsyncContext.Variable.get(var)
+      nil
 
   ## Performance
 
-  Snapshots capture only explicitly-registered variable keys — not the entire
-  process dictionary. This keeps overhead at $O(k)$ where $k$ is the number of
-  registered variables (typically < 10), preserving $O(1)$ per-chunk stream
-  performance.
+  A snapshot takes the values of the known variables only, not all the
+  process dictionary. Thus the time of `new/0` grows with the number of
+  variables, and not with the size of the process dictionary.
   """
 
   alias Web.AsyncContext
@@ -66,14 +77,9 @@ defmodule Web.AsyncContext.Snapshot do
   Takes the current asynchronous context, as the constructor
   `new AsyncContext.Snapshot()`.
 
-  Collects:
-
-    1. All `Web.AsyncContext.Variable` values currently in scope
-    2. Erlang `:logger` process metadata
-    3. The Elixir `$callers` list
-
-  This is an $O(k)$ operation where $k$ is the number of registered context
-  variables.
+  The snapshot keeps the values of the variables, the `:logger` metadata
+  of the process, the `$callers` list, and the abort signal of the
+  operation that runs. See the module documentation.
 
   ## Examples
 
@@ -96,15 +102,15 @@ defmodule Web.AsyncContext.Snapshot do
   end
 
   @doc """
-  Runs `fun` with this snapshot installed as the current async context.
+  Runs `fun` in the context of the snapshot, as `snapshot.run(fn,
+  ...args)` of the proposal. `fun` gets the arguments of the list `args`.
+  Returns the result of `fun`.
 
-  This is `snapshot.run(fn, ...args)` of the proposal: variable bindings,
-  logger metadata, `$callers`, and the ambient abort signal are made current for
-  `fun`, and the previous process context is restored afterward. `fun` gets
-  the arguments of the list `args`.
-
-  The installed context is exact for the duration of the callback: values not
-  present in the snapshot are treated as unset while `fun` runs.
+  The values of the variables, the `:logger` metadata, the `$callers`, and
+  the abort signal of the snapshot are the values of the process while
+  `fun` runs. A variable with no value in the snapshot has no value while
+  `fun` runs. After `fun`, the process has its context from before again,
+  also when `fun` raises.
 
   ## Examples
 

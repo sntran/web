@@ -132,17 +132,18 @@ defmodule Web.FormData do
   blobValue, filename)` of the XMLHttpRequest Standard. Returns the new
   form.
 
-  The function removes each entry with the name, and then appends the new
-  entry. The Standard is different: the new entry replaces the first entry
-  with the name, at its position.
+  The new entry replaces the first entry with the name, at its position,
+  and the function removes the other entries with the name. When no entry
+  has the name, the function appends the new entry.
 
   A blob or a file becomes a `Web.File` with the rules of `append/4`.
 
   ## Examples
 
-      iex> form = Web.FormData.new() |> Web.FormData.append("a", "1") |> Web.FormData.append("a", "2")
-      iex> form |> Web.FormData.set("a", "3") |> Web.FormData.get_all("a")
-      ["3"]
+      iex> form = Web.FormData.new() |> Web.FormData.append("a", "1") |> Web.FormData.append("b", "2")
+      iex> form = form |> Web.FormData.append("a", "3") |> Web.FormData.set("a", "4")
+      iex> Enum.to_list(form)
+      [["a", "4"], ["b", "2"]]
   """
   @spec set(t(), term(), term(), String.t() | nil) :: t()
   def set(form, name, value, filename \\ nil)
@@ -153,12 +154,20 @@ defmodule Web.FormData do
     |> set(name, value, filename)
   end
 
-  def set(%__MODULE__{} = form, name, value, filename) do
+  # The steps of `set` in the Standard: "replace the first such entry with
+  # entry and remove the others. Otherwise, append entry".
+  def set(%__MODULE__{entries: entries} = form, name, value, filename) do
     normalized_name = usv_string(name)
+    entry = {normalized_name, normalize_value(value, filename)}
+    not_name? = fn {entry_name, _value} -> entry_name != normalized_name end
 
-    form
-    |> delete(normalized_name)
-    |> append(normalized_name, value, filename)
+    case Enum.split_while(entries, not_name?) do
+      {before, []} ->
+        %{form | entries: before ++ [entry]}
+
+      {before, [_first | rest]} ->
+        %{form | entries: before ++ [entry | Enum.filter(rest, not_name?)]}
+    end
   end
 
   @doc """

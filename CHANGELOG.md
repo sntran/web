@@ -2699,6 +2699,10 @@ All notable changes to this project are documented in this file.
 - `Web.atob/1` and `Web.btoa/1` raise a `Web.DOMException` with the name
   `"InvalidCharacterError"`, not `Web.TypeError`, as the HTML Standard
   specifies.
+- `Web.FormData.set/4` moved the entry to the end of the form. The new
+  entry now replaces the first entry with the name, at its position, and
+  the function removes the other entries with the name, as the
+  XMLHttpRequest Standard specifies.
 
 ## [0.4.0] - 2026-04-17
 

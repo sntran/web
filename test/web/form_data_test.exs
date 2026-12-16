@@ -190,6 +190,55 @@ defmodule Web.FormDataTest do
     assert cancel_form(updated) == :ok
   end
 
+  # The steps of `set` in the XMLHttpRequest Standard: the new entry
+  # replaces the first entry with the name, and the other entries with the
+  # name go away. With no such entry, the new entry comes at the end.
+  property "set replaces the first entry with the name at its position" do
+    check all(
+            entries <-
+              list_of(
+                tuple({member_of(["a", "b", "c"]), string(:alphanumeric, max_length: 3)}),
+                max_length: 8
+              ),
+            name <- member_of(["a", "b", "c", "d"]),
+            value <- string(:alphanumeric, max_length: 3)
+          ) do
+      form = Enum.into(entries, Web.FormData.new())
+      first = Enum.find_index(entries, fn {entry_name, _value} -> entry_name == name end)
+
+      expected =
+        case first do
+          nil ->
+            Enum.map(entries, &Tuple.to_list/1) ++ [[name, value]]
+
+          first ->
+            entries
+            |> Enum.with_index()
+            |> Enum.flat_map(fn
+              {_entry, ^first} -> [[name, value]]
+              {{^name, _value}, _index} -> []
+              {{entry_name, entry_value}, _index} -> [[entry_name, entry_value]]
+            end)
+        end
+
+      assert form |> Web.FormData.set(name, value) |> Enum.to_list() == expected
+    end
+  end
+
+  test "set on a live form replaces the first entry with the name at its position" do
+    boundary = "live-set-boundary"
+
+    form =
+      multipart_payload(boundary, [
+        %{name: "a", value: "1"},
+        %{name: "b", value: "2"},
+        %{name: "a", value: "3"}
+      ])
+      |> Web.FormData.parse(boundary)
+
+    assert form |> Web.FormData.set("a", "x") |> Enum.to_list() == [["a", "x"], ["b", "2"]]
+  end
+
   test "append gives a blob the file name blob, and a file the given file name" do
     blob_form =
       Web.FormData.new()

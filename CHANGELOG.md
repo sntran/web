@@ -2420,6 +2420,16 @@ All notable changes to this project are documented in this file.
     to the pool.
   The opening handshake of a WebSocket and the `CONNECT` of a proxy keep
   their fields: the rules are in `fetch`, not in the encoders.
+- The option `:integrity` of `Web.fetch/2` checks the response body, as
+  the step "main fetch" of the Fetch Standard and W3C Subresource
+  Integrity specify. Before, the option had no effect: a server or a
+  network path that changed a script or a package that the application
+  checked with its digest was not found. Now the fetch reads the full
+  body, and the promise fulfils only when the body matches a digest of
+  the strongest algorithm of the metadata (`sha256`, `sha384`, or
+  `sha512`, in base64 or base64url). Else the fetch rejects with
+  `Web.TypeError` (cause `:integrity_mismatch`). A response with no body
+  also gives this error. Metadata with no known algorithm gives no check.
 - `Web.fetch/2` does not accept a `tcp:` URL or a remote of rclone now.
   Before, an application that gave a URL of its user to `fetch`, as for a
   webhook, let the user open a TCP connection to each host and port, also

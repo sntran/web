@@ -17,8 +17,11 @@ defmodule Web.Request do
 
   A server runtime has no page and no CORS, as Node.js and Deno. Thus the
   values of `mode`, `credentials`, `cache`, `referrer`, `referrer_policy`,
-  `integrity`, and `keepalive` do not change what `Web.fetch/2` sends. The
-  constructor examines them as the Standard specifies.
+  and `keepalive` do not change what `Web.fetch/2` sends. The constructor
+  examines them as the Standard specifies. `integrity` is the integrity
+  metadata: `Web.fetch/2` reads the full body of the response, and gives a
+  network error when the body does not match it. See "Integrity" in
+  `Web.fetch/2`.
 
   ## The priority
 

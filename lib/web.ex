@@ -44,6 +44,8 @@ defmodule Web do
   """
 
   alias Web.Dispatcher.HTTP
+  alias Web.Internal.Integrity
+  alias Web.Internal.LazyStream
   alias Web.Internal.Report
   alias Web.Internal.StructuredData
   alias Web.Internal.Timer
@@ -530,6 +532,7 @@ defmodule Web do
       - `:headers` - a `Web.Headers`, a map, or a list of pairs.
       - `:body` - the body of the request: see `Web.Request.new/2`.
       - `:redirect` - `"follow"` (the default), `"error"`, or `"manual"`.
+      - `:integrity` - the integrity metadata: see "Integrity".
       - `:signal` - a `Web.AbortSignal`. `nil` is `null`: the fetch does
         not follow the signal of an input request. Each other value gives a
         rejection with `Web.TypeError`.
@@ -577,6 +580,18 @@ defmodule Web do
       different origin removes it, with `Authorization`, `Cookie`, and
       `Proxy-Authorization`.
 
+  ## Integrity
+
+  The option `:integrity` is the integrity metadata of the Fetch Standard,
+  for example `"sha256-" <> Base.encode64(:crypto.hash(:sha256, body))`.
+  When it is not `""`, the fetch reads the full body, and the promise
+  fulfils only when the body matches a digest of the strongest algorithm
+  of the metadata (`sha256`, `sha384`, or `sha512`), as W3C Subresource
+  Integrity specifies. The response then has the bytes as its body. A
+  body that does not match, and a response with no body, give a network
+  error. A digest can be base64 or base64url, and options after `?` have
+  no effect. Metadata with no known algorithm gives no check.
+
   ## Result
 
   A `Web.Promise` that fulfils with a `Web.Response`. The function does
@@ -598,8 +613,9 @@ defmodule Web do
       give the credentials of the proxy.
     - `Web.TypeError` with the cause `{:invalid_request_header, name}` or
       `:content_length_mismatch` for a header field that `fetch` refuses
-      (see "The header fields"), and `:redirect_credentials` for a redirect
-      to a URL with a user name or a password.
+      (see "The header fields"), `:redirect_credentials` for a redirect to
+      a URL with a user name or a password, and `:integrity_mismatch` for a
+      body that does not match the integrity metadata.
 
   ## Settings
 
@@ -639,7 +655,7 @@ defmodule Web do
     catch
       :throw, {:abort, reason} -> abort_fetch(request, reason)
     else
-      :ok -> fetch_request(request)
+      :ok -> request |> fetch_request() |> check_integrity(request)
     end
   rescue
     # Input that the `Request` constructor refuses gives a rejection, as the
@@ -667,6 +683,32 @@ defmodule Web do
   end
 
   defp fetch_request(request), do: fetch_with_executor(request)
+
+  # The step of "main fetch" of the Fetch Standard for a request with
+  # integrity metadata: the fetch reads the full body, and the promise
+  # fulfils only when the bytes match the metadata (W3C Subresource
+  # Integrity, see `Web.Internal.Integrity`). A response with no body, or
+  # with bytes that do not match, is a network error. The response gets the
+  # bytes as its body. A failure of the body, or an abort, rejects the
+  # promise as the read of the body rejects.
+  defp check_integrity(promise, %Web.Request{integrity: ""}), do: promise
+
+  defp check_integrity(promise, request),
+    do: Web.Promise.then(promise, &integrity_response(&1, request))
+
+  defp integrity_response(%Web.Response{body: nil}, request),
+    do: Web.Promise.reject(fetch_error(:integrity_mismatch, request))
+
+  defp integrity_response(response, request) do
+    Web.Body.__read_all_bytes__(response.body, fn bytes ->
+      if Integrity.bytes_match?(bytes, request.integrity) do
+        lazy = LazyStream.new({:bytes, bytes}, request.signal)
+        {:ok, %{response | body: %Web.ReadableStream{lazy: lazy}}}
+      else
+        {:error, fetch_error(:integrity_mismatch, request)}
+      end
+    end)
+  end
 
   defp fetch_with_executor(request) do
     Web.Promise.new(fn resolve, reject ->
@@ -717,6 +759,9 @@ defmodule Web do
 
   defp fetch_error_detail(:content_length_mismatch),
     do: ": the length of the request body is not its Content-Length"
+
+  defp fetch_error_detail(:integrity_mismatch),
+    do: ": the response body does not match the integrity metadata"
 
   defp fetch_error_detail({:scheme_not_supported, scheme}),
     do: ": the library cannot fetch a URL with the scheme #{inspect(scheme)}"

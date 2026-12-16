@@ -502,6 +502,12 @@ connection closes at the end of the response. A `Host` of the caller stays
 for the origin of the URL, and a redirect to a different origin removes
 it. A redirect to a URL with a user name or a password is a network error.
 
+The option `:integrity` is the integrity metadata of the Fetch Standard
+(W3C Subresource Integrity). The fetch reads the full body, and the promise
+fulfils only when the body matches a digest of the strongest algorithm of
+the metadata: `sha256`, `sha384`, or `sha512`. Else the fetch gives a
+network error. Metadata with no known algorithm gives no check.
+
 `fetch` has no time limit for a full request, as in the Fetch Standard. Use
 `AbortSignal.timeout/1` for that limit. Three settings limit the wait for
 the network:

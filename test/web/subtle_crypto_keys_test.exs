@@ -276,6 +276,32 @@ defmodule Web.SubtleCryptoKeysTest do
         )
       end
     end
+
+    # The member `iterations` is an `unsigned long`. `:crypto.pbkdf2_hmac/5`
+    # takes at most 2^31 - 1 (a C `int` of OpenSSL), and its error has the
+    # password in its stacktrace. The key derivation fails before the call.
+    test "PBKDF2 with more than 2^31 - 1 iterations is an OperationError with no password" do
+      password = "pbkdf2-test-password"
+      usages = ["deriveBits", "deriveKey"]
+      key = await(SubtleCrypto.import_key("raw", password, "PBKDF2", false, usages))
+      aes = %{name: "AES-GCM", length: 128}
+      pbkdf2 = %{name: "PBKDF2", hash: "SHA-256", salt: "salt", iterations: 2_147_483_647}
+
+      assert SubtleCrypto.supports("deriveBits", pbkdf2, 256)
+
+      for iterations <- [2_147_483_648, 4_294_967_295] do
+        algorithm = %{pbkdf2 | iterations: iterations}
+        error = assert_reject("OperationError", SubtleCrypto.derive_bits(algorithm, key, 256))
+        refute inspect(error) =~ password
+
+        assert_reject(
+          "OperationError",
+          SubtleCrypto.derive_key(algorithm, key, aes, false, ["encrypt"])
+        )
+
+        refute SubtleCrypto.supports("deriveBits", algorithm, 256)
+      end
+    end
   end
 
   # ---------------------------------------------------------------------------

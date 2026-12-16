@@ -9,6 +9,11 @@ defmodule Web.Internal.Crypto.KDF do
 
   @usages ["deriveKey", "deriveBits"]
 
+  # The largest iteration count of PBKDF2 that `:crypto.pbkdf2_hmac/5`
+  # accepts: OpenSSL takes the count as a C `int`. The member `iterations`
+  # is an `unsigned long`, thus a larger value is valid in WebIDL.
+  @max_iterations 2_147_483_647
+
   # The steps of "deriveBits" that need no key: the checks of the length
   # and of the parameters. The operation runs them, and `supports()` runs
   # them alone: see `Web.Internal.Crypto.Algorithm.check_support/3`.
@@ -30,8 +35,19 @@ defmodule Web.Internal.Crypto.KDF do
     Crypto.error!("OperationError", "The iterations of PBKDF2 cannot be zero.")
   end
 
-  def check!("deriveBits", %{name: "PBKDF2", hash: hash}, _length) do
+  # A count that `:crypto` refuses is a failure of the key derivation: the
+  # Standard then throws an `OperationError`. The check comes before the
+  # call: the error of `:crypto` has the password in its stacktrace.
+  def check!("deriveBits", %{name: "PBKDF2", hash: hash, iterations: iterations}, _length) do
     hash!(hash)
+
+    if iterations > @max_iterations do
+      Crypto.error!(
+        "OperationError",
+        "The library cannot run PBKDF2 with more than #{@max_iterations} iterations."
+      )
+    end
+
     :ok
   end
 

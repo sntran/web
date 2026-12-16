@@ -796,10 +796,18 @@ defmodule Web.SubtleCrypto do
 
   # Runs the steps of an operation and settles the promise: an error of
   # the Standard rejects the promise.
+  #
+  # Each other error is a failure of the operation, for example an error of
+  # `:crypto` for an input that OpenSSL refuses. Such an error has the
+  # arguments of the call in its stacktrace: the key material, a password,
+  # or the data. Thus the promise rejects with an `OperationError` with a
+  # fixed message, and the error and its stacktrace do not go out of the
+  # function.
   defp settle(fun) do
     Promise.resolve(fun.())
   rescue
     error in [DOMException, TypeError] -> Promise.reject(error)
+    _error -> Promise.reject(DOMException.new("The operation failed.", "OperationError"))
   end
 
   # The function of an algorithm module for each operation on bytes.

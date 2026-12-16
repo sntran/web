@@ -29,6 +29,25 @@ defmodule Web.SubtleCryptoTest do
       assert %Web.Promise{pid: nil, state: {:fulfilled, %ArrayBuffer{}}} = fulfilled
       assert %Web.Promise{pid: nil, state: {:rejected, %DOMException{}}} = rejected
     end
+
+    # An error of `:crypto` is not an error of the Standard: it is a failure
+    # of the operation. Its stacktrace has the arguments of the call, such as
+    # the key material. The key of the test has material that `:crypto`
+    # refuses.
+    test "an error of :crypto rejects with an OperationError that has no key material" do
+      algorithm = %{name: "HMAC", hash: "SHA-256"}
+      key = await(SubtleCrypto.import_key("raw", @key128, algorithm, false, ["sign", "verify"]))
+      broken = %{key | material: ["hmac-test-s3cret", :not_bytes]}
+
+      for promise <- [
+            SubtleCrypto.sign("HMAC", broken, "data"),
+            SubtleCrypto.verify("HMAC", broken, "signature", "data")
+          ] do
+        assert %Web.Promise{state: {:rejected, error}} = promise
+        assert %DOMException{name: "OperationError", message: "The operation failed."} = error
+        refute inspect(error) =~ "hmac-test-s3cret"
+      end
+    end
   end
 
   # ---------------------------------------------------------------------------

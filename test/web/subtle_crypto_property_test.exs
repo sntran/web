@@ -113,6 +113,37 @@ defmodule Web.SubtleCryptoPropertyTest do
   end
 
   # ---------------------------------------------------------------------------
+  # The limits of the library
+  # ---------------------------------------------------------------------------
+
+  describe "the limits of the library" do
+    # `:crypto.pbkdf2_hmac/5` takes at most 2^31 - 1 iterations. The key
+    # derivation fails before the call, and the error has no password.
+    property "PBKDF2 with more than 2^31 - 1 iterations is an OperationError" do
+      password = "pbkdf2-property-password"
+      key = await(SubtleCrypto.import_key("raw", password, "PBKDF2", false, ["deriveBits"]))
+
+      check all(
+              iterations <-
+                one_of([integer(1..2_147_483_647), integer(2_147_483_648..0xFFFF_FFFF)]),
+              hash <- member_of(@hashes),
+              max_runs: 50
+            ) do
+        algorithm = %{name: "PBKDF2", hash: hash, salt: "salt", iterations: iterations}
+        supported? = iterations <= 2_147_483_647
+        assert SubtleCrypto.supports("deriveBits", algorithm, 256) == supported?
+
+        if not supported? do
+          promise = SubtleCrypto.derive_bits(algorithm, key, 256)
+          assert %Web.Promise{state: {:rejected, error}} = promise
+          assert %Web.DOMException{name: "OperationError"} = error
+          refute inspect(error) =~ password
+        end
+      end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
   # Generators
   # ---------------------------------------------------------------------------
 

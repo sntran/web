@@ -2375,6 +2375,15 @@ All notable changes to this project are documented in this file.
   on the network. The limit applies to `fetch`, `Web.EventSource`,
   `Web.WebSocket`, and `Web.WebSocketStream`. A socket of `Web.connect/2`
   has no limit. This is the class of defect of CVE-2026-143856 in Mint.
+- The headers of a response have a cost that is linear in the number of
+  the field lines, also when many lines have the same name. Before, each
+  line copied the list of the values of its name: the cost grew as the
+  square of the number of lines of one name, on HTTP/1.1 and on HTTP/2.
+  In a test, a header section with 32,000 lines of one name cost 15
+  million reductions, 18 times the cost of 4,000 lines (now 1.5 million,
+  7.5 times), and each response could send a new section.
+  `Web.Headers.new/1` with a list or a map of pairs has the linear cost
+  also.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

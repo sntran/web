@@ -673,6 +673,35 @@ defmodule Web.TLA.ModelCheckTest do
     test "a process that does not stop at the close is found" do
       assert_violates(SpecModel.check("EventSource", bug("close_ignored")), "CloseStops")
     end
+
+    # The fault of ES-3 of the security audit: each wait is the
+    # reconnection time, also after failed attempts.
+    test "a wait with no backoff after failed attempts is found" do
+      assert_violates(SpecModel.check("EventSource", bug("no_backoff")), "Backoff")
+    end
+
+    test "a backoff with no limit is found" do
+      assert_violates(SpecModel.check("EventSource", bug("no_cap")), "WaitBound")
+    end
+
+    test "a count of failed attempts that an open connection does not reset is found" do
+      assert_violates(SpecModel.check("EventSource", bug("no_reset")), "Backoff")
+
+      # The invariant finds it too: the wait after the end of the body.
+      no_backoff_property = {"    CloseStops\n    Backoff", "    CloseStops"}
+
+      assert_violates(
+        SpecModel.check("EventSource", [bug("no_reset"), no_backoff_property]),
+        "WaitAfterOpen"
+      )
+    end
+
+    test "a reconnection after an event that is too large is found" do
+      assert_violates(
+        SpecModel.check("EventSource", bug("reconnect_after_too_large")),
+        "NoReconnectAfterFail"
+      )
+    end
   end
 
   describe "Disposal" do

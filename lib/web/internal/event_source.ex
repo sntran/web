@@ -66,6 +66,36 @@ defmodule Web.Internal.EventSource do
   #   * `:none` - a connection that failed, or that the close ended.
   #
   # At each time one fetch at most is active.
+  #
+  # ## The wait before a new connection
+  #
+  # The steps "reestablish the connection" wait the reconnection time
+  # (3000 ms, or the value of the field `retry`). The Standard permits more:
+  # "Optionally, wait some more. In particular, if the previous attempt
+  # failed, then user agents might introduce an exponential backoff delay".
+  # Thus:
+  #
+  #   * the wait is at least the setting
+  #     `event_source_min_reconnection_time` (500 ms by default, as
+  #     `MIN_RECONNECTION_TIME_VALUE` of Firefox). A server that sends
+  #     `retry: 0` and then closes each connection thus cannot make the
+  #     event source connect again with no wait;
+  #   * an attempt fails when its fetch gives a network error before a
+  #     response. After the first failed attempt, the wait is the
+  #     reconnection time. Each next failed attempt in a row doubles the
+  #     wait, up to the setting `event_source_max_backoff` (60000 ms by
+  #     default). A wait is never shorter than the reconnection time. A
+  #     response that opens the connection starts the count again;
+  #   * a wait longer than `@max_wait` is `@max_wait`.
+  #
+  # The process reads the settings when the event source is made.
+  #
+  # ## The size of an event
+  #
+  # The Standard has no limit for a line or for the data of an event. The
+  # setting `event_source_max_event_size` (`:infinity` by default) is the
+  # largest size of a line and of the data of one event, in bytes. A larger
+  # one fails the connection: see `too_large/2`.
 
   use GenServer, restart: :temporary
 
@@ -94,6 +124,11 @@ defmodule Web.Internal.EventSource do
   # size: half of the 64 KiB that the process of the request keeps.
   @credit_step 32_768
 
+  # The largest count of failed attempts in a row. The wait of the backoff
+  # is the reconnection time times 2^(count - 1): from this count, it is
+  # longer than `@max_wait` for each reconnection time that is not 0.
+  @max_failures 33
+
   # ---------------------------------------------------------------------------
   # Functions for the process that has a handle
   # ---------------------------------------------------------------------------
@@ -112,9 +147,20 @@ defmodule Web.Internal.EventSource do
     # timing buffer gets the entry of each fetch. Only an HTTP(S) fetch has
     # an entry.
     global = if url.protocol in ["http:", "https:"], do: PerformanceTimeline.resources(true)
-    argument = {url, with_credentials, ready, holder, global, EventLoop.host()}
+    argument = {url, with_credentials, ready, holder, global, EventLoop.host(), settings()}
     pid = MessageTarget.start_server(__MODULE__, argument)
     handle(pid, url, with_credentials, ready)
+  end
+
+  # The settings, in the calling process: a value that is not valid raises
+  # `ArgumentError` there. See "The wait before a new connection" and "The
+  # size of an event" above.
+  defp settings do
+    %{
+      min_wait: Web.Application.event_source_min_reconnection_time(),
+      max_backoff: Web.Application.event_source_max_backoff(),
+      max_event_size: Web.Application.event_source_max_event_size()
+    }
   end
 
   defp handle(pid, url, with_credentials, ready) do
@@ -148,7 +194,7 @@ defmodule Web.Internal.EventSource do
   def start_link(argument), do: GenServer.start_link(__MODULE__, argument)
 
   @impl true
-  def init({url, with_credentials, ready, holder, global, loop}) do
+  def init({url, with_credentials, ready, holder, global, loop, settings}) do
     Process.flag(:message_queue_data, :off_heap)
     if global, do: ResourceTiming.act_for(global, "other")
     :ok = Store.start_local()
@@ -161,6 +207,11 @@ defmodule Web.Internal.EventSource do
       holder_monitor: Process.monitor(holder),
       request: nil,
       reconnection_time: @reconnection_time,
+      # The count of failed attempts in a row.
+      failures: 0,
+      min_wait: settings.min_wait,
+      max_backoff: settings.max_backoff,
+      max_event_size: settings.max_event_size,
       last_event_id: "",
       conn: :none,
       # The event loop of the global object of the holder, or `nil`.
@@ -177,7 +228,7 @@ defmodule Web.Internal.EventSource do
   def handle_continue(:connect, state) do
     case request(state) do
       {:ok, request} -> {:noreply, fetch(%{state | request: request})}
-      :error -> {:noreply, fail(state)}
+      :error -> {:noreply, fail(state, @connecting)}
     end
   end
 
@@ -302,16 +353,18 @@ defmodule Web.Internal.EventSource do
   # The steps "processResponse" of the constructor. The fetch of an event
   # source has no signal: only `close/1` aborts it, and the process then
   # stops. Thus no aborted network error comes here.
+  # A network error before the response is a failed attempt: see "The
+  # wait before a new connection" above.
   defp process_response(state, {:rejected, reason}) do
     if futile?(state.url, reason),
-      do: fail(state),
-      else: reestablish(state, @connecting)
+      do: fail(state, @connecting),
+      else: reestablish(%{state | failures: min(state.failures + 1, @max_failures)}, @connecting)
   end
 
   defp process_response(state, {:fulfilled, response}) do
     if response.status == 200 and event_stream?(response.headers),
-      do: state |> announce() |> read_body(response),
-      else: fail(state)
+      do: %{state | failures: 0} |> announce() |> read_body(response),
+      else: fail(state, @connecting)
   end
 
   # "Reestablish the connection, unless the user agent knows that to be
@@ -338,7 +391,7 @@ defmodule Web.Internal.EventSource do
   # is the origin of the final URL of the response.
   defp read_body(state, response) do
     read = %{
-      parser: EventStream.new(state.last_event_id),
+      parser: EventStream.new(state.last_event_id, state.max_event_size),
       origin: response.url |> Web.URL.new() |> Web.URL.origin(),
       unread: 0
     }
@@ -354,16 +407,37 @@ defmodule Web.Internal.EventSource do
       # memory, thus the read does not fail.
       _complete ->
         {:fulfilled, bytes} = Web.Promise.wait(Web.Response.bytes(response))
-        {state, _read} = parse(%{state | conn: :none}, read, Web.Uint8Array.to_binary(bytes))
-        reestablish(state, @open)
+
+        case parse(%{state | conn: :none}, read, Web.Uint8Array.to_binary(bytes)) do
+          {state, :too_large} -> fail(state, @open)
+          {state, _read} -> reestablish(state, @open)
+        end
     end
   end
 
   # The bytes of a piece. The process gives them back after the listeners
   # of their events returned.
   defp read_bytes(state, read, bytes) do
-    {state, read} = parse(state, read, bytes)
-    credit(%{state | conn: {:reading, %{read | unread: read.unread + byte_size(bytes)}}})
+    case parse(state, read, bytes) do
+      {state, :too_large} ->
+        too_large(state, read)
+
+      {state, read} ->
+        credit(%{state | conn: {:reading, %{read | unread: read.unread + byte_size(bytes)}}})
+    end
+  end
+
+  # A line or the data of an event that is larger than the setting
+  # `event_source_max_event_size`: the steps "fail the connection", not
+  # "reestablish the connection". A new connection would give the same
+  # stream, and the Standard lets a user agent fail the connection when it
+  # knows that a new attempt is futile ("unless the user agent knows that to
+  # be futile"). The process of the request stops: its connection closes,
+  # and no byte of the body stays.
+  defp too_large(state, read) do
+    Process.demonitor(read.tag, [:flush])
+    Process.exit(read.holder, :kill)
+    fail(state, @open)
   end
 
   # The bytes go back in steps of `@credit_step`, when no task waits.
@@ -379,10 +453,15 @@ defmodule Web.Internal.EventSource do
 
   defp credit(state), do: state
 
+  # The actions of the bytes. After the action `:too_large`, the last one,
+  # the result has no parser.
   defp parse(state, read, bytes) do
     {actions, parser} = EventStream.parse(read.parser, bytes)
-    state = Enum.reduce(actions, state, &act(&2, read.origin, &1))
-    {state, %{read | parser: parser}}
+
+    Enum.reduce(actions, {state, %{read | parser: parser}}, fn
+      :too_large, {state, _read} -> {state, :too_large}
+      action, {state, read} -> {act(state, read.origin, action), read}
+    end)
   end
 
   # The field `retry` sets the reconnection time.
@@ -444,19 +523,26 @@ defmodule Web.Internal.EventSource do
   defp run_task(state, {:reestablish, from}) do
     if transition(state, from, @connecting) == :ok do
       fire(state, Web.Event.__create__("error", target: state.handle))
-      time = min(state.reconnection_time, @max_wait)
-      %{state | conn: {:waiting, :erlang.start_timer(time, self(), :reconnect)}}
+      %{state | conn: {:waiting, :erlang.start_timer(wait(state), self(), :reconnect)}}
     else
       state
     end
   end
 
-  # The task of "fail the connection".
-  defp run_task(state, :fail) do
-    if transition(state, @connecting, @closed) == :ok,
+  # The task of "fail the connection". `from` is the ready state that this
+  # process wrote last when the task runs.
+  defp run_task(state, {:fail, from}) do
+    if transition(state, from, @closed) == :ok,
       do: fire(state, Web.Event.__create__("error", target: state.handle))
 
     state
+  end
+
+  # The time of the wait: see "The wait before a new connection" above.
+  defp wait(state) do
+    base = max(state.reconnection_time, state.min_wait)
+    backoff = base * Integer.pow(2, max(state.failures - 1, 0))
+    backoff |> min(state.max_backoff) |> max(base) |> min(@max_wait)
   end
 
   # The task after the wait: a fetch of the request, with the header
@@ -479,9 +565,9 @@ defmodule Web.Internal.EventSource do
     }
   end
 
-  # The steps "fail the connection". The event source does not connect
-  # again.
-  defp fail(state), do: queue_task(%{state | conn: :none}, :fail)
+  # The steps "fail the connection" from the ready state `from`. The event
+  # source does not connect again.
+  defp fail(state, from), do: queue_task(%{state | conn: :none}, {:fail, from})
 
   # A change of the ready state, unless it is CLOSED. `close/1` is the only
   # other writer, and it writes CLOSED.

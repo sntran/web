@@ -38,27 +38,56 @@ defmodule Web.Internal.EventStream do
   #   * `{:dispatch, id, type, data}`: the steps "dispatch the event". The
   #     event source sets its last event ID string to `id` (step 1). `data`
   #     is `nil` when the data buffer was empty (step 2): there is no
-  #     event. Else `type` is the type of the event.
+  #     event. Else `type` is the type of the event;
+  #   * `:too_large`: a line, or the data of one event, is larger than the
+  #     limit of `new/2`. The parser stops at that point: it gives no
+  #     action for the bytes after it, now or in a later call, and it keeps
+  #     no bytes of the line or of the event. The event source fails the
+  #     connection.
   #
   # At the end of the body, the event source drops the parser: an event
   # with no blank line after it is not dispatched.
+  #
+  # ## The memory
+  #
+  # The data buffer is one binary: each field `data` appends its value, and
+  # an LF before each value after the first. A short line thus costs its
+  # bytes, not a list cell and a binary. The data buffer, the start of a
+  # line, the type, and the ID never refer to a chunk of the body: an
+  # append copies the bytes, and `text/1` copies a value of a larger chunk.
+  # With a limit, the parser examines the size of the start of a line
+  # before it appends a chunk, and the size of the data buffer before it
+  # appends a value.
 
   alias Web.Internal.Ascii
 
-  defstruct phase: :bom, pending: "", skip_lf: false, data: [], type: "", id: ""
+  defstruct phase: :bom,
+            pending: "",
+            skip_lf: false,
+            data: nil,
+            type: "",
+            id: "",
+            limit: :infinity
 
+  @typedoc """
+  The state of the parser. `data` is the data buffer with no LF at its
+  end, or `nil` when the data buffer is empty. `limit` is the largest size
+  of a line and of the data of one event, in bytes.
+  """
   @type t :: %__MODULE__{
-          phase: :bom | :lines,
+          phase: :bom | :lines | :stopped,
           pending: binary(),
           skip_lf: boolean(),
-          data: [String.t()],
+          data: binary() | nil,
           type: String.t(),
-          id: String.t()
+          id: String.t(),
+          limit: pos_integer() | :infinity
         }
 
   @type action ::
           {:retry, 0..4_294_967_295}
           | {:dispatch, String.t(), String.t() | nil, String.t() | nil}
+          | :too_large
 
   @bom <<0xEF, 0xBB, 0xBF>>
   @replacement "�"
@@ -70,12 +99,17 @@ defmodule Web.Internal.EventStream do
   @doc """
   A parser for a new stream. The last event ID buffer starts with the last
   event ID string of the event source: see `Web.Internal.EventSource`.
+  `limit` is the largest size of a line and of the data of one event, in
+  bytes: a larger one gives the action `:too_large`.
   """
-  @spec new(String.t()) :: t()
-  def new(last_event_id \\ ""), do: %__MODULE__{id: last_event_id}
+  @spec new(String.t(), pos_integer() | :infinity) :: t()
+  def new(last_event_id \\ "", limit \\ :infinity),
+    do: %__MODULE__{id: last_event_id, limit: limit}
 
   @doc "Parses the next bytes of the stream. Returns the actions and the new parser."
   @spec parse(t(), binary()) :: {[action()], t()}
+  def parse(%__MODULE__{phase: :stopped} = stream, _bytes), do: {[], stream}
+
   def parse(%__MODULE__{phase: :bom, pending: pending} = stream, bytes) do
     case pending <> bytes do
       @bom <> rest -> lines(%{stream | phase: :lines, pending: ""}, rest)
@@ -96,19 +130,43 @@ defmodule Web.Internal.EventStream do
   defp scan(stream, bytes, acc) do
     case :binary.match(bytes, ["\r", "\n"]) do
       :nomatch ->
-        {Enum.reverse(acc), %{stream | pending: stream.pending <> bytes}}
+        if over?(stream, byte_size(stream.pending) + byte_size(bytes)),
+          do: too_large(stream, acc),
+          else: {Enum.reverse(acc), %{stream | pending: stream.pending <> bytes}}
 
       {at, 1} ->
-        <<head::binary-size(^at), char, rest::binary>> = bytes
-        line = if stream.pending == "", do: head, else: stream.pending <> head
-        {acc, stream} = line(%{stream | pending: ""}, line, acc)
+        if over?(stream, byte_size(stream.pending) + at),
+          do: too_large(stream, acc),
+          else: scan_line(stream, bytes, at, acc)
+    end
+  end
 
+  defp scan_line(stream, bytes, at, acc) do
+    <<head::binary-size(^at), char, rest::binary>> = bytes
+    line = if stream.pending == "", do: head, else: stream.pending <> head
+
+    case line(%{stream | pending: ""}, line, acc) do
+      {[:too_large | _acc] = acc, stream} ->
+        {Enum.reverse(acc), stream}
+
+      {acc, stream} ->
         case {char, rest} do
           {?\r, ""} -> {Enum.reverse(acc), %{stream | skip_lf: true}}
           {?\r, "\n" <> rest} -> scan(stream, rest, acc)
           {_char, rest} -> scan(stream, rest, acc)
         end
     end
+  end
+
+  defp stop(stream), do: %{stream | phase: :stopped, pending: "", data: nil}
+
+  defp over?(%{limit: :infinity}, _size), do: false
+  defp over?(%{limit: limit}, size), do: size > limit
+
+  # The parser stops: the action `:too_large` is the last action, and the
+  # parser keeps no bytes of the line or of the event.
+  defp too_large(stream, acc) do
+    {Enum.reverse([:too_large | acc]), stop(stream)}
   end
 
   # The steps for each line: a blank line dispatches the event, a line that
@@ -128,7 +186,15 @@ defmodule Web.Internal.EventStream do
   # The steps "process the field". The names are compared with no case
   # folding.
   defp field(stream, "event", value, acc), do: {acc, %{stream | type: text(value)}}
-  defp field(stream, "data", value, acc), do: {acc, %{stream | data: [value | stream.data]}}
+
+  defp field(%{data: nil} = stream, "data", value, acc),
+    do: {acc, %{stream | data: :binary.copy(value)}}
+
+  defp field(stream, "data", value, acc) do
+    if over?(stream, byte_size(stream.data) + 1 + byte_size(value)),
+      do: {[:too_large | acc], stop(stream)},
+      else: {acc, %{stream | data: <<stream.data::binary, ?\n, value::binary>>}}
+  end
 
   defp field(stream, "id", value, acc) do
     case :binary.match(value, <<0>>) do
@@ -162,18 +228,17 @@ defmodule Web.Internal.EventStream do
     end
   end
 
-  # The steps "dispatch the event". The data buffer is a list of the values
-  # of the fields `data`, the last one first: each one is followed by an LF,
-  # and the last LF goes away (step 3). An empty data buffer gives no event,
-  # but the last event ID string changes (step 1 comes before step 2).
-  defp dispatch(%{data: []} = stream, acc) do
+  # The steps "dispatch the event". The data buffer has an LF between two
+  # values and no LF at its end: the last LF of the Standard goes away (step
+  # 3). An empty data buffer gives no event, but the last event ID string
+  # changes (step 1 comes before step 2).
+  defp dispatch(%{data: nil} = stream, acc) do
     {[{:dispatch, stream.id, nil, nil} | acc], %{stream | type: ""}}
   end
 
   defp dispatch(stream, acc) do
     type = if stream.type == "", do: "message", else: stream.type
-    data = stream.data |> Enum.reverse() |> Enum.intersperse("\n") |> IO.iodata_to_binary()
-    {[{:dispatch, stream.id, type, text(data)} | acc], %{stream | data: [], type: ""}}
+    {[{:dispatch, stream.id, type, text(stream.data)} | acc], %{stream | data: nil, type: ""}}
   end
 
   # The steps "UTF-8 decode" for the bytes of a value: each sequence that is

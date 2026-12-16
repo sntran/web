@@ -13,6 +13,7 @@ defmodule Web.EventSourceTest do
   doctest Web.EventSource
 
   @stream [{"content-type", "text/event-stream"}]
+  @closing [{"connection", "close"} | @stream]
 
   setup do
     port = Server.start(self())
@@ -61,6 +62,21 @@ defmodule Web.EventSourceTest do
   # The state of the process: a call that it answers after its earlier
   # messages.
   defp state(source), do: :sys.get_state(source.address)
+
+  # The rest of the time of the wait, in milliseconds.
+  defp wait_of(source) do
+    assert {:waiting, timer} = state(source).conn
+    :erlang.read_timer(timer)
+  end
+
+  # Ends the wait with the message of the timer, and gives the connection
+  # of the next request. A timer that came already is in the mailbox.
+  defp end_wait(source) do
+    assert {:waiting, timer} = state(source).conn
+    if :erlang.cancel_timer(timer), do: send(source.address, {:timeout, timer, :reconnect})
+    assert_receive {:event_stream_request, conn, _request}
+    conn
+  end
 
   defp monitor(source), do: Process.monitor(source.address)
 
@@ -578,6 +594,62 @@ defmodule Web.EventSourceTest do
       assert_receive {:event, "error", _event, 0}
       assert %{conn: {:waiting, timer}, reconnection_time: 3_000} = state(source)
       assert :erlang.read_timer(timer) in 2_000..3_000
+      EventSource.close(source)
+    end
+
+    # The HTML Standard permits more wait after a failed attempt: see "The
+    # wait before a new connection" in `Web.Internal.EventSource`. The
+    # longest wait of the backoff is 60000 ms by default.
+    #
+    # Each response has `connection: close`: a network error on a connection
+    # that the client used before would be a new attempt of the fetch layer.
+    test "each failed attempt in a row doubles the wait, up to 60000 ms", %{url: url} do
+      {source, conn, _request} = connect(url)
+      :ok = Server.respond(conn, 200, @closing)
+      assert_receive {:event, "open", _event, 1}
+      :ok = Server.chunk(conn, "retry: 10000\n")
+      :ok = Server.finish(conn)
+      assert_receive {:event, "error", _event, 0}
+      assert wait_of(source) in 9_000..10_000
+
+      for expected <- [10_000, 20_000, 40_000, 60_000, 60_000] do
+        conn = end_wait(source)
+        :ok = Server.drop(conn)
+        assert_receive {:event, "error", _event, 0}
+        assert wait_of(source) in (expected - 1_000)..expected
+      end
+
+      # A response that opens the connection starts the count again.
+      conn = end_wait(source)
+      :ok = Server.respond(conn, 200, @closing)
+      assert_receive {:event, "open", _event, 1}
+      assert state(source).failures == 0
+      :ok = Server.finish(conn)
+      assert_receive {:event, "error", _event, 0}
+      assert wait_of(source) in 9_000..10_000
+
+      conn = end_wait(source)
+      :ok = Server.drop(conn)
+      assert_receive {:event, "error", _event, 0}
+      assert wait_of(source) in 9_000..10_000
+      EventSource.close(source)
+    end
+
+    test "the backoff does not make a wait shorter than the reconnection time", %{url: url} do
+      {source, conn, _request} = connect(url)
+      :ok = Server.respond(conn, 200, @closing)
+      assert_receive {:event, "open", _event, 1}
+      :ok = Server.chunk(conn, "retry: 100000\n")
+      :ok = Server.finish(conn)
+      assert_receive {:event, "error", _event, 0}
+      conn = end_wait(source)
+      :ok = Server.drop(conn)
+      assert_receive {:event, "error", _event, 0}
+      conn = end_wait(source)
+      :ok = Server.drop(conn)
+      assert_receive {:event, "error", _event, 0}
+      assert %{failures: 2, conn: {:waiting, timer}} = state(source)
+      assert :erlang.read_timer(timer) in 99_000..100_000
       EventSource.close(source)
     end
 

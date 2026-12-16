@@ -2384,6 +2384,28 @@ All notable changes to this project are documented in this file.
   event `error`, and the ready state stayed OPEN. The cost of the
   conversion also grew faster than the length: 1,000,000 digits used the
   processor for approximately 0.2 seconds.
+- `Web.EventSource` waits before each new connection for 500 ms at least,
+  the setting `config :web, event_source_min_reconnection_time: ms`.
+  After a network error before the response, each next failed attempt in
+  a row doubles the wait, up to the setting
+  `config :web, event_source_max_backoff: ms` (60000 ms by default), as
+  the exponential backoff that the HTML Standard permits. Before, a
+  server that sent `retry: 0` and ended each body at once, or a server
+  that closed each connection, got a new request with no wait: the event
+  source used the processor and the network with no stop. In a test with
+  `retry: 0`, 4 new connections took 4 ms before, and 2 seconds now.
+  `tla/EventSource.tla` has the backoff, and its
+  model check finds a wait with no backoff, a backoff with no limit, and
+  a count that an open connection does not start again.
+- `Web.EventSource` has a setting for the size of an event:
+  `config :web, event_source_max_event_size: bytes`. A line of the stream,
+  or the data of one event, that is larger than the setting fails the
+  connection: the ready state becomes CLOSED, the event `error` fires, the
+  connection closes, and the event source keeps none of its bytes. The
+  default is `:infinity`, thus the behavior does not change: a server can
+  send a line with no end, or an event with no end, that fills the memory
+  of the event source. The data buffer of the parser is now one binary,
+  with no list of the values of the fields `data`.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

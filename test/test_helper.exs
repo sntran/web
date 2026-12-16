@@ -128,6 +128,11 @@ end
 # one. Thus the result of a test does not depend on the machine.
 Application.put_env(:web, :proxy, nil)
 
+# The tests of `Web.EventSource` send `retry: 0`, thus the event source
+# connects again with no wait. The default minimum wait of 500 ms would
+# make them slow. A test of the minimum sets the setting itself.
+Application.put_env(:web, :event_source_min_reconnection_time, 0)
+
 # The handler of `:logger` that sends the reports of errors to the tests:
 # see `Web.Test.ReportForwarder`.
 :ok = Web.Test.ReportForwarder.start()

@@ -170,4 +170,58 @@ defmodule Web.Application do
   def send_timeout do
     Application.get_env(:web, :send_timeout, @default_send_timeout)
   end
+
+  @default_event_source_min_reconnection_time 500
+  @default_event_source_max_backoff 60_000
+
+  @doc false
+  # The shortest wait of `Web.EventSource` before a new connection, in
+  # milliseconds: a field `retry` with a smaller value gives this wait.
+  # Raises `ArgumentError` for a value that is not a non-negative integer.
+  @spec event_source_min_reconnection_time() :: non_neg_integer()
+  def event_source_min_reconnection_time do
+    time_setting!(
+      :event_source_min_reconnection_time,
+      @default_event_source_min_reconnection_time
+    )
+  end
+
+  @doc false
+  # The longest wait of the backoff of `Web.EventSource` after failed
+  # attempts in a row, in milliseconds. The backoff never makes a wait
+  # shorter than the reconnection time. Raises `ArgumentError` for a value
+  # that is not a non-negative integer.
+  @spec event_source_max_backoff() :: non_neg_integer()
+  def event_source_max_backoff do
+    time_setting!(:event_source_max_backoff, @default_event_source_max_backoff)
+  end
+
+  defp time_setting!(key, default) do
+    case Application.get_env(:web, key, default) do
+      time when is_integer(time) and time >= 0 ->
+        time
+
+      time ->
+        raise ArgumentError,
+              "The setting #{inspect(key)} of :web must be a non-negative integer, " <>
+                "got: #{inspect(time)}"
+    end
+  end
+
+  @doc false
+  # The largest size of a line and of the data of one event of
+  # `Web.EventSource`, in bytes: a positive integer, or `:infinity` (the
+  # default) for no limit. Raises `ArgumentError` for a different value.
+  @spec event_source_max_event_size() :: pos_integer() | :infinity
+  def event_source_max_event_size do
+    case Application.get_env(:web, :event_source_max_event_size, :infinity) do
+      size when (is_integer(size) and size > 0) or size == :infinity ->
+        size
+
+      size ->
+        raise ArgumentError,
+              "The setting :event_source_max_event_size of :web must be a positive " <>
+                "integer or :infinity, got: #{inspect(size)}"
+    end
+  end
 end

@@ -1247,6 +1247,19 @@ the limit of each read of the stream: a server that sends no event for a
 longer time must send a comment line (`:`). The setting `:proxy` applies
 to the fetch of an event source.
 
+The wait before a new connection is never shorter than a minimum, thus a
+server that sends `retry: 0` and ends the body at once does not get a new
+request with no wait. After a network error before the response, each
+next failed attempt in a row doubles the wait, as the exponential backoff
+that the HTML Standard permits. The Standard has no limit for the size of
+an event: a setting gives one.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `config :web, event_source_min_reconnection_time: ms` | 500 ms | The shortest wait before a new connection. A smaller reconnection time (the field `retry`) gives this wait. `0` gives no minimum. |
+| `config :web, event_source_max_backoff: ms` | 60000 ms | The longest wait of the backoff. The first failed attempt waits the reconnection time, and each next one in a row doubles it, but a wait is never shorter than the reconnection time. A response that opens the connection starts the count again. `0` gives no backoff. |
+| `config :web, event_source_max_event_size: bytes` | `:infinity` | The largest line of the stream and the largest data of one event, in bytes. A larger one fails the connection (the ready state becomes `closed/0` and the event `error` fires), and the event source keeps none of its bytes. `:infinity` gives no limit. |
+
 `Web.Console` has the functions of `console` for the `Logger` of Elixir:
 the levels, the format of the Console Standard, tables, groups, timers,
 and counters. `Web.Performance` has `now/0`, marks, and measures of the
@@ -1905,7 +1918,7 @@ easy to make and hard to find with an example test:
 | `StreamTransfer.tla` | The transfer of a stream: the chunks in their sequence, the close, the cancel, the abort, and the error on the two sides, a chunk that cannot be cloned, and the stop of each process. |
 | `WebLocks.tla`       | The lock manager of the Web Locks API: one holder of an exclusive lock, no shared holder with an exclusive holder, the grant order, `steal`, `if_available`, the abort by a signal, and the stops of a client and of a callback. |
 | `BroadcastChannel.tla` | The channels of one name, with a channel that is slow.   |
-| `EventSource.tla`    | The processing model of an event source: one fetch at a time, the ready state, the last event ID in each request, no event or fetch after the close, no new connection after a failure, and the stop. |
+| `EventSource.tla`    | The processing model of an event source: one fetch at a time, the ready state, the last event ID in each request, no event or fetch after the close, no new connection after a failure, the backoff of the wait after failed attempts, the fail for an event that is too large, and the stop. |
 | `WebSocket.tla`      | The life of a `WebSocket` and of a `WebSocketStream`: the ready state, one close frame from each side, no frame after the close frame, the closing timers, `bufferedAmount`, the events, the backpressure of the readable side, and the stop of the holder. |
 | `Disposal.tla`       | The blocks of `using`: each resource is released one time. |
 | `Console.tla`        | The groups, the timers, and the counters of the console.   |

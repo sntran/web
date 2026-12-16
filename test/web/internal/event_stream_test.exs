@@ -10,9 +10,9 @@ defmodule Web.Internal.EventStreamTest do
   @max_retry 4_294_967_295
 
   # Parses the chunks, one at a time, and gives all the actions.
-  defp parse(chunks, last_event_id \\ "") do
+  defp parse(chunks, last_event_id \\ "", limit \\ :infinity) do
     {actions, _parser} =
-      Enum.reduce(chunks, {[], EventStream.new(last_event_id)}, fn chunk, {acc, parser} ->
+      Enum.reduce(chunks, {[], EventStream.new(last_event_id, limit)}, fn chunk, {acc, parser} ->
         {actions, parser} = EventStream.parse(parser, chunk)
         {acc ++ actions, parser}
       end)
@@ -410,6 +410,124 @@ defmodule Web.Internal.EventStreamTest do
 
     test "a comment has no effect" do
       assert events(parse([":data:a\n\n:\ndata:b\n\n"])) == [{"message", "b", ""}]
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # The limit of a line and of the data of one event
+  # ---------------------------------------------------------------------------
+
+  # True when a line of the stream, or the data of one event, is larger
+  # than the limit. The sizes are in bytes, before "UTF-8 decode". A BOM
+  # at the start is not a part of a line, and the line with no end at the
+  # end of the stream counts. The start of a BOM, with no more bytes, is
+  # not a line yet.
+  defp too_large?(bytes, _limit) when bytes in [<<0xEF>>, <<0xEF, 0xBB>>], do: false
+
+  defp too_large?(bytes, limit) do
+    text =
+      case bytes do
+        <<0xEF, 0xBB, 0xBF, rest::binary>> -> rest
+        bytes -> bytes
+      end
+
+    lines = String.split(text, ~r/\r\n|\r|\n/)
+
+    Enum.any?(lines, &(byte_size(&1) > limit)) or
+      lines
+      |> Enum.drop(-1)
+      |> Enum.scan(nil, &data_size/2)
+      |> Enum.any?(&(&1 != nil and &1 > limit))
+  end
+
+  # The size of the data buffer after a line, with no LF at its end. nil
+  # is an empty data buffer.
+  defp data_size("", _size), do: nil
+
+  defp data_size(line, size) do
+    case String.split(line, ":", parts: 2) do
+      ["data", " " <> value] -> data_size_add(size, value)
+      ["data", value] -> data_size_add(size, value)
+      ["data"] -> data_size_add(size, "")
+      _other -> size
+    end
+  end
+
+  defp data_size_add(nil, value), do: byte_size(value)
+  defp data_size_add(size, value), do: size + 1 + byte_size(value)
+
+  # A stream of short fields `data` and some blank lines: the data of an
+  # event can be larger than each line.
+  defp data_stream do
+    line = one_of([constant(""), map(string(?a..?c, max_length: 4), &("data:" <> &1))])
+    map(list_of(line, max_length: 12), &Enum.map_join(&1, "\n", fn line -> line end))
+  end
+
+  describe "the limit" do
+    property "the parser stops with :too_large only when a line or data is larger" do
+      check all(
+              bytes <- one_of([stream(), data_stream()]),
+              limit <- integer(1..40),
+              sizes <- list_of(integer(0..6), max_length: 20)
+            ) do
+        limited = parse(split(bytes, sizes), "", limit)
+        full = parse([bytes])
+
+        if too_large?(bytes, limit) do
+          # The actions before the stop are those with no limit.
+          assert List.last(limited) == :too_large
+          before = Enum.drop(limited, -1)
+          assert before == Enum.take(full, length(before))
+        else
+          assert limited == full
+        end
+      end
+    end
+
+    test "a line larger than the limit gives :too_large, after the actions before it" do
+      {actions, parser} = EventStream.parse(EventStream.new("", 10), "data:a\n\ndata:123456\n")
+      assert actions == [{:dispatch, "", "message", "a"}, :too_large]
+      assert %{phase: :stopped, pending: "", data: nil} = parser
+    end
+
+    test "a line with no end that grows larger than the limit gives :too_large" do
+      {[], parser} = EventStream.parse(EventStream.new("", 10), "data:")
+      {[], parser} = EventStream.parse(parser, "12345")
+      assert parser.pending == "data:12345"
+      assert {[:too_large], %{pending: ""}} = EventStream.parse(parser, "6")
+    end
+
+    test "data larger than the limit gives :too_large, and the parser keeps no data" do
+      {[], parser} = EventStream.parse(EventStream.new("", 10), "data:12345\n")
+      assert parser.data == "12345"
+      {[], parser} = EventStream.parse(parser, "data:1234\n")
+      assert parser.data == "12345\n1234"
+      assert {[:too_large], %{data: nil}} = EventStream.parse(parser, "data:\n")
+    end
+
+    test "a line and data of the size of the limit are accepted" do
+      chunk = "data:1234567890\n\ndata:1234567\ndata:1234567\n\n"
+
+      assert parse([chunk], "", 15) == [
+               {:dispatch, "", "message", "1234567890"},
+               {:dispatch, "", "message", "1234567\n1234567"}
+             ]
+    end
+
+    test "after :too_large, the parser gives no actions" do
+      {[:too_large], parser} = EventStream.parse(EventStream.new("", 5), "data:1\n")
+      assert EventStream.parse(parser, "\n\nretry:1\n") == {[], parser}
+    end
+
+    test "a BOM at the start is not a part of the first line" do
+      assert parse([<<0xEF, 0xBB, 0xBF>> <> "data:1\n\n"], "", 6) == [
+               {:dispatch, "", "message", "1"}
+             ]
+    end
+
+    test "the limit :infinity is the default" do
+      assert EventStream.new().limit == :infinity
+      assert EventStream.new("7").limit == :infinity
     end
   end
 end

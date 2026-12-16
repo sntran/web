@@ -214,7 +214,13 @@ defmodule Web.PerformanceServerTimingTest do
             {"--1", 0.0},
             {"1e309", 0.0},
             {"1e500", 0.0},
-            {"1.8e308", 0.0}
+            {"1.8e308", 0.0},
+            {"1e0000000003", 1000.0},
+            {"1e1000000000", 0.0},
+            {"1e-1000000000", 0.0},
+            {"1e" <> String.duplicate("9", 100_000), 0.0},
+            {"1e-" <> String.duplicate("9", 100_000), 0.0},
+            {"0." <> String.duplicate("0", 2000) <> "1e2003", 100.0}
           ] do
         # The comparison is strict: -0.0 is not 0.0.
         assert {text, duration(text)} === {text, expected}

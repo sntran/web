@@ -2336,6 +2336,9 @@ All notable changes to this project are documented in this file.
   system, or `cacertfile` or `cacerts` in the setting
   `config :web, tls_options: [...]`. To stop the verification, put
   `verify: :verify_none` in that setting.
+- `Server-Timing`: an exponent of more than 9 digits in the value of `dur`
+  is not converted to an integer. A server could send a long exponent, and
+  the conversion took time that grows faster than the length.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

@@ -204,9 +204,17 @@ defmodule Web.PerformanceServerTiming do
 
     case digits(rest) do
       {"", _rest} -> 0
-      {digits, _rest} -> sign * String.to_integer(digits)
+      {digits, _rest} -> sign * exponent_value(String.trim_leading(digits, "0"))
     end
   end
+
+  # An exponent of more than 9 digits is 10^9 here. The result is the same:
+  # a header has much fewer than 10^9 digits, thus the value is out of the
+  # range of a double in each case. A long exponent from the server then
+  # costs no conversion of a large integer.
+  defp exponent_value(digits) when byte_size(digits) > 9, do: 1_000_000_000
+  defp exponent_value(""), do: 0
+  defp exponent_value(digits), do: String.to_integer(digits)
 
   defp exponent(_rest), do: 0
 

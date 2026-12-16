@@ -7,7 +7,15 @@ defmodule Bench.Socket.Server do
   # A server on the machine. The first byte of a connection selects the
   # work: "r" sends 64 MiB, and "w" reads until the client closes.
   def start(chunk, count) do
-    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, backlog: 64])
+    {:ok, listener} =
+      :gen_tcp.listen(0, [
+        :binary,
+        active: false,
+        reuseaddr: true,
+        backlog: 64,
+        ip: {127, 0, 0, 1}
+      ])
+
     {:ok, port} = :inet.port(listener)
     spawn(fn -> accept(listener, chunk, count) end)
     port

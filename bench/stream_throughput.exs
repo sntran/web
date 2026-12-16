@@ -59,7 +59,9 @@ defmodule Web.Benchmarks.StreamThroughput do
 
   # A server that sends the bytes with a content length.
   defp start_server do
-    {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+    {:ok, listen} =
+      :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
     {:ok, port} = :inet.port(listen)
 
     spawn(fn ->

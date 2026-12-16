@@ -910,6 +910,8 @@ The library does not read `HTTP_PROXY` in upper case, because a CGI server
 puts the request header `Proxy` in it ("httpoxy"). A variable with an empty
 value is not set. With `:system`, a connection to `localhost`, to a name
 that ends in `.localhost`, to 127.0.0.0/8, or to `::1` never uses a proxy.
+A name with a dot at its end is the same host as the name with no dot:
+`localhost.` also never uses a proxy.
 
 A proxy URL with no scheme has the scheme `http:`. A URL with no port has
 the port 80. The library has only the HTTP proxy. A proxy with a different
@@ -931,7 +933,10 @@ it can also be a list of texts. The case of a letter has no effect.
 | `example.com:8080`, `[::1]:443` | The entry, for this port only. |
 
 A name in the list does not match the addresses of the name: the library
-does not look up a name for the check.
+does not look up a name for the check. One dot at the end of a name, in the
+list or in the URL, has no effect, as in curl: the entry `example.com.`
+matches `example.com`, and the entry `example.com` matches
+`www.example.com.`. The entry `.` alone matches no host.
 
 How a connection goes through the proxy:
 

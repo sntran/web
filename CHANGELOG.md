@@ -2451,6 +2451,16 @@ All notable changes to this project are documented in this file.
   an internal virtual host, and a shared host at the new address could
   send the request to the virtual host of the first origin. A request to
   the same origin keeps the `Host` of the caller.
+- A host with one dot at its end (a fully qualified name of DNS, such as
+  `internal.example.` or `localhost.`) is the same host as the name with
+  no dot for the proxy rules: `no_proxy` and the rule that a host of the
+  machine never uses a proxy. An entry of `no_proxy` with a dot at its
+  end also matches the name with no dot. Before, a URL of a user with
+  such a host went through the proxy, also for a host of `no_proxy`: for
+  `http:`, the proxy got the full request in clear text, with its
+  `Authorization` and `Cookie` fields, and for `localhost.`, the proxy
+  connected to its own services on the loopback address. The entry `.`
+  alone matches no host.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

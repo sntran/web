@@ -177,14 +177,28 @@ defmodule Web.Socket.Proxy do
   defp get(:os, name), do: System.get_env(name)
   defp get(env, name), do: Map.get(env, name)
 
-  # The host in lower case, with no brackets.
+  # The host in lower case, with no brackets, and with no dot at its end.
+  # A name with a dot at its end is the same host as the name with no dot
+  # (a fully qualified name of DNS), thus the rules of the proxy apply to it
+  # as to the name with no dot, as in curl.
   defp name(host) when is_tuple(host), do: host |> :inet.ntoa() |> List.to_string()
-  defp name(host), do: host |> Address.hostname() |> Ascii.downcase()
+  defp name(host), do: host |> Address.hostname() |> Ascii.downcase() |> without_root()
+
+  # One dot at the end of a name goes away.
+  defp without_root(name) do
+    size = byte_size(name) - 1
+
+    case name do
+      <<rest::binary-size(^size), ?.>> -> rest
+      name -> name
+    end
+  end
 
   @doc """
-  Tells if a host (in lower case, with no brackets) is a host of the
-  machine: `localhost`, a name that ends in `.localhost`, 127.0.0.0/8, or
-  `::1`. With the setting `:system`, such a host never uses a proxy.
+  Tells if a host (in lower case, with no brackets, and with no dot at its
+  end) is a host of the machine: `localhost`, a name that ends in
+  `.localhost`, 127.0.0.0/8, or `::1`. With the setting `:system`, such a
+  host never uses a proxy.
   """
   @spec loopback?(String.t()) :: boolean()
   def loopback?("localhost"), do: true
@@ -229,7 +243,7 @@ defmodule Web.Socket.Proxy do
     * `*`: each host;
     * a name: the host with the name, and each subdomain of it. A name
       that starts with a dot (or with `*.`) is for the subdomains only, as
-      in Go;
+      in Go. One dot at the end of the name goes away, as in curl;
     * an IP address, or a CIDR block such as `10.0.0.0/8` or `fd00::/8`.
       An IPv6 address can have brackets;
     * and an optional `:port`: the entry is then only for that port.
@@ -303,12 +317,22 @@ defmodule Web.Socket.Proxy do
   end
 
   defp name_entry("*." <> name, port), do: name_entry("." <> name, port)
-  defp name_entry("." <> _rest = suffix, port), do: {:name, suffix, nil, port}
-  defp name_entry(name, port), do: {:name, "." <> name, name, port}
+  # The entry `.` alone is the root of DNS: it matches no host.
+  defp name_entry("." <> _rest = suffix, port) do
+    case without_root(suffix) do
+      "" -> nil
+      suffix -> {:name, suffix, nil, port}
+    end
+  end
+
+  defp name_entry(name, port) do
+    name = without_root(name)
+    {:name, "." <> name, name, port}
+  end
 
   @doc """
   Tells if an entry of a `no_proxy` list matches the host (in lower case,
-  with no brackets) and the port.
+  with no brackets, and with no dot at its end) and the port.
   """
   @spec no_proxy_match?([entry()], String.t(), :inet.port_number()) :: boolean()
   def no_proxy_match?(entries, name, port) do

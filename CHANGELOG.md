@@ -2393,6 +2393,13 @@ All notable changes to this project are documented in this file.
   encoding of that code point, in the path of a URL with an empty host and
   in an opaque host: `foo://%1é/` is `foo://%1%C3%A9/` now, as the URL
   Standard specifies.
+- The removal of the dot segments of a URL path costs linear time. Before,
+  each segment made a copy of the list of the segments: a relative URL of
+  100,000 segments used the processor for 54 seconds (now 0.1 seconds).
+  Also, a Windows drive letter `C|` that is the first segment of a file URL
+  stays after `..`, as the URL Standard specifies: `file:///C|/..` is
+  `file:///C:/` now (before `file:///`), and `file:///1:/..` is `file:///`
+  (before `file:///1:/`).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

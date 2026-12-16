@@ -821,7 +821,7 @@ defmodule Web.URL do
     path
     |> to_string()
     |> String.replace("\\", "/")
-    |> remove_dot_segments(true)
+    |> Parser.remove_dot_segments(true)
     |> Encoding.encode_path_component()
     |> normalize_file_drive_path()
     |> ensure_leading_slash(hostname)
@@ -832,7 +832,7 @@ defmodule Web.URL do
       path
       |> to_string()
       |> normalize_path_input(protocol)
-      |> remove_dot_segments(false)
+      |> Parser.remove_dot_segments(false)
       |> Encoding.encode_path_component()
 
     finalize_normalized_path(path, hostname, protocol, path_only_hierarchical_url?(url))
@@ -1108,42 +1108,6 @@ defmodule Web.URL do
         path
     end
   end
-
-  defp remove_dot_segments(path, preserve_drive_root?) do
-    raw_segments = String.split(path, "/", trim: false)
-
-    trailing_directory? =
-      raw_segments
-      |> List.last()
-      |> Kernel.||("")
-      |> then(&(dot_segment_type(&1) in [:single, :double]))
-
-    segments =
-      raw_segments
-      |> Enum.reduce([], fn
-        segment, acc ->
-          case dot_segment_type(segment) do
-            :single -> acc
-            :double -> pop_path_segment(acc, preserve_drive_root?)
-            :none -> acc ++ [segment]
-          end
-      end)
-
-    segments = if trailing_directory?, do: segments ++ [""], else: segments
-    Enum.join(segments, "/")
-  end
-
-  defp pop_path_segment([], _preserve_drive_root?), do: []
-  defp pop_path_segment([""], _preserve_drive_root?), do: [""]
-
-  defp pop_path_segment(["", drive], true)
-       when byte_size(drive) == 2 and binary_part(drive, 1, 1) == ":" do
-    ["", drive]
-  end
-
-  defp pop_path_segment(segments, _preserve_drive_root?), do: Enum.drop(segments, -1)
-
-  defp dot_segment_type(segment), do: Encoding.dot_segment_type(segment)
 
   defp maybe_bracket_ipv6(hostname) do
     if String.contains?(hostname, ":") do

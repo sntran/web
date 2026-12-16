@@ -427,6 +427,43 @@ defmodule Web.URLTest do
     assert Parser.parse("foo://host:80:90") == {:error, "Invalid URL host"}
   end
 
+  test "the dot segments of a path remove the segments before them" do
+    assert URL.new("http://a/b/c/../../d/./e/..").pathname == "/d/"
+    assert URL.new("http://a/../..").pathname == "/"
+    assert URL.new("../x/./y", "http://a/b/c").pathname == "/x/y"
+    # A Windows drive letter stays in a file URL.
+    assert URL.new("file:///C:/a/../../..").pathname == "/C:/"
+    assert URL.new("file:///C|/..").pathname == "/C:/"
+    assert URL.new("file:///ab/..").pathname == "/"
+    assert URL.new("file:///1:/..").pathname == "/"
+    assert URL.new("file:///a/C|/..").pathname == "/a/"
+    assert URL.new("file:///a/../C|/..").pathname == "/C:/"
+    # The setter of pathname removes the dot segments the same way.
+    assert URL.new("file:///") |> URL.pathname("C|/a/../..") |> URL.pathname() == "/C:/"
+    assert URL.new("http://a/") |> URL.pathname("/b/../../c/.") |> URL.pathname() == "/c/"
+  end
+
+  test "the parse of a path with many segments costs linear time" do
+    for make <- [
+          &("http://a.example/" <> String.duplicate("a/%/", &1)),
+          &("file:///" <> String.duplicate("a/%/", &1)),
+          &("http://a.example/" <> String.duplicate("a/%/../", &1))
+        ] do
+      small_cost = Cost.reductions(fn -> URL.parse(make.(10_000)) end)
+      large_cost = Cost.reductions(fn -> URL.parse(make.(20_000)) end)
+      assert large_cost < 2.5 * small_cost, "#{small_cost}, #{large_cost}"
+    end
+
+    small_cost = Cost.reductions(fn -> URL.parse(String.duplicate("a/", 10_000), "http://a/") end)
+    large_cost = Cost.reductions(fn -> URL.parse(String.duplicate("a/", 20_000), "http://a/") end)
+    assert large_cost < 2.5 * small_cost, "#{small_cost}, #{large_cost}"
+
+    url = URL.new("file:///")
+    small_cost = Cost.reductions(fn -> URL.pathname(url, String.duplicate("a/", 10_000)) end)
+    large_cost = Cost.reductions(fn -> URL.pathname(url, String.duplicate("a/", 20_000)) end)
+    assert large_cost < 2.5 * small_cost, "#{small_cost}, #{large_cost}"
+  end
+
   test "an opaque host encodes each code point after a \"%\"" do
     assert URL.hostname(URL.new("foo://%1é/")) == "%1%C3%A9"
     assert URL.hostname(URL.new("foo://%41%zz/")) == "%41%zz"

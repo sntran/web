@@ -624,129 +624,29 @@ defmodule Web.CompressionPBTTest do
   end
 end
 
-defmodule Web.CompressionRuntimeLogTest do
-  # The tests examine the log with `capture_log`, which adds a handler to
-  # the logger. Other tests add and remove logger handlers at the same time.
-  # Then the logger of Erlang/OTP can lose the handler of the capture: it
-  # handles a remove while an add is in progress, and then it puts back the
-  # list of handlers from before the add. The capture then gets no log. Thus
-  # these tests do not run at the same time as other tests.
-  use ExUnit.Case, async: false
+defmodule Web.DecompressionStreamFailureTest do
+  use ExUnit.Case, async: true
 
-  import ExUnit.CaptureLog
   import Web, only: [await: 1]
 
-  alias Web.AsyncContext
-  alias Web.CompressionStream
-  alias Web.Console
   alias Web.DecompressionStream
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultReader
   alias Web.WritableStream
   alias Web.WritableStreamDefaultWriter
 
-  describe "Uint8Array and invalid chunk inputs" do
-    test "runtime observation logs inherit async context metadata and console depth" do
-      user = AsyncContext.Variable.new(name: "user")
+  describe "a failure of zlib" do
+    test "DecompressionStream gives a zlib failure to the writer and to the reader" do
+      ds = DecompressionStream.new("gzip")
+      writer = WritableStream.get_writer(ds.writable)
 
-      log =
-        capture_log(fn ->
-          AsyncContext.Variable.run(user, "alice", fn ->
-            :logger.update_process_metadata(%{
-              request_id: "req-compress",
-              user: AsyncContext.Variable.get(user),
-              web_runtime_observe: true
-            })
+      # The transform of a chunk starts only when a read waits.
+      read = ds.readable |> ReadableStream.get_reader() |> ReadableStreamDefaultReader.read()
 
-            Console.group("secure proxy")
-
-            try do
-              ReadableStream.from(["hello"])
-              |> ReadableStream.pipe_through(CompressionStream.new("gzip"))
-              |> Enum.to_list()
-            after
-              Console.group_end()
-              :logger.set_process_metadata(%{})
-            end
-          end)
-        end)
-
-      assert log =~ "secure proxy"
-      assert log =~ "  CompressionStream write 5B user=alice"
-      assert log =~ "request_id: \"req-compress\""
-      assert log =~ "group_depth: 1"
-    end
-
-    test "CompressionStream logs runtime observation events with default user and no context suffix" do
-      log =
-        capture_log(fn ->
-          :logger.update_process_metadata(%{web_runtime_observe: true})
-
-          try do
-            ReadableStream.from(["hello world"])
-            |> ReadableStream.pipe_through(CompressionStream.new("gzip"))
-            |> ReadableStream.pipe_through(DecompressionStream.new("gzip"))
-            |> Enum.to_list()
-          after
-            :logger.set_process_metadata(%{})
-          end
-        end)
-
-      assert log =~ "CompressionStream write"
-      assert log =~ "user=unknown"
-      refute log =~ "metadata="
-    end
-
-    test "DecompressionStream logs runtime observation events with default user and no context suffix" do
-      log =
-        capture_log(fn ->
-          :logger.update_process_metadata(%{web_runtime_observe: true})
-
-          try do
-            compressed = :zlib.gzip("hello world")
-            source = ReadableStream.from([compressed])
-            decompressed = ReadableStream.pipe_through(source, DecompressionStream.new("gzip"))
-            assert Web.TestBytes.join(decompressed) == "hello world"
-          after
-            :logger.set_process_metadata(%{})
-          end
-        end)
-
-      assert log =~ "DecompressionStream write"
-      assert log =~ "user=unknown"
-      refute log =~ "metadata="
-    end
-
-    test "DecompressionStream logs zlib failures when runtime observation is enabled" do
-      log =
-        capture_log(fn ->
-          :logger.update_process_metadata(%{
-            group_depth: 1,
-            request_id: "req-decompress-error",
-            user: "alice",
-            web_runtime_observe: true
-          })
-
-          try do
-            ds = DecompressionStream.new("gzip")
-            writer = WritableStream.get_writer(ds.writable)
-
-            # The transform of a chunk starts only when a read waits.
-            read =
-              ds.readable |> ReadableStream.get_reader() |> ReadableStreamDefaultReader.read()
-
-            error = catch_exit(await(WritableStreamDefaultWriter.write(writer, "not gzip")))
-            assert %Web.TypeError{} = error
-            # The read gets the error of the stream.
-            assert catch_exit(await(read)) == error
-          after
-            :logger.set_process_metadata(%{})
-          end
-        end)
-
-      assert log =~ "DecompressionStream zlib failure"
-      assert log =~ "request_id: \"req-decompress-error\""
-      assert log =~ "group_depth: 1"
+      error = catch_exit(await(WritableStreamDefaultWriter.write(writer, "not gzip")))
+      assert %Web.TypeError{} = error
+      # The read gets the error of the stream.
+      assert catch_exit(await(read)) == error
     end
   end
 end

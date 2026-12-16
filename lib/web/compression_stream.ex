@@ -45,8 +45,6 @@ defmodule Web.CompressionStream do
 
   use Web.Stream
 
-  require Logger
-
   alias Web.CountQueuingStrategy
   alias Web.Internal.Brotli.Encoder
   alias Web.Internal.Bytes
@@ -119,7 +117,6 @@ defmodule Web.CompressionStream do
   @impl Web.Stream
   def write(chunk, ctrl, state) do
     bin = to_binary!(chunk, "CompressionStream")
-    maybe_log_runtime_event("write", byte_size(bin))
     {chunks, state} = compress(state, bin)
     enqueue_all(ctrl, chunks)
     {:ok, state}
@@ -129,7 +126,6 @@ defmodule Web.CompressionStream do
   # writable side does not need a reader, as in the Streams Standard.
   @impl Web.Stream
   def flush(ctrl, state) do
-    maybe_log_runtime_event("flush", 0)
     {final_chunks, state} = compress_end(state)
     enqueue_all(ctrl, final_chunks)
     {:ok, state}
@@ -192,33 +188,4 @@ defmodule Web.CompressionStream do
   end
 
   defp to_binary!(chunk, ctx), do: Bytes.to_binary!(chunk, ctx)
-
-  defp maybe_log_runtime_event(stage, bytes) do
-    metadata = runtime_metadata()
-
-    if Map.get(metadata, :web_runtime_observe, false) do
-      user = Map.get(metadata, :user, "unknown")
-
-      Logger.info(
-        runtime_log_prefix(metadata) <>
-          "CompressionStream #{stage} #{bytes}B user=#{user}#{runtime_context_suffix(metadata)}"
-      )
-    end
-  end
-
-  defp runtime_log_prefix(metadata) do
-    String.duplicate("  ", Map.get(metadata, :group_depth, 0))
-  end
-
-  defp runtime_metadata do
-    case :logger.get_process_metadata() do
-      current when is_map(current) -> current
-      _ -> %{}
-    end
-  end
-
-  defp runtime_context_suffix(metadata) do
-    context = Map.take(metadata, [:group_depth, :request_id, :user])
-    if context == %{}, do: "", else: " metadata=" <> inspect(context)
-  end
 end

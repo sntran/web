@@ -2219,6 +2219,10 @@ All notable changes to this project are documented in this file.
   SHA-256. Only that job runs the tests of ML-KEM and ML-DSA: the OpenSSL
   of the runner does not give them. The newest job of the matrix also
   builds the documents with `--warnings-as-errors`.
+- `Web.CompressionStream` and `Web.DecompressionStream` do not log each
+  write, each flush, and each zlib failure when the logger metadata of the
+  process has `web_runtime_observe: true`. No Standard has this log, and no
+  document told about it.
 
 ### Security
 

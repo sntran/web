@@ -2303,6 +2303,11 @@ All notable changes to this project are documented in this file.
   of a different length on HTTP/2 changed that integer back to text: a
   value of 256 KiB used the processor for approximately 0.13 seconds for
   each stream. The text of that error does not have the length now.
+- The dynamic table of the HPACK encoder of an HTTP/2 connection keeps a
+  copy of each name and value. Before, it kept the strings of the request
+  headers with no copy: a value that was a part of a larger binary, for
+  example a header of a response, kept that binary in memory as long as
+  the connection.
 - **Breaking:** a TLS socket from `Web.connect/2` or
   `Web.Socket.start_tls/1` verifies the certificate of the server and its
   host name. Before, the default was `verify: :verify_none`: the socket

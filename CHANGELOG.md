@@ -2281,6 +2281,19 @@ All notable changes to this project are documented in this file.
   9110, section 10.1.4), and `chunked` goes after the codings of the last
   field. Before, only the first field counted. The rules are the rules of
   Mint 1.12.
+- A certificate of the trust store is a trust anchor of a TLS connection
+  only when it is a CA certificate (basicConstraints with cA true) or a
+  self-signed certificate, and when it is valid now. The certificate of the
+  server is never a trust anchor. Before, the function `partial_chain` of
+  `fetch`, `Web.connect/2`, `Web.WebSocket`, `Web.WebSocketStream`, and
+  `Web.EventSource` accepted an end-entity certificate of `cacerts` or
+  `cacertfile` as a trust anchor, also when it was the certificate of the
+  server. Thus a holder of the key of a trusted end-entity certificate could
+  sign a certificate for a different host. Now a server whose end-entity
+  certificate is in the trust store, with no trusted CA, fails the
+  verification: put its CA in the trust store. An entry of the trust store
+  that does not decode is not a trust anchor, and does not cause an error.
+  This is the class of defect of CVE-2026-144982 in Mint.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

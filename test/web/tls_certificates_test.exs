@@ -41,6 +41,14 @@ defmodule Web.TLSCertificatesTest do
     {"an IP address only in an entry dNSName", :address_name, "127.0.0.1", :root,
      :bad_certificate},
     {"a partial chain", :chain, "localhost", :intermediate, :ok},
+    # The trust store has only an end-entity certificate for the host
+    # "a.leaf.test": it is not a trust anchor.
+    {"an end-entity certificate of the trust store, for its host", :leaf, "a.leaf.test", :leaf,
+     :unknown_ca},
+    {"an end-entity certificate of the trust store, for a different host", :leaf, "localhost",
+     :leaf, :unknown_ca},
+    {"a certificate that the key of a trusted end-entity certificate signed", :signed_by_leaf,
+     "localhost", :leaf, :unknown_ca},
     {"verify: :verify_none in the setting", :self_signed, "example.test", :none, :ok}
   ]
 
@@ -56,6 +64,13 @@ defmodule Web.TLSCertificatesTest do
     other_root = TestCertificates.root("Other Test Root")
     chain = TestCertificates.server(root, names: ["localhost"], intermediates: 1)
 
+    # An end-entity certificate from a root that the client does not trust.
+    # The server sends it with that root. A second certificate, for
+    # "localhost", has the issuer and the signature of the key of the
+    # end-entity certificate: its server sends the two certificates.
+    leaf =
+      TestCertificates.server(TestCertificates.root("Leaf Test Root"), names: ["a.leaf.test"])
+
     certificates = %{
       valid: TestCertificates.server(root, names: ["localhost"]),
       expired:
@@ -69,7 +84,9 @@ defmodule Web.TLSCertificatesTest do
       wildcard: TestCertificates.server(root, names: ["*.wild.test"]),
       address: TestCertificates.server(root, addresses: [{127, 0, 0, 1}]),
       address_name: TestCertificates.server(root, names: ["127.0.0.1"]),
-      chain: chain
+      chain: chain,
+      leaf: leaf,
+      signed_by_leaf: TestCertificates.signed_by(leaf, names: ["localhost"])
     }
 
     ports = Map.new(certificates, fn {name, certificate} -> {name, start_server(certificate)} end)
@@ -79,7 +96,12 @@ defmodule Web.TLSCertificatesTest do
     :ok = :inet_db.set_lookup([:file | lookup])
 
     :ok =
-      :inet_db.add_host({127, 0, 0, 1}, [~c"a.wild.test", ~c"a.b.wild.test", ~c"example.test"])
+      :inet_db.add_host({127, 0, 0, 1}, [
+        ~c"a.wild.test",
+        ~c"a.b.wild.test",
+        ~c"example.test",
+        ~c"a.leaf.test"
+      ])
 
     on_exit(fn ->
       :inet_db.del_host({127, 0, 0, 1})
@@ -91,6 +113,7 @@ defmodule Web.TLSCertificatesTest do
       # The server sends the certificate of the intermediate authority,
       # and the root. The client trusts only the intermediate authority.
       intermediate: [cacerts: [hd(chain.chain)]],
+      leaf: [cacerts: [leaf.cert]],
       none: [verify: :verify_none]
     }
 

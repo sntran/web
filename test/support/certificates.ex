@@ -13,7 +13,20 @@ defmodule Web.TestCertificates do
     Record.extract(:Extension, from_lib: "public_key/include/OTP-PUB-KEY.hrl")
   )
 
+  Record.defrecordp(
+    :otp_certificate,
+    :OTPCertificate,
+    Record.extract(:OTPCertificate, from_lib: "public_key/include/OTP-PUB-KEY.hrl")
+  )
+
+  Record.defrecordp(
+    :otp_tbs_certificate,
+    :OTPTBSCertificate,
+    Record.extract(:OTPTBSCertificate, from_lib: "public_key/include/OTP-PUB-KEY.hrl")
+  )
+
   @subject_alt_name {2, 5, 29, 17}
+  @common_name {2, 5, 4, 3}
   # TLS 1.3 refuses a signature with SHA-1, the default of `:public_key`.
   @key [key: {:namedCurve, :secp256r1}, digest: :sha256]
 
@@ -51,6 +64,55 @@ defmodule Web.TestCertificates do
     # The list of `:public_key` has the root two times.
     between = Enum.uniq(config[:cacerts]) -- [root.cert]
     %{cert: config[:cert], key: config[:key], chain: between ++ [root.cert]}
+  end
+
+  @doc """
+  A certificate for a server, with the issuer name and the signature of
+  the key of `issuer`, also when `issuer` is an end-entity certificate.
+  The options are the options of `server/2`, but not `:intermediates`.
+  The server sends the certificate of `issuer` after its certificate.
+  """
+  @spec signed_by(server(), keyword()) :: server()
+  def signed_by(issuer, options \\ []) do
+    {:ECPrivateKey, der} = issuer.key
+    key = :public_key.der_decode(:ECPrivateKey, der)
+    server = server(%{cert: issuer.cert, key: key}, Keyword.delete(options, :intermediates))
+
+    # `:public_key` gives the same subject to each certificate of a
+    # server. A different subject keeps the certificate from being
+    # self-signed when `issuer` is the certificate of a server.
+    tbs = server.cert |> :public_key.pkix_decode_cert(:otp) |> otp_certificate(:tbsCertificate)
+    {:rdnSequence, names} = otp_tbs_certificate(tbs, :subject)
+
+    names =
+      for [{:AttributeTypeAndValue, type, value}] <- names do
+        if type == @common_name,
+          do: [{:AttributeTypeAndValue, type, {:printableString, ~c"Signed Test Peer"}}],
+          else: [{:AttributeTypeAndValue, type, value}]
+      end
+
+    tbs = otp_tbs_certificate(tbs, subject: {:rdnSequence, names})
+    %{server | cert: :public_key.pkix_sign(tbs, key)}
+  end
+
+  @doc """
+  The certificate of the root `root` with the issuer name and the
+  signature of the root `issuer`: a root that a different root signed. It
+  has the subject, the key, and the extensions of `root`.
+  """
+  @spec cross_signed(root(), root()) :: binary()
+  def cross_signed(root, issuer) do
+    issuer_name =
+      issuer.cert
+      |> :public_key.pkix_decode_cert(:otp)
+      |> otp_certificate(:tbsCertificate)
+      |> otp_tbs_certificate(:subject)
+
+    root.cert
+    |> :public_key.pkix_decode_cert(:otp)
+    |> otp_certificate(:tbsCertificate)
+    |> otp_tbs_certificate(issuer: issuer_name)
+    |> :public_key.pkix_sign(issuer.key)
   end
 
   @doc """

@@ -219,6 +219,19 @@ defmodule Web.URLTest do
     assert inspect(url) == ~s(#Web.URL<"https://example.com/path">)
   end
 
+  # A crash report or a log can have the inspect output of a URL. The
+  # serialization keeps the password, as the URL Standard specifies.
+  test "the inspect output has [REDACTED] in the place of the password" do
+    url = URL.new("https://user:s3cret@example.com/path")
+
+    assert inspect(url) == ~s(#Web.URL<"https://user:[REDACTED]@example.com/path">)
+    assert URL.href(url) == "https://user:s3cret@example.com/path"
+    assert to_string(url) == URL.href(url)
+
+    assert inspect(URL.new("https://user@example.com/")) ==
+             ~s(#Web.URL<"https://user@example.com/">)
+  end
+
   test "the href keeps an empty search and hash, and the getters give \"\" for them" do
     url = URL.new("sc://?#")
 

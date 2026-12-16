@@ -350,3 +350,10 @@ defmodule Web.EventSource do
     end
   end
 end
+
+defimpl Inspect, for: Web.EventSource do
+  # The URL of the event source can have a password. The output has the fixed text
+  # `[REDACTED]` in its place: see `Web.Internal.Secret`. `url/1` keeps the
+  # password.
+  def inspect(source, opts), do: Inspect.Any.inspect(Web.Internal.Secret.term(source), opts)
+end

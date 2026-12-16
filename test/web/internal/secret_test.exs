@@ -110,6 +110,51 @@ defmodule Web.Internal.SecretTest do
     end
   end
 
+  describe "the Inspect output of a handle" do
+    test "has the fixed text in the place of the password, and a URL that is not text stays" do
+      socket = %Web.WebSocket{address: self(), url: "ws://u:secret@h/", protocols: [], cells: nil}
+      assert inspect(socket) =~ ~s(url: "ws://u:#{@hidden}@h/")
+      refute inspect(socket) =~ "secret"
+
+      for handle <- [
+            %{socket | url: nil},
+            %Web.WebSocketStream{address: nil, url: nil, opened: nil, closed: nil, cells: nil},
+            %Web.EventSource{address: nil, url: nil, with_credentials: false, ready: nil}
+          ] do
+        assert Secret.term(handle) == handle
+        assert inspect(handle) =~ "url: nil"
+      end
+    end
+  end
+
+  describe "field_value/2 and shown/1" do
+    test "field_value/2 gives the fixed text for each field with credentials" do
+      for name <- ["authorization", "cookie", "proxy-authorization", "set-cookie"],
+          value <- ["secret\n", %{token: "secret"}] do
+        assert Secret.field_value(name, value) == inspect(@hidden)
+      end
+
+      assert Secret.field_value("x-test", "a\nb") == ~s("a\\nb")
+      assert Secret.field_value("x-test", %{token: "secret"}) == "a map"
+    end
+
+    test "shown/1 gives the type of a term that can have a secret" do
+      for {term, text} <- [
+            {URI.parse("https://u:secret@h/"), "a struct URI"},
+            {"https://u:secret@h/", "a bitstring"},
+            {<<1::1>>, "a bitstring"},
+            {~c"https://u:secret@h/", "a list"},
+            {%{"authorization" => "secret"}, "a map"},
+            {{"cookie", "secret"}, "a tuple"},
+            {123, "123"},
+            {:url, ":url"},
+            {self(), inspect(self())}
+          ] do
+        assert Secret.shown(term) == text
+      end
+    end
+  end
+
   describe "format_status/1" do
     test "examines each value of the status" do
       url = Web.URL.new("ws://user:secret@example.com/")

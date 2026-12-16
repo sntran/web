@@ -268,6 +268,71 @@ defmodule Web.HeadersTest do
       assert_raise Web.TypeError, ~r/Headers must be/, fn -> Headers.new(dynamic("a: b")) end
     end
 
+    # The input can have a value with credentials: the message shows its
+    # type.
+    test "the message of an error for input that is not a collection of pairs gives its type" do
+      for {input, type} <- [
+            {["authorization: secret"], "a bitstring"},
+            {[{"cookie", "secret", "x"}], "a tuple"},
+            {[%{"cookie" => "secret"}], "a map"},
+            {[7], "7"}
+          ] do
+        error = assert_raise Web.TypeError, fn -> Headers.new(input) end
+        assert error.message == "Each header must be a pair of a name and a value, got: #{type}"
+      end
+
+      for {input, type} <- [{"cookie: secret", "a bitstring"}, {{"cookie", "secret"}, "a tuple"}] do
+        error = assert_raise Web.TypeError, fn -> Headers.new(dynamic(input)) end
+        assert error.message =~ "got: #{type}"
+        refute error.message =~ "secret"
+      end
+    end
+
+    test "the message of an error shows no value of a field with credentials" do
+      for name <- ["Authorization", "proxy-authorization", "COOKIE", "Set-Cookie"],
+          value <- ["Bearer secret\nX-Injected: 1", <<"secret", 0>>, %{token: "secret"}] do
+        for fun <- [
+              fn -> Headers.new([{name, value}]) end,
+              fn -> Headers.set(Headers.new(), name, value) end,
+              fn -> Headers.append(Headers.new(), name, value) end
+            ] do
+          error = assert_raise Web.TypeError, fun
+          assert error.message == ~s(Invalid header value: "[REDACTED]")
+        end
+      end
+
+      # The value of another field shows.
+      error = assert_raise Web.TypeError, fn -> Headers.new([{"x-test", "a\nb"}]) end
+      assert error.message == ~s(Invalid header value: "a\\nb")
+      error = assert_raise Web.TypeError, fn -> Headers.new([{"x-test", {:a}}]) end
+      assert error.message == "Invalid header value: a tuple"
+    end
+
+    property "the message of an error has no value of a field with credentials, in each case" do
+      name =
+        member_of(["authorization", "proxy-authorization", "cookie", "set-cookie"])
+        |> bind(fn name ->
+          name
+          |> String.length()
+          |> then(&list_of(boolean(), length: &1))
+          |> map(&case_of(name, &1))
+        end)
+
+      check all(
+              name <- name,
+              secret <- string(:alphanumeric, min_length: 8),
+              forbidden <- member_of(["\n", "\r", <<0>>]),
+              prefix <- string([0x21..0x7E])
+            ) do
+        error =
+          assert_raise Web.TypeError, fn ->
+            Headers.new([{name, prefix <> secret <> forbidden <> "x"}])
+          end
+
+        refute error.message =~ secret
+      end
+    end
+
     property "a valid name and value are kept, with the name in lowercase" do
       token = string([?a..?z, ?A..?Z, ?0..?9, ?-, ?_], min_length: 1)
       value = string([0x21..0x7E], min_length: 1)
@@ -391,5 +456,13 @@ defmodule Web.HeadersTest do
       refute output =~ "token"
       assert output =~ "ok"
     end
+  end
+
+  # The name with each letter in upper case where the flag is true.
+  defp case_of(name, flags) do
+    name
+    |> String.graphemes()
+    |> Enum.zip(flags)
+    |> Enum.map_join(fn {char, upper?} -> if upper?, do: String.upcase(char), else: char end)
   end
 end

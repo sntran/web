@@ -95,6 +95,12 @@ defmodule Web.SubtleCrypto do
     * an AES-GCM IV of more than 128 bytes is an `OperationError`;
     * an RSA key generation needs a modulus from 512 to 16384 bits, in
       whole bytes;
+    * an RSA key has a modulus of at most 16384 bits and a public exponent
+      of at most 64 bits, as in the browsers: the import of a larger key is
+      a `DataError`, and its generation is an `OperationError`. Each part
+      of an RSA private key is less than the modulus (RFC 8017);
+    * PBKDF2 takes at most 2147483647 (2^31 - 1) iterations, the limit of
+      `:crypto`: a larger count is an `OperationError`;
     * RSA, ECDSA, HMAC, HKDF, and PBKDF2 accept only the hashes SHA-1,
       SHA-256, SHA-384, and SHA-512.
 
@@ -124,7 +130,18 @@ defmodule Web.SubtleCrypto do
   decryption is an `OperationError` with no detail of the cause. A bad
   signature gives `false`. A verification of Ed25519 or Ed448 gives `false`
   for a public key or a point R of small order. The key material does not
-  go to the message of an error: see `Web.CryptoKey`.
+  go to the message of an error: see `Web.CryptoKey`. An error of
+  `:crypto` or `:public_key` has the arguments of the call in its
+  stacktrace: the key material, a password, or the data. Such an error
+  rejects the promise with an `OperationError` with the fixed message
+  "The operation failed.", and the error and its stacktrace do not go out
+  of the operation.
+
+  The limits of the size of an RSA key give a limit to the work of one
+  operation: with no limit, the public key of an attacker can cost
+  seconds of work for each verification. The reader of DER does its work
+  in linear time, and refuses an object identifier of more than 128
+  bytes.
 
   A generation of an RSA key of 4096 bits takes some seconds. The calling
   process waits for it.
@@ -796,10 +813,18 @@ defmodule Web.SubtleCrypto do
 
   # Runs the steps of an operation and settles the promise: an error of
   # the Standard rejects the promise.
+  #
+  # Each other error is a failure of the operation, for example an error of
+  # `:crypto` for an input that OpenSSL refuses. Such an error has the
+  # arguments of the call in its stacktrace: the key material, a password,
+  # or the data. Thus the promise rejects with an `OperationError` with a
+  # fixed message, and the error and its stacktrace do not go out of the
+  # function.
   defp settle(fun) do
     Promise.resolve(fun.())
   rescue
     error in [DOMException, TypeError] -> Promise.reject(error)
+    _error -> Promise.reject(DOMException.new("The operation failed.", "OperationError"))
   end
 
   # The function of an algorithm module for each operation on bytes.

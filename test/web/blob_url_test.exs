@@ -353,6 +353,89 @@ defmodule Web.BlobURLTest do
     end
   end
 
+  # The store keeps the URLs of each process in a second table. An add of
+  # a URL by another process, and a revoke, remove the URL from the keys of
+  # its old process: the stop of that process does not remove the new
+  # entry.
+  describe "the URLs of a process" do
+    test "an add of a URL by another process replaces the entry and its process" do
+      url = "blob:null/" <> Base.encode16(:crypto.strong_rand_bytes(8))
+      {first, second} = {owner(), owner()}
+      blob = Blob.new(["second"])
+      command(first, {:add, url, Blob.new(["first"])})
+      command(second, {:add, url, blob})
+
+      stop_owner(first)
+      assert BlobURLStore.resolve(url) == blob
+      stop_owner(second)
+      assert BlobURLStore.resolve(url) == nil
+    end
+
+    test "a URL that a process revoked and another process added stays at the stop of the first" do
+      url = "blob:null/" <> Base.encode16(:crypto.strong_rand_bytes(8))
+      {first, second} = {owner(), owner()}
+      blob = Blob.new(["second"])
+      command(first, {:add, url, Blob.new(["first"])})
+      command(first, {:remove, url})
+      assert BlobURLStore.resolve(url) == nil
+      command(second, {:add, url, blob})
+
+      stop_owner(first)
+      assert BlobURLStore.resolve(url) == blob
+      stop_owner(second)
+      assert BlobURLStore.resolve(url) == nil
+    end
+  end
+
+  # A process that adds and removes URLs for the test.
+  defp owner do
+    test = self()
+    spawn(fn -> owner_loop(test) end)
+  end
+
+  defp owner_loop(test) do
+    receive do
+      {:add, url, blob} ->
+        :ok = BlobURLStore.add(url, blob)
+        send(test, {:done, self()})
+        owner_loop(test)
+
+      {:remove, url} ->
+        :ok = BlobURLStore.remove(url)
+        send(test, {:done, self()})
+        owner_loop(test)
+
+      :stop ->
+        :ok
+    end
+  end
+
+  defp command(owner, command) do
+    send(owner, command)
+    assert_receive {:done, ^owner}
+  end
+
+  # Stops the process, and waits until the store removed its entries. The
+  # trace gives the stop message of the store: a call after it comes after
+  # the removal.
+  defp stop_owner(owner) do
+    store = Process.whereis(BlobURLStore)
+    monitor = Process.monitor(owner)
+    session = :trace.session_create(:blob_url_owner, self(), [])
+
+    try do
+      1 = :trace.process(session, store, true, [:receive])
+      send(owner, :stop)
+      assert_receive {:DOWN, ^monitor, :process, ^owner, :normal}
+      assert_receive {:trace, ^store, :receive, {:DOWN, _ref, :process, ^owner, :normal}}
+    after
+      :trace.session_destroy(session)
+    end
+
+    _state = :sys.get_state(store)
+    :ok
+  end
+
   # Waits until the mailbox of the store has the add of the process. Other
   # tests can use the store at the same time.
   defp await_add(store, maker, attempts \\ 200) do

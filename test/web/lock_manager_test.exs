@@ -291,6 +291,42 @@ defmodule Web.LockManagerTest do
       assert Enum.map(promises, &Web.await/1) == [1, 2, 3]
     end
 
+    # The queue of a name is a `:queue`: an add at its end costs constant
+    # time. The sequence stays through an abort in its middle, a steal at
+    # its start, and a request with if_available.
+    test "a long queue keeps its sequence through an abort, a steal, and the grants" do
+      name = unique()
+      test = self()
+      held = LockManager.request(name, holding(:held))
+      {_held_pid, _lock} = started(:held)
+      controller = AbortController.new()
+
+      promises =
+        for index <- 1..60 do
+          options = if index == 30, do: [signal: controller.signal], else: []
+          LockManager.request(name, options, fn _lock -> send(test, {:granted, index}) end)
+        end
+
+      assert state(name).pending == List.duplicate("exclusive", 60)
+      AbortController.abort(controller, :stop)
+      assert Web.Promise.wait(Enum.at(promises, 29)) == {:rejected, :stop}
+      assert length(state(name).pending) == 59
+
+      # A request with if_available gets nil: other requests wait.
+      assert Web.await(LockManager.request(name, [if_available: true], & &1)) == nil
+
+      stealer = LockManager.request(name, [steal: true], holding(:stealer))
+      {stealer_pid, _lock} = started(:stealer)
+      assert {:rejected, %DOMException{name: "AbortError"}} = Web.Promise.wait(held)
+      assert state(name) == %{held: ["exclusive"], pending: List.duplicate("exclusive", 59)}
+
+      release(stealer_pid, :stealer, :stole)
+      assert Web.await(stealer) == :stole
+      granted = for _index <- 1..59, do: receive(do: ({:granted, index} -> index))
+      assert granted == Enum.to_list(1..60) -- [30]
+      assert await_state(name, free()) == free()
+    end
+
     test "the names are independent" do
       first = unique()
       second = unique()

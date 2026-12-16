@@ -134,8 +134,10 @@ defmodule Web.Response do
     |> build()
   end
 
+  # The headers of the init can have a value with credentials: the message
+  # shows the type of the init.
   def new(_body, init) do
-    raise Web.TypeError, "Response init must be a keyword list, got: #{inspect(init)}"
+    raise Web.TypeError, "Response init must be a keyword list, got: #{Secret.shown(init)}"
   end
 
   @doc false
@@ -304,7 +306,9 @@ defmodule Web.Response do
               __STACKTRACE__
   end
 
+  # A URL of a different type, for example a charlist or a `URI`, can have
+  # a password: the message shows its type.
   defp redirect_location!(url) do
-    raise Web.TypeError, "Invalid URL: #{inspect(url)}"
+    raise Web.TypeError, "Invalid URL: #{Secret.shown(url)}"
   end
 end

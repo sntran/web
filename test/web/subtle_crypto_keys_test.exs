@@ -4,6 +4,8 @@ defmodule Web.SubtleCryptoKeysTest do
   # a key of a wrong type.
   use ExUnit.Case, async: true
 
+  import Bitwise
+
   alias Web.Internal.Crypto.DER
   alias Web.SubtleCrypto
 
@@ -276,6 +278,32 @@ defmodule Web.SubtleCryptoKeysTest do
         )
       end
     end
+
+    # The member `iterations` is an `unsigned long`. `:crypto.pbkdf2_hmac/5`
+    # takes at most 2^31 - 1 (a C `int` of OpenSSL), and its error has the
+    # password in its stacktrace. The key derivation fails before the call.
+    test "PBKDF2 with more than 2^31 - 1 iterations is an OperationError with no password" do
+      password = "pbkdf2-test-password"
+      usages = ["deriveBits", "deriveKey"]
+      key = await(SubtleCrypto.import_key("raw", password, "PBKDF2", false, usages))
+      aes = %{name: "AES-GCM", length: 128}
+      pbkdf2 = %{name: "PBKDF2", hash: "SHA-256", salt: "salt", iterations: 2_147_483_647}
+
+      assert SubtleCrypto.supports("deriveBits", pbkdf2, 256)
+
+      for iterations <- [2_147_483_648, 4_294_967_295] do
+        algorithm = %{pbkdf2 | iterations: iterations}
+        error = assert_reject("OperationError", SubtleCrypto.derive_bits(algorithm, key, 256))
+        refute inspect(error) =~ password
+
+        assert_reject(
+          "OperationError",
+          SubtleCrypto.derive_key(algorithm, key, aes, false, ["encrypt"])
+        )
+
+        refute SubtleCrypto.supports("deriveBits", algorithm, 256)
+      end
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -538,7 +566,8 @@ defmodule Web.SubtleCryptoKeysTest do
             {1025, <<1, 0, 1>>},
             {16_392, <<1, 0, 1>>},
             {1024, <<2>>},
-            {1024, <<1>>}
+            {1024, <<1>>},
+            {1024, <<1, 0, 0, 0, 0, 0, 0, 0, 1>>}
           ] do
         algorithm = %{
           name: "RSA-PSS",
@@ -583,7 +612,7 @@ defmodule Web.SubtleCryptoKeysTest do
 
       corrected? = version >= [5, 10, 1] or (version >= [5, 8, 3, 4] and version < [5, 9])
 
-      for exponent <- [<<3, 0, 0, 0, 1>>, <<1, 0, 1, 0, 0, 0, 0, 0, 1>>] do
+      for exponent <- [<<3, 0, 0, 0, 1>>, <<1, 0, 1, 0, 0, 0, 0, 1>>] do
         algorithm = %{
           name: "RSASSA-PKCS1-v1_5",
           modulus_length: 512,
@@ -730,6 +759,61 @@ defmodule Web.SubtleCryptoKeysTest do
       assert_reject("OperationError", decrypt.("b", await(encrypt.("a"))))
       assert_reject("OperationError", decrypt.(nil, await(encrypt.("a"))))
     end
+
+    # The limits of the browsers: a modulus of at most 16384 bits, and a
+    # public exponent of at most 64 bits.
+    test "import_key takes a modulus of at most 16384 bits and an exponent of at most 64 bits" do
+      rsa = %{name: "RSASSA-PKCS1-v1_5", hash: "SHA-256"}
+      largest = (1 <<< 16_384) - 1
+      too_large = (1 <<< 16_384) + 1
+
+      for format <- ["spki", "jwk"] do
+        import =
+          &SubtleCrypto.import_key(format, rsa_public(format, &1, &2), rsa, true, ["verify"])
+
+        assert await(import.(largest, 65_537)).algorithm.modulus_length == 16_384
+        key = await(import.(largest, (1 <<< 64) - 1))
+        assert Web.Uint8Array.to_binary(key.algorithm.public_exponent) == :binary.copy(<<255>>, 8)
+        assert limit_error(import.(too_large, 65_537))
+        assert limit_error(import.(largest, (1 <<< 64) + 1))
+      end
+
+      # The check of the limits comes before the checks of the private
+      # parts.
+      parts = [too_large, 65_537, 3, 5, 7, 1, 1, 1]
+
+      for format <- ["pkcs8", "jwk"] do
+        data = rsa_private(format, parts)
+        assert limit_error(SubtleCrypto.import_key(format, data, rsa, true, ["sign"]))
+      end
+    end
+
+    # A private exponent d + k * lcm(p - 1, q - 1) gives the same results,
+    # and a coefficient qi + k * p also. RFC 8017 gives parts that are less
+    # than the modulus: each larger part makes a DataError.
+    test "import_key refuses a private key with a part that is not less than the modulus",
+         %{pss: pss} do
+      rsa = %{name: "RSA-PSS", hash: "SHA-256"}
+      jwk = await(SubtleCrypto.export_key("jwk", pss.private_key))
+
+      [n, e, d, p, q, dp, dq, qi] =
+        Enum.map([:n, :e, :d, :p, :q, :dp, :dq, :qi], &jwk_part(jwk, &1))
+
+      lambda = div((p - 1) * (q - 1), Integer.gcd(p - 1, q - 1))
+      large_d = d + lambda * (div(n, lambda) + 1)
+      large_qi = qi + p * (div(n, p) + 1)
+
+      assert await(SubtleCrypto.import_key("jwk", jwk, rsa, true, ["sign"])).type == "private"
+
+      for parts <- [
+            [n, e, large_d, p, q, dp, dq, qi],
+            [n, e, d, p, q, dp, dq, large_qi]
+          ],
+          format <- ["pkcs8", "jwk"] do
+        data = rsa_private(format, parts)
+        assert_reject("DataError", SubtleCrypto.import_key(format, data, rsa, true, ["sign"]))
+      end
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -788,6 +872,41 @@ defmodule Web.SubtleCryptoKeysTest do
   defp ec_pkcs8([version, d | rest]) do
     key = DER.sequence_of([DER.encode_integer(version), DER.encode_octet_string(d) | rest])
     DER.encode_pkcs8(@ec_public_key, DER.encode_oid(@p256), key)
+  end
+
+  @rsa_encryption {1, 2, 840, 113_549, 1, 1, 1}
+  @rsa_parts [:n, :e, :d, :p, :q, :dp, :dq, :qi]
+
+  # An RSA public key in a format, from the modulus and the exponent.
+  defp rsa_public("spki", n, e) do
+    key = DER.sequence_of([DER.encode_integer(n), DER.encode_integer(e)])
+    DER.encode_spki(@rsa_encryption, DER.encode_null(), key)
+  end
+
+  defp rsa_public("jwk", n, e), do: %{kty: "RSA", n: base64url(n), e: base64url(e)}
+
+  # An RSA private key in a format, from the parts n, e, d, p, q, dp, dq, and
+  # qi.
+  defp rsa_private("pkcs8", parts) do
+    key = DER.sequence_of(Enum.map([0 | parts], &DER.encode_integer/1))
+    DER.encode_pkcs8(@rsa_encryption, DER.encode_null(), key)
+  end
+
+  defp rsa_private("jwk", parts) do
+    @rsa_parts |> Enum.zip(Enum.map(parts, &base64url/1)) |> Map.new() |> Map.put(:kty, "RSA")
+  end
+
+  defp jwk_part(jwk, member),
+    do: :binary.decode_unsigned(Base.url_decode64!(Map.fetch!(jwk, member), padding: false))
+
+  defp base64url(integer),
+    do: Base.url_encode64(:binary.encode_unsigned(integer), padding: false)
+
+  # The rejection of a key outside the limits of the library.
+  defp limit_error(promise) do
+    error = catch_exit(Web.await(promise))
+    assert %Web.DOMException{name: "DataError"} = error
+    assert error.message =~ "16384 bits"
   end
 
   defp generate(algorithm, usages), do: await(SubtleCrypto.generate_key(algorithm, true, usages))

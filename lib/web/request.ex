@@ -239,14 +239,17 @@ defmodule Web.Request do
     |> construct(init, nil, "cors")
   end
 
+  # The messages show the type of the input, not the input: a URL of a
+  # different type, or the headers of the init, can have a secret. See
+  # `Web.Internal.Secret`.
   def new(input, init) when is_list(init) do
     raise Web.TypeError,
           "Request input must be a Web.Request struct, a Web.URL struct, or a URL string, " <>
-            "got: #{inspect(input)}"
+            "got: #{Secret.shown(input)}"
   end
 
   def new(_input, init) do
-    raise Web.TypeError, "Request init must be a keyword list, got: #{inspect(init)}"
+    raise Web.TypeError, "Request init must be a keyword list, got: #{Secret.shown(init)}"
   end
 
   @doc """
@@ -445,7 +448,7 @@ defmodule Web.Request do
       nil -> request
       "" -> %{request | referrer: ""}
       referrer when is_binary(referrer) -> %{request | referrer: parse_referrer(referrer)}
-      other -> raise Web.TypeError, "#{inspect(other)} is not a valid referrer"
+      other -> raise Web.TypeError, "#{Secret.shown(other)} is not a valid referrer"
     end
   end
 
@@ -453,7 +456,7 @@ defmodule Web.Request do
     case Web.URL.parse(referrer) do
       %Web.URL{protocol: "about:", pathname: "client"} -> "about:client"
       %Web.URL{} = url -> Web.URL.href(url)
-      nil -> raise Web.TypeError, "Invalid referrer URL: #{inspect(referrer)}"
+      nil -> raise Web.TypeError, "Invalid referrer URL: #{inspect(Secret.text(referrer))}"
     end
   end
 

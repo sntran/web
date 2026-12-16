@@ -89,6 +89,17 @@ defmodule Web.WebSocketStreamTest do
       assert %Web.DOMException{name: "SyntaxError"} =
                catch_error(WebSocketStream.new("ws://127.0.0.1:1/#x"))
     end
+
+    # A crash report or a log can have the inspect output of the handle.
+    test "the inspect output has [REDACTED] in the place of the password", %{url: url} do
+      url = String.replace(url, "ws://", "ws://user:s3cret@")
+      stream = WebSocketStream.new(url)
+
+      assert inspect(stream) =~ ~s(url: "ws://user:[REDACTED]@)
+      refute inspect(stream) =~ "s3cret"
+      assert stream.url == url
+      WebSocketStream.close(stream)
+    end
   end
 
   describe "the signal" do

@@ -133,6 +133,17 @@ defmodule Web.WebSocketTest do
       assert_raise Web.TypeError, fn -> WebSocket.new("ws://127.0.0.1:1", [:chat]) end
       assert_raise Web.TypeError, fn -> WebSocket.new("ws://127.0.0.1:1", dynamic(7)) end
     end
+
+    # A crash report or a log can have the inspect output of the handle.
+    test "the inspect output has [REDACTED] in the place of the password", %{url: url} do
+      url = String.replace(url, "ws://", "ws://user:s3cret@")
+      socket = WebSocket.new(url)
+
+      assert inspect(socket) =~ ~s(url: "ws://user:[REDACTED]@)
+      refute inspect(socket) =~ "s3cret"
+      assert WebSocket.url(socket) == url
+      WebSocket.close(socket)
+    end
   end
 
   describe "the handshake" do

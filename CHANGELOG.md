@@ -2375,6 +2375,9 @@ All notable changes to this project are documented in this file.
   on the network. The limit applies to `fetch`, `Web.EventSource`,
   `Web.WebSocket`, and `Web.WebSocketStream`. A socket of `Web.connect/2`
   has no limit. This is the class of defect of CVE-2026-143856 in Mint.
+- The CI workflow gives the token of each job only the permission to read
+  the repository. Each action of the workflow has a full commit SHA, not a
+  tag, because a tag can move to a different commit.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

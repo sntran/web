@@ -2406,6 +2406,25 @@ All notable changes to this project are documented in this file.
   send a line with no end, or an event with no end, that fills the memory
   of the event source. The data buffer of the parser is now one binary,
   with no list of the values of the fields `data`.
+- The data of a WebSocket message in fragments is one binary: each
+  fragment appends a copy of its bytes. Before, the client kept the
+  payload of each fragment as a part of the read of the socket: a server
+  could send a small fragment in each large read, and the message then
+  kept all the reads in memory, far more than the limit of
+  `web_socket_max_message_size`. In a test with a fragment of 65 bytes in
+  each read of 64 KiB, 32 reads kept 2,065,620 bytes before, and 2,129
+  bytes now. A message in one frame is a copy when its payload is less
+  than half of its read.
+- An empty continuation frame does not add to the memory of a WebSocket
+  message. Before, each empty fragment added to a list, with no limit,
+  because the size of the message did not change: 100,000 empty
+  fragments (200,000 bytes) gave 4 MB of memory to the process. Now they
+  give no memory.
+- The decoder of the WebSocket frames keeps the bytes of a frame that is
+  not complete in one binary. Before, it kept a list of the reads: 20,000
+  bytes of a frame that came one byte at a time used 967,344 bytes of
+  memory (48 bytes for each byte). Now they use no more memory than their
+  bytes.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

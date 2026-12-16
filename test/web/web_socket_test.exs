@@ -308,6 +308,52 @@ defmodule Web.WebSocketTest do
       assert_receive {:client_frame, ^conn, %{opcode: 0xA, payload: "ping data", masked: true}}
     end
 
+    # A message is one binary: each fragment appends a copy of its bytes.
+    # The payload of a frame is a part of the read of the socket.
+    test "a fragmented message keeps no read of the socket", %{url: url} do
+      {socket, conn} = open(url)
+      padding = :binary.copy(Server.frame(0xA, :binary.copy("p", 125)), 400)
+
+      :ok =
+        Server.send_bytes(conn, [
+          Server.frame(0x1, :binary.copy("a", 100), fin: false),
+          padding,
+          Server.frame(0x9, "marker")
+        ])
+
+      assert_receive {:client_frame, ^conn, %{opcode: 0xA, payload: "marker"}}
+      %{message: message} = :sys.get_state(socket.address)
+      assert message.size == 100
+      assert message.data == :binary.copy("a", 100)
+      assert :binary.referenced_byte_size(message.data) < 1_000
+
+      :ok = Server.send_bytes(conn, [Server.frame(0x0, :binary.copy("b", 100)), padding])
+      assert_receive {:event, "message", %{data: data}, 1}
+      assert data == :binary.copy("a", 100) <> :binary.copy("b", 100)
+      assert :binary.referenced_byte_size(data) < 1_000
+    end
+
+    test "a message in one frame of a large read is a copy", %{url: url} do
+      {_socket, conn} = open(url)
+      padding = :binary.copy(Server.frame(0xA, :binary.copy("p", 125)), 400)
+      text = :binary.copy("t", 100)
+      :ok = Server.send_bytes(conn, [Server.frame(0x1, text), padding])
+      assert_receive {:event, "message", %{data: ^text = data}, 1}
+      assert :binary.referenced_byte_size(data) == 100
+    end
+
+    test "empty fragments do not change the message", %{url: url} do
+      {socket, conn} = open(url)
+      empty = :binary.copy(Server.frame(0x0, "", fin: false), 10_000)
+      :ok = Server.send_bytes(conn, [Server.frame(0x1, "a", fin: false), empty])
+      :ok = Server.send_bytes(conn, Server.frame(0x9, "marker"))
+      assert_receive {:client_frame, ^conn, %{opcode: 0xA, payload: "marker"}}
+      %{message: message} = :sys.get_state(socket.address)
+      assert {message.data, message.size} == {"a", 1}
+      :ok = Server.send_bytes(conn, [empty, Server.frame(0x0, "b")])
+      assert_receive {:event, "message", %{data: "ab"}, 1}
+    end
+
     test "accept a character of UTF-8 across two fragments", %{url: url} do
       {_socket, conn} = open(url)
       <<first, rest::binary>> = "€"

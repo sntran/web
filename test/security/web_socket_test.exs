@@ -11,8 +11,13 @@ defmodule Web.Security.WebSocketTest do
   # they do not run at the same time as other tests.
   use ExUnit.Case, async: false
 
+  import Bitwise
+
   alias Web.EventSource
+  alias Web.Internal.WebSocket.Frame
   alias Web.Test.EventStreamServer
+  alias Web.TestWebSocketServer, as: Server
+  alias Web.WebSocket
 
   @kib 1_024
   @mib 1_048_576
@@ -52,6 +57,215 @@ defmodule Web.Security.WebSocketTest do
 
   defp restore_setting(key, {:ok, previous}), do: Application.put_env(:web, key, previous)
   defp restore_setting(key, :error), do: Application.delete_env(:web, key)
+
+  # ---------------------------------------------------------------------------
+  # The raw WebSocket server
+  # ---------------------------------------------------------------------------
+
+  # A listener on 127.0.0.1. The options go to the listen socket, for
+  # example a small `recbuf`. The test process owns the sockets: they
+  # close when the test stops.
+  defp listen(options \\ []) do
+    base = [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}]
+    {:ok, listener} = :gen_tcp.listen(0, base ++ options)
+    {:ok, port} = :inet.port(listener)
+    {listener, "ws://127.0.0.1:#{port}/"}
+  end
+
+  # Makes a socket, accepts its connection, and sends the status 101 with
+  # the extra header fields. Returns the socket and the server side of the
+  # connection after the event `open`. The engine stops at the end of the
+  # test.
+  defp open(listener, url, extra \\ []) do
+    test = self()
+    socket = WebSocket.new(url)
+    engine = socket.address
+    on_exit(fn -> Process.exit(engine, :kill) end)
+
+    for type <- ["open", "message", "error", "close"] do
+      WebSocket.add_event_listener(socket, type, fn event ->
+        send(test, {:ws, type, Map.get(event, :data)})
+      end)
+    end
+
+    {:ok, server} = :gen_tcp.accept(listener, 5_000)
+    head = read_head(server, "")
+    :ok = :gen_tcp.send(server, Server.response(head, extra))
+    assert_receive {:ws, "open", _data}, 5_000
+    {socket, server}
+  end
+
+  defp read_head(server, buffer) do
+    case :binary.split(buffer, "\r\n\r\n") do
+      [head, _rest] ->
+        head
+
+      [_partial] ->
+        {:ok, data} = :gen_tcp.recv(server, 0, 5_000)
+        read_head(server, buffer <> data)
+    end
+  end
+
+  # Reads the frames of the client until the pong with the payload
+  # `marker`. The engine decodes the frames in their sequence: after this
+  # pong, it decoded each frame that the server sent before the ping.
+  # Returns `:pong`, or `{:failed, payload}` when the client sent a close
+  # frame first: then the client failed the connection.
+  defp await_pong(server, marker, buffer \\ "") do
+    case client_frame(buffer) do
+      {:ok, 0xA, ^marker, _rest} ->
+        :pong
+
+      {:ok, 0x8, payload, _rest} ->
+        {:failed, payload}
+
+      {:ok, _opcode, _payload, rest} ->
+        await_pong(server, marker, rest)
+
+      :more ->
+        case :gen_tcp.recv(server, 0, 5_000) do
+          {:ok, data} -> await_pong(server, marker, buffer <> data)
+          {:error, reason} -> {:failed, reason}
+        end
+    end
+  end
+
+  defp client_frame(<<first, 1::1, size::7, rest::binary>>) do
+    {size, rest} =
+      case size do
+        126 -> with <<size::16, rest::binary>> <- rest, do: {size, rest}
+        127 -> with <<size::64, rest::binary>> <- rest, do: {size, rest}
+        size -> {size, rest}
+      end
+
+    case rest do
+      <<key::binary-size(4), payload::binary-size(^size), rest::binary>> ->
+        {:ok, first &&& 0x0F, Frame.mask(payload, key), rest}
+
+      _short ->
+        :more
+    end
+  end
+
+  defp client_frame(_buffer), do: :more
+
+  # ---------------------------------------------------------------------------
+  # WebSocket
+  # ---------------------------------------------------------------------------
+
+  describe "finding WS-2: a fragment keeps the read buffer of the socket" do
+    test "the limit of the message size also limits the memory of a fragmented message" do
+      put_setting(:web_socket_max_message_size, 64 * @kib)
+      results = for chunks <- [32, 64], do: fragment_buffers(chunks)
+
+      for {chunks, sent, counted, kept} <- results do
+        assert kept < 4 * 64 * @kib,
+               "#{chunks} chunks of 64 KiB (#{sent} bytes), each with a fragment of 65 bytes " <>
+                 "and pong frames: the message has #{counted} bytes (the limit is 64 KiB), " <>
+                 "and the engine keeps #{kept} bytes of binaries. " <>
+                 "All results: #{inspect(results)}"
+      end
+    end
+  end
+
+  # Each chunk has a continuation fragment of 65 bytes, and pong frames
+  # (the client ignores them) to 64 KiB. The payload of the fragment is a
+  # sub-binary of the bytes of the read: the VM copies only a part of 64
+  # bytes or less.
+  defp fragment_buffers(chunks) do
+    {listener, url} = listen()
+    {socket, server} = open(listener, url)
+    fragment = Server.frame(0x0, :binary.copy("a", 65), fin: false)
+    pong = Server.frame(0xA, :binary.copy("p", 125))
+    padding = :binary.copy(pong, div(64 * @kib - byte_size(fragment), byte_size(pong)))
+    chunk = fragment <> padding
+
+    :ok = :gen_tcp.send(server, Server.frame(0x1, "a", fin: false))
+    for _ <- 1..chunks, do: :ok = :gen_tcp.send(server, chunk)
+    :ok = :gen_tcp.send(server, Server.frame(0x9, "marker"))
+
+    # A client that fails the connection keeps no message.
+    {counted, kept} =
+      case await_pong(server, "marker") do
+        :pong -> {:sys.get_state(socket.address).message.size, kept_binaries(socket.address)}
+        {:failed, _reason} -> {0, 0}
+      end
+
+    Process.exit(socket.address, :kill)
+    :gen_tcp.close(server)
+    :gen_tcp.close(listener)
+    {chunks, chunks * byte_size(chunk), counted, kept}
+  end
+
+  describe "finding WS-3: empty fragments" do
+    test "empty continuation fragments do not grow the memory with no limit" do
+      results = for count <- [100_000, 200_000], do: empty_fragments(count)
+
+      for {count, sent, counted, memory} <- results do
+        assert memory < sent,
+               "#{count} empty fragments (#{sent} bytes): the message has #{counted} " <>
+                 "bytes, and the engine has #{memory} bytes. All results: #{inspect(results)}"
+      end
+    end
+  end
+
+  defp empty_fragments(count) do
+    {listener, url} = listen()
+    {socket, server} = open(listener, url)
+    before = process_memory(socket.address)
+
+    :ok = :gen_tcp.send(server, Server.frame(0x1, "a", fin: false))
+    :ok = :gen_tcp.send(server, :binary.copy(<<0x00, 0x00>>, count))
+    :ok = :gen_tcp.send(server, Server.frame(0x9, "marker"))
+
+    # A client that fails the connection keeps no message.
+    {counted, memory} =
+      case await_pong(server, "marker") do
+        :pong ->
+          memory = process_memory(socket.address) - before
+          {:sys.get_state(socket.address).message.size, memory}
+
+        {:failed, _reason} ->
+          {0, 0}
+      end
+
+    Process.exit(socket.address, :kill)
+    :gen_tcp.close(server)
+    :gen_tcp.close(listener)
+    {count, 2 * count, counted, memory}
+  end
+
+  describe "finding WS-5: a frame that comes one byte at a time" do
+    test "the pieces of a frame that is not complete cost no more memory than their bytes" do
+      count = 20_000
+      {listener, url} = listen(nodelay: true)
+      {socket, server} = open(listener, url)
+      engine = socket.address
+      :ok = :gen_tcp.send(server, <<0x82, 127, @mib::64>>)
+      before = process_memory(engine)
+
+      # The server sends the next byte when the engine got the message of
+      # the socket with the byte before: each read has one byte.
+      1 = :erlang.trace(engine, true, [:receive])
+      for _ <- 1..count, do: send_one_byte(server, engine)
+      :erlang.trace(engine, false, [:receive])
+      memory = process_memory(engine) - before
+
+      assert memory < 4 * count,
+             "A frame of 1 MiB, #{count} bytes of its payload in #{count} reads: " <>
+               "the engine has #{memory} bytes more"
+    end
+  end
+
+  defp send_one_byte(server, engine) do
+    :ok = :gen_tcp.send(server, "b")
+
+    receive do
+      {:trace, ^engine, :receive, {:tcp, _port, _data}} -> :ok
+    after
+      5_000 -> flunk("The engine did not read.")
+    end
+  end
 
   # ---------------------------------------------------------------------------
   # EventSource

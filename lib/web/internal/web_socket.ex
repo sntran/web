@@ -69,6 +69,13 @@ defmodule Web.Internal.WebSocket do
   # than the limit, and the decompression stops at the limit. The messages
   # of the client have no limit.
   #
+  # The memory of a message is near its size. The decoder keeps the bytes
+  # of a frame that is not complete in one binary (see
+  # `Web.Internal.WebSocket.Frame`), and the data of a message in
+  # fragments is one binary: each fragment appends a copy of its bytes.
+  # Thus a fragment does not keep the read of the socket that had it, and
+  # an empty fragment adds nothing.
+  #
   # ## The writes
   #
   # `send/2` adds the bytes to `bufferedAmount` and sends one message to
@@ -964,7 +971,7 @@ defmodule Web.Internal.WebSocket do
   defp frame(state, {_fin, _rsv1, 0xA, _payload}), do: state
 
   defp frame(%{message: nil} = state, {fin, rsv1, opcode, payload}) when opcode in [1, 2] do
-    message = %{opcode: opcode, compressed: rsv1, parts: [], size: 0, tail: ""}
+    message = %{opcode: opcode, compressed: rsv1, data: "", size: 0, tail: ""}
 
     if rsv1 and state.deflate == nil,
       do: fail(state, 1002),
@@ -993,7 +1000,7 @@ defmodule Web.Internal.WebSocket do
     with {:ok, data} <- decompress(state, message, payload, fin),
          {:ok, tail} <- utf8(message, data) do
       size = message.size + byte_size(data)
-      message = %{message | parts: [data | message.parts], size: size, tail: tail}
+      message = %{message | data: append(message.data, data, fin), size: size, tail: tail}
 
       cond do
         not fin -> %{state | message: message}
@@ -1003,6 +1010,22 @@ defmodule Web.Internal.WebSocket do
     else
       {:error, code} -> fail(state, code)
     end
+  end
+
+  # The data of a message is one binary, not a list of the fragments. The
+  # first fragment is a copy, and each next fragment appends its bytes: the
+  # runtime appends in place. Thus a message keeps no read of the socket,
+  # its memory is near its size, and an empty fragment adds nothing. The
+  # payload of a frame is a part of the read of the socket, with no copy:
+  # a message in one frame is a copy only when its payload is less than
+  # half of that read.
+  defp append("", data, true), do: own(data)
+  defp append(message_data, data, _fin), do: <<message_data::binary, data::binary>>
+
+  defp own(data) do
+    if :binary.referenced_byte_size(data) > 2 * byte_size(data),
+      do: :binary.copy(data),
+      else: data
   end
 
   defp decompress(_state, %{compressed: false}, payload, _fin), do: {:ok, payload}
@@ -1037,14 +1060,12 @@ defmodule Web.Internal.WebSocket do
   # when the ready state is not OPEN. After the stop of the holder, the
   # ready state is not OPEN.
   defp deliver(%{mode: :socket} = state, message) do
-    data = message.parts |> Enum.reverse() |> IO.iodata_to_binary()
-    queue_task(state, {:message, message.opcode, data})
+    queue_task(state, {:message, message.opcode, message.data})
   end
 
   defp deliver(state, message) do
     if ready_state(state.cells) == @open do
-      data = message.parts |> Enum.reverse() |> IO.iodata_to_binary()
-      deliver(state, message.opcode, data)
+      deliver(state, message.opcode, message.data)
     else
       state
     end

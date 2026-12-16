@@ -95,6 +95,33 @@ defmodule Web.Internal.WebSocket.FrameTest do
       end
     end
 
+    test "a frame in pieces of one byte is one binary, not a list of the pieces" do
+      bytes = <<0x82, 126, 1_000::16>> <> :binary.copy("b", 1_000)
+      <<pieces::binary-size(1_003), last>> = bytes
+
+      decoder =
+        for <<byte <- pieces>>, reduce: Frame.new() do
+          decoder ->
+            {:more, decoder} = Frame.next(Frame.feed(decoder, <<byte>>))
+            decoder
+        end
+
+      assert byte_size(decoder.buffer) == 1_003
+      # The words of the decoder on the heap: the bytes are outside it.
+      assert :erts_debug.flat_size(decoder) < 100
+
+      assert {:ok, {true, false, 2, payload}, _decoder} =
+               Frame.next(Frame.feed(decoder, <<last>>))
+
+      assert payload == :binary.copy("b", 1_000)
+    end
+
+    test "the first piece is the buffer, with no copy" do
+      piece = <<0x81, 126, 1_000::16>> <> :binary.copy("a", 500)
+      assert :erts_debug.same(Frame.feed(Frame.new(), piece).buffer, piece)
+      assert Frame.feed(Frame.new(), "") == Frame.new()
+    end
+
     test "waits for the bytes of an extended length" do
       assert decode([<<0x82, 126, 0>>]) == []
       assert decode([<<0x82, 127, 0, 0>>]) == []

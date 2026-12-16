@@ -534,7 +534,8 @@ defmodule Web.Internal.WebSocket do
   # A write of the writable stream of a WebSocketStream.
   def handle_call({:write, opcode, bytes}, from, state) do
     if writable?(state) do
-      conn = Connection.write(state.conn, encode(state, opcode, bytes), {:reply, from})
+      {frame, state} = encode(state, opcode, bytes)
+      conn = Connection.write(state.conn, frame, {:reply, from})
       {:noreply, %{state | conn: conn}}
     else
       {:reply, :ok, state}
@@ -561,7 +562,8 @@ defmodule Web.Internal.WebSocket do
   def handle_cast({:send, opcode, bytes}, state) do
     if writable?(state) do
       done = {:sent, state.cells, @buffered, byte_size(bytes)}
-      conn = Connection.write(state.conn, encode(state, opcode, bytes), done)
+      {frame, state} = encode(state, opcode, bytes)
+      conn = Connection.write(state.conn, frame, done)
       {:noreply, %{state | conn: conn}}
     else
       {:noreply, state}
@@ -1178,10 +1180,15 @@ defmodule Web.Internal.WebSocket do
     do: state.phase == :open and not state.sent_close and state.received_close == nil
 
   # One frame for each message, compressed when the extension is in use.
+  # The first compressed message makes the deflate context: see
+  # `Web.Internal.WebSocket.Deflate`.
   defp encode(state, opcode, bytes) do
     case state.deflate && Deflate.compress(state.deflate, bytes) do
-      {:ok, compressed} -> Frame.encode(opcode, compressed, true)
-      _no_compression -> Frame.encode(opcode, bytes)
+      {:ok, compressed, deflate} ->
+        {Frame.encode(opcode, compressed, true), %{state | deflate: deflate}}
+
+      _no_compression ->
+        {Frame.encode(opcode, bytes), state}
     end
   end
 end

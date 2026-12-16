@@ -278,6 +278,40 @@ defmodule Web.Security.WebSocketTest do
     {count, 2 * count, counted, memory}
   end
 
+  describe "finding WS-4: the compression context of each connection" do
+    test "a connection with permessage-deflate and no send does not keep a deflate context" do
+      count = 32
+      plain = system_memory_of(count, [])
+      deflate = system_memory_of(count, [{"Sec-WebSocket-Extensions", "permessage-deflate"}])
+      each = div(deflate - plain, count)
+
+      assert each < 64 * @kib,
+             "#{count} connections: #{plain} bytes of system memory with no extension, " <>
+               "#{deflate} bytes with permessage-deflate: #{each} bytes more for each one"
+    end
+  end
+
+  # The system memory of the VM with no binaries (it has the memory of
+  # zlib) for `count` open connections, with the extra header fields of
+  # the response.
+  defp system_memory_of(count, extra) do
+    {listener, url} = listen()
+    for pid <- Process.list(), do: :erlang.garbage_collect(pid)
+    before = :erlang.memory(:system) - :erlang.memory(:binary)
+    opened = for _ <- 1..count, do: open(listener, url, extra)
+    used = :erlang.memory(:system) - :erlang.memory(:binary) - before
+
+    for {socket, server} <- opened do
+      ref = Process.monitor(socket.address)
+      Process.exit(socket.address, :kill)
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}
+      :gen_tcp.close(server)
+    end
+
+    :gen_tcp.close(listener)
+    used
+  end
+
   describe "finding WS-5: a frame that comes one byte at a time" do
     test "the pieces of a frame that is not complete cost no more memory than their bytes" do
       count = 20_000

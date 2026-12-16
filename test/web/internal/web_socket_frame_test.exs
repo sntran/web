@@ -416,8 +416,8 @@ defmodule Web.Internal.WebSocket.FrameTest do
       contexts = Deflate.new(params())
       z = server_inflate()
       text = :binary.copy("hello websocket ", 20)
-      {:ok, first} = Deflate.compress(contexts, text)
-      {:ok, second} = Deflate.compress(contexts, text)
+      {:ok, first, contexts} = Deflate.compress(contexts, text)
+      {:ok, second, contexts} = Deflate.compress(contexts, text)
       assert byte_size(second) < byte_size(first)
       # The client removes the last four bytes 00 00 FF FF (RFC 7692,
       # section 7.2.1).
@@ -430,11 +430,22 @@ defmodule Web.Internal.WebSocket.FrameTest do
     test "client_no_context_takeover starts the context again for each message" do
       contexts = Deflate.new(params(client_no_context_takeover: true))
       text = :binary.copy("hello websocket ", 20)
-      {:ok, first} = Deflate.compress(contexts, text)
-      {:ok, second} = Deflate.compress(contexts, text)
+      {:ok, first, contexts} = Deflate.compress(contexts, text)
+      {:ok, second, contexts} = Deflate.compress(contexts, text)
       assert first == second
       assert inflate(server_inflate(), second) == text
       Deflate.close(contexts)
+    end
+
+    test "the deflate context comes with the first message" do
+      contexts = Deflate.new(params())
+      assert contexts.deflate == {:unused, 15}
+      assert Deflate.new(params(client_max_window_bits: 10)).deflate == {:unused, 10}
+      {:ok, _data, contexts} = Deflate.compress(contexts, "a")
+      assert is_reference(contexts.deflate)
+      {:ok, _data, ^contexts} = Deflate.compress(contexts, "b")
+      assert Deflate.close(contexts) == :ok
+      assert Deflate.close(Deflate.new(params())) == :ok
     end
 
     test "client_max_window_bits=8 sends the messages with no compression" do
@@ -451,7 +462,7 @@ defmodule Web.Internal.WebSocket.FrameTest do
       # time, thus it must find each earlier byte in its window of 9 bits.
       block = :crypto.strong_rand_bytes(1_000)
       text = block <> block
-      {:ok, data} = Deflate.compress(contexts, text)
+      {:ok, data, contexts} = Deflate.compress(contexts, text)
       z = :zlib.open()
       :ok = :zlib.inflateInit(z, -9)
 

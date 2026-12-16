@@ -2430,6 +2430,13 @@ All notable changes to this project are documented in this file.
   because the size of the message did not change: 100,000 empty
   fragments (200,000 bytes) gave 4 MB of memory to the process. Now they
   give no memory.
+- The WebSocket client makes the deflate context of `permessage-deflate`
+  (approximately 256 KiB of zlib outside the heap) when it sends its first
+  message. Before, each connection with the extension made it at the
+  open: a server that accepted the extension on many connections that
+  send no message used 275,869 bytes for each one. Now a connection with
+  the extension and no send uses approximately 8 KiB more than a
+  connection without it.
 - The decoder of the WebSocket frames keeps the bytes of a frame that is
   not complete in one binary. Before, it kept a list of the reads: 20,000
   bytes of a frame that came one byte at a time used 967,344 bytes of

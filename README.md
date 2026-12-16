@@ -1023,7 +1023,12 @@ with a `Web.WebSocketError` sends its close code and its reason. The option
 connection does not close cleanly, `closed` rejects with a
 `Web.WebSocketError`.
 
-The two interfaces offer the extension `permessage-deflate` (RFC 7692). A
+The two interfaces offer the extension `permessage-deflate` (RFC 7692),
+and make the compression context (approximately 256 KiB of zlib) with the
+first message that they send. A ping gets a pong; while a pong waits for a
+server that does not read, the pings that come get one pong for the last
+ping (RFC 6455, section 5.5.3). A message in fragments costs approximately
+the memory of its bytes, also when the fragments are empty or small. A
 `wss:` connection uses the TLS client of `fetch`, with the setting
 `:tls_options`, and offers HTTP/1.1 with ALPN, or `h2` for a tunnel (see
 below). The setting `:proxy` sends the connection through a `CONNECT`
@@ -1919,7 +1924,7 @@ easy to make and hard to find with an example test:
 | `WebLocks.tla`       | The lock manager of the Web Locks API: one holder of an exclusive lock, no shared holder with an exclusive holder, the grant order, `steal`, `if_available`, the abort by a signal, and the stops of a client and of a callback. |
 | `BroadcastChannel.tla` | The channels of one name, with a channel that is slow.   |
 | `EventSource.tla`    | The processing model of an event source: one fetch at a time, the ready state, the last event ID in each request, no event or fetch after the close, no new connection after a failure, the backoff of the wait after failed attempts, the fail for an event that is too large, and the stop. |
-| `WebSocket.tla`      | The life of a `WebSocket` and of a `WebSocketStream`: the ready state, one close frame from each side, no frame after the close frame, the closing timers, `bufferedAmount`, the events, the backpressure of the readable side, and the stop of the holder. |
+| `WebSocket.tla`      | The life of a `WebSocket` and of a `WebSocketStream`: the ready state, one close frame from each side, no frame after the close frame, the closing timers, `bufferedAmount`, the events, the backpressure of the readable side, one pong in the writer with a pong for the last ping, and the stop of the holder. |
 | `Disposal.tla`       | The blocks of `using`: each resource is released one time. |
 | `Console.tla`        | The groups, the timers, and the counters of the console.   |
 | `Performance.tla`    | The marks and the measures of a process.                   |

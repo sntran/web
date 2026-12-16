@@ -2375,6 +2375,14 @@ All notable changes to this project are documented in this file.
   on the network. The limit applies to `fetch`, `Web.EventSource`,
   `Web.WebSocket`, and `Web.WebSocketStream`. A socket of `Web.connect/2`
   has no limit. This is the class of defect of CVE-2026-143856 in Mint.
+- The parse of an `application/x-www-form-urlencoded` body by
+  `form_data/1` does work that grows linearly with the size of the body.
+  Before, the parse copied the list of the entries for each pair: a body
+  of 120 KB with 40,000 pairs used 4 seconds of CPU, and a body of 1 MB
+  about 5 minutes. A client could thus stop a server that called
+  `form_data/1` on its body. Now the form gets its entries in one step.
+  `Web.URLSearchParams.new/1` and a body in many small chunks also do work
+  that grows linearly.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

@@ -325,6 +325,14 @@ defmodule Web.FormData do
     do: Iterable.for_each(form, form, callback)
 
   @doc false
+  # A form with the entries of a parse, in their sequence: the parser of
+  # `application/x-www-form-urlencoded` gives each name and each value as a
+  # string. The function makes the form in one step: an `append/4` for
+  # each entry copies the list of the entries each time.
+  @spec __new__([{String.t(), String.t()}]) :: t()
+  def __new__(entries) when is_list(entries), do: %{new() | entries: entries}
+
+  @doc false
   # Parses a `multipart/form-data` body into a form that a coordinator
   # process backs: the step of `formData()` of the Fetch Standard for a
   # multipart body. See `Web.Request.form_data/1`.

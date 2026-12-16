@@ -8,6 +8,7 @@ defmodule Web.URLTest do
     ],
     prefix: "URL WPT compliance"
 
+  alias Web.Test.Cost
   alias Web.URL
   alias Web.URL.Parser
   alias Web.URLSearchParams
@@ -424,5 +425,10 @@ defmodule Web.URLTest do
 
     assert Parser.parse("foo://[::1]:99999") == {:error, "Invalid URL host"}
     assert Parser.parse("foo://host:80:90") == {:error, "Invalid URL host"}
+  end
+
+  test "an opaque host encodes each code point after a \"%\"" do
+    assert URL.hostname(URL.new("foo://%1é/")) == "%1%C3%A9"
+    assert URL.hostname(URL.new("foo://%41%zz/")) == "%41%zz"
   end
 end

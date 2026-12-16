@@ -2385,6 +2385,14 @@ All notable changes to this project are documented in this file.
   length of a label, thus the parser does not refuse a long label. A label
   whose Punycode number is more than 2^32 - 1 makes the host not valid, as
   RFC 3492 specifies. Before, the parser stopped with an exit.
+- The percent-encoding of a URL costs linear time. Before, each "%" with
+  no two hex digits after it made a copy of the rest of the input: a URL
+  with 256,000 "%" signs used the processor for 0.85 seconds (now 0.06
+  seconds), and a server could send such a URL in a redirect. Also, a "%"
+  and one hex digit before a code point that is not ASCII do not stop the
+  encoding of that code point, in the path of a URL with an empty host and
+  in an opaque host: `foo://%1é/` is `foo://%1%C3%A9/` now, as the URL
+  Standard specifies.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

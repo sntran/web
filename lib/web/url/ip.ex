@@ -190,11 +190,6 @@ defmodule Web.URL.IP do
 
   defp do_normalize_opaque_host("", acc), do: acc
 
-  defp do_normalize_opaque_host(<<"%", a::utf8, b::utf8, rest::binary>>, acc)
-       when a in ?0..?9 or a in ?a..?f or a in ?A..?F do
-    do_normalize_opaque_host(rest, [<<"%", a::utf8, b::utf8>> | acc])
-  end
-
   defp do_normalize_opaque_host(<<char::utf8, rest::binary>>, acc)
        when char <= 0x20 or char == 0x7F or char > 0x7F do
     encoded =

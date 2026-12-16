@@ -1,6 +1,8 @@
 defmodule Web.URL.Encoding do
   @moduledoc false
 
+  import Bitwise
+
   alias Web.Internal.Ascii
 
   # Removes the C0 control characters and the spaces at the start and at the
@@ -95,14 +97,10 @@ defmodule Web.URL.Encoding do
   end
 
   @spec percent_encode_non_ascii(String.t()) :: String.t()
-  def percent_encode_non_ascii(input) do
-    percent_encode_non_ascii(input, "")
-  end
+  def percent_encode_non_ascii(input), do: percent_encode_with_set(input, &non_ascii?/1)
 
   @spec percent_encode_utf8(String.t()) :: String.t()
-  def percent_encode_utf8(input) do
-    percent_encode_utf8(input, "")
-  end
+  def percent_encode_utf8(input), do: percent_encode_with_set(input, &utf8_requires_encoding?/1)
 
   defp do_normalize_special_path_separators("", _state, acc), do: acc
 
@@ -123,77 +121,48 @@ defmodule Web.URL.Encoding do
     do_normalize_special_path_separators(rest, state, [<<char::utf8>> | acc])
   end
 
-  defp percent_encode_non_ascii("", acc), do: acc
+  # The percent-encode of the URL Standard, with the set as a predicate. A
+  # "%" is not in a percent-encode set: it stays, also when no two hex
+  # digits come after it (the Standard reports a validation error only).
+  #
+  # The function copies each run of code points that stay with one
+  # `binary_part/3`, and keeps the parts in a list. Thus the cost is linear
+  # in the length of the input. Before, a "%" with no two hex digits after
+  # it made the rest of the input again, and the cost was quadratic.
+  defp percent_encode_with_set(input, predicate),
+    do: percent_encode_with_set(input, input, 0, predicate, [])
 
-  defp percent_encode_non_ascii(<<"%", a::utf8, b::utf8, rest::binary>>, acc)
-       when a in ?0..?9 or a in ?a..?f or a in ?A..?F do
-    percent_encode_non_ascii(rest, acc <> "%" <> <<a::utf8>> <> <<b::utf8>>)
-  end
-
-  defp percent_encode_non_ascii(<<char::utf8, rest::binary>>, acc) when char <= 0x7F do
-    percent_encode_non_ascii(rest, acc <> <<char::utf8>>)
-  end
-
-  defp percent_encode_non_ascii(<<char::utf8, rest::binary>>, acc) do
-    encoded =
-      <<char::utf8>>
-      |> :binary.bin_to_list()
-      |> Enum.map_join("", fn byte ->
-        "%" <> String.upcase(Integer.to_string(byte, 16) |> String.pad_leading(2, "0"))
-      end)
-
-    percent_encode_non_ascii(rest, acc <> encoded)
-  end
-
-  defp percent_encode_utf8("", acc), do: acc
-
-  defp percent_encode_utf8(<<"%", a::utf8, b::utf8, rest::binary>>, acc)
-       when a in ?0..?9 or a in ?a..?f or a in ?A..?F do
-    percent_encode_utf8(rest, acc <> "%" <> <<a::utf8>> <> <<b::utf8>>)
-  end
-
-  defp percent_encode_utf8(<<char::utf8, rest::binary>>, acc)
-       when char > 0x7F or char <= 0x20 or char == 0x7F do
-    encoded =
-      <<char::utf8>>
-      |> :binary.bin_to_list()
-      |> Enum.map_join("", fn byte ->
-        "%" <> String.upcase(Integer.to_string(byte, 16) |> String.pad_leading(2, "0"))
-      end)
-
-    percent_encode_utf8(rest, acc <> encoded)
-  end
-
-  defp percent_encode_utf8(<<char::utf8, rest::binary>>, acc) do
-    percent_encode_utf8(rest, acc <> <<char::utf8>>)
-  end
-
-  defp percent_encode_with_set(input, predicate) do
-    percent_encode_with_set(input, predicate, "")
-  end
-
-  defp percent_encode_with_set("", _predicate, acc), do: acc
-
-  defp percent_encode_with_set(<<"%", a::utf8, b::utf8, rest::binary>>, predicate, acc) do
-    if hex_digit?(a) and hex_digit?(b) do
-      percent_encode_with_set(rest, predicate, acc <> "%" <> <<a::utf8>> <> <<b::utf8>>)
+  defp percent_encode_with_set(
+         <<char::utf8, rest::binary>> = current,
+         input,
+         start,
+         predicate,
+         acc
+       ) do
+    if predicate.(char) do
+      at = byte_size(input) - byte_size(current)
+      acc = [acc, binary_part(input, start, at - start) | percent_encode_codepoint(char)]
+      percent_encode_with_set(rest, input, byte_size(input) - byte_size(rest), predicate, acc)
     else
-      percent_encode_with_set(<<a::utf8, b::utf8, rest::binary>>, predicate, acc <> "%")
+      percent_encode_with_set(rest, input, start, predicate, acc)
     end
   end
 
-  defp percent_encode_with_set(<<char::utf8, rest::binary>>, predicate, acc) do
-    chunk = if predicate.(char), do: percent_encode_codepoint(char), else: <<char::utf8>>
-    percent_encode_with_set(rest, predicate, acc <> chunk)
-  end
+  defp percent_encode_with_set(<<>>, input, 0, _predicate, []), do: input
 
-  defp percent_encode_codepoint(char) do
-    <<char::utf8>>
-    |> :binary.bin_to_list()
-    |> Enum.map_join("", fn byte ->
-      "%" <> String.upcase(Integer.to_string(byte, 16) |> String.pad_leading(2, "0"))
-    end)
-  end
+  defp percent_encode_with_set(<<>>, input, start, _predicate, acc),
+    do: IO.iodata_to_binary([acc | binary_part(input, start, byte_size(input) - start)])
+
+  # "%" and two upper-case hex digits for each byte of the UTF-8 encoding.
+  defp percent_encode_codepoint(char),
+    do: for(<<(byte <- <<char::utf8>>)>>, do: [?%, hex_digit(byte >>> 4), hex_digit(byte &&& 15)])
+
+  defp hex_digit(value) when value < 10, do: ?0 + value
+  defp hex_digit(value), do: ?A + value - 10
+
+  defp non_ascii?(char), do: char > 0x7F
+
+  defp utf8_requires_encoding?(char), do: char > 0x7F or char <= 0x20 or char == 0x7F
 
   defp query_char_requires_encoding?(char, special?) do
     c0_control_percent_encode?(char) or char in [0x20, 0x22, 0x23, 0x3C, 0x3E] or
@@ -209,10 +178,6 @@ defmodule Web.URL.Encoding do
   end
 
   defp c0_control_percent_encode?(char), do: char <= 0x1F or char > 0x7E
-
-  defp hex_digit?(char) do
-    (char >= ?0 and char <= ?9) or (char >= ?a and char <= ?f) or (char >= ?A and char <= ?F)
-  end
 
   defp userinfo_char?(char)
        when (char >= ?a and char <= ?z) or (char >= ?A and char <= ?Z) or

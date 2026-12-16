@@ -2400,6 +2400,15 @@ All notable changes to this project are documented in this file.
   stays after `..`, as the URL Standard specifies: `file:///C|/..` is
   `file:///C:/` now (before `file:///`), and `file:///1:/..` is `file:///`
   (before `file:///1:/`).
+- A number with very many digits in a URL or in a `Web.URLPattern` gives
+  the failure of the Standard: a part of an IPv4 address (decimal, octal,
+  or hexadecimal) or a port with more digits than a valid value has, after
+  the leading zeros. Before, the parser converted all the digits to an
+  integer: the cost grew faster than the length, and a number of 2,000,000
+  digits raised `SystemLimitError` in the process of the caller. Also, the
+  setters `port` and `host` of `Web.URL` remove the leading zeros of the
+  port: `"0081"` is `"81"`, and `"0080"` for `http:` is the default port
+  (`""`).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

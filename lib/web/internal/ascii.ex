@@ -58,6 +58,27 @@ defmodule Web.Internal.Ascii do
 
   defp count_digits(_value, count), do: count
 
+  @doc """
+  The value of the digits `value` in `base`, or `:overflow` when the value
+  has more than `size` digits after its leading zeros. Each byte of
+  `value` must be a digit of `base`.
+
+  The function does not give a long digit string to `String.to_integer/2`:
+  the cost of that conversion is more than linear in the length, and a
+  string of approximately 2,000,000 digits raises `SystemLimitError`.
+  """
+  @spec bounded_integer(binary(), 2..36, pos_integer()) :: non_neg_integer() | :overflow
+  def bounded_integer(value, base, size) do
+    case skip_zeros(value) do
+      "" -> 0
+      significant when byte_size(significant) <= size -> String.to_integer(significant, base)
+      _significant -> :overflow
+    end
+  end
+
+  defp skip_zeros(<<?0, rest::binary>>), do: skip_zeros(rest)
+  defp skip_zeros(value), do: value
+
   @doc "Tells if `value` is a token of HTTP: one or more token characters."
   @spec token?(term()) :: boolean()
   def token?(<<char, rest::binary>>) when tchar?(char), do: all_tchar?(rest)

@@ -468,4 +468,28 @@ defmodule Web.URLTest do
     assert URL.hostname(URL.new("foo://%1é/")) == "%1%C3%A9"
     assert URL.hostname(URL.new("foo://%41%zz/")) == "%41%zz"
   end
+
+  test "the setters of port and host give the port with no leading zeros" do
+    url = URL.new("http://a/")
+
+    assert url |> URL.port("0081") |> URL.port() == "81"
+    assert url |> URL.port("0080") |> URL.port() == ""
+    assert url |> URL.port(String.duplicate("0", 100_000) <> "81") |> URL.port() == "81"
+    assert url |> URL.port("65536") |> URL.port() == ""
+    assert url |> URL.port("000065535") |> URL.port() == "65535"
+    assert url |> URL.host("b:0082") |> URL.host() == "b:82"
+    assert url |> URL.host("b:" <> String.duplicate("9", 100_000)) |> URL.host() == "b"
+  end
+
+  test "a host or a port with a very long number is a failure, not an exception" do
+    nines = String.duplicate("9", 2_100_000)
+    zeros = String.duplicate("0", 2_100_000)
+
+    assert URL.parse("http://" <> nines <> "/") == nil
+    assert URL.parse("http://0x" <> nines <> "/") == nil
+    assert URL.parse("http://0" <> String.duplicate("7", 2_100_000) <> "/") == nil
+    assert URL.parse("http://a:" <> nines <> "/") == nil
+    assert URL.hostname(URL.new("http://" <> zeros <> "1.0x" <> zeros <> "2/")) == "1.0.0.2"
+    assert URL.port(URL.new("http://a:" <> zeros <> "81/")) == "81"
+  end
 end

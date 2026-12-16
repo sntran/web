@@ -110,10 +110,10 @@ defmodule Web.URLPattern.Canonical do
         invalid("port")
 
       {digits, _rest} ->
-        number = String.to_integer(digits)
+        number = Ascii.bounded_integer(digits, 10, 5)
 
         cond do
-          number > 65_535 -> invalid("port")
+          number == :overflow or number > 65_535 -> invalid("port")
           number == default_port(scheme || "") -> ""
           true -> Integer.to_string(number)
         end

@@ -846,10 +846,9 @@ defmodule Web.URL do
         current_port
 
       {digits, _rest} ->
-        if String.to_integer(digits) <= 65_535 do
-          digits
-        else
-          current_port
+        case Ascii.bounded_integer(digits, 10, 5) do
+          number when is_integer(number) and number <= 65_535 -> Integer.to_string(number)
+          _overflow -> current_port
         end
     end
   end

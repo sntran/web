@@ -1424,6 +1424,17 @@ URLPattern.exec(pattern, "https://example.com/users/42").pathname.groups
 # => %{"id" => "42"}
 ```
 
+A match of `Web.URLPattern` costs time that is linear in the length of the
+input: the regular expressions match with a Pike VM, not with
+backtracking. A regular expression with a backreference, a lookaround, a
+string in a class (`[\q{ab}]`), or a quantifier with a large count needs
+backtracking: its match has a limit of steps, and raises `Web.RangeError`
+at the limit. A match never gives a wrong result.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `config :web, url_pattern_match_limit: steps` | 1000000 | The largest count of backtracking steps of a match of `Web.URLPattern` with a regular expression that needs backtracking (approximately 20 ms). A match that needs more steps raises `Web.RangeError`. |
+
 `Web.Blob`, `Web.File`, and `Web.FormData` are the containers of the File
 API and of the XMLHttpRequest Standard. `URL.create_object_url/1` gives a
 `blob:` URL that `fetch` can read.

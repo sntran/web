@@ -8,7 +8,7 @@ defmodule Web.URLPattern.RegExpTest do
   @alphabet ~c"abcdefgh01234"
 
   defp matches?(source, text, ignore_case \\ false),
-    do: :re.run(text, RegExp.compile!("^(?:" <> source <> ")$", ignore_case)) != :nomatch
+    do: RegExp.exec(RegExp.compile!("^(?:" <> source <> ")$", ignore_case), text) != :nomatch
 
   # The set of the characters of the alphabet that a class matches.
   defp matched(source) do
@@ -190,6 +190,80 @@ defmodule Web.URLPattern.RegExpTest do
 
     test "refuses a class that has no end" do
       assert_raise Web.TypeError, fn -> URLPattern.new(%{pathname: "/([[a-z]--a)"}) end
+    end
+  end
+
+  describe "a number in the source" do
+    test "can have leading zeros, and has no conversion of more digits than a valid value has" do
+      assert matches?("\\u{0000000041}", "A")
+      assert matches?("a\\u{000}", "a\0")
+      assert matches?("a{0002}", "aa")
+      assert matches?("a{000,0001}", "")
+      assert RegExp.compile!("a{00065535}", false).program == nil
+
+      zeros = String.duplicate("0", 100_000)
+      assert matches?("\\u{" <> zeros <> "42}", "B")
+      assert matches?("a{" <> zeros <> "3}", "aaa")
+    end
+
+    test "raises TypeError for a value that is too large" do
+      # PCRE2 refuses a bound of more than 65,535.
+      for source <-
+            ["a{65536}", "a{1,123456}", "\\u{1234567}", "\\u{110000}"] ++
+              ["a{" <> String.duplicate("9", 2_100_000) <> "}"] ++
+              ["\\u{" <> String.duplicate("f", 2_100_000) <> "}"] do
+        assert_raise Web.TypeError, fn -> RegExp.compile!(source, false) end
+      end
+    end
+  end
+
+  describe "exec/2" do
+    test "gives the result of the Pike VM when :re comes to its step limit" do
+      # The first alternative costs quadratic time in :re, and fails.
+      regex = RegExp.compile!("^(?:([^\\/]+?)\\.([^\\/]+?)!)?(.*)$", false)
+      assert regex.fast
+      input = String.duplicate(".", 1_000)
+
+      assert {:error, :match_limit} =
+               :re.run(input, regex.pcre, [:report_errors, {:match_limit, 10_000}])
+
+      assert RegExp.exec(regex, input) == {:match, [{0, 1_000}, {-1, 0}, {-1, 0}, {0, 1_000}]}
+    end
+
+    test "uses the Pike VM for a pattern with a group in a repeat" do
+      # :re keeps the group of an earlier iteration. ECMAScript clears it.
+      regex = RegExp.compile!("(?:(a)|b)+", false)
+      refute regex.fast
+      assert {:match, [{0, 2}, {0, 1}]} = :re.run("ab", regex.pcre, [{:capture, :all, :index}])
+      assert RegExp.exec(regex, "ab") == {:match, [{0, 2}, {-1, 0}]}
+    end
+
+    test "uses :re for a backreference, a lookaround, and a string of a class" do
+      for {source, input, expected} <- [
+            {"(a)\\1", "aa", {:match, [{0, 2}, {0, 1}]}},
+            {"(?<n>a)\\k<n>", "aa", {:match, [{0, 2}, {0, 1}]}},
+            {"a(?=b)", "ab", {:match, [{0, 1}]}},
+            {"(?<!b)a", "ba", :nomatch},
+            {"[\\q{ab|c}]+", "abc", {:match, [{0, 3}]}}
+          ] do
+        regex = RegExp.compile!(source, false)
+        assert regex.program == nil
+        assert RegExp.exec(regex, input) == expected
+      end
+    end
+
+    test "raises Web.RangeError when :re needs more steps than the limit, and never gives a wrong result" do
+      regex = RegExp.compile!("^(?:(a+)+b|\\1.*)$", false)
+      assert regex.program == nil
+      assert RegExp.exec(regex, "aaab") == {:match, [{0, 4}, {0, 3}]}
+
+      error =
+        assert_raise Web.RangeError, fn ->
+          RegExp.exec(regex, String.duplicate("a", 40) <> "!")
+        end
+
+      assert error.message =~ "1000000 steps"
+      assert error.message =~ "url_pattern_match_limit"
     end
   end
 end

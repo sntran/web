@@ -2409,6 +2409,21 @@ All notable changes to this project are documented in this file.
   setters `port` and `host` of `Web.URL` remove the leading zeros of the
   port: `"0081"` is `"81"`, and `"0080"` for `http:` is the default port
   (`""`).
+- A match of `Web.URLPattern` costs time that is linear in the length of
+  the input: the regular expressions match with a Pike VM. Before, `:re`
+  (PCRE2) backtracked: a usual pattern such as `"/:name.:ext"` cost
+  quadratic time on a path of many dots, and a regular expression group
+  with nested quantifiers such as `"/((?:a+)+)"` cost exponential time. At
+  the step limit of PCRE2, `test/3` gave `false` and `exec/3` gave `nil`,
+  also for an input that matched. Now a regular expression with a
+  backreference, a lookaround, a string in a class, or a quantifier with a
+  large count uses `:re` with the step limit of the setting
+  `config :web, url_pattern_match_limit: steps` (1,000,000 by default),
+  and a match that needs more steps raises `Web.RangeError`. The groups are
+  the groups of ECMAScript: each iteration of a quantifier clears the
+  groups in it (`(?:(a)|b)+` on `"ab"` gives no group 1, before `"a"`), and
+  `^` and `$` with the modifier `m` find each line terminator of ECMAScript
+  (before only the line feed).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

@@ -538,6 +538,54 @@ defmodule Web.Dispatcher.HTTP.HTTP1.ResponseTest do
     end
   end
 
+  describe "the memory" do
+    test "a header does not refer to the message of the socket" do
+      name = "x-" <> String.duplicate("n", 100)
+      value = String.duplicate("v", 100)
+
+      head =
+        "HTTP/1.1 200 OK\r\n#{name}: #{value}\r\nX-#{name}: #{value} \r\ncontent-length: 70000\r\n\r\n"
+
+      read = head <> String.duplicate("b", 70_000)
+
+      assert {:ok, _parser, [_status, {:headers, _, headers}, {:data, _, _data}, _done]} =
+               Response.parse(Response.new(make_ref(), "GET"), read)
+
+      assert [{^name, ^value}, {"x-" <> ^name, ^value}, {"content-length", "70000"}] = headers
+
+      for {name, value} <- headers, binary <- [name, value] do
+        assert :binary.referenced_byte_size(binary) == byte_size(binary)
+      end
+    end
+
+    property "no header refers to a larger binary, for each split" do
+      check all(
+              fields <-
+                list_of(
+                  tuple(
+                    {string(?a..?z, min_length: 1, max_length: 100),
+                     string(?!..?~, max_length: 200)}
+                  ),
+                  min_length: 1,
+                  max_length: 4
+                ),
+              cuts <- list_of(non_negative_integer(), max_length: 6)
+            ) do
+        head = Enum.map_join(fields, fn {name, value} -> "#{name}: #{value}\r\n" end)
+        bytes = "HTTP/1.1 200 OK\r\n#{head}content-length: 3\r\n\r\nabc"
+
+        assert {{:done, true, ""}, [_status, {:headers, headers}, {:data, "abc"}, :done]} =
+                 run(pieces(bytes, cuts))
+
+        assert headers == fields ++ [{"content-length", "3"}]
+
+        for {name, value} <- headers, binary <- [name, value] do
+          assert :binary.referenced_byte_size(binary) == byte_size(binary)
+        end
+      end
+    end
+  end
+
   describe "the cost" do
     # A cost that is linear in the size n is 4 times larger for 4n. The
     # limit 6 is far from 4, and far from the cost of a copy of the line for

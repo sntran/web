@@ -2292,6 +2292,11 @@ All notable changes to this project are documented in this file.
   the obs-fold lines of a field. Before, each line copied the value: a
   header section of 256 KiB with 65,000 such lines used the processor for
   0.12 seconds (now 0.016 seconds). The value does not change.
+- A header name or a header value of an HTTP/1.1 response that is longer
+  than 64 bytes is a copy, as on HTTP/2. Before, it was a part of the
+  message of the socket: a header that a program kept also kept all the
+  bytes of that message in memory, for example a part of the body. The
+  parse of a small response takes approximately 0.1 µs more.
 - **Breaking:** a TLS socket from `Web.connect/2` or
   `Web.Socket.start_tls/1` verifies the certificate of the server and its
   host name. Before, the default was `verify: :verify_none`: the socket

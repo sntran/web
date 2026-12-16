@@ -472,12 +472,22 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Response do
   end
 
   # The fields in their sequence, with the parts of a folded value as one
-  # binary.
+  # binary. A name or a value that is a part of a larger binary, for
+  # example of a message of the socket, becomes a copy: a header that the
+  # caller keeps does not keep the full message in memory. The decoder of
+  # HTTP/2 also copies its fields.
   defp fields([{name, value} | rest], acc) when is_list(value),
-    do: fields(rest, [{name, IO.iodata_to_binary(value)} | acc])
+    do: fields(rest, [{own(name), IO.iodata_to_binary(value)} | acc])
 
-  defp fields([field | rest], acc), do: fields(rest, [field | acc])
+  defp fields([{name, value} | rest], acc), do: fields(rest, [{own(name), own(value)} | acc])
   defp fields([], acc), do: acc
+
+  # The binary, or a copy when it refers to a larger binary.
+  defp own(binary) do
+    if :binary.referenced_byte_size(binary) > byte_size(binary),
+      do: :binary.copy(binary),
+      else: binary
+  end
 
   # ---------------------------------------------------------------------------
   # The length of the body (RFC 9112, section 6.3)

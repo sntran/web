@@ -100,7 +100,8 @@ defmodule Web.SubtleCrypto do
       a `DataError`, and its generation is an `OperationError`. Each part
       of an RSA private key is less than the modulus (RFC 8017);
     * PBKDF2 takes at most 2147483647 (2^31 - 1) iterations, the limit of
-      `:crypto`: a larger count is an `OperationError`;
+      `:crypto`: a larger count is an `OperationError`. A large count is a
+      long operation: see "The work of PBKDF2" below;
     * RSA, ECDSA, HMAC, HKDF, and PBKDF2 accept only the hashes SHA-1,
       SHA-256, SHA-384, and SHA-512.
 
@@ -145,6 +146,31 @@ defmodule Web.SubtleCrypto do
 
   A generation of an RSA key of 4096 bits takes some seconds. The calling
   process waits for it.
+
+  ### The work of PBKDF2
+
+  The work of PBKDF2 increases with the count of iterations, and with the
+  length of the result in blocks of the hash: two times the count is two
+  times the work. On the computer of the test, 2,000,000 iterations of
+  SHA-256 for 256 bits took 0.5 seconds. Thus the largest count takes
+  approximately 9 minutes, and 512 bits take two times as long.
+
+  The operation runs in the calling process, as each operation of this
+  module. For more than 100 iterations or more than 64 bytes, `:crypto`
+  does the work on a dirty CPU scheduler of the node. The normal
+  schedulers continue to run the other processes, and the calling process
+  waits. An exit signal does not stop the work: the dirty scheduler
+  continues until the end, also after the stop of the process. The node
+  has one dirty CPU scheduler for each normal scheduler, and these
+  schedulers also do other work, for example the garbage collection of a
+  large heap and the long operations of `:crypto`. Thus some derivations
+  with a very large count at the same time can stop that work for some
+  minutes.
+
+  The Standard gives no limit, and the library adds no limit below the
+  limit of `:crypto`. An application that takes the count from data that
+  it does not trust, for example the `p2c` of a JWE with PBES2, must set
+  its own limit before it calls `derive_bits/3` or `derive_key/5`.
   """
 
   alias Web.ArrayBuffer

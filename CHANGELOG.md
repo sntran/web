@@ -2396,6 +2396,19 @@ All notable changes to this project are documented in this file.
   `:public_key` in an operation rejects the promise with an
   `OperationError` with the fixed message "The operation failed.": a key,
   a password, or the data does not go to a stacktrace or to a log.
+- The documentation of `Web.SubtleCrypto` ("The work of PBKDF2") and the
+  README tell the work of PBKDF2 with a large count of iterations. The
+  behavior does not change, and the library adds no limit below the limit
+  of `:crypto`. The work increases with the count: the largest count of
+  SHA-256 takes approximately 9 minutes. The operation runs in the calling
+  process, and `:crypto` does the work on a dirty CPU scheduler for more
+  than 100 iterations: the normal schedulers continue, but an exit signal
+  does not stop the work, and some such calls at the same time stop the
+  other work of the dirty CPU schedulers (for example the garbage
+  collection of a large heap). Before, the documentation told only the
+  limit of the count. An application that takes the count from data that
+  it does not trust, for example the `p2c` of a JWE with PBES2, must set
+  its own limit.
 - An RSA key has a modulus of at most 16384 bits and a public exponent of
   at most 64 bits, as in the browsers (Chrome and Firefox have the same
   limit for the modulus). The import of a larger key in each format is a

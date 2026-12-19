@@ -1719,10 +1719,13 @@ most 16384 bits and a public exponent of at most 64 bits. The import of a
 larger key is a `DataError`, and its generation is an `OperationError`.
 Thus the work of one operation has a limit. PBKDF2 takes at most
 2147483647 (2^31 - 1) iterations, the limit of `:crypto`: a larger count is
-an `OperationError`. An error of `:crypto` for an input that OpenSSL
-refuses rejects the promise with an `OperationError` with a fixed message:
-the arguments of the call (a key, a password, or the data) do not go to a
-stacktrace or to a log.
+an `OperationError`. The largest count takes some minutes on a dirty CPU
+scheduler, and an exit signal does not stop it. An application that takes
+the count from data that it does not trust must set its own limit: see
+"The work of PBKDF2" in `Web.SubtleCrypto`. An error of `:crypto` for an
+input that OpenSSL refuses rejects the promise with an `OperationError`
+with a fixed message: the arguments of the call (a key, a password, or the
+data) do not go to a stacktrace or to a log.
 
 ML-KEM (`encapsulate_key/5`, `encapsulate_bits/2`, `decapsulate_key/6`, and
 `decapsulate_bits/3`) and ML-DSA (`sign/3` and `verify/4`) are available

@@ -325,8 +325,11 @@ defmodule Web.WebSocketNetworkTest do
       refute_received {:web_socket_request, _conn, _head}
     end
 
-    test "receive_timeout: :infinity has no limit" do
+    # The response has the shorter of the two limits: with the two at
+    # `:infinity`, it has no limit.
+    test "receive_timeout and headers_timeout at :infinity: no limit" do
       set_env(:receive_timeout, :infinity)
+      set_env(:headers_timeout, :infinity)
       server = Server.start()
       _socket = WebSocket.new(server.url) |> listen()
       assert_receive {:web_socket_request, conn, head}

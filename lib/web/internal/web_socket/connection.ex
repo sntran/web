@@ -604,15 +604,18 @@ defmodule Web.Internal.WebSocket.Connection do
   end
 
   # The first byte of the response tells that the server answered: see
-  # `exchange/3`. The time limit and a send that did not complete in its
-  # time are not a socket error.
+  # `exchange/3`. The end of the time limit is not a socket error. Each
+  # error of the send is a socket error: on a kept connection, the request
+  # goes again one time on a new connection. A send of TCP does not wait
+  # for the peer: the socket takes all the bytes of one send, also when
+  # they are more than its buffers, and the option `send_timeout` applies
+  # only to a later send.
   defp response(socket, request, limit, check) do
     with :ok <- Transport.send(socket, request),
          {:ok, data} <- recv(socket, limit) do
       read_response(socket, Response.new(make_ref(), "GET"), nil, data, limit, check)
     else
       {:expired, reason} -> {:error, reason}
-      {:error, :timeout} -> {:error, :timeout}
       {:error, reason} -> {:unanswered, reason}
     end
   end

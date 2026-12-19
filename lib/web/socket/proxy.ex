@@ -417,11 +417,16 @@ defmodule Web.Socket.Proxy do
     fn -> value end
   end
 
-  defp decode(<<?%, high, low, rest::binary>>) when hex?(high) and hex?(low),
-    do: <<String.to_integer(<<high, low>>, 16), decode(rest)::binary>>
+  # The percent-decode of the URL Standard. The bytes go at the end of
+  # the result: the runtime appends to the binary in place, thus the time
+  # is linear in the size of the text.
+  defp decode(text), do: decode(text, <<>>)
 
-  defp decode(<<char, rest::binary>>), do: <<char, decode(rest)::binary>>
-  defp decode(<<>>), do: <<>>
+  defp decode(<<?%, high, low, rest::binary>>, result) when hex?(high) and hex?(low),
+    do: decode(rest, <<result::binary, String.to_integer(<<high, low>>, 16)>>)
+
+  defp decode(<<char, rest::binary>>, result), do: decode(rest, <<result::binary, char>>)
+  defp decode(<<>>, result), do: result
 
   @doc "The value of the header `Proxy-Authorization` for the proxy, or `nil`."
   @spec authorization(t()) :: String.t() | nil

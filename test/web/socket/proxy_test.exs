@@ -379,6 +379,51 @@ defmodule Web.Socket.ProxyTest do
     end
   end
 
+  describe "credentials/1" do
+    # The percent-decode of the URL Standard, with a regular expression: a
+    # `%` and two hex digits become one byte, and each other byte stays.
+    defp percent_decode(text),
+      do:
+        Regex.replace(~r/%([0-9A-Fa-f]{2})/, text, fn _match, hex ->
+          <<String.to_integer(hex, 16)>>
+        end)
+
+    defp userinfo do
+      ["%", "4", "1", "e", "F", "g", "a", " ", ":", "@", "\u20AC"]
+      |> member_of()
+      |> list_of(max_length: 12)
+      |> map(&Enum.join/1)
+    end
+
+    property "the value has the user and the password, percent-decoded" do
+      check all(user <- userinfo(), password <- userinfo()) do
+        url = "http://h/" |> Web.URL.new() |> Web.URL.username(user) |> Web.URL.password(password)
+
+        case Proxy.credentials(url) do
+          nil ->
+            assert {url.username, url.password} == {"", ""}
+
+          value ->
+            decoded = percent_decode(url.username) <> ":" <> percent_decode(url.password)
+            assert value.() == "Basic " <> Base.encode64(decoded)
+        end
+      end
+    end
+
+    # A URL can be long, and the user and the password can be most of it:
+    # the decode costs time that is linear in their size.
+    test "the cost is linear in the size of the password" do
+      cost = fn size ->
+        url = Web.URL.new("http://user:" <> :binary.copy("a%41", div(size, 4)) <> "@h/")
+        Web.Test.Cost.reductions(fn -> Proxy.credentials(url) end)
+      end
+
+      small = cost.(32_768)
+      large = cost.(65_536)
+      assert large < small * 2.5, "#{small} reductions, then #{large} for two times the size"
+    end
+  end
+
   describe "connect/4" do
     test "connects directly with no proxy, and gives the cause of a setting that is not correct" do
       {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])

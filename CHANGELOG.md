@@ -2771,6 +2771,13 @@ All notable changes to this project are documented in this file.
   a part, could make the parse fail when the body ended in the same
   chunk, also when the body was valid. Now the parser scans the rest of
   the chunk after the false delimiter, before it reads more.
+- The percent-decode of the user and the password of a URL costs time
+  that is linear in their size. The proxy (`Proxy-Authorization`) and the
+  opening handshake of a `Web.WebSocket` or a `Web.WebSocketStream`
+  (`Authorization`, after a 401) use the decoded value. Before, each byte
+  copied all the bytes after it: a password of 256 KiB used the processor
+  for 55 seconds before the request went. Now the decode takes 3 ms for
+  that password.
 - `Enum.into/2` of a `Web.FormData` costs time that is linear in the
   number of entries. Before, the `Collectable` of the form called
   `append/4` for each entry, and each call copied the list of the entries:

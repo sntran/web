@@ -379,7 +379,7 @@ defmodule Web.Socket do
 
     state
     |> stop_connector()
-    |> refuse_waiting()
+    |> refuse_waiting({:failed, error})
     |> close_transport()
     |> settle_opened({:error, error})
     |> settle_closed({:error, error})
@@ -651,9 +651,13 @@ defmodule Web.Socket do
     end)
   end
 
-  # The socket stops: the requests that wait get no connection.
-  defp refuse_waiting(%{waiting: waiting} = state) do
-    Enum.each(waiting, fn {from, _message} -> GenServer.reply(from, {:error, :closed}) end)
+  # The socket stops: the requests that wait get no connection. After a
+  # failure, the answer has the error of the failure. The process of the
+  # sink cannot read it from the promise `closed`: the settle of a promise
+  # is a message to its process, thus the promise can be still pending when
+  # the answer comes. See `tla/SocketClose.tla`.
+  defp refuse_waiting(%{waiting: waiting} = state, answer) do
+    Enum.each(waiting, fn {from, _message} -> GenServer.reply(from, {:error, answer}) end)
     %{state | waiting: []}
   end
 
@@ -705,7 +709,7 @@ defmodule Web.Socket do
 
     state
     |> stop_connector()
-    |> refuse_waiting()
+    |> refuse_waiting(:closed)
     |> settle_opened({:error, reason})
     |> settle_closed({:ok, nil})
     |> close_transport()
@@ -721,7 +725,7 @@ defmodule Web.Socket do
     final_state =
       state
       |> stop_connector()
-      |> refuse_waiting()
+      |> refuse_waiting({:failed, error})
       |> settle_opened({:error, error})
       |> settle_closed({:error, error})
       |> close_transport()
@@ -986,6 +990,9 @@ defmodule Web.Socket do
             Process.put(key, found)
             found
 
+          {:error, {:failed, error}} ->
+            {:error, error}
+
           {:error, _stopped} ->
             {:error, closed_error(closed)}
         end
@@ -1016,13 +1023,15 @@ defmodule Web.Socket do
   # close does not change the result of the close, as the Streams Standard
   # specifies.
   defp sink_close(handle, closed) do
-    with {:error, _stopped} <- MessageTarget.call(handle, :sink_close),
-         {:rejected, reason} <- Promise.peek(closed) do
-      Promise.reject(reason)
-    else
-      _closed -> :ok
+    case MessageTarget.call(handle, :sink_close) do
+      {:error, {:failed, error}} -> Promise.reject(error)
+      {:error, _stopped} -> closed |> Promise.peek() |> close_result()
+      :ok -> :ok
     end
   end
+
+  defp close_result({:rejected, reason}), do: Promise.reject(reason)
+  defp close_result(_closed), do: :ok
 
   # An abort of the writable side sends the end of the data too.
   defp sink_abort(handle) do

@@ -1180,6 +1180,10 @@ defmodule Web.TLA.ModelCheckTest do
         "FirstSocketClosed"
       )
     end
+
+    test "a write during the connect that reads its error from closed is found" do
+      assert_violates(SpecModel.check("SocketClose", bug("write_reads_closed")), "WriteError")
+    end
   end
 
   describe "Http2Settings" do

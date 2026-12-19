@@ -4,13 +4,14 @@ defmodule Web.TLA.SocketCloseConformanceTest do
   #
   # The test makes a random list of commands, and a random value of the
   # option allowHalfOpen. It does each command on a real socket and on the
-  # specification: the connect, a failure, the end of the data of the peer,
-  # a cancel of the readable side, a close or an abort of the writer, and
-  # close/2. Then the specification does its internal steps, and the test
-  # waits until the real socket has the same state: the promises opened and
-  # closed, the two streams, the transport, and the end of the data that the
-  # peer got. The startTls() of the specification is not a command: a test
-  # of `Web.SocketTest` does it on a TLS server.
+  # specification: a write during the connect, the connect, a failure, the
+  # end of the data of the peer, a cancel of the readable side, a close or
+  # an abort of the writer, and close/2. Then the specification does its
+  # internal steps, and the test waits until the real socket has the same
+  # state: the promises opened and closed, the two streams, the transport,
+  # the end of the data that the peer got, and the result of the write. The
+  # startTls() of the specification is not a command: a test of
+  # `Web.SocketTest` does it on a TLS server.
   use ExUnit.Case, async: true
   use ExUnitProperties
 
@@ -19,6 +20,7 @@ defmodule Web.TLA.SocketCloseConformanceTest do
   alias Web.ReadableStreamDefaultReader
   alias Web.Socket
   alias Web.Test.SpecModel
+  alias Web.TypeError
   alias Web.WritableStream
   alias Web.WritableStreamDefaultWriter
 
@@ -29,6 +31,7 @@ defmodule Web.TLA.SocketCloseConformanceTest do
   # A failure and close/2 end the run: they are less frequent.
   defp command do
     frequency([
+      {2, constant("WriteEarly")},
       {4, constant("Connected")},
       {1, constant("Fail")},
       {3, constant("PeerFin")},
@@ -49,10 +52,12 @@ defmodule Web.TLA.SocketCloseConformanceTest do
       system = start_system(half_open?)
 
       try do
-        Enum.reduce(commands, SpecModel.start("SocketClose", replace), fn command, model ->
-          model = command |> run(model, system) |> SpecModel.settle(@internal)
-          assert_same_state(model, system, command)
-          model
+        Enum.reduce(commands, {SpecModel.start("SocketClose", replace), system}, fn
+          command, {model, system} ->
+            {model, system} = run(command, model, system)
+            model = SpecModel.settle(model, @internal)
+            assert_same_state(model, system, command)
+            {model, system}
         end)
       after
         stop_system(system)
@@ -97,7 +102,8 @@ defmodule Web.TLA.SocketCloseConformanceTest do
       reader: reader,
       writer: writer,
       reader_closed: ReadableStreamDefaultReader.closed(reader),
-      writer_closed: WritableStreamDefaultWriter.closed(writer)
+      writer_closed: WritableStreamDefaultWriter.closed(writer),
+      write: nil
     }
   end
 
@@ -168,16 +174,24 @@ defmodule Web.TLA.SocketCloseConformanceTest do
 
   defp run(action, model, system) do
     if SpecModel.enabled?(model, action) do
-      :ok = act(action, model, system)
-      SpecModel.step!(model, action)
+      system = act(action, model, system)
+      {SpecModel.step!(model, action), system}
     else
-      model
+      {model, system}
     end
+  end
+
+  # The write waits in the server for the connection: the next command
+  # comes while it waits.
+  defp act("WriteEarly", _model, system) do
+    write = WritableStreamDefaultWriter.write(system.writer, "early")
+    eventually(fn -> length(:sys.get_state(system.socket.address).waiting) == 1 end)
+    %{system | write: write}
   end
 
   defp act("Connected", _model, system) do
     send(system.connector, {system.gate, :go})
-    :ok
+    system
   end
 
   # A failure at the connect, or a failure of the open connection.
@@ -189,30 +203,33 @@ defmodule Web.TLA.SocketCloseConformanceTest do
       send(system.socket.address, {:tcp_error, transport, :econnreset})
     end
 
-    :ok
+    system
   end
 
   defp act("PeerFin", _model, system) do
     send(system.peer.pid, {:fin, self()})
     assert_receive :fin_sent, 2_000
-    :ok
+    system
   end
 
   defp act("Cancel", _model, system) do
-    Web.await(ReadableStreamDefaultReader.cancel(system.reader, :cancelled))
+    :ok = Web.await(ReadableStreamDefaultReader.cancel(system.reader, :cancelled))
+    system
   end
 
   defp act("CloseWriter", _model, system) do
-    Web.await(WritableStreamDefaultWriter.close(system.writer))
+    :ok = Web.await(WritableStreamDefaultWriter.close(system.writer))
+    system
   end
 
   defp act("AbortWriter", _model, system) do
-    Web.await(WritableStreamDefaultWriter.abort(system.writer, :aborted))
+    :ok = Web.await(WritableStreamDefaultWriter.abort(system.writer, :aborted))
+    system
   end
 
   defp act("Close", _model, system) do
     nil = Web.await(Socket.close(system.socket, :reason))
-    :ok
+    system
   end
 
   # ---------------------------------------------------------------------------
@@ -239,7 +256,9 @@ defmodule Web.TLA.SocketCloseConformanceTest do
       closed: state["closed"],
       readable: state["readable"],
       writable: state["writable"],
-      peer_eof: state["finSent"] or (state["conn"] == "closed" and state["opened"] == "fulfilled")
+      peer_eof:
+        state["finSent"] or (state["conn"] == "closed" and state["opened"] == "fulfilled"),
+      write: state["write"]
     }
   end
 
@@ -253,8 +272,23 @@ defmodule Web.TLA.SocketCloseConformanceTest do
       readable:
         if(Promise.peek(system.reader_closed) == :pending, do: "readable", else: "closed"),
       writable: writable(Promise.peek(system.writer_closed)),
-      peer_eof: peer_eof?(system.peer)
+      peer_eof: peer_eof?(system.peer),
+      write: write_state(system.write, system.socket.closed)
     }
+  end
+
+  # The result of the write during the connect. After a failure, its error
+  # is the rejection of closed.
+  defp write_state(nil, _closed), do: "none"
+
+  defp write_state(write, closed) do
+    case {Promise.peek(write), Promise.peek(closed)} do
+      {:pending, _closed} -> "waiting"
+      {{:fulfilled, _value}, _closed} -> "sent"
+      {{:rejected, error}, {:rejected, error}} -> "failure"
+      {{:rejected, %TypeError{message: "SocketError: the socket is closed"}}, _closed} -> "closed"
+      {{:rejected, error}, _closed} -> inspect(error)
+    end
   end
 
   defp conn(socket, opened) do

@@ -1037,10 +1037,40 @@ defmodule Web.SocketTest do
 
     writer = Web.WritableStream.get_writer(socket.writable)
     close = WritableStreamDefaultWriter.close(writer)
+    assert eventually_debug(socket, fn _debug -> waiting(socket) == 1 end)
     send(connector, {gate, {:error, :connect_timeout}})
 
     assert %TypeError{cause: :connect_timeout} = error = catch_exit(await(socket.opened))
     assert catch_exit(await(socket.closed)) == error
+    assert catch_exit(await(close)) == error
+    assert_stopped(socket)
+  end
+
+  # A request of the sink that comes after the stop of the server gets no
+  # answer: the sink then takes the error from the promise `closed`.
+  test "a first write after a failure of the connection gets the error of the failure" do
+    {port, _task} = start_tcp_server(&wait_for_tcp_stop_or_close/1)
+    socket = Web.connect("localhost:#{port}")
+    assert_opened_remote(socket, "localhost:#{port}")
+    writer = Web.WritableStream.get_writer(socket.writable)
+
+    write =
+      fail_before(socket, :transport, fn -> WritableStreamDefaultWriter.write(writer, "data") end)
+
+    assert %TypeError{cause: :econnreset} = error = catch_exit(await(socket.closed))
+    assert catch_exit(await(write)) == error
+    assert_stopped(socket)
+  end
+
+  test "a close of the writer after a failure of the connection rejects with the failure" do
+    {port, _task} = start_tcp_server(&wait_for_tcp_stop_or_close/1)
+    socket = Web.connect("localhost:#{port}")
+    assert_opened_remote(socket, "localhost:#{port}")
+    writer = Web.WritableStream.get_writer(socket.writable)
+
+    close = fail_before(socket, :sink_close, fn -> WritableStreamDefaultWriter.close(writer) end)
+
+    assert %TypeError{cause: :econnreset} = error = catch_exit(await(socket.closed))
     assert catch_exit(await(close)) == error
     assert_stopped(socket)
   end
@@ -1459,6 +1489,26 @@ defmodule Web.SocketTest do
 
   # The requests that wait for the connect.
   defp waiting(socket), do: length(:sys.get_state(socket.address).waiting)
+
+  # The server gets a failure of the connection, and then the request of
+  # the sink that `fun` starts. The server is suspended until the request
+  # is in its mailbox: the server stops at the failure, and the request
+  # gets no answer.
+  defp fail_before(socket, request, fun) do
+    server = socket.address
+    transport = :sys.get_state(server).socket
+    :ok = :sys.suspend(server)
+    send(server, {:tcp_error, transport, :econnreset})
+    promise = fun.()
+
+    assert_eventually(fn ->
+      {:messages, messages} = Process.info(server, :messages)
+      Enum.any?(messages, &match?({:"$gen_call", _from, {_token, ^request}}, &1))
+    end)
+
+    :ok = :sys.resume(server)
+    promise
+  end
 
   # The state of the server becomes the state of `fun`.
   defp eventually_debug(socket, fun) do

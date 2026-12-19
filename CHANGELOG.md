@@ -3228,6 +3228,13 @@ All notable changes to this project are documented in this file.
 - `Web.Socket` settles its promises `opened` and `closed` when one of its
   streams stops with a failure. Before, a process that awaited `closed`
   waited without end.
+- A write or a close of the writer of a `Web.Socket` that waits for the
+  connect rejects with the error of the failure when the connect fails, as
+  `closed`. Before, it could reject with "the socket is closed": the
+  server answered the write before the rejection of `closed` came to the
+  process of the promise, and the write read `closed` when it was still
+  pending. `tla/SocketClose.tla` has the properties `WriteError` and
+  `WriteSettled`, and the `Bug` value `"write_reads_closed"`.
 - `Web.ReadableStream.tee/1` gives an error of the stream to the two
   branches immediately, as the Streams Standard specifies.
 - `Web.fetch/2` rejects when the server gives no response headers, or stops

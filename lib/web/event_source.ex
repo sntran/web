@@ -128,6 +128,11 @@ defmodule Web.EventSource do
       `Web.fetch/2`. A stream that gives no bytes for this time is a
       network error: the event source connects again. A server that sends
       a comment line (`:`) more often keeps the connection.
+    * `config :web, headers_timeout: ms` - the time limit of the response
+      head of each fetch, from the send of the request to the end of the
+      final head. An interim response (1xx) does not start it again. At
+      the limit, the event source connects again. The stream after the
+      head has no such limit.
     * `config :web, event_source_min_reconnection_time: ms` - the shortest
       wait before a new connection, 500 ms by default. `0` gives the
       reconnection time of the stream with no minimum.

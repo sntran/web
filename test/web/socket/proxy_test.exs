@@ -570,6 +570,36 @@ defmodule Web.Socket.ProxyTest do
       end
     end
 
+    # The time of the answer starts at the send of CONNECT. An interim
+    # answer, or a part of the head, does not start it again. The shorter
+    # time gives the reason.
+    test "the answer has the time of headers_timeout, also with no time of the connect" do
+      route = fn proxy -> Proxy.parse(proxy.url) end
+
+      for answer <- [:none, "HTTP/1.1 100 Continue\r\n\r\n", "HTTP/1.1 200 OK\r\n"],
+          timeout <- [2_000, :infinity] do
+        routes = %{"origin.test:7" => elem(echo_server(), 0)}
+        proxy = TestProxy.start(answer: answer, routes: routes)
+        options = [timeout: timeout, headers_timeout: 100]
+
+        {time, result} =
+          :timer.tc(
+            fn -> Proxy.connect(route.(proxy), "origin.test", 7, options) end,
+            :millisecond
+          )
+
+        assert result == {:error, {:proxy, :headers_timeout}}
+        assert time >= 100 and time < 1_500
+      end
+
+      routes = %{"origin.test:7" => elem(echo_server(), 0)}
+      proxy = TestProxy.start(answer: "HTTP/1.1 100 Continue\r\n\r\n", routes: routes)
+      options = [timeout: 50, headers_timeout: 60_000]
+
+      assert Proxy.connect(route.(proxy), "origin.test", 7, options) ==
+               {:error, {:proxy, :timeout}}
+    end
+
     test "the time limit is also for the TLS handshake", context do
       # The host does not answer.
       {origin, _listener} = echo_server(:silent)

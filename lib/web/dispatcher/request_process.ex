@@ -67,10 +67,13 @@ defmodule Web.Dispatcher.RequestProcess do
   @doc "Takes a message of the network. Returns `:unknown` for a different message."
   @callback handle(term()) :: :handled | :unknown
 
-  @doc "The time in milliseconds until the receive timeout, or `:infinity`."
+  @doc """
+  The time in milliseconds until the end of the next time limit of the
+  network, or `:infinity`: for example the receive timeout.
+  """
   @callback wait_time() :: timeout()
 
-  @doc "The receive timeout is over: the request fails."
+  @doc "A time limit of the network is over: the request fails."
   @callback expire() :: :ok
 
   @doc "Bytes of the body left the buffer of the process."

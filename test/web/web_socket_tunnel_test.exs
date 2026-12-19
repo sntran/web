@@ -647,13 +647,57 @@ defmodule Web.WebSocketTunnelTest do
       assert_receive {:frame, {:data, 1, "", true, _padding}}, 5_000
     end
 
-    test "has no timer of the response with the time limit :infinity" do
+    test "has no timer of the response when the two time limits are :infinity" do
       set_env(:receive_timeout, :infinity)
+      set_env(:headers_timeout, :infinity)
       context = start()
       conn = Connection.start(Handshake.url!(context.url), [])
       assert conn.timer == nil
       _fields = connect_fields(1)
       :ok = Connection.close(conn)
+      assert_receive {:frame, {:rst_stream, 1, :cancel}}, 5_000
+    end
+
+    # The shorter setting gives the timer and the reason of the error. An
+    # interim response gives no message of the tunnel: the timer stays.
+    test "the timer has the time and the reason of the shorter setting" do
+      for {receive_timeout, headers_timeout, reason} <- [
+            {:infinity, 100, :headers_timeout},
+            {60_000, 100, :headers_timeout},
+            {100, 60_000, :timeout},
+            {100, :infinity, :timeout}
+          ] do
+        set_env(:receive_timeout, receive_timeout)
+        set_env(:headers_timeout, headers_timeout)
+        # Each server is a new connection, with a new decoder.
+        Process.delete(:decoder)
+        context = start()
+        conn = Connection.start(Handshake.url!(context.url), [])
+        _fields = connect_fields(1)
+        timer = conn.timer
+        tag = conn.tunnel.tag
+        Server.head(context.server, 1, [{":status", "103"}])
+        Server.ping(context.server)
+        _state = :sys.get_state(mux(context))
+
+        assert_receive {:timeout, ^timer, {Connection, ^reason} = message}, 5_000
+        refute_received {^tag, _message}
+        assert {{:error, ^reason}, conn} = Connection.event(conn, {:timeout, timer, message})
+        assert conn.timer == nil
+        :ok = Connection.close(conn)
+        assert_receive {:frame, {:rst_stream, 1, :cancel}}, 5_000
+        Server.stop(context.server)
+      end
+    end
+
+    test "the time limit of the response head fails the connection after an interim response" do
+      set_env(:receive_timeout, :infinity)
+      set_env(:headers_timeout, 100)
+      context = start()
+      _socket = WebSocket.new(context.url) |> listen()
+      _fields = connect_fields(1)
+      Server.head(context.server, 1, [{":status", "103"}])
+      assert_failed()
       assert_receive {:frame, {:rst_stream, 1, :cancel}}, 5_000
     end
 

@@ -486,6 +486,42 @@ defmodule Web.FetchProxyTest do
   end
 
   describe "a failure before the tunnel is open" do
+    # The proxy sends an interim answer, and then no final answer. The
+    # setting `connect_timeout` is 30 seconds: the setting
+    # `headers_timeout` stops the wait from the send of CONNECT.
+    test "the answer has the time of headers_timeout", %{tls_port: tls_port} do
+      set_env(:headers_timeout, 100)
+      set_env(:connect_timeout, 30_000)
+      proxy = TestProxy.start(answer: "HTTP/1.1 100 Continue\r\n\r\n")
+      set_env(:proxy, proxy.url)
+
+      assert {%TypeError{}, {:proxy, :headers_timeout}} =
+               failure(fetch("https://localhost:#{tls_port}/"))
+
+      socket = Web.connect("localhost:#{tls_port}")
+
+      assert {%TypeError{message: "SocketError: connection failed"}, {:proxy, :headers_timeout}} =
+               failure(socket.opened)
+
+      assert TestProxy.heads(proxy) == [
+               connect_head("localhost:#{tls_port}"),
+               connect_head("localhost:#{tls_port}")
+             ]
+    end
+
+    test "a value of headers_timeout that is not valid fails before the connect to the proxy" do
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(listener)
+      set_env(:proxy, "http://127.0.0.1:#{port}")
+      set_env(:headers_timeout, :none)
+
+      socket = Web.connect("localhost:7")
+      assert {%TypeError{}, %ArgumentError{message: message}} = failure(socket.opened)
+      assert message =~ ":headers_timeout"
+      assert :gen_tcp.accept(listener, 0) == {:error, :timeout}
+      :gen_tcp.close(listener)
+    end
+
     test "is a network error with the cause {:proxy, reason}", %{tls_port: tls_port} do
       url = "https://localhost:#{tls_port}/"
       {_address, closed} = closed()

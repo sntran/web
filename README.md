@@ -530,21 +530,31 @@ the metadata: `sha256`, `sha384`, or `sha512`. Else the fetch gives a
 network error. Metadata with no known algorithm gives no check.
 
 `fetch` has no time limit for a full request, as in the Fetch Standard. Use
-`AbortSignal.timeout/1` for that limit. Three settings limit the wait for
+`AbortSignal.timeout/1` for that limit. Four settings limit the wait for
 the network:
 
 | Setting                             | Default   | Time                                                              |
 | ----------------------------------- | --------- | ----------------------------------------------------------------- |
 | `config :web, connect_timeout: ms`  | 10000 ms  | To open a connection: the look-up, the connects, and TLS.         |
-| `config :web, receive_timeout: ms`  | 300000 ms | To wait for the response headers, or for the next part of a body. |
+| `config :web, headers_timeout: ms`  | 300000 ms | From the send of the request to the end of the final head.        |
+| `config :web, receive_timeout: ms`  | 300000 ms | To wait for the next message: a part of the head or of the body.  |
 | `config :web, send_timeout: ms`     | 30000 ms  | To send bytes that the server does not take.                      |
 
-A request that fails for one of these limits rejects with `Web.TypeError`,
-and the field `cause` is `:timeout`. The value `:infinity` removes a
-limit. A send that fails for its limit closes the connection, and the
-request does not go again: a part of it can be on the network. The other
-requests that started on a shared HTTP/2 connection also fail. The limit
-of a send applies also to the connections of `Web.EventSource`,
+A request that fails for one of these limits rejects with `Web.TypeError`.
+The field `cause` is `:headers_timeout` for the limit of the head, and
+`:timeout` for the other limits. The value `:infinity` removes a limit.
+Each message of the network starts the receive timeout again. The limit
+of the head is `headersTimeout` of undici: it starts one time, when the
+request (with its body) is on the network. An interim response (1xx), a
+part of the head, and a new attempt of the request do not start it again.
+Thus a server cannot keep a request with no response for a long time. At
+the limit, the connection closes, or the stream of a shared HTTP/2
+connection gets `RST_STREAM`. Each request of a redirect has its own
+limit, as in undici. The body has no such limit: a slow body has only the
+receive timeout. A send that fails for its limit closes the connection,
+and the request does not go again: a part of it can be on the network. The
+other requests that started on a shared HTTP/2 connection also fail. The
+limit of a send applies also to the connections of `Web.EventSource`,
 `Web.WebSocket`, and `Web.WebSocketStream`. A socket of `Web.connect/2`
 has no such limit: a peer that reads slowly is normal for a stream of
 bytes.
@@ -994,10 +1004,13 @@ Standard specifies this for a fetch that cannot ask a user for the
 credentials of the proxy. The connection of the response closes.
 
 The setting `:connect_timeout` is one time limit for the connect to the
-proxy, the answer to `CONNECT`, and the TLS handshake. In Resource Timing,
-the connect times include the proxy, and `secure_connection_start` is the
-start of the TLS handshake in the tunnel. The look-up times are for the
-name of the proxy: the proxy looks up the name of the host.
+proxy, the answer to `CONNECT`, and the TLS handshake. The answer to
+`CONNECT` also has the limit of a response head, `:headers_timeout`, from
+the send of `CONNECT`: an interim answer (1xx) does not start it again. In
+Resource Timing, the connect times include the proxy, and
+`secure_connection_start` is the start of the TLS handshake in the tunnel.
+The look-up times are for the name of the proxy: the proxy looks up the
+name of the host.
 
 A failure before the tunnel is open rejects with `Web.TypeError` ("fetch
 failed", or "SocketError: connection failed" for `Web.connect/2`). The
@@ -1005,7 +1018,7 @@ field `cause` is `{:proxy, reason}`:
 
 | Cause | Problem |
 | --- | --- |
-| `{:proxy, :econnrefused}`, `{:proxy, :timeout}`, other socket reasons | The library cannot connect to the proxy, or the proxy does not answer in time. |
+| `{:proxy, :econnrefused}`, `{:proxy, :timeout}`, `{:proxy, :headers_timeout}`, other socket reasons | The library cannot connect to the proxy, or the proxy does not answer in time. |
 | `{:proxy, {:status, code}}` | The proxy answered `CONNECT` with the status `code`, which is not 2xx. A response with the status 407 also gives `{:proxy, {:status, 407}}`. |
 | `{:proxy, {:http_error, line}}` | The answer is not HTTP. |
 | `{:proxy, {:unsupported_scheme, "socks5"}}`, `{:proxy, :invalid_url}`, `{:proxy, :invalid_setting}` | The setting is not correct. |
@@ -1101,8 +1114,10 @@ the memory of its bytes, also when the fragments are empty or small. A
 `:tls_options`, and offers HTTP/1.1 with ALPN, or `h2` for a tunnel (see
 below). The setting `:proxy` sends the connection through a `CONNECT`
 tunnel: a `ws:` URL uses the proxy of `http:`, and a `wss:` URL the proxy
-of `https:`. The settings `:connect_timeout` and `:receive_timeout` limit
-the connect and the response of the opening handshake.
+of `https:`. The setting `:connect_timeout` limits the connect. The
+shorter of the settings `:receive_timeout` and `:headers_timeout` is one
+limit for the response of the opening handshake, from the send of the
+request: an interim response (1xx) does not start it again.
 
 The opening handshake is a fetch. A URL with a bad port of the Fetch
 Standard fails the connection with no connect, as for `fetch`. The user and
@@ -1124,10 +1139,10 @@ With the setting `:http_protocols`, a WebSocket can use HTTP/2 (RFC 8441):
 
 A server that does not permit the extended `CONNECT` gets the opening
 handshake of HTTP/1.1 on a new connection. A tunnel that the server did not
-process gets one new attempt. `:receive_timeout` limits the response for all
-the attempts. The flow control of HTTP/2 is the backpressure: a
-`Web.WebSocketStream` that is not read holds one window of the stream
-(4 MiB) at most.
+process gets one new attempt. `:receive_timeout` and `:headers_timeout`
+limit the response for all the attempts. The flow control of HTTP/2 is the
+backpressure: a `Web.WebSocketStream` that is not read holds one window of
+the stream (4 MiB) at most.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
@@ -1317,7 +1332,8 @@ Standard. Add the listeners just after `new/2`. A slow listener slows the
 stream, and the server waits for it. An event source stays until
 `close/1`, or until the process that made it stops. `receive_timeout` is
 the limit of each read of the stream: a server that sends no event for a
-longer time must send a comment line (`:`). The setting `:proxy` applies
+longer time must send a comment line (`:`). `headers_timeout` is the limit
+of the response head of each connection. The setting `:proxy` applies
 to the fetch of an event source.
 
 The wait before a new connection is never shorter than a minimum, thus a

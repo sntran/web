@@ -52,14 +52,19 @@ defmodule Web.Socket.Proxy do
   # them.
   #
   # One time limit, the setting `:connect_timeout`, is for the connect to
-  # the proxy, the answer to `CONNECT`, and the TLS handshake. The times of
-  # the connect include the proxy, and the TLS handshake starts after the
+  # the proxy, the answer to `CONNECT`, and the TLS handshake. The answer
+  # also has the limit of a response head, the setting `:headers_timeout`,
+  # from the send of `CONNECT`: an interim answer (1xx) or a part of the
+  # answer does not start it again. Thus with `connect_timeout: :infinity`,
+  # a proxy cannot keep the connection with no answer. The times of the
+  # connect include the proxy, and the TLS handshake starts after the
   # answer.
   #
   # ## Errors
   #
   # A failure before the tunnel is open is `{:proxy, reason}`: the reason
-  # of the socket for a connect to the proxy that fails, `{:status, code}`
+  # of the socket for a connect to the proxy that fails, `:timeout` or
+  # `:headers_timeout` at the end of a time limit, `{:status, code}`
   # for an answer that is not 2xx, the packet of the parser for an answer
   # that is not HTTP, `{:unsupported_scheme, scheme}`, `:invalid_url`, or
   # `:invalid_setting`. A failure of the TLS handshake in the tunnel has the
@@ -448,8 +453,10 @@ defmodule Web.Socket.Proxy do
 
   @doc """
   Opens a connection to a host on the route of `route/3`. The options are
-  the options of `Web.Socket.Transport.connect/3`, and `:forward`: with
-  `true`, the connection goes to the proxy, with no tunnel.
+  the options of `Web.Socket.Transport.connect/3`, `:forward`, and
+  `:headers_timeout`. With `forward: true`, the connection goes to the
+  proxy, with no tunnel. `:headers_timeout` is the limit of the answer to
+  `CONNECT`: the setting `:headers_timeout` by default.
 
   With no proxy, the function is `Web.Socket.Transport.connect/3`. Through
   a proxy, the connect to the proxy has the options `:tcp_options` and
@@ -471,6 +478,8 @@ defmodule Web.Socket.Proxy do
   def connect(proxy, host, port, options) do
     timeout = Keyword.get_lazy(options, :timeout, &Web.Application.connect_timeout/0)
     deadline = deadline(timeout)
+    # A setting that is not valid raises before the connect.
+    options = Keyword.put_new_lazy(options, :headers_timeout, &Web.Application.headers_timeout/0)
 
     tcp =
       [tcp_options: Keyword.get(options, :tcp_options, []), timeout: timeout] ++
@@ -488,7 +497,7 @@ defmodule Web.Socket.Proxy do
   end
 
   defp tunnel(socket, times, target, options, deadline) do
-    with :ok <- open_tunnel(socket, target, deadline),
+    with :ok <- open_tunnel(socket, target, deadline, options),
          {:ok, socket, secure_start} <- secure(socket, target, options, deadline) do
       {:ok, socket, %{times | connect_end: now(), secure_start: secure_start}}
     else
@@ -502,7 +511,7 @@ defmodule Web.Socket.Proxy do
   # with brackets for an IPv6 address (RFC 9112, section 3.2.3). The body
   # of a 2xx answer is the tunnel: the fields `Content-Length` and
   # `Transfer-Encoding` of the answer have no effect.
-  defp open_tunnel(socket, {proxy, host, port}, deadline) do
+  defp open_tunnel(socket, {proxy, host, port}, deadline, options) do
     authority = Address.format(host, port)
 
     request = [
@@ -511,17 +520,26 @@ defmodule Web.Socket.Proxy do
       "\r\n"
     ]
 
-    case exchange(socket, request, deadline) do
+    case exchange(socket, request, answer_limit(deadline, options)) do
       :ok -> :ok
       {:error, reason} -> {:error, {:proxy, reason}}
     end
   end
 
-  defp exchange(socket, request, deadline) do
+  defp exchange(socket, request, limit) do
     with :ok <- Transport.send(socket, request),
          :ok <- Transport.setopts(socket, packet: :http_bin),
-         :ok <- answer(socket, deadline),
+         :ok <- answer(socket, limit),
          do: Transport.setopts(socket, packet: :raw)
+  end
+
+  # The time limit of the answer, and the reason at its end: the end of
+  # the connect time, or the end of the limit of the head from the send of
+  # `CONNECT`. With the same time, the reason is `:headers_timeout`.
+  # `:infinity` is larger than each integer in the term order.
+  defp answer_limit(deadline, options) do
+    time = Keyword.fetch!(options, :headers_timeout)
+    Enum.min([{deadline(time), :headers_timeout}, {deadline, :timeout}])
   end
 
   defp authorization_line(nil), do: []
@@ -530,10 +548,10 @@ defmodule Web.Socket.Proxy do
   # A 1xx answer is not the final answer: its header fields go, and the
   # next answer comes (RFC 9110, section 15.2). The socket parses one line
   # at a time: the bytes after the end of the header fields stay in it.
-  defp answer(socket, deadline) do
-    case Transport.recv(socket, 0, remaining(deadline)) do
+  defp answer(socket, limit) do
+    case recv(socket, limit) do
       {:ok, {:http_response, _version, status, _reason}} when status in 100..299 ->
-        header_end(socket, status, deadline)
+        header_end(socket, status, limit)
 
       {:ok, {:http_response, _version, status, _reason}} ->
         {:error, {:status, status}}
@@ -546,13 +564,13 @@ defmodule Web.Socket.Proxy do
     end
   end
 
-  defp header_end(socket, status, deadline) do
-    case Transport.recv(socket, 0, remaining(deadline)) do
+  defp header_end(socket, status, limit) do
+    case recv(socket, limit) do
       {:ok, {:http_header, _number, _name, _reserved, _value}} ->
-        header_end(socket, status, deadline)
+        header_end(socket, status, limit)
 
       {:ok, :http_eoh} when status < 200 ->
-        answer(socket, deadline)
+        answer(socket, limit)
 
       {:ok, :http_eoh} ->
         :ok
@@ -562,6 +580,15 @@ defmodule Web.Socket.Proxy do
 
       {:error, reason} ->
         {:error, reason}
+    end
+  end
+
+  # A read in the time that stays. The end of the time gives the reason of
+  # the limit.
+  defp recv(socket, {deadline, reason}) do
+    case Transport.recv(socket, 0, remaining(deadline)) do
+      {:error, :timeout} -> {:error, reason}
+      result -> result
     end
   end
 

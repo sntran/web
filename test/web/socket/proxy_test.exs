@@ -13,6 +13,7 @@ defmodule Web.Socket.ProxyTest do
 
   alias Web.Socket.Proxy
   alias Web.Socket.Transport
+  alias Web.Test.Cost
   alias Web.TestCertificates
   alias Web.TestProxy
 
@@ -415,7 +416,7 @@ defmodule Web.Socket.ProxyTest do
     test "the cost is linear in the size of the password" do
       cost = fn size ->
         url = Web.URL.new("http://user:" <> :binary.copy("a%41", div(size, 4)) <> "@h/")
-        Web.Test.Cost.reductions(fn -> Proxy.credentials(url) end)
+        Cost.reductions(fn -> Proxy.credentials(url) end)
       end
 
       small = cost.(32_768)

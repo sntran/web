@@ -862,11 +862,13 @@ defmodule Web.ReadableStreamTest do
     test "tee branch cancellation during flow keeps other branch and source active" do
       use Web
       parent = self()
-      {:ok, counter} = Agent.start_link(fn -> 0 end)
+      # The counter is not a process: the tee can pull after the end of the
+      # test, and a pull then finds no stopped process.
+      counter = :atomics.new(1, [])
 
       source = %{
         pull: fn controller ->
-          index = Agent.get_and_update(counter, fn n -> {n, n + 1} end)
+          index = :atomics.add_get(counter, 1, 1) - 1
 
           if index < 6 do
             send(parent, {:source_pull, index})
@@ -899,9 +901,8 @@ defmodule Web.ReadableStreamTest do
       assert_receive {:source_pull, _}, 1_000
       assert_receive {:source_pull, _}, 1_000
 
-      assert Agent.get(counter, & &1) > 3
+      assert :atomics.get(counter, 1) > 3
       assert :ok = ReadableStreamDefaultReader.release_lock(right_reader)
-      Agent.stop(counter)
     end
 
     test "Tee locking", %{stream: stream} do

@@ -85,6 +85,11 @@ defmodule Web.URLSearchParams do
   @doc """
   Adds a pair at the end, as `append(name, value)`.
 
+  The struct is a value: each call makes a copy of the list of the pairs.
+  Thus the time of a call grows with the number of pairs, and a loop of n
+  calls costs time that grows as the square of n. To make many pairs, give
+  them to `new/1`: it makes them in time that is linear in their number.
+
   ## Examples
 
       iex> params = Web.URLSearchParams.new()

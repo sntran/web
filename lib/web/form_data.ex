@@ -9,7 +9,10 @@ defmodule Web.FormData do
 
   The form is an `Enumerable` of `[name, value]` lists, as the iterable of
   the Standard. The form is also a `Collectable`: `Enum.into/2` appends
-  each `{name, value}` tuple or `[name, value]` list with `append/4`.
+  each `{name, value}` tuple or `[name, value]` list with the steps of
+  `append/4`. `Enum.into/2` adds all the entries in one step at the end:
+  its time is linear in the number of entries. A loop of `append/4` calls
+  copies the list of the entries for each call.
 
       iex> form = Enum.into([{"a", "1"}, ["b", "2"]], Web.FormData.new())
       iex> Enum.to_list(form)
@@ -67,6 +70,21 @@ defmodule Web.FormData do
           rest of the bytes of the file in the queue of the stream;
         * a file that a reader read, or that the enumeration discarded,
           has no more bytes. A read of it rejects with `Web.TypeError`.
+
+  The process keeps in memory each entry that it read and that no caller
+  asked for yet: the value of each field, and the bytes of each file that
+  no caller got. A call reads all the fields up to the next file part. Thus
+  a get of the last entry first keeps all the body before that entry. The
+  setting `max_body_size` limits all the bytes that the process takes,
+  also these entries. A larger body makes `form_data/1`, or the call that
+  reads more of the body, fail with `Web.TypeError`. The process then
+  stops, and the read cancels the body:
+
+      config :web, max_body_size: 10_485_760
+
+  The default is `:infinity`. With no setting, the process can keep in
+  memory up to the size of the body for entries that a caller did not ask
+  for yet. See the setting in the README.
 
   The value of a field is the UTF-8 decode without BOM of its bytes, as
   the Fetch Standard specifies: each sequence of bytes that is not valid
@@ -139,6 +157,11 @@ defmodule Web.FormData do
   converts a value to a `USVString`: `nil` is the JavaScript `null`, thus
   the text `"null"`.
 
+  The form is a value: each call makes a copy of the list of the entries.
+  Thus the time of a call grows with the number of entries, and a loop of
+  n calls costs time that grows as the square of n. To add many entries,
+  use `Enum.into/2`: it adds them in time that is linear in their number.
+
   ## Examples
 
       iex> blob = Web.Blob.new(["bytes"], type: "text/plain")
@@ -157,9 +180,7 @@ defmodule Web.FormData do
   end
 
   def append(%__MODULE__{entries: entries} = form, name, value, filename) do
-    normalized_name = usv_string(name)
-    normalized_value = normalize_value(value, filename)
-    %{form | entries: entries ++ [{normalized_name, normalized_value}]}
+    %{form | entries: entries ++ [new_entry(name, value, filename)]}
   end
 
   @doc """
@@ -359,6 +380,29 @@ defmodule Web.FormData do
   def __new__(entries) when is_list(entries), do: %{new() | entries: entries}
 
   @doc false
+  # The steps of `append/4` for one entry of `Enum.into/2`, with no copy
+  # of the list of the entries. The accumulator has the form and the new
+  # entries in the reverse sequence. `__collected__/1` adds the new entries
+  # to the form in one step at the end. Thus `Enum.into/2` costs time that
+  # is linear in the number of entries. A live form first reads the rest
+  # of its body, as `append/4` does.
+  @spec __collect__({t(), [entry()]}, term(), term()) :: {t(), [entry()]}
+  def __collect__({form, reversed}, name, value) do
+    static = drain_live(form)
+    {static, [new_entry(name, value, nil) | reversed]}
+  end
+
+  @doc false
+  # The end of `Enum.into/2`: the form with the new entries after its
+  # entries. A live form with no new entries reads the rest of its body,
+  # and gives a form with no process.
+  @spec __collected__({t(), [entry()]}) :: t()
+  def __collected__({form, reversed}) do
+    %__MODULE__{entries: entries} = static = drain_live(form)
+    %{static | entries: entries ++ :lists.reverse(reversed)}
+  end
+
+  @doc false
   # Parses a `multipart/form-data` body into a form that a coordinator
   # process backs: the step of `formData()` of the Fetch Standard for a
   # multipart body. See `Web.Request.form_data/1`.
@@ -410,6 +454,13 @@ defmodule Web.FormData do
     "multipart/form-data; boundary=" <> boundary
   end
 
+  # The entry of `append/4`: the name becomes a string first, then the
+  # value, as the steps of the Standard.
+  defp new_entry(name, value, filename) do
+    normalized_name = usv_string(name)
+    {normalized_name, normalize_value(value, filename)}
+  end
+
   # The steps "create an entry" of the XMLHttpRequest Standard. A blob that
   # is not a file becomes a new File object with the same bytes and the name
   # "blob". A file name that the caller gives makes a new File object with
@@ -435,12 +486,16 @@ defmodule Web.FormData do
   defp usv_string(nil), do: "null"
   defp usv_string(value), do: to_string(value)
 
-  # Drains a live coordinator to a static entries list, stopping the coordinator
-  # process. Used internally by mutation operations (append/set/delete) on live forms.
+  # A live form reads the rest of its body, and its parser stops: the form
+  # has its entries in memory, and no process. A change of the form
+  # (`append/4`, `set/4`, `delete/2`, and `Enum.into/2`) does this first. A
+  # form with no process stays as it is.
   defp drain_live(%__MODULE__{coordinator: pid} = form) when is_pid(pid) do
     entries = Parser.materialize(pid)
     %{form | entries: entries, coordinator: nil}
   end
+
+  defp drain_live(%__MODULE__{} = form), do: form
 
   # The parser keeps the bytes of one delimiter from each chunk, and scans
   # them again with the next chunk. The limit of RFC 2046 thus also limits
@@ -1952,34 +2007,28 @@ defimpl Enumerable, for: Web.FormData do
 end
 
 defimpl Collectable, for: Web.FormData do
-  alias Web.FormData.Parser
-
+  # The accumulator has the form and the new entries in the reverse
+  # sequence. The form gets the new entries in one step at the end: see
+  # `Web.FormData.__collect__/3`.
   def into(%Web.FormData{} = original) do
     collector = fn
-      form, {:cont, {name, value}} ->
-        Web.FormData.append(form, name, value)
+      acc, {:cont, {name, value}} ->
+        Web.FormData.__collect__(acc, name, value)
 
-      form, {:cont, [name, value]} ->
-        Web.FormData.append(form, name, value)
+      acc, {:cont, [name, value]} ->
+        Web.FormData.__collect__(acc, name, value)
 
-      _form, {:cont, other} ->
+      _acc, {:cont, other} ->
         raise ArgumentError,
               "Web.FormData collectable expects {name, value} or [name, value], got: #{inspect(other)}"
 
-      form, :done ->
-        freeze_live_form(form)
+      acc, :done ->
+        Web.FormData.__collected__(acc)
 
-      _form, :halt ->
+      _acc, :halt ->
         :ok
     end
 
-    {original, collector}
+    {{original, []}, collector}
   end
-
-  defp freeze_live_form(%Web.FormData{coordinator: pid} = form) when is_pid(pid) do
-    entries = Parser.materialize(pid)
-    %{form | entries: entries, coordinator: nil}
-  end
-
-  defp freeze_live_form(form), do: form
 end

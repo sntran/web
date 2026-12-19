@@ -175,6 +175,11 @@ defmodule Web.Headers do
   Standard. The other values of the name stay. Returns the new headers.
 
   Raises `Web.TypeError` for headers with the guard `"immutable"`.
+
+  The headers are a value: each call makes a copy of the list of the
+  values of the name. Thus a loop of n calls for one name costs time that
+  grows as the square of n. To make many values, give them to `new/1`: it
+  makes them in time that is linear in their number.
   """
   @spec append(t(), term(), term()) :: t()
   def append(%__MODULE__{data: data} = headers, name, value) do

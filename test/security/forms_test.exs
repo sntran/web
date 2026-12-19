@@ -8,6 +8,7 @@ defmodule Web.Security.FormsTest do
   # The tests measure the garbage collections and the processes of the VM,
   # thus they do not run at the same time as other tests.
   use ExUnit.Case, async: false
+  use ExUnitProperties
   use Web
 
   import ExUnit.CaptureLog
@@ -38,8 +39,160 @@ defmodule Web.Security.FormsTest do
     {result, reductions}
   end
 
+  # The reductions of a new process that starts with a large heap. The
+  # process does few garbage collections, thus the count shows the copies
+  # of a list (`++`).
+  defp reductions_with_heap(fun) do
+    parent = self()
+    tag = make_ref()
+
+    {pid, monitor} =
+      :erlang.spawn_opt(
+        fn ->
+          {:reductions, before} = Process.info(self(), :reductions)
+          _result = fun.()
+          {:reductions, later} = Process.info(self(), :reductions)
+          send(parent, {tag, later - before})
+        end,
+        [:monitor, min_heap_size: 1_000_000]
+      )
+
+    receive do
+      {^tag, count} ->
+        Process.demonitor(monitor, [:flush])
+        count
+
+      {:DOWN, ^monitor, :process, ^pid, reason} ->
+        exit(reason)
+    end
+  end
+
   # The chunks of one byte of `body`, as a stream.
   defp byte_stream(body), do: ReadableStream.from(for <<byte::binary-size(1) <- body>>, do: byte)
+
+  # The chunks of `size` bytes of `body`. The last chunk can be smaller.
+  defp chunks(body, size) do
+    body
+    |> Stream.unfold(fn
+      "" -> nil
+      rest when byte_size(rest) <= size -> {rest, ""}
+      <<chunk::binary-size(^size), rest::binary>> -> {chunk, rest}
+    end)
+    |> Enum.to_list()
+  end
+
+  defp chunk_stream(body, size), do: ReadableStream.from(chunks(body, size))
+
+  # The chunks of `size` bytes of `body`, one chunk for each pull, as a
+  # stream that sends `{:cancel, reason}` to `test` at its cancel.
+  defp cancel_stream(body, size, test) do
+    chunks = List.to_tuple(chunks(body, size))
+    next = :atomics.new(1, [])
+
+    ReadableStream.new(%{
+      pull: fn controller ->
+        index = :atomics.add_get(next, 1, 1)
+
+        if index <= tuple_size(chunks),
+          do: ReadableStreamDefaultController.enqueue(controller, elem(chunks, index - 1)),
+          else: ReadableStreamDefaultController.close(controller)
+      end,
+      cancel: fn reason -> send(test, {:cancel, reason}) end
+    })
+  end
+
+  # Sets a setting of `:web` for the test, and puts the old value back at
+  # the end of the test.
+  defp put_setting(key, value) do
+    previous = Application.fetch_env(:web, key)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, old} -> Application.put_env(:web, key, old)
+        :error -> Application.delete_env(:web, key)
+      end
+    end)
+
+    Application.put_env(:web, key, value)
+  end
+
+  # Runs `fun` in a new process, and gives the process and the result. The
+  # test traces the process: each process that it and its descendants
+  # start sends a message to the test. The process waits for
+  # `stop_traced/1`.
+  defp run_traced(fun) do
+    test = self()
+    tag = make_ref()
+
+    caller =
+      spawn(fn ->
+        receive do
+          {^tag, :go} -> send(test, {tag, :result, fun.()})
+        end
+
+        receive do
+          {^tag, :stop} -> :ok
+        end
+      end)
+
+    1 = :erlang.trace(caller, true, [:procs, :set_on_spawn])
+    send(caller, {tag, :go})
+    assert_receive {^tag, :result, result}, 30_000
+    {{caller, tag}, result}
+  end
+
+  defp stop_traced({caller, tag}) do
+    monitor = Process.monitor(caller)
+    send(caller, {tag, :stop})
+    assert_receive {:DOWN, ^monitor, :process, ^caller, _reason}, 5_000
+  end
+
+  # Waits for the stop of each process that the traced process and its
+  # descendants started, and gives these processes. A process that does
+  # not stop in 10 seconds fails the test.
+  defp await_descendants({caller, _tag}), do: await_descendants([caller], [], [])
+
+  defp await_descendants(known, events, stopped) do
+    delivered = :erlang.trace_delivered(:all)
+    assert_receive {:trace_delivered, :all, ^delivered}, 5_000
+    events = events ++ spawn_events([])
+    descendants = descendants(known, events)
+    new = descendants -- known
+
+    if new == [] do
+      stopped
+    else
+      for pid <- new do
+        monitor = Process.monitor(pid)
+
+        assert_receive {:DOWN, ^monitor, :process, ^pid, _reason},
+                       10_000,
+                       "The process #{inspect(pid)} of the parse does not stop"
+      end
+
+      await_descendants(descendants, events, stopped ++ new)
+    end
+  end
+
+  # The trace messages in the mailbox: the spawn events.
+  defp spawn_events(events) do
+    receive do
+      {:trace, parent, :spawn, child, _mfa} -> spawn_events([{parent, child} | events])
+      {:trace, _pid, _event, _info} -> spawn_events(events)
+      {:trace, _pid, _event, _info, _extra} -> spawn_events(events)
+    after
+      0 -> Enum.reverse(events)
+    end
+  end
+
+  defp descendants(known, events) do
+    found = for {parent, child} <- events, parent in known, child not in known, do: child
+
+    case Enum.uniq(found) do
+      [] -> known
+      found -> descendants(known ++ found, events)
+    end
+  end
 
   # ---------------------------------------------------------------------------
   # Data
@@ -50,6 +203,16 @@ defmodule Web.Security.FormsTest do
 
   defp field(name, value),
     do: ["--B\r\ncontent-disposition: form-data; name=\"", name, "\"\r\n\r\n", value, "\r\n"]
+
+  defp file(name, bytes) do
+    [
+      "--B\r\ncontent-disposition: form-data; name=\"",
+      name,
+      "\"; filename=\"a\"\r\n\r\n",
+      bytes,
+      "\r\n"
+    ]
+  end
 
   defp form(body, boundary \\ "B") do
     Response.new(body, headers: [{"content-type", "multipart/form-data; boundary=" <> boundary}])
@@ -331,6 +494,181 @@ defmodule Web.Security.FormsTest do
 
       small = for <<byte::binary-size(1) <- body>>, do: byte
       assert parse.([body]) == parse.(small)
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # A loop of appends copies the entries for each entry
+  # ---------------------------------------------------------------------------
+
+  describe "the entries of Enum.into/2 and of the constructors" do
+    # The `Collectable` of a form called `append/4` for each entry, and each
+    # call copied the list of the entries: 20,000 entries cost 3.8 million
+    # reductions, and 40,000 entries 15 million.
+    test "Enum.into/2 of a form does work that grows linearly with the number of entries" do
+      cost = fn count ->
+        pairs = for index <- 1..count, do: {"f#{index}", "v"}
+        reductions_with_heap(fn -> Enum.into(pairs, FormData.new()) end)
+      end
+
+      small = cost.(20_000)
+      large = cost.(40_000)
+
+      assert large < 2.5 * small,
+             "20,000 entries cost #{small} reductions, and 40,000 entries #{large}"
+    end
+
+    test "Enum.into/2 of a live form does work that grows linearly with the number of entries" do
+      cost = fn count ->
+        pairs = for index <- 1..count, do: ["f#{index}", "v"]
+        body = multipart([field("a", "1")])
+        {:fulfilled, live} = Web.Promise.wait(Response.form_data(form(body)))
+        reductions_with_heap(fn -> Enum.into(pairs, live) end)
+      end
+
+      small = cost.(20_000)
+      large = cost.(40_000)
+
+      assert large < 2.5 * small,
+             "20,000 entries cost #{small} reductions, and 40,000 entries #{large}"
+    end
+
+    test "URLSearchParams.new/1 of a list or a map does work that grows linearly" do
+      for shape <- [:list, :map] do
+        cost = fn count ->
+          pairs = for index <- 1..count, do: {"n#{index}", "v"}
+          init = if shape == :map, do: Map.new(pairs), else: pairs
+          reductions_with_heap(fn -> URLSearchParams.new(init) end)
+        end
+
+        small = cost.(20_000)
+        large = cost.(40_000)
+
+        assert large < 2.5 * small,
+               "A #{shape} of 20,000 pairs costs #{small} reductions, and of 40,000 pairs #{large}"
+      end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # The entries that the live parser keeps for a later call
+  # ---------------------------------------------------------------------------
+
+  # A body of `count` file parts of `size` bytes, then the field "last". No
+  # caller gets a file: a get of "last" keeps each file in memory.
+  defp files_then_last(count, size) do
+    multipart([
+      for(index <- 1..count, do: file("f#{index}", :binary.copy("x", size))),
+      field("last", "v")
+    ])
+  end
+
+  # The bytes before the value of "last": the parser must read them to give
+  # the value.
+  defp before_last(body) do
+    {start, _length} = :binary.match(body, ~s(name="last"\r\n\r\n))
+    start + byte_size(~s(name="last"\r\n\r\n))
+  end
+
+  # A `Web.Response` or a `Web.Request` with the multipart body `stream`.
+  defp multipart_struct(:response, stream), do: form(stream)
+
+  defp multipart_struct(:request, stream) do
+    Request.new("https://example.com/",
+      method: "POST",
+      body: stream,
+      duplex: "half",
+      headers: [{"content-type", "multipart/form-data; boundary=B"}]
+    )
+  end
+
+  # `form_data/1`, then a get of the last entry first.
+  defp get_last(kind, stream) do
+    struct = multipart_struct(kind, stream)
+
+    read =
+      case kind do
+        :response -> Response.form_data(struct)
+        :request -> Request.form_data(struct)
+      end
+
+    case Web.Promise.wait(read) do
+      {:fulfilled, form} ->
+        try do
+          {:fulfilled, form, FormData.get(form, "last")}
+        rescue
+          error in Web.TypeError -> {:rejected, form, error}
+        end
+
+      {:rejected, reason} ->
+        {:rejected, nil, reason}
+    end
+  end
+
+  describe "max_body_size and the entries that the live parser keeps" do
+    setup do
+      # A stream that ended stops after the linger time.
+      put_setting(:linger, 100)
+      # Each test sets `max_body_size`. The old value comes back at the end.
+      put_setting(:max_body_size, Application.get_env(:web, :max_body_size, :infinity))
+      :ok
+    end
+
+    test "a get of the last entry rejects at the limit, and each process of the parse stops" do
+      body = files_then_last(100, 1_000)
+      limit = div(byte_size(body), 2)
+      Application.put_env(:web, :max_body_size, limit)
+
+      test = self()
+
+      for kind <- [:response, :request] do
+        {traced, outcome} =
+          run_traced(fn -> get_last(kind, cancel_stream(body, 1_000, test)) end)
+
+        # The parse stops at the first file part: `form_data/1` gives the
+        # form. The get keeps each file in memory, and the limit stops it.
+        assert {:rejected, %FormData{coordinator: parser}, error} = outcome, "#{kind}"
+        assert %Web.TypeError{cause: {:max_body_size, ^limit}} = error
+        assert_receive {:cancel, ^error}, 5_000
+
+        # Each process of the parse stops while the caller lives: the
+        # parser, the transform that counts the bytes, and the source.
+        processes = await_descendants(traced)
+        assert parser in processes
+        stop_traced(traced)
+      end
+    end
+
+    # A process that does not stop fails a run after 10 seconds, and the
+    # shrink runs the property again many times.
+    @tag timeout: 600_000
+    property "the parser takes the bytes to the limit, and its processes stop after a rejection" do
+      check all(
+              count <- integer(1..20),
+              size <- integer(0..2_000),
+              chunk <- integer(1..4_096),
+              percent <- integer(1..150),
+              kind <- member_of([:response, :request]),
+              max_runs: 25
+            ) do
+        body = files_then_last(count, size)
+        # A limit from 1 % to 150 % of the size of the body.
+        limit = max(div(byte_size(body) * percent, 100), 1)
+        Application.put_env(:web, :max_body_size, limit)
+        {traced, outcome} = run_traced(fn -> get_last(kind, chunk_stream(body, chunk)) end)
+
+        case outcome do
+          {:fulfilled, _form, "v"} ->
+            assert before_last(body) <= limit
+            stop_traced(traced)
+            await_descendants(traced)
+
+          {:rejected, _form, %Web.TypeError{cause: {:max_body_size, ^limit}}} ->
+            assert byte_size(body) > limit
+            await_descendants(traced)
+            stop_traced(traced)
+        end
+      end
     end
   end
 end

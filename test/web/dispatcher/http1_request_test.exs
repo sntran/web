@@ -90,6 +90,12 @@ defmodule Web.Dispatcher.HTTP.HTTP1.RequestTest do
                  {:error, {:invalid_token_list, value}}
       end
 
+      # A coding starts with a byte that is not a token character.
+      for value <- ["@", "gzip, @", ~S("gzip"), "gzip, ;a=b", "gzip,\x7F"] do
+        assert encode("POST", "/", [{"transfer-encoding", value}], :stream) ==
+                 {:error, {:invalid_token_list, value}}
+      end
+
       headers = [{"transfer-encoding", "gzip"}, {"transfer-encoding", "a b"}]
 
       assert encode("POST", "/", headers, :stream) ==

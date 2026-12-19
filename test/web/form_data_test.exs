@@ -1942,6 +1942,70 @@ defmodule Web.FormDataTest do
     end
   end
 
+  # `Enum.into/2` adds its entries in one step at the end. The result and
+  # the errors are those of a loop of `append/3`, also for a live form:
+  # the first entry reads the rest of the body, and an `Enum.into/2` with
+  # no entries reads it at the end.
+  property "Enum.into/2 gives the form and the error of a loop of append/3" do
+    check all(
+            initial <- list_of(collect_entry(), max_length: 4),
+            items <- list_of(collect_item(), max_length: 8),
+            live? <- boolean(),
+            raise_at <- one_of([constant(nil), integer(0..8)])
+          ) do
+      items = with_source_error(items, raise_at)
+
+      {collected, reference} =
+        if live? do
+          body = collect_body(initial)
+          {Web.FormData.parse(body, "B"), Web.FormData.parse(body, "B")}
+        else
+          form = Enum.reduce(initial, Web.FormData.new(), &append_entry/2)
+          {form, form}
+        end
+
+      outcome = collect_outcome(fn -> Enum.into(items, collected) end)
+      expected = collect_outcome(fn -> append_each(items, reference) end)
+      assert outcome == expected
+
+      cancel_form(collected)
+      cancel_form(reference)
+    end
+  end
+
+  test "Enum.into/2 reads the body of a live form at its first entry, as append/4" do
+    boundary = "collect-order-boundary"
+
+    # The parse stops at the headers of the file part. The body has no close
+    # delimiter.
+    live_form = fn ->
+      [
+        "--#{boundary}\r\nContent-Disposition: form-data; name=\"f\"; filename=\"f.txt\"\r\n",
+        "\r\nbytes\r\n--#{boundary}\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1"
+      ]
+      |> ReadableStream.from()
+      |> Web.FormData.parse(boundary)
+    end
+
+    # The first entry reads the rest of the body: the parse fails before
+    # the conversion of the name of the second entry.
+    for into <- [
+          fn form -> Enum.into([{"b", "2"}, {%{}, "3"}], form) end,
+          fn form ->
+            form |> Web.FormData.append("b", "2") |> Web.FormData.append(%{}, "3")
+          end
+        ] do
+      assert_raise Web.TypeError, ~r/missing closing boundary/, fn -> into.(live_form.()) end
+    end
+
+    # An item that is not a pair raises before the read of the body.
+    form = live_form.()
+
+    assert_raise ArgumentError, fn -> Enum.into([:bad], form) end
+    assert Process.alive?(form.coordinator)
+    cancel_form(form)
+  end
+
   test "Parser.entries/1 materializes live forms and serves concurrent callers" do
     boundary = "parser-entries-boundary"
 
@@ -2719,6 +2783,109 @@ defmodule Web.FormDataTest do
     do: Web.FormData.Parser.cancel(pid, reason)
 
   defp cancel_form(%Web.FormData{}, _reason), do: :ok
+
+  # The generators and the model of the property of `Enum.into/2`.
+
+  # A name or a value that Web IDL converts to a string.
+  defp collect_text do
+    one_of([string(:alphanumeric, max_length: 3), constant(nil), integer(0..9), constant(:atom)])
+  end
+
+  defp collect_value do
+    one_of([
+      collect_text(),
+      map(string(:alphanumeric, max_length: 3), &Web.Blob.new([&1], type: "text/plain")),
+      map(string(:alphanumeric, max_length: 3), &Web.File.new([&1], "f.txt", last_modified: 1))
+    ])
+  end
+
+  # An item of `Enum.into/2`: a pair, or an item that raises. A map does
+  # not become a string.
+  defp collect_item do
+    frequency([
+      {6, tuple({collect_text(), collect_value()})},
+      {3, map(tuple({collect_text(), collect_value()}), &Tuple.to_list/1)},
+      {1, member_of([:bad, {"a", "b", "c"}, ["a"]])},
+      {1, member_of([{%{}, "v"}, ["n", %{}]])}
+    ])
+  end
+
+  # An entry of the form before `Enum.into/2`: a field or a file.
+  defp collect_entry do
+    name = string(:alphanumeric, min_length: 1, max_length: 3)
+    bytes = string(:alphanumeric, max_length: 3)
+
+    one_of([
+      tuple({name, bytes}),
+      map(tuple({name, bytes}), fn {name, bytes} ->
+        {name, Web.File.new([bytes], "f.txt", type: "text/plain", last_modified: 1)}
+      end)
+    ])
+  end
+
+  defp append_entry({name, value}, form), do: Web.FormData.append(form, name, value)
+
+  # The entries as a multipart body with the boundary "B".
+  defp collect_body(entries) do
+    parts =
+      Enum.map(entries, fn
+        {name, %Web.File{} = file} ->
+          [
+            "--B\r\ncontent-disposition: form-data; name=\"#{name}\"; filename=\"#{file.name}\"",
+            "\r\ncontent-type: #{file.type}\r\n\r\n",
+            Web.Blob.to_binary(file),
+            "\r\n"
+          ]
+
+        {name, value} ->
+          ["--B\r\ncontent-disposition: form-data; name=\"#{name}\"\r\n\r\n", value, "\r\n"]
+      end)
+
+    IO.iodata_to_binary([parts, "--B--\r\n"])
+  end
+
+  # The items, with an error of the source at the index `raise_at`.
+  defp with_source_error(items, nil), do: items
+
+  defp with_source_error(items, raise_at) do
+    failure = Stream.map([:raise], fn _item -> raise "source failed" end)
+    Stream.concat(Enum.take(items, raise_at), failure)
+  end
+
+  # The model of `Enum.into/2`: `append/3` for each item. At the end, a
+  # live form with no new entry reads the rest of its body: a delete of a
+  # name that the body does not have does that.
+  defp append_each(items, form) do
+    form =
+      Enum.reduce(items, form, fn
+        {name, value}, form ->
+          Web.FormData.append(form, name, value)
+
+        [name, value], form ->
+          Web.FormData.append(form, name, value)
+
+        other, _form ->
+          raise ArgumentError,
+                "Web.FormData collectable expects {name, value} or [name, value], " <>
+                  "got: #{inspect(other)}"
+      end)
+
+    if is_pid(form.coordinator), do: Web.FormData.delete(form, ""), else: form
+  end
+
+  # The form, with each file as its name, type, size, and bytes, or the
+  # exception. A new file has a new id and time.
+  defp collect_outcome(fun) do
+    form = fun.()
+    {:ok, %{form | entries: Enum.map(form.entries, &comparable_entry/1)}}
+  rescue
+    error -> {:raise, error.__struct__, Exception.message(error)}
+  end
+
+  defp comparable_entry({name, %Web.File{} = file}),
+    do: {name, {:file, file.name, file.type, file.size, Web.Blob.to_binary(file)}}
+
+  defp comparable_entry(entry), do: entry
 
   # The limit is long for a machine that is busy. The function returns when
   # the condition is true.

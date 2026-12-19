@@ -1564,6 +1564,12 @@ when a caller gets the file before the end of its part: a file part that no
 caller gets keeps its bytes in memory, and an enumeration stops the stream
 of a file when it goes past it.
 
+`Enum.into/2` adds many entries to a form in time that is linear in their
+number. A form is a value: each `FormData.append/4` copies the list of the
+entries, thus a loop of appends costs time that grows as the square of the
+number of entries. `URLSearchParams.new/1` and `Headers.new/1` also take
+many pairs in linear time.
+
 The value of a field is the UTF-8 decode of its bytes, as the Fetch Standard
 specifies: the bytes that are not UTF-8 become U+FFFD.
 The entries do not change with the chunks of the body.

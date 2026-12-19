@@ -38,6 +38,34 @@ defmodule Web.Security.FormsTest do
     {result, reductions}
   end
 
+  # The reductions of a new process that starts with a large heap. The
+  # process does few garbage collections, thus the count shows the copies
+  # of a list (`++`).
+  defp reductions_with_heap(fun) do
+    parent = self()
+    tag = make_ref()
+
+    {pid, monitor} =
+      :erlang.spawn_opt(
+        fn ->
+          {:reductions, before} = Process.info(self(), :reductions)
+          _result = fun.()
+          {:reductions, later} = Process.info(self(), :reductions)
+          send(parent, {tag, later - before})
+        end,
+        [:monitor, min_heap_size: 1_000_000]
+      )
+
+    receive do
+      {^tag, count} ->
+        Process.demonitor(monitor, [:flush])
+        count
+
+      {:DOWN, ^monitor, :process, ^pid, reason} ->
+        exit(reason)
+    end
+  end
+
   # The chunks of one byte of `body`, as a stream.
   defp byte_stream(body), do: ReadableStream.from(for <<byte::binary-size(1) <- body>>, do: byte)
 
@@ -331,6 +359,59 @@ defmodule Web.Security.FormsTest do
 
       small = for <<byte::binary-size(1) <- body>>, do: byte
       assert parse.([body]) == parse.(small)
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # A loop of appends copies the entries for each entry
+  # ---------------------------------------------------------------------------
+
+  describe "the entries of Enum.into/2 and of the constructors" do
+    # The `Collectable` of a form called `append/4` for each entry, and each
+    # call copied the list of the entries: 20,000 entries cost 3.8 million
+    # reductions, and 40,000 entries 15 million.
+    test "Enum.into/2 of a form does work that grows linearly with the number of entries" do
+      cost = fn count ->
+        pairs = for index <- 1..count, do: {"f#{index}", "v"}
+        reductions_with_heap(fn -> Enum.into(pairs, FormData.new()) end)
+      end
+
+      small = cost.(20_000)
+      large = cost.(40_000)
+
+      assert large < 2.5 * small,
+             "20,000 entries cost #{small} reductions, and 40,000 entries #{large}"
+    end
+
+    test "Enum.into/2 of a live form does work that grows linearly with the number of entries" do
+      cost = fn count ->
+        pairs = for index <- 1..count, do: ["f#{index}", "v"]
+        body = multipart([field("a", "1")])
+        {:fulfilled, live} = Web.Promise.wait(Response.form_data(form(body)))
+        reductions_with_heap(fn -> Enum.into(pairs, live) end)
+      end
+
+      small = cost.(20_000)
+      large = cost.(40_000)
+
+      assert large < 2.5 * small,
+             "20,000 entries cost #{small} reductions, and 40,000 entries #{large}"
+    end
+
+    test "URLSearchParams.new/1 of a list or a map does work that grows linearly" do
+      for shape <- [:list, :map] do
+        cost = fn count ->
+          pairs = for index <- 1..count, do: {"n#{index}", "v"}
+          init = if shape == :map, do: Map.new(pairs), else: pairs
+          reductions_with_heap(fn -> URLSearchParams.new(init) end)
+        end
+
+        small = cost.(20_000)
+        large = cost.(40_000)
+
+        assert large < 2.5 * small,
+               "A #{shape} of 20,000 pairs costs #{small} reductions, and of 40,000 pairs #{large}"
+      end
     end
   end
 end

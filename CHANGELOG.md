@@ -2695,6 +2695,22 @@ All notable changes to this project are documented in this file.
   a part, could make the parse fail when the body ended in the same
   chunk, also when the body was valid. Now the parser scans the rest of
   the chunk after the false delimiter, before it reads more.
+- `Enum.into/2` of a `Web.FormData` costs time that is linear in the
+  number of entries. Before, the `Collectable` of the form called
+  `append/4` for each entry, and each call copied the list of the entries:
+  20,000 entries used the processor for 1.1 seconds, and 40,000 entries
+  for 4.6 seconds. An application that copies the entries of a request
+  body into a new form did work that grew as the square of a number that
+  the client controls: an urlencoded body of 120 KB has 40,000 entries.
+  Now `Enum.into/2` keeps the new entries in reverse, and adds them in one
+  step at the end: 40,000 entries take 5 ms. The result does not change,
+  and the errors do not change. A live form still reads the rest of its
+  body at the first entry, as `append/4` does. Each call of
+  `Web.FormData.append/4`, of `Web.URLSearchParams.append/3`, and of
+  `Web.Headers.append/3` still copies a list, because the struct is a
+  value: their documentation tells this now, and names the function that
+  takes many entries in linear time (`Enum.into/2`,
+  `Web.URLSearchParams.new/1`, and `Web.Headers.new/1`).
 - A response with more than 5 content codings is a network error: `fetch`
   rejects with `Web.TypeError`, and the cause is
   `:too_many_content_codings`. The count includes the codings of all the

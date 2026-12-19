@@ -13,8 +13,9 @@ defmodule Web.Test.RequestServer do
   #   * `{:accepted, number}` for each connection, with the numbers 1, 2,
   #     and more in the sequence of the connections,
   #   * `{:request, number, request}` for each complete request, with the
-  #     keys `:line`, `:target`, `:fields` (names in lower case), and
-  #     `:body`,
+  #     keys `:port` (the port of the server), `:line`, `:target`, `:fields`
+  #     (names in lower case), and `:body`. A test that starts more than
+  #     one server can thus ignore the requests of a different server,
   #   * `{:closed, number}` when the client closes the connection, or sends
   #     bytes that are not a request.
   #
@@ -28,35 +29,35 @@ defmodule Web.Test.RequestServer do
     owner = self()
     {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
     {:ok, port} = :inet.port(listener)
-    acceptor = spawn_link(fn -> accept(listener, owner, 1) end)
+    acceptor = spawn_link(fn -> accept(listener, owner, port, 1) end)
     :ok = :gen_tcp.controlling_process(listener, acceptor)
     port
   end
 
-  defp accept(listener, owner, number) do
+  defp accept(listener, owner, port, number) do
     case :gen_tcp.accept(listener) do
       {:ok, socket} ->
         send(owner, {:accepted, number})
-        pid = spawn_link(fn -> receive(do: (:go -> serve(socket, owner, number, ""))) end)
+        pid = spawn_link(fn -> receive(do: (:go -> serve(socket, {owner, port}, number, ""))) end)
         :ok = :gen_tcp.controlling_process(socket, pid)
         send(pid, :go)
-        accept(listener, owner, number + 1)
+        accept(listener, owner, port, number + 1)
 
       {:error, _reason} ->
         :ok
     end
   end
 
-  defp serve(socket, owner, number, buffer) do
+  defp serve(socket, {owner, port} = server, number, buffer) do
     case parse(buffer) do
       {:ok, request, rest} ->
-        send(owner, {:request, number, request})
+        send(owner, {:request, number, Map.put(request, :port, port)})
         :ok = :gen_tcp.send(socket, answer(request.target))
-        serve(socket, owner, number, rest)
+        serve(socket, server, number, rest)
 
       :more ->
         case :gen_tcp.recv(socket, 0) do
-          {:ok, data} -> serve(socket, owner, number, buffer <> data)
+          {:ok, data} -> serve(socket, server, number, buffer <> data)
           {:error, _reason} -> close(socket, owner, number)
         end
 

@@ -17,9 +17,10 @@ defmodule Web.FetchRequestFieldsTest do
 
   # A pool of one connection for the origin of the server: the second
   # request of a test waits for the connection of the first request. When
-  # that connection went back to the pool, the second request uses it.
+  # that connection went back to the pool, the second request uses it. The
+  # pool has no idle time: a slow test does not see a new connection.
   defp one_connection(port) do
-    {:ok, _pool} = Pool.start_link({:http, "127.0.0.1", port}, 1)
+    {:ok, _pool} = Pool.start_link({:http, "127.0.0.1", port}, 1, :infinity)
     "http://127.0.0.1:#{port}"
   end
 

@@ -168,9 +168,10 @@ defmodule Web.Security.RequestTest do
 
   # A pool of one connection for the origin of the server. The second
   # request of a test then goes on the connection of the first request.
-  # The pool is linked to the test, and stops with it.
+  # The pool is linked to the test, and stops with it. The pool has no idle
+  # time: a slow test does not see a new connection.
   defp one_connection(port) do
-    {:ok, _pool} = Pool.start_link({:http, "127.0.0.1", port}, 1)
+    {:ok, _pool} = Pool.start_link({:http, "127.0.0.1", port}, 1, :infinity)
     :ok
   end
 

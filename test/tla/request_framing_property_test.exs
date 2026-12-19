@@ -41,18 +41,20 @@ defmodule Web.TLA.RequestFramingPropertyTest do
 
   property "each request ends as the specification permits, and the pool stays in sync" do
     check all(requests <- list_of(request(), min_length: 1, max_length: 3), max_runs: 40) do
+      # The pool has no idle time: the probes tell if a request gave its
+      # connection back, and a slow run must not see a new connection.
       port = RequestServer.start()
-      {:ok, pool} = Pool.start_link({:http, "127.0.0.1", port}, 1)
+      {:ok, pool} = Pool.start_link({:http, "127.0.0.1", port}, 1, :infinity)
       base = "http://127.0.0.1:#{port}"
 
       model = SpecModel.start("RequestFraming", @model)
-      {model, connection} = probe(model, base, 0)
+      {model, connection} = probe(model, base, port, 0)
 
       requests
       |> Enum.with_index(1)
       |> Enum.reduce({model, connection}, fn {request, index}, {model, connection} ->
         outcome = send_request(base, request, index)
-        {next, next_connection} = probe_after(base, index)
+        {next, next_connection} = probe_after(base, port, index)
         reused? = next_connection == connection
 
         model =
@@ -69,7 +71,7 @@ defmodule Web.TLA.RequestFramingPropertyTest do
       end)
 
       GenServer.stop(pool)
-      check_server_requests(requests)
+      check_server_requests(requests, port)
     end
   end
 
@@ -104,16 +106,18 @@ defmodule Web.TLA.RequestFramingPropertyTest do
   end
 
   # A request with no body. The server tells the number of its connection.
-  defp probe_after(base, index) do
+  # A run that fails stops before its last check: the messages of its
+  # server stay. Thus each match has the port of the server of the run.
+  defp probe_after(base, port, index) do
     promise = fetch(base <> "/p#{index}", signal: Web.AbortSignal.timeout(10_000))
     assert await(Web.Response.text(await(promise))) == "/p#{index}"
     target = "/p#{index}"
-    assert_receive {:request, connection, %{target: ^target}}, 5_000
+    assert_receive {:request, connection, %{target: ^target, port: ^port}}, 5_000
     {index, connection}
   end
 
-  defp probe(model, base, index) do
-    {^index, connection} = probe_after(base, index)
+  defp probe(model, base, port, index) do
+    {^index, connection} = probe_after(base, port, index)
     {probe_model(model, index), connection}
   end
 
@@ -170,10 +174,11 @@ defmodule Web.TLA.RequestFramingPropertyTest do
 
   # The server read each request with its own framing: the method and the
   # target of a request of the test, and, for a `Content-Length`, a body of
-  # that length. A part of a body is never a request.
-  defp check_server_requests(requests) do
+  # that length. A part of a body is never a request. The requests of the
+  # server of an earlier run are not checked again.
+  defp check_server_requests(requests, port) do
     receive do
-      {:request, _connection, %{line: line} = server_request} ->
+      {:request, _connection, %{port: ^port, line: line} = server_request} ->
         case String.split(line, " ") do
           ["GET", "/p" <> _index, "HTTP/1.1"] ->
             :ok
@@ -183,13 +188,16 @@ defmodule Web.TLA.RequestFramingPropertyTest do
             check_body(request, server_request)
         end
 
-        check_server_requests(requests)
+        check_server_requests(requests, port)
+
+      {:request, _connection, _earlier_run} ->
+        check_server_requests(requests, port)
 
       {:accepted, _connection} ->
-        check_server_requests(requests)
+        check_server_requests(requests, port)
 
       {:closed, _connection} ->
-        check_server_requests(requests)
+        check_server_requests(requests, port)
     after
       0 -> :ok
     end

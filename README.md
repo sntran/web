@@ -1018,7 +1018,12 @@ value of `Authorization`, `Proxy-Authorization`, `Cookie`, and
 `Set-Cookie`. The `inspect` output of a `Web.URL`, `Web.WebSocket`,
 `Web.WebSocketStream`, and `Web.EventSource` also shows `"[REDACTED]"` in
 the place of the password: `Web.URL.href/1` and `url/1` keep it, as the
-Standards specify. The message of an error shows no value of these fields
+Standards specify. The `inspect` output of a `Web.Request` (its
+`referrer`), a `Web.Response` (its `url`), and a `Web.Headers` (each URL
+in `Location`, `Content-Location`, and `Referer`, for example the
+`Location` of `Web.Response.redirect/2`) also shows `"[REDACTED]"` in the
+place of the password, and their fields and getters keep it. The message
+of an error shows no value of these fields
 and no password of a URL. For an input of a wrong type, such as a charlist,
 a `URI`, or a map, the message gives the type of the input.
 

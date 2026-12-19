@@ -513,6 +513,57 @@ defmodule Web.HeadersTest do
       refute output =~ "token"
       assert output =~ "ok"
     end
+
+    test "shows no password of a URL in location, content-location, and referer" do
+      headers =
+        Headers.new([
+          {"Location", "https://user:secret@example.com/a"},
+          {"content-location", "//user:secret@example.com/"},
+          {"referer", "https://example.com/"},
+          {"referer", "https://u:secret@h/"},
+          {"x-url", "https://u:visible@h/"}
+        ])
+
+      output = inspect(headers)
+      refute output =~ "secret"
+      assert output =~ ~s({"location", "https://user:[REDACTED]@example.com/a"})
+      assert output =~ ~s({"content-location", "//user:[REDACTED]@example.com/"})
+      assert output =~ ~s({"referer", "https://example.com/, https://u:[REDACTED]@h/"})
+      assert output =~ ~s({"x-url", "https://u:visible@h/"})
+      assert Headers.get(headers, "location") == "https://user:secret@example.com/a"
+      assert Headers.get(headers, "referer") == "https://example.com/, https://u:secret@h/"
+    end
+
+    # The value has `user:S3CR3T@` after its slashes. A tab in the slashes
+    # goes away in the URL parser. A port that is not valid makes a text
+    # that the URL parser refuses. The text `S3CR3T` is a password when the
+    # URL parser finds it with a valid port and with a base: else it is in
+    # a path, for example after `foo:\\\\`.
+    property "shows no password of a URL in a value of location, content-location, or referer" do
+      check all(
+              name <- member_of(["location", "Content-Location", "REFERER"]),
+              scheme <- member_of(["https:", "HTTP:", "ws:", "foo:", ""]),
+              slashes <- member_of(["//", "/\t/", "\\\\", "\t//"]),
+              user <- string(?a..?z, max_length: 3),
+              before <- member_of([[], ["https://example.com/"], ["/relative"]]),
+              tail <- member_of(["", "/", "/a@b", "\\x@y", ":99999/", "?q@r"])
+            ) do
+        value = scheme <> slashes <> user <> ":S3CR3T@example.com" <> tail
+        headers = Headers.new(Enum.map(before ++ [value], &{name, &1}))
+        output = headers |> inspect() |> String.replace("\\t", "")
+        if password?(value), do: refute(output =~ "S3CR3T")
+        # The value has no whitespace at its start in the headers.
+        assert Headers.get(headers, name) == Enum.join(before ++ [String.trim(value)], ", ")
+      end
+    end
+  end
+
+  defp password?(value) do
+    value = String.replace(value, ":99999", ":80")
+
+    Enum.any?([nil, "http://b/", "foo://b/"], fn base ->
+      match?(%Web.URL{password: "S3CR3T"}, Web.URL.parse(value, base))
+    end)
   end
 
   # The name with each letter in upper case where the flag is true.

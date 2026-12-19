@@ -73,6 +73,21 @@ defmodule Web.Request do
       iex> Web.AbortSignal.reason(clone.signal)
       :stop
 
+  ## Inspect
+
+  The `inspect` output of a request shows `"[REDACTED]"` in the place of
+  the password of its referrer, in the field `referrer` and in the option
+  `:referrer`: a log or a crash report does not show it. The URL and the
+  headers of the request show no password: see `Web.URL` and
+  `Web.Headers`. The field `referrer` keeps the password, as the Standard
+  specifies.
+
+      iex> request = Web.Request.new("https://example.com/", referrer: "https://user:secret@example.com/")
+      iex> request.referrer
+      "https://user:secret@example.com/"
+      iex> inspect(request) =~ "secret"
+      false
+
   ## The body
 
   The methods of the body mixin of the Fetch Standard read the body, as
@@ -718,4 +733,12 @@ defmodule Web.Request do
   defp body_source(%Web.FormData{} = form), do: if(Web.FormData.static?(form), do: form)
 
   defp body_source(_body), do: nil
+end
+
+defimpl Inspect, for: Web.Request do
+  # The referrer of the request can have a password. The output has the
+  # fixed text `[REDACTED]` in its place: see `Web.Internal.Secret`. The
+  # field `referrer` keeps the password.
+  def inspect(request, opts),
+    do: Inspect.Any.inspect(Web.Internal.Secret.request(request), opts)
 end

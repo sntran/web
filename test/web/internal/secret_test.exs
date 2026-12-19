@@ -2,11 +2,13 @@ defmodule Web.Internal.SecretTest do
   # The secrets in the reports of the processes and in the text of the
   # errors: see `Web.Internal.Secret`.
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias Web.Dispatcher.HTTP.HPACK
   alias Web.Internal.Secret
 
   @hidden "[REDACTED]"
+  @marker "S3CR3T"
 
   describe "term/1" do
     test "replaces the password of a URL, and keeps the user name" do
@@ -96,6 +98,58 @@ defmodule Web.Internal.SecretTest do
       assert {"cookie", %Web.URL{password: @hidden}} = Secret.term({"cookie", url})
     end
 
+    test "replaces the password in each value of a header field with a URL, in each case" do
+      fields = [
+        {"Location", "https://user:secret@example.com/"},
+        {"content-location", ["//user:secret@example.com/", "/path"]},
+        {"REFERER", ["https://example.com/" | "https://u:secret@h/"]},
+        {"location", {"https://u:secret@h/"}},
+        {"location", "https://example.com/"}
+      ]
+
+      assert Secret.term(fields) == [
+               {"Location", "https://user:#{@hidden}@example.com/"},
+               {"content-location", ["//user:#{@hidden}@example.com/", "/path"]},
+               {"REFERER", ["https://example.com/" | "https://u:#{@hidden}@h/"]},
+               {"location", {"https://u:secret@h/"}},
+               {"location", "https://example.com/"}
+             ]
+
+      headers = Web.Headers.new([{"location", "https://u:secret@h/"}, {"accept", "*/*"}])
+      assert Secret.term(headers).data["location"] == ["https://u:#{@hidden}@h/"]
+      assert Secret.term(headers).data["accept"] == ["*/*"]
+    end
+
+    test "keeps a request with no options and a response with no URL" do
+      for struct <- [%Web.Request{options: nil}, %Web.Response{url: nil}] do
+        assert Secret.term(struct) == struct
+        assert inspect(struct) =~ "nil"
+      end
+
+      assert Secret.request(%Web.Request{options: nil}) == %Web.Request{options: nil}
+      assert Secret.response(%Web.Response{url: nil}) == %Web.Response{url: nil}
+    end
+
+    test "replaces the password in a request and in a response, and in their headers" do
+      request =
+        Web.Request.new("https://example.com/",
+          referrer: "https://u:secret@example.com/",
+          headers: [{"referer", "https://u:secret@example.com/"}]
+        )
+
+      hidden = Secret.term(request)
+      assert hidden.referrer == "https://u:#{@hidden}@example.com/"
+      assert hidden.options[:referrer] == "https://u:#{@hidden}@example.com/"
+      assert hidden.headers.data["referer"] == ["https://u:#{@hidden}@example.com/"]
+      refute inspect(hidden, structs: false) =~ "secret"
+
+      response = %{Web.Response.redirect("https://u:secret@h/") | url: "https://u:secret@h/a"}
+      hidden = Secret.term(response)
+      assert hidden.url == "https://u:#{@hidden}@h/a"
+      assert hidden.headers.data["location"] == ["https://u:#{@hidden}@h/"]
+      refute inspect(hidden, structs: false) =~ "secret"
+    end
+
     test "replaces the set-cookie field of the dynamic table of HPACK" do
       # A literal with incremental indexing and a new name (RFC 7541,
       # section 6.2.1): the decoder keeps the field in its table.
@@ -171,6 +225,62 @@ defmodule Web.Internal.SecretTest do
       assert Secret.href("ws://example.com/") == "ws://example.com/"
     end
 
+    test "href/1 keeps the text of a valid URL with no password" do
+      for text <- ["HTTPS://Example.COM", "https://user@example.com/a/../b", " ws://h "] do
+        assert Secret.href(text) == text
+      end
+    end
+
+    test "replace the password after a tab or a newline in the scheme or in the slashes" do
+      for {text, shown} <- [
+            {"ht\ttp://u:secret@h:x/", "ht\ttp://u:#{@hidden}@h:x/"},
+            {"ws:/\n/u:secret@h:x", "ws:/\n/u:#{@hidden}@h:x"},
+            {"/\t/u:secret@h/", "/\t/u:#{@hidden}@h/"},
+            {"\r//u:secret@h/", "\r//u:#{@hidden}@h/"}
+          ] do
+        assert Secret.href(text) == shown
+        assert Secret.text(text) == shown
+      end
+    end
+
+    test "the authority of a scheme that is not special goes past a backslash" do
+      for {text, shown} <- [
+            {"foo://a\\b:secret@h:x/", "foo://a\\b:#{@hidden}@h:x/"},
+            {"//a\\b:secret@h/", "//a\\b:#{@hidden}@h/"},
+            {"HTTP://u:secret@h:x\\a:b@c", "HTTP://u:#{@hidden}@h:x\\a:b@c"}
+          ] do
+        assert Secret.text(text) == shown
+      end
+    end
+
+    # A URL with the password `@marker`, and with tabs and newlines that
+    # the URL parser removes. The port of the second text is not valid: the
+    # URL parser refuses it, unless the authority goes past it. `text/1`
+    # must hide the same password.
+    property "show no password that the URL parser finds, also in a text that it refuses" do
+      check all(
+              {valid, invalid} <- url_texts(),
+              breaks <- list_of({integer(0..80), member_of(["\t", "\n", "\r"])}, max_length: 3),
+              base <- member_of([nil, "http://b/", "foo://b/"]),
+              max_runs: 500
+            ) do
+        valid = break(valid, breaks)
+        invalid = break(invalid, breaks)
+
+        case Web.URL.parse(valid, base) do
+          %Web.URL{password: password} when password != "" ->
+            assert password =~ @marker
+
+            for shown <- [Secret.href(valid), Secret.text(invalid), Secret.href(invalid)] do
+              refute unbroken(shown) =~ @marker
+            end
+
+          _no_password ->
+            :ok
+        end
+      end
+    end
+
     test "replace the password of a text that is not a valid URL" do
       for {text, shown} <- [
             {"wss://user:secret@host:99999/", "wss://user:#{@hidden}@host:99999/"},
@@ -191,4 +301,31 @@ defmodule Web.Internal.SecretTest do
       end
     end
   end
+
+  # The text of a URL with a valid port, and the same text with a port
+  # that is not valid.
+  defp url_texts do
+    gen all(
+          scheme <- member_of(["http:", "HTTPS:", "ws:", "wss:", "ftp:", "foo:", "web+x:", ""]),
+          slashes <- member_of(["", "/", "//", "\\\\", "/\\", "///"]),
+          user <- one_of([string(?a..?z, max_length: 3), member_of(["a\\b", "\\"])]),
+          extra <- string([?a..?z, ?@, ?:, ?%], max_length: 3),
+          host <- member_of(["example.com", "h", "[::1]", "1.2.3.4"]),
+          port <- member_of(["", ":80", ":8080"]),
+          tail <- member_of(["", "/", "/a@b", "\\x@y", "?q@r", "#f@g", "/c:d@e"])
+        ) do
+      start = scheme <> slashes <> user <> ":" <> @marker <> extra <> "@" <> host
+      {start <> port <> tail, start <> ":99999" <> tail}
+    end
+  end
+
+  defp break(text, breaks) do
+    Enum.reduce(breaks, text, fn {index, char}, text ->
+      index = min(index, byte_size(text))
+      <<head::binary-size(^index), rest::binary>> = text
+      head <> char <> rest
+    end)
+  end
+
+  defp unbroken(text), do: String.replace(text, ["\t", "\n", "\r"], "")
 end

@@ -2429,6 +2429,23 @@ All notable changes to this project are documented in this file.
   place of a value with credentials, and gives the type of an input of a
   wrong type. An invalid URL in the `referrer` of a request has
   `"[REDACTED]"` in the place of its password.
+- The `inspect` output of a `Web.Request` shows `"[REDACTED]"` in the
+  place of the password of its referrer (the field `referrer` and the
+  option `:referrer`), and the `inspect` output of a `Web.Response` shows
+  it in the place of the password of its `url`. The `inspect` output of a
+  `Web.Headers` shows it in the place of the password of each URL in a
+  value of `location`, `content-location`, and `referer`, also of a
+  relative URL such as `//user:secret@example.com/`, before it joins the
+  values of a name. Thus the `Location` of `Web.Response.redirect/2`
+  shows no password. The crash reports of the library do the same for
+  these values. Before, a log, a crash report, or an `IO.inspect/2` of a
+  request, a response, or headers showed the password. The fields and
+  the getters keep the password, as the Fetch Standard specifies.
+- The message of an error for a URL that is not valid shows no password
+  after a tab or a newline in the scheme or in the slashes (the URL parser
+  removes them), and no password after a `\` in the authority of a scheme
+  that is not special. Before, `"ht\ttp://user:secret@host:99999/"` and
+  `"foo://a\\b:secret@host:99999/"` showed `secret`.
 - The lock manager of the Web Locks API adds a request to the queue of a
   name in constant time: the queue is a list with links. Before, each add
   copied the queue: an attacker who could make many requests for one name

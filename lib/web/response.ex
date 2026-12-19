@@ -13,6 +13,20 @@ defmodule Web.Response do
   `status_text`, `headers`, and `body`. The function `body_used?/1` is the
   attribute `bodyUsed`. The other fields are internal.
 
+  ## Inspect
+
+  The `inspect` output of a response shows `"[REDACTED]"` in the place of
+  the password of its URL, and of the URL in its header fields `location`,
+  `content-location`, and `referer` (see `Web.Headers`): a log or a crash
+  report does not show it. The field `url` and the getters of the headers
+  keep the password, as the Standard specifies.
+
+      iex> response = Web.Response.redirect("https://user:secret@example.com/")
+      iex> Web.Headers.get(response.headers, "location")
+      "https://user:secret@example.com/"
+      iex> inspect(response) =~ "secret"
+      false
+
   ## The body
 
   The methods of the body mixin of the Fetch Standard read the body:
@@ -311,4 +325,12 @@ defmodule Web.Response do
   defp redirect_location!(url) do
     raise Web.TypeError, "Invalid URL: #{Secret.shown(url)}"
   end
+end
+
+defimpl Inspect, for: Web.Response do
+  # The URL of the response can have a password. The output has the fixed
+  # text `[REDACTED]` in its place: see `Web.Internal.Secret`. The field
+  # `url` keeps the password.
+  def inspect(response, opts),
+    do: Inspect.Any.inspect(Web.Internal.Secret.response(response), opts)
 end

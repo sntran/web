@@ -385,4 +385,42 @@ defmodule Web.ResponseTest do
       assert await(Response.blob(untyped)).type == ""
     end
   end
+
+  describe "inspect" do
+    test "shows no password of the URL and of the location of a redirect" do
+      response = Response.redirect("https://user:secret@example.com/next")
+      response = %{response | url: "https://user:secret@example.com/r"}
+
+      output = inspect(response)
+      refute output =~ "secret"
+      assert output =~ ~s(url: "https://user:[REDACTED]@example.com/r")
+      assert output =~ ~s({"location", "https://user:[REDACTED]@example.com/next"})
+      assert response.url == "https://user:secret@example.com/r"
+
+      assert Web.Headers.get(response.headers, "location") ==
+               "https://user:secret@example.com/next"
+    end
+
+    test "keeps a URL with no password, and the empty URL" do
+      response = %{Response.new() | url: "https://example.com/"}
+      assert inspect(response) =~ ~s(url: "https://example.com/")
+      assert inspect(Response.new()) =~ ~s(url: "")
+    end
+
+    property "shows no password of the URL and of the location with each scheme" do
+      check all(
+              scheme <- member_of(["https", "http", "ws", "foo", "web+x"]),
+              user <- string(?a..?z, max_length: 4),
+              password <- string(?a..?z, min_length: 1, max_length: 4),
+              path <- member_of(["", "/", "/a@b", "?q:r@s"])
+            ) do
+        url = "#{scheme}://#{user}:S3CR3T#{password}@example.com#{path}"
+        href = Web.URL.href(Web.URL.new(url))
+        response = %{Response.redirect(url) | url: href}
+        refute inspect(response) =~ "S3CR3T"
+        assert Web.Headers.get(response.headers, "location") == href
+        assert response.url == href
+      end
+    end
+  end
 end

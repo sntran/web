@@ -801,4 +801,45 @@ defmodule Web.RequestTest do
       assert await(Request.text(request)) == "ab"
     end
   end
+
+  describe "inspect" do
+    test "shows no password of the referrer, and the field and the option keep it" do
+      request =
+        Request.new("https://example.com/", referrer: "https://user:secret@example.com/r")
+
+      output = inspect(request)
+      refute output =~ "secret"
+      assert output =~ ~s(referrer: "https://user:[REDACTED]@example.com/r")
+      assert output =~ ~s(referrer: "https://user:[REDACTED]@example.com/r"])
+      assert request.referrer == "https://user:secret@example.com/r"
+      assert request.options[:referrer] == "https://user:secret@example.com/r"
+    end
+
+    test "shows no password in the URL fields of the headers, and a referrer with none stays" do
+      request =
+        Request.new("https://example.com/",
+          referrer: "https://example.com/r",
+          headers: [{"referer", "https://user:secret@example.com/"}]
+        )
+
+      output = inspect(request)
+      refute output =~ "secret"
+      assert output =~ ~s(referrer: "https://example.com/r")
+      assert Web.Headers.get(request.headers, "referer") == "https://user:secret@example.com/"
+    end
+
+    property "shows no password of a referrer with each scheme" do
+      check all(
+              scheme <- member_of(["https", "http", "ws", "foo", "web+x"]),
+              user <- string(?a..?z, max_length: 4),
+              password <- string(?a..?z, min_length: 1, max_length: 4),
+              path <- member_of(["", "/", "/a@b", "?q:r@s"])
+            ) do
+        referrer = "#{scheme}://#{user}:S3CR3T#{password}@example.com#{path}"
+        request = Request.new("https://example.com/", referrer: referrer)
+        refute inspect(request) =~ "S3CR3T"
+        assert request.referrer == Web.URL.href(Web.URL.new(referrer))
+      end
+    end
+  end
 end

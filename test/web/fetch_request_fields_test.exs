@@ -11,8 +11,8 @@ defmodule Web.FetchRequestFieldsTest do
   use Web
 
   alias Web.Dispatcher.HTTP.HPACK
-  alias Web.Dispatcher.HTTP.Pool
   alias Web.Test.HTTP2ScriptServer
+  alias Web.Test.Pools
   alias Web.Test.RequestServer
 
   # A pool of one connection for the origin of the server: the second
@@ -20,7 +20,7 @@ defmodule Web.FetchRequestFieldsTest do
   # that connection went back to the pool, the second request uses it. The
   # pool has no idle time: a slow test does not see a new connection.
   defp one_connection(port) do
-    {:ok, _pool} = Pool.start_link({:http, "127.0.0.1", port}, 1, :infinity)
+    {:ok, _pool} = Pools.start_link({:http, "127.0.0.1", port}, 1, :infinity)
     "http://127.0.0.1:#{port}"
   end
 

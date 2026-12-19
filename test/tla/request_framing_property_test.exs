@@ -15,7 +15,7 @@ defmodule Web.TLA.RequestFramingPropertyTest do
 
   import Web, only: [await: 1, fetch: 2]
 
-  alias Web.Dispatcher.HTTP.Pool
+  alias Web.Test.Pools
   alias Web.Test.RequestServer
   alias Web.Test.SpecModel
 
@@ -44,7 +44,7 @@ defmodule Web.TLA.RequestFramingPropertyTest do
       # The pool has no idle time: the probes tell if a request gave its
       # connection back, and a slow run must not see a new connection.
       port = RequestServer.start()
-      {:ok, pool} = Pool.start_link({:http, "127.0.0.1", port}, 1, :infinity)
+      {:ok, pool} = Pools.start_link({:http, "127.0.0.1", port}, 1, :infinity)
       base = "http://127.0.0.1:#{port}"
 
       model = SpecModel.start("RequestFraming", @model)

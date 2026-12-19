@@ -12,9 +12,9 @@ defmodule Web.Security.RequestTest do
 
   alias Web.Dispatcher.HTTP.HPACK
   alias Web.Dispatcher.HTTP.HTTP2.Frame
-  alias Web.Dispatcher.HTTP.Pool
   alias Web.Response
   alias Web.Socket.Proxy
+  alias Web.Test.Pools
   alias Web.TypeError
 
   @moduletag :capture_log
@@ -171,7 +171,7 @@ defmodule Web.Security.RequestTest do
   # The pool is linked to the test, and stops with it. The pool has no idle
   # time: a slow test does not see a new connection.
   defp one_connection(port) do
-    {:ok, _pool} = Pool.start_link({:http, "127.0.0.1", port}, 1, :infinity)
+    {:ok, _pool} = Pools.start_link({:http, "127.0.0.1", port}, 1, :infinity)
     :ok
   end
 

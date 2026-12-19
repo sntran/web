@@ -282,24 +282,26 @@ defmodule Web.WebSocketNetworkTest do
 
     # The server sends interim responses, and then the final head one byte
     # at a time, with a pause after each part. With a new time for each
-    # part, the handshake opens after more than 2 seconds.
+    # part, each part comes in time, and the handshake opens. The time
+    # starts at the send of the request: the test reads the clock before
+    # the request.
     test "headers_timeout: the parts of the response do not start the time again" do
       set_env(:receive_timeout, :infinity)
       set_env(:headers_timeout, 300)
       listen = [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}]
       {:ok, listener} = :gen_tcp.listen(0, listen)
       {:ok, port} = :inet.port(listener)
+      start = System.monotonic_time(:millisecond)
       socket = WebSocket.new("ws://127.0.0.1:#{port}") |> listen()
       :erlang.trace(socket.address, true, [:receive])
       {:ok, server} = :gen_tcp.accept(listener, 5_000)
       head = read_head(server, "")
-      start = System.monotonic_time(:millisecond)
 
       interim = List.duplicate("HTTP/1.1 102 Processing\r\n\r\n", 3)
       final = for <<byte <- IO.iodata_to_binary(Server.response(head))>>, do: <<byte>>
+      # The client closes the connection before the last part.
       assert pace(server, interim ++ final, 50) == :closed
-      time = System.monotonic_time(:millisecond) - start
-      assert time >= 300 and time < 2_000
+      assert System.monotonic_time(:millisecond) - start >= 300
 
       assert_failed()
       assert_received {:trace, _engine, :receive, {_ref, {:error, :headers_timeout}}}

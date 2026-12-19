@@ -1350,6 +1350,56 @@ defmodule Web.TLA.ModelCheckTest do
         "AbortEndsRequest"
       )
     end
+
+    # The idle stop of a connection with no stream. The fault of a version
+    # before: the process and the socket of each origin stayed while the
+    # server kept the connection open.
+    test "a connection that does not stop at its idle time is found" do
+      assert_violates(
+        SpecModel.check("SharedConnection", bug("no_idle_stop")),
+        "IdleConnectionStops"
+      )
+    end
+
+    test "a connection that stops at its idle time with a stream is found" do
+      assert_violates(SpecModel.check("SharedConnection", bug("stop_busy")), "NoStopWithStream")
+    end
+
+    test "a request that fails when its message comes after the idle stop is found" do
+      assert_violates(
+        SpecModel.check("SharedConnection", bug("down_fails")),
+        "ErrorOnlyAfterFailure"
+      )
+    end
+
+    test "a request that counts the idle stop as a refusal is found" do
+      assert_violates(
+        SpecModel.check("SharedConnection", bug("down_counts")),
+        "OnlyServerRefusalsCount"
+      )
+    end
+
+    test "a connection that stops before it leaves the registry is found" do
+      assert_violates(
+        SpecModel.check("SharedConnection", bug("no_unregister")),
+        "NoRequestAfterStop"
+      )
+    end
+
+    # A body from a stream goes again after the idle stop only when the
+    # stream did not start.
+    @stream_body {"StreamBodies = {}", ~s(StreamBodies = {"r2"})}
+
+    test "the design has all its properties with a body from a stream" do
+      assert_holds(SpecModel.check("SharedConnection", @stream_body))
+    end
+
+    test "a body from a stream that starts before the connection takes the request is found" do
+      assert_violates(
+        SpecModel.check("SharedConnection", [@stream_body, bug("early_read")]),
+        "ErrorOnlyAfterFailure"
+      )
+    end
   end
 
   describe "MixedSharing" do
@@ -1390,6 +1440,32 @@ defmodule Web.TLA.ModelCheckTest do
 
     test "a connection that loses the race and stays open is found" do
       assert_violates(SpecModel.check("MixedSharing", bug("open_conn")), "NoOrphan")
+    end
+
+    # The idle stop of the shared connection, with no GOAWAY frame: the
+    # model with both needs more connections, and is large.
+    @idle_stop [{"MaxGoaways = 1", "MaxGoaways = 0"}, {"MaxIdleStops = 0", "MaxIdleStops = 1"}]
+
+    test "the design with an idle stop has all its properties" do
+      assert_holds(SpecModel.check("MixedSharing", @idle_stop))
+    end
+
+    test "the design with an idle stop and one slot in the pool has all its properties" do
+      assert_holds(SpecModel.check("MixedSharing", [{"Size = 2", "Size = 1"} | @idle_stop]))
+    end
+
+    test "a request that does not go again after the idle stop is found" do
+      assert_violates(
+        SpecModel.check("MixedSharing", [bug("down_lost") | @idle_stop]),
+        "EachRequestAnswered"
+      )
+    end
+
+    test "a shared connection that stops before it leaves the registry is found" do
+      assert_violates(
+        SpecModel.check("MixedSharing", [bug("no_unregister") | @idle_stop]),
+        "RegistryLive"
+      )
     end
   end
 

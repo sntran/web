@@ -202,6 +202,30 @@ defmodule Web.Application do
     Application.get_env(:web, :connect_timeout, @default_connect_timeout)
   end
 
+  @default_pool_idle_timeout 4_000
+
+  @doc false
+  # The idle time of the HTTP client in milliseconds, from the setting
+  # `:pool_idle_timeout`: 4000 ms by default, as `keepAliveTimeout` of
+  # undici. After this time, an idle connection of a pool closes, a pool
+  # with no connection in use stops, and a shared HTTP/2 connection with
+  # no stream closes and stops. `:infinity` gives no limit. See
+  # `Web.Dispatcher.HTTP.Pool` and `Web.Dispatcher.HTTP.Multiplex`. Raises
+  # `ArgumentError` for a value that is not a non-negative integer or
+  # `:infinity`.
+  @spec pool_idle_timeout() :: non_neg_integer() | :infinity
+  def pool_idle_timeout do
+    case Application.get_env(:web, :pool_idle_timeout, @default_pool_idle_timeout) do
+      time when (is_integer(time) and time >= 0) or time == :infinity ->
+        time
+
+      time ->
+        raise ArgumentError,
+              "The setting :pool_idle_timeout of :web must be a non-negative integer or " <>
+                ":infinity, got: #{inspect(time)}"
+    end
+  end
+
   @doc false
   # The time limit of the response head of a request, in milliseconds,
   # from the setting `:headers_timeout`: 300000 ms by default, as

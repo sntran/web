@@ -2690,6 +2690,26 @@ All notable changes to this project are documented in this file.
   168 pools and 168 idle connections. When the node had no more file
   descriptors, each socket of the node failed. A request that comes to a
   pool at its stop asks again, and the next pool answers.
+- The shared HTTP/2 connection of an origin closes after the same idle
+  time when it has no stream and no request in its queue: no request, no
+  tunnel of a WebSocket, and no response body that waits for its reader.
+  Its process leaves the registry of the origin first, then it sends
+  GOAWAY with NO_ERROR and the last stream identifier 0, closes the
+  socket, and stops. Before, the process and its socket stayed while the
+  server kept the connection open: 20 fetches from 20 HTTP/2 origins kept
+  20 processes, 20 Registry keys, and 20 sockets with no limit of time.
+  `:infinity` keeps the connection as before. A request that found the
+  connection before its stop and comes to it after the stop goes on a new
+  connection, and this new attempt does not count for the limit of 2 new
+  attempts after a refusal or a GOAWAY frame. A request with a body from a
+  stream also goes again: it starts to read the body only when the process
+  of the connection took the request, which costs one more message for
+  each such request. Before, the body started at once.
+- A value of the setting `pool_idle_timeout` that is not a non-negative
+  integer or `:infinity` rejects `fetch` with a `Web.TypeError` whose
+  `cause` is an `ArgumentError`, and `Web.WebSocket.new/2` and
+  `Web.WebSocketStream.new/2` raise `ArgumentError`. Before, the pool used
+  the value with no check.
 - The pool of an origin does not give an idle connection to a request when
   the server sent bytes on it with no request, or closed it, and the pool
   did not handle the message of the socket yet. The connection closes, and

@@ -34,13 +34,34 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   #     the error is `:refused`. For the two errors, the request goes again
   #     2 times at most: see `Web.Dispatcher.HTTP.HTTP2.unprocessed/1`, and
   #     `tla/SharedConnection.tla`.
+  #   * A connection with no request and no tunnel (no stream, and no
+  #     request in the queue) for the idle time closes: the setting
+  #     `:pool_idle_timeout`, 4000 ms by default, as for a pool (see
+  #     `Web.Application.pool_idle_timeout/0`). The process leaves the
+  #     registry first, thus the next request of the origin starts a new
+  #     connection. Then it sends GOAWAY with NO_ERROR (RFC 9113, section
+  #     6.8), closes the socket, and stops. The last stream identifier of
+  #     the GOAWAY frame is 0: the client permits no push, thus the server
+  #     started no stream. A request that found the process in the registry
+  #     before the stop, and sent its message after the stop, gets the stop
+  #     from its monitor: it goes on a new connection, and the new attempt
+  #     does not count as a refusal. A new request stops the time, and the
+  #     end of the last stream starts it again. See
+  #     `{:timeout, timer, :idle}`, `tla/SharedConnection.tla`, and
+  #     `test/tla/shared_connection_conformance_test.exs`. Thus a program
+  #     that fetches from many HTTP/2 origins does not keep a process and a
+  #     socket for each origin.
   #
   # The messages of a request: `{:request, pid, ref, {method, path,
   # headers, body}}`, then `{:body, ref, chunk}` and `{:body, ref, :eof}`
   # for a body from a stream, `{:credit, ref, bytes}` for the bytes of the
   # response body that a reader took, and `{:cancel, ref}`. The answers:
   # `{ref, :events, events}`, and `{ref, :sent}` when a chunk of the body is
-  # on the network. See `Web.Dispatcher.HTTP.Exchange`.
+  # on the network. For a body from a stream, the process also sends
+  # `{ref, :sent}` when it takes the request: the process of the request
+  # starts to read the stream only then. Thus a request that this process
+  # did not take can go on a new connection with its body. See
+  # `Web.Dispatcher.HTTP.Exchange`.
   #
   # A tunnel of the extended CONNECT (RFC 8441) is a stream of the
   # connection also: it counts for the limit of the streams of the server,
@@ -147,6 +168,11 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
       origin: origin,
       conn: nil,
       failed: nil,
+      # The idle time (the setting `:pool_idle_timeout`), and the timer of
+      # the idle stop while the connection has no request: see
+      # `watch_idle/1`.
+      idle_timeout: Web.Application.pool_idle_timeout(),
+      idle_timer: nil,
       # The settings of the server came: they come in its first frame.
       ready?: false,
       # The process that gives the socket, and its monitor, until this
@@ -177,7 +203,7 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
 
     case Exchange.open_connection(scheme, host, port, options) do
       {:ok, conn} ->
-        {:noreply, %{state | conn: conn}}
+        noreply(%{state | conn: conn})
 
       # Each request in the mailbox gets the error, then the process
       # stops. A new request starts a new process.
@@ -214,6 +240,21 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   def handle_info(_message, %{failed: reason} = state) when reason != nil do
     {:noreply, state, 0}
   end
+
+  # The connection had no request and no tunnel for the idle time. The
+  # process leaves the registry before it stops: a request after this time
+  # starts a new connection. The close sends GOAWAY with NO_ERROR. A
+  # request that sent its message before the stop gets the stop from its
+  # monitor, and goes on a new connection: see
+  # `Web.Dispatcher.HTTP.Exchange`. The message of a timer that ended
+  # before a new request finds a different timer, or no timer.
+  def handle_info({:timeout, timer, :idle}, %{idle_timer: timer} = state) do
+    :ok = Registry.unregister(@registry, key(state.origin))
+    {:ok, conn} = HTTP2.close(state.conn)
+    {:stop, :normal, %{state | conn: conn, idle_timer: nil}}
+  end
+
+  def handle_info({:timeout, _timer, :idle}, state), do: {:noreply, state}
 
   # The process that gives the socket sends its request after the socket:
   # this process takes the socket first.
@@ -254,6 +295,10 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
         monitors: Map.put(state.monitors, monitor, ref),
         queue: :queue.in(ref, state.queue)
     }
+
+    # The process of the request starts to read a body from a stream only
+    # now: see the messages above.
+    if body == :stream, do: send(pid, {ref, :sent})
 
     state |> check() |> noreply()
   end
@@ -388,7 +433,30 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   end
 
   defp noreply({:stop, _reason, _state} = stop), do: stop
-  defp noreply(state), do: {:noreply, state}
+  defp noreply(state), do: {:noreply, watch_idle(state)}
+
+  # The timer of the idle stop runs while the connection has no request
+  # and no tunnel: no stream, and no request in the queue. A request has
+  # its entry until its stream ends, also while the stream waits for a
+  # reader or for a window. Before this process has the socket, the timer
+  # does not run: the request of the process that gives the socket comes.
+  # The value `:infinity` gives no timer.
+  defp watch_idle(state) do
+    case {state.idle_timer, state.opener == nil and state.entries == %{}} do
+      {nil, true} ->
+        %{state | idle_timer: start_timer(state.idle_timeout)}
+
+      {timer, false} when timer != nil ->
+        :erlang.cancel_timer(timer, async: true, info: false)
+        %{state | idle_timer: nil}
+
+      _same ->
+        state
+    end
+  end
+
+  defp start_timer(:infinity), do: nil
+  defp start_timer(time), do: :erlang.start_timer(time, self(), :idle)
 
   # The socket came in the passive mode: the process asks for its first
   # message. A socket that closed closes the connection, and `check/1`

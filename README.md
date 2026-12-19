@@ -1650,7 +1650,10 @@ The Web Locks API coordinates the processes of the node: all of them share
 one lock manager. The callback runs in a new process, and the lock is held
 until the result of the callback settles. The lock of a process that stops
 is released. An add of a request to the queue of a name costs constant
-time, also for a long queue.
+time, also for a long queue. A grant, a release, an abort by a signal, and
+the stop of a client cost constant time for each request that they change,
+also with many shared locks or many other requests: they do not read the
+other locks.
 
 ```elixir
 use Web
@@ -2027,7 +2030,7 @@ easy to make and hard to find with an example test:
 | `EventLoop.tla`      | The events of a `WebSocket` and an `EventSource` as tasks of the event loop of a host: one task at a time, in their sequence, each listener gets each event, and no event after the stop of the holder or of the event loop. |
 | `Timers.tla`         | The timers of `set_timeout/3` and `set_interval/3`: no callback after a clear or after the stop of the caller, one callback of an interval at a time, and the repeats of an interval. |
 | `StreamTransfer.tla` | The transfer of a stream: the chunks in their sequence, the close, the cancel, the abort, and the error on the two sides, a chunk that cannot be cloned, and the stop of each process. |
-| `WebLocks.tla`       | The lock manager of the Web Locks API: one holder of an exclusive lock, no shared holder with an exclusive holder, the grant order, `steal`, `if_available`, the abort by a signal, the stops of a client and of a callback, and an add to the queue in constant time. |
+| `WebLocks.tla`       | The lock manager of the Web Locks API: one holder of an exclusive lock, no shared holder with an exclusive holder, the grant order, `steal`, `if_available`, the abort by a signal, the stops of a client and of a callback, an add to the queue in constant time, the count of the shared locks, and the requests of each client. |
 | `BroadcastChannel.tla` | The channels of one name, with a channel that is slow.   |
 | `EventSource.tla`    | The processing model of an event source: one fetch at a time, the ready state, the last event ID in each request, no event or fetch after the close, no new connection after a failure, the backoff of the wait after failed attempts, the fail for an event that is too large, and the stop. |
 | `WebSocket.tla`      | The life of a `WebSocket` and of a `WebSocketStream`: the ready state, one close frame from each side, no frame after the close frame, the closing timers, `bufferedAmount`, the events, the backpressure of the readable side, one pong in the writer with a pong for the last ping, and the stop of the holder. |

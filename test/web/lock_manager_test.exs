@@ -10,8 +10,10 @@ defmodule Web.LockManagerTest do
   alias Web.AsyncContext.Variable
   alias Web.DOMException
   alias Web.Internal.EventLoop
+  alias Web.Internal.LockManager, as: Manager
   alias Web.Lock
   alias Web.LockManager
+  alias Web.Test.LockRequest
   alias Web.Test.Signals
 
   doctest Web.LockManager
@@ -327,6 +329,24 @@ defmodule Web.LockManagerTest do
       assert await_state(name, free()) == free()
     end
 
+    # The lock manager keeps the count of the shared locks of a name: the
+    # release of one shared lock leaves a shared lock that a new shared
+    # request can join.
+    test "a shared request joins a shared lock after the release of an other shared lock" do
+      name = unique()
+      first = LockManager.request(name, [mode: "shared"], holding(:first))
+      _second = LockManager.request(name, [mode: "shared"], holding(:second))
+      {first_pid, _lock} = started(:first)
+      {second_pid, _lock} = started(:second)
+      release(first_pid, :first)
+      assert Web.await(first) == :done
+
+      promise = LockManager.request(name, [mode: "shared", if_available: true], & &1)
+      assert Web.await(promise) == %Lock{name: name, mode: "shared"}
+      assert Web.await(LockManager.request(name, [if_available: true], & &1)) == nil
+      release(second_pid, :second)
+    end
+
     test "the names are independent" do
       first = unique()
       second = unique()
@@ -341,7 +361,56 @@ defmodule Web.LockManagerTest do
   # query
   # ---------------------------------------------------------------------------
 
+  # The steps of the lock manager in a new process, with requests of
+  # `Web.Test.LockRequest`: the callbacks of the locks stop with that
+  # process.
+  defp in_manager(fun) do
+    task =
+      Task.async(fn ->
+        {:ok, state} = Manager.init(nil)
+        fun.(state, self())
+      end)
+
+    Task.await(task)
+  end
+
+  # 40 shared locks of 40 clients, in the sequence of the clients: more
+  # than 32 keys, thus a map of Erlang does not keep them in a sorted
+  # sequence. The clients stop with the process `owner`.
+  defp grant_many(state, owner, reject) do
+    clients = for _index <- 1..40, do: spawn(fn -> await_down(owner) end)
+
+    state =
+      clients
+      |> Enum.with_index(1)
+      |> Enum.reduce(state, fn {client, index}, state ->
+        options = [mode: "shared", client: client, reject: &reject.(index, &1)]
+        LockRequest.handle(state, {:request, LockRequest.new("many", owner, options)})
+      end)
+
+    {state, clients}
+  end
+
+  defp await_down(pid) do
+    monitor = Process.monitor(pid)
+
+    receive do
+      {:DOWN, ^monitor, :process, _pid, _reason} -> :ok
+    end
+  end
+
   describe "query" do
+    test "gives many held locks in the sequence of their grants" do
+      {held, clients} =
+        in_manager(fn state, owner ->
+          {state, clients} = grant_many(state, owner, fn _index, _reason -> :ok end)
+          {:reply, %{held: held}, _state} = Manager.handle_call(:query, {self(), nil}, state)
+          {held, clients}
+        end)
+
+      assert Enum.map(held, & &1.client_id) == Enum.map(clients, &client_id/1)
+    end
+
     test "gives the held locks and the requests that wait, with the client id" do
       [a, b] = Enum.sort([unique(), unique()])
       _held = LockManager.request(b, holding(:b))
@@ -462,6 +531,21 @@ defmodule Web.LockManagerTest do
       assert Web.await(stealer) == :stole
       assert Web.await(waiting) == :waited
     end
+
+    test "a steal rejects many held locks in the sequence of their grants" do
+      test = self()
+
+      in_manager(fn state, owner ->
+        reject = fn index, reason -> send(test, {:rejected, index, reason}) end
+        {state, _clients} = grant_many(state, owner, reject)
+        stealer = LockRequest.new("many", owner, steal: true)
+        state = LockRequest.handle(state, {:request, stealer})
+        assert Map.keys(state.held["many"].locks) == [stealer.ref]
+      end)
+
+      rejected = for _index <- 1..40, do: receive(do: ({:rejected, index, _reason} -> index))
+      assert rejected == Enum.to_list(1..40)
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -521,6 +605,30 @@ defmodule Web.LockManagerTest do
       release(pid, :held)
     end
 
+    # Two requests wait with one signal. The abort of the first request
+    # makes the second request grantable: it gets its lock, and its abort
+    # then has no effect, as an abort after the grant.
+    test "an abort of two requests with one signal, where the first abort grants the second" do
+      name = unique()
+      _held = LockManager.request(name, [mode: "shared"], holding(:held))
+      {held_pid, _lock} = started(:held)
+      controller = AbortController.new()
+      manager_monitor = Process.monitor(Process.whereis(Web.Internal.LockManager))
+      first = LockManager.request(name, [signal: controller.signal], fn -> :never end)
+      options = [mode: "shared", signal: controller.signal]
+      second = LockManager.request(name, options, holding(:second))
+      assert state(name) == %{held: ["shared"], pending: ["exclusive", "shared"]}
+
+      AbortController.abort(controller, :stop)
+      assert Web.Promise.wait(first) == {:rejected, :stop}
+      {second_pid, _lock} = started(:second)
+      release(second_pid, :second, :kept)
+      assert Web.await(second) == :kept
+      refute_received {:DOWN, ^manager_monitor, :process, _pid, _reason}
+      release(held_pid, :held)
+      assert await_state(name, free()) == free()
+    end
+
     test "an abort after the grant has no effect" do
       name = unique()
       controller = AbortController.new()
@@ -570,6 +678,63 @@ defmodule Web.LockManagerTest do
       Process.exit(client, :kill)
       assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
       release(held_pid, :held)
+    end
+
+    # The client has two requests that wait. The removal of the first one
+    # makes the next request (of a different client) grantable, and the
+    # grant of that request makes the second request of the client
+    # grantable. The lock manager removes all the requests of the client
+    # first: the second request does not get the lock.
+    test "the stop of a client removes all its requests before the next grant" do
+      name = unique()
+      _held = LockManager.request(name, [mode: "shared"], holding(:held))
+      {held_pid, _lock} = started(:held)
+      client = spawn_client()
+      manager = Process.whereis(Web.Internal.LockManager)
+      manager_monitor = Process.monitor(manager)
+
+      Web.Promise.with_owner(client, fn -> LockManager.request(name, holding(:first)) end)
+      other = LockManager.request(name, [mode: "shared"], holding(:other))
+
+      Web.Promise.with_owner(client, fn ->
+        LockManager.request(name, [mode: "shared"], holding(:second))
+      end)
+
+      assert state(name) == %{held: ["shared"], pending: ["exclusive", "shared", "shared"]}
+      Process.exit(client, :kill)
+      {other_pid, _lock} = started(:other)
+
+      assert await_state(name, %{held: ["shared", "shared"], pending: []}) == %{
+               held: ["shared", "shared"],
+               pending: []
+             }
+
+      refute_received {:started, :second, _pid, _lock}
+      refute_received {:DOWN, ^manager_monitor, :process, _pid, _reason}
+      release(other_pid, :other, :other)
+      assert Web.await(other) == :other
+      release(held_pid, :held)
+    end
+
+    test "the stop of a client grants no lock to the requests of that client" do
+      in_manager(fn state, owner ->
+        client = spawn(fn -> await_down(owner) end)
+        other = spawn(fn -> await_down(owner) end)
+        held = LockRequest.new("stop", owner, mode: "shared", client: other)
+        first = LockRequest.new("stop", owner, client: client)
+
+        later =
+          for _index <- 1..10, do: LockRequest.new("stop", owner, mode: "shared", client: client)
+
+        state = Enum.reduce([held, first | later], state, &LockRequest.handle(&2, {:request, &1}))
+        {monitor, _refs} = state.clients[client]
+
+        state = LockRequest.handle(state, {:DOWN, monitor, :process, client, :killed})
+        assert Map.keys(state.held["stop"].locks) == [held.ref]
+        refute is_map_key(state.queues, "stop")
+        refute is_map_key(state.clients, client)
+        refute Enum.any?([first | later], &is_map_key(state.index, &1.ref))
+      end)
     end
 
     test "the stop of the callback process releases its lock, and rejects its promise" do

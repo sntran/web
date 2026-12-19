@@ -7,11 +7,12 @@ defmodule Web.TLA.WebLocksConformanceTest do
   # It does each command on the real lock manager and on the specification.
   # After each command it lets the specification do its steps with no
   # command, and waits until the real lock manager has the same held locks
-  # and the same queue. Then it compares the callbacks that run, the
+  # and the same queue, the same count of the shared locks, and the same
+  # requests for each client. Then it compares the callbacks that run, the
   # callback processes that stopped, and the outcomes of the promises. Thus
   # the real system keeps the invariants of the specification: one holder
-  # of an exclusive lock, no shared lock with an exclusive lock, and the
-  # grant order.
+  # of an exclusive lock, no shared lock with an exclusive lock, the grant
+  # order, the count of the shared locks, and the requests of each client.
   #
   # Each run uses a new name, thus other tests that request locks do not
   # change the result.
@@ -35,7 +36,20 @@ defmodule Web.TLA.WebLocksConformanceTest do
   @plain %{
     replace: nil,
     requests: ["r1", "r2", "r3"],
+    clients: %{"r1" => "c1", "r2" => "c1", "r3" => "c2"},
     options: %{"r1" => [], "r2" => [mode: "shared"], "r3" => []}
+  }
+
+  # Two shared requests of two clients: the count of the shared locks goes
+  # up to 2, and the stop of "c2" ends two requests.
+  @two_shared %{
+    replace: [
+      {~s(Shared = {"r2"}), ~s(Shared = {"r1", "r2"})},
+      {~s(SecondClient = {"r3"}), ~s(SecondClient = {"r2", "r3"})}
+    ],
+    requests: ["r1", "r2", "r3"],
+    clients: %{"r1" => "c1", "r2" => "c2", "r3" => "c2"},
+    options: %{"r1" => [mode: "shared"], "r2" => [mode: "shared"], "r3" => []}
   }
 
   @steal %{
@@ -44,6 +58,7 @@ defmodule Web.TLA.WebLocksConformanceTest do
       {"Steal = {}", ~s(Steal = {"r3"})}
     ],
     requests: ["r1", "r3"],
+    clients: %{"r1" => "c1", "r3" => "c2"},
     options: %{"r1" => [], "r3" => [steal: true]}
   }
 
@@ -53,6 +68,7 @@ defmodule Web.TLA.WebLocksConformanceTest do
       {"IfAvailable = {}", ~s(IfAvailable = {"r2"})}
     ],
     requests: ["r2", "r3"],
+    clients: %{"r2" => "c1", "r3" => "c2"},
     options: %{"r2" => [mode: "shared", if_available: true], "r3" => []}
   }
 
@@ -68,6 +84,10 @@ defmodule Web.TLA.WebLocksConformanceTest do
 
   property "the lock manager does each step as the specification permits" do
     check_config(@plain)
+  end
+
+  property "two shared locks and a stop of a client with two requests do each step as permitted" do
+    check_config(@two_shared)
   end
 
   property "a steal does each step as the specification permits" do
@@ -109,7 +129,8 @@ defmodule Web.TLA.WebLocksConformanceTest do
     # client tell it.
     ids =
       Map.new(config.requests, fn r ->
-        {{client_id(clients[client(r)]), Keyword.get(config.options[r], :mode, "exclusive")}, r}
+        mode = Keyword.get(config.options[r], :mode, "exclusive")
+        {{client_id(clients[config.clients[r]]), mode}, r}
       end)
 
     %{
@@ -139,15 +160,14 @@ defmodule Web.TLA.WebLocksConformanceTest do
     clean =
       not Enum.any?(clients, &is_map_key(state.clients, &1)) and
         not Enum.any?(state.index, fn
-          {_ref, {:unavailable, request}} -> request.name == name
-          {_ref, {_place, lock_name}} -> lock_name == name
+          {_ref, {:held, lock_name}} -> lock_name == name
+          {_ref, place} -> elem(place, 1).name == name
         end)
 
     if clean or tries == 0, do: clean, else: await_clean(name, clients, tries - 1)
   end
 
-  defp client("r3"), do: "c2"
-  defp client(_r), do: "c1"
+  defp client(system, r), do: system.config.clients[r]
 
   defp client_id(pid), do: pid |> :erlang.pid_to_list() |> List.to_string()
 
@@ -173,7 +193,7 @@ defmodule Web.TLA.WebLocksConformanceTest do
       # The request of a client: the test sends it, thus the request comes
       # to the lock manager before the next call of the test.
       promise =
-        Web.Promise.with_owner(system.clients[client(r)], fn ->
+        Web.Promise.with_owner(system.clients[client(system, r)], fn ->
           Web.LockManager.request(system.name, options, callback)
         end)
 
@@ -235,9 +255,13 @@ defmodule Web.TLA.WebLocksConformanceTest do
       0 -> :ok
     end
 
+    known = SpecModel.get(model, "known")
+
     expected = %{
       held: model |> SpecModel.get("held") |> MapSet.new(),
-      pending: SpecModel.get(model, "queue")
+      pending: SpecModel.get(model, "queue"),
+      shared: SpecModel.get(model, "shared"),
+      known: Map.new(["c1", "c2"], &{&1, MapSet.new(known[&1])})
     }
 
     assert await_state(expected, system, 100_000) == expected
@@ -245,7 +269,10 @@ defmodule Web.TLA.WebLocksConformanceTest do
     alive = SpecModel.get(model, "alive")
     outcome = SpecModel.get(model, "outcome")
 
-    for r <- system.config.requests, alive[client(r)], do: assert_outcome(system, r, outcome[r])
+    for r <- system.config.requests,
+        alive[client(system, r)],
+        do: assert_outcome(system, r, outcome[r])
+
     Enum.reduce(system.config.requests, system, &assert_stopped(&2, &1, phase[&1]))
   end
 
@@ -287,10 +314,11 @@ defmodule Web.TLA.WebLocksConformanceTest do
   defp kind({:rejected, _reason}), do: "rejected"
 
   # The held locks and the queue of the name, as the specification names
-  # them. The lock manager takes the messages of each process in their
-  # sequence, thus a query comes after the commands of the test. The stop
-  # of a process comes from that process: the query asks again until the
-  # lock manager has it.
+  # them, the count of the shared locks of the name, and the requests that
+  # the lock manager keeps for each client. The lock manager takes the
+  # messages of each process in their sequence, thus a query comes after the
+  # commands of the test. The stop of a process comes from that process: the
+  # query asks again until the lock manager has it.
   defp await_state(expected, system, tries) do
     state = lock_state(system)
     if state == expected or tries == 0, do: state, else: await_state(expected, system, tries - 1)
@@ -299,10 +327,31 @@ defmodule Web.TLA.WebLocksConformanceTest do
   defp lock_state(system) do
     %{held: held, pending: pending} = Web.await(Web.LockManager.query())
     id = &Map.fetch!(system.ids, {&1.client_id, &1.mode})
+    state = :sys.get_state(Web.Internal.LockManager)
 
     %{
       held: held |> Enum.filter(&(&1.name == system.name)) |> MapSet.new(id),
-      pending: pending |> Enum.filter(&(&1.name == system.name)) |> Enum.map(id)
+      pending: pending |> Enum.filter(&(&1.name == system.name)) |> Enum.map(id),
+      shared: state.held |> Map.get(system.name, %{shared: 0}) |> Map.fetch!(:shared),
+      known: Map.new(system.clients, fn {c, pid} -> {c, known(state, pid, system.ids)} end)
     }
   end
+
+  # The requests that the lock manager keeps for the client `pid`, as the
+  # specification names them.
+  defp known(state, pid, ids) do
+    case Map.fetch(state.clients, pid) do
+      {:ok, {_monitor, refs}} ->
+        MapSet.new(refs, fn ref ->
+          request = request(state, Map.fetch!(state.index, ref), ref)
+          Map.fetch!(ids, {client_id(request.client), request.mode})
+        end)
+
+      :error ->
+        MapSet.new()
+    end
+  end
+
+  defp request(state, {:held, name}, ref), do: state.held[name].locks[ref]
+  defp request(_state, place, _ref), do: elem(place, 1)
 end

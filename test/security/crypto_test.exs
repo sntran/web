@@ -20,6 +20,7 @@ defmodule Web.Security.CryptoTest do
   alias Web.Internal.Crypto.DER
   alias Web.Internal.LockManager, as: Manager
   alias Web.SubtleCrypto
+  alias Web.Test.LockRequest
   alias Web.TestSupport.CrashReport
 
   # The result of a promise: `{:ok, value}`, or `{:rejected, reason}`.
@@ -336,6 +337,155 @@ defmodule Web.Security.CryptoTest do
 
     assert large_cost < 2.5 * small_cost,
            "10,000 requests cost #{small_cost} reductions, 20,000 cost #{large_cost}"
+  end
+
+  # The reductions of the steps `measure` of the lock manager, after the
+  # steps `prepare`, in a new process with a large heap. The callback
+  # processes of the locks stop with that process.
+  defp manager_cost(prepare, measure) do
+    parent = self()
+    tag = make_ref()
+
+    {pid, monitor} =
+      :erlang.spawn_opt(
+        fn ->
+          {:ok, state} = Manager.init(nil)
+          {state, data} = prepare.(state, self())
+          {:reductions, before} = Process.info(self(), :reductions)
+          _state = measure.(state, data)
+          {:reductions, later} = Process.info(self(), :reductions)
+          send(parent, {tag, later - before})
+        end,
+        [:monitor, min_heap_size: 1_000_000]
+      )
+
+    receive do
+      {^tag, count} ->
+        assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}
+        count
+
+      {:DOWN, ^monitor, :process, ^pid, reason} ->
+        exit(reason)
+    end
+  end
+
+  # `count` shared locks of one name, which the lock manager grants at once.
+  defp grant_shared(state, owner, count) do
+    requests = for _index <- 1..count, do: LockRequest.new("shared", owner, mode: "shared")
+
+    {Enum.reduce(requests, state, &LockRequest.handle(&2, {:request, &1})),
+     Enum.map(requests, & &1.ref)}
+  end
+
+  # BR-8: a grant of a shared lock read all the held locks of its name, for
+  # an exclusive lock, and a release found its lock in that list. Thus `k`
+  # grants and `k` releases cost time that grows as the square of `k`:
+  # 2,000 releases cost 4 times the work of 1,000.
+  test "BR-8: the grants and the releases of many shared locks cost linear time" do
+    grants = fn count ->
+      manager_cost(fn state, owner -> {state, owner} end, &grant_shared(&1, &2, count))
+    end
+
+    releases = fn count ->
+      manager_cost(&grant_shared(&1, &2, count), fn state, refs ->
+        Enum.reduce(refs, state, &LockRequest.handle(&2, {:release, &1, {:fulfilled, :ok}}))
+      end)
+    end
+
+    for {name, cost} <- [grants: grants, releases: releases] do
+      small_cost = cost.(1_000)
+      large_cost = cost.(2_000)
+
+      assert large_cost < 2.5 * small_cost,
+             "the #{name} of 1,000 shared locks cost #{small_cost} reductions, " <>
+               "of 2,000 #{large_cost}"
+    end
+  end
+
+  # The locks of other clients: `count` shared locks of the name "busy",
+  # and `count` exclusive requests that wait for them. Then `own` requests
+  # of the client `client` that wait for a held lock of the name "mine",
+  # each with its own signal.
+  defp crowd(state, owner, count, client, own) do
+    state =
+      Enum.reduce(1..count, state, fn _index, state ->
+        request = LockRequest.new("busy", owner, client: spawn_client(), mode: "shared")
+        LockRequest.handle(state, {:request, request})
+      end)
+
+    state =
+      Enum.reduce(1..count, state, fn _index, state ->
+        LockRequest.handle(
+          state,
+          {:request, LockRequest.new("busy", owner, client: spawn_client())}
+        )
+      end)
+
+    state = LockRequest.handle(state, {:request, LockRequest.new("mine", owner, [])})
+    signals = for _index <- 1..own, do: Web.AbortController.new().signal
+
+    state =
+      Enum.reduce(signals, state, fn signal, state ->
+        LockRequest.handle(
+          state,
+          {:request, LockRequest.new("mine", owner, client: client, signal: signal)}
+        )
+      end)
+
+    assert map_size(state.signals) == own
+    {state, signals}
+  end
+
+  # A client process that waits until its owner stops.
+  defp spawn_client do
+    owner = self()
+
+    spawn(fn ->
+      monitor = Process.monitor(owner)
+
+      receive do
+        {:DOWN, ^monitor, :process, _pid, _reason} -> :ok
+      end
+    end)
+  end
+
+  # BR-8: an abort read all the queues of the node, and the stop of a client
+  # read all the queues and all the held locks. Thus their cost grew with
+  # the locks of the other clients: 100 aborts cost 1.9 times the work with
+  # 2,000 other locks than with 1,000.
+  test "BR-8: an abort and the stop of a client cost the same with many other locks" do
+    aborts = fn count ->
+      manager_cost(&crowd(&1, &2, count, &2, 100), fn state, signals ->
+        state = Enum.reduce(signals, state, &LockRequest.handle(&2, {:abort, &1.ref, :stop}))
+        assert Map.keys(state.queues) == ["busy"]
+        state
+      end)
+    end
+
+    stop = fn count ->
+      manager_cost(
+        fn state, owner ->
+          client = spawn_client()
+          {state, _signals} = crowd(state, owner, count, client, 10)
+          {state, client}
+        end,
+        fn state, client ->
+          {monitor, _requests} = Map.fetch!(state.clients, client)
+          state = LockRequest.handle(state, {:DOWN, monitor, :process, client, :killed})
+          assert Map.keys(state.queues) == ["busy"]
+          state
+        end
+      )
+    end
+
+    for {name, cost} <- [aborts: aborts, stop: stop] do
+      small_cost = cost.(1_000)
+      large_cost = cost.(2_000)
+
+      assert large_cost < 1.5 * small_cost,
+             "the #{name} with 1,000 other locks cost #{small_cost} reductions, " <>
+               "with 2,000 #{large_cost}"
+    end
   end
 
   # ---------------------------------------------------------------------------

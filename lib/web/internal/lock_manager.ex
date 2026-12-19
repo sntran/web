@@ -96,11 +96,29 @@ defmodule Web.Internal.LockManager do
   # ## The cost
   #
   # The lock manager is one process for the node: each lock operation of
-  # the node waits for its work. Thus it adds a request to the end of a
-  # queue in constant time: the queue of each name is a `:queue`, and a
-  # grant puts the request at the start of the list of the held locks of
-  # its name. With a list and `++`, each add copied the queue, and many
-  # requests of one name cost time that grows as the square of their count.
+  # the node waits for its work. Thus each step costs constant time for
+  # each request that it changes, with no read of the other requests:
+  #
+  #   * The queue of a name is a list with links: the place of each request
+  #     that waits (`index`) has the references of the request before it
+  #     and after it, and `queues` has the first and the last reference of
+  #     each queue. An add at the end or at the start, and a remove from
+  #     any place (an abort, a stop of a client), change two links. With a
+  #     list and `++`, each add copied the queue.
+  #   * The held locks of a name are a map from the reference of each lock
+  #     to its request, with the count of the shared locks. A lock request
+  #     is grantable when the name has no held lock, or, for a shared
+  #     request, when the count of the shared locks is the count of all the
+  #     held locks. Thus a grant and a release do not read the other held
+  #     locks. With a list, each release of one of `k` shared locks read the
+  #     list, and `k` releases cost time that grows as the square of `k`.
+  #   * `signals` has the requests that wait for the abort of each signal,
+  #     and `clients` has the requests and the held locks of each client.
+  #     Thus an abort and the stop of a client read only their own
+  #     requests, not all the queues.
+  #
+  # Only `query/0` and a steal read all the locks that they give: a steal
+  # puts the stolen locks in the sequence of their grants.
 
   use GenServer
 
@@ -197,14 +215,26 @@ defmodule Web.Internal.LockManager do
 
   @impl true
   def init(nil) do
-    # `queues` maps each name to a `:queue`, the first request first, and
-    # `held` maps each name to a list, the last grant first. `index` maps
-    # the reference of each known request to its place (or, for a request
-    # with `if_available` that got `nil`, to the request).
-    # `watch` maps each monitor of a callback process or of a signal to its
-    # request, and `clients` maps each client to its monitor and its number
-    # of known requests.
-    {:ok, %{queues: %{}, held: %{}, index: %{}, watch: %{}, clients: %{}, seq: 0}}
+    # `queues` maps each name with a request that waits to the first and
+    # the last reference of its queue. `held` maps each name with a held
+    # lock to its locks (a map from the reference of each lock to its
+    # request) and the count of its shared locks. `index` maps the
+    # reference of each known request to its place:
+    #
+    #   * `{:queued, request, previous, next}`: the request waits in the
+    #     queue of its name, after the reference `previous` and before the
+    #     reference `next` (`nil` at the start and at the end);
+    #   * `{:held, name}`: the request holds its lock;
+    #   * `{:unavailable, request}`: a request with `if_available` that got
+    #     `nil`, while its callback process runs.
+    #
+    # `watch` maps each monitor of a callback process, of a signal, or of a
+    # client to its request or its client. `signals` maps the reference of
+    # each signal to the requests that wait for its abort, with their
+    # sequence numbers. `clients` maps each client to its monitor and the
+    # references of its known requests. `seq` gives the sequence number of
+    # each request when it comes, and again at its grant.
+    {:ok, %{queues: %{}, held: %{}, index: %{}, watch: %{}, signals: %{}, clients: %{}, seq: 0}}
   end
 
   @impl true
@@ -212,29 +242,31 @@ defmodule Web.Internal.LockManager do
     held =
       state.held
       |> Map.values()
-      |> List.flatten()
+      |> Enum.flat_map(&Map.values(&1.locks))
       |> Enum.sort_by(& &1.seq)
       |> Enum.map(&info/1)
 
     pending =
       state.queues
       |> Enum.sort_by(&elem(&1, 0))
-      |> Enum.flat_map(fn {_name, queue} -> :queue.to_list(queue) end)
+      |> Enum.flat_map(fn {_name, {first, _last}} -> queued(state.index, first, []) end)
+      |> Enum.map(&info/1)
 
-    {:reply, %{held: held, pending: Enum.map(pending, &info/1)}, state}
+    {:reply, %{held: held, pending: pending}, state}
   end
 
   @impl true
   def handle_info({:request, request}, state) do
     case subscribe(request) do
       {:ok, request} ->
-        state = watch_client(state, request.client)
+        request = %{request | seq: state.seq}
+        state = watch_client(%{state | seq: state.seq + 1}, request)
 
         state =
           cond do
             request.steal -> steal(state, request)
             request.if_available -> request_if_available(state, request)
-            true -> state |> enqueue(request) |> process(request.name)
+            true -> state |> enqueue(request, :back) |> process(request.name)
           end
 
         {:noreply, state}
@@ -251,7 +283,7 @@ defmodule Web.Internal.LockManager do
   def handle_info({:release, ref, outcome}, state) do
     case Map.fetch(state.index, ref) do
       {:ok, {:held, name}} ->
-        {request, state} = take(state, :held, name, ref)
+        {request, state} = take_held(state, name, ref)
         Process.demonitor(request.monitor, [:flush])
         state = state |> forget(request, request.monitor) |> process(name)
         if outcome, do: settle(request, outcome)
@@ -263,29 +295,37 @@ defmodule Web.Internal.LockManager do
   end
 
   # The signal of requests that wait aborted: the steps "abort the
-  # request". A request that got its lock does not wait for its signal.
+  # request" for each of them, in the sequence of the requests. The abort
+  # of one request can grant a lock to a later request of the same signal:
+  # that request does not wait any more, and its abort has no effect, as an
+  # abort after the grant.
   def handle_info({:abort, signal_ref, reason}, state) do
     aborted =
-      for {_name, queue} <- state.queues,
-          request <- :queue.to_list(queue),
-          signal_ref(request.subscription) == signal_ref,
-          do: request.ref
+      state.signals
+      |> Map.get(signal_ref, %{})
+      |> Enum.sort_by(&elem(&1, 1))
+      |> Enum.map(&elem(&1, 0))
 
-    {:noreply, Enum.reduce(aborted, state, &abort(&2, &1, fn _request -> reason end))}
+    {:noreply,
+     Enum.reduce(aborted, state, fn ref, state ->
+       if queued?(state, ref), do: abort(state, ref, fn _request -> reason end), else: state
+     end)}
   end
 
+  # A monitor message that the lock manager does not know stops the lock
+  # manager: it removes each monitor that it stops, with its message.
   def handle_info({:DOWN, monitor, :process, _pid, reason}, state) do
-    case Map.fetch(state.watch, monitor) do
-      {:ok, {:holder, ref}} ->
+    case Map.fetch!(state.watch, monitor) do
+      {:holder, ref} ->
         {:noreply, holder_down(state, Map.fetch!(state.index, ref), ref, reason)}
 
       # The process of the signal stopped with no message: the signal
       # aborted, or no abort can come. Its reason tells which.
-      {:ok, {:signal, ref}} ->
+      {:signal, ref} ->
         {:noreply, abort(state, ref, &Web.AbortSignal.reason(&1.signal))}
 
-      :error ->
-        {:noreply, client_down(state, monitor)}
+      {:client, client} ->
+        {:noreply, client_down(state, client, monitor)}
     end
   end
 
@@ -301,12 +341,13 @@ defmodule Web.Internal.LockManager do
   end
 
   defp abort(state, ref, reason) do
-    {:queued, name} = Map.fetch!(state.index, ref)
-    {request, state} = take(state, :queued, name, ref)
-    state = state |> unsubscribe(request) |> forget(request, nil) |> process(name)
+    {request, state} = unlink(state, ref)
+    state = state |> unsubscribe(request) |> forget(request, nil) |> process(request.name)
     request.reject.(reason.(request))
     state
   end
+
+  defp queued?(state, ref), do: match?({:ok, {:queued, _, _, _}}, Map.fetch(state.index, ref))
 
   # The callback process stopped before its release: its lock is released.
   defp holder_down(state, {:unavailable, request}, ref, reason) do
@@ -316,7 +357,7 @@ defmodule Web.Internal.LockManager do
   end
 
   defp holder_down(state, {:held, name}, ref, reason) do
-    {request, state} = take(state, :held, name, ref)
+    {request, state} = take_held(state, name, ref)
     state = state |> forget(request, request.monitor) |> process(name)
     if reason != :normal, do: request.reject.(reason)
     state
@@ -326,53 +367,52 @@ defmodule Web.Internal.LockManager do
   # of the Standard. The requests that wait go away. Each callback process of
   # the client stops, and the lock manager releases its lock when its
   # monitor tells that it stopped. A callback that got `nil` stops too: the
-  # tasks of a client that stopped do not run.
-  defp client_down(state, monitor) do
-    {client, _entry} = Enum.find(state.clients, fn {_client, {ref, _count}} -> ref == monitor end)
-    state = %{state | clients: Map.delete(state.clients, client)}
+  # tasks of a client that stopped do not run. All the requests of the
+  # client go away before the lock manager processes their queues: else a
+  # grant could give the lock to a later request of the same client.
+  defp client_down(state, client, monitor) do
+    {{^monitor, refs}, clients} = Map.pop!(state.clients, client)
+    state = %{state | clients: clients, watch: Map.delete(state.watch, monitor)}
 
-    for {_name, locks} <- state.held, request <- locks, request.client == client do
-      Process.exit(request.pid, :kill)
-    end
+    {state, names} =
+      Enum.reduce(refs, {state, %{}}, fn ref, {state, names} ->
+        case Map.fetch!(state.index, ref) do
+          {:queued, _request, _previous, _next} ->
+            {request, state} = unlink(state, ref)
+            {unsubscribe(state, request), Map.put(names, request.name, true)}
 
-    for {_ref, {:unavailable, request}} <- state.index, request.client == client do
-      Process.exit(request.pid, :kill)
-    end
+          {:held, name} ->
+            Process.exit(
+              state.held |> Map.fetch!(name) |> held_lock(ref) |> Map.fetch!(:pid),
+              :kill
+            )
 
-    waiting =
-      for {_name, queue} <- state.queues,
-          request <- :queue.to_list(queue),
-          request.client == client,
-          do: request
+            {state, names}
 
-    Enum.reduce(waiting, state, fn request, state ->
-      {request, state} = take(state, :queued, request.name, request.ref)
-      state |> unsubscribe(request) |> process(request.name)
-    end)
+          {:unavailable, request} ->
+            Process.exit(request.pid, :kill)
+            {state, names}
+        end
+      end)
+
+    names |> Map.keys() |> Enum.reduce(state, &process(&2, &1))
   end
 
   # The steps of `steal`: the held locks of the name go away, and their
   # promises reject, in the sequence of their grants. The request goes to
   # the start of the queue.
   defp steal(state, request) do
-    stolen = state.held |> Map.get(request.name, []) |> Enum.reverse()
-    state = %{state | held: Map.delete(state.held, request.name)}
+    {group, held} = Map.pop(state.held, request.name, %{locks: %{}})
+    stolen = group.locks |> Map.values() |> Enum.sort_by(& &1.seq)
 
     state =
-      Enum.reduce(stolen, state, fn lock, state ->
+      Enum.reduce(stolen, %{state | held: held}, fn lock, state ->
         Process.demonitor(lock.monitor, [:flush])
         lock.reject.(Web.DOMException.new("The lock was stolen.", "AbortError"))
         forget(%{state | index: Map.delete(state.index, lock.ref)}, lock, lock.monitor)
       end)
 
-    queue = queue(state, request.name)
-
-    %{
-      state
-      | queues: Map.put(state.queues, request.name, :queue.in_r(request, queue)),
-        index: Map.put(state.index, request.ref, {:queued, request.name})
-    }
-    |> process(request.name)
+    state |> enqueue(request, :front) |> process(request.name)
   end
 
   # A request with `if_available`: a request that is not grantable now
@@ -380,9 +420,9 @@ defmodule Web.Internal.LockManager do
   # monitors its callback process until it stops, as for the stop of its
   # client.
   defp request_if_available(state, request) do
-    if :queue.is_empty(queue(state, request.name)) and
-         grantable?(request, Map.get(state.held, request.name, [])) do
-      state |> enqueue(request) |> process(request.name)
+    if not is_map_key(state.queues, request.name) and
+         grantable?(request, Map.get(state.held, request.name)) do
+      state |> enqueue(request, :back) |> process(request.name)
     else
       {pid, monitor} = spawn_holder(request, nil)
       request = %{request | pid: pid, monitor: monitor}
@@ -395,56 +435,57 @@ defmodule Web.Internal.LockManager do
     end
   end
 
-  defp enqueue(state, request) do
-    queue = queue(state, request.name)
+  # Puts the request in the queue of its name, and keeps its subscription
+  # to the signal: the monitor of the signal, and the request in the
+  # requests of the signal.
+  defp enqueue(state, request, side) do
+    state = link(state, request, side)
 
-    watch =
-      case signal_monitor(request.subscription) do
-        nil -> state.watch
-        monitor -> Map.put(state.watch, monitor, {:signal, request.ref})
-      end
+    case request.subscription do
+      %{type: :abort_signal, ref: signal_ref, monitor_ref: monitor} ->
+        waiting = state.signals |> Map.get(signal_ref, %{}) |> Map.put(request.ref, request.seq)
 
-    %{
-      state
-      | queues: Map.put(state.queues, request.name, :queue.in(request, queue)),
-        index: Map.put(state.index, request.ref, {:queued, request.name}),
-        watch: watch
-    }
+        %{
+          state
+          | watch: Map.put(state.watch, monitor, {:signal, request.ref}),
+            signals: Map.put(state.signals, signal_ref, waiting)
+        }
+
+      _no_signal ->
+        state
+    end
   end
 
   # The steps "process the lock request queue": the first request of the
   # queue gets the lock while it is grantable. Only the first request can
   # be grantable.
   defp process(state, name) do
-    queue = queue(state, name)
+    case Map.fetch(state.queues, name) do
+      {:ok, {first, _last}} ->
+        {:queued, request, nil, _next} = Map.fetch!(state.index, first)
 
-    case :queue.peek(queue) do
-      {:value, request} ->
-        if grantable?(request, Map.get(state.held, name, [])) do
-          state |> put_queue(name, :queue.drop(queue)) |> grant(request) |> process(name)
+        if grantable?(request, Map.get(state.held, name)) do
+          {request, state} = unlink(state, first)
+          state |> grant(request) |> process(name)
         else
           state
         end
 
-      :empty ->
+      :error ->
         state
     end
   end
 
-  # The queue of a name: a name with no request that waits has no key.
-  defp queue(state, name), do: Map.get(state.queues, name, :queue.new())
-
-  defp put_queue(state, name, queue) do
-    if :queue.is_empty(queue),
-      do: %{state | queues: Map.delete(state.queues, name)},
-      else: %{state | queues: Map.put(state.queues, name, queue)}
-  end
-
   # The steps "lock request is grantable", for the first request of the
-  # queue: an exclusive lock needs no held lock of the name, and a shared
-  # lock needs no held exclusive lock of the name.
-  defp grantable?(%{mode: "exclusive"}, held), do: held == []
-  defp grantable?(%{mode: "shared"}, held), do: not Enum.any?(held, &(&1.mode == "exclusive"))
+  # queue, with the held locks of its name (`nil` for none): an exclusive
+  # lock needs no held lock of the name, and a shared lock needs no held
+  # exclusive lock of the name, thus a count of shared locks that is the
+  # count of all the held locks.
+  defp grantable?(%{mode: "exclusive"}, group), do: group == nil
+  defp grantable?(%{mode: "shared"}, nil), do: true
+
+  defp grantable?(%{mode: "shared"}, %{locks: locks, shared: shared}),
+    do: map_size(locks) == shared
 
   # The grant: the request stops its wait for the signal, and its callback
   # process starts.
@@ -453,79 +494,159 @@ defmodule Web.Internal.LockManager do
     lock = %Web.Lock{name: request.name, mode: request.mode}
     {pid, monitor} = spawn_holder(request, lock)
     request = %{request | subscription: nil, pid: pid, monitor: monitor, seq: state.seq}
+    shared = shared_count(request)
+
+    held =
+      Map.update(
+        state.held,
+        request.name,
+        %{locks: %{request.ref => request}, shared: shared},
+        fn group ->
+          %{locks: Map.put(group.locks, request.ref, request), shared: group.shared + shared}
+        end
+      )
 
     %{
       state
-      | held: Map.update(state.held, request.name, [request], &[request | &1]),
+      | held: held,
         index: Map.put(state.index, request.ref, {:held, request.name}),
         watch: Map.put(state.watch, monitor, {:holder, request.ref}),
         seq: state.seq + 1
     }
   end
 
-  # Removes a known request from its queue or from the held locks.
-  defp take(state, :held, name, ref) do
-    {[request], rest} = state.held |> Map.fetch!(name) |> Enum.split_with(&(&1.ref == ref))
+  defp shared_count(%{mode: "shared"}), do: 1
+  defp shared_count(%{mode: "exclusive"}), do: 0
+
+  defp held_lock(%{locks: locks}, ref), do: Map.fetch!(locks, ref)
+
+  # Removes a held lock. The name with no held lock has no key, and no
+  # count.
+  defp take_held(state, name, ref) do
+    %{locks: locks, shared: shared} = Map.fetch!(state.held, name)
+    {request, locks} = Map.pop!(locks, ref)
 
     held =
-      if rest == [], do: Map.delete(state.held, name), else: Map.put(state.held, name, rest)
+      if map_size(locks) == 0,
+        do: Map.delete(state.held, name),
+        else: Map.put(state.held, name, %{locks: locks, shared: shared - shared_count(request)})
 
     {request, %{state | held: held, index: Map.delete(state.index, ref)}}
   end
 
-  defp take(state, :queued, name, ref) do
-    {[request], rest} =
-      state.queues |> Map.fetch!(name) |> :queue.to_list() |> Enum.split_with(&(&1.ref == ref))
+  # Adds a request at the end (`:back`) or at the start (`:front`) of the
+  # queue of its name. A name with no request that waits has no key.
+  defp link(state, request, side) do
+    %{ref: ref, name: name} = request
 
-    {request,
-     %{put_queue(state, name, :queue.from_list(rest)) | index: Map.delete(state.index, ref)}}
+    {node, ends, index} =
+      case {Map.fetch(state.queues, name), side} do
+        {:error, _side} ->
+          {{:queued, request, nil, nil}, {ref, ref}, state.index}
+
+        {{:ok, {first, last}}, :back} ->
+          {{:queued, request, last, nil}, {first, ref}, put_link(state.index, last, 3, ref)}
+
+        {{:ok, {first, last}}, :front} ->
+          {{:queued, request, nil, first}, {ref, last}, put_link(state.index, first, 2, ref)}
+      end
+
+    %{state | queues: Map.put(state.queues, name, ends), index: Map.put(index, ref, node)}
+  end
+
+  # Removes a request that waits from the queue of its name: the requests
+  # before it and after it get links to each other.
+  defp unlink(state, ref) do
+    {{:queued, request, previous, next}, index} = Map.pop!(state.index, ref)
+    {first, last} = Map.fetch!(state.queues, request.name)
+    index = index |> put_link(previous, 3, next) |> put_link(next, 2, previous)
+
+    queues =
+      case {if(previous, do: first, else: next), if(next, do: last, else: previous)} do
+        {nil, nil} -> Map.delete(state.queues, request.name)
+        ends -> Map.put(state.queues, request.name, ends)
+      end
+
+    {request, %{state | queues: queues, index: index}}
+  end
+
+  # Changes the link `previous` (the element 2) or `next` (the element 3)
+  # of a request that waits. `nil` is no request.
+  defp put_link(index, nil, _element, _ref), do: index
+  defp put_link(index, at, element, ref), do: Map.update!(index, at, &put_elem(&1, element, ref))
+
+  # The requests that wait in a queue, from the reference `ref` to the end.
+  defp queued(_index, nil, acc), do: Enum.reverse(acc)
+
+  defp queued(index, ref, acc) do
+    {:queued, request, _previous, next} = Map.fetch!(index, ref)
+    queued(index, next, [request | acc])
   end
 
   # The lock manager monitors each client with a known request: one monitor
-  # for each client.
-  defp watch_client(state, client) do
-    entry =
-      case Map.fetch(state.clients, client) do
-        {:ok, {monitor, count}} -> {monitor, count + 1}
-        :error -> {Process.monitor(client), 1}
-      end
+  # for each client, and the references of the known requests of the
+  # client.
+  defp watch_client(state, %{client: client, ref: ref}) do
+    case Map.fetch(state.clients, client) do
+      {:ok, {monitor, refs}} ->
+        %{state | clients: Map.put(state.clients, client, {monitor, MapSet.put(refs, ref)})}
 
-    %{state | clients: Map.put(state.clients, client, entry)}
+      :error ->
+        monitor = Process.monitor(client)
+
+        %{
+          state
+          | clients: Map.put(state.clients, client, {monitor, MapSet.new([ref])}),
+            watch: Map.put(state.watch, monitor, {:client, client})
+        }
+    end
   end
 
   # The lock manager knows the request no more: it removes the monitor of
-  # its callback process from `watch`, and the request from the count of its
-  # client.
+  # its callback process from `watch`, and the request from its client.
   defp forget(state, request, monitor) do
-    clients =
-      case Map.fetch(state.clients, request.client) do
-        {:ok, {client_monitor, 1}} ->
+    state = %{state | watch: Map.delete(state.watch, monitor)}
+
+    case Map.fetch(state.clients, request.client) do
+      {:ok, {client_monitor, refs}} ->
+        refs = MapSet.delete(refs, request.ref)
+
+        if MapSet.size(refs) == 0 do
           Process.demonitor(client_monitor, [:flush])
-          Map.delete(state.clients, request.client)
 
-        {:ok, {client_monitor, count}} ->
-          Map.put(state.clients, request.client, {client_monitor, count - 1})
+          %{
+            state
+            | clients: Map.delete(state.clients, request.client),
+              watch: Map.delete(state.watch, client_monitor)
+          }
+        else
+          %{state | clients: Map.put(state.clients, request.client, {client_monitor, refs})}
+        end
 
-        # The client stopped before its last lock was released.
-        :error ->
-          state.clients
-      end
-
-    %{state | watch: Map.delete(state.watch, monitor), clients: clients}
+      # The client stopped before its last lock was released.
+      :error ->
+        state
+    end
   end
 
   # Stops the subscription of a request to its signal: no abort message, and
   # no monitor message of the signal, comes after this.
-  defp unsubscribe(state, request) do
-    Web.AbortSignal.unsubscribe(request.subscription)
-    %{state | watch: Map.delete(state.watch, signal_monitor(request.subscription))}
+  defp unsubscribe(state, %{subscription: %{type: :abort_signal} = subscription} = request) do
+    Web.AbortSignal.unsubscribe(subscription)
+    waiting = state.signals |> Map.fetch!(subscription.ref) |> Map.delete(request.ref)
+
+    signals =
+      if map_size(waiting) == 0,
+        do: Map.delete(state.signals, subscription.ref),
+        else: Map.put(state.signals, subscription.ref, waiting)
+
+    %{state | watch: Map.delete(state.watch, subscription.monitor_ref), signals: signals}
   end
 
-  defp signal_monitor(%{type: :abort_signal, monitor_ref: monitor}), do: monitor
-  defp signal_monitor(_none), do: nil
-
-  defp signal_ref(%{type: :abort_signal, ref: ref}), do: ref
-  defp signal_ref(_none), do: nil
+  defp unsubscribe(state, request) do
+    Web.AbortSignal.unsubscribe(request.subscription)
+    state
+  end
 
   defp info(request),
     do: %{name: request.name, mode: request.mode, client_id: client_id(request.client)}

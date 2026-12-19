@@ -45,7 +45,11 @@ defmodule Web.Headers do
     * `Inspect` - the values of `authorization`, `cookie`, `set-cookie`,
       and `proxy-authorization` show as `"[REDACTED]"`. The message of an
       error for a value of these fields that is not valid also shows
-      `"[REDACTED]"`.
+      `"[REDACTED]"`. The values of `location`, `content-location`, and
+      `referer` are URLs: `"[REDACTED]"` shows in the place of the
+      password of each URL, and the user name stays. A relative URL, for
+      example `//user:secret@example.com/`, also shows no password. The
+      getters give the values as they are.
 
   ## Examples
 
@@ -56,6 +60,8 @@ defmodule Web.Headers do
       [{"accept", "text/html"}, {"x-id", "7"}]
       iex> inspect(Web.Headers.new([{"Authorization", "Bearer abc"}]))
       ~s(#Web.Headers<[{"authorization", "[REDACTED]"}]>)
+      iex> inspect(Web.Headers.new([{"Location", "https://user:secret@example.com/"}]))
+      ~s(#Web.Headers<[{"location", "https://user:[REDACTED]@example.com/"}]>)
 
       iex> headers = Web.Response.error().headers
       iex> headers.guard
@@ -489,9 +495,15 @@ defimpl Inspect, for: Web.Headers do
 
   @redacted_names MapSet.new(["authorization", "cookie", "set-cookie", "proxy-authorization"])
 
-  def inspect(%Web.Headers{} = headers, opts) do
+  # Each value of `location`, `content-location`, and `referer` is a URL:
+  # `Web.Internal.Secret.term/1` puts the fixed text in the place of its
+  # password before the values are joined. The values of the struct do not
+  # change.
+  def inspect(%Web.Headers{data: data} = headers, opts) do
+    data = Map.new(data, &Web.Internal.Secret.term/1)
+
     entries =
-      headers
+      %{headers | data: data}
       |> Web.Headers.enumerable_entries()
       |> Enum.map(fn {name, value} ->
         if MapSet.member?(@redacted_names, name) do

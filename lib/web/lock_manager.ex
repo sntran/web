@@ -51,7 +51,10 @@ defmodule Web.LockManager do
   owner of the caller. The process has the group leader of the caller:
   the output of the callback goes to the output of the caller. A request
   that waits has no process. A request costs two messages: the request,
-  and the release.
+  and the release. A grant, a release, an abort by a signal, and the stop
+  of a client cost constant time for each request that they change: they
+  do not read the other locks, also when many processes hold a shared
+  lock.
 
   A runtime of a host, for example a runtime of JavaScript, can give a
   global object an event loop. Then the callback runs in a task of that

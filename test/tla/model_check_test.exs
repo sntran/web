@@ -2734,6 +2734,12 @@ defmodule Web.TLA.ModelCheckTest do
       {~s(Requests = {"r1", "r2", "r3"}), ~s(Requests = {"r1", "r3"})},
       {"Loop = FALSE", "Loop = TRUE"}
     ]
+    # Two shared requests of two clients: the count of the shared locks goes
+    # up to 2, and the client "c2" has two requests at its stop.
+    @locks_two_shared [
+      {~s(Shared = {"r2"}), ~s(Shared = {"r1", "r2"})},
+      {~s(SecondClient = {"r3"}), ~s(SecondClient = {"r2", "r3"})}
+    ]
 
     defp web_locks(replace \\ []), do: SpecModel.check("WebLocks", replace)
 
@@ -2745,6 +2751,7 @@ defmodule Web.TLA.ModelCheckTest do
       assert_holds(web_locks(@locks_steal))
       assert_holds(web_locks(@locks_if_available))
       assert_holds(web_locks(@locks_loop))
+      assert_holds(web_locks(@locks_two_shared))
     end
 
     test "a grant of a request that is not the first of the queue is found" do
@@ -2814,6 +2821,27 @@ defmodule Web.TLA.ModelCheckTest do
     # of a list with `++`, which copies the list.
     test "an add to the queue that copies the queue is found" do
       assert_violates(web_locks([bug("append_copies")]), "ConstantAdd")
+    end
+
+    # The count of the shared locks replaces a read of the held locks: a
+    # release that does not change it makes a wrong grant possible.
+    test "a count of the shared locks that a release does not change is found" do
+      assert_violates(
+        web_locks([bug("release_keeps_count") | @locks_two_shared]),
+        "SharedCount"
+      )
+    end
+
+    # The stop of a client finds its requests in the requests that the lock
+    # manager knows for it. With no invariant of that index, the callback
+    # of the client that continues is found.
+    test "a grant that removes the request from the requests of its client is found" do
+      assert_violates(web_locks([bug("grant_drops_client")]), "ClientIndex")
+
+      assert_violates(
+        web_locks([bug("grant_drops_client"), {"    ClientIndex\n", ""}]),
+        "ClientProcessesStop"
+      )
     end
   end
 

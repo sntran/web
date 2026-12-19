@@ -2396,6 +2396,19 @@ All notable changes to this project are documented in this file.
   `:public_key` in an operation rejects the promise with an
   `OperationError` with the fixed message "The operation failed.": a key,
   a password, or the data does not go to a stacktrace or to a log.
+- The documentation of `Web.SubtleCrypto` ("The work of PBKDF2") and the
+  README tell the work of PBKDF2 with a large count of iterations. The
+  behavior does not change, and the library adds no limit below the limit
+  of `:crypto`. The work increases with the count: the largest count of
+  SHA-256 takes approximately 9 minutes. The operation runs in the calling
+  process, and `:crypto` does the work on a dirty CPU scheduler for more
+  than 100 iterations: the normal schedulers continue, but an exit signal
+  does not stop the work, and some such calls at the same time stop the
+  other work of the dirty CPU schedulers (for example the garbage
+  collection of a large heap). Before, the documentation told only the
+  limit of the count. An application that takes the count from data that
+  it does not trust, for example the `p2c` of a JWE with PBES2, must set
+  its own limit.
 - An RSA key has a modulus of at most 16384 bits and a public exponent of
   at most 64 bits, as in the browsers (Chrome and Firefox have the same
   limit for the modulus). The import of a larger key in each format is a
@@ -2429,14 +2442,57 @@ All notable changes to this project are documented in this file.
   place of a value with credentials, and gives the type of an input of a
   wrong type. An invalid URL in the `referrer` of a request has
   `"[REDACTED]"` in the place of its password.
+- The `inspect` output of a `Web.Request` shows `"[REDACTED]"` in the
+  place of the password of its referrer (the field `referrer` and the
+  option `:referrer`), and the `inspect` output of a `Web.Response` shows
+  it in the place of the password of its `url`. The `inspect` output of a
+  `Web.Headers` shows it in the place of the password of each URL in a
+  value of `location`, `content-location`, and `referer`, also of a
+  relative URL such as `//user:secret@example.com/`, before it joins the
+  values of a name. Thus the `Location` of `Web.Response.redirect/2`
+  shows no password. The crash reports of the library do the same for
+  these values. Before, a log, a crash report, or an `IO.inspect/2` of a
+  request, a response, or headers showed the password. The fields and
+  the getters keep the password, as the Fetch Standard specifies.
+- The message of an error for a URL that is not valid shows no password
+  after a tab or a newline in the scheme or in the slashes (the URL parser
+  removes them), and no password after a `\` in the authority of a scheme
+  that is not special. Before, `"ht\ttp://user:secret@host:99999/"` and
+  `"foo://a\\b:secret@host:99999/"` showed `secret`.
 - The lock manager of the Web Locks API adds a request to the queue of a
-  name in constant time: the queue is a `:queue`, and a grant puts the
-  lock at the start of the list of the held locks. Before, each add copied
-  the queue: an attacker who could make many requests for one name (for
-  example a lock for each user) kept the lock manager of the node busy,
-  and each lock operation of the node waited. 20,000 requests cost 1.4
-  seconds, now 0.11 seconds. The grant order and the other steps do not
-  change: `tla/WebLocks.tla` shows the add in constant time.
+  name in constant time: the queue is a list with links. Before, each add
+  copied the queue: an attacker who could make many requests for one name
+  (for example a lock for each user) kept the lock manager of the node
+  busy, and each lock operation of the node waited. 20,000 requests cost
+  1.4 seconds, now 0.11 seconds. The grant order and the other steps do
+  not change: `tla/WebLocks.tla` shows the add in constant time.
+- The lock manager of the Web Locks API grants and releases a shared lock
+  in constant time: it keeps the count of the shared locks of each name,
+  and a map of the held locks. It also keeps the requests of each signal
+  and of each client: an abort by a signal and the stop of a client read
+  only their own requests. Before, each grant of a shared lock read all
+  the held locks of its name, each release found its lock in a list, and
+  each abort and each stop of a client read all the queues of the node.
+  Thus an attacker who could hold many shared locks of one name kept the
+  lock manager busy, and each lock operation of the node waited. 10,000
+  shared locks cost 1.2 seconds for their grants and 2.1 seconds for
+  their releases, now 0.10 and 0.06 seconds. With 20,000 other locks, 100
+  aborts cost 67 milliseconds, now 8 milliseconds, and the stop of a
+  client with 10 requests cost 1.8 milliseconds, now 0.02 milliseconds.
+  The grant order, `steal`, `if_available`, the result of `query/0`, the
+  sequence of the rejections of a steal, and the steps of an abort do not
+  change. `tla/WebLocks.tla` has the count and the requests of each
+  client, with the invariants `SharedCount` and `ClientIndex`.
+- The lock manager of the Web Locks API does not stop at the stop of a
+  client whose request waits behind its other request: the lock manager
+  removes all the requests of the client before the next grant. Before,
+  the remove of the first request could grant the lock to the second, and
+  the lock manager stopped with a `KeyError`. Also, the abort of two
+  requests with one signal, where the abort of the first grants the lock
+  to the second, has no effect on the second, as an abort after the
+  grant. Before, the lock manager stopped with a `MatchError`. After each
+  stop, the supervisor started a new lock manager that knew no lock and no
+  request of the node.
 - The blob URL store keeps the URLs of each process in a second table.
   At the stop of a process, the store reads only the URLs of that
   process. Before, the store read all its table for each process that

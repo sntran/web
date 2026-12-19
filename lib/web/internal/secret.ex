@@ -6,7 +6,9 @@ defmodule Web.Internal.Secret do
   # fields with credentials (`Authorization`, `Proxy-Authorization`,
   # `Cookie`, and `Set-Cookie`). The fixed text `"[REDACTED]"` takes their
   # place, as in the `Inspect` of `Web.Headers`. The user name of a URL
-  # stays: it helps to find a defect.
+  # stays: it helps to find a defect. The values of the header fields
+  # `Location`, `Content-Location`, and `Referer` are URLs: the fixed text
+  # takes the place of their passwords.
   #
   # The credentials of a proxy are in a function (see
   # `Web.Socket.Proxy.credentials/1`): a report shows the name of the
@@ -35,15 +37,20 @@ defmodule Web.Internal.Secret do
   # ## The Inspect output and the errors
   #
   # The `Inspect` of `Web.URL`, `Web.WebSocket`, `Web.WebSocketStream`, and
-  # `Web.EventSource` uses `url/1` and `term/1`: a log or the crash report
-  # of a process of the application that keeps such a value shows no
-  # password. The message of an error uses `text/1` for a URL, `field_value/2`
-  # for a header value, and `shown/1` for an input of a wrong type.
+  # `Web.EventSource` uses `url/1` and `term/1`, the `Inspect` of
+  # `Web.Request` and `Web.Response` uses `request/1` and `response/1`, and
+  # the `Inspect` of `Web.Headers` uses `term/1` for each name and its
+  # values: a log or the crash report of a process of the application that
+  # keeps such a value shows no password. The message of an error uses
+  # `text/1` for a URL, `field_value/2` for a header value, and `shown/1`
+  # for an input of a wrong type.
 
   alias Web.Internal.Ascii
 
   @hidden "[REDACTED]"
   @fields ["authorization", "cookie", "proxy-authorization", "set-cookie"]
+  @url_fields ["content-location", "location", "referer"]
+  @special_schemes ["file", "ftp", "http", "https", "ws", "wss"]
 
   @doc """
   The callback `format_status/1` of a `gen_server`: each value of the
@@ -57,9 +64,11 @@ defmodule Web.Internal.Secret do
   @doc """
   A copy of a term with no secret: the password of each `Web.URL`, the
   password in the URL of each `Web.WebSocket`, `Web.WebSocketStream`, and
-  `Web.EventSource`, and the value of each header field with credentials
-  (a pair of a name and a value, or a name and a list of values, as in
-  `Web.Headers`).
+  `Web.EventSource`, the password in the referrer of each `Web.Request` and
+  in the URL of each `Web.Response`, the value of each header field with
+  credentials, and the password in each value of `location`,
+  `content-location`, and `referer` (a pair of a name and a value, or a
+  name and a list of values, as in `Web.Headers`).
   """
   @spec term(term()) :: term()
   def term(%Web.URL{} = url), do: url(url)
@@ -73,24 +82,39 @@ defmodule Web.Internal.Secret do
   def term(%Web.EventSource{url: href} = source) when is_binary(href),
     do: %{source | url: href(href)}
 
-  def term(map) when is_map(map), do: map |> :maps.to_list() |> list() |> :maps.from_list()
+  # The other fields of a request and of a response, for example their
+  # headers, get the steps of a map.
+  def term(%Web.Request{} = request), do: request |> request() |> map()
+  def term(%Web.Response{} = response), do: response |> response() |> map()
+  def term(map) when is_map(map), do: map(map)
   def term(list) when is_list(list), do: list(list)
 
-  # The longest name of a field with credentials has 19 bytes: a longer
-  # binary needs no change of case.
+  # The longest name of a field with credentials or with a URL has 19
+  # bytes: a longer binary needs no change of case.
   def term({name, value}) when is_binary(name) and byte_size(name) <= 19 do
-    if (is_binary(value) or is_list(value)) and Ascii.downcase(name) in @fields,
-      do: {name, hide(value)},
-      else: {name, term(value)}
+    lower = Ascii.downcase(name)
+
+    cond do
+      (is_binary(value) or is_list(value)) and lower in @fields -> {name, hide(value)}
+      lower in @url_fields -> {name, urls(value)}
+      true -> {name, term(value)}
+    end
   end
 
   def term(tuple) when is_tuple(tuple), do: tuple |> Tuple.to_list() |> list() |> List.to_tuple()
   def term(other), do: other
 
+  defp map(map), do: map |> :maps.to_list() |> list() |> :maps.from_list()
+
   # A list can be improper: its tail is a term.
   defp list([head | tail]), do: [term(head) | list(tail)]
   defp list([]), do: []
   defp list(tail), do: term(tail)
+
+  # The value of a header field with a URL, or its list of values.
+  defp urls(value) when is_binary(value), do: href(value)
+  defp urls([head | tail]), do: [urls(head) | urls(tail)]
+  defp urls(other), do: term(other)
 
   defp hide(value) when is_binary(value), do: @hidden
   defp hide(values), do: Enum.map(values, fn _value -> @hidden end)
@@ -130,29 +154,67 @@ defmodule Web.Internal.Secret do
 
   @doc """
   A serialized URL with the fixed text in the place of its password. A
-  text that is not a valid URL gets the steps of `text/1`.
+  valid URL with no password stays as it is. A text that is not a valid
+  URL, for example a relative URL, gets the steps of `text/1`.
   """
   @spec href(String.t()) :: String.t()
   def href(href) when is_binary(href) do
     case Web.URL.parse(href) do
+      %Web.URL{password: ""} -> href
       %Web.URL{} = url -> Web.URL.href(url(url))
       nil -> text(href)
     end
   end
 
   @doc """
+  A request with the fixed text in the place of the password of its
+  referrer: the field `referrer` and the option `:referrer`. The URL and
+  the headers of the request have their own `Inspect`.
+  """
+  @spec request(Web.Request.t()) :: Web.Request.t()
+  def request(%Web.Request{referrer: referrer, options: options} = request) do
+    %{request | referrer: url_text(referrer), options: referrer_option(options)}
+  end
+
+  defp referrer_option(options) when is_list(options) do
+    Enum.map(options, fn
+      {:referrer, referrer} -> {:referrer, url_text(referrer)}
+      option -> option
+    end)
+  end
+
+  defp referrer_option(options), do: options
+
+  @doc """
+  A response with the fixed text in the place of the password of its URL.
+  The headers of the response have their own `Inspect`.
+  """
+  @spec response(Web.Response.t()) :: Web.Response.t()
+  def response(%Web.Response{url: url} = response), do: %{response | url: url_text(url)}
+
+  defp url_text(text) when is_binary(text), do: href(text)
+  defp url_text(other), do: other
+
+  @doc """
   The text of a URL that can be not valid, with the fixed text in the place
   of its password, for the message of an error. The text has the steps of
   the URL parser for the authority: the whitespace at the start, the
-  scheme, the slashes, and the authority up to `/`, `\\`, `?`, or `#`. The
-  user name and the password are before the last `@` of the authority, and
-  the password is after their first `:`.
+  scheme, the slashes, and the authority up to `/`, `?`, or `#`, and also
+  up to `\\` after a special scheme. The user name and the password are
+  before the last `@` of the authority, and the password is after their
+  first `:`. The URL parser removes each tab and newline: the steps skip
+  them in the scheme and in the slashes.
+
+  A text with no scheme is a relative URL. Its base can have a scheme
+  that is not special: thus its authority also goes past `\\`. A longer
+  authority hides more text, and never less of the password.
   """
   @spec text(String.t()) :: String.t()
   def text(text) when is_binary(text) do
-    start = slashes(text, scheme(text, blank(text, 0)))
+    {start, special} = scheme(text, blank(text, 0))
+    start = slashes(text, start)
     <<prefix::binary-size(^start), rest::binary>> = text
-    size = authority(rest, 0)
+    size = authority(rest, 0, special)
     <<authority::binary-size(^size), tail::binary>> = rest
 
     with [_at | _more] = matches <- :binary.matches(authority, "@"),
@@ -177,34 +239,40 @@ defmodule Web.Internal.Secret do
   end
 
   # A scheme: a letter, then letters, digits, `+`, `-`, and `.`, then `:`.
+  # The result is the index after the scheme, and `true` for a special
+  # scheme.
   defp scheme(text, index) do
     case text do
       <<_skip::binary-size(^index), char, _rest::binary>>
       when char in ?a..?z or char in ?A..?Z ->
-        scheme_end(text, index + 1, index)
+        scheme_end(text, index + 1, index, [Ascii.downcase(<<char>>)])
 
       _no_scheme ->
-        index
+        {index, false}
     end
   end
 
-  defp scheme_end(text, index, start) do
+  defp scheme_end(text, index, start, name) do
     case text do
       <<_skip::binary-size(^index), ?:, _rest::binary>> ->
-        index + 1
+        {index + 1, IO.iodata_to_binary(Enum.reverse(name)) in @special_schemes}
 
       <<_skip::binary-size(^index), char, _rest::binary>>
       when char in ?a..?z or char in ?A..?Z or char in ?0..?9 or char in [?+, ?-, ?.] ->
-        scheme_end(text, index + 1, start)
+        scheme_end(text, index + 1, start, [Ascii.downcase(<<char>>) | name])
+
+      <<_skip::binary-size(^index), char, _rest::binary>> when char in [?\t, ?\n, ?\r] ->
+        scheme_end(text, index + 1, start, name)
 
       _no_scheme ->
-        start
+        {start, false}
     end
   end
 
   defp slashes(text, index) do
     case text do
-      <<_skip::binary-size(^index), char, _rest::binary>> when char in [?/, ?\\] ->
+      <<_skip::binary-size(^index), char, _rest::binary>>
+      when char in [?/, ?\\, ?\t, ?\n, ?\r] ->
         slashes(text, index + 1)
 
       _other ->
@@ -212,7 +280,8 @@ defmodule Web.Internal.Secret do
     end
   end
 
-  defp authority(<<char, _rest::binary>>, size) when char in [?/, ?\\, ??, ?#], do: size
-  defp authority(<<_char, rest::binary>>, size), do: authority(rest, size + 1)
-  defp authority(<<>>, size), do: size
+  defp authority(<<char, _rest::binary>>, size, _special) when char in [?/, ??, ?#], do: size
+  defp authority(<<?\\, _rest::binary>>, size, true), do: size
+  defp authority(<<_char, rest::binary>>, size, special), do: authority(rest, size + 1, special)
+  defp authority(<<>>, size, _special), do: size
 end

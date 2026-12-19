@@ -2816,6 +2816,29 @@ All notable changes to this project are documented in this file.
 - The compile of a `Web.URLPattern` costs linear time in the count of its
   groups. Before, each group looked for its name in the list of all the
   parts: a pattern of 4,000 groups used the processor for 0.26 seconds.
+- A request of `fetch` has a time limit for its full response head: the
+  new setting `config :web, headers_timeout: ms`, 300000 ms by default, as
+  `headersTimeout` of undici. The time starts when the request (with its
+  body) is on the network, and ends when the final head is complete. An
+  interim response (1xx), a part of the head, a CONTINUATION frame of
+  HTTP/2, and a new attempt of the request do not start it again. At the
+  limit, `fetch` rejects with `Web.TypeError` and the cause
+  `:headers_timeout`: the connection closes, or the stream of a shared
+  HTTP/2 connection gets RST_STREAM CANCEL. Each request of a redirect has
+  its own limit, as in undici. The body has the receive timeout only.
+  `:infinity` removes the limit, and a value that is not a positive
+  integer or `:infinity` rejects the fetch. Before, only the setting
+  `:receive_timeout` applied, and each message of the network started it
+  again: a server that sent an interim response (for example `102
+  Processing`) or one byte of the head before each end of the time kept a
+  request with no response for as long as it wanted. With a receive
+  timeout of 300 ms, eight `102` responses gave a `200` after 1.7 s. Now
+  the limit of the head also applies to the opening handshake of
+  `Web.WebSocket` and `Web.WebSocketStream` (with the receive timeout, the
+  shorter time is the limit), also on a tunnel of RFC 8441, to the answer
+  of a proxy to `CONNECT` (`{:proxy, :headers_timeout}`, also with
+  `connect_timeout: :infinity`), and to each fetch of `Web.EventSource`.
+  The specification `tla/HeadersTimeout.tla` has the design.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

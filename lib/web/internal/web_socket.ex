@@ -192,6 +192,9 @@ defmodule Web.Internal.WebSocket do
           {pid(), :atomics.atomics_ref()}
   def start(mode, url, protocols, holder, promises \\ nil) do
     limit = max_message_size!()
+    # The connection reads the setting `headers_timeout` later: a value
+    # that is not valid raises here, in the process of the caller.
+    _time = Web.Application.headers_timeout()
     cells = cells()
     loop = if mode == :socket, do: EventLoop.host()
     argument = {mode, url, protocols, cells, holder, promises, limit, loop}

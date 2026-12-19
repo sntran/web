@@ -45,6 +45,31 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # the process does not read its socket: the decoder keeps one message of
   # the network at most. See `tla/DecoderWork.tla`.
   #
+  # ## The time limits
+  #
+  # The process waits for the network in `receive ... after`: see
+  # `wait_time/0` and `expire/0`. It has two time limits:
+  #
+  #   * The receive timeout (the setting `:receive_timeout`) is the time of
+  #     one wait: each message of the network starts it again.
+  #   * The limit of the response head (the setting `:headers_timeout`) is
+  #     one time for the full head, as `headersTimeout` of undici. It
+  #     starts when the request is on the network, at the same time as the
+  #     first receive timeout, and it ends when the final head is complete.
+  #     An interim response (1xx), a part of the head, a CONTINUATION frame
+  #     of HTTP/2, and a new attempt of the request (see `retry/2`) do not
+  #     start it again. Thus a server cannot keep the request with no head
+  #     for a long time. At the end of the limit, the request fails with
+  #     the reason `:headers_timeout`: the connection closes, or the stream
+  #     of a shared connection gets RST_STREAM. The body has the receive
+  #     timeout only: a slow body does not fail.
+  #
+  # A redirect is a new request: `start/1` starts a new limit for it, as
+  # undici does for each request of a redirect chain. The body of the
+  # redirect comes between the two heads, and a body has the receive
+  # timeout only. The redirects are 20 at most. See
+  # `tla/HeadersTimeout.tla`.
+  #
   # ## The times of Resource Timing
   #
   # The steps of the Fetch Standard record times for the entry of the fetch
@@ -112,6 +137,11 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # the decoder has work. It is not in the state, which has 32 keys.
   @decoding {__MODULE__, :decoding}
   @decode {__MODULE__, :decode}
+  # The limit of the response head: `{:ready, ms}` before the request is
+  # on the network, `{:until, time}` while the process waits for the final
+  # head, and `:off` after it, at the end of the request, or for the
+  # setting `:infinity`. It is not in the state, which has 32 keys.
+  @head {__MODULE__, :head}
 
   # The bytes of the body that the process keeps while no reader takes
   # them, and the largest body of a redirect that the process reads to its
@@ -203,11 +233,13 @@ defmodule Web.Dispatcher.HTTP.Exchange do
       ack?: false
     }
 
-    # The setting is checked before the request goes on the network, as the
-    # setting `:brotli`: a value that is not valid rejects the fetch.
+    # The settings are checked before the request goes on the network, as
+    # the setting `:brotli`: a value that is not valid rejects the fetch.
     _limit = Web.Application.max_content_codings()
+    head_limit = Web.Application.headers_timeout()
 
     Process.put(@events, :queue.new())
+    Process.put(@head, if(head_limit == :infinity, do: :off, else: {:ready, head_limit}))
     Process.put(@inflight, 0)
     Process.put(@decoding, false)
     Process.put(@decoded, 0)
@@ -278,24 +310,30 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   def handle(message), do: handle(message, Process.get(@state))
 
   @doc """
-  The time in milliseconds until the receive timeout, or `:infinity`. The
-  time starts again at each message of the network, and it does not apply
-  while the process does not read its socket.
+  The time in milliseconds until the end of the first time limit, or
+  `:infinity`: the receive timeout, or the limit of the response head. The
+  receive timeout starts again at each message of the network, and it
+  does not apply while the process does not read its socket. The limit of
+  the head starts one time: see "The time limits".
   """
   @spec wait_time() :: timeout()
   def wait_time do
-    case Process.get(@state) do
-      %{deadline: :infinity} -> :infinity
-      %{deadline: deadline} -> max(deadline - now(), 0)
-    end
+    %{deadline: deadline} = Process.get(@state)
+    min(remaining(deadline), head_time())
   end
 
-  @doc "The receive timeout is over: the request fails."
+  @doc """
+  A time limit is over: the request fails. The reason is
+  `:headers_timeout` at the end of the limit of the response head, and
+  `:timeout` at the end of the receive timeout.
+  """
   @spec expire() :: :ok
   def expire do
+    reason = if head_time() == 0, do: :headers_timeout, else: :timeout
+
     Process.get(@state)
     |> stop()
-    |> fail(:timeout)
+    |> fail(reason)
   end
 
   @doc """
@@ -350,6 +388,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   @spec close() :: :ok
   def close do
     Process.put(@events, :queue.new())
+    Process.put(@head, :off)
     Process.get(@state) |> stop() |> put()
   end
 
@@ -809,7 +848,8 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # the owner stops the wait (see `stop_phase/1`). The request has no
   # stream in the wait: the field `request_ref` has the timer. The receive
   # timeout does not apply, as before the first attempt: the time starts
-  # again when the new attempt is on the network.
+  # again when the new attempt is on the network. The limit of the
+  # response head applies: a new attempt does not start it again.
   defp wait(state, time) do
     timer = :erlang.start_timer(time, self(), :retry)
     put(%{state | phase: :wait, request_ref: timer, deadline: :infinity})
@@ -1264,6 +1304,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   defp fail(state, reason) do
     emit({:error, reason})
+    Process.put(@head, :off)
     put(%{state | phase: :failed, deadline: :infinity, kind: :closed})
   end
 
@@ -1308,7 +1349,11 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     %{state | status: nil}
   end
 
+  # The final head is complete: the limit of the head ends. The body has
+  # the receive timeout only.
   defp response_event({:headers, headers}, %{kind: :head} = state) do
+    Process.put(@head, :off)
+
     location =
       case List.keyfind(headers, "location", 0) do
         {_name, value} -> value
@@ -1496,19 +1541,47 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   defp response_kind(_state, _location), do: :body
 
   # ---------------------------------------------------------------------------
-  # The receive timeout
+  # The time limits
   # ---------------------------------------------------------------------------
 
-  # The time starts when the request is on the network, and again at each
-  # message. It does not apply while the process does not read its socket,
-  # nor after the end of the response.
-  defp watch_time(%{phase: :open, body_end: :sent, paused?: false, received?: false} = state)
+  # The receive timeout starts when the request is on the network, and
+  # again at each message. It does not apply while the process does not
+  # read its socket, nor after the end of the response. The limit of the
+  # response head starts at the first of these times: see
+  # `start_head_limit/1`.
+  defp watch_time(state) do
+    start_head_limit(state)
+    receive_time(state)
+  end
+
+  defp receive_time(%{phase: :open, body_end: :sent, paused?: false, received?: false} = state)
        when state.timeout != :infinity do
     %{state | deadline: now() + state.timeout}
   end
 
-  defp watch_time(%{phase: :open} = state), do: %{state | deadline: :infinity}
-  defp watch_time(state), do: state
+  defp receive_time(%{phase: :open} = state), do: %{state | deadline: :infinity}
+  defp receive_time(state), do: state
+
+  # The request and its body are on the network: the limit of the head
+  # starts, one time for the request. A head that came before the end of
+  # the body ended the limit already.
+  defp start_head_limit(%{phase: :open, body_end: :sent}) do
+    with {:ready, time} <- Process.get(@head),
+         do: Process.put(@head, {:until, now() + time})
+  end
+
+  defp start_head_limit(_state), do: :ok
+
+  # The time until the end of the limit of the head, or `:infinity`.
+  defp head_time do
+    case Process.get(@head) do
+      {:until, time} -> remaining(time)
+      _ready_or_off -> :infinity
+    end
+  end
+
+  defp remaining(:infinity), do: :infinity
+  defp remaining(time), do: max(time - now(), 0)
 
   defp now, do: System.monotonic_time(:millisecond)
 

@@ -45,6 +45,7 @@ defmodule Web.Application do
 
   @default_connect_timeout 10_000
   @default_send_timeout 30_000
+  @default_headers_timeout 300_000
   @default_unread_body_timeout 300_000
   @default_max_content_codings 5
   @default_http_protocols [:http1]
@@ -199,6 +200,29 @@ defmodule Web.Application do
   @spec connect_timeout() :: non_neg_integer() | :infinity
   def connect_timeout do
     Application.get_env(:web, :connect_timeout, @default_connect_timeout)
+  end
+
+  @doc false
+  # The time limit of the response head of a request, in milliseconds,
+  # from the setting `:headers_timeout`: 300000 ms by default, as
+  # `headersTimeout` of undici, or `:infinity` for no limit. The time
+  # starts when the request is on the network, and ends when the final
+  # head is complete. An interim response (1xx) or a part of the head does
+  # not start it again: see `Web.Dispatcher.HTTP.Exchange`. The opening
+  # handshake of a WebSocket and the answer of a proxy to `CONNECT` have
+  # the same limit. Raises `ArgumentError` for a value that is not a
+  # positive integer or `:infinity`.
+  @spec headers_timeout() :: pos_integer() | :infinity
+  def headers_timeout do
+    case Application.get_env(:web, :headers_timeout, @default_headers_timeout) do
+      time when (is_integer(time) and time > 0) or time == :infinity ->
+        time
+
+      time ->
+        raise ArgumentError,
+              "The setting :headers_timeout of :web must be a positive integer or " <>
+                ":infinity, got: #{inspect(time)}"
+    end
   end
 
   @doc false

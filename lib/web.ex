@@ -603,8 +603,9 @@ defmodule Web do
     - `Web.TypeError` with the failure in the field `cause`, for each
       network failure. An error of the socket has the reason of
       Erlang/OTP: for example `:econnrefused`, `:timeout`, `:closed`, or
-      `{:tls_alert, {alert, text}}`. An error of the HTTP protocol is
-      `{:http1, reason}` or `{:http2, reason}`. A failure of the proxy
+      `{:tls_alert, {alert, text}}`. The end of the time limit of the
+      response head is `:headers_timeout` (see "Settings"). An error of
+      the HTTP protocol is `{:http1, reason}` or `{:http2, reason}`. A failure of the proxy
       of the setting `:proxy` before its tunnel is open is
       `{:proxy, reason}`: for example `{:proxy, :econnrefused}`, or
       `{:proxy, {:status, 407}}` for an answer that is not 2xx. A
@@ -621,14 +622,24 @@ defmodule Web do
 
   The Fetch Standard has no time limit for a request. Use
   `Web.AbortSignal.timeout/1` for a limit. These settings limit the wait
-  for the network. A request that waits longer rejects with the cause
-  `:timeout`, and the value `:infinity` removes a limit:
+  for the network. A request that waits longer rejects with
+  `Web.TypeError`, and the value `:infinity` removes a limit:
 
     - `config :web, connect_timeout: ms` - the time to open a connection:
-      the look-up, the connects, and TLS. The default is 10000 ms.
-    - `config :web, receive_timeout: ms` - the time to wait for the
-      response headers, or for the next part of a body. The default is
-      300000 ms.
+      the look-up, the connects, and TLS. The default is 10000 ms. The
+      cause is `:timeout`.
+    - `config :web, headers_timeout: ms` - the time from the send of the
+      request (with its body) to the end of the final response head, as
+      `headersTimeout` of undici. The default is 300000 ms. An interim
+      response (1xx), a part of the head, and a new attempt of the request
+      do not start the time again. Each request of a redirect has its own
+      time. The cause is `:headers_timeout`. The connection closes, or the
+      stream of a shared HTTP/2 connection gets `RST_STREAM`. The body has
+      no such limit.
+    - `config :web, receive_timeout: ms` - the time to wait for the next
+      message of the network: a part of the response head or of the body.
+      Each message starts the time again. The default is 300000 ms. The
+      cause is `:timeout`.
 
   These settings limit the memory of a response body:
 
@@ -790,6 +801,7 @@ defmodule Web do
   defp fetch_error_detail(:data_url_not_valid), do: ": the data: URL is not valid"
 
   defp fetch_error_detail(:timeout), do: ": the server did not answer in time"
+  defp fetch_error_detail(:headers_timeout), do: ": the response head did not come in time"
 
   defp fetch_error_detail(:too_many_content_codings),
     do: ": the response has more content codings than the setting max_content_codings"

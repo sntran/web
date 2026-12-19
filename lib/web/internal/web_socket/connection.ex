@@ -124,13 +124,17 @@ defmodule Web.Internal.WebSocket.Connection do
   # setting `connect_timeout` (see `Web.Socket.Proxy.connect/4`). Each
   # send of the connector and of the writer has the time of the setting
   # `send_timeout`, as a send of `fetch`: a server that does not read
-  # fails the connection. The response has the time of the setting
-  # `receive_timeout` from the send of the request. The body of a 401 and
-  # the request of an authentication fetch have the rest of the same
-  # time: a new connect has the time of `connect_timeout`. For a tunnel,
-  # the engine has the timer of the response: it starts at the start of
-  # the tunnel, and each new attempt and the authentication fetch keep it.
-  # An open connection has no time limit for a read.
+  # fails the connection. The response has one time limit from the send of
+  # the request: the shorter of the settings `receive_timeout` and
+  # `headers_timeout`. An interim response (1xx) or a part of the head
+  # does not start it again: the handshake waits for one final head. The
+  # body of a 401 and the request of an authentication fetch have the rest
+  # of the same time: a new connect has the time of `connect_timeout`. For
+  # a tunnel, the engine has the timer of the response: it starts at the
+  # start of the tunnel, and each new attempt and the authentication fetch
+  # keep it. The error at the end of the time is `:headers_timeout` or
+  # `:timeout`: the reason of the shorter setting. An open connection has
+  # no time limit for a read.
 
   alias Web.Dispatcher.HTTP
   alias Web.Dispatcher.HTTP.HTTP1.Response
@@ -252,10 +256,21 @@ defmodule Web.Internal.WebSocket.Connection do
   defp credentials(_url, false), do: nil
 
   defp timer do
-    case Application.get_env(:web, :receive_timeout, @default_receive_timeout) do
-      :infinity -> nil
-      timeout -> :erlang.start_timer(timeout, self(), {__MODULE__, :response})
+    case limit_time() do
+      {:infinity, _reason} -> nil
+      {time, reason} -> :erlang.start_timer(time, self(), {__MODULE__, reason})
     end
+  end
+
+  # The time limit of the response, and the reason of the failure at its
+  # end: the shorter of the two settings. With the same time, the reason
+  # is `:headers_timeout`. `:infinity` is larger than each integer in the
+  # term order.
+  defp limit_time do
+    Enum.min([
+      {Web.Application.headers_timeout(), :headers_timeout},
+      {Application.get_env(:web, :receive_timeout, @default_receive_timeout), :timeout}
+    ])
   end
 
   @doc "The connection after the message `{:open, socket, result}`."
@@ -293,9 +308,9 @@ defmodule Web.Internal.WebSocket.Connection do
   def event(%{tunnel: %Tunnel{tag: tag}} = conn, {:DOWN, tag, :process, _pid, reason}),
     do: down(conn, reason)
 
-  def event(%{timer: timer} = conn, {:timeout, timer, {__MODULE__, :response}})
+  def event(%{timer: timer} = conn, {:timeout, timer, {__MODULE__, reason}})
       when timer != nil,
-      do: {{:error, :timeout}, %{conn | timer: nil}}
+      do: {{:error, reason}, %{conn | timer: nil}}
 
   def event(%{socket: socket} = conn, {kind, socket, data}) when kind in [:tcp, :ssl],
     do: {{:data, data}, conn}
@@ -433,8 +448,9 @@ defmodule Web.Internal.WebSocket.Connection do
   # A bad port fails with no connect: see above.
   #
   # The job of the handshake: `credentials` are the credentials of the
-  # request of an authentication fetch, or `nil`. `deadline` is the time
-  # limit of the first request, or `nil` before the first request.
+  # request of an authentication fetch, or `nil`. `limit` is the time limit
+  # of the first request and its reason (see `limit/0`), or `nil` before
+  # the first request.
   defp handshake(engine, url, protocols, authentication) do
     credentials = credentials(url, authentication)
 
@@ -443,7 +459,7 @@ defmodule Web.Internal.WebSocket.Connection do
       url: url,
       protocols: protocols,
       credentials: credentials,
-      deadline: nil
+      limit: nil
     }
 
     if HTTP.bad_port?(url), do: {:error, :bad_port}, else: attempt(job)
@@ -461,7 +477,7 @@ defmodule Web.Internal.WebSocket.Connection do
 
     with {:ok, socket, _times} <-
            Proxy.connect(Proxy.route(scheme, host, port), host, port, options) do
-      exchange(socket, %{job | deadline: job.deadline || deadline(receive_timeout())}, :new)
+      exchange(socket, %{job | limit: job.limit || limit()}, :new)
     end
   end
 
@@ -477,7 +493,7 @@ defmodule Web.Internal.WebSocket.Connection do
     key = Handshake.key()
 
     with {:ok, request} <- Handshake.request(job.url, job.protocols, key, job.credentials),
-         {:ok, result} <- response(socket, request, job.deadline, {key, job.protocols}),
+         {:ok, result} <- response(socket, request, job.limit, {key, job.protocols}),
          :ok <- Transport.controlling_process(socket, job.engine, :passive) do
       {:ok, socket, result}
     else
@@ -508,7 +524,7 @@ defmodule Web.Internal.WebSocket.Connection do
   # 401 when the connection can take it (see `drain/4`), else on a new
   # connection.
   defp authenticate(socket, parsed, size, job) do
-    case drain(socket, parsed, size, job.deadline) do
+    case drain(socket, parsed, size, job.limit) do
       :kept ->
         exchange(socket, job, :kept)
 
@@ -530,9 +546,9 @@ defmodule Web.Internal.WebSocket.Connection do
   # `{:error, reason}` for a body that is not valid, and `size` is the size
   # of the body that came. A socket error or a body that is not valid gives
   # a new connection. The time limit fails the connection.
-  defp drain(_socket, {:error, _reason}, _size, _deadline), do: :closed
+  defp drain(_socket, {:error, _reason}, _size, _limit), do: :closed
 
-  defp drain(socket, {:ok, parser}, size, deadline) do
+  defp drain(socket, {:ok, parser}, size, limit) do
     cond do
       not Response.persistent?(parser) ->
         :closed
@@ -544,18 +560,18 @@ defmodule Web.Internal.WebSocket.Connection do
         :closed
 
       true ->
-        drain_more(socket, parser, size, deadline)
+        drain_more(socket, parser, size, limit)
     end
   end
 
-  defp drain_more(socket, parser, size, deadline) do
-    case Transport.recv(socket, 0, remaining(deadline)) do
+  defp drain_more(socket, parser, size, limit) do
+    case recv(socket, limit) do
       {:ok, data} ->
         {parsed, events} = parse(parser, data)
-        drain(socket, parsed, size + body_size(events), deadline)
+        drain(socket, parsed, size + body_size(events), limit)
 
-      {:error, :timeout} ->
-        {:error, :timeout}
+      {:expired, reason} ->
+        {:error, reason}
 
       {:error, _reason} ->
         :closed
@@ -571,16 +587,31 @@ defmodule Web.Internal.WebSocket.Connection do
     {:error, reason}
   end
 
-  defp receive_timeout,
-    do: Application.get_env(:web, :receive_timeout, @default_receive_timeout)
+  # The time limit of the response from now: see `limit_time/0`.
+  defp limit do
+    {time, reason} = limit_time()
+    {deadline(time), reason}
+  end
+
+  # A read in the time that stays. The end of the time is not a socket
+  # error: the result is `{:expired, reason}`, with the reason of the
+  # limit.
+  defp recv(socket, {deadline, reason}) do
+    case Transport.recv(socket, 0, remaining(deadline)) do
+      {:error, :timeout} -> {:expired, reason}
+      result -> result
+    end
+  end
 
   # The first byte of the response tells that the server answered: see
-  # `exchange/3`. The time limit is not a socket error.
-  defp response(socket, request, deadline, check) do
+  # `exchange/3`. The time limit and a send that did not complete in its
+  # time are not a socket error.
+  defp response(socket, request, limit, check) do
     with :ok <- Transport.send(socket, request),
-         {:ok, data} <- Transport.recv(socket, 0, remaining(deadline)) do
-      read_response(socket, Response.new(make_ref(), "GET"), nil, data, deadline, check)
+         {:ok, data} <- recv(socket, limit) do
+      read_response(socket, Response.new(make_ref(), "GET"), nil, data, limit, check)
     else
+      {:expired, reason} -> {:error, reason}
       {:error, :timeout} -> {:error, :timeout}
       {:error, reason} -> {:unanswered, reason}
     end
@@ -589,7 +620,7 @@ defmodule Web.Internal.WebSocket.Connection do
   # The bytes after the response are frames of the server: the result
   # keeps them. A 401 gives the result of the parse, also for a body that
   # is not valid, and the size of its body that came: see `drain/4`.
-  defp read_response(socket, parser, status, data, deadline, {key, protocols} = request) do
+  defp read_response(socket, parser, status, data, limit, {key, protocols} = request) do
     {parsed, events} = parse(parser, data)
 
     case {parsed, Handshake.final(events, status)} do
@@ -603,8 +634,8 @@ defmodule Web.Internal.WebSocket.Connection do
         result(parser, Handshake.validate(status, headers, key, protocols))
 
       {{:ok, parser}, {:wait, status}} ->
-        with {:ok, data} <- Transport.recv(socket, 0, remaining(deadline)),
-             do: read_response(socket, parser, status, data, deadline, request)
+        with {:ok, data} <- recv(socket, limit),
+             do: read_response(socket, parser, status, data, limit, request)
     end
   end
 

@@ -58,6 +58,21 @@ defmodule Web.WebSocketNetworkTest do
     end
   end
 
+  # Sends the parts, with a pause of `gap` milliseconds after each part.
+  # The client sends no byte after its request: the read is the pause,
+  # and it sees the close of the client. The result is `:sent`, or
+  # `:closed` when the client closed the connection.
+  defp pace(_socket, [], _gap), do: :sent
+
+  defp pace(socket, [part | rest], gap) do
+    with :ok <- :gen_tcp.send(socket, part),
+         {:error, :timeout} <- :gen_tcp.recv(socket, 0, gap) do
+      pace(socket, rest, gap)
+    else
+      {:error, _closed} -> :closed
+    end
+  end
+
   defp assert_failed do
     assert_receive {:event, "error", _error}
     assert_receive {:event, "close", %{was_clean: false, code: 1006}}
@@ -263,6 +278,51 @@ defmodule Web.WebSocketNetworkTest do
       assert_receive {:web_socket_request, conn, _head}
       assert_failed()
       assert_receive {:client_closed, ^conn}
+    end
+
+    # The server sends interim responses, and then the final head one byte
+    # at a time, with a pause after each part. With a new time for each
+    # part, the handshake opens after more than 2 seconds.
+    test "headers_timeout: the parts of the response do not start the time again" do
+      set_env(:receive_timeout, :infinity)
+      set_env(:headers_timeout, 300)
+      listen = [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}]
+      {:ok, listener} = :gen_tcp.listen(0, listen)
+      {:ok, port} = :inet.port(listener)
+      socket = WebSocket.new("ws://127.0.0.1:#{port}") |> listen()
+      :erlang.trace(socket.address, true, [:receive])
+      {:ok, server} = :gen_tcp.accept(listener, 5_000)
+      head = read_head(server, "")
+      start = System.monotonic_time(:millisecond)
+
+      interim = List.duplicate("HTTP/1.1 102 Processing\r\n\r\n", 3)
+      final = for <<byte <- IO.iodata_to_binary(Server.response(head))>>, do: <<byte>>
+      assert pace(server, interim ++ final, 50) == :closed
+      time = System.monotonic_time(:millisecond) - start
+      assert time >= 300 and time < 2_000
+
+      assert_failed()
+      assert_received {:trace, _engine, :receive, {_ref, {:error, :headers_timeout}}}
+      refute_received {:event, "open", _open}
+      :gen_tcp.close(listener)
+    end
+
+    test "headers_timeout: a setting that is not valid raises at new/2" do
+      server = Server.start()
+
+      for value <- [0, -1, 1.5, "300", nil, :none] do
+        set_env(:headers_timeout, value)
+        message = ~r/headers_timeout .* got: #{Regex.escape(inspect(value))}/
+        assert_raise ArgumentError, message, fn -> WebSocket.new(server.url) end
+        assert_raise ArgumentError, message, fn -> WebSocketStream.new(server.url) end
+        signal = Web.AbortSignal.abort()
+
+        assert_raise ArgumentError, message, fn ->
+          WebSocketStream.new(server.url, signal: signal)
+        end
+      end
+
+      refute_received {:web_socket_request, _conn, _head}
     end
 
     test "receive_timeout: :infinity has no limit" do

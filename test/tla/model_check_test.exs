@@ -2842,4 +2842,47 @@ defmodule Web.TLA.ModelCheckTest do
       assert_violates(SpecModel.check("Timers", bug("skip_rearms")), "Quiet")
     end
   end
+
+  describe "HeadersTimeout" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("HeadersTimeout"))
+    end
+
+    test "a request with no limit of the head is found" do
+      assert_violates(SpecModel.check("HeadersTimeout", bug("no_limit")), "HeadInTime")
+    end
+
+    test "a limit that an interim response starts again is found" do
+      assert_violates(
+        SpecModel.check("HeadersTimeout", bug("interim_restarts")),
+        "HeadInTime"
+      )
+    end
+
+    test "a limit that a part of the head starts again is found" do
+      assert_violates(SpecModel.check("HeadersTimeout", bug("piece_restarts")), "HeadInTime")
+    end
+
+    test "a limit that a new attempt starts again is found" do
+      assert_violates(SpecModel.check("HeadersTimeout", bug("retry_restarts")), "HeadInTime")
+    end
+
+    test "a limit that stays after the final head is found" do
+      assert_violates(
+        SpecModel.check("HeadersTimeout", bug("limit_after_head")),
+        "BodyNotStopped"
+      )
+    end
+
+    test "an end of the limit before a final head in the mailbox is found" do
+      assert_violates(
+        SpecModel.check("HeadersTimeout", bug("timer_first")),
+        "HeadInMailboxWins"
+      )
+    end
+
+    test "a failure that does not close the stream is found" do
+      assert_violates(SpecModel.check("HeadersTimeout", bug("no_close")), "Released")
+    end
+  end
 end

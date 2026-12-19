@@ -124,9 +124,12 @@ defmodule Web.WebSocket do
 
     * `config :web, connect_timeout: ms` - the time to connect: the look-up
       of the name, the connect, the proxy, and the TLS handshake;
-    * `config :web, receive_timeout: ms` - the time for the response of the
-      opening handshake, also with the request of an authentication
-      fetch. An open connection has no time limit;
+    * `config :web, receive_timeout: ms` and
+      `config :web, headers_timeout: ms` - the shorter of the two is the
+      time for the response of the opening handshake, from the send of the
+      request, also with the request of an authentication fetch. An
+      interim response (1xx) does not start the time again. An open
+      connection has no time limit;
     * `config :web, tls_options: [...]` - the options of `:ssl` for a
       `wss:` connection: see `Web.Socket`;
     * `config :web, proxy: ...` - the HTTP proxy, as for `Web.fetch/2`. A
@@ -194,7 +197,7 @@ defmodule Web.WebSocket do
   fragment, and for a subprotocol that is not a token or that occurs two
   times. Raises `Web.TypeError` for subprotocols that are not strings.
   Raises `ArgumentError` for a value of the setting
-  `web_socket_max_message_size` that is not valid.
+  `web_socket_max_message_size` or `headers_timeout` that is not valid.
 
   ## Examples
 

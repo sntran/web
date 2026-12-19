@@ -12,10 +12,10 @@ defmodule Web.FetchNghttp2Test do
 
   @moduletag :nghttp2
 
-  @server Path.expand("../support/nghttp2/server.js", __DIR__)
   @ssl_directory Path.expand("../support/ssl", __DIR__)
 
   alias Web.Test.HTTP2ScriptServer, as: ScriptServer
+  alias Web.Test.Nghttp2Server
 
   @mebibyte 1_048_576
 
@@ -27,47 +27,9 @@ defmodule Web.FetchNghttp2Test do
   @cycle for byte <- 0..250, into: <<>>, do: <<byte>>
 
   setup_all do
-    node = System.find_executable("node") || raise "The program `node` is not on this machine."
-
-    # The standard error of the server is the standard error of the tests:
-    # a message of Node.js shows in the output of the run.
-    port =
-      Port.open({:spawn_executable, node}, [
-        :binary,
-        :exit_status,
-        {:line, 1_024},
-        args: [@server]
-      ])
-
-    # The server writes one line when its two ports are open.
-    receive do
-      {^port, {:data, {:eol, "ports " <> ports}}} ->
-        [plain, secure] = ports |> String.split() |> Enum.map(&String.to_integer/1)
-        on_exit(fn -> stop_server(port, plain) end)
-        %{plain: "http://127.0.0.1:#{plain}", secure: "https://localhost:#{secure}"}
-
-      {^port, {:exit_status, status}} ->
-        raise "The server of Node.js stopped with the status #{status}."
-    after
-      30_000 -> raise "The server of Node.js did not write its ports."
-    end
-  end
-
-  # Closes the standard input of the server: the server then stops, and the
-  # operating system closes its connections. The function waits for that
-  # close, thus no server stays after the tests. The port can be closed
-  # already: it closes when the process of `setup_all` stops.
-  defp stop_server(port, plain) do
-    try do
-      Port.close(port)
-    rescue
-      ArgumentError -> :ok
-    end
-
-    case :gen_tcp.connect({127, 0, 0, 1}, plain, [:binary, active: true]) do
-      {:ok, socket} -> assert_receive {:tcp_closed, ^socket}, 10_000
-      {:error, :econnrefused} -> :ok
-    end
+    server = Nghttp2Server.start()
+    on_exit(fn -> Nghttp2Server.stop(server) end)
+    %{plain: "http://127.0.0.1:#{server.plain}", secure: "https://localhost:#{server.secure}"}
   end
 
   defp set_env(key, value) do

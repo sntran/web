@@ -13,21 +13,21 @@ defmodule Web.WebSocketNghttp2Test do
   @moduletag :nghttp2
 
   alias Web.ReadableStreamDefaultReader, as: Reader
+  alias Web.Test.Nghttp2Server
   alias Web.WebSocket
   alias Web.WebSocketStream
   alias Web.WritableStream
   alias Web.WritableStreamDefaultWriter, as: Writer
 
-  @server Path.expand("../support/nghttp2/server.js", __DIR__)
   @ssl_directory Path.expand("../support/ssl", __DIR__)
 
   setup_all do
-    {connect, connect_close} = start_server(["--connect"])
-    {plain, plain_close} = start_server([])
+    connect = Nghttp2Server.start(["--connect"])
+    plain = Nghttp2Server.start()
 
     on_exit(fn ->
-      connect_close.()
-      plain_close.()
+      Nghttp2Server.stop(connect)
+      Nghttp2Server.stop(plain)
     end)
 
     %{
@@ -37,47 +37,6 @@ defmodule Web.WebSocketNghttp2Test do
       no_connect: "wss://localhost:#{plain.secure}",
       no_connect_base: "http://127.0.0.1:#{plain.plain}"
     }
-  end
-
-  # Starts a server of Node.js. Returns its ports, and the function that
-  # stops it: the standard input of the server closes, and the function
-  # waits for the close of its connections.
-  defp start_server(arguments) do
-    node = System.find_executable("node") || raise "The program `node` is not on this machine."
-
-    port =
-      Port.open({:spawn_executable, node}, [
-        :binary,
-        :exit_status,
-        {:line, 1_024},
-        args: [@server | arguments]
-      ])
-
-    receive do
-      {^port, {:data, {:eol, "ports " <> ports}}} ->
-        [plain, secure] = ports |> String.split() |> Enum.map(&String.to_integer/1)
-        {%{plain: plain, secure: secure}, fn -> stop_server(port, plain) end}
-
-      {^port, {:exit_status, status}} ->
-        raise "The server of Node.js stopped with the status #{status}."
-    after
-      30_000 -> raise "The server of Node.js did not write its ports."
-    end
-  end
-
-  # A connection that the stop of the server resets also tells that the
-  # server stopped.
-  defp stop_server(port, plain) do
-    try do
-      Port.close(port)
-    rescue
-      ArgumentError -> :ok
-    end
-
-    case :gen_tcp.connect({127, 0, 0, 1}, plain, [:binary, active: true]) do
-      {:ok, socket} -> assert_receive {:tcp_closed, ^socket}, 10_000
-      {:error, reason} when reason in [:econnrefused, :econnreset] -> :ok
-    end
   end
 
   setup context do

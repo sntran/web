@@ -772,6 +772,14 @@ secure.on("secureConnection", (socket) => {
 // A handshake that fails is not an error of HTTP/2.
 secure.on("tlsClientError", () => {});
 
+// The tests stop the server with the line "stop": see
+// `test/support/nghttp2_server.ex`. The end of the standard input also
+// stops it: the process of the tests stopped.
+let input = "";
+process.stdin.on("data", (data) => {
+  input += data;
+  if (input.split("\n").includes("stop")) process.exit(0);
+});
 process.stdin.on("end", () => process.exit(0));
 process.stdin.resume();
 

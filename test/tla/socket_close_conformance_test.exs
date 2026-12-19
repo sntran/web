@@ -185,6 +185,10 @@ defmodule Web.TLA.SocketCloseConformanceTest do
   # comes while it waits.
   defp act("WriteEarly", _model, system) do
     write = WritableStreamDefaultWriter.write(system.writer, "early")
+    # The test reads the result with `Promise.peek/1`, which does not handle
+    # the promise. The handler marks it as handled: else a rejection of the
+    # write gets a report when the promise stops.
+    _handled = Promise.catch(write, fn _reason -> nil end)
     eventually(fn -> length(:sys.get_state(system.socket.address).waiting) == 1 end)
     %{system | write: write}
   end

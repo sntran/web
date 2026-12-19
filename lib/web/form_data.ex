@@ -71,6 +71,21 @@ defmodule Web.FormData do
         * a file that a reader read, or that the enumeration discarded,
           has no more bytes. A read of it rejects with `Web.TypeError`.
 
+  The process keeps in memory each entry that it read and that no caller
+  asked for yet: the value of each field, and the bytes of each file that
+  no caller got. A call reads all the fields up to the next file part. Thus
+  a get of the last entry first keeps all the body before that entry. The
+  setting `max_body_size` limits all the bytes that the process takes,
+  also these entries. A larger body makes `form_data/1`, or the call that
+  reads more of the body, fail with `Web.TypeError`. The process then
+  stops, and the read cancels the body:
+
+      config :web, max_body_size: 10_485_760
+
+  The default is `:infinity`. With no setting, the process can keep in
+  memory up to the size of the body for entries that a caller did not ask
+  for yet. See the setting in the README.
+
   The value of a field is the UTF-8 decode without BOM of its bytes, as
   the Fetch Standard specifies: each sequence of bytes that is not valid
   UTF-8 becomes U+FFFD, and a byte order mark stays as U+FEFF. The bytes

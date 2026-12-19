@@ -498,7 +498,7 @@ backpressure.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `config :web, max_body_size: bytes` | `:infinity` (no limit) | The largest body, after the content decoding, that a read of all the bytes takes: `array_buffer/1`, `blob/1`, `bytes/1`, `form_data/1`, `json/1`, and `text/1`. For `multipart/form-data`, the limit applies to all the bytes that the parser of the form takes. A larger body rejects the read with `Web.TypeError`, and the read cancels the body: the connection closes, and the decoder stops. |
+| `config :web, max_body_size: bytes` | `:infinity` (no limit) | The largest body, after the content decoding, that a read of all the bytes takes: `array_buffer/1`, `blob/1`, `bytes/1`, `form_data/1`, `json/1`, and `text/1`. For `multipart/form-data`, the limit applies to all the bytes that the parser of the form takes, also the entries that it keeps in memory for a later call. A larger body rejects the read with `Web.TypeError`, and the read cancels the body: the connection closes, and the decoder stops. With no setting, the parser of a live form can keep in memory up to the size of the body for entries that a caller did not ask for yet, for example the entries before the last entry when the caller asks for the last entry first. |
 | `config :web, max_content_codings: count` | 5 | The largest number of content codings in the headers `Content-Encoding` of a response, also codings that the library does not know. A response with more codings is a network error: `fetch` rejects with `Web.TypeError`, and the field `cause` is `:too_many_content_codings`. curl has the same limit. |
 
 A connection of HTTP/2 that the requests share does not stop for one
@@ -1562,7 +1562,9 @@ length, and it can be sent again after a redirect.
 The parse of a multipart body starts a file stream, and its process, only
 when a caller gets the file before the end of its part: a file part that no
 caller gets keeps its bytes in memory, and an enumeration stops the stream
-of a file when it goes past it.
+of a file when it goes past it. The parser keeps in memory each entry that
+it read and that no caller asked for yet. The setting `:max_body_size`
+limits these bytes: with no setting, they can be all the body.
 
 `Enum.into/2` adds many entries to a form in time that is linear in their
 number. A form is a value: each `FormData.append/4` copies the list of the

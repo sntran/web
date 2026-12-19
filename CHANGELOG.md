@@ -2711,6 +2711,18 @@ All notable changes to this project are documented in this file.
   value: their documentation tells this now, and names the function that
   takes many entries in linear time (`Enum.into/2`,
   `Web.URLSearchParams.new/1`, and `Web.Headers.new/1`).
+- The setting `config :web, max_body_size: bytes` also limits the entries
+  that the live parser of a `multipart/form-data` body keeps in memory for
+  a later call: the value of each field that no caller asked for yet, and
+  the bytes of each file that no caller got. A get of the last entry
+  first keeps all the body before that entry, and a call reads all the
+  fields up to the next file part. The limit applies to
+  `Web.Request.form_data/1` and `Web.Response.form_data/1`: the call that
+  reads more than the limit rejects with `Web.TypeError`, and each process
+  of the parse stops. The behavior does not change, and a new test makes
+  sure of it. The default stays `:infinity`: with no setting, the parser
+  can keep in memory up to the size of the body. Before, the documentation
+  of `Web.FormData` and the README did not tell this.
 - A response with more than 5 content codings is a network error: `fetch`
   rejects with `Web.TypeError`, and the cause is
   `:too_many_content_codings`. The count includes the codings of all the

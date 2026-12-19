@@ -118,7 +118,8 @@ defmodule Web.WebSocketStream do
   Raises `Web.DOMException` with the name `SyntaxError` for a URL or a
   subprotocol that is not valid: see `Web.WebSocket.new/2`. Raises
   `Web.TypeError` for an option that is not valid, and `ArgumentError` for
-  a value of the setting `web_socket_max_message_size` that is not valid.
+  a value of the setting `web_socket_max_message_size` or
+  `pool_idle_timeout` that is not valid.
 
   ## Examples
 
@@ -138,6 +139,7 @@ defmodule Web.WebSocketStream do
     if Web.AbortSignal.aborted?(signal) do
       # The same checks as a socket that starts.
       _limit = Engine.max_message_size!()
+      _idle = Web.Application.pool_idle_timeout()
       reason = Web.AbortSignal.reason(signal)
       opened = Promise.reject(reason)
       closed = Promise.reject(reason)

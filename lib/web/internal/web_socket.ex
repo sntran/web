@@ -192,6 +192,9 @@ defmodule Web.Internal.WebSocket do
           {pid(), :atomics.atomics_ref()}
   def start(mode, url, protocols, holder, promises \\ nil) do
     limit = max_message_size!()
+    # The shared HTTP/2 connection of the origin reads the idle time when it
+    # starts: a value that is not valid raises here, as for a fetch.
+    _idle = Web.Application.pool_idle_timeout()
     cells = cells()
     loop = if mode == :socket, do: EventLoop.host()
     argument = {mode, url, protocols, cells, holder, promises, limit, loop}

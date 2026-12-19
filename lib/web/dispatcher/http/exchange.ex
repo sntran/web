@@ -203,9 +203,12 @@ defmodule Web.Dispatcher.HTTP.Exchange do
       ack?: false
     }
 
-    # The setting is checked before the request goes on the network, as the
-    # setting `:brotli`: a value that is not valid rejects the fetch.
+    # The settings are checked before the request goes on the network, as
+    # the setting `:brotli`: a value that is not valid rejects the fetch.
+    # The pool and the shared connection of the origin read the idle time
+    # when they start.
     _limit = Web.Application.max_content_codings()
+    _idle = Web.Application.pool_idle_timeout()
 
     Process.put(@events, :queue.new())
     Process.put(@inflight, 0)
@@ -546,10 +549,14 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   # The pool, or the process of the shared connection, stopped. A process
   # of a shared connection that stops normally gives an error to each
-  # request that it has: a request that gets no error did not start, and
-  # goes on a new connection. A pool stops normally only when it has no
-  # connection in use and no process that waits: the request asked before
-  # the stop, and asks again, see `Web.Dispatcher.HTTP.Pool`.
+  # request that it has: a request that gets no error did not go to that
+  # process, and goes on a new connection. For example, the shared
+  # connection stopped at its idle time before it took the request, see
+  # `Web.Dispatcher.HTTP.Multiplex`. That new attempt is not a refusal of
+  # the server: it does not count for `@max_refusals`. A pool stops
+  # normally only when it has no connection in use and no process that
+  # waits: the request asked before the stop, and asks again, see
+  # `Web.Dispatcher.HTTP.Pool`.
   defp handle({:DOWN, monitor, :process, _pid, reason}, %{monitor: monitor} = state) do
     state = %{state | monitor: nil}
 
@@ -557,7 +564,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
       state.phase == :checkout and reason in [:normal, :noproc] ->
         checkout(%{state | pool: nil, slot: nil})
 
-      is_pid(state.multiplex) and reason in [:normal, :noproc] and repeatable?(state) ->
+      is_pid(state.multiplex) and reason in [:normal, :noproc] and untaken?(state) ->
         attempt(%{state | multiplex: nil})
 
       true ->
@@ -610,8 +617,15 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     :handled
   end
 
+  # The process of the shared connection took the request: the stream of
+  # the body starts, see `start_multiplex/2`. After that, each `:sent`
+  # tells that a piece of the body is on the network: the stream gives
+  # the next piece.
   defp handle({ref, :sent}, %{request_ref: ref, multiplex: pid} = state) when is_pid(pid) do
-    ack_pump(state)
+    if state.pump == nil and state.body_end == :waiting,
+      do: state |> start_pump() |> put(),
+      else: ack_pump(state)
+
     :handled
   end
 
@@ -771,6 +785,14 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   defp repeatable?(state) do
     not state.started? and not match?({:stream, _enumerable}, state.body)
+  end
+
+  # The request did not go to the process of the shared connection. A body
+  # from a stream did not start: the stream starts only when that process
+  # took the request. Thus each request can go on a new connection.
+  defp untaken?(state) do
+    repeatable?(state) or
+      (not state.started? and state.pump == nil and state.body_end == :waiting)
   end
 
   defp refused?(reason), do: reason in [@refused, @refused_stream, @unprocessed]
@@ -1004,6 +1026,11 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   defp start_multiplex(state), do: start_multiplex(state, Multiplex.get(state.origin))
 
+  # The stream of a body does not start here: it starts when the process of
+  # the connection tells that it took the request (the first `:sent`). That
+  # process can stop before it takes the request, for example at its idle
+  # time: then the request goes on a new connection with its body, which no
+  # read changed.
   defp start_multiplex(state, pid) do
     ref = make_ref()
 
@@ -1025,7 +1052,6 @@ defmodule Web.Dispatcher.HTTP.Exchange do
         monitor: Process.monitor(pid),
         body_end: if(body == :stream, do: :waiting, else: :sent)
     }
-    |> start_pump()
     |> watch_time()
     |> put()
   end

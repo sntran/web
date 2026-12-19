@@ -583,7 +583,8 @@ TLS origin that selects HTTP/2 becomes the shared connection, and the next
 requests of the origin use it. A request on an idle connection that the
 server closed, and a request that an HTTP/2 server did not process, go
 again on a new connection. A request with a body from a stream does not go
-again.
+again, except when the shared connection stopped before it took the
+request: the body starts only when the shared connection took the request.
 
 An idle connection of a pool closes after the idle time, as RFC 9112
 (section 9.6) permits. A pool with no connection in use and no request that
@@ -593,9 +594,20 @@ connections for each origin. The next request of the origin starts a new
 pool. The default idle time is the `keepAliveTimeout` of undici, the HTTP
 client of Node.js.
 
-| Setting                              | Default | Time                                                                                                                       |
-| ------------------------------------ | ------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `config :web, pool_idle_timeout: ms` | 4000 ms | Before an idle connection of a pool closes, and before a pool with no connection in use stops. `:infinity` gives no limit. |
+A shared HTTP/2 connection with no stream (no request, no tunnel of a
+WebSocket, no response body that waits for its reader, and no request in
+its queue) closes after the same idle time. Its process leaves the
+registry of the origin first, thus the next request starts a new
+connection. Then it sends GOAWAY with NO_ERROR (RFC 9113, section 6.8),
+closes its socket, and stops. A request that found the connection in the
+registry before the stop, and whose message came after the stop, goes on a
+new connection: this new attempt does not count for the limit of the new
+attempts after a refusal. A new stream stops the idle time, and the end of
+the last stream starts it again.
+
+| Setting                              | Default | Time                                                                                                                                                                                                                                                                                                                                                  |
+| ------------------------------------ | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `config :web, pool_idle_timeout: ms` | 4000 ms | Before an idle connection of a pool closes, before a pool with no connection in use stops, and before a shared HTTP/2 connection with no stream closes. `:infinity` gives no limit. For a value that is not a non-negative integer or `:infinity`, `fetch` rejects with a `Web.TypeError`, and the constructor of a WebSocket raises `ArgumentError`. |
 
 An HTTP/2 server that refuses a request (a RST_STREAM frame with
 REFUSED_STREAM, or a connection that ends before the server accepted one of
@@ -2015,10 +2027,10 @@ easy to make and hard to find with an example test:
 | `SocketFlow.tla`     | A request reads its socket one message at a time, at the limit. |
 | `DecoderWork.tla`    | The work of the content decoder of a request: one quantity of work for each message, one message `decode` at most in the mailbox, no read of the socket while the decoder has work, and an abort that waits for two messages at most. |
 | `SocketClose.tla`    | The close of a socket, the half close, and `startTls()`, as the Sockets API specifies. |
-| `SharedConnection.tla` | HTTP/2 streams: one run of each request, the limit, GOAWAY, the limit of the new attempts after a refusal or a GOAWAY frame, and the wait before the third attempt, which an abort stops. |
+| `SharedConnection.tla` | HTTP/2 streams: one run of each request, the limit, GOAWAY, the limit of the new attempts after a refusal or a GOAWAY frame, the wait before the third attempt, which an abort stops, and the idle stop: it leaves the registry first, it does not occur while a stream is open, and a request that comes after it goes again with no count. |
 | `Http2Flow.tla`      | The flow control of an HTTP/2 connection: no DATA frame of the client above a window, no window above 2^31-1, and each byte that the client took back to the server as window. |
 | `Http2Credit.tla`    | The flow control by credit of a shared HTTP/2 connection: one window of data at most for a request, the windows of the two ends agree, no time limit while the server waits for the reader, and each reader gets its body. |
-| `MixedSharing.tla`   | The shared HTTP/2 connection of the setting `[:http1, :http2]`: one shared connection for each origin, each request gets one answer, each slot goes back to the pool, and a connection that loses the race does not stay open. |
+| `MixedSharing.tla`   | The shared HTTP/2 connection of the setting `[:http1, :http2]`: one shared connection for each origin, each request gets one answer, each slot goes back to the pool, a connection that loses the race does not stay open, and the registry has no connection after its idle stop. |
 | `Http2Tunnel.tla`    | The tunnels of the extended `CONNECT` on the shared HTTP/2 connection: the setting, the windows in the two directions, the half closes, the cancel, the stop of the owner, GOAWAY, and the connection errors. |
 | `WebSocketTunnel.tla` | The transport of a WebSocket handshake: the choice of HTTP/1.1 or a tunnel by the setting, the change to HTTP/1.1 when the server does not permit the extended `CONNECT`, one new attempt for a tunnel that the server did not process, and one time limit for all the attempts. |
 | `WebSocketAuth.tla`  | The authentication fetch of a WebSocket handshake on HTTP/1.1: the request with `Authorization` goes on the connection of the 401 only when the 401 is persistent and its body is complete and small, and goes on a new connection one time when the server closes the kept connection before it answers. |

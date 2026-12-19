@@ -13,6 +13,7 @@ defmodule Web.Security.WireTest do
   use Web
 
   alias Web.Dispatcher.HTTP.HTTP2.Frame
+  alias Web.Dispatcher.HTTP.Multiplex
 
   @moduletag timeout: 60_000
   @moduletag capture_log: true
@@ -666,6 +667,62 @@ defmodule Web.Security.WireTest do
                        1_000,
                        "#{length(monitors)} pools with no connection stay alive"
       end
+    end
+
+    # A server of HTTP/2 with prior knowledge: it answers the first request
+    # of its connection, and keeps the connection open. It tells the test
+    # the last GOAWAY frame of the client before the close.
+    defp keep_open(listener, test) do
+      socket = accept_h2(listener)
+      read_until(socket, &match?({:headers, 1, _, _, true, _, _}, &1))
+      write_frames(socket, [{:settings, []}, {:headers, 1, @ok, true, true, nil, nil}])
+      send(test, {:closed, last_goaway(socket, nil)})
+    end
+
+    defp last_goaway(socket, goaway) do
+      with {:ok, <<length::24, _rest::binary>> = header} <- recv(socket, 9, :infinity),
+           {:ok, payload} <- if(length == 0, do: {:ok, ""}, else: recv(socket, length, 5_000)) do
+        case Frame.decode(header <> payload, 16_777_215) do
+          {:ok, {:goaway, _last, _code, _debug} = frame, ""} -> last_goaway(socket, frame)
+          {:ok, _frame, ""} -> last_goaway(socket, goaway)
+        end
+      else
+        {:error, :closed} -> goaway
+      end
+    end
+
+    # Before, the shared HTTP/2 connection of an origin stayed while the
+    # server kept it open: one process, one Registry key, and one socket
+    # for each origin, for the life of the node. Now a connection with no
+    # stream closes after the time of the setting `:pool_idle_timeout`: it
+    # sends GOAWAY with NO_ERROR, and its process stops. The test monitors
+    # the process of each origin after its fetch: with a short idle time,
+    # a process can stop before the next fetch ends.
+    test "BR-1: a shared HTTP/2 connection with no stream stops" do
+      use_protocols([:http2])
+      set_env(:pool_idle_timeout, 50)
+      test = self()
+
+      monitors =
+        for _origin <- 1..20 do
+          {listener, port} = listen()
+          serve(fn -> keep_open(listener, test) end)
+          assert await(fetch("http://localhost:#{port}/")).status == 200
+
+          case Multiplex.lookup({:http, "localhost", port}) do
+            nil -> nil
+            pid -> {pid, Process.monitor(pid)}
+          end
+        end
+        |> Enum.reject(&is_nil/1)
+
+      for {pid, monitor} <- monitors do
+        assert_receive {:DOWN, ^monitor, :process, ^pid, :normal},
+                       1_000,
+                       "#{length(monitors)} shared connections with no stream stay alive"
+      end
+
+      for _origin <- 1..20, do: assert_receive({:closed, {:goaway, 0, :no_error, ""}}, 1_000)
     end
   end
 

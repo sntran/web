@@ -194,7 +194,7 @@ defmodule Web.WebSocket do
   fragment, and for a subprotocol that is not a token or that occurs two
   times. Raises `Web.TypeError` for subprotocols that are not strings.
   Raises `ArgumentError` for a value of the setting
-  `web_socket_max_message_size` that is not valid.
+  `web_socket_max_message_size` or `pool_idle_timeout` that is not valid.
 
   ## Examples
 

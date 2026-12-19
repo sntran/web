@@ -54,9 +54,6 @@ defmodule Web.Dispatcher.HTTP.Pool do
   # The connections of one origin.
   @size 25
 
-  # The idle time in milliseconds of a connection and of a pool.
-  @default_idle_timeout 4_000
-
   # The key of the timer of an idle connection, in the private data of the
   # connection.
   @idle_timer :web_idle_timer
@@ -72,15 +69,12 @@ defmodule Web.Dispatcher.HTTP.Pool do
   @doc false
   # A test gives a smaller size and an idle time: see
   # `test/tla/connection_pool_conformance_test.exs`. The default idle time
-  # is the setting `:pool_idle_timeout`.
+  # is the setting `:pool_idle_timeout`: see
+  # `Web.Application.pool_idle_timeout/0`.
   def start_link(origin, size \\ @size, idle_timeout \\ nil) do
     name = {:via, Registry, {@registry, {__MODULE__, origin}}}
     GenServer.start_link(__MODULE__, {origin, size, idle_timeout}, name: name)
   end
-
-  @doc "The idle time in milliseconds of a connection and of a pool, or `:infinity`."
-  @spec idle_timeout() :: pos_integer() | :infinity
-  def idle_timeout, do: Application.get_env(:web, :pool_idle_timeout, @default_idle_timeout)
 
   @doc "The pool of an origin. The pool starts at the first request."
   @spec get({:http | :https, String.t(), :inet.port_number()}) :: pid()
@@ -109,7 +103,7 @@ defmodule Web.Dispatcher.HTTP.Pool do
       slots: %{},
       owners: %{},
       waiting: :queue.new(),
-      idle_timeout: idle_timeout || idle_timeout(),
+      idle_timeout: idle_timeout || Web.Application.pool_idle_timeout(),
       stop_timer: nil
     }
 

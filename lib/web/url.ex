@@ -12,7 +12,8 @@ defmodule Web.URL do
   The fields of the struct are internal: use the functions.
 
   A setter converts its value to a string, as Web IDL converts a value to
-  a `USVString`: `nil` is the JavaScript `null`, thus the text `"null"`.
+  a `USVString`: `nil` is the JavaScript `null`, thus the text `"null"`,
+  and each sequence of bytes that is not valid UTF-8 becomes U+FFFD.
   For example, `port(url, nil)` does not change the port, and
   `hash(url, nil)` gives the fragment `"null"`. The empty string clears a
   port, a query, or a fragment.
@@ -68,8 +69,8 @@ defmodule Web.URL do
   `new URL(url, base)`. A `Web.URL` as the first argument is returned with
   no change.
 
-  Raises `Web.TypeError` when the string is not a valid URL, or when the
-  base URL is not valid.
+  Raises `Web.TypeError` when the string is not a valid URL, when it is
+  not valid UTF-8, or when the base URL is not valid.
 
   ## Examples
 
@@ -627,9 +628,11 @@ defmodule Web.URL do
   def search_params(%__MODULE__{} = url), do: url.search_params
 
   # The conversion of Web IDL to a `USVString` for a setter: `nil` is the
-  # JavaScript `null`, which becomes the text "null".
+  # JavaScript `null`, which becomes the text "null". Each sequence of bytes
+  # that is not valid UTF-8 becomes U+FFFD, as a lone surrogate does in
+  # JavaScript.
   defp usv_string(nil), do: "null"
-  defp usv_string(value), do: to_string(value)
+  defp usv_string(value), do: value |> to_string() |> String.replace_invalid("\uFFFD")
 
   # A lower-case letter, then lower-case letters, digits, "+", "-", and ".".
   defp scheme_name?(<<char, rest::binary>>) when char in ?a..?z, do: scheme_rest?(rest)

@@ -2969,6 +2969,13 @@ All notable changes to this project are documented in this file.
   of the value. Before, it removed the first grapheme: thus `"?\u0301x"`
   gave the query `x`, with no combining mark. Now it gives `%CC%81x`, as
   the URL Standard specifies. (audit second pass, item 8)
+- Each setter of `Web.URL` converts its value as Web IDL converts a value
+  to a `USVString`: each sequence of bytes that is not valid UTF-8 becomes
+  U+FFFD, as the module documentation tells. Before, the setters
+  `username` and `password` percent-encoded the bytes
+  (`http://%FF@a.example/`), and the other setters raised
+  `Web.TypeError`. `Web.URL.new/2` still raises `Web.TypeError` for such
+  text. (audit review, text that is not UTF-8)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

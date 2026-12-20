@@ -464,4 +464,54 @@ defmodule Web.Security.URLParserTest do
       assert URL.href(URL.search(url, "?" <> text)) == URL.href(URL.search(url, text))
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # Text that is not UTF-8
+  # ---------------------------------------------------------------------------
+
+  # The setter of username gave "http://%FF@a.example/" for the byte 0xFF,
+  # and the other setters raised `Web.TypeError`. A setter converts its
+  # value as Web IDL converts a value to a `USVString`: each sequence of
+  # bytes that is not valid UTF-8 becomes U+FFFD, as a lone surrogate does
+  # in JavaScript.
+  test "a setter changes bytes that are not UTF-8 to U+FFFD, as for a USVString" do
+    url = "http://a.example/p"
+
+    assert set(url, :username, "x\xFF") == "http://x%EF%BF%BD@a.example/p"
+    assert set(url, :password, "\xFF") == "http://:%EF%BF%BD@a.example/p"
+    assert set(url, :pathname, "/\xFF") == "http://a.example/%EF%BF%BD"
+    assert set(url, :search, "\xFF") == "http://a.example/p?%EF%BF%BD"
+    assert set(url, :hash, "\xFF") == "http://a.example/p#%EF%BF%BD"
+    assert set(url, :hostname, "x\xFF") == url
+    assert set(url, :host, "x\xFF") == url
+    assert set(url, :port, "\xFF") == url
+    assert set(url, :protocol, "\xFF") == url
+    assert URL.href(URL.href(URL.new(url), "http://b/\xFF")) == "http://b/%EF%BF%BD"
+
+    # The constructor does not convert its text.
+    assert_raise Web.TypeError, fn -> URL.new("http://b/\xFF") end
+  end
+
+  @setters [:href, :protocol, :username, :password, :host, :hostname, :port, :pathname] ++
+             [:search, :hash]
+
+  property "a setter gives for bytes that are not UTF-8 the result of U+FFFD" do
+    check all(
+            value <- binary(max_length: 8),
+            name <- member_of(@setters),
+            base <- member_of(["http://u:p@a.example:81/p?q#h", "foo://a.example/p", "foo:x"])
+          ) do
+      url = URL.new(base)
+      text = String.replace_invalid(value, "\uFFFD")
+
+      assert outcome(fn -> apply(URL, name, [url, value]) end) ==
+               outcome(fn -> apply(URL, name, [url, text]) end)
+    end
+  end
+
+  defp outcome(fun) do
+    {:ok, fun.()}
+  rescue
+    error in Web.TypeError -> {:raised, error.__struct__}
+  end
 end

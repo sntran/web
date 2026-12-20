@@ -19,7 +19,11 @@ defmodule Web.TLA.WebSocketConformanceTest do
   alias Web.TestWebSocketServer, as: Server
   alias Web.WebSocket
 
-  @constants [{"MaxFrames = 2", "MaxFrames = 1000"}, {"MaxSends = 1", "MaxSends = 1000"}]
+  @constants [
+    {"MaxFrames = 2", "MaxFrames = 1000"},
+    {"MaxSends = 1", "MaxSends = 1000"},
+    {"Forge = FALSE", "Forge = TRUE"}
+  ]
 
   # The steps that the engine and the writer do with no command.
   @internal [
@@ -53,7 +57,8 @@ defmodule Web.TLA.WebSocketConformanceTest do
       {3, constant(:send)},
       {2, constant(:close)},
       {2, constant(:timer)},
-      {1, constant(:holder_stop)}
+      {1, constant(:holder_stop)},
+      {1, constant(:forge)}
     ])
   end
 
@@ -198,6 +203,36 @@ defmodule Web.TLA.WebSocketConformanceTest do
       {timer, kind} = :sys.get_state(system.socket.address).timer
       send(system.socket.address, {:timeout, timer, kind})
     end)
+  end
+
+  # A process that has only the pid of the engine sends requests with no
+  # cells of the handle, and messages of the stream and of the event loop
+  # that the socket does not use. The call of `:sys.get_state/1` comes
+  # after them: the engine took them.
+  defp run(:forge, model, system) do
+    if_enabled(model, "ForgeSend", [], fn ->
+      engine = system.socket.address
+
+      for message <- [
+            {:send, 1, "x"},
+            {:send, make_ref(), 1, "x"},
+            {:send, system.socket.cells, 3, "x"},
+            {:close, make_ref(), ""},
+            {:fail, make_ref()},
+            :fail,
+            :hello
+          ],
+          do: GenServer.cast(engine, message)
+
+      send(engine, {:web_run_task, make_ref()})
+      send(engine, {:web_stream_pull, make_ref(), self()})
+      catch_exit(GenServer.call(engine, :hello, 0))
+      catch_exit(GenServer.call(engine, {:write, make_ref(), 1, "x"}, 0))
+      _state = :sys.get_state(engine)
+    end)
+  catch
+    # The engine stopped before: the specification has the step too.
+    :exit, _reason -> SpecModel.step!(model, "ForgeSend", [])
   end
 
   # The engine gets the stop of the holder in its own time: the test waits

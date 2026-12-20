@@ -172,6 +172,19 @@ defmodule Web.WebSocketStreamTest do
       for n <- 2..5, do: assert(read(reader) == %{value: Integer.to_string(n), done: false})
     end
 
+    # L-18: a pull of a different process took the end of the pull of the
+    # readable stream.
+    test "a pull of a process that is not the readable stream has no effect", %{url: url} do
+      {stream, conn, info} = open(url)
+      pull = :sys.get_state(stream.address).stream.pull
+      send(stream.address, {:web_stream_pull, make_ref(), self()})
+      assert :sys.get_state(stream.address).stream.pull == pull
+
+      reader = ReadableStream.get_reader(info.readable)
+      :ok = Server.send_bytes(conn, Server.frame(0x1, "text"))
+      assert read(reader) == %{value: "text", done: false}
+    end
+
     test "a cancel with a WebSocketError sends its code and reason", %{url: url} do
       {stream, conn, info} = open(url)
       error = WebSocketError.new("", close_code: 4000, reason: "cancel")
@@ -357,7 +370,7 @@ defmodule Web.WebSocketStreamTest do
       :ok = Server.close_conn(conn)
       wait_message(engine, &match?({:tcp_closed, _socket}, &1))
       write = Writer.write(writer, "late")
-      wait_message(engine, &match?({:"$gen_call", _from, {:write, _opcode, _bytes}}, &1))
+      wait_message(engine, &match?({:"$gen_call", _from, {:write, _cells, _opcode, _bytes}}, &1))
       true = :erlang.resume_process(engine)
       assert Web.Promise.wait(write) == {:fulfilled, :ok}
       assert {:rejected, %WebSocketError{close_code: 1006}} = Web.Promise.wait(stream.closed)

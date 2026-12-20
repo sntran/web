@@ -692,7 +692,7 @@ defmodule Web.Internal.WebSocket.Connection do
   defp complete(nil, _ok?, _engine, _ref), do: :ok
 
   defp complete({:sent, cells, index, bytes}, true, _engine, _ref),
-    do: :atomics.sub(cells, index, bytes)
+    do: subtract(cells, index, bytes)
 
   defp complete({:sent, _cells, _index, _bytes}, false, _engine, _ref), do: :ok
   defp complete({:reply, from}, _ok?, _engine, _ref), do: GenServer.reply(from, :ok)
@@ -705,5 +705,23 @@ defmodule Web.Internal.WebSocket.Connection do
   defp complete(done) do
     complete(done, true, self(), nil)
     :unknown
+  end
+
+  # The cell is unsigned: a subtraction of more than its value would give a
+  # very large number. The subtraction thus stops at 0.
+  defp subtract(cells, index, bytes) do
+    value = :atomics.get(cells, index)
+
+    case :atomics.compare_exchange(cells, index, value, max(value - bytes, 0)) do
+      :ok ->
+        :ok
+
+      # A call of `send/2` added bytes between the read and the
+      # compare-exchange: a test cannot make it at a known time.
+      # coveralls-ignore-start
+      _changed ->
+        subtract(cells, index, bytes)
+        # coveralls-ignore-stop
+    end
   end
 end

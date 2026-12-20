@@ -3291,6 +3291,20 @@ All notable changes to this project are documented in this file.
   governor ignores a cast, a call, or an acquisition that it does not
   know. Before, one such cast stopped the governor: its waiters rejected,
   and its tokens went away (audit M-12).
+- The process of a `Web.WebSocket`, of a `Web.WebSocketStream`, and of a
+  `Web.EventSource` takes a request only with the cells of its handle,
+  or from its own streams and event loop. Before, each process that had
+  its pid (for example from the children of `Web.HandleSupervisor`) could
+  send frames with any opcode and with RSV bits, send a close frame with
+  the code 1006 and a payload of 302 bytes, close an event source, steal
+  the end of a pull of the readable stream, and stop the process with the
+  message of an event loop. Forged sends made `bufferedAmount`
+  18446744073709551570. Now the process ignores such messages and each
+  call that it does not know, and the writer subtracts from
+  `bufferedAmount` at most its value: it never goes below 0. The
+  specification `tla/WebSocket.tla` has the forged send. The listeners of
+  each event target of the library are still open to each process that
+  has the pid of the target (audit L-18).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

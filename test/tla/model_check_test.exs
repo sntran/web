@@ -2550,6 +2550,21 @@ defmodule Web.TLA.ModelCheckTest do
     test "a process that does not see the stop of its holder is found" do
       assert_violates(SpecModel.check("WebSocket", bug("holder_ignored")), "HolderStopEnds")
     end
+
+    # A frame of the server at most: the messages "forged" double the
+    # states.
+    @ws_forge [{"Forge = FALSE", "Forge = TRUE"}, {"MaxFrames = 2", "MaxFrames = 1"}]
+
+    test "the design has all its properties with the messages of a process with no handle" do
+      assert_holds(SpecModel.check("WebSocket", @ws_forge))
+    end
+
+    test "a send of a process with no handle that the engine takes is found" do
+      assert_violates(
+        SpecModel.check("WebSocket", [bug("no_token") | @ws_forge]),
+        "NoForgedFrame"
+      )
+    end
   end
 
   describe "WebSocketTunnel" do

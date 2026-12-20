@@ -100,6 +100,11 @@ defmodule Web.WebSocket do
   bytes, thus a slow peer does not stop the reads. `buffered_amount/1`
   gives the bytes of the messages that did not leave the process yet.
 
+  `send/2` and `close/3` need the socket: the process of the socket
+  ignores such a request from a process that has only its pid, for
+  example from the children of a supervisor. Thus such a process cannot
+  send a frame, close the connection, or change `buffered_amount/1`.
+
   ## The close
 
   `close/3` starts the closing handshake: the socket sends a close frame,

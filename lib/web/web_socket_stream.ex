@@ -73,7 +73,9 @@ defmodule Web.WebSocketStream do
   their processes, as each stream of the library, and the two promises
   are two processes. A message of the network costs one message of the
   socket, and three messages for the chunk: the pull of the stream, the
-  enqueue, and the end of the pull.
+  enqueue, and the end of the pull. The process of the socket takes the
+  writes, the pulls, and `close/2` only from the streams and the promises
+  of the socket, as `Web.WebSocket` does for its requests.
 
   ## Lifetime
 

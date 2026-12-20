@@ -102,6 +102,18 @@ defmodule Web.Internal.WebSocket do
   # After the event `close` (or the end of the promise `closed`), the
   # engine stops.
   #
+  # ## The requests
+  #
+  # The messages of `send/2`, of `close/3`, of the abort of the signal, and
+  # of the writes of a `Web.WebSocketStream` have the cells of the handle.
+  # A process that has only the pid of the engine (for example from the
+  # children of `Web.HandleSupervisor`) does not have them. The engine
+  # ignores a request with different cells, a send with an opcode that is
+  # not text or binary, a pull of a stream that is not its readable stream,
+  # the message 2 of an event loop when it has no event loop, and a call
+  # that it does not know. The writer subtracts from `bufferedAmount` at
+  # most the value of the cell: the cell never goes below 0.
+  #
   # ## The holder
   #
   # The holder is the process that made the socket. When it stops, the
@@ -287,8 +299,8 @@ defmodule Web.Internal.WebSocket do
 
     message =
       case word &&& @ready_bits do
-        @connecting -> :fail
-        @open -> {:close, payload}
+        @connecting -> {:fail, cells}
+        @open -> {:close, cells, payload}
         _closing_or_closed -> nil
       end
 
@@ -403,7 +415,7 @@ defmodule Web.Internal.WebSocket do
 
       ready ->
         :atomics.add(cells, @buffered, byte_size(bytes))
-        if ready == @open, do: GenServer.cast(pid, {:send, opcode, bytes})
+        if ready == @open, do: GenServer.cast(pid, {:send, cells, opcode, bytes})
         :ok
     end
   end
@@ -424,7 +436,7 @@ defmodule Web.Internal.WebSocket do
       reason = Web.AbortSignal.reason(signal)
       promises.reject_opened.(reason)
       promises.reject_closed.(reason)
-      GenServer.cast(pid, :fail)
+      GenServer.cast(pid, {:fail, cells})
     end
 
     :ok
@@ -442,16 +454,16 @@ defmodule Web.Internal.WebSocket do
   message. The write is complete when the bytes left the process, or at
   once when the closing handshake started.
   """
-  @spec write(pid(), term()) :: :ok | Promise.t()
-  def write(pid, chunk) do
+  @spec write(pid(), :atomics.atomics_ref(), term()) :: :ok | Promise.t()
+  def write(pid, cells, chunk) do
     case chunk do
-      text when is_binary(text) -> write(pid, @text, String.replace_invalid(text, "�"))
+      text when is_binary(text) -> write(pid, cells, @text, String.replace_invalid(text, "�"))
       # The conversion of WebIDL refuses a resizable buffer, and a view of
       # one.
       %Web.Uint8Array{buffer: %Web.ArrayBuffer{id: {_flag, _max}}} -> resizable()
       %Web.ArrayBuffer{id: {_flag, _max}} -> resizable()
-      %Web.Uint8Array{} -> write(pid, @binary, Web.Uint8Array.to_binary(chunk))
-      %Web.ArrayBuffer{} -> write(pid, @binary, Web.ArrayBuffer.data(chunk))
+      %Web.Uint8Array{} -> write(pid, cells, @binary, Web.Uint8Array.to_binary(chunk))
+      %Web.ArrayBuffer{} -> write(pid, cells, @binary, Web.ArrayBuffer.data(chunk))
       _other -> Promise.reject(Web.TypeError.exception("The chunk must be a string or bytes."))
     end
   end
@@ -459,8 +471,8 @@ defmodule Web.Internal.WebSocket do
   defp resizable,
     do: Promise.reject(Web.TypeError.exception("The chunk cannot be a resizable ArrayBuffer."))
 
-  defp write(pid, opcode, bytes) do
-    GenServer.call(pid, {:write, opcode, bytes}, :infinity)
+  defp write(pid, cells, opcode, bytes) do
+    GenServer.call(pid, {:write, cells, opcode, bytes}, :infinity)
   catch
     # The engine stopped: the connection closed, and the writable stream
     # gets the error of the close.
@@ -538,7 +550,8 @@ defmodule Web.Internal.WebSocket do
   end
 
   # A write of the writable stream of a WebSocketStream.
-  def handle_call({:write, opcode, bytes}, from, state) do
+  def handle_call({:write, cells, opcode, bytes}, from, %{cells: cells} = state)
+      when opcode in [@text, @binary] and is_binary(bytes) do
     if writable?(state) do
       {frame, state} = encode(state, opcode, bytes)
       conn = Connection.write(state.conn, frame, {:reply, from})
@@ -548,24 +561,33 @@ defmodule Web.Internal.WebSocket do
     end
   end
 
+  # A call that the engine does not know: see "The requests" above.
+  def handle_call(_request, _from, state), do: {:noreply, state}
+
   # A close during the connect, or an abort of the signal: the steps
   # "fail the WebSocket connection". The process that sent the message
   # changed the ready state from CONNECTING. With an event loop, the
   # connection can be established already, with its task `open` waiting:
   # that task then gives no event.
   @impl true
-  def handle_cast(:fail, %{phase: phase} = state) when phase in [:connecting, :open] do
+  def handle_cast({:fail, cells}, %{cells: cells, phase: phase} = state)
+      when phase in [:connecting, :open] do
     finish(closed(state, false, 1006, "", true))
   end
 
   # The steps "start the WebSocket closing handshake".
-  def handle_cast({:close, payload}, %{phase: :open, sent_close: false} = state) do
+  def handle_cast(
+        {:close, cells, payload},
+        %{cells: cells, phase: :open, sent_close: false} = state
+      )
+      when is_binary(payload) do
     finish(state |> start_closing(payload) |> process())
   end
 
   # A message of `send/2`. The bytes stay in `bufferedAmount` when the
   # closing handshake started.
-  def handle_cast({:send, opcode, bytes}, state) do
+  def handle_cast({:send, cells, opcode, bytes}, %{cells: cells} = state)
+      when opcode in [@text, @binary] and is_binary(bytes) do
     if writable?(state) do
       done = {:sent, state.cells, @buffered, byte_size(bytes)}
       {frame, state} = encode(state, opcode, bytes)
@@ -592,7 +614,7 @@ defmodule Web.Internal.WebSocket do
   end
 
   # A pull of the readable stream of a WebSocketStream.
-  def handle_info({:web_stream_pull, ref, stream}, %{stream: %{}} = state) do
+  def handle_info({:web_stream_pull, ref, stream}, %{stream: %{readable: stream}} = state) do
     finish(process(%{state | stream: %{state.stream | pull: {ref, stream}}}))
   end
 
@@ -606,7 +628,10 @@ defmodule Web.Internal.WebSocket do
   end
 
   # The event loop runs the next task: see `Web.Internal.EventLoop`. After
-  # the task, the engine decodes the next frame.
+  # the task, the engine decodes the next frame. With no event loop, the
+  # message does not come from an event loop.
+  def handle_info({:web_run_task, _ref}, %{loop: nil} = state), do: {:noreply, state}
+
   def handle_info({:web_run_task, ref}, state) do
     {task, loop} = EventLoop.take(state.loop, ref)
     state = %{state | loop: loop}
@@ -803,7 +828,7 @@ defmodule Web.Internal.WebSocket do
 
         writable =
           WritableStream.new(%{
-            write: fn chunk, _controller -> write(engine, chunk) end,
+            write: fn chunk, _controller -> write(engine, cells, chunk) end,
             close: fn _controller -> close(engine, cells, "") end,
             abort: fn reason -> close_using_reason(engine, cells, reason) end
           })

@@ -147,7 +147,7 @@ defmodule Web.TLA.MixedSharingPropertyTest do
     promises =
       try do
         promises = for _index <- 1..count, do: Web.fetch(server.base)
-        if race?, do: eventually(fn -> queue_length(supervisor) == count end)
+        if race?, do: eventually(fn -> start_calls(supervisor) == count end)
         promises
       after
         if race?, do: true = :erlang.resume_process(supervisor)
@@ -172,7 +172,14 @@ defmodule Web.TLA.MixedSharingPropertyTest do
     length(shared_processes()) + length(:sys.get_state(Pool.get(server.origin)).idle)
   end
 
-  defp queue_length(pid), do: elem(Process.info(pid, :message_queue_len), 1)
+  # The calls of the requests in the queue of the supervisor, which does
+  # not run. The queue can also have the exit signal of a shared connection:
+  # the connection leaves the registry before its stop. Thus the test does
+  # not use the length of the queue.
+  defp start_calls(pid) do
+    {:messages, messages} = Process.info(pid, :messages)
+    Enum.count(messages, &match?({:"$gen_call", _from, {:start_child, _child}}, &1))
+  end
 
   defp eventually(fun, attempts \\ 400) do
     cond do

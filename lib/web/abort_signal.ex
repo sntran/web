@@ -297,7 +297,15 @@ defmodule Web.AbortSignal do
 
   The new signal depends on each signal of the list, as the steps "create
   a dependent abort signal" specify: the abort of a signal of the list
-  aborts the new signal before the listeners of the abort run.
+  aborts the new signal before the listeners of the abort run. A source
+  keeps its dependent signals in a tree: each call costs the same time for
+  each number of signals that depend on a source.
+
+  The new signal is a process, as a signal of `Web.AbortController.new/0`:
+  it stays while the process that called `any/1` is alive (see the
+  lifetime above). Thus a process that lives for a long time, and calls
+  `any/1` for each request, keeps each new signal: call `any/1` in a
+  process that stops with the request.
 
   ## Examples
 
@@ -473,12 +481,12 @@ defmodule Web.AbortSignal do
         algorithm_owners: %{},
         next_algorithm: 0,
         monitors: %{},
-        # The signals that depend on this signal, in the sequence in which
-        # they were made, with a monitor and the sequence of each one, and
-        # the signals that this signal depends on.
-        dependents: [],
-        dependent_monitors: %{},
-        dependent_sequences: %{},
+        # The signals that depend on this signal, in a tree, in the sequence
+        # in which they were made: the key of each one is its sequence and
+        # its pid. `dependent_keys` has the key and the monitor of each pid.
+        # `sources` has the signals that this signal depends on.
+        dependents: :gb_trees.empty(),
+        dependent_keys: %{},
         sources: nil,
         # The processes that keep the process of a lazy signal for an
         # operation, with a monitor and a count: see `keep_process/2`.
@@ -1112,7 +1120,9 @@ defmodule Web.AbortSignal do
     {algorithms, state} = mark(state, reason, aborter)
 
     dependents =
-      Enum.flat_map(state.dependents, fn {dependent, dependent_key} ->
+      state.dependents
+      |> :gb_trees.values()
+      |> Enum.flat_map(fn {dependent, dependent_key} ->
         case mark_dependent(dependent, dependent_key, reason, aborter) do
           {:ok, dependent_algorithms, done} -> [{dependent, dependent_algorithms, done}]
           :already -> []
@@ -1176,6 +1186,11 @@ defmodule Web.AbortSignal do
     {:reply, {:aborted, reason}, state}
   end
 
+  # A signal is added one time.
+  def handle_call({:add_dependent, %__MODULE__{pid: pid}, _key, _sequence}, _from, state)
+      when is_map_key(state.dependent_keys, pid),
+      do: reply(:ok, state)
+
   # The process of a lazy signal adds itself in its start, with the
   # sequence of the time when the lazy signal was made. The list keeps the
   # sequence in which the signals were made, as the Standard specifies.
@@ -1185,16 +1200,12 @@ defmodule Web.AbortSignal do
         state
       )
       when is_pid(pid) and is_reference(key) do
-    sequences = Map.put(state.dependent_sequences, pid, sequence)
-
-    {earlier, later} =
-      Enum.split_while(state.dependents, fn {signal, _key} -> sequences[signal.pid] < sequence end)
+    tree_key = {sequence, pid}
 
     reply(:ok, %{
       state
-      | dependents: earlier ++ [{dependent, key} | later],
-        dependent_monitors: Map.put(state.dependent_monitors, pid, Process.monitor(pid)),
-        dependent_sequences: sequences
+      | dependents: :gb_trees.enter(tree_key, {dependent, key}, state.dependents),
+        dependent_keys: Map.put(state.dependent_keys, pid, {tree_key, Process.monitor(pid)})
     })
   end
 
@@ -1338,12 +1349,13 @@ defmodule Web.AbortSignal do
             monitors: Map.delete(state.monitors, pid)
         })
 
-      Map.get(Map.get(state, :dependent_monitors, %{}), pid) == ref ->
+      match?(%{^pid => {_tree_key, ^ref}}, Map.get(state, :dependent_keys, %{})) ->
+        {{tree_key, _ref}, dependent_keys} = Map.pop!(state.dependent_keys, pid)
+
         noreply(%{
           state
-          | dependents: Enum.reject(state.dependents, fn {signal, _key} -> signal.pid == pid end),
-            dependent_monitors: Map.delete(state.dependent_monitors, pid),
-            dependent_sequences: Map.delete(state.dependent_sequences, pid)
+          | dependents: :gb_trees.delete(tree_key, state.dependents),
+            dependent_keys: dependent_keys
         })
 
       true ->
@@ -1397,7 +1409,7 @@ defmodule Web.AbortSignal do
 
   defp unused?(state) do
     Map.get(state, :owner_down?, false) and map_size(state.subscribers) == 0 and
-      Map.get(state, :monitors, %{}) == %{} and Map.get(state, :dependents, []) == [] and
+      Map.get(state, :monitors, %{}) == %{} and Map.get(state, :dependent_keys, %{}) == %{} and
       Map.get(state, :keepers, %{}) == %{}
   end
 

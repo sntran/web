@@ -445,6 +445,84 @@ defmodule Web.Security.SignalsTest do
   end
 
   # ---------------------------------------------------------------------------
+  # The signals of any/1 (audit M-11)
+  # ---------------------------------------------------------------------------
+
+  describe "the signals of any/1" do
+    # Before the fix, the source put each new signal in its list in the
+    # sequence of the signals: 8,000 calls of any/1 on one source took
+    # 3.2 s, 19.8 times the time of 2,000 calls.
+    test "cost linear time for the source" do
+      small = dependents_cost(1_000)
+      large = dependents_cost(2_000)
+
+      assert large < 2.5 * small,
+             "1,000 signals cost #{small} reductions of the source, 2,000 cost #{large}"
+    end
+
+    test "are in the list of the source one time" do
+      source = AbortController.new().signal
+      dependent = AbortSignal.any([source])
+      assert GenServer.call(source.pid, {:add_dependent, dependent, make_ref()}) == :ok
+      assert Signals.dependents(source.pid) == [dependent]
+    end
+
+    property "abort in the sequence in which they were made" do
+      check all(kinds <- list_of(member_of([:any, :lazy]), min_length: 1, max_length: 8)) do
+        controller = AbortController.new()
+        source = controller.signal
+        test = self()
+
+        # A lazy signal starts its process only for a listener: the test
+        # adds the listeners in the reverse sequence.
+        signals =
+          for {kind, index} <- Enum.with_index(kinds) do
+            signal =
+              case kind do
+                :any -> AbortSignal.any([source])
+                :lazy -> AbortSignal.__dependent__(source)
+              end
+
+            {index, signal}
+          end
+
+        for {index, signal} <- Enum.reverse(signals) do
+          EventTarget.add_event_listener(signal, "abort", fn -> send(test, index) end)
+        end
+
+        # The listeners ran before the abort returned.
+        assert AbortController.abort(controller, :real) == :ok
+        assert events() == Enum.map(signals, &elem(&1, 0))
+      end
+    end
+  end
+
+  defp events do
+    receive do
+      index when is_integer(index) -> [index | events()]
+    after
+      0 -> []
+    end
+  end
+
+  # The reductions of the source for `count` signals of any/1.
+  defp dependents_cost(count) do
+    source = AbortController.new().signal
+    start = reductions(source.pid)
+
+    signals =
+      for _ <- 1..count do
+        # A guard: the check stops before it uses too much memory.
+        true = :erlang.memory(:total) < 1_000_000_000
+        AbortSignal.any([source])
+      end
+
+    cost = reductions(source.pid) - start
+    Enum.each([source | signals], &Process.exit(&1.pid, :kill))
+    cost
+  end
+
+  # ---------------------------------------------------------------------------
   # Wrong messages to the store of an event target
   # ---------------------------------------------------------------------------
 

@@ -3300,6 +3300,15 @@ All notable changes to this project are documented in this file.
   dispatch. The sequence of the listeners and the rules of the DOM
   Standard do not change: a listener that a dispatch adds does not run in
   that dispatch, and a listener that it removes does not run (audit M-10).
+- `Web.AbortSignal.any/1` costs the same time for each number of signals
+  that depend on a source. Before, the source put each new signal in its
+  list in the sequence in which the signals were made: 8,000 calls on one
+  source took 3.2 s, 19.8 times the time of 2,000 calls. Now the source
+  keeps its dependent signals in a tree with that sequence: 8,000 calls
+  take 287 ms, 4.3 times the time of 2,000 calls. A source also ignores a
+  second add of the same signal. The signal of `any/1` still stays while
+  the process that made it is alive, as a signal of
+  `Web.AbortController.new/0` (audit M-11).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

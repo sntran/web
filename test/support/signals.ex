@@ -104,5 +104,6 @@ defmodule Web.Test.Signals do
   sequence, from the state of the process.
   """
   @spec dependents(pid()) :: [Web.AbortSignal.t()]
-  def dependents(pid), do: for({signal, _key} <- :sys.get_state(pid).dependents, do: signal)
+  def dependents(pid),
+    do: for({signal, _key} <- :gb_trees.values(:sys.get_state(pid).dependents), do: signal)
 end

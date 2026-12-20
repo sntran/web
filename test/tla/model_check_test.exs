@@ -435,6 +435,14 @@ defmodule Web.TLA.ModelCheckTest do
     test "a signal that stays after the steps of the abort is found" do
       assert_violates(SpecModel.check("AbortSignal", bug("keeps_after_abort")), "AbortedStops")
     end
+
+    test "a store that removes the reason while the steps of the abort run is found" do
+      assert_violates(SpecModel.check("AbortSignal", bug("sweep_running")), "ReadIsRight")
+    end
+
+    test "a read that does not look at the life of the process of the signal is found" do
+      assert_violates(SpecModel.check("AbortSignal", bug("read_no_alive_check")), "ReadIsRight")
+    end
   end
 
   describe "LazySignal" do

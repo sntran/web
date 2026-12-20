@@ -157,11 +157,16 @@ defmodule Web.AbortSignalTest do
     assert Web.AbortSignal.reason(pre_aborted) == :manual
   end
 
-  test "reason/1 can read a queued reason from a live signal subscription" do
+  # The read uses the state of the signal, not a message in the mailbox of
+  # the caller: the signal did not abort, and the message stays.
+  test "reason/1 does not read an abort message in the mailbox of the caller" do
     controller = Web.AbortController.new()
-    send(self(), {:abort, controller.signal.ref, :queued_reason})
+    ref = controller.signal.ref
+    send(self(), {:abort, ref, :queued_reason})
 
-    assert Web.AbortSignal.reason(controller.signal) == :queued_reason
+    assert Web.AbortSignal.reason(controller.signal) == nil
+    refute Web.AbortSignal.aborted?(controller.signal)
+    assert_received {:abort, ^ref, :queued_reason}
   end
 
   test "timeout/1 aborts the signal after the requested delay" do
@@ -273,11 +278,13 @@ defmodule Web.AbortSignalTest do
     assert catch_error(Web.AbortSignal.throw_if_aborted(controller.signal)) == :boom
   end
 
-  test "throw_if_aborted/1 can consume queued abort messages from a live signal" do
+  test "throw_if_aborted/1 does not take an abort message from the mailbox of the caller" do
     controller = Web.AbortController.new()
-    send(self(), {:abort, controller.signal.ref, :queued_abort})
+    ref = controller.signal.ref
+    send(self(), {:abort, ref, :queued_abort})
 
-    assert catch_error(Web.AbortSignal.throw_if_aborted(controller.signal)) == :queued_abort
+    assert Web.AbortSignal.throw_if_aborted(controller.signal) == :ok
+    assert_received {:abort, ^ref, :queued_abort}
   end
 
   test "receive_abort/3 can observe process down reasons directly" do

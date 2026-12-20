@@ -217,6 +217,8 @@ defmodule Web.AbortSignalLifetimeTest do
         ref = make_ref()
         assert Reasons.put(ref, :not_kept) == :ok
         assert Reasons.get(ref, self()) == nil
+        refute Reasons.member?(ref, self())
+        refute AbortSignal.aborted?(AbortController.new().signal)
       after
         {:ok, _pid} = Supervisor.restart_child(Web.Supervisor, Reasons)
       end

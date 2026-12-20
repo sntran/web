@@ -71,6 +71,46 @@ defmodule Web.Security.SignalsTest do
     assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}, 2_000
   end
 
+  # Waits until the clock is after `end_time`: the test waits for the time,
+  # not for a process.
+  defp pass_time(end_time) do
+    if System.monotonic_time(:millisecond) > end_time, do: :ok, else: pass_time(end_time)
+  end
+
+  # The store of the reasons does a sweep now.
+  defp sweep_reasons do
+    store = Process.whereis(Reasons)
+    deliver(store, {:info, {:sweep, :sys.get_state(store)}})
+  end
+
+  # Runs `fun` while the process does not answer.
+  defp while_suspended(pid, fun) do
+    true = :erlang.suspend_process(pid)
+
+    try do
+      fun.()
+    after
+      true = :erlang.resume_process(pid)
+    end
+  end
+
+  # A controller whose signal has a listener of `abort` that waits for
+  # `:go`. The process that aborts sends `{:in_steps, pid}` to the test.
+  defp controller_with_slow_steps do
+    controller = AbortController.new()
+    test = self()
+
+    EventTarget.add_event_listener(controller.signal, "abort", fn _event ->
+      send(test, {:in_steps, self()})
+
+      receive do
+        :go -> :ok
+      end
+    end)
+
+    controller
+  end
+
   # Wrong messages for the process of a signal. `others` are processes
   # that the messages name.
   defp signal_message(others) do
@@ -622,6 +662,26 @@ defmodule Web.Security.SignalsTest do
       assert :sys.get_state(store) == timer
     end
 
+    # With the read of the state of a signal (audit M-8), a row stays while
+    # its process is alive. A process that writes many rows keeps only one
+    # of them after their end time.
+    test "keeps only one expired row of a process that is alive" do
+      Application.put_env(:web, :linger, 0)
+      refs = Enum.map(1..3, fn _index -> make_ref() end)
+      for ref <- refs, do: assert(Reasons.put(ref, :forged) == :ok)
+      gone_ref = make_ref()
+      {writer, :ok} = in_process(fn -> Reasons.put(gone_ref, :gone) end)
+      Process.exit(writer, :kill)
+      assert_down(writer)
+
+      [{_key, :gone, end_time}] = :ets.lookup(Reasons, {gone_ref, writer})
+      pass_time(end_time)
+      sweep_reasons()
+
+      assert Enum.count(refs, &Reasons.member?(&1, self())) == 1
+      refute Reasons.member?(gone_ref, writer)
+    end
+
     property "keeps each reason for a limited time" do
       check all(linger <- one_of([integer(0..60_000), constant(:infinity)]), max_runs: 20) do
         Application.put_env(:web, :linger, linger)
@@ -639,6 +699,83 @@ defmodule Web.Security.SignalsTest do
           [] -> assert limit <= elapsed + 1_000
         end
       end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # A read of the state of a signal (audit M-8)
+  # ---------------------------------------------------------------------------
+
+  describe "a read of the state of a signal" do
+    # Before the fix, `throw_if_aborted/1` made two calls to the process of
+    # the signal. A process that did not answer stopped the caller for
+    # 10,001 ms, and then the call raised an "AbortError", but the signal did
+    # not abort. `aborted?/1` and `reason/1` waited 5,000 ms, and gave `true`
+    # and an "AbortError".
+    test "does not wait for the process of a signal that does not answer" do
+      signal = AbortController.new().signal
+
+      {elapsed, results} =
+        while_suspended(signal.pid, fn ->
+          :timer.tc(
+            fn ->
+              {AbortSignal.throw_if_aborted(signal), AbortSignal.aborted?(signal),
+               AbortSignal.reason(signal)}
+            end,
+            :millisecond
+          )
+        end)
+
+      assert results == {:ok, false, nil}
+      assert elapsed < 1_000
+    end
+
+    test "gives the reason while the steps of the abort run, also after the linger time" do
+      Application.put_env(:web, :linger, 0)
+      controller = controller_with_slow_steps()
+      signal = controller.signal
+      aborter = spawn(fn -> AbortController.abort(controller, :slow) end)
+      assert_receive {:in_steps, ^aborter}
+
+      [{_key, :slow, end_time}] = :ets.lookup(Reasons, {signal.ref, signal.pid})
+      pass_time(end_time)
+      sweep_reasons()
+
+      while_suspended(signal.pid, fn ->
+        assert AbortSignal.aborted?(signal)
+        assert AbortSignal.reason(signal) == :slow
+        assert catch_error(AbortSignal.throw_if_aborted(signal)) == :slow
+      end)
+
+      # The process of the signal stops after the steps. The store then
+      # removes the reason, and the reason is the default reason.
+      send(aborter, :go)
+      assert_down(signal.pid)
+      sweep_reasons()
+      refute Reasons.member?(signal.ref, signal.pid)
+      assert AbortSignal.aborted?(signal)
+      assert %Web.DOMException{name: "AbortError"} = AbortSignal.reason(signal)
+    end
+
+    # The store of the reasons is on the node of the signal: a read makes one
+    # call to the process of a signal on a different node.
+    @tag :cluster
+    test "reads a signal on a different node with a call to its process" do
+      {_peer, node} = Web.TestCluster.start_peer()
+      {:ok, owner} = :erpc.call(node, Agent, :start, [AbortController, :new, []])
+      controller = :erpc.call(node, Agent, :get, [owner, Function, :identity, []])
+      signal = controller.signal
+      assert node(signal.pid) == node
+
+      assert AbortSignal.throw_if_aborted(signal) == :ok
+      refute AbortSignal.aborted?(signal)
+      assert AbortSignal.reason(signal) == nil
+
+      assert :erpc.call(node, AbortController, :abort, [controller, :remote]) == :ok
+      assert AbortSignal.aborted?(signal)
+
+      assert %Web.DOMException{name: "AbortError"} =
+               catch_error(AbortSignal.throw_if_aborted(signal))
     end
   end
 

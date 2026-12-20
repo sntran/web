@@ -3687,6 +3687,26 @@ All notable changes to this project are documented in this file.
   `tla/WebLocks.tla` has the token, the property
   SubscriptionEnds, and the bug value "drop_answer" (audit M-6, M-8, and
   second-pass Informational 3).
+- `Web.AbortSignal.throw_if_aborted/1`, `Web.AbortSignal.aborted?/1`, and
+  `Web.AbortSignal.reason/1` do not wait for the process of the signal, as
+  the getters of the DOM Standard read a flag. Before, `throw_if_aborted/1`
+  made two calls to the process: a process that did not answer stopped
+  the caller for 10,001 ms, for example the caller of
+  `Web.LockManager.request/3`, and then the call raised an "AbortError",
+  but the signal did not abort. `aborted?/1` and `reason/1` waited
+  5,000 ms, and gave `true` and an "AbortError". Now each one reads the
+  store of the reasons and the life of the process, in less than 1 ms:
+  10,000 reads of a signal cost 1 ms, not 17 ms. The store keeps the
+  reason of a signal while its process is alive, thus also while the
+  steps of an abort run after the linger time, and it keeps only one
+  expired row of a process that is alive. A signal on a different node
+  gets one call. Also, an abort message of the signal in the mailbox of
+  the caller does not change the result, and stays there: before, the
+  read took it, and a signal that did not abort gave the reason of the
+  message. `tla/AbortSignal.tla` has the action Read, the invariant
+  ReadIsRight, and the bug values "sweep_running" and
+  "read_no_alive_check" (audit M-8).
+
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a
   task of that event loop, as the steps "processResponse" of the Fetch

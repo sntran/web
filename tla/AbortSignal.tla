@@ -13,6 +13,12 @@
 (* signal stays, to answer the dispatch of the event. The processes stop   *)
 (* when the steps end, or when the process that runs them stops.           *)
 (*                                                                          *)
+(* A process reads the state of the signal with no call to its process:    *)
+(* aborted?/1, reason/1, and throw_if_aborted/1. The read uses the store   *)
+(* of the reasons and the life of the process of the signal: the store has *)
+(* the reason from the abort, and keeps it while the process is alive.     *)
+(* Thus a read does not wait for a process that does not answer.           *)
+(*                                                                          *)
 (* The constant Bug is "none" for the design. Each other value removes one  *)
 (* rule of the design.                                                      *)
 EXTENDS Naturals
@@ -39,10 +45,12 @@ VARIABLES
     dep,          \* the dependent signal: "none", "running", "aborted", or
                   \* "stopped"
     maker_alive,  \* TRUE while the maker of the dependent signal is alive
-    steps         \* the steps of the abort: "idle", "run", or "ended"
+    steps,        \* the steps of the abort: "idle", "run", or "ended"
+    seen          \* the result of the last read: "none", "right", or
+                  \* "wrong" when it did not agree with the signal
 
 vars == <<aborted, running, owner_alive, live, subs, wants, notified, dropped,
-          stored, users, dep, maker_alive, steps>>
+          stored, users, dep, maker_alive, steps, seen>>
 
 NoSubs == [c \in Clients |-> 0]
 
@@ -60,6 +68,7 @@ Init ==
     /\ dep = "none"
     /\ maker_alive = TRUE
     /\ steps = "idle"
+    /\ seen = "none"
 
 Subscribed == {c \in Clients : subs[c] > 0}
 
@@ -77,28 +86,28 @@ Subscribe(c) ==
     /\ Open /\ c \in live /\ subs[c] < MaxSubs
     /\ subs' = [subs EXCEPT ![c] = @ + 1]
     /\ wants' = [wants EXCEPT ![c] = @ + 1]
-    /\ UNCHANGED <<aborted, running, owner_alive, live, notified, dropped, stored,
+    /\ UNCHANGED <<seen, aborted, running, owner_alive, live, notified, dropped, stored,
                    users, dep, maker_alive, steps>>
 
 Unsubscribe(c) ==
     /\ running /\ c \in live /\ subs[c] > 0
     /\ subs' = [subs EXCEPT ![c] = IF Bug = "unsubscribe_keeps_entry" THEN @ ELSE @ - 1]
     /\ wants' = [wants EXCEPT ![c] = @ - 1]
-    /\ UNCHANGED <<aborted, running, owner_alive, live, notified, dropped, stored,
+    /\ UNCHANGED <<seen, aborted, running, owner_alive, live, notified, dropped, stored,
                    users, dep, maker_alive, steps>>
 
 \* Client c adds a listener or an abort algorithm.
 Use(c) ==
     /\ Open /\ c \in live /\ c \notin users
     /\ users' = users \cup {c}
-    /\ UNCHANGED <<aborted, running, owner_alive, live, subs, wants, notified,
+    /\ UNCHANGED <<seen, aborted, running, owner_alive, live, subs, wants, notified,
                    dropped, stored, dep, maker_alive, steps>>
 
 \* Client c removes its listener.
 Unuse(c) ==
     /\ Open /\ c \in users
     /\ users' = users \ {c}
-    /\ UNCHANGED <<aborted, running, owner_alive, live, subs, wants, notified,
+    /\ UNCHANGED <<seen, aborted, running, owner_alive, live, subs, wants, notified,
                    dropped, stored, dep, maker_alive, steps>>
 
 \* AbortSignal.any/1 makes the dependent signal. The signal keeps it in its
@@ -106,7 +115,7 @@ Unuse(c) ==
 Depend ==
     /\ Open /\ dep = "none"
     /\ dep' = "running"
-    /\ UNCHANGED <<aborted, running, owner_alive, live, subs, wants, notified,
+    /\ UNCHANGED <<seen, aborted, running, owner_alive, live, subs, wants, notified,
                    dropped, stored, users, maker_alive, steps>>
 
 \* The controller aborts the signal. Each subscriber gets the abort. The
@@ -122,13 +131,13 @@ Abort ==
     /\ stored' = TRUE
     /\ dep' = IF dep = "running" THEN "aborted" ELSE dep
     /\ steps' = "run"
-    /\ UNCHANGED <<owner_alive, live, dropped, users, maker_alive>>
+    /\ UNCHANGED <<seen, owner_alive, live, dropped, users, maker_alive>>
 
 \* The steps of the abort end, or the process that runs them stops.
 StepsEnd ==
     /\ steps = "run"
     /\ steps' = "ended"
-    /\ UNCHANGED <<aborted, running, owner_alive, live, subs, wants, notified,
+    /\ UNCHANGED <<seen, aborted, running, owner_alive, live, subs, wants, notified,
                    dropped, stored, users, dep, maker_alive>>
 
 \* After the steps, the process of the signal and the process of the
@@ -136,19 +145,19 @@ StepsEnd ==
 SignalStop ==
     /\ aborted /\ running /\ steps = "ended" /\ Bug # "keeps_after_abort"
     /\ running' = FALSE
-    /\ UNCHANGED <<aborted, owner_alive, live, subs, wants, notified, dropped,
+    /\ UNCHANGED <<seen, aborted, owner_alive, live, subs, wants, notified, dropped,
                    stored, users, dep, maker_alive, steps>>
 
 DepStop ==
     /\ dep = "aborted" /\ steps = "ended"
     /\ dep' = "stopped"
-    /\ UNCHANGED <<aborted, running, owner_alive, live, subs, wants, notified,
+    /\ UNCHANGED <<seen, aborted, running, owner_alive, live, subs, wants, notified,
                    dropped, stored, users, maker_alive, steps>>
 
 OwnerStop ==
     /\ owner_alive
     /\ owner_alive' = FALSE
-    /\ UNCHANGED <<aborted, running, live, subs, wants, notified, dropped, stored,
+    /\ UNCHANGED <<seen, aborted, running, live, subs, wants, notified, dropped, stored,
                    users, dep, maker_alive, steps>>
 
 \* Client c stops. The signal removes its subscriptions, its listener, and
@@ -159,13 +168,13 @@ ClientStop(c) ==
     /\ subs' = [subs EXCEPT ![c] = 0]
     /\ wants' = [wants EXCEPT ![c] = 0]
     /\ users' = users \ {c}
-    /\ UNCHANGED <<aborted, running, owner_alive, notified, dropped, stored, dep,
+    /\ UNCHANGED <<seen, aborted, running, owner_alive, notified, dropped, stored, dep,
                    maker_alive, steps>>
 
 MakerStop ==
     /\ maker_alive
     /\ maker_alive' = FALSE
-    /\ UNCHANGED <<aborted, running, owner_alive, live, subs, wants, notified,
+    /\ UNCHANGED <<seen, aborted, running, owner_alive, live, subs, wants, notified,
                    dropped, stored, users, dep, steps>>
 
 \* The linger time of the dependent signal is complete, after its maker
@@ -173,7 +182,7 @@ MakerStop ==
 DepExpire ==
     /\ dep = "running" /\ ~maker_alive
     /\ dep' = "stopped"
-    /\ UNCHANGED <<aborted, running, owner_alive, live, subs, wants, notified,
+    /\ UNCHANGED <<seen, aborted, running, owner_alive, live, subs, wants, notified,
                    dropped, stored, users, maker_alive, steps>>
 
 \* The linger time of a signal that has no use is complete. The signal
@@ -187,23 +196,43 @@ Expire ==
     /\ dropped' = dropped \cup Subscribed
     /\ subs' = NoSubs
     /\ wants' = NoSubs
-    /\ UNCHANGED <<aborted, owner_alive, live, notified, stored, users, dep, maker_alive,
+    /\ UNCHANGED <<seen, aborted, owner_alive, live, notified, stored, users, dep, maker_alive,
                    steps>>
 
-\* The store removes the reason after the linger time. With the linger
-\* time :infinity, it removes the reason after 5000 ms. With the bug
-\* "reason_forever", it keeps the reason with no limit.
+\* The store removes the reason after the linger time, and only after the
+\* process of the signal stopped. With the linger time :infinity, the
+\* linger time is 5000 ms. With the bug "reason_forever", it keeps the
+\* reason with no limit. With the bug "sweep_running", it removes the
+\* reason also while the process runs the steps of the abort.
 Sweep ==
     /\ stored /\ Bug # "reason_forever"
+    /\ (~running \/ Bug = "sweep_running")
     /\ stored' = FALSE
-    /\ UNCHANGED <<aborted, running, owner_alive, live, subs, wants, notified,
+    /\ UNCHANGED <<seen, aborted, running, owner_alive, live, subs, wants, notified,
                    dropped, users, dep, maker_alive, steps>>
+
+\* The result of a read: the signal aborted when the store has its reason,
+\* or when its process stopped. With the bug "read_no_alive_check", the
+\* read uses only the store.
+ReadResult ==
+    IF stored \/ (~running /\ Bug # "read_no_alive_check") THEN "aborted" ELSE "open"
+
+\* A process reads the state. The read is right when "open" comes only for
+\* a signal that did not abort, and "aborted" only for a signal that
+\* aborted or stopped. A signal that stopped has no abort: no process can
+\* abort it, and its reason is the default reason.
+Read ==
+    /\ seen' = IF ReadResult = "open"
+                   THEN IF aborted THEN "wrong" ELSE "right"
+                   ELSE IF aborted \/ ~running THEN "right" ELSE "wrong"
+    /\ UNCHANGED <<aborted, running, owner_alive, live, subs, wants, notified,
+                   dropped, stored, users, dep, maker_alive, steps>>
 
 Next ==
     \/ \E c \in Clients :
           Subscribe(c) \/ Unsubscribe(c) \/ Use(c) \/ Unuse(c) \/ ClientStop(c)
     \/ Depend \/ Abort \/ StepsEnd \/ SignalStop \/ DepStop
-    \/ OwnerStop \/ MakerStop \/ DepExpire \/ Expire \/ Sweep
+    \/ OwnerStop \/ MakerStop \/ DepExpire \/ Expire \/ Sweep \/ Read
     \/ UNCHANGED vars
 
 Spec ==
@@ -228,6 +257,7 @@ TypeOK ==
     /\ dep \in {"none", "running", "aborted", "stopped"}
     /\ maker_alive \in BOOLEAN
     /\ steps \in {"idle", "run", "ended"}
+    /\ seen \in {"none", "right", "wrong"}
 
 \* Only a client that is alive has a subscription, and only to a signal that
 \* runs.
@@ -270,6 +300,9 @@ NoOrphan == (~owner_alive /\ live = {} /\ ~maker_alive) ~> ~running
 NoInterest ==
     /\ ~owner_alive /\ wants = NoSubs /\ users = {} /\ dep # "running"
 UnusedStops == NoInterest ~> (~running \/ ~NoInterest)
+
+\* A read with no call to the process of the signal gives its state.
+ReadIsRight == seen # "wrong"
 
 \* The store does not keep the reason of an abort with no limit.
 ReasonIsRemoved == stored ~> ~stored

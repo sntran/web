@@ -6,6 +6,12 @@ defmodule Web.AbortSignal.Reasons do
   # of a signal stops when the signal aborts, thus a later call to
   # `Web.AbortSignal.reason/1` reads the reason here.
   #
+  # A row also stays while the process that wrote it is alive: the process
+  # of a signal is alive while the steps of its abort run, and a read of the
+  # state of the signal uses the row and no call (see `read_state/1` in
+  # `Web.AbortSignal`). Of the rows of one process that is alive, only the
+  # last one stays after its end time.
+  #
   # Only this process writes to the table, and each process can read it.
   # The process of a signal writes its reason with a call: the key of the
   # row is the reference of the signal and the pid of that process. Thus a
@@ -29,6 +35,14 @@ defmodule Web.AbortSignal.Reasons do
   catch
     # The application is not started.
     :exit, _reason -> :ok
+  end
+
+  @doc "Tells if the store has a reason of the signal `ref` of the process `pid`."
+  @spec member?(reference(), pid()) :: boolean()
+  def member?(ref, pid) do
+    :ets.member(@table, {ref, pid})
+  rescue
+    ArgumentError -> false
   end
 
   @doc "The reason of the signal `ref` of the process `pid`, or `nil`."
@@ -72,12 +86,26 @@ defmodule Web.AbortSignal.Reasons do
   # does not start more sweeps.
   @impl true
   def handle_info({:sweep, timer}, timer) do
-    expired = [{{:_, :_, :"$1"}, [{:<, :"$1", now()}], [true]}]
-    :ets.select_delete(@table, expired)
+    expired = [{{{:_, :"$1"}, :_, :"$2"}, [{:<, :"$2", now()}], [{{:"$1", :"$2", :"$_"}}]}]
+
+    @table
+    |> :ets.select(expired)
+    |> Enum.group_by(fn {writer, _end_time, _row} -> writer end)
+    |> Enum.each(fn {writer, rows} -> sweep(writer, rows) end)
+
     {:noreply, sweep_later()}
   end
 
   def handle_info(_message, timer), do: {:noreply, timer}
+
+  # The expired rows of `writer`. A process that is alive keeps its last row.
+  defp sweep(writer, rows) do
+    rows = Enum.sort_by(rows, fn {_writer, end_time, _row} -> end_time end, :desc)
+    rows = if alive?(writer), do: tl(rows), else: rows
+    Enum.each(rows, fn {_writer, _end_time, row} -> :ets.delete_object(@table, row) end)
+  end
+
+  defp alive?(pid), do: node(pid) == node() and Process.alive?(pid)
 
   defp sweep_later do
     timer = make_ref()
@@ -99,16 +127,21 @@ defmodule Web.AbortSignal do
 
   The fields `aborted` and `reason` show only the state of a signal at the
   time that the struct was made. Use `aborted?/1` and `reason/1` to read
-  the current state.
+  the current state. `aborted?/1`, `reason/1`, and `throw_if_aborted/1` do
+  not wait for the process of the signal, as the attributes of the
+  Standard read a flag: they read the store of the reasons and the life
+  of the process. For a signal on a different node, they make one call to
+  its process.
 
   A signal that is not aborted is a small process. It stops when the process
   that made it stops and no process is subscribed to it, has a listener on
   it, or depends on it. It also stops after its abort. The reason of an
-  aborted signal stays available for the linger time
-  (`config :web, linger: ms`, 5000 ms by default), and for 5000 ms with the
-  linger time `:infinity`. After that time, `reason/1` gives the default
-  reason, a `Web.DOMException` with the name `AbortError`. Only the process
-  of a signal can keep its reason: a different process cannot change it.
+  aborted signal stays available while the steps of the abort run, and for
+  the linger time (`config :web, linger: ms`, 5000 ms by default), and for
+  5000 ms with the linger time `:infinity`. After that time, `reason/1`
+  gives the default reason, a `Web.DOMException` with the name
+  `AbortError`. Only the process of a signal can keep its reason: a
+  different process cannot change it.
 
   ## Events
 
@@ -937,19 +970,7 @@ defmodule Web.AbortSignal do
   def aborted?(%__MODULE__{aborted: true}), do: true
   def aborted?(%__MODULE__{lazy: {_sequence, source}}), do: aborted?(source)
 
-  def aborted?(%__MODULE__{pid: pid} = signal) when is_pid(pid) do
-    case subscribe(signal) do
-      {:error, :aborted} ->
-        true
-
-      {:ok, subscription} ->
-        try do
-          match?({:error, :aborted, _reason}, receive_abort(subscription, 0, true))
-        after
-          unsubscribe(subscription)
-        end
-    end
-  end
+  def aborted?(%__MODULE__{pid: pid} = signal) when is_pid(pid), do: read_state(signal) != nil
 
   def aborted?(_), do: false
 
@@ -969,19 +990,9 @@ defmodule Web.AbortSignal do
   def reason(%__MODULE__{lazy: {_sequence, source}}), do: reason(source)
 
   def reason(%__MODULE__{pid: pid} = signal) when is_pid(pid) do
-    case subscribe(signal) do
-      {:error, :aborted} ->
-        receive_signal_reason(signal)
-
-      {:ok, subscription} ->
-        try do
-          case receive_abort(subscription, 0, true) do
-            {:error, :aborted, reason} -> reason
-            :ok -> nil
-          end
-        after
-          unsubscribe(subscription)
-        end
+    case read_state(signal) do
+      {:aborted, reason} -> reason
+      nil -> nil
     end
   end
 
@@ -1454,21 +1465,34 @@ defmodule Web.AbortSignal do
   defp any_abort_result(%__MODULE__{lazy: {_sequence, nil}}), do: nil
   defp any_abort_result(%__MODULE__{lazy: {_sequence, source}}), do: any_abort_result(source)
 
-  defp any_abort_result(%__MODULE__{} = signal) do
+  defp any_abort_result(%__MODULE__{pid: pid} = signal) when is_pid(pid), do: read_state(signal)
+  defp any_abort_result(_signal), do: nil
+
+  # The state of a signal with a process: `nil`, or `{:aborted, reason}`.
+  # The steps "throw if aborted", and the getters `aborted` and `reason`,
+  # read the state, and do not wait for a different process. Thus the read
+  # makes no call to the process of the signal. The process keeps the
+  # reason in `Web.AbortSignal.Reasons` before it is aborted (see `mark/3`),
+  # and the row stays while the process is alive. Thus a signal whose
+  # process is alive, and that has no row, did not abort. A signal whose
+  # process stopped is aborted: no process can abort it now, and its reason
+  # is the default reason after the linger time. The specification is the
+  # action `Read` of `tla/AbortSignal.tla`.
+  defp read_state(%__MODULE__{ref: ref, pid: pid} = signal) when node(pid) == node() do
+    if Reasons.member?(ref, pid) or not Process.alive?(pid),
+      do: {:aborted, receive_signal_reason(signal)}
+  end
+
+  # The store of the reasons is on the node of the signal: a call to the
+  # process of the signal reads the state.
+  defp read_state(signal) do
     case subscribe(signal) do
       {:ok, subscription} ->
-        try do
-          case receive_abort(subscription, 0, true) do
-            {:error, :aborted, reason} -> {:aborted, reason}
-            :ok -> nil
-          end
-        after
-          unsubscribe(subscription)
-        end
+        :ok = unsubscribe(subscription)
+        nil
 
       {:error, :aborted} ->
-        reason = reason(signal)
-        if(is_nil(reason), do: nil, else: {:aborted, reason})
+        {:aborted, receive_signal_reason(signal)}
     end
   end
 end

@@ -438,7 +438,9 @@ pipe, a lock request, the opening handshake of a `WebSocketStream`, and a
 listener. `AbortSignal.timeout/1` aborts with a `TimeoutError`, and
 `AbortSignal.any/1` aborts when one of its signals aborts. A signal is an
 `EventTarget`: the listeners of its event `abort` run in the process that
-aborts it, before `AbortController.abort/2` returns.
+aborts it, before `AbortController.abort/2` returns. `AbortSignal.aborted?/1`,
+`AbortSignal.reason/1`, and `AbortSignal.throw_if_aborted/1` do not wait for
+the process of the signal.
 
 ```elixir
 use Web

@@ -671,4 +671,20 @@ defmodule Web.Security.FormsTest do
       end
     end
   end
+
+  describe "audit L-22: a blob URL of a file of a live form" do
+    setup do
+      put_setting(:max_body_size, Application.get_env(:web, :max_body_size, :infinity))
+      :ok
+    end
+
+    test "reads the stream of the file one time, under max_body_size" do
+      response = form(multipart([file("f", :binary.copy("a", 2_000))]))
+      file = FormData.get(await(Response.form_data(response)), "f")
+      Application.put_env(:web, :max_body_size, 1_000)
+
+      error = assert_raise Web.TypeError, fn -> URL.create_object_url(file) end
+      assert %Web.TypeError{cause: {:max_body_size, 1_000}} = error.cause
+    end
+  end
 end

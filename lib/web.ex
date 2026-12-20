@@ -549,7 +549,9 @@ defmodule Web do
     - `http:` and `https:` - an HTTP request on a pool of connections.
     - `blob:` - the blob of a URL from `Web.URL.create_object_url/1`. A
       `Range` header of one range gives the status 206 and the bytes of the
-      range.
+      range. The steps of the Standard apply also to a suffix length that
+      is larger than the blob: `bytes=-15` of 10 bytes gives the last 5
+      bytes and `Content-Range: bytes -5-9/10`.
     - `about:` - `about:blank` gives the status 200, the header
       `Content-Type: text/html;charset=utf-8`, and an empty body. Each
       other `about:` URL gives a network error.

@@ -1562,7 +1562,9 @@ at the limit. A match never gives a wrong result.
 
 `Web.Blob`, `Web.File`, and `Web.FormData` are the containers of the File
 API and of the XMLHttpRequest Standard. `URL.create_object_url/1` gives a
-`blob:` URL that `fetch` can read.
+`blob:` URL that `fetch` can read. For a file of a live form, the function
+reads the stream of the file one time, under the setting `max_body_size`:
+each fetch of the URL then gives the same bytes.
 
 ```elixir
 use Web

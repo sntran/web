@@ -2949,6 +2949,25 @@ All notable changes to this project are documented in this file.
   gave it, for example `host: a.example` and `host: b.example`, or
   `host: a.com/x`: a proxy in front of the server and the server could
   route the request to different hosts. (audit L-4)
+- `Web.URL.create_object_url/1` of a file of a live form reads the stream
+  of the file one time, under the setting `max_body_size`, and the URL
+  gets a file with these bytes, as a blob of the File API has bytes that
+  do not change. Each fetch of the URL gives the same bytes, and
+  `Content-Length` is their size. A stream that a reader read before, a
+  stream that fails, and a larger file raise `Web.TypeError`. Before, the
+  URL kept the stream: the first fetch gave `content-length: 0` with all
+  the bytes of the file (300,000 bytes in the test), the second fetch gave
+  no bytes, and the fetch read all the file into the memory of its caller,
+  with no limit. (audit L-22)
+- A value of a `Range` header of a `blob:` URL with more than 19 digits
+  after its leading zeros counts as 10^19, which is larger than the size
+  of each blob, as the limit of a `Content-Length` of HTTP/1.1. The
+  response is the response of the Fetch Standard: only the text of
+  `Content-Range` for such a suffix length has 10^19 in the place of the
+  length. Before, a value of 2.1 million digits raised `SystemLimitError`
+  out of `Web.fetch/2`. A suffix length larger than the blob, and
+  `bytes=-0`, keep the result of the steps of the Standard (`bytes=-15` of
+  10 bytes gives `bytes -5-9/10` and the last 5 bytes). (audit L-23)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

@@ -1040,6 +1040,16 @@ defmodule Web.URL do
   URL is revoked, as the File API revokes the URLs of a document that
   goes away.
 
+  A blob has bytes that do not change, as the File API specifies. A file
+  of a live form of `Web.FormData` has its bytes in a stream that a
+  reader can read one time only: the function reads that stream to its
+  end, one time, and the URL gets a file with these bytes. Thus each
+  fetch of the URL gives the same bytes, and the header `Content-Length`
+  has their size. The setting `max_body_size` limits the read. A stream
+  that a reader took or read before, a stream that fails, and a larger
+  file raise `Web.TypeError`. The file of the call keeps its stream, and
+  that stream has no more bytes.
+
   ## Examples
 
       iex> url = Web.URL.create_object_url(Web.Blob.new(["hello"]))
@@ -1050,6 +1060,7 @@ defmodule Web.URL do
   """
   @spec create_object_url(Web.Blob.t() | Web.File.t()) :: String.t()
   def create_object_url(%blob_type{} = blob) when blob_type in [Web.Blob, Web.File] do
+    blob = static_blob!(blob)
     url = "blob:null/" <> uuid()
     :ok = BlobURLStore.add(url, blob)
     url
@@ -1058,6 +1069,24 @@ defmodule Web.URL do
   def create_object_url(object) do
     raise Web.TypeError, "The object of a blob URL must be a Blob, got: #{inspect(object)}"
   end
+
+  # A blob of the File API has bytes that do not change. A file of a live
+  # form has its bytes in a stream that a reader can read one time only:
+  # the URL gets a file with the bytes of that stream, read now, one time.
+  # The setting `max_body_size` limits the read, as for `Web.Blob.bytes/1`.
+  defp static_blob!(%Web.File{stream: %Web.ReadableStream{} = stream} = file) do
+    case Web.Promise.wait(Web.Body.__read_all_bytes__(stream, & &1)) do
+      {:fulfilled, bytes} ->
+        %{file | parts: [bytes], size: byte_size(bytes), stream: nil}
+
+      {:rejected, reason} ->
+        raise Web.TypeError,
+          message: "The bytes of the file of a live form are not available.",
+          cause: reason
+    end
+  end
+
+  defp static_blob!(blob), do: blob
 
   @doc """
   Revokes a blob URL, as `URL.revokeObjectURL(url)` of the File API. A

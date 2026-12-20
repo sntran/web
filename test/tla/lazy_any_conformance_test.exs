@@ -388,6 +388,18 @@ defmodule Web.TLA.LazyAnyConformanceTest do
     end
   end
 
+  # The process of L with no use stops after the linger time.
+  defp run(:wait, model, system) do
+    Enum.reduce(gens(), model, fn gen, model ->
+      if SpecModel.enabled?(model, "Expire", [gen]) do
+        assert_down(real_pid(system, gen))
+        SpecModel.step!(model, "Expire", [gen])
+      else
+        model
+      end
+    end)
+  end
+
   defp follow_row(model, system, source) do
     if SpecModel.get(model, "row")[source] != 0 and
          not Reasons.member?(source_ref(system, source), source_pid(system, source)),
@@ -404,18 +416,6 @@ defmodule Web.TLA.LazyAnyConformanceTest do
   end
 
   defp record(_system, %{"use" => "none"}, reply), do: assert(reply == nil)
-
-  # The process of L with no use stops after the linger time.
-  defp run(:wait, model, system) do
-    Enum.reduce(gens(), model, fn gen, model ->
-      if SpecModel.enabled?(model, "Expire", [gen]) do
-        assert_down(real_pid(system, gen))
-        SpecModel.step!(model, "Expire", [gen])
-      else
-        model
-      end
-    end)
-  end
 
   defp start_actions do
     [{"Start", []}, {"Join", []}] ++

@@ -17,17 +17,24 @@ defmodule Web.URLPattern.Init do
   @doc false
   # Returns the init with atom keys. A key can also be a string, and the
   # base URL can also be `:baseURL` or `"baseURL"`. Raises `Web.TypeError`
-  # for a value that is not a string.
+  # for a value that is not a string, and for a string that is not valid
+  # UTF-8, as `Web.URL.new/2` does.
   @spec normalize(map()) :: %{optional(atom()) => String.t()}
   def normalize(input) when is_map(input) do
     Enum.reduce(input, %{}, fn {key, value}, acc ->
       case {key_name(key), value} do
         {nil, _value} -> acc
         {_name, nil} -> acc
-        {name, value} when is_binary(value) -> Map.put(acc, name, value)
+        {name, value} when is_binary(value) -> Map.put(acc, name, valid_utf8!(value, name))
         {name, _value} -> raise Web.TypeError, "The #{name} of a URLPatternInit is not a string."
       end
     end)
+  end
+
+  defp valid_utf8!(value, name) do
+    if String.valid?(value),
+      do: value,
+      else: raise(Web.TypeError, "The #{name} of a URLPatternInit is not valid UTF-8.")
   end
 
   defp key_name(key) when key in @components, do: key

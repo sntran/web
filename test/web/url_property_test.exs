@@ -5,7 +5,7 @@ defmodule Web.URLPropertyTest do
   use ExUnitProperties
 
   alias Web.URL
-  alias Web.URL.Punycode
+  alias Web.URL.{IP, Punycode}
   alias Web.URLSearchParams
 
   # ---------------------------------------------------------------------------
@@ -124,19 +124,16 @@ defmodule Web.URLPropertyTest do
 
   property "the ASCII form of a valid host does not change when it is converted again" do
     check all(host <- host()) do
-      if Punycode.valid_host?(host) do
-        ascii = Punycode.host_to_ascii(host)
-
-        assert Punycode.valid_host?(ascii)
-        assert Punycode.host_to_ascii(ascii) == ascii
+      with {:ok, ascii} <- Punycode.to_ascii(host) do
+        assert Punycode.to_ascii(ascii) == {:ok, ascii}
       end
     end
   end
 
-  property "the host conversion gives a result for each text, and does not raise" do
+  property "the host parser gives a result for each text, and does not raise" do
     check all(text <- one_of([string(:printable, max_length: 20), binary(max_length: 12)])) do
-      assert is_boolean(Punycode.valid_host?(text))
-      assert is_binary(Punycode.host_to_ascii(text))
+      assert match?({:ok, host} when is_binary(host), IP.parse_host(text, "https:")) or
+               IP.parse_host(text, "https:") == :error
     end
   end
 
@@ -145,11 +142,7 @@ defmodule Web.URLPropertyTest do
   # does not include it.
   property "the conversion ignores the case of the letters" do
     check all(host <- filter(host(), &(not String.contains?(&1, "ς")))) do
-      assert Punycode.valid_host?(String.upcase(host)) == Punycode.valid_host?(host)
-
-      if Punycode.valid_host?(host) do
-        assert Punycode.host_to_ascii(String.upcase(host)) == Punycode.host_to_ascii(host)
-      end
+      assert Punycode.to_ascii(String.upcase(host)) == Punycode.to_ascii(host)
     end
   end
 

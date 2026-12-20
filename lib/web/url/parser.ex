@@ -74,32 +74,21 @@ defmodule Web.URL.Parser do
     end
   end
 
+  # An input with a special scheme, and a base. When the base has the same
+  # scheme, the URL Standard reads the rest of the input as a URL relative
+  # to the base: the file state for "file", and the special relative or
+  # authority state for each other special scheme. Thus the rest goes to
+  # the steps of an input with no scheme, which read it as a reference
+  # with no scheme: a second scheme in it is a part of the path. For
+  # example, "http:https://evil.example/" with the base
+  # "http://good.example/dir/" gives
+  # "http://good.example/dir/https://evil.example/".
   defp build_special_relative(rest, scheme, base) do
     base_href = href_from_base(base)
 
-    with {:ok, base_scheme, _rest} <- split_scheme(base_href),
-         true <- Ascii.downcase(base_scheme) == Ascii.downcase(scheme) do
-      if scheme == "file" and file_windows_drive_reference?(rest) do
-        build_file_drive_reference(rest, base_file_host(base_href))
-      else
-        normalized_base = normalize_for_scheme(base_href, base_scheme)
-        normalized_rest = Encoding.normalize_special_path_separators(rest, true)
-        merged = URI.merge(URIParser.parse(normalized_base), URIParser.parse(normalized_rest))
-
-        authority_present? =
-          Enum.any?([
-            not is_nil(merged.host),
-            not is_nil(merged.authority),
-            authority_present_in_input?(normalized_rest),
-            authority_present_in_input?(normalized_base)
-          ])
-
-        merged
-        |> build_fields(scheme, authority_present?, URI.to_string(merged))
-      end
-    else
-      _ ->
-        build_special_relative_fallback(rest, scheme)
+    case split_scheme(base_href) do
+      {:ok, ^scheme, _rest} -> build_relative(rest, base_href)
+      _other -> build_special_relative_fallback(rest, scheme)
     end
   end
 
@@ -134,7 +123,7 @@ defmodule Web.URL.Parser do
        password: "",
        hostname: "",
        port: "",
-       pathname: Encoding.percent_encode_non_ascii(pathname),
+       pathname: normalize_path("", protocol, pathname),
        search: normalized_search,
        fragment: normalized_fragment,
        search_params: Web.URLSearchParams.__parse__(normalized_search || ""),
@@ -368,11 +357,10 @@ defmodule Web.URL.Parser do
     )
   end
 
+  # `input` starts with a scheme.
   defp authority_present_in_input?(input) do
-    case split_scheme(input) do
-      {:ok, _scheme, rest} -> String.starts_with?(rest, "//")
-      :error -> String.starts_with?(input, "//")
-    end
+    {:ok, _scheme, rest} = split_scheme(input)
+    String.starts_with?(rest, "//")
   end
 
   defp search_present_in_input?(input) do
@@ -411,7 +399,6 @@ defmodule Web.URL.Parser do
     end
   end
 
-  defp extract_explicit_port(_port, "file:", _normalize_default?), do: :error
   defp extract_explicit_port(port, _protocol, _normalize_default?) when port > 65_535, do: :error
 
   defp extract_explicit_port(port, protocol, normalize_default?) do
@@ -426,12 +413,11 @@ defmodule Web.URL.Parser do
 
     merged =
       base_uri
-      |> URI.merge(URIParser.parse(normalized_source))
+      |> URI.merge(URIParser.parse_reference(normalized_source))
       |> preserve_file_drive_root(base_uri, normalized_source, scheme)
 
     authority_present? =
-      authority_present_in_input?(normalized_source) or
-        authority_present_in_input?(normalized_base) or
+      authority_present_in_input?(normalized_base) or
         not is_nil(merged.host) or not is_nil(merged.authority)
 
     merged
@@ -449,7 +435,7 @@ defmodule Web.URL.Parser do
       if String.starts_with?(normalized_source, "//") do
         ""
       else
-        IP.normalize_host(base_host || "", "file:")
+        base_host
       end
 
     {:ok,
@@ -488,10 +474,15 @@ defmodule Web.URL.Parser do
 
   defp starts_with_windows_drive_letter?(_value), do: false
 
+  # The host of a file base URL. A base that is not a valid URL, such as
+  # "file://h:1/", is a failure.
   defp base_file_host(base_href) do
-    base_href
-    |> URIParser.parse()
-    |> Map.get(:host, "")
+    host = authority_host(URIParser.parse(base_href).authority || "", "file:")
+
+    case IP.parse_host(host, "file:") do
+      {:ok, hostname} -> {:ok, hostname}
+      :error -> {:error, "Invalid base URL"}
+    end
   end
 
   defp search_from_uri(%URI{} = uri, source, protocol) do
@@ -547,7 +538,7 @@ defmodule Web.URL.Parser do
        ) do
     cond do
       file_windows_drive_reference?(rest) and
-          (is_nil(base) or String.starts_with?(rest, "//")) ->
+          (is_nil(base) or String.starts_with?(normalized_rest, "//")) ->
         build_file_drive_reference(rest, "")
 
       String.starts_with?(normalized_rest, ".//") ->
@@ -578,11 +569,11 @@ defmodule Web.URL.Parser do
 
   defp build_special_absolute(rest, scheme, base, normalized, normalized_rest, authority_present?) do
     cond do
-      is_nil(base) and special_authority_repair_needed?(normalized_rest) ->
-        build_repaired_special_source(scheme, normalized_rest)
-
       not is_nil(base) and not String.starts_with?(rest, "//") ->
         build_special_relative(rest, scheme, base)
+
+      special_authority_repair_needed?(normalized_rest) ->
+        build_repaired_special_source(scheme, normalized_rest)
 
       true ->
         parse_and_build_fields(normalized, scheme, authority_present?)
@@ -602,20 +593,31 @@ defmodule Web.URL.Parser do
     end
   end
 
+  # A reference that starts with two slashes has a host: the file slash
+  # state goes to the file host state, and the base gives nothing to it.
   defp build_file_relative(source, base_href) do
-    if file_windows_drive_reference?(source) do
-      build_file_drive_reference(source, base_file_host(base_href))
-    else
-      build_relative_with_base_scheme(source, base_href, "file")
+    normalized_source = normalize_for_scheme(source, "file")
+
+    cond do
+      String.starts_with?(normalized_source, "//") ->
+        parse("file:" <> normalized_source)
+
+      file_windows_drive_reference?(source) ->
+        with {:ok, base_host} <- base_file_host(base_href) do
+          build_file_drive_reference(source, base_host)
+        end
+
+      true ->
+        build_relative_with_base_scheme(source, base_href, "file")
     end
   end
 
   defp build_relative_for_scheme(source, base_href, scheme) do
     normalized_source = normalize_for_scheme(source, scheme)
 
-    case relative_resolution_mode(base_href, normalized_source, scheme) do
-      :repair_special ->
-        build_repaired_special_source(scheme, normalized_source)
+    case relative_resolution_mode(base_href, normalized_source) do
+      :authority ->
+        parse(scheme <> ":" <> normalized_source)
 
       :opaque_self ->
         parse(base_href)
@@ -631,16 +633,16 @@ defmodule Web.URL.Parser do
     end
   end
 
-  defp relative_resolution_mode(base_href, normalized_source, scheme) do
+  # A reference that starts with "//" has an authority: the relative slash
+  # state of the URL Standard goes to the authority state. Thus the
+  # reference gives the URL of the scheme and the reference, and a host
+  # that is not valid, such as the empty host after "@" in "//@", is a
+  # failure. The base gives nothing to it.
+  defp relative_resolution_mode(base_href, normalized_source) do
     cond do
-      special_scheme?(scheme) and String.starts_with?(normalized_source, "///") ->
-        :repair_special
-
-      opaque_base_reference?(base_href) ->
-        opaque_relative_mode(normalized_source)
-
-      true ->
-        :merge
+      opaque_base_reference?(base_href) -> opaque_relative_mode(normalized_source)
+      String.starts_with?(normalized_source, "//") -> :authority
+      true -> :merge
     end
   end
 
@@ -667,9 +669,12 @@ defmodule Web.URL.Parser do
     end
   end
 
+  # The special authority slashes state and the special authority ignore
+  # slashes state of the URL Standard skip each "/" and "\\" after the
+  # scheme. An input with no authority after them, such as "http:" or
+  # "http:?x", stays: the host parser gives a failure.
   defp special_authority_repair_needed?(normalized_rest) do
-    normalized_rest != "" and not String.starts_with?(normalized_rest, "//") and
-      not String.starts_with?(normalized_rest, "?") and
+    normalized_rest != "" and not String.starts_with?(normalized_rest, "?") and
       not String.starts_with?(normalized_rest, "#")
   end
 
@@ -697,11 +702,34 @@ defmodule Web.URL.Parser do
       fragment: fragment_from_uri(uri, source),
       username: username,
       password: password,
-      host: uri.host || "",
       authority: uri.authority || "",
+      host: authority_host(uri.authority || "", protocol),
       authority_present?: authority_present?
     }
   end
+
+  # The host of an authority, as the URL Standard reads it. The file host
+  # state reads all the authority: a file URL has no credentials and no
+  # port, thus "@" and ":" go to the host parser, which gives a failure.
+  # For each other scheme, the host state reads the text after the last
+  # "@", up to the first ":" that is not in brackets. An IPv6 address keeps
+  # its brackets: only a host that starts with "[" is an IPv6 address.
+  defp authority_host(authority, "file:"), do: authority
+  defp authority_host(authority, _protocol), do: authority_host(authority)
+
+  defp authority_host(authority) do
+    host_port = authority |> String.split("@") |> List.last()
+    binary_part(host_port, 0, host_end(host_port, false, 0))
+  end
+
+  defp host_end(<<?:, _rest::binary>>, false, index), do: index
+  defp host_end(<<?[, rest::binary>>, _brackets?, index), do: host_end(rest, true, index + 1)
+  defp host_end(<<?], rest::binary>>, _brackets?, index), do: host_end(rest, false, index + 1)
+
+  defp host_end(<<_char, rest::binary>>, brackets?, index),
+    do: host_end(rest, brackets?, index + 1)
+
+  defp host_end(<<>>, _brackets?, index), do: index
 
   defp encode_userinfo(userinfo) do
     userinfo
@@ -735,26 +763,21 @@ defmodule Web.URL.Parser do
          host: host,
          protocol: protocol
        }) do
-    if valid_special_authority?(authority) and valid_bracketed_special_host?(authority, host) and
-         (protocol == "file:" or host != "") and IP.valid_host?(host, protocol) do
-      {:ok, IP.normalize_host(host, protocol), true}
+    with true <- valid_special_authority?(authority),
+         {:ok, hostname} <- IP.parse_host(host, protocol),
+         true <- protocol == "file:" or hostname != "" do
+      {:ok, hostname, true}
     else
-      :error
+      _failure -> :error
     end
   end
 
   defp resolve_non_special_field_hostname(%{authority: authority, host: host, protocol: protocol}) do
-    valid_authority? = valid_non_special_authority?(authority, host)
-
-    cond do
-      valid_authority? and ipv6_host?(host) ->
-        {:ok, IP.normalize_host(host, protocol), false}
-
-      valid_authority? and IP.valid_opaque_host?(host) ->
-        {:ok, IP.normalize_opaque_host(host), false}
-
-      true ->
-        :error
+    with true <- valid_non_special_authority?(authority),
+         {:ok, hostname} <- IP.parse_host(host, protocol) do
+      {:ok, hostname, false}
+    else
+      _failure -> :error
     end
   end
 
@@ -805,21 +828,7 @@ defmodule Web.URL.Parser do
 
   defp file_drive_root_mode(_merged_path, _base_path, _source), do: :unchanged
 
-  defp ipv6_host?(host) do
-    match?({:ok, _}, :inet.parse_ipv6strict_address(String.to_charlist(host)))
-  end
-
-  defp valid_bracketed_special_host?(authority, host) do
-    host_port = authority |> String.split("@") |> List.last()
-
-    if String.contains?(host_port, ["[", "]"]) do
-      match?({:ok, _}, :inet.parse_ipv6strict_address(String.to_charlist(host)))
-    else
-      true
-    end
-  end
-
-  defp valid_non_special_authority?(authority, host) do
+  defp valid_non_special_authority?(authority) do
     host_port = authority |> String.split("@") |> List.last()
 
     cond do
@@ -827,7 +836,7 @@ defmodule Web.URL.Parser do
         not String.contains?(authority, "@")
 
       String.contains?(host_port, ["[", "]"]) ->
-        bracketed_host_port?(host_port) and host != ""
+        bracketed_host_port?(host_port)
 
       String.contains?(host_port, ":") ->
         [host_part, port] = String.split(host_port, ":", parts: 2)

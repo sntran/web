@@ -303,7 +303,8 @@ defmodule Web.URLTest do
   test "an error in the setter of protocol and in a blob origin does not raise" do
     url = URL.new("https://example.com/")
 
-    # The new protocol makes a URL that is not valid: the URL does not change.
+    # A file URL with an empty host keeps its scheme, as the URL Standard
+    # specifies: the URL does not change.
     file = URL.new("file:///test")
     assert URL.protocol(file, "https") == file
     assert URL.protocol(URL.protocol(url, "wss")) == "wss:"

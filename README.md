@@ -1594,6 +1594,11 @@ server gets it.
 host. `Web.URLSearchParams` keeps the sequence of its pairs.
 `Web.URLPattern` matches URLs, as the URL Pattern Standard specifies.
 
+A setter of `Web.URL` converts its value as Web IDL converts a value to a
+`USVString`: the bytes that are not UTF-8 become U+FFFD. `URL.new/2` and
+`URLPattern.new/2` raise `Web.TypeError` for a string that is not valid
+UTF-8, and a match of `Web.URLPattern` with such a string gives no match.
+
 ```elixir
 use Web
 alias Web.URLPattern

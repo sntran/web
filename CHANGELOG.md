@@ -3254,6 +3254,66 @@ All notable changes to this project are documented in this file.
   not UTF-8, which a parse of the body changed to U+FFFD. Now `append/4`
   and a parse give the same entries, as `Web.URLSearchParams` does (found
   in the check of the audit item about non-UTF-8 text).
+- The host parser of `Web.URL` follows the URL Standard. Only a host that
+  starts with `[` is an IPv6 address. After the percent-decode, a host
+  with `:`, `[`, or `]` is a failure. Thus `http://%3A%3A1/`,
+  `http://%5B%3A%3A1%5D/`, and `https://%3A%3Affff%3A127.0.0.1/x` are
+  failures, and the setters `host` and `hostname` do not change the URL
+  for the value `%3A%3A1`, or for `::1`. The hostname of `Web.URLPattern`
+  has the same rules. Before, these hosts were `[::1]` and
+  `[::ffff:7f00:1]`: a filter that looked for `[` or `::1` in the text did
+  not find the loopback address, and a parser that follows the Standard
+  refused the URL. (audit H-3)
+- A host in brackets must be an IPv6 address: `foo://[evil.com]/` is a
+  failure. Before, it gave the host `evil.com`. The host of a `file:` URL
+  is all the authority, as the "file host state" specifies: thus
+  `file://https://evil/` is a failure, where before it gave
+  `file://https//evil/`. (audit L-27)
+- A host that ends in a number after the mapping of UTS #46 must be an
+  IPv4 address: `http://１.２.３.４.５/` is a failure. Before, it gave the
+  host `1.2.3.4.5`, because the check for a number was before the
+  mapping. (audit L-11)
+- A URL that starts with the scheme of its base, with no two slashes
+  after the scheme, is relative to the base, as the "special relative or
+  authority state" and the "relative state" of the URL Standard specify. A
+  second scheme in it is a part of the path. With the base
+  `http://good.example/dir/page`, `http:https://evil.example/x` gives
+  `http://good.example/dir/https://evil.example/x`. Before, it gave
+  `https://evil.example/x`, `http:file:///etc/passwd` gave a `file:` URL,
+  and `file:http://evil.example/` with a `file:` base gave an `http:` URL:
+  a part of a system that examined a link with a parser of the Standard,
+  and this library, went to different hosts and schemes. Also,
+  `http:///x` with no base gives `http://x/`, as the Standard specifies.
+  Before, it was a failure. (audit H-2)
+- A reference that starts with two slashes has an authority, also with a
+  base: `//@`, `//:`, `//::1`, and `//a@` with a special base are
+  failures, and `//@/C|/x` with a `file:` base is a failure. Before, the
+  first four gave the base URL, and the last gave `file:///C:/x`. (audit
+  L-27)
+- The path of a URL with an empty host, such as `foo:///x/../y/./z`, gets
+  the steps of each other path: the dot segments go away, and the path
+  percent-encode set applies. `foo:///x/../y/./z` gives the path `/y/z`,
+  and `foo:///<script>` gives `foo:///%3Cscript%3E`. Before, the path did
+  not change: the `Web.URLPattern` with the protocol `app` and the
+  pathname `/public/*` matched `app:///public/../admin/secret`. (audit
+  M-5)
+- The setter `search` of `Web.URL` removes only the byte `?` at the start
+  of the value. Before, it removed the first grapheme: thus `"?\u0301x"`
+  gave the query `x`, with no combining mark. Now it gives `%CC%81x`, as
+  the URL Standard specifies. (audit second pass, item 8)
+- Each setter of `Web.URL` converts its value as Web IDL converts a value
+  to a `USVString`: each sequence of bytes that is not valid UTF-8 becomes
+  U+FFFD, as the module documentation tells. Before, the setters
+  `username` and `password` percent-encoded the bytes
+  (`http://%FF@a.example/`), and the other setters raised
+  `Web.TypeError`. `Web.URL.new/2` still raises `Web.TypeError` for such
+  text. (audit review, text that is not UTF-8)
+- `Web.URLPattern.test/3` and `exec/3` give no match for a map with a
+  string that is not valid UTF-8, and `Web.URLPattern.new/2` raises
+  `Web.TypeError` for such a string, as `Web.URL.new/2` does. Before,
+  `test/3` and `exec/3` raised `FunctionClauseError` for a hostname, a
+  pathname, a search, or a hash, and matched a username or a password
+  with the bytes, and `new/2` raised `UnicodeConversionError`. (audit L-6)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

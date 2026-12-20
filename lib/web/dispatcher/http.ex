@@ -306,6 +306,11 @@ defmodule Web.Dispatcher.HTTP do
   # Redirects: the "HTTP-redirect fetch" procedure of the Fetch Standard
   # ---------------------------------------------------------------------------
 
+  # Step 5 of "HTTP-redirect fetch": two `Location` fields give the
+  # location URL failure, and failure is a network error.
+  defp follow_redirect(_request, _status, :failure, _redirect_count),
+    do: {:error, :redirect_invalid_location}
+
   defp follow_redirect(_request, _status, _location, redirect_count)
        when redirect_count >= @max_redirects do
     {:error, :too_many_redirects}
@@ -355,15 +360,18 @@ defmodule Web.Dispatcher.HTTP do
     headers = redirect_headers(request, next_url)
 
     cond do
+      # Step 11 of "HTTP-redirect fetch" comes before step 12: a body from a
+      # stream cannot be sent a second time, thus a redirect that is not 303
+      # is a network error, also when the method becomes GET (301 and 302
+      # for POST).
+      status != 303 and request.body != nil and is_nil(request.body_source) ->
+        {:error, :redirect_stream_body}
+
       method_becomes_get?(status, request.method) ->
         {:ok, next_request(request, next_url, "GET", drop_body_headers(headers), nil)}
 
       is_nil(request.body) ->
         {:ok, next_request(request, next_url, request.method, headers, nil)}
-
-      # A body from a stream cannot be sent a second time.
-      is_nil(request.body_source) ->
-        {:error, :redirect_stream_body}
 
       true ->
         {:ok, next_request(request, next_url, request.method, headers, request.body_source)}

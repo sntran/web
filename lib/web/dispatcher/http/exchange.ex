@@ -1380,10 +1380,14 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   defp response_event({:headers, headers}, %{kind: :head} = state) do
     Process.put(@head, :off)
 
+    # "Extract header list values": the field `Location` has one value
+    # only. Two fields or more give failure, and the redirect is a network
+    # error, as the Fetch Standard specifies.
     location =
-      case List.keyfind(headers, "location", 0) do
-        {_name, value} -> value
-        nil -> nil
+      case for({"location", value} <- headers, do: value) do
+        [] -> nil
+        [value] -> value
+        _values -> :failure
       end
 
     kind = response_kind(state, location)
@@ -1553,11 +1557,11 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   defp emit(event), do: Process.put(@events, :queue.in(event, Process.get(@events)))
 
   defp response_kind(%{status: status, redirect: "error"}, location)
-       when status in @redirect_statuses and is_binary(location),
+       when status in @redirect_statuses and location != nil,
        do: :redirect_error
 
   defp response_kind(%{status: status, redirect: "follow"}, location)
-       when status in @redirect_statuses and is_binary(location),
+       when status in @redirect_statuses and location != nil,
        do: :discard
 
   defp response_kind(%{status: status, method: method}, _location)

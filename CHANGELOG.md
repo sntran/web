@@ -2982,6 +2982,18 @@ All notable changes to this project are documented in this file.
   and in the messages of errors. The error of
   `Web.URL.create_object_url/1` for an object that is not a blob gives the
   type of the object, not its value. (audit L-26)
+- A redirect that is not 303, for a request with a body from a stream, is
+  a network error with the cause `:redirect_stream_body`, as step 11 of
+  "HTTP-redirect fetch" of the Fetch Standard specifies. Before, a 301 or
+  a 302 for `POST` changed the method to `GET` first, and the redirect
+  continued with no body. undici also checks the body first. (audit L-37)
+- A redirect response with two `Location` fields or more is a network
+  error with the cause `:redirect_invalid_location` in the mode
+  `"follow"`, and `:redirect_error` in the mode `"error"`. Before, `fetch`
+  followed the first field, and the mode `"error"` gave the response. The
+  Fetch Standard gives failure for two values of a field that has one
+  value ("extract header list values"). The mode `"manual"` gives the
+  response, as before. (audit Informational 1)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

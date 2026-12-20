@@ -2923,6 +2923,26 @@ All notable changes to this project are documented in this file.
   `connect_timeout: :infinity`), and to each fetch of `Web.EventSource`.
   The specification `tla/HeadersTimeout.tla` has the design.
 
+- The brotli decoder in Elixir has a budget of steps for each run, and
+  the content decoder of `fetch` counts these steps in the work of a
+  pull. A loop of a header of a meta-block costs one step for each entry:
+  the values of a context map, the inverse move-to-front transform, the
+  code lengths, and the entries of the tables. The transform uses a binary
+  of 256 bytes, not a list. The pulls of one message of the process of a
+  request share one budget, also when each pull gives a small piece.
+  Before, a meta-block of 462 bytes with a context map of 16,384 values
+  used 4.6 million reductions for one byte of output, and one pull did the
+  work of all the meta-blocks of its input: a body of 265 KB used 2.6
+  billion reductions (49 s) in one pull, and an abort with
+  `AbortSignal.timeout(1_000)` settled after 9.9 s. Now one pull of this
+  body uses 0.9 million reductions (29 ms) at most, approximately as a
+  pull of a normal body (0.7 million), and the abort settles 26 ms after
+  the signal. The promise of `fetch` also settles at the end of its wait
+  for the body when small pieces of the body continue to come: before, it
+  waited for the end of the decode. The specification
+  `tla/DecoderWork.tla` counts the steps of the decoder, and the pulls of
+  one message. (audit H-1)
+
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a
   task of that event loop, as the steps "processResponse" of the Fetch

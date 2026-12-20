@@ -37,10 +37,11 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # stream of the request goes back to the server only for the bytes that
   # left the process: see `flow/1`.
   #
-  # One pull of the content decoder does a limited quantity of work. A pull
-  # that did its work and has no output yet sends the message `@decode` to
-  # the process, and the next pull comes when the process handles that
-  # message. Thus the process answers the messages that came first, for
+  # One message of the process does a limited quantity of work of the
+  # content decoder: the pulls of one drain share the budget of one pull,
+  # and the budget counts the steps of the brotli decoder also. A drain
+  # that spent its budget sends the message `@decode` to the process, and
+  # the next pull comes when the process handles that message. Thus the process answers the messages that came first, for
   # example an abort, between two pulls. While the decoder has this work,
   # the process does not read its socket: the decoder keeps one message of
   # the network at most. See `tla/DecoderWork.tla`.
@@ -1511,32 +1512,43 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   # The decoder gives its pieces while the process has less than the limit
   # of bytes that no reader took. Thus a small compressed chunk that expands
-  # much does not fill the memory. A pull that did its work with no output
-  # gives the next pull to a message: see `yield/1`.
-  defp drain(%{kind: :body, decoder: decoder} = state) when decoder != nil do
-    if Process.get(@inflight) >= @limit do
-      state
-    else
-      case ContentDecoder.pull(decoder) do
-        {:piece, piece, decoder} ->
-          emit_piece(piece)
-          drain(%{state | decoder: decoder})
+  # much does not fill the memory. The pulls of one drain share the budget
+  # of one pull: a pull that gives a small piece gives the units that it
+  # did not use to the next pull. When the budget is spent, the next pull
+  # goes to a message: see `yield/1`. Thus one message of the process does
+  # the work of one budget at most, also when each pull gives one byte.
+  defp drain(%{kind: :body, decoder: decoder} = state) when decoder != nil,
+    do: drain(state, ContentDecoder.budget())
 
-        {:more, decoder} ->
-          %{state | decoder: decoder}
+  defp drain(state), do: state
 
-        {:done, decoder} ->
-          finished(%{state | decoder: decoder})
+  defp drain(state, budget) do
+    cond do
+      Process.get(@inflight) >= @limit ->
+        state
 
-        {:yield, decoder} ->
-          yield(%{state | decoder: decoder})
-      end
+      budget <= 0 ->
+        yield(state)
+
+      true ->
+        case ContentDecoder.pull(state.decoder, budget) do
+          {:piece, piece, decoder, left} ->
+            emit_piece(piece)
+            drain(%{state | decoder: decoder}, left)
+
+          {:more, decoder} ->
+            %{state | decoder: decoder}
+
+          {:done, decoder} ->
+            finished(%{state | decoder: decoder})
+
+          {:yield, decoder} ->
+            yield(%{state | decoder: decoder})
+        end
     end
   rescue
     error in ContentDecoder.Error -> state |> stop() |> failed(error)
   end
-
-  defp drain(state), do: state
 
   # The decoder has more work. The message `@decode` goes to the end of the
   # mailbox: the process handles the messages before it first. The mailbox

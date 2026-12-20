@@ -6,15 +6,18 @@ defmodule Web.TLA.DecoderWorkConformanceTest do
   # The test process is the process of the request: it calls the functions
   # of the exchange, as `Web.Dispatcher.HTTP` does, and it handles the
   # messages of its mailbox in their sequence. The body has the codings
-  # `br, br`: the first decoder gives many bytes that the second decoder
-  # drops, after the end of its stream. Thus a chunk of a few bytes needs
-  # many pulls, and gives no output. A server of the test sends each chunk
-  # when the test asks.
+  # `br, br`. The chunks of the first decoder have the meta-blocks of
+  # `Web.TestBrotliBomb`: each meta-block needs much work of the decoder,
+  # and gives one byte. The second decoder gives these bytes (a meta-block
+  # with no compression), or drops them (a meta-block of metadata). Thus a
+  # chunk of a few KiB needs many units of work, with output or with no
+  # output. A server of the test sends each chunk when the test asks.
   #
   # The test makes a random list of steps. It does each step on the
   # exchange and on the specification, and it compares the messages of the
-  # mailbox, the flag of the exchange, the mode of the socket, and the
-  # pulls that the decoder needs.
+  # mailbox, the flag of the exchange, the mode of the socket, the units of
+  # work that the decoder has, and the output. It also measures the
+  # reductions of each message: the work of one message has a limit.
   use ExUnit.Case, async: true
   use ExUnitProperties
 
@@ -22,18 +25,43 @@ defmodule Web.TLA.DecoderWorkConformanceTest do
   alias Web.Dispatcher.HTTP.Exchange
   alias Web.Internal.ContentDecoder
   alias Web.Test.SpecModel
+  alias Web.TestBrotliBomb, as: Bomb
   alias Web.TestBrotliWriter, as: B
 
   @decode {Exchange, :decode}
 
-  # One pull gives 4 pieces of 64 KiB to the second decoder.
-  @pull_bytes 262_144
-  @max_work 6
-  @constants [{"Chunks = 2", "Chunks = 4"}, {"MaxWork = 4", "MaxWork = #{@max_work}"}]
+  @max_work 4
+  @constants [{"Chunks = 2", "Chunks = 3"}, {"MaxWork = 4", "MaxWork = #{@max_work}"}]
+
+  # The meta-blocks of a chunk of `work` units: a chunk of 0 meta-blocks
+  # needs one unit. `setup_all` examines these numbers.
+  @meta_blocks %{1 => 0, 2 => 3, 3 => 5, 4 => 7}
+
+  # The most reductions of one message. One unit of work of the crafted
+  # chunks takes approximately 700,000 reductions.
+  @max_reductions 2_000_000
+
+  setup_all do
+    decoder = start_decoder()
+
+    # A decoder that pulled many times with no input has a larger debt of
+    # steps: the number of units does not change.
+    pulled = Enum.reduce(1..20, decoder, fn _index, decoder -> idle(decoder) end)
+
+    for {work, count} <- @meta_blocks, output? <- [false, true], decoder <- [decoder, pulled] do
+      chunk = chunk(count, output?)
+      assert units(ContentDecoder.push(decoder, chunk)) == work - 1
+    end
+
+    :ok
+  end
 
   defp command do
+    send = tuple({constant("ServerSend"), integer(1..@max_work), boolean()})
+
     one_of([
-      tuple({constant("ServerSend"), integer(1..@max_work)}),
+      send,
+      send,
       constant("Handle"),
       constant("Handle"),
       constant("Handle"),
@@ -43,7 +71,7 @@ defmodule Web.TLA.DecoderWorkConformanceTest do
   end
 
   property "the exchange gives the work of its decoder to its mailbox as the specification permits" do
-    check all(commands <- list_of(command(), max_length: 40), max_runs: 100) do
+    check all(commands <- list_of(command(), max_length: 40), max_runs: 60) do
       server = start_server()
       start_exchange(server)
 
@@ -74,46 +102,93 @@ defmodule Web.TLA.DecoderWorkConformanceTest do
   # The body
   # ---------------------------------------------------------------------------
 
+  # A meta-block of metadata of `length` bytes. It ends at a byte boundary.
+  defp metadata(0), do: [{0, 1}, {3, 2}, {0, 1}, {0, 2}, :align]
+  defp metadata(length), do: [{0, 1}, {3, 2}, {0, 1}, {1, 2}, {length - 1, 8}, :align]
+
   # The first bytes of the body: the window, and a meta-block with no
-  # compression that holds the stream of the second decoder. That stream is
-  # empty and ends. Thus the second decoder drops each byte after it.
+  # compression that holds the first byte of the second stream: its window,
+  # and an empty meta-block of metadata.
   defp preamble do
-    inner = B.bytes([B.window(16), B.last_empty()])
+    inner = B.bytes([B.window(16), metadata(0)])
     B.bytes([B.window(16), B.header(false, byte_size(inner), true), :align, {:bytes, inner}])
   end
 
-  # A chunk whose decode needs `work` pulls: a meta-block of zeros, and a
-  # meta-block of one byte with no compression. The second meta-block ends
-  # at a byte boundary, thus the chunk ends at a byte boundary.
-  defp chunk(work) do
-    size = (work - 1) * @pull_bytes + div(@pull_bytes, 2)
-    {literal, _literals} = B.simple([0], 256)
-    {command, commands} = B.simple([399], 704)
-    {distance, distances} = B.simple([16], 64)
+  # A chunk of `count` crafted meta-blocks. A meta-block with no
+  # compression first gives the header of a meta-block of the second
+  # stream: with no compression when `output?` is true, else of metadata.
+  # The crafted meta-blocks and a last meta-block of one byte with no
+  # compression give its bytes. Thus the chunk ends at a byte boundary, and
+  # each stream also.
+  defp chunk(count, output?) do
+    inner =
+      if output?,
+        do: B.bytes([B.header(false, count + 1, true), :align]),
+        else: B.bytes(metadata(count + 1))
 
     B.bytes([
-      B.header(false, size),
-      B.one_of_each(literal, command, distance),
-      [B.symbol(commands, 399), {size - 1 - 2118, 24}, B.symbol(distances, 16), {0, 1}],
+      B.header(false, byte_size(inner), true),
+      :align,
+      {:bytes, inner},
+      List.duplicate(Bomb.meta_block(), count),
       B.header(false, 1, true),
       :align,
-      {:bytes, <<0>>}
+      {:bytes, "A"}
     ])
   end
 
-  # The pulls that the decoder needs: each pull with the result `:yield`
-  # is one unit of work, and the last pull is one unit. The decoder has no
-  # side effect: the test pulls a copy.
-  defp pulls(decoder, count \\ 0) do
-    case ContentDecoder.pull(decoder) do
-      {:yield, decoder} -> pulls(decoder, count + 1)
-      {:more, _decoder} -> count
+  defp start_decoder do
+    decoder = ContentDecoder.new([{"content-encoding", "br, br"}])
+    idle(ContentDecoder.push(decoder, preamble()))
+  end
+
+  # The units of work that the decoder needs: each drain of the exchange
+  # that yields is one unit, and the last drain is one unit. A drain pulls
+  # the decoder with the budget of one pull, and pulls again with the rest
+  # of the budget after each piece. The decoder has no side effect: the test
+  # drains a copy. The process keeps the units of each decoder that it
+  # examined: the exchange does the same drains, thus the next decoder of
+  # the exchange is one of them.
+  defp units(decoder) do
+    key = {__MODULE__, :erlang.phash2(decoder)}
+
+    with nil <- Process.get(key) do
+      decoders = drains(decoder, [])
+      count = length(decoders)
+
+      decoders
+      |> Enum.with_index()
+      |> Enum.each(fn {after_drain, index} ->
+        Process.put({__MODULE__, :erlang.phash2(after_drain)}, index)
+      end)
+
+      Process.put(key, count)
+      count
+    end
+  end
+
+  # The decoders after each drain that yields, the last first.
+  defp drains(decoder, acc) do
+    case drain(decoder, ContentDecoder.budget()) do
+      {:yield, decoder} -> drains(decoder, [decoder | acc])
+      :more -> acc
+    end
+  end
+
+  defp drain(decoder, budget) when budget <= 0, do: {:yield, decoder}
+
+  defp drain(decoder, budget) do
+    case ContentDecoder.pull(decoder, budget) do
+      {:piece, _piece, decoder, left} -> drain(decoder, left)
+      {:yield, decoder} -> {:yield, decoder}
+      {:more, _decoder} -> :more
     end
   end
 
   # A copy of the decoder after its work.
   defp idle(decoder) do
     case ContentDecoder.pull(decoder) do
+      {:piece, _piece, decoder} -> idle(decoder)
       {:yield, decoder} -> idle(decoder)
       {:more, decoder} -> decoder
     end
@@ -205,38 +280,43 @@ defmodule Web.TLA.DecoderWorkConformanceTest do
 
   # The server sends a chunk. A test step sends one chunk at a time: the
   # socket gives one message for each chunk, as in the specification.
-  defp run({"ServerSend", work}, model, server) do
-    if SpecModel.enabled?(model, "ServerSend", [work]) and SpecModel.get(model, "kernel") == [] do
-      data = chunk(work)
-      # The chunk needs `work` pulls on a decoder with no work.
-      assert pulls(ContentDecoder.push(idle(exchange().decoder), data)) == work - 1
-      server_send(server, data)
-      model |> SpecModel.step!("ServerSend", [work]) |> deliver()
+  defp run({"ServerSend", work, output?}, model, server) do
+    if SpecModel.enabled?(model, "ServerSend", [work, output?]) and
+         SpecModel.get(model, "kernel") == [] do
+      server_send(server, chunk(Map.fetch!(@meta_blocks, work), output?))
+      model |> SpecModel.step!("ServerSend", [work, output?]) |> deliver()
     else
       model
     end
   end
 
-  # The process handles the first message of its mailbox.
+  # The process handles the first message of its mailbox. The work of the
+  # message has a limit, and the message gives output when the
+  # specification does a unit of work with output.
   defp run("Handle", model, _server) do
     if SpecModel.enabled?(model, "Handle") do
+      before = SpecModel.get(model, "work") + data_work(SpecModel.get(model, "mailbox"))
+      {:reductions, start} = Process.info(self(), :reductions)
+
       receive do
-        {:tcp, _socket, _data} = message ->
-          :handled = Exchange.handle(message)
-          assert Exchange.next() == :none
-
-        @decode ->
-          :handled = Exchange.handle(@decode)
-
+        {:tcp, _socket, _data} = message -> :handled = Exchange.handle(message)
+        @decode -> :handled = Exchange.handle(@decode)
         # A reader takes the bytes that it has: the decoder pulls.
-        :read ->
-          Exchange.credit(0)
-
-        :abort ->
-          Exchange.close()
+        :read -> Exchange.credit(0)
+        :abort -> Exchange.close()
       end
 
-      model |> SpecModel.step!("Handle") |> deliver()
+      {:reductions, stop} = Process.info(self(), :reductions)
+      assert stop - start < @max_reductions
+      model = SpecModel.step!(model, "Handle")
+
+      unless SpecModel.get(model, "stopped") do
+        done = before - SpecModel.get(model, "work")
+        output? = SpecModel.get(model, "output") and done > 0
+        assert events() != [] == output?
+      end
+
+      deliver(model)
     else
       model
     end
@@ -257,6 +337,22 @@ defmodule Web.TLA.DecoderWorkConformanceTest do
       SpecModel.step!(model, "Abort")
     else
       model
+    end
+  end
+
+  # The units of work of a message of the socket at the head of the mailbox.
+  defp data_work([["data", work, _output?] | _rest]), do: work
+  defp data_work(_mailbox), do: 0
+
+  # The pieces that the exchange gave. The test gives no credit for them:
+  # a credit drains the decoder. The pieces of a run are few bytes.
+  defp events do
+    case Exchange.next() do
+      {:ok, {:data, piece}} ->
+        [piece | events()]
+
+      :none ->
+        []
     end
   end
 
@@ -286,8 +382,8 @@ defmodule Web.TLA.DecoderWorkConformanceTest do
       assert decoding == SpecModel.get(model, "decoding")
 
       # The specification counts the units of work. The decoder after a
-      # yield needs one pull less than the units that it has.
-      assert pulls(state.decoder) == max(SpecModel.get(model, "work") - 1, 0)
+      # yield needs one drain less than the units that it has.
+      assert units(state.decoder) == max(SpecModel.get(model, "work") - 1, 0)
 
       socket = Conn.get_socket(state.conn)
       {:ok, [active: active]} = :inet.getopts(socket, [:active])

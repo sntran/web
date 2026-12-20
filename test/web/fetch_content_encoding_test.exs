@@ -11,6 +11,7 @@ defmodule Web.FetchContentEncodingTest do
   alias Web.Internal.Brotli.Encoder, as: Brotli
   alias Web.Internal.ContentDecoder
   alias Web.Test.BanditServer
+  alias Web.TestBrotliBomb, as: Bomb
   alias Web.TestBrotliWriter, as: B
 
   @table __MODULE__
@@ -424,6 +425,38 @@ defmodule Web.FetchContentEncodingTest do
 
       assert {:rejected, %DOMException{name: "AbortError"}} =
                Promise.wait(ReadableStreamDefaultReader.read(reader))
+    end
+
+    # Each meta-block of `Web.TestBrotliBomb` gives one byte, but needs
+    # approximately 50,000 steps of the decoder. Before the budget of
+    # steps, the first pull did the work of all the meta-blocks of the
+    # body: the promise of the fetch and the abort waited for its end. A
+    # body of 265 KB took 48 s.
+    test "an abort stops the decode of brotli meta-blocks with large headers", %{base: base} do
+      body = Bomb.stream(Bomb.count_for(1_000_000))
+      url = serve(base, %{headers: [{"content-encoding", "br"}], chunks: {:full, body}})
+      controller = AbortController.new()
+
+      start = System.monotonic_time(:millisecond)
+      promise = fetch(url, signal: controller.signal)
+      response = await(promise)
+      reader = ReadableStream.get_reader(response.body)
+      assert %{value: chunk} = await(ReadableStreamDefaultReader.read(reader))
+      read = System.monotonic_time(:millisecond)
+      assert chunk |> to_string() |> String.trim_leading("A") == ""
+
+      ref = Process.monitor(promise.pid)
+      AbortController.abort(controller)
+      aborted = System.monotonic_time(:millisecond)
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}, 5_000
+      stopped = System.monotonic_time(:millisecond)
+
+      assert {:rejected, %DOMException{name: "AbortError"}} =
+               Promise.wait(ReadableStreamDefaultReader.read(reader))
+
+      # The decode of all the body takes more than 10 s.
+      assert read - start < 2_000
+      assert stopped - aborted < 2_000
     end
 
     test "the promise of the fetch fulfils while the decoder works", %{base: base} do

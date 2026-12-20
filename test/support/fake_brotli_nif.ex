@@ -26,6 +26,7 @@ defmodule Web.TestFakeBrotliNif do
              @ring 100_000
              @take 40_000
              @slice 16
+             @steps 16_384
 
              def decoder_create do
                :counters.add(:persistent_term.get(Web.TestFakeBrotliNif), 1, 1)
@@ -95,9 +96,13 @@ defmodule Web.TestFakeBrotliNif do
 
              defp drain(%{state: :running, output: output} = state)
                   when byte_size(output) < @ring do
-               case Decoder.run(state.decoder, @ring - byte_size(output)) do
+               case Decoder.run(state.decoder, @ring - byte_size(output), @steps) do
                  {:output, piece, decoder} ->
                    drain(%{state | decoder: decoder, output: output <> piece})
+
+                 # The C library has no budget of steps.
+                 {:yield, decoder} ->
+                   drain(%{state | decoder: decoder})
 
                  {:more, decoder} ->
                    %{state | decoder: decoder}

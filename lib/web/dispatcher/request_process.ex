@@ -367,9 +367,14 @@ defmodule Web.Dispatcher.RequestProcess do
     max(div(until - System.monotonic_time(:microsecond) + 999, 1_000), 0)
   end
 
+  # The time can end while pieces come: for example the content decoder
+  # gives a small piece for each pull of a body that takes long to decode.
   defp collect_event({:data, piece}, body, until) do
     body = add_piece(body, piece)
-    if body.size >= @held_high_water_mark, do: settle_held(body), else: collect(body, until)
+
+    if body.size >= @held_high_water_mark or collect_wait(until) == 0,
+      do: settle_held(body),
+      else: collect(body, until)
   end
 
   # The body is complete: it goes in the struct, and the process stops.

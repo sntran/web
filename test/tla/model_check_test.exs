@@ -1127,6 +1127,14 @@ defmodule Web.TLA.ModelCheckTest do
       assert_violates(SpecModel.check("DecoderWork", bug("no_yield")), "AbortPrompt")
     end
 
+    test "a budget that counts only the bytes of the input is found" do
+      assert_violates(SpecModel.check("DecoderWork", bug("input_bytes")), "AbortPrompt")
+    end
+
+    test "a drain that gives each pull its own budget is found" do
+      assert_violates(SpecModel.check("DecoderWork", bug("pull_budget")), "AbortPrompt")
+    end
+
     test "a message decode that does not pull again is found" do
       assert_violates(SpecModel.check("DecoderWork", bug("no_resume")), "DecodeEnds")
     end

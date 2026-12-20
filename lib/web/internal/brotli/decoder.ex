@@ -6,9 +6,11 @@ defmodule Web.Internal.Brotli.Decoder do
   # brotli.
   #
   # The decoder works on input in chunks of each size. It gives its output in
-  # pieces: `run/2` decodes until the output has `limit` bytes, or until the
-  # decoder needs more input. Thus a small input that expands much does not
-  # become one large binary.
+  # pieces: `run/3` decodes until the output has `limit` bytes, until the
+  # decoder needs more input, or until it did the steps of its budget. Thus
+  # a small input that expands much does not become one large binary, and
+  # a small input that needs much work does not keep the caller for a long
+  # time.
   #
   # ## Steps
   #
@@ -20,6 +22,24 @@ defmodule Web.Internal.Brotli.Decoder do
   # read. The loops that read many symbols (the literals, the code lengths,
   # and the values of a context map) keep their progress in the state. Thus
   # small chunks do not make the decoder read the same bytes again and again.
+  #
+  # ## The budget of steps
+  #
+  # A header of a meta-block can need much work for few bytes of input: for
+  # example 256 block types, a context map of 16,384 values of 0 bits each,
+  # and the inverse move-to-front transform. Thus `run/3` has a budget of
+  # steps. Each step of the state machine costs one step, and each loop
+  # costs one step for each entry that it makes: the values of a context
+  # map, the move-to-front transform, the code lengths, the entries of the
+  # table of a prefix code, and the tables of the block types. The loops of
+  # the values and of the code lengths stop when the budget is spent, and
+  # keep their progress in the state. When the budget is spent, `run/3`
+  # gives the output that it has, or `{:yield, state}`: the caller runs the
+  # decoder again later. `left/1` gives the steps that the run did not use.
+  # A step that the loops cannot stop, for example the transform of one
+  # context map, can use more steps than the budget has: thus the result
+  # can be negative. The commands do not count: each command reads input or
+  # gives output, and the caller counts the input and the output.
   #
   # ## The fast loop
   #
@@ -44,7 +64,7 @@ defmodule Web.Internal.Brotli.Decoder do
   # `hist` has the last bytes of the output: the sliding window, or all the
   # output when it is smaller. A reference to earlier bytes copies from it.
   # `base` is the position of its first byte in the output, and `out` is the
-  # position of the first byte that `run/2` did not give. The decoder appends
+  # position of the first byte that `run/3` did not give. The decoder appends
   # to `hist`, and reads it with functions such as `binary_part/3` only:
   # thus the runtime appends in place, and does not copy the window for each
   # byte. A match of `hist` with a binary pattern makes the next append copy
@@ -64,6 +84,9 @@ defmodule Web.Internal.Brotli.Decoder do
             fast_resolve: 13}
 
   @safe 32
+
+  # The bytes 0 to 255: the start of the inverse move-to-front transform.
+  @identity :binary.list_to_bin(Enum.to_list(0..255))
 
   # The sequence of the code lengths of the code length alphabet, section 3.5.
   @code_length_order {1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15}
@@ -230,6 +253,9 @@ defmodule Web.Internal.Brotli.Decoder do
       blen_l: 0,
       blen_i: 0,
       blen_d: 0,
+      # The steps that the current run can still do: see "The budget of
+      # steps".
+      budget: 0,
       # The prefix codes of the current block types: the literal context
       # (see `literal_contexts/1`), the code of the commands, and the four
       # codes of the distances.
@@ -261,26 +287,39 @@ defmodule Web.Internal.Brotli.Decoder do
   def append(%{bin: bin} = state, data), do: %{state | bin: bin <> data}
 
   @doc """
-  Decodes until the output has `limit` bytes, or until the decoder needs
-  more input. Returns `{:output, piece, state}` with a piece that is not
-  empty, `{:more, state}` when the decoder needs more input, `{:end, state}`
-  after the end of the stream, or `{:error, :invalid}` for data that is not
-  valid.
+  Decodes until the output has `limit` bytes, until the decoder needs more
+  input, or until it did `budget` steps. Returns `{:output, piece, state}`
+  with a piece that is not empty, `{:more, state}` when the decoder needs
+  more input, `{:yield, state}` when the budget is spent and the decoder
+  has no output, `{:end, state}` after the end of the stream, or
+  `{:error, :invalid}` for data that is not valid. After a yield, a run
+  continues the work.
   """
   #
   # An exception of the decoder is also `{:error, :invalid}`: the input
   # controls the state, thus a decoder that cannot continue has data that
   # it cannot decode. The caller then gives the error of data that is not
   # valid, and its process does not stop.
-  @spec run(t(), pos_integer()) ::
-          {:output, binary(), t()} | {:more, t()} | {:end, t()} | {:error, :invalid}
-  def run(state, limit) do
-    loop(state, limit)
+  @spec run(t(), pos_integer(), integer()) ::
+          {:output, binary(), t()}
+          | {:more, t()}
+          | {:yield, t()}
+          | {:end, t()}
+          | {:error, :invalid}
+  def run(state, limit, budget) do
+    loop(%{state | budget: budget}, limit)
   rescue
     _exception -> {:error, :invalid}
   catch
     :throw, {:invalid, _reason} -> {:error, :invalid}
   end
+
+  @doc """
+  The steps of the budget that the last run did not use. The value is
+  negative when the last step used more steps than the budget had.
+  """
+  @spec left(t()) :: integer()
+  def left(%{budget: budget}), do: budget
 
   @doc """
   The number of bytes of input after the end of the stream: data that the
@@ -297,6 +336,9 @@ defmodule Web.Internal.Brotli.Decoder do
       state.step == :end ->
         if pending(state) > 0, do: output(state, limit), else: {:end, state}
 
+      state.budget <= 0 ->
+        if pending(state) > 0, do: output(state, limit), else: {:yield, state}
+
       true ->
         state |> advance(limit) |> next(state, limit)
     end
@@ -307,11 +349,15 @@ defmodule Web.Internal.Brotli.Decoder do
   defp next(:need_more, state, limit),
     do: if(pending(state) > 0, do: output(state, limit), else: {:more, state})
 
+  # Each step costs one step of the budget. A step that finds the end of the
+  # input costs nothing: the state before it stays.
   defp advance(state, limit) do
-    {:ok, step(state, limit)}
+    {:ok, step(spend(state, 1), limit)}
   catch
     :throw, :need_more -> :need_more
   end
+
+  defp spend(%{budget: budget} = state, steps), do: %{state | budget: budget - steps}
 
   defp pending(%{base: base, hist: hist, out: out}), do: base + byte_size(hist) - out
 
@@ -452,7 +498,10 @@ defmodule Web.Internal.Brotli.Decoder do
   # codes come one after the other in a table that has the bits of each
   # index in the reverse sequence. The last step puts each entry at the
   # index of the bits in the sequence of the input.
-  defp build([{symbol, _length}], values), do: {0, 0, {value(values, symbol) <<< 4}}
+  #
+  # Returns `{code, steps}`: the steps are the symbols and the entries of
+  # the tables. See "The budget of steps".
+  defp build([{symbol, _length}], values), do: {{0, 0, {value(values, symbol) <<< 4}}, 1}
 
   defp build(lengths, values) do
     sorted = Enum.sort_by(lengths, fn {symbol, length} -> length <<< 10 ||| symbol end)
@@ -473,10 +522,10 @@ defmodule Web.Internal.Brotli.Decoder do
         {{symbol, length, code >>> (length - root)}, {code + 1, length}}
       end)
 
-    entries =
+    {entries, steps} =
       long
       |> Enum.chunk_by(&elem(&1, 2))
-      |> Enum.reduce(entries, fn group, acc ->
+      |> Enum.reduce({entries, length(sorted) + (1 <<< root)}, fn group, {acc, steps} ->
         {_symbol, longest, _prefix} = List.last(group)
         bits = longest - root
 
@@ -485,10 +534,10 @@ defmodule Web.Internal.Brotli.Decoder do
             repeat(value(values, symbol) <<< 4 ||| length, 1 <<< (longest - length), acc)
           end)
 
-        [{(1 <<< bits) - 1, reversed_table(sub, bits)} | acc]
+        {[{(1 <<< bits) - 1, reversed_table(sub, bits)} | acc], steps + (1 <<< bits)}
       end)
 
-    {(1 <<< root) - 1, root, reversed_table(entries, root)}
+    {{(1 <<< root) - 1, root, reversed_table(entries, root)}, steps}
   end
 
   defp value(nil, symbol), do: symbol
@@ -564,9 +613,12 @@ defmodule Web.Internal.Brotli.Decoder do
     do: complete_code_lengths(state, space, acc)
 
   defp complete_code_lengths(state, space, acc) do
-    if length(acc) == 1 or space == 0,
-      do: {build(acc, nil), state},
-      else: invalid("the code length code is not complete")
+    if length(acc) == 1 or space == 0 do
+      {code, steps} = build(acc, nil)
+      {code, spend(state, steps)}
+    else
+      invalid("the code length code is not complete")
+    end
   end
 
   # One step of the symbol code lengths of a complex prefix code. The state
@@ -617,17 +669,22 @@ defmodule Web.Internal.Brotli.Decoder do
          state}
       end
 
-    continue(next, state)
+    # Each code length costs one step: a repeat code gives many.
+    continue(next, spend(state, elem(next, 4) - symbol))
   end
 
   # A loop continues in the same step while the input cannot end in the
-  # next unit.
-  defp continue(next, %{bin: bin} = state) when byte_size(bin) >= @safe, do: task(next, state)
+  # next unit, and while the budget has steps. Else the task keeps the
+  # progress of the loop.
+  defp continue(next, %{bin: bin, budget: budget} = state)
+       when byte_size(bin) >= @safe and budget > 0,
+       do: task(next, state)
+
   defp continue(next, state), do: %{state | tasks: [next | state.tasks]}
 
   defp put_tree(state, key, lengths) do
-    tree = build(lengths, values(key, state.mb))
-    put_mb(state, :trees, Map.put(state.mb.trees, key, tree))
+    {tree, steps} = build(lengths, values(key, state.mb))
+    put_mb(spend(state, steps), :trees, Map.put(state.mb.trees, key, tree))
   end
 
   # The values in the table of a prefix code.
@@ -794,16 +851,17 @@ defmodule Web.Internal.Brotli.Decoder do
     count = Map.fetch!(state.mb.counts, :l)
     {modes, state} = Enum.map_reduce(1..count, state, fn _type, state -> read(state, 2) end)
     ndirect = ndirect <<< npostfix
+    dvalues = distance_values(npostfix, ndirect)
 
     mb = %{
       state.mb
       | npostfix: npostfix,
         ndirect: ndirect,
-        dvalues: distance_values(npostfix, ndirect),
+        dvalues: dvalues,
         cmodes: List.to_tuple(modes)
     }
 
-    %{state | mb: mb}
+    spend(%{state | mb: mb}, count + tuple_size(dvalues))
   end
 
   defp task({:trees_count, category}, state) do
@@ -840,11 +898,13 @@ defmodule Web.Internal.Brotli.Decoder do
   defp task({:map_values, category, _rle_max, size, size, acc}, state) do
     {transform, state} = read(state, 1)
     values = acc |> Enum.reverse() |> IO.iodata_to_binary()
-    values = if transform == 1, do: inverse_move_to_front(values), else: values
-    put_context_map(state, category, values)
+
+    if transform == 1,
+      do: put_context_map(spend(state, size), category, inverse_move_to_front(values)),
+      else: put_context_map(state, category, values)
   end
 
-  defp task({:map_values, category, rle_max, size, index, acc}, state) do
+  defp task({:map_values, category, rle_max, size, index, acc} = task, state) do
     {code, state} = read_symbol(state, Map.fetch!(state.mb.trees, {:map, category}))
 
     {index, acc, state} =
@@ -862,7 +922,9 @@ defmodule Web.Internal.Brotli.Decoder do
           {index + 1, [code - rle_max | acc], state}
       end
 
-    continue({:map_values, category, rle_max, size, index, acc}, state)
+    # Each value costs one step: a run of zeros gives many.
+    next = {:map_values, category, rle_max, size, index, acc}
+    continue(next, spend(state, index - elem(task, 4)))
   end
 
   # A prefix code of section 3: simple or complex.
@@ -892,7 +954,7 @@ defmodule Web.Internal.Brotli.Decoder do
         for(index <- 1..counts.i, do: {:tree, {:ic, index}, 704}) ++
         for(index <- 1..counts[{:trees, :d}], do: {:tree, {:dt, index}, distance_size})
 
-    %{state | tasks: reads ++ [:commands | state.tasks]}
+    spend(%{state | tasks: reads ++ [:commands | state.tasks]}, length(reads))
   end
 
   defp task(:commands, state) do
@@ -915,6 +977,11 @@ defmodule Web.Internal.Brotli.Decoder do
 
     mb = %{mb | lctxs: literal_contexts(mb), dctxs: distance_contexts(mb)}
 
+    # The tables of the block types have an entry for each value of the
+    # context maps.
+    steps = tuple_size(mb.lit) + tuple_size(mb.ic) + tuple_size(mb.dt)
+    state = spend(state, steps + byte_size(mb.cmap_l) + byte_size(mb.cmap_d))
+
     %{
       state
       | mb: mb,
@@ -932,22 +999,21 @@ defmodule Web.Internal.Brotli.Decoder do
   defp put_block(state, :i, types, count), do: %{state | bt_i: types, blen_i: count}
   defp put_block(state, :d, types, count), do: %{state | bt_d: types, blen_d: count}
 
+  # The inverse move-to-front transform of section 7.3, on a binary of 256
+  # bytes: each value costs the same work, whatever its index.
   defp inverse_move_to_front(values) do
     {values, _mtf} =
-      for <<index <- values>>, reduce: {[], Enum.to_list(0..255)} do
+      for <<index <- values>>, reduce: {[], @identity} do
+        {acc, <<first, _rest::binary>> = mtf} when index == 0 ->
+          {[first | acc], mtf}
+
         {acc, mtf} ->
-          {value, mtf} = move_to_front(mtf, index, [])
-          {[value | acc], mtf}
+          <<before::binary-size(^index), value, rest::binary>> = mtf
+          {[value | acc], <<value, before::binary, rest::binary>>}
       end
 
-    values |> Enum.reverse() |> :binary.list_to_bin()
+    values |> :lists.reverse() |> :binary.list_to_bin()
   end
-
-  defp move_to_front([value | rest], 0, before),
-    do: {value, [value | :lists.reverse(before, rest)]}
-
-  defp move_to_front([head | rest], index, before),
-    do: move_to_front(rest, index - 1, [head | before])
 
   # The value of each distance code, for the entries of its prefix code. A
   # value below 16 is a code of the last distances. Each other value is 16

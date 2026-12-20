@@ -7,6 +7,7 @@ defmodule Web.Internal.ContentDecoderTest do
   alias Web.Internal.Brotli.Encoder, as: Brotli
   alias Web.Internal.ContentDecoder, as: Decoder
   alias Web.Internal.ContentDecoder.Error
+  alias Web.TestBrotliBomb, as: Bomb
   alias Web.TestBrotliWriter, as: B
 
   @codings ["gzip", "x-gzip", "deflate", "raw deflate", "br", "zstd", "deflate, gzip", "gzip, br"]
@@ -222,6 +223,72 @@ defmodule Web.Internal.ContentDecoderTest do
         {yields, {:piece, "hello", _stages}} = count_yields(Decoder.push(decoder(coding), data))
         assert yields >= 3, coding
       end
+    end
+  end
+
+  describe "the work of a pull of brotli" do
+    # Each meta-block of `Web.TestBrotliBomb` needs approximately 50,000
+    # steps of the brotli decoder, and gives one byte. Before the budget of
+    # steps, the first pull did the work of all the meta-blocks of its
+    # input: 2.6 billion reductions for a body of 265 KB.
+    test "a pull of meta-blocks with large headers does a limited quantity of work" do
+      stages = Decoder.finish(Decoder.push(decoder("br"), Bomb.stream(40)))
+      {turns, output, _stages} = turns(stages, @budget)
+      assert output == String.duplicate("A", 40)
+      assert length(turns) > 8
+      assert Enum.max(turns) < 2_000_000
+    end
+
+    # A turn pulls again after each piece, with the budget that the pieces
+    # before did not use, as the process of a request does.
+    property "the pulls of a turn share one budget, and each budget gives the same output" do
+      check all(
+              count <- integer(0..6),
+              options <- member_of([[], [transform: false]]),
+              sizes <- list_of(integer(1..2_000), max_length: 4),
+              budget <- one_of([integer(1..2_000), integer(1..@budget)]),
+              max_runs: 30
+            ) do
+        chunks = split(Bomb.stream(count, options), sizes)
+
+        {turns, output, stages} =
+          Enum.reduce(chunks, {[], "", decoder("br")}, fn chunk, {turns, output, stages} ->
+            {more, piece, stages} = turns(Decoder.push(stages, chunk), budget, :more)
+            {turns ++ more, output <> piece, stages}
+          end)
+
+        {last, piece, _stages} = turns(Decoder.finish(stages), budget, :done)
+        assert output <> piece == String.duplicate("A", count)
+        assert Enum.all?(turns ++ last, &(&1 < 2_000_000))
+      end
+    end
+  end
+
+  # The turns of a process that drains the decoder: each turn pulls with
+  # `budget` units, and pulls again after a piece with the units that are
+  # left. Returns the reductions of each turn, the output, and the stages
+  # after the result `status`.
+  defp turns(stages, budget, status \\ :done), do: turns(stages, budget, status, [], [])
+
+  defp turns(stages, budget, status, turns, output) do
+    {:reductions, start} = Process.info(self(), :reductions)
+    {result, stages, pieces} = turn(stages, budget, [])
+    {:reductions, stop} = Process.info(self(), :reductions)
+    turns = [stop - start | turns]
+    output = [output | pieces]
+
+    case result do
+      :yield -> turns(stages, budget, status, turns, output)
+      ^status -> {Enum.reverse(turns), IO.iodata_to_binary(output), stages}
+    end
+  end
+
+  defp turn(stages, budget, pieces) when budget <= 0, do: {:yield, stages, Enum.reverse(pieces)}
+
+  defp turn(stages, budget, pieces) do
+    case Decoder.pull(stages, budget) do
+      {:piece, piece, stages, left} -> turn(stages, left, [piece | pieces])
+      {status, stages} -> {status, stages, Enum.reverse(pieces)}
     end
   end
 

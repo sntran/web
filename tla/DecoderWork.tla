@@ -5,14 +5,22 @@
 (*                                                                          *)
 (* A chunk of the body can need much work with no output: for example a    *)
 (* small chunk of brotli that expands to many MiB that a later coding     *)
-(* drops. One pull of the decoder does one unit of work at most. A pull   *)
-(* that leaves work sends the message "decode" to the mailbox of the      *)
-(* process, and sets the flag `decoding`. The process handles the messages *)
-(* in their sequence: the message "decode" clears the flag and pulls       *)
-(* again. A message of the reader also pulls. The process asks its socket  *)
-(* for the next message only while the flag is clear. The user can abort   *)
-(* the request: the abort is a message, and the process stops when it     *)
-(* handles it.                                                             *)
+(* drops. A chunk can also need much work for little output: for example *)
+(* a meta-block of brotli with a large context map and one byte of        *)
+(* output. The unit of work is a budget of steps of the decoder: the      *)
+(* steps count the input, the output, and the work of the decoder in its  *)
+(* headers, for example the values of a context map.                      *)
+(*                                                                          *)
+(* The process handles each message with a drain: it pulls the decoder,   *)
+(* and pulls again after each piece of output, while the reader has      *)
+(* space. The pulls of one drain share one unit of work. A drain that     *)
+(* leaves work sends the message "decode" to the mailbox of the process,  *)
+(* and sets the flag `decoding`. The process handles the messages in      *)
+(* their sequence: the message "decode" clears the flag and drains again. *)
+(* A message of the reader also drains. The process asks its socket for   *)
+(* the next message only while the flag is clear. The user can abort the  *)
+(* request: the abort is a message, and the process stops when it handles *)
+(* it.                                                                     *)
 (*                                                                          *)
 (* The module shows that the mailbox has one message "decode" at most,     *)
 (* that the flag tells the truth, that the decoder keeps the work of one   *)
@@ -30,21 +38,25 @@ CONSTANTS
 
 VARIABLES
     sent,       \* the chunks that the server sent
-    kernel,     \* the work of each chunk in the socket, not yet in a message
+    kernel,     \* the chunks in the socket, not yet in a message
     active,     \* TRUE while the socket can send one message
     mailbox,    \* the messages of the process, in their sequence
     handled,    \* the chunks that the process handled
     work,       \* the units of work that the decoder has
+    output,     \* TRUE when each unit of that work gives a piece of output
     decoding,   \* the flag of the process: a message "decode" is on its way
     reading,    \* a message of the reader is in the mailbox
     aborted,    \* the user aborted the request
     stopped,    \* the process stopped
     late        \* the units of work while an abort is in the mailbox
 
-vars == <<sent, kernel, active, mailbox, handled, work, decoding, reading,
-          aborted, stopped, late>>
+vars == <<sent, kernel, active, mailbox, handled, work, output, decoding,
+          reading, aborted, stopped, late>>
 
 Kinds == {"data", "decode", "read", "abort"}
+
+\* A message: its kind, and for a chunk its units of work and its output.
+Message(k) == <<k, 0, FALSE>>
 
 \* The number of messages of the kind k in the sequence s.
 Count(s, k) == Len(SelectSeq(s, LAMBDA m : m[1] = k))
@@ -57,59 +69,66 @@ Init ==
     /\ mailbox = <<>>
     /\ handled = 0
     /\ work = 0
+    /\ output = FALSE
     /\ decoding = FALSE
     /\ reading = FALSE
     /\ aborted = FALSE
     /\ stopped = FALSE
     /\ late = 0
 
-\* The server sends the next chunk: its decode needs w units of work.
-ServerSend(w) ==
+\* The server sends the next chunk: its decode needs w units of work, and
+\* each unit gives a piece of output when p is TRUE.
+ServerSend(w, p) ==
     /\ sent < Chunks
     /\ sent' = sent + 1
-    /\ kernel' = Append(kernel, w)
-    /\ UNCHANGED <<active, mailbox, handled, work, decoding, reading,
+    /\ kernel' = Append(kernel, <<w, p>>)
+    /\ UNCHANGED <<active, mailbox, handled, work, output, decoding, reading,
                    aborted, stopped, late>>
 
 \* The socket sends one message, and waits until the process asks again.
 Deliver ==
     /\ active /\ kernel /= <<>>
-    /\ mailbox' = Append(mailbox, <<"data", Head(kernel)>>)
+    /\ mailbox' = Append(mailbox, <<"data", Head(kernel)[1], Head(kernel)[2]>>)
     /\ kernel' = Tail(kernel)
     /\ active' = FALSE
-    /\ UNCHANGED <<sent, handled, work, decoding, reading, aborted, stopped,
-                   late>>
+    /\ UNCHANGED <<sent, handled, work, output, decoding, reading, aborted,
+                   stopped, late>>
 
 \* The user aborts the request: a message comes to the mailbox.
 Abort ==
     /\ ~aborted /\ ~stopped
     /\ aborted' = TRUE
-    /\ mailbox' = Append(mailbox, <<"abort", 0>>)
-    /\ UNCHANGED <<sent, kernel, active, handled, work, decoding, reading,
-                   stopped, late>>
+    /\ mailbox' = Append(mailbox, Message("abort"))
+    /\ UNCHANGED <<sent, kernel, active, handled, work, output, decoding,
+                   reading, stopped, late>>
 
 \* A reader waits for output, and sends one message at a time.
 Read ==
     /\ ~reading /\ ~stopped /\ work > 0
     /\ reading' = TRUE
-    /\ mailbox' = Append(mailbox, <<"read", 0>>)
-    /\ UNCHANGED <<sent, kernel, active, handled, work, decoding, aborted,
-                   stopped, late>>
+    /\ mailbox' = Append(mailbox, Message("read"))
+    /\ UNCHANGED <<sent, kernel, active, handled, work, output, decoding,
+                   aborted, stopped, late>>
 
 \* The process stops at the abort. The socket closes with it.
 HandleAbort(rest) ==
     /\ stopped' = TRUE
     /\ active' = FALSE
     /\ mailbox' = rest
-    /\ UNCHANGED <<sent, kernel, handled, work, decoding, reading, aborted,
-                   late>>
+    /\ UNCHANGED <<sent, kernel, handled, work, output, decoding, reading,
+                   aborted, late>>
 
 \* The process handles a message of the socket, of the decoder, or of the
-\* reader, and pulls the decoder. A pull does one unit of work. With the bug
-\* "no_yield", a pull does all the work. With the bug "no_resume", the
-\* message "decode" clears the flag and does not pull.
+\* reader, and drains the decoder. A drain does one unit of work. With the
+\* bug "no_yield", a drain does all the work. With the bug "input_bytes",
+\* the budget counts the bytes of the input and not the steps of the
+\* decoder: the drain that takes a chunk does all its work. With the bug
+\* "pull_budget", each pull of a drain has its own budget: a drain whose
+\* pulls give output pulls again and again, and does all the work. With the
+\* bug "no_resume", the message "decode" clears the flag and does not
+\* drain.
 \*
-\* A pull that leaves work yields: the process sets its flag and sends the
+\* A drain that leaves work yields: the process sets its flag and sends the
 \* message "decode" to itself, when the flag is clear. With the bug
 \* "double_yield", the process does not look at its flag. With the bug
 \* "lost_yield", the process sets its flag and does not send the message.
@@ -121,18 +140,23 @@ HandleAbort(rest) ==
 HandleWork(m, rest) ==
     LET flag == IF m[1] = "decode" THEN FALSE ELSE decoding
         before == IF m[1] = "data" THEN work + m[2] ELSE work
+        gives == IF m[1] = "data" THEN m[3] ELSE output
         pull == ~(m[1] = "decode" /\ Bug = "no_resume")
+        all == \/ Bug = "no_yield"
+               \/ Bug = "input_bytes" /\ m[1] = "data"
+               \/ Bug = "pull_budget" /\ gives
         done == IF ~pull \/ before = 0 THEN 0
-                ELSE IF Bug = "no_yield" THEN before ELSE 1
+                ELSE IF all THEN before ELSE 1
         after == before - done
         yield == after > 0
         send == yield /\ (~flag \/ Bug = "double_yield") /\ Bug /= "lost_yield"
-        box == IF send THEN Append(rest, <<"decode", 0>>) ELSE rest
+        box == IF send THEN Append(rest, Message("decode")) ELSE rest
         busy == flag \/ yield
         chunks == handled + (IF m[1] = "data" THEN 1 ELSE 0)
         asked == active \/ Count(box, "data") > 0
         ask == (~busy \/ Bug = "ask_while_busy") /\ ~asked
     IN /\ work' = after
+       /\ output' = gives
        /\ decoding' = busy
        /\ mailbox' = box
        /\ handled' = chunks
@@ -153,7 +177,7 @@ Finished == stopped \/ (handled = Chunks /\ work = 0)
 Done == Finished /\ UNCHANGED vars
 
 Next ==
-    \/ \E w \in 1..MaxWork : ServerSend(w)
+    \/ \E w \in 1..MaxWork, p \in BOOLEAN : ServerSend(w, p)
     \/ Deliver
     \/ Abort
     \/ Read
@@ -163,7 +187,7 @@ Next ==
 \* The server, the socket, and the process are fair. The user and the
 \* reader are not: a request can have no abort, and no reader.
 Fairness ==
-    /\ WF_vars(\E w \in 1..MaxWork : ServerSend(w))
+    /\ WF_vars(\E w \in 1..MaxWork, p \in BOOLEAN : ServerSend(w, p))
     /\ WF_vars(Deliver)
     /\ WF_vars(Handle)
 
@@ -179,6 +203,7 @@ TypeOK ==
     /\ \A i \in 1..Len(mailbox) : mailbox[i][1] \in Kinds
     /\ handled \in 0..Chunks
     /\ work \in Nat
+    /\ output \in BOOLEAN
     /\ decoding \in BOOLEAN
     /\ reading \in BOOLEAN
     /\ aborted \in BOOLEAN

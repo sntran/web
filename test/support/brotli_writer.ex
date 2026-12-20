@@ -12,23 +12,33 @@ defmodule Web.TestBrotliWriter do
 
   import Bitwise
 
-  @doc "Packs the fields into bytes."
+  @doc """
+  Packs the fields into bytes. The full bytes go out after each 4 KiB of
+  bits: thus the time is linear in the size of a long stream.
+  """
   def bytes(fields) do
-    {acc, used} =
+    {acc, used, out} =
       fields
       |> List.flatten()
       |> Enum.flat_map(fn
         {:bytes, data} -> for <<byte <- data>>, do: {byte, 8}
         field -> [field]
       end)
-      |> Enum.reduce({0, 0}, fn
-        :align, {acc, used} -> {acc, used + rem(8 - rem(used, 8), 8)}
-        {value, bits}, {acc, used} -> {acc ||| value <<< used, used + bits}
+      |> Enum.reduce({0, 0, []}, fn
+        :align, {acc, used, out} -> {acc, used + rem(8 - rem(used, 8), 8), out}
+        {value, bits}, {acc, used, out} -> flush(acc ||| value <<< used, used + bits, out)
       end)
 
     size = div(used + 7, 8) * 8
-    <<acc::size(size)-little>>
+    IO.iodata_to_binary([out | <<acc::size(size)-little>>])
   end
+
+  defp flush(acc, used, out) when used >= 32_768 do
+    size = div(used, 8) * 8
+    {acc >>> size, used - size, [out | <<acc::size(size)-little>>]}
+  end
+
+  defp flush(acc, used, out), do: {acc, used, out}
 
   @doc "WBITS, section 9.1."
   def window(16), do: [{0, 1}]

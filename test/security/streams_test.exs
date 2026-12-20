@@ -586,4 +586,170 @@ defmodule Web.Security.StreamsTest do
       {:message_queue_len, _count} -> :ok
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # M-16: a BYOB read with a large min
+  # ---------------------------------------------------------------------------
+
+  alias Web.ReadableByteStreamController
+  alias Web.ReadableStreamBYOBRequest
+
+  # Counts the calls of `Web.ArrayBuffer.replace/3`, the write of bytes
+  # into a buffer, in all the processes while `fun` runs. Each call copies
+  # all the bytes of the buffer.
+  defp count_buffer_writes(fun) do
+    mfa = {ArrayBuffer, :replace, 3}
+    :erlang.trace_pattern(mfa, true, [:global])
+    :erlang.trace(:all, true, [:call, {:tracer, self()}])
+
+    try do
+      fun.()
+    after
+      :erlang.trace(:all, false, [:call])
+      :erlang.trace_pattern(mfa, false, [:global])
+    end
+
+    ref = :erlang.trace_delivered(:all)
+    assert_receive {:trace_delivered, :all, ^ref}
+    count_traces(0)
+  end
+
+  defp count_traces(count) do
+    receive do
+      {:trace, _pid, :call, {ArrayBuffer, :replace, _args}} -> count_traces(count + 1)
+    after
+      0 -> count
+    end
+  end
+
+  # A byte stream whose pull calls `fill` with the controller.
+  defp pulled_byte_stream(fill) do
+    ReadableStream.new(%{type: "bytes", pull: fill}, high_water_mark: 0)
+  end
+
+  defp read_all(stream, size) do
+    reader = ReadableStream.get_reader(stream, mode: "byob")
+    view = Uint8Array.new(ArrayBuffer.new(:binary.copy(<<0x2A>>, size)))
+
+    %{value: value, done: false} =
+      Web.await(ReadableStreamBYOBReader.read(reader, view, min: size))
+
+    Uint8Array.to_binary(value)
+  end
+
+  # One fill of a pull: the four ways of a source to give bytes.
+  defp fill_with(controller, :enqueue, piece),
+    do: ReadableByteStreamController.enqueue(controller, piece)
+
+  defp fill_with(controller, :respond_bytes, piece),
+    do:
+      ReadableStreamBYOBRequest.respond(
+        ReadableByteStreamController.byob_request(controller),
+        piece
+      )
+
+  defp fill_with(controller, :new_view, piece) do
+    request = ReadableByteStreamController.byob_request(controller)
+    view = ReadableStreamBYOBRequest.view(request)
+    {_result, view} = Uint8Array.set_from_hex(view, Base.encode16(piece))
+    new_view = Uint8Array.new(view.buffer, view.byte_offset, byte_size(piece))
+    ReadableStreamBYOBRequest.respond_with_new_view(request, new_view)
+  end
+
+  # The source writes no byte: the stream takes the bytes that the view of
+  # the reader had (0x2A).
+  defp fill_with(controller, :respond_count, piece) do
+    request = ReadableByteStreamController.byob_request(controller)
+    ReadableStreamBYOBRequest.respond(request, byte_size(piece))
+  end
+
+  defp expected_bytes(:respond_count, piece), do: :binary.copy(<<0x2A>>, byte_size(piece))
+  defp expected_bytes(_kind, piece), do: piece
+
+  describe "a BYOB read with a large min (audit M-16)" do
+    test "a read of 1 MB in chunks of 1,000 bytes from enqueue writes the buffer one time" do
+      piece = :binary.copy("x", 1_000)
+      stream = pulled_byte_stream(&ReadableByteStreamController.enqueue(&1, piece))
+
+      assert count_buffer_writes(fn ->
+               assert read_all(stream, 1_000_000) == :binary.copy("x", 1_000_000)
+             end) == 1
+    end
+
+    test "a read of 1 MB in responses of 1,000 bytes writes the buffer one time" do
+      piece = :binary.copy("y", 1_000)
+      stream = pulled_byte_stream(&fill_with(&1, :respond_bytes, piece))
+
+      assert count_buffer_writes(fn ->
+               assert read_all(stream, 1_000_000) == :binary.copy("y", 1_000_000)
+             end) == 1
+    end
+
+    test "the view of the request has the bytes of the fills before it" do
+      test = self()
+
+      stream =
+        pulled_byte_stream(fn controller ->
+          request = ReadableByteStreamController.byob_request(controller)
+          view = ReadableStreamBYOBRequest.view(request)
+          send(test, {:view, view.byte_offset, Uint8Array.to_binary(Uint8Array.new(view.buffer))})
+          ReadableByteStreamController.enqueue(controller, "ab")
+        end)
+
+      assert read_all(stream, 4) == "abab"
+      assert_received {:view, 0, <<0x2A, 0x2A, 0x2A, 0x2A>>}
+      assert_received {:view, 2, <<"ab", 0x2A, 0x2A>>}
+    end
+
+    test "a source that writes over the filled bytes changes them, as in the Standard" do
+      stream =
+        pulled_byte_stream(fn controller ->
+          request = ReadableByteStreamController.byob_request(controller)
+          view = ReadableStreamBYOBRequest.view(request)
+
+          if view.byte_offset == 0 do
+            ReadableByteStreamController.enqueue(controller, "ab")
+          else
+            # The source writes "Z" over the first filled byte, and "cd" in
+            # the view of the request.
+            {_result, whole} = Uint8Array.set_from_hex(Uint8Array.new(view.buffer), "5A")
+            new_view = Uint8Array.new(whole.buffer, view.byte_offset, 2)
+            {_result, new_view} = Uint8Array.set_from_hex(new_view, Base.encode16("cd"))
+            ReadableStreamBYOBRequest.respond_with_new_view(request, new_view)
+          end
+        end)
+
+      assert read_all(stream, 4) == "Zbcd"
+    end
+
+    property "a read with min gets the bytes of each fill, in order" do
+      check all(
+              fills <-
+                list_of(
+                  tuple(
+                    {member_of([:enqueue, :respond_bytes, :new_view, :respond_count]),
+                     binary(min_length: 1, max_length: 6)}
+                  ),
+                  min_length: 1,
+                  max_length: 12
+                ),
+              max_runs: 100
+            ) do
+        size = fills |> Enum.map(fn {_kind, piece} -> byte_size(piece) end) |> Enum.sum()
+        queue = :counters.new(1, [])
+        fills_tuple = List.to_tuple(fills)
+
+        stream =
+          pulled_byte_stream(fn controller ->
+            index = :counters.get(queue, 1)
+            :counters.add(queue, 1, 1)
+            {kind, piece} = elem(fills_tuple, index)
+            fill_with(controller, kind, piece)
+          end)
+
+        expected = Enum.map_join(fills, fn {kind, piece} -> expected_bytes(kind, piece) end)
+        assert read_all(stream, size) == expected
+      end
+    end
+  end
 end

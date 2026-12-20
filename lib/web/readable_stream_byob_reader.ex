@@ -71,7 +71,10 @@ defmodule Web.ReadableStreamBYOBReader do
   ## Options
 
     * `:min` - the minimum number of bytes of the result. The default is 1.
-      A closed stream can give fewer bytes.
+      A closed stream can give fewer bytes. The stream keeps the bytes of
+      each fill, and writes them into the buffer one time when the read is
+      complete. Thus a read with a large `:min` costs the size of its
+      bytes, also with many small chunks.
 
   The view must be a `Web.Uint8Array`: the library has no other
   `ArrayBufferView`. The promise rejects with `Web.TypeError` when the view

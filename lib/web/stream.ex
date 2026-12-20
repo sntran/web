@@ -582,6 +582,7 @@ defmodule Web.Stream do
     :byob_request,
     :byob_request_view,
     :byob_respond,
+    :byob_respond_bytes,
     :byob_respond_with_new_view
   ]
 
@@ -2619,6 +2620,9 @@ defmodule Web.Stream do
       {:byob_respond, id, bytes_written, view} ->
         ByteStreamController.respond(data, state, from, id, bytes_written, view)
 
+      {:byob_respond_bytes, id, bytes} ->
+        ByteStreamController.respond_bytes(data, state, from, id, bytes)
+
       {:byob_respond_with_new_view, id, view} ->
         ByteStreamController.respond_with_new_view(data, state, from, id, view)
     end
@@ -2626,7 +2630,7 @@ defmodule Web.Stream do
   end
 
   defp byob_request_view(data, from, id) do
-    {data, [{:reply, from, ByteStreamController.current_request?(data, id)}], :none}
+    {data, [{:reply, from, ByteStreamController.request_view(data, id)}], :none}
   end
 
   # Applies the result of an operation of the controller of a byte stream.

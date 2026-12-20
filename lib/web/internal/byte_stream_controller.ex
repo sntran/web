@@ -24,6 +24,24 @@ defmodule Web.Internal.ByteStreamController do
   # The views of this library are `Web.Uint8Array` values. Thus the element
   # size of each pull-into descriptor is 1, and its view constructor is
   # %Uint8Array%.
+  #
+  # ## The bytes of a descriptor
+  #
+  # A buffer is a value: a write of bytes into a buffer makes a copy of all
+  # its bytes. A read with a large `min` gets many small fills. Thus a
+  # descriptor does not write each fill into its buffer. It keeps the bytes
+  # of the fills as iodata in the field `unwritten`, with their size in
+  # `unwritten_size`. These bytes end at the end of the filled bytes:
+  # `byte_offset + bytes_filled`. The commit writes them into the buffer one
+  # time (`flush/1`). Thus a read costs the size of its bytes, not the size
+  # of the buffer times the number of fills.
+  #
+  # The view of the BYOB request has the buffer with no unwritten bytes.
+  # `Web.ReadableStreamBYOBRequest.view/1` gets the unwritten bytes, and
+  # writes them into the buffer in the process that asks. A response with a
+  # binary adds its bytes to `unwritten`. A response with a buffer (a view
+  # of the request, or a new view) gives the buffer of the source: see
+  # `adopt/2`.
 
   alias Web.ArrayBuffer
   alias Web.RangeError
@@ -311,7 +329,7 @@ defmodule Web.Internal.ByteStreamController do
         case respond_refusal(state, first, bytes_written) do
           nil ->
             acc
-            |> update_head(&%{&1 | buffer: transfer(adopt(&1.buffer, view.buffer))})
+            |> update_head(&adopt_buffer(&1, adopt(&1.buffer, view.buffer)))
             |> respond_internal(state, bytes_written)
             |> reply(from, :ok)
 
@@ -346,6 +364,75 @@ defmodule Web.Internal.ByteStreamController do
   end
 
   @doc false
+  # The steps of `respond(bytesWritten)` with the bytes of an Elixir source:
+  # the bytes go after the filled bytes, with no copy of the buffer.
+  def respond_bytes(data, state, from, id, bytes) do
+    acc = start(data)
+
+    cond do
+      not current_request?(data, id) ->
+        reply(acc, from, {:error, TypeError.exception(@invalidated)})
+
+      ArrayBuffer.detached?(data.bytes.byob_request.view.buffer) ->
+        reply(acc, from, {:error, TypeError.exception(@detached_request)})
+
+      true ->
+        [first | _rest] = data.bytes.pull_intos
+        size = byte_size(bytes)
+
+        case respond_refusal(state, first, size) do
+          nil ->
+            acc
+            |> update_head(&(&1 |> transfer_buffer() |> add_unwritten(bytes, size)))
+            |> respond_internal(state, 0)
+            |> reply(from, :ok)
+
+          error ->
+            reply(acc, from, {:error, error})
+        end
+    end
+    |> finish()
+  end
+
+  # The descriptor takes the buffer of the source. The buffer of the source
+  # comes from the view of the request, with or without the unwritten bytes
+  # (see `view/1`): its bytes at the unwritten position are the unwritten
+  # bytes, or the bytes of the buffer of the descriptor. A buffer without
+  # them gets them now: the response puts its bytes after them, thus they
+  # cannot stay unwritten. Different bytes there are bytes that the source
+  # wrote over the filled bytes: the buffer of the source has the bytes, as
+  # in the Streams Standard, where the source and the stream share the
+  # buffer.
+  defp adopt_buffer(%{unwritten_size: 0} = descriptor, buffer),
+    do: %{descriptor | buffer: transfer(buffer)}
+
+  defp adopt_buffer(descriptor, buffer) do
+    position = unwritten_position(descriptor)
+    size = descriptor.unwritten_size
+    region = binary_part(buffer.data, position, size)
+    stale? = region == binary_part(descriptor.buffer.data, position, size)
+    unwritten = IO.iodata_to_binary(descriptor.unwritten)
+    descriptor = %{descriptor | buffer: transfer(buffer), unwritten: [], unwritten_size: 0}
+
+    if stale? and region != unwritten,
+      do: %{descriptor | buffer: ArrayBuffer.replace(descriptor.buffer, position, unwritten)},
+      else: descriptor
+  end
+
+  defp transfer_buffer(descriptor), do: %{descriptor | buffer: transfer(descriptor.buffer)}
+
+  @doc false
+  # The unwritten bytes of the head descriptor for the view of the request
+  # `id`, as `{position, bytes}`, or `nil` when the request is not valid.
+  def request_view(data, id) do
+    if current_request?(data, id) do
+      [first | _rest] = data.bytes.pull_intos
+      unwritten = if first.unwritten_size == 0, do: [], else: first.unwritten
+      {unwritten_position(first), unwritten}
+    end
+  end
+
+  @doc false
   # The steps of `respondWithNewView(view)` of the request `id`.
   def respond_with_new_view(data, state, from, id, %Uint8Array{} = view) do
     acc = start(data)
@@ -363,7 +450,7 @@ defmodule Web.Internal.ByteStreamController do
         case new_view_refusal(state, first, view) do
           nil ->
             acc
-            |> update_head(&%{&1 | buffer: transfer(view.buffer)})
+            |> update_head(&adopt_buffer(&1, view.buffer))
             |> respond_internal(state, view.byte_length)
             |> reply(from, :ok)
 
@@ -559,6 +646,8 @@ defmodule Web.Internal.ByteStreamController do
   end
 
   defp enqueue_detached_pull_into_to_queue(acc, descriptor) do
+    descriptor = flush(descriptor)
+
     acc =
       if descriptor.bytes_filled > 0 do
         enqueue_cloned_chunk_to_queue(
@@ -609,14 +698,7 @@ defmodule Web.Internal.ByteStreamController do
 
     ready = descriptor.bytes_filled + max_bytes_to_copy >= descriptor.minimum_fill
     {parts, queue} = take_from_queue(field(acc, :queue), max_bytes_to_copy, [])
-    destination = descriptor.byte_offset + descriptor.bytes_filled
-    buffer = ArrayBuffer.replace(descriptor.buffer, destination, IO.iodata_to_binary(parts))
-
-    descriptor = %{
-      descriptor
-      | buffer: buffer,
-        bytes_filled: descriptor.bytes_filled + max_bytes_to_copy
-    }
+    descriptor = add_unwritten(descriptor, parts, max_bytes_to_copy)
 
     acc =
       update_data(
@@ -654,7 +736,32 @@ defmodule Web.Internal.ByteStreamController do
   end
 
   defp convert_pull_into_descriptor(descriptor) do
+    descriptor = flush(descriptor)
     view(transfer(descriptor.buffer), descriptor.byte_offset, descriptor.bytes_filled)
+  end
+
+  # Adds the bytes of a fill to the descriptor: `size` bytes after the
+  # filled bytes.
+  defp add_unwritten(descriptor, bytes, size) do
+    %{
+      descriptor
+      | unwritten: [descriptor.unwritten | bytes],
+        unwritten_size: descriptor.unwritten_size + size,
+        bytes_filled: descriptor.bytes_filled + size
+    }
+  end
+
+  # The position of the unwritten bytes in the buffer.
+  defp unwritten_position(descriptor),
+    do: descriptor.byte_offset + descriptor.bytes_filled - descriptor.unwritten_size
+
+  # Writes the unwritten bytes into the buffer: one copy of the buffer.
+  defp flush(%{unwritten_size: 0} = descriptor), do: descriptor
+
+  defp flush(descriptor) do
+    bytes = IO.iodata_to_binary(descriptor.unwritten)
+    buffer = ArrayBuffer.replace(descriptor.buffer, unwritten_position(descriptor), bytes)
+    %{descriptor | buffer: buffer, unwritten: [], unwritten_size: 0}
   end
 
   defp fulfill_read_request(acc, view, done) do
@@ -695,6 +802,8 @@ defmodule Web.Internal.ByteStreamController do
       byte_offset: byte_offset,
       byte_length: byte_length,
       bytes_filled: 0,
+      unwritten: [],
+      unwritten_size: 0,
       minimum_fill: minimum_fill,
       reader_type: reader_type
     }

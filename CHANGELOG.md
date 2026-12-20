@@ -3308,6 +3308,15 @@ All notable changes to this project are documented in this file.
   decode at the same time. After the stop of the owner, a call raises
   `Web.TypeError`, as before. The specification
   `tla/TextDecoderState.tla` has the design (audit M-15).
+- A BYOB read with a large `min` costs the size of its bytes. Before, each
+  fill of the read copied all the bytes of the buffer, in the stream
+  process for an enqueue, and in the source for `respond/2` with a binary:
+  a read of 1 MB in chunks of 1,000 bytes took 177 ms, and 4 MB took 2.0 s.
+  Now the stream keeps the bytes of the fills, and writes them into the
+  buffer one time when the read is complete: 1 MB takes 15 ms, and 4 MB
+  takes 66 ms. `Web.ReadableStreamBYOBRequest.view/1` gives the buffer with
+  the bytes of the earlier fills, as before; the process that calls it
+  makes that copy (audit M-16).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

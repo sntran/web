@@ -172,10 +172,28 @@ defmodule Web.SubtleCrypto do
   with a very large count at the same time can stop that work for some
   minutes.
 
+  The length of the result multiplies the work again: each block of the
+  hash in the result needs all the iterations. The length is an `unsigned
+  long` of bits, thus a result can have up to 2^32 - 8 bits,
+  approximately 512 MiB, in the memory of the calling process. On the
+  computer of the test, 1,000 iterations of SHA-256 for 128 KiB (4,096
+  blocks) took 0.8 seconds: the same count for 512 MiB takes
+  approximately one hour.
+
   The Standard gives no limit, and the library adds no limit below the
-  limit of `:crypto`. An application that takes the count from data that
-  it does not trust, for example the `p2c` of a JWE with PBES2, must set
-  its own limit before it calls `derive_bits/3` or `derive_key/5`.
+  limit of `:crypto`. An application that takes the count or the length
+  from data that it does not trust, for example the `p2c` of a JWE with
+  PBES2, must set its own limit before it calls `derive_bits/3` or
+  `derive_key/5`.
+
+  ### The length of an HMAC key
+
+  `generate_key/3` of HMAC takes a `length` of up to 2^32 - 1 bits, the
+  largest `unsigned long`: the key then has approximately 512 MiB of
+  random bytes, in the memory of the calling process. `derive_key/5` with
+  PBKDF2 can also give an HMAC key of approximately 512 MiB. The Standard gives no
+  limit, and the library adds no limit. An application that takes the
+  length from data that it does not trust must set its own limit.
   """
 
   alias Web.ArrayBuffer
@@ -216,10 +234,14 @@ defmodule Web.SubtleCrypto do
   Encrypts `data` with `key`, as `encrypt()`. The promise gives a
   `Web.ArrayBuffer`.
 
+  Use a new random IV for each encryption with a key: AES-GCM and
+  ChaCha20-Poly1305 are not secure when two messages have the same key and
+  the same IV.
+
   ## Examples
 
       iex> key = Web.await(Web.SubtleCrypto.generate_key(%{name: "AES-GCM", length: 256}, false, ["encrypt", "decrypt"]))
-      iex> algorithm = %{name: "AES-GCM", iv: :binary.copy(<<0>>, 12)}
+      iex> algorithm = %{name: "AES-GCM", iv: :crypto.strong_rand_bytes(12)}
       iex> ciphertext = Web.await(Web.SubtleCrypto.encrypt(algorithm, key, "hello"))
       iex> to_string(Web.await(Web.SubtleCrypto.decrypt(algorithm, key, ciphertext)))
       "hello"
@@ -781,7 +803,7 @@ defmodule Web.SubtleCrypto do
 
   ## Examples
 
-      iex> Web.SubtleCrypto.supports("encrypt", %{name: "AES-GCM", iv: :binary.copy(<<0>>, 12)})
+      iex> Web.SubtleCrypto.supports("encrypt", %{name: "AES-GCM", iv: :crypto.strong_rand_bytes(12)})
       true
       iex> Web.SubtleCrypto.supports("generateKey", %{name: "AES-GCM", length: 100})
       false

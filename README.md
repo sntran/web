@@ -1716,8 +1716,12 @@ Navigator.user_agent()
 OpenSSL. The functions of `Web.SubtleCrypto` are the operations of
 `crypto.subtle`. Each operation runs in the calling process, with `:crypto`
 and `:public_key` of Erlang/OTP, and returns a settled `Web.Promise`: the
-promise has no process. A `Web.CryptoKey` is a value. Its key material never
-goes to `inspect`, to a log, or to the message of an exception.
+promise has no process. A `Web.CryptoKey` is a value. Its key material does
+not go to `inspect`, to a log, or to the message of an exception. The
+attributes `extractable` and `usages` are checks of the API, not a security
+boundary: each process of the node that has the key can read its material
+(see `Web.CryptoKey`). Use a new random IV for each encryption with a key,
+as the example does.
 
 ```elixir
 use Web
@@ -1757,9 +1761,12 @@ key outside these limits is a `DataError`, and its generation is an
 that is easy to factor is refused. PBKDF2 takes at most
 2147483647 (2^31 - 1) iterations, the limit of `:crypto`: a larger count is
 an `OperationError`. The largest count takes some minutes on a dirty CPU
-scheduler, and an exit signal does not stop it. An application that takes
-the count from data that it does not trust must set its own limit: see
-"The work of PBKDF2" in `Web.SubtleCrypto`. An error of `:crypto` for an
+scheduler, and an exit signal does not stop it. The length of the result
+(at most 2^32 - 8 bits, approximately 512 MiB) multiplies that work. An
+HMAC key of `generate_key/3` can also have approximately 512 MiB. An
+application that takes the count or a length from data that it does not
+trust must set its own limit: see "The work of PBKDF2" and "The length of
+an HMAC key" in `Web.SubtleCrypto`. An error of `:crypto` for an
 input that OpenSSL refuses rejects the promise with an `OperationError`
 with a fixed message: the arguments of the call (a key, a password, or the
 data) do not go to a stacktrace or to a log.

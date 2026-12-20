@@ -2949,6 +2949,25 @@ All notable changes to this project are documented in this file.
   character can still be other than zero, as RFC 4648, section 3.5,
   permits and as Node.js accepts: the export gives the text with zero
   bits. (audit L-21)
+- The documentation of `Web.SubtleCrypto` and the README tell two more
+  costs that have no limit. The length of a result of PBKDF2 (at most
+  2^32 - 8 bits, approximately 512 MiB) multiplies the work of the
+  iterations: 1,000 iterations of SHA-256 for 512 MiB take approximately
+  one hour. `generate_key/3` of HMAC with a large `length`, and
+  `derive_key/5` with PBKDF2, make a key of up to approximately 512 MiB.
+  The behavior does not change: the Standard gives no limit. Before, the
+  documentation told only the cost of the count of iterations. An
+  application that takes the count or a length from data that it does not
+  trust must set its own limit. (audit L-10)
+- The documentation of `Web.CryptoKey` and the README tell that
+  `extractable` and `usages` are checks of the API only: each process of
+  the node that has a key can read its field `material`, and
+  `inspect(key, structs: false)` shows it. Before, the documentation told
+  only that the material does not go to `inspect`. The examples of
+  `Web.SubtleCrypto.encrypt/3` and `supports/3` use a random IV, and the
+  documentation of `encrypt/3` tells to use a new IV for each encryption.
+  Before, the examples had an IV of zero bytes, which a reader can copy.
+  (audit, informational 8 and 9)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

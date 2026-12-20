@@ -1955,6 +1955,114 @@ defmodule Web.FormDataTest do
   # the errors are those of a loop of `append/3`, also for a live form:
   # the first entry reads the rest of the body, and an `Enum.into/2` with
   # no entries reads it at the end.
+  # The struct keeps the entries in the reverse sequence, thus `append/4`
+  # costs constant time. Each result must be the result of the plain list
+  # of the XMLHttpRequest Standard, also for a live form that a change
+  # reads first.
+  property "each operation gives the results of the entries as a plain list" do
+    file = Web.File.new(["bytes"], "f.txt", type: "text/plain", last_modified: 1)
+    name = member_of(["a", "b", "c"])
+    value = one_of([string(:alphanumeric, max_length: 3), constant(file)])
+
+    operation =
+      one_of([
+        tuple({constant(:append), name, value}),
+        tuple({constant(:set), name, value}),
+        tuple({constant(:delete), name})
+      ])
+
+    check all(
+            initial <- list_of(tuple({name, string(:alphanumeric, max_length: 3)}), max_length: 4),
+            operations <- list_of(operation, max_length: 25),
+            live? <- boolean(),
+            max_runs: 200
+          ) do
+      form =
+        if live?,
+          do: Web.FormData.parse(collect_body(initial), "B"),
+          else: Enum.reduce(initial, Web.FormData.new(), &append_entry/2)
+
+      {form, list} =
+        Enum.reduce(operations, {form, initial}, fn
+          {:append, name, value}, {form, list} ->
+            {Web.FormData.append(form, name, value), list ++ [{name, value}]}
+
+          {:set, name, value}, {form, list} ->
+            {Web.FormData.set(form, name, value), model_set(list, name, value)}
+
+          {:delete, name}, {form, list} ->
+            {Web.FormData.delete(form, name), Enum.reject(list, &(elem(&1, 0) == name))}
+        end)
+
+      for name <- ["a", "b", "c", "x"] do
+        values = for {^name, value} <- list, do: value
+        assert Web.FormData.get(form, name) == List.first(values)
+        assert Web.FormData.get_all(form, name) == values
+        assert Web.FormData.has(form, name) == (values != [])
+      end
+
+      assert Enum.to_list(form) == Enum.map(list, &Tuple.to_list/1)
+      assert form |> Web.FormData.keys() |> Enum.to_list() == Enum.map(list, &elem(&1, 0))
+      assert form |> Web.FormData.values() |> Enum.to_list() == Enum.map(list, &elem(&1, 1))
+
+      if operations != [] do
+        assert inspect(form) ==
+                 inspect_any(%Web.FormData{entries: list, boundary: form.boundary})
+
+        assert form |> Web.FormData.Encoder.encode() |> Enum.join() ==
+                 model_encode(list, form.boundary)
+      end
+
+      cancel_form(form)
+    end
+  end
+
+  defp model_set(list, name, value) do
+    case Enum.split_while(list, &(elem(&1, 0) != name)) do
+      {before, []} ->
+        before ++ [{name, value}]
+
+      {before, [_first | rest]} ->
+        before ++ [{name, value} | Enum.reject(rest, &(elem(&1, 0) == name))]
+    end
+  end
+
+  # The `multipart/form-data` encoding of the HTML Standard, for names and
+  # values with no character to escape.
+  defp model_encode(list, boundary) do
+    parts =
+      for {name, value} <- list do
+        disposition = "--#{boundary}\r\nContent-Disposition: form-data; name=\"#{name}\""
+
+        case value do
+          %Web.File{} = file ->
+            [
+              disposition,
+              "; filename=\"#{file.name}\"\r\nContent-Type: #{file.type}\r\n\r\n",
+              Web.Blob.to_binary(file),
+              "\r\n"
+            ]
+
+          text ->
+            [disposition, "\r\n\r\n", text, "\r\n"]
+        end
+      end
+
+    IO.iodata_to_binary([parts, "--#{boundary}--\r\n"])
+  end
+
+  # The `Inspect` of a struct with no implementation of its own. Elixir
+  # 1.19 and later give the document with the options.
+  defp inspect_any(struct) do
+    doc =
+      case Inspect.Any.inspect(struct, Inspect.Opts.new([])) do
+        {doc, %Inspect.Opts{}} -> doc
+        doc -> doc
+      end
+
+    doc |> Inspect.Algebra.format(:infinity) |> IO.iodata_to_binary()
+  end
+
   property "Enum.into/2 gives the form and the error of a loop of append/3" do
     check all(
             initial <- list_of(collect_entry(), max_length: 4),

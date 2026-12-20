@@ -2975,6 +2975,14 @@ All notable changes to this project are documented in this file.
   parsers: the last copy of a part header wins, transport padding after a
   boundary in the middle of the body is data, and a name decodes only
   `%0A`, `%0D`, and `%22`. (audit L-2, first pass Informational 18)
+- `Headers.append/3`, `URLSearchParams.append/3`, and `FormData.append/4`
+  have a constant time. Before, each call copied the list of the values,
+  the pairs, or the entries: a loop of 40,000 calls with one name took
+  about 4 s, and four times the calls took about twelve times the work.
+  Now a loop of 40,000 calls takes less than 40 ms, and its work is linear
+  in the number of calls. The sequence of the entries, the results of the
+  other functions, and the output of `inspect/2` do not change. (audit
+  L-24)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

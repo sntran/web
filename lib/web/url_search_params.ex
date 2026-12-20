@@ -30,6 +30,10 @@ defmodule Web.URLSearchParams do
   # or `nil`. Each change of the list sets it to `nil`. Thus `Web.URL`
   # knows that the list changed, also when the new list is equal to the old
   # list, and runs the "update steps" of the URL Standard.
+  #
+  # `pairs` has the pairs in the reverse sequence: the last pair is the head
+  # of the list. Thus `append/3` adds a pair in constant time. A function
+  # that needs the sequence reverses the list one time.
   defstruct pairs: [], url_query: nil
 
   @typedoc "A pair of a name and a value."
@@ -71,7 +75,7 @@ defmodule Web.URLSearchParams do
   def new(nil), do: new("")
 
   def new(init) do
-    %__MODULE__{pairs: normalize_init(init)}
+    %__MODULE__{pairs: init |> normalize_init() |> :lists.reverse()}
   end
 
   @doc false
@@ -80,15 +84,12 @@ defmodule Web.URLSearchParams do
   # Only the constructor removes it.
   @spec __parse__(String.t()) :: t()
   def __parse__(query) when is_binary(query),
-    do: %__MODULE__{pairs: form_parse(query), url_query: query}
+    do: %__MODULE__{pairs: query |> form_parse() |> :lists.reverse(), url_query: query}
 
   @doc """
   Adds a pair at the end, as `append(name, value)`.
 
-  The struct is a value: each call makes a copy of the list of the pairs.
-  Thus the time of a call grows with the number of pairs, and a loop of n
-  calls costs time that grows as the square of n. To make many pairs, give
-  them to `new/1`: it makes them in time that is linear in their number.
+  The time of a call does not grow with the number of pairs.
 
   ## Examples
 
@@ -100,7 +101,7 @@ defmodule Web.URLSearchParams do
   """
   @spec append(t(), String.t(), String.t()) :: t()
   def append(%__MODULE__{} = params, name, value) do
-    update(params, params.pairs ++ [{usv_string(name), usv_string(value)}])
+    update(params, [{usv_string(name), usv_string(value)} | params.pairs])
   end
 
   @doc """
@@ -138,9 +139,10 @@ defmodule Web.URLSearchParams do
   def get(%__MODULE__{} = params, name) do
     name = usv_string(name)
 
-    Enum.find_value(params.pairs, fn
-      {^name, value} -> value
-      _pair -> nil
+    # The first pair with the name is the last pair in the reverse list.
+    Enum.reduce(params.pairs, nil, fn
+      {^name, value}, _found -> value
+      _pair, found -> found
     end)
   end
 
@@ -157,9 +159,10 @@ defmodule Web.URLSearchParams do
   def get_all(%__MODULE__{} = params, name) do
     name = usv_string(name)
 
-    Enum.flat_map(params.pairs, fn
-      {^name, value} -> [value]
-      _pair -> []
+    # A reduce of the reverse list gives the values in their sequence.
+    Enum.reduce(params.pairs, [], fn
+      {^name, value}, values -> [value | values]
+      _pair, values -> values
     end)
   end
 
@@ -214,15 +217,16 @@ defmodule Web.URLSearchParams do
     name = usv_string(name)
     value = usv_string(value)
 
+    # The reduce reads the pairs in their sequence, and gives the new list
+    # in the reverse sequence.
     {pairs, seen?} =
-      Enum.reduce(params.pairs, {[], false}, fn
+      Enum.reduce(to_list(params), {[], false}, fn
         {^name, _existing}, {acc, false} -> {[{name, value} | acc], true}
         {^name, _existing}, {acc, true} -> {acc, true}
         pair, {acc, seen?} -> {[pair | acc], seen?}
       end)
 
-    pairs = Enum.reverse(pairs)
-    update(params, if(seen?, do: pairs, else: pairs ++ [{name, value}]))
+    update(params, if(seen?, do: pairs, else: [{name, value} | pairs]))
   end
 
   @doc """
@@ -242,8 +246,10 @@ defmodule Web.URLSearchParams do
   """
   @spec sort(t()) :: t()
   def sort(%__MODULE__{} = params) do
-    # The sort of Enum.sort_by/2 is stable.
-    update(params, Enum.sort_by(params.pairs, fn {name, _value} -> code_units(name) end))
+    # The sort of Enum.sort_by/2 is stable: it sorts the pairs in their
+    # sequence.
+    sorted = params |> to_list() |> Enum.sort_by(fn {name, _value} -> code_units(name) end)
+    update(params, :lists.reverse(sorted))
   end
 
   @doc """
@@ -264,7 +270,7 @@ defmodule Web.URLSearchParams do
   """
   @spec to_string(t()) :: String.t()
   def to_string(%__MODULE__{} = params) do
-    Enum.map_join(params.pairs, "&", fn {name, value} ->
+    Enum.map_join(to_list(params), "&", fn {name, value} ->
       form_encode(name) <> "=" <> form_encode(value)
     end)
   end
@@ -281,7 +287,7 @@ defmodule Web.URLSearchParams do
       [{"a", "1"}, {"b", "2"}]
   """
   @spec entries(t()) :: Enumerable.t()
-  def entries(%__MODULE__{} = params), do: Stream.map(params.pairs, & &1)
+  def entries(%__MODULE__{} = params), do: Stream.map(to_list(params), & &1)
 
   @doc """
   Returns the names of the pairs, as `keys()` of the iterable of the URL
@@ -294,7 +300,7 @@ defmodule Web.URLSearchParams do
       ["a", "b", "a"]
   """
   @spec keys(t()) :: Enumerable.t()
-  def keys(%__MODULE__{} = params), do: Stream.map(params.pairs, &elem(&1, 0))
+  def keys(%__MODULE__{} = params), do: Stream.map(to_list(params), &elem(&1, 0))
 
   @doc """
   Returns the values of the pairs, as `values()` of the iterable of the URL
@@ -307,7 +313,7 @@ defmodule Web.URLSearchParams do
       ["1", "2", "3"]
   """
   @spec values(t()) :: Enumerable.t()
-  def values(%__MODULE__{} = params), do: Stream.map(params.pairs, &elem(&1, 1))
+  def values(%__MODULE__{} = params), do: Stream.map(to_list(params), &elem(&1, 1))
 
   @doc """
   Calls `callback` for each pair, as `forEach()` of the iterable of the URL
@@ -329,13 +335,13 @@ defmodule Web.URLSearchParams do
   """
   @spec for_each(t(), function()) :: :ok
   def for_each(%__MODULE__{} = params, callback),
-    do: Iterable.for_each(params.pairs, params, callback)
+    do: Iterable.for_each(to_list(params), params, callback)
 
   @doc false
   # The list of the pairs. Use `Enum.to_list/1`: the struct is an
   # `Enumerable` of its pairs, as the iterable of the Standard.
   @spec to_list(t()) :: [pair()]
-  def to_list(%__MODULE__{} = params), do: params.pairs
+  def to_list(%__MODULE__{} = params), do: :lists.reverse(params.pairs)
 
   @doc false
   def fetch(%__MODULE__{} = params, key) do
@@ -454,9 +460,11 @@ defmodule Web.URLSearchParams do
 end
 
 defimpl Enumerable, for: Web.URLSearchParams do
-  def count(params), do: {:ok, length(Web.URLSearchParams.to_list(params))}
+  # The private list of the pairs is in the reverse sequence: the count and
+  # a member do not depend on the sequence.
+  def count(params), do: {:ok, length(params.pairs)}
 
-  def member?(params, value), do: {:ok, value in Web.URLSearchParams.to_list(params)}
+  def member?(params, value), do: {:ok, value in params.pairs}
 
   def reduce(params, acc, fun) do
     Enumerable.List.reduce(Web.URLSearchParams.to_list(params), acc, fun)
@@ -467,4 +475,11 @@ end
 
 defimpl String.Chars, for: Web.URLSearchParams do
   def to_string(params), do: Web.URLSearchParams.to_string(params)
+end
+
+defimpl Inspect, for: Web.URLSearchParams do
+  # The struct with its pairs in their sequence: the private list is in the
+  # reverse sequence.
+  def inspect(params, opts),
+    do: Inspect.Any.inspect(%{params | pairs: Web.URLSearchParams.to_list(params)}, opts)
 end

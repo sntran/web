@@ -277,4 +277,104 @@ defmodule Web.URLSearchParamsTest do
       end
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # A model of the list: a plain list of {name, value} in sequence
+  # ---------------------------------------------------------------------------
+
+  # The struct keeps the pairs in the reverse sequence, thus `append/3`
+  # costs constant time. Each result must be the result of the plain list
+  # of the URL Standard.
+  describe "the list as a plain list" do
+    # The `Inspect` of a struct with no implementation of its own. Elixir
+    # 1.19 and later give the document with the options.
+    defp inspect_any(struct) do
+      doc =
+        case Inspect.Any.inspect(struct, Inspect.Opts.new([])) do
+          {doc, %Inspect.Opts{}} -> doc
+          doc -> doc
+        end
+
+      doc |> Inspect.Algebra.format(:infinity) |> IO.iodata_to_binary()
+    end
+
+    defp params_operation do
+      name = member_of(["a", "b", "c", "é"])
+      value = member_of(["", "1", "2", "x y"])
+
+      one_of([
+        tuple({constant(:append), name, value}),
+        tuple({constant(:set), name, value}),
+        tuple({constant(:delete), name}),
+        tuple({constant(:delete), name, value}),
+        constant(:sort)
+      ])
+    end
+
+    defp model_apply({:append, name, value}, list), do: list ++ [{name, value}]
+
+    defp model_apply({:set, name, value}, list) do
+      case Enum.split_while(list, &(elem(&1, 0) != name)) do
+        {before, []} ->
+          before ++ [{name, value}]
+
+        {before, [_first | rest]} ->
+          before ++ [{name, value} | Enum.reject(rest, &(elem(&1, 0) == name))]
+      end
+    end
+
+    defp model_apply({:delete, name}, list), do: Enum.reject(list, &(elem(&1, 0) == name))
+    defp model_apply({:delete, name, value}, list), do: Enum.reject(list, &(&1 == {name, value}))
+    defp model_apply(:sort, list), do: Enum.sort_by(list, &elem(&1, 0))
+
+    defp params_apply({:append, name, value}, params),
+      do: URLSearchParams.append(params, name, value)
+
+    defp params_apply({:set, name, value}, params), do: URLSearchParams.set(params, name, value)
+    defp params_apply({:delete, name}, params), do: URLSearchParams.delete(params, name)
+
+    defp params_apply({:delete, name, value}, params),
+      do: URLSearchParams.delete(params, name, value)
+
+    defp params_apply(:sort, params), do: URLSearchParams.sort(params)
+
+    property "each operation gives the results of the plain list" do
+      check all(
+              initial <-
+                list_of(tuple({member_of(["a", "b"]), member_of(["0", "9"])}), max_length: 4),
+              operations <- list_of(params_operation(), max_length: 30),
+              max_runs: 300
+            ) do
+        {params, list} =
+          Enum.reduce(operations, {URLSearchParams.new(initial), initial}, fn operation,
+                                                                              {params, list} ->
+            {params_apply(operation, params), model_apply(operation, list)}
+          end)
+
+        for name <- ["a", "b", "c", "é", "x"] do
+          values = for {^name, value} <- list, do: value
+          assert URLSearchParams.get(params, name) == List.first(values)
+          assert URLSearchParams.get_all(params, name) == values
+          assert URLSearchParams.has(params, name) == (values != [])
+          assert URLSearchParams.has(params, name, "1") == {name, "1"} in list
+        end
+
+        assert Enum.to_list(params) == list
+        assert URLSearchParams.size(params) == length(list)
+        assert Enum.count(params) == length(list)
+        assert Enum.member?(params, {"a", "1"}) == {"a", "1"} in list
+        assert params |> URLSearchParams.keys() |> Enum.to_list() == Enum.map(list, &elem(&1, 0))
+
+        assert params |> URLSearchParams.values() |> Enum.to_list() ==
+                 Enum.map(list, &elem(&1, 1))
+
+        assert params |> URLSearchParams.entries() |> Enum.to_list() == list
+        assert URLSearchParams.to_string(params) == URI.encode_query(list, :www_form)
+        assert params == %{URLSearchParams.new(list) | url_query: params.url_query}
+
+        # The `Inspect` of a struct with the pairs in their sequence.
+        assert inspect(params) == inspect_any(%{params | pairs: list})
+      end
+    end
+  end
 end

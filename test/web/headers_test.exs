@@ -27,7 +27,6 @@ defmodule Web.HeadersTest do
     test "initializes from duplicate tuples by appending values" do
       headers = Headers.new([{"X-Test", "1"}, {"x-test", "2"}])
 
-      assert headers.data == %{"x-test" => ["1", "2"]}
       assert Headers.get(headers, "X-Test") == "1, 2"
       assert Headers.to_list(headers) == [{"x-test", "1"}, {"x-test", "2"}]
     end
@@ -78,7 +77,8 @@ defmodule Web.HeadersTest do
         headers = Headers.__network__(lines)
 
         for {name, _value} <- lines do
-          assert Map.fetch!(headers.data, name) == for({^name, value} <- lines, do: value)
+          assert for({^name, value} <- Headers.to_list(headers), do: value) ==
+                   for({^name, value} <- lines, do: value)
         end
 
         assert map_size(headers.data) == length(Enum.uniq_by(lines, &elem(&1, 0)))
@@ -117,7 +117,11 @@ defmodule Web.HeadersTest do
         |> Headers.append("Accept", "text/plain")
         |> Headers.append("accept", "application/json")
 
-      assert headers.data == %{"accept" => ["text/plain", "application/json"]}
+      assert Headers.to_list(headers) == [
+               {"accept", "text/plain"},
+               {"accept", "application/json"}
+             ]
+
       assert Headers.get(headers, "ACCEPT") == "text/plain, application/json"
     end
 
@@ -572,5 +576,105 @@ defmodule Web.HeadersTest do
     |> String.graphemes()
     |> Enum.zip(flags)
     |> Enum.map_join(fn {char, upper?} -> if upper?, do: String.upcase(char), else: char end)
+  end
+
+  # ---------------------------------------------------------------------------
+  # A model of the header list: a plain list of {name, value} in sequence
+  # ---------------------------------------------------------------------------
+
+  # The struct keeps the values of a name in the reverse sequence, thus
+  # `append/3` costs constant time. Each result must be the result of the
+  # plain list of the Fetch Standard.
+  describe "the header list as a plain list" do
+    defp header_operation do
+      name = member_of(["a", "B", "set-cookie", "Authorization", "location"])
+      value = string(:alphanumeric, max_length: 6)
+
+      one_of([
+        tuple({constant(:append), name, value}),
+        tuple({constant(:set), name, value}),
+        tuple({constant(:delete), name})
+      ])
+    end
+
+    defp model_apply({:append, name, value}, list), do: list ++ [{String.downcase(name), value}]
+
+    # "set": the first header with the name gets the value, and the others
+    # go away. With no such header, the pair goes at the end.
+    defp model_apply({:set, name, value}, list) do
+      name = String.downcase(name)
+
+      case Enum.split_while(list, &(elem(&1, 0) != name)) do
+        {before, []} ->
+          before ++ [{name, value}]
+
+        {before, [_first | rest]} ->
+          before ++ [{name, value} | Enum.reject(rest, &(elem(&1, 0) == name))]
+      end
+    end
+
+    defp model_apply({:delete, name}, list) do
+      name = String.downcase(name)
+      Enum.reject(list, &(elem(&1, 0) == name))
+    end
+
+    defp headers_apply({:append, name, value}, headers), do: Headers.append(headers, name, value)
+    defp headers_apply({:set, name, value}, headers), do: Headers.set(headers, name, value)
+    defp headers_apply({:delete, name}, headers), do: Headers.delete(headers, name)
+
+    defp model_values(list, name), do: for({^name, value} <- list, do: value)
+
+    # "sort and combine".
+    defp model_entries(list) do
+      list
+      |> Enum.map(&elem(&1, 0))
+      |> Enum.uniq()
+      |> Enum.sort()
+      |> Enum.flat_map(fn
+        "set-cookie" -> for value <- model_values(list, "set-cookie"), do: {"set-cookie", value}
+        name -> [{name, Enum.join(model_values(list, name), ", ")}]
+      end)
+    end
+
+    property "each operation gives the results of the plain list" do
+      check all(operations <- list_of(header_operation(), max_length: 30), max_runs: 300) do
+        {headers, list} =
+          Enum.reduce(operations, {Headers.new(), []}, fn operation, {headers, list} ->
+            {headers_apply(operation, headers), model_apply(operation, list)}
+          end)
+
+        for name <- ["a", "b", "set-cookie", "authorization", "location", "x"] do
+          values = model_values(list, name)
+
+          assert Headers.get(headers, name) ==
+                   if(values == [], do: nil, else: Enum.join(values, ", "))
+
+          assert Headers.has(headers, name) == (values != [])
+        end
+
+        assert Headers.get_set_cookie(headers) == model_values(list, "set-cookie")
+        assert Headers.to_list(headers) == Enum.sort_by(list, &elem(&1, 0))
+        assert Enum.to_list(headers) == model_entries(list)
+
+        assert headers |> Headers.keys() |> Enum.to_list() ==
+                 Enum.map(model_entries(list), &elem(&1, 0))
+
+        assert headers |> Headers.values() |> Enum.to_list() ==
+                 Enum.map(model_entries(list), &elem(&1, 1))
+
+        assert Enum.count(headers) == length(model_entries(list))
+        assert Headers.new(list) == headers
+        assert Headers.new(headers) == headers
+
+        shown =
+          for {name, value} <- model_entries(list) do
+            if name in ["authorization", "set-cookie"],
+              do: {name, "[REDACTED]"},
+              else: {name, value}
+          end
+
+        assert inspect(headers) == "#Web.Headers<" <> inspect(shown) <> ">"
+      end
+    end
   end
 end

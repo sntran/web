@@ -551,6 +551,70 @@ defmodule Web.Security.FormsTest do
   end
 
   # ---------------------------------------------------------------------------
+  # L-24: a loop of append copies the list for each call
+  # ---------------------------------------------------------------------------
+
+  describe "L-24: a loop of append" do
+    # `append` added the value at the end of the list with `++`: each call
+    # copied the list. 40,000 appends of one header name took 5.7 s. A
+    # linear cost gives a ratio of approximately 4 for 4 times the count.
+    test "costs time that grows linearly with the number of calls" do
+      loops = [
+        {"Headers.append/3 of one name",
+         fn count ->
+           Enum.reduce(1..count, Headers.new(), &Headers.append(&2, "x-a", Integer.to_string(&1)))
+         end},
+        {"Headers.append/3 of different names",
+         fn count -> Enum.reduce(1..count, Headers.new(), &Headers.append(&2, "x-#{&1}", "v")) end},
+        {"URLSearchParams.append/3",
+         fn count ->
+           Enum.reduce(1..count, URLSearchParams.new(), &URLSearchParams.append(&2, "a", "#{&1}"))
+         end},
+        {"FormData.append/4",
+         fn count ->
+           Enum.reduce(1..count, FormData.new(), &FormData.append(&2, "a", "#{&1}"))
+         end},
+        {"FormData.append/4 of a live form",
+         fn count ->
+           {:fulfilled, live} =
+             Web.Promise.wait(Response.form_data(form(multipart([field("a", "1")]))))
+
+           Enum.reduce(1..count, live, &FormData.append(&2, "a", "#{&1}"))
+         end}
+      ]
+
+      for {label, loop} <- loops do
+        small = reductions_with_heap(fn -> loop.(5_000) end)
+        large = reductions_with_heap(fn -> loop.(20_000) end)
+
+        assert large < 6 * small,
+               "#{label}: 5,000 calls cost #{small} reductions, and 20,000 calls #{large}"
+      end
+    end
+
+    # The result of the loop is the result of the constructor or of
+    # `Enum.into/2`, which add the values in one step.
+    test "gives the values in their sequence" do
+      count = 2_000
+      values = for index <- 1..count, do: Integer.to_string(index)
+
+      headers = Enum.reduce(values, Headers.new(), &Headers.append(&2, "x-a", &1))
+      assert headers == Headers.new(for value <- values, do: {"x-a", value})
+      assert Headers.get(headers, "x-a") == Enum.join(values, ", ")
+
+      params = Enum.reduce(values, URLSearchParams.new(), &URLSearchParams.append(&2, "a", &1))
+      assert params == URLSearchParams.new(for value <- values, do: {"a", value})
+      assert URLSearchParams.get_all(params, "a") == values
+
+      form = Enum.reduce(values, FormData.new(), &FormData.append(&2, "a", &1))
+      assert FormData.get_all(form, "a") == values
+
+      assert Enum.to_list(form) ==
+               Enum.to_list(Enum.into(Enum.map(values, &{"a", &1}), form |> FormData.delete("a")))
+    end
+  end
+
+  # ---------------------------------------------------------------------------
   # The entries that the live parser keeps for a later call
   # ---------------------------------------------------------------------------
 

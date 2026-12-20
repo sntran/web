@@ -575,7 +575,7 @@ defmodule Web.TLA.FormDataParserPropertyTest do
   end
 
   defp assert_answer(:freeze, {:ok, form}, value) do
-    assert [{"upload", %Web.File{}}, {"after", ^value}, {"added", "x"}] = form.entries
+    assert [["upload", %Web.File{}], ["after", ^value], ["added", "x"]] = Enum.to_list(form)
   end
 
   defp assert_answer(_kind, _result, _value), do: :ok
@@ -586,7 +586,7 @@ defmodule Web.TLA.FormDataParserPropertyTest do
   end
 
   defp check_file(:freeze, {:ok, form}, _run, file) do
-    [{"upload", upload} | _entries] = form.entries
+    [["upload", upload] | _entries] = Enum.to_list(form)
     check_memory_file(upload, file)
   end
 

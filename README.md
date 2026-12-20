@@ -1599,11 +1599,11 @@ of a file when it goes past it. The parser keeps in memory each entry that
 it read and that no caller asked for yet. The setting `:max_body_size`
 limits these bytes: with no setting, they can be all the body.
 
-`Enum.into/2` adds many entries to a form in time that is linear in their
-number. A form is a value: each `FormData.append/4` copies the list of the
-entries, thus a loop of appends costs time that grows as the square of the
-number of entries. `URLSearchParams.new/1` and `Headers.new/1` also take
-many pairs in linear time.
+The time of `FormData.append/4`, `URLSearchParams.append/3`, and
+`Headers.append/3` does not grow with the number of entries: a loop of n
+calls, and `Enum.into/2` of n entries, cost time that is linear in n.
+`URLSearchParams.new/1` and `Headers.new/1` also take many pairs in linear
+time.
 
 The value of a field is the UTF-8 decode of its bytes, as the Fetch Standard
 specifies: the bytes that are not UTF-8 become U+FFFD.

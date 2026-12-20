@@ -80,6 +80,9 @@ defmodule Web.Headers do
 
   @set_cookie "set-cookie"
 
+  # The field `data` has the values of each name in the reverse sequence:
+  # the last value is the head of the list. Thus `append/3` adds a value in
+  # constant time, and each read reverses the list of the name.
   defstruct data: %{}, guard: "none"
 
   @typedoc "A header name, in lower case."
@@ -109,9 +112,8 @@ defmodule Web.Headers do
   def new(%__MODULE__{} = headers), do: %{headers | guard: "none"}
 
   # The steps "fill" of the Fetch Standard append each pair in its
-  # sequence. The values of a name go first to the head of a list, and each
-  # list is reversed one time at the end: the cost is linear also for many
-  # pairs of one name.
+  # sequence. Each value goes to the head of the list of its name, as
+  # `append/3`: the cost is linear also for many pairs of one name.
   def new(headers) when is_map(headers) or is_list(headers) do
     data =
       Enum.reduce(headers, %{}, fn
@@ -124,7 +126,7 @@ defmodule Web.Headers do
                 "Each header must be a pair of a name and a value, got: #{Secret.shown(other)}"
       end)
 
-    %__MODULE__{data: reverse_values(data)}
+    %__MODULE__{data: data}
   end
 
   def new(headers) do
@@ -143,12 +145,13 @@ defmodule Web.Headers do
   # one name: see `new/1`.
   @spec __network__([{String.t(), String.t()}]) :: t()
   def __network__(list) when is_list(list) do
-    data = Enum.reduce(list, %{}, fn {name, value}, data -> prepend(data, name, value) end)
-    %__MODULE__{data: reverse_values(data)}
+    %__MODULE__{
+      data: Enum.reduce(list, %{}, fn {name, value}, data -> prepend(data, name, value) end)
+    }
   end
 
   # A value goes to the head of the list of its name: the list is in the
-  # reverse sequence until `reverse_values/1`.
+  # reverse sequence. See the field `data`.
   defp prepend(data, name, value) do
     case data do
       %{^name => values} -> %{data | name => [value | values]}
@@ -156,8 +159,8 @@ defmodule Web.Headers do
     end
   end
 
-  defp reverse_values(data),
-    do: Map.new(data, fn {name, values} -> {name, :lists.reverse(values)} end)
+  # The values of a name in their sequence.
+  defp in_sequence(values), do: :lists.reverse(values)
 
   @doc false
   # The headers with the guard "immutable", for a response of the Fetch
@@ -182,23 +185,14 @@ defmodule Web.Headers do
 
   Raises `Web.TypeError` for headers with the guard `"immutable"`.
 
-  The headers are a value: each call makes a copy of the list of the
-  values of the name. Thus a loop of n calls for one name costs time that
-  grows as the square of n. To make many values, give them to `new/1`: it
-  makes them in time that is linear in their number.
+  The time of a call does not grow with the number of values of the name.
   """
   @spec append(t(), term(), term()) :: t()
   def append(%__MODULE__{data: data} = headers, name, value) do
     normalized_name = normalize_name(name)
     normalized_value = normalize_value(normalized_name, value)
     :ok = check_guard!(headers)
-
-    updated_data =
-      Map.update(data, normalized_name, [normalized_value], fn values ->
-        values ++ [normalized_value]
-      end)
-
-    %{headers | data: updated_data}
+    %{headers | data: prepend(data, normalized_name, normalized_value)}
   end
 
   @doc """
@@ -231,7 +225,7 @@ defmodule Web.Headers do
 
     case Map.get(data, normalized_name) do
       nil -> nil
-      values -> join_values(normalized_name, values)
+      values -> join_values(in_sequence(values))
     end
   end
 
@@ -247,7 +241,7 @@ defmodule Web.Headers do
   """
   @spec get_set_cookie(t()) :: [String.t()]
   def get_set_cookie(%__MODULE__{data: data}) do
-    Map.get(data, @set_cookie, [])
+    data |> Map.get(@set_cookie, []) |> in_sequence()
   end
 
   @doc """
@@ -291,7 +285,7 @@ defmodule Web.Headers do
     data
     |> Enum.sort_by(fn {name, _values} -> name end)
     |> Enum.flat_map(fn {name, values} ->
-      Enum.map(values, fn value -> {name, value} end)
+      values |> in_sequence() |> Enum.map(fn value -> {name, value} end)
     end)
   end
 
@@ -399,13 +393,13 @@ defmodule Web.Headers do
     data
     |> Enum.sort_by(fn {name, _values} -> name end)
     |> Enum.flat_map(fn
-      {@set_cookie, values} -> Enum.map(values, &{@set_cookie, &1})
-      {name, values} -> [{name, join_values(name, values)}]
+      {@set_cookie, values} -> values |> in_sequence() |> Enum.map(&{@set_cookie, &1})
+      {name, values} -> [{name, join_values(in_sequence(values))}]
     end)
   end
 
-  defp join_values(_name, [value]), do: value
-  defp join_values(_name, values), do: Enum.join(values, ", ")
+  defp join_values([value]), do: value
+  defp join_values(values), do: Enum.join(values, ", ")
 
   @doc false
   # Returns `true` if `value` is an HTTP token (RFC 9110).

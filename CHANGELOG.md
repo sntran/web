@@ -2941,6 +2941,14 @@ All notable changes to this project are documented in this file.
   sent a line with no end grew the memory of the node with each byte (a
   line of 128 MiB took 138.6 MiB). `:infinity` stays a valid value. (audit
   M-2)
+- `fetch` of an `http:` or `https:` URL refuses more than one field
+  `Host`, and a value that is not a host with an optional port (RFC 9112,
+  section 3.2, and RFC 9110, section 7.2): the fetch rejects with
+  `Web.TypeError` and the cause `{:invalid_request_header, "host"}`, and
+  makes no connection. Before, the server got each field as the caller
+  gave it, for example `host: a.example` and `host: b.example`, or
+  `host: a.com/x`: a proxy in front of the server and the server could
+  route the request to different hosts. (audit L-4)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

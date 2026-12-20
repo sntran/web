@@ -581,7 +581,10 @@ defmodule Web do
     - `Transfer-Encoding`, `Keep-Alive`, `Upgrade`, and `Expect` - refused.
     - `Connection` - only `close` or `keep-alive`. With `close`, the
       connection closes at the end of the response.
-    - `Host` - it stays for the origin of the URL. A redirect to a
+    - `Host` - one field at most, with a host and an optional port, as
+      RFC 9112 (section 3.2) and RFC 9110 (section 7.2) specify: for
+      example `example.com:8080` or `[::1]`. undici does not have this
+      rule. The field stays for the origin of the URL. A redirect to a
       different origin removes it, with `Authorization`, `Cookie`, and
       `Proxy-Authorization`.
 

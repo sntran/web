@@ -203,6 +203,26 @@ defmodule Web.FetchRequestFieldsTest do
       assert_receive {:request, 1, request}
       assert values(request.fields, "host") == ["service.internal"]
     end
+
+    # Audit L-4: the server got `host: a.example` and `host: b.example`.
+    test "two fields, or a value that is not a host, reject with no connection" do
+      base = one_connection(RequestServer.start())
+
+      two =
+        Headers.new()
+        |> Headers.append("host", "a.example")
+        |> Headers.append("host", "b.example")
+
+      for headers <- [[{"host", "a.example"}, {"host", "b.example"}], two, [{"host", "a.com/x"}]] do
+        assert rejection(fetch(base <> "/a", headers: headers)) ==
+                 {:invalid_request_header, "host"}
+      end
+
+      refute_received {:accepted, _count}
+      assert text(fetch(base <> "/b", headers: [{"host", "[::1]:8080"}])) == "/b"
+      assert_receive {:request, 1, request}
+      assert values(request.fields, "host") == ["[::1]:8080"]
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -296,7 +316,8 @@ defmodule Web.FetchRequestFieldsTest do
             {"keep-alive", "timeout=5"},
             {"upgrade", "h2c"},
             {"expect", "100-continue"},
-            {"connection", "upgrade"}
+            {"connection", "upgrade"},
+            {"host", "a.com/x"}
           ] do
         assert rejection(fetch(context.url, headers: [{name, value}])) ==
                  {:invalid_request_header, name}

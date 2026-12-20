@@ -96,6 +96,71 @@ defmodule Web.Dispatcher.HTTP.FieldsTest do
       end
     end
 
+    # Audit L-4: two fields, and a value that is not a host, went as given.
+    test "accepts one Host with a host and an optional port" do
+      for value <- [
+            "example.com",
+            "example.com:8080",
+            "example.com:",
+            "127.0.0.1:80",
+            "[::1]",
+            "[::1]:443",
+            "[v1.fe80::a+en1]:80",
+            "a%20b.example",
+            "!$&'()*+,;=-._~",
+            ""
+          ] do
+        assert {:ok, _fields, _framing} = Fields.check([{"host", value}], nil), value
+      end
+    end
+
+    test "refuses two Host fields, and a value that is not a host with an optional port" do
+      assert Fields.check([{"host", "a.example"}, {"host", "b.example"}], nil) ==
+               {:error, {:invalid_request_header, "host"}}
+
+      assert Fields.check([{"host", "a.example"}, {"host", "a.example"}], nil) ==
+               {:error, {:invalid_request_header, "host"}}
+
+      for value <- [
+            "a.com/x",
+            "a.com @b",
+            "user@a.com",
+            "a.com:80:80",
+            "a.com:x",
+            "a.com?x",
+            "a.com#x",
+            "a%2",
+            "a%zz",
+            "[::1",
+            "[::1]x",
+            "[a.com]",
+            "[fe80::1%25en1]",
+            "[v1]",
+            "[v.x]",
+            "a\\b",
+            <<"caf", 0xC3, 0xA9>>,
+            "a, b"
+          ] do
+        assert Fields.check([{"host", value}], nil) ==
+                 {:error, {:invalid_request_header, "host"}},
+               inspect(value)
+      end
+    end
+
+    property "accepts one Host only for a host of RFC 3986 with an optional port" do
+      check all(
+              value <-
+                string(Enum.concat([~c"aZ09.-_~!$&'()*+,;=%:[]@/ ", [0xC3]]), max_length: 10),
+              count <- integer(1..2)
+            ) do
+        fields = List.duplicate({"host", value}, count)
+
+        if count == 1 and host?(value),
+          do: assert({:ok, ^fields, _framing} = Fields.check(fields, nil)),
+          else: assert(Fields.check(fields, nil) == {:error, {:invalid_request_header, "host"}})
+      end
+    end
+
     test "accepts the largest decimal number of 19 digits for a body from a stream" do
       value = String.duplicate("9", 19)
 
@@ -150,6 +215,21 @@ defmodule Web.Dispatcher.HTTP.FieldsTest do
 
   defp values(fields, name), do: for({^name, value} <- fields, do: value)
 
+  # `uri-host [ ":" port ]` of RFC 9110, section 7.2, with the host of RFC
+  # 3986, section 3.2.2.
+  @reg_name ~r/\A(?:[A-Za-z0-9\-._~!$&'()*+,;=]|%[0-9A-Fa-f]{2})*(?::[0-9]*)?\z/
+  @ip_future ~r/\A\[v[0-9A-Fa-f]+\.[A-Za-z0-9\-._~!$&'()*+,;=:]+\](?::[0-9]*)?\z/
+
+  defp host?(value) do
+    case Regex.run(~r/\A\[([0-9A-Fa-f:.]+)\](?::[0-9]*)?\z/, value) do
+      [_match, address] ->
+        match?({:ok, _address}, :inet.parse_ipv6strict_address(to_charlist(address)))
+
+      nil ->
+        value =~ @reg_name or value =~ @ip_future
+    end
+  end
+
   property "the encoder sends one framing for each list that the rules accept" do
     check all(fields <- list_of(field(), max_length: 5), body <- request_body()) do
       case Fields.check(fields, body) do
@@ -189,7 +269,8 @@ defmodule Web.Dispatcher.HTTP.FieldsTest do
                    (name == "content-length" and
                       length(Enum.uniq(Enum.map(values, &Integer.parse/1))) != 1) or
                    (name == "content-length" and
-                      Enum.any?(values, &(not (&1 =~ ~r/\A[0-9]+\z/))))
+                      Enum.any?(values, &(not (&1 =~ ~r/\A[0-9]+\z/)))) or
+                   (name == "host" and (length(values) > 1 or Enum.any?(values, &(not host?(&1)))))
 
         {:error, :content_length_mismatch} ->
           [value | _values] = values(fields, "content-length")
@@ -200,11 +281,14 @@ defmodule Web.Dispatcher.HTTP.FieldsTest do
     end
   end
 
-  property "accepts each list with no framing field and no refused name" do
+  property "accepts each list with no framing field, no refused name, and one Host or none" do
     check all(
-            fields <- list_of(tuple({member_of(["accept", "x-a", "host"]), string(:ascii)})),
+            fields <- list_of(tuple({member_of(["accept", "x-a"]), string(:ascii)})),
+            host <-
+              list_of(member_of(["example.com", "a.example:8080", "[::1]:80"]), max_length: 1),
             body <- request_body()
           ) do
+      fields = Enum.map(host, &{"host", &1}) ++ fields
       assert Fields.check(fields, body) == {:ok, fields, %{length: nil, close?: false}}
     end
   end

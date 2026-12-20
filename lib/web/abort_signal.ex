@@ -1408,15 +1408,11 @@ defmodule Web.AbortSignal do
 
   defp idle(state), do: Map.put(state, :idle_at, System.monotonic_time())
 
-  defp idle?(state) do
-    case Map.get(state, :idle_at) do
-      nil ->
-        false
-
-      idle_at ->
-        linger = System.convert_time_unit(unused_linger(), :millisecond, :native)
-        System.monotonic_time() - idle_at >= linger
-    end
+  # A signal with no use got the stop of its owner in a message: thus it
+  # has the time of a message.
+  defp idle?(%{idle_at: idle_at}) do
+    linger = System.convert_time_unit(unused_linger(), :millisecond, :native)
+    System.monotonic_time() - idle_at >= linger
   end
 
   defp unused?(state) do

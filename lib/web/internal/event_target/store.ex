@@ -193,8 +193,8 @@ defmodule Web.Internal.EventTarget.Store do
 
   defp idle(state), do: %{state | idle_at: System.monotonic_time()}
 
-  defp idle?(%{idle_at: nil}), do: false
-
+  # A store with no use got the stop of its owner in a message: thus it has
+  # the time of a message.
   defp idle?(%{idle_at: idle_at}),
     do:
       System.monotonic_time() - idle_at >=

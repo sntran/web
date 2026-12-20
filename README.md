@@ -1326,35 +1326,38 @@ The rules are those of a browser:
   target of the library: `dispatch_event/2` runs the listeners in the
   calling process, before it returns, and the options `:capture`,
   `:passive`, `:once`, and `:signal` have their effect.
+* A listener runs in the empty `AsyncContext`, as the AsyncContext
+  proposal specifies for the events of `MessagePort` and of
+  `BroadcastChannel`: the values of the variables of the sender, and the
+  abort signal of its request, do not go with the message. The `Logger`
+  metadata of a listener is the metadata of the process that made the
+  channel, at the time that it made it. After a transfer, it is the
+  metadata of the port that got the message, or of the process that
+  transferred the port with `Web.structured_clone/2`. Put in the message the
+  values that the receiver needs.
 
 A port and a channel stay until `close/1`, or until the process that made
 them stops. Close them, or use `using`.
 
 `Web.BroadcastChannel` sends a message to each other open channel with the
 same name, in this VM and on each connected node. The event has the node of
-the sender in `origin` (`"node://name@host"`), and the listeners run in the
-`AsyncContext` of the sender.
+the sender in `origin` (`"node://name@host"`). The listeners run in the
+empty `AsyncContext`, with the `Logger` metadata of the process that made
+the channel, as for a port: put in the message the values that the
+receiver needs, for example a request ID.
 
 ```elixir
 use Web
-
-request_id = AsyncContext.Variable.new(name: "request_id")
 
 sender = BroadcastChannel.new("auth-sync")
 
 receiver =
   BroadcastChannel.new("auth-sync")
   |> BroadcastChannel.onmessage(fn event ->
-    IO.inspect({
-      event.origin,
-      event.data.token,
-      AsyncContext.Variable.get(request_id)
-    })
+    IO.inspect({event.origin, event.data.token, event.data.request_id})
   end)
 
-AsyncContext.Variable.run(request_id, "req-42", fn ->
-  BroadcastChannel.post_message(sender, %{token: "token-A"})
-end)
+BroadcastChannel.post_message(sender, %{token: "token-A", request_id: "req-42"})
 # Prints {"node://nonode@nohost", "token-A", "req-42"}.
 
 # The block closes `receiver` at its end.

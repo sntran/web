@@ -44,6 +44,11 @@ defmodule Web.Internal.MessagePort do
   # stays until a process closes it, or until its holder stops. The holder
   # is the process that made the channel. After a transfer, the holder is
   # the holder of the port that got the message.
+  #
+  # The listeners run with the metadata of `Logger` of the holder at the
+  # time that it made the channel: see `MessageTarget.listener_context/0`.
+  # After a transfer, they run with the metadata of the port that got the
+  # message.
 
   use GenServer, restart: :temporary
 
@@ -62,8 +67,9 @@ defmodule Web.Internal.MessagePort do
   @spec start_pair(pid()) :: {MessagePort.t(), MessagePort.t()}
   def start_pair(holder \\ self()) when is_pid(holder) do
     link = make_ref()
-    left = start_port(holder, link)
-    right = start_port(holder, link)
+    context = MessageTarget.listener_context()
+    left = start_port(holder, link, context)
+    right = start_port(holder, link, context)
 
     _reply = MessageTarget.call(left, {:entangle, right.address})
     _reply = MessageTarget.call(right, {:entangle, left.address})
@@ -71,9 +77,9 @@ defmodule Web.Internal.MessagePort do
     {left, right}
   end
 
-  defp start_port(holder, link) do
+  defp start_port(holder, link, context) do
     token = make_ref()
-    pid = MessageTarget.start_server(__MODULE__, {holder, token, link})
+    pid = MessageTarget.start_server(__MODULE__, {holder, token, link, context})
     %MessagePort{address: pid, token: token}
   end
 
@@ -112,7 +118,7 @@ defmodule Web.Internal.MessagePort do
     # The server of the peer keeps a transferred port until the peer
     # delivers the message.
     record = StructuredData.serialize(message, transfer: transfer, port_holder: peer || self())
-    payload = %{record: record, snapshot: Snapshot.new()}
+    payload = %{record: record}
 
     if peer == nil or doomed? or MessageTarget.call(port, {:post, payload}) != :sent do
       discard(record)
@@ -149,7 +155,7 @@ defmodule Web.Internal.MessagePort do
   """
   @spec detach_transferable(MessagePort.t(), pid()) :: %{address: pid(), token: reference()}
   def detach_transferable(%MessagePort{address: address} = port, holder) when is_pid(holder) do
-    case MessageTarget.call(port, {:transfer, holder}) do
+    case MessageTarget.call(port, {:transfer, holder, MessageTarget.listener_context()}) do
       {:ok, token} -> %{address: address, token: token}
       {:error, _reason} -> raise detached_error()
     end
@@ -185,7 +191,7 @@ defmodule Web.Internal.MessagePort do
   def start_link(argument), do: GenServer.start_link(__MODULE__, argument)
 
   @impl true
-  def init({holder, token, link}) do
+  def init({holder, token, link, context}) do
     Process.flag(:message_queue_data, :off_heap)
 
     state = %{
@@ -193,6 +199,8 @@ defmodule Web.Internal.MessagePort do
       link: link,
       holder: holder,
       holder_monitor: Process.monitor(holder),
+      # The context of the listeners.
+      context: context,
       peer: nil,
       started?: false,
       queue: :queue.new(),
@@ -236,8 +244,9 @@ defmodule Web.Internal.MessagePort do
   end
 
   # The port that got this port in a message gives it to its holder.
-  def handle_info({:set_holder, token, holder}, %{token: token} = state) when is_pid(holder) do
-    {:noreply, set_holder(state, holder)}
+  def handle_info({:set_holder, token, holder, %Snapshot{} = context}, %{token: token} = state)
+      when is_pid(holder) do
+    {:noreply, %{set_holder(state, holder) | context: context}}
   end
 
   def handle_info(_message, state), do: {:noreply, state}
@@ -271,12 +280,12 @@ defmodule Web.Internal.MessagePort do
   # A transfer gives the port a new handle and a new holder. The listeners
   # do not move with the port, and the port does not deliver until its new
   # holder starts it. The messages in the queue stay.
-  defp request({:transfer, holder}, state) when is_pid(holder) do
+  defp request({:transfer, holder, %Snapshot{} = context}, state) when is_pid(holder) do
     MessageTarget.close(state.target)
     token = make_ref()
 
     state =
-      %{state | token: token, started?: false}
+      %{state | token: token, started?: false, context: context}
       |> set_holder(holder)
       |> start_target()
 
@@ -325,17 +334,17 @@ defmodule Web.Internal.MessagePort do
 
   defp pump(state), do: state
 
-  defp deliver(%{record: record, snapshot: snapshot}, tag, state) do
+  defp deliver(%{record: record}, tag, state) do
     # The holder of this port becomes the holder of each port and of each
     # stream in the message.
     Enum.each(record.ports, fn %{address: pid, token: token} ->
-      send(pid, {:set_holder, token, state.holder})
+      send(pid, {:set_holder, token, state.holder, state.context})
     end)
 
     StructuredData.hold(record, state.holder)
 
     build = {__MODULE__, :message_event, [record, handle(state)]}
-    MessageTarget.run(state.target, build, snapshot, {self(), tag})
+    MessageTarget.run(state.target, build, state.context, {self(), tag})
   end
 
   defp detached_error do

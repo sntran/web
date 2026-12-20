@@ -39,6 +39,16 @@ defmodule Web.BroadcastChannel do
   `Web.EventTarget`. `dispatch_event/2` runs the listeners in the calling
   process, before it returns.
 
+  ## Context
+
+  The channel runs its listeners in the empty `Web.AsyncContext`, as the
+  section "Web integration" of the AsyncContext proposal specifies for the
+  events of a channel: the values of the variables of the sender, and the
+  abort signal of its request, do not go with a message. The metadata of
+  `Logger` in a listener is the metadata of the process that made the
+  channel, at the time that it made it. Put in the message the values that
+  the receiver needs.
+
   ## Lifetime
 
   The VM cannot tell when a channel has no more references. A channel

@@ -16,10 +16,13 @@ defmodule Web.Internal.BroadcastChannel do
   #
   # The server stops when the channel closes. A request to a server that
   # stopped has no effect.
+  #
+  # A message does not take the context of the sender. The listeners run
+  # with the metadata of `Logger` of the process that made the channel, at
+  # the time that it made it: see `MessageTarget.listener_context/0`.
 
   use GenServer, restart: :temporary
 
-  alias Web.AsyncContext.Snapshot
   alias Web.BroadcastChannel
   alias Web.BroadcastChannel.Adapter.PG
   alias Web.DOMException
@@ -36,7 +39,8 @@ defmodule Web.Internal.BroadcastChannel do
   @spec new(String.t(), pid()) :: BroadcastChannel.t()
   def new(name, holder \\ self()) when is_binary(name) and is_pid(holder) do
     token = make_ref()
-    pid = MessageTarget.start_server(__MODULE__, {name, holder, token, adapter()})
+    context = MessageTarget.listener_context()
+    pid = MessageTarget.start_server(__MODULE__, {name, holder, token, adapter(), context})
     %BroadcastChannel{address: pid, token: token, name: name}
   end
 
@@ -48,7 +52,7 @@ defmodule Web.Internal.BroadcastChannel do
   def post_message(%BroadcastChannel{} = channel, message) do
     record = serialize(channel, message)
 
-    payload = %{record: record, origin: origin(), snapshot: Snapshot.new()}
+    payload = %{record: record, origin: origin()}
 
     case with_governor(fn -> MessageTarget.call(channel, {:post, payload}) end) do
       :ok -> :ok
@@ -120,7 +124,7 @@ defmodule Web.Internal.BroadcastChannel do
   def start_link(argument), do: GenServer.start_link(__MODULE__, argument)
 
   @impl true
-  def init({name, holder, token, adapter}) do
+  def init({name, holder, token, adapter, context}) do
     Process.flag(:message_queue_data, :off_heap)
 
     handle = %BroadcastChannel{address: self(), token: token, name: name}
@@ -131,6 +135,8 @@ defmodule Web.Internal.BroadcastChannel do
       adapter: adapter,
       handle: handle,
       holder_monitor: Process.monitor(holder),
+      # The context of the listeners: see `MessageTarget.listener_context/0`.
+      context: context,
       target: MessageTarget.start(handle)
     }
 
@@ -151,11 +157,11 @@ defmodule Web.Internal.BroadcastChannel do
   # A message from a different channel with the same name.
   @impl true
   def handle_info(
-        {:broadcast_channel_message, %{record: _, origin: _, snapshot: snapshot} = payload},
+        {:broadcast_channel_message, %{record: _, origin: _} = payload},
         state
       ) do
     build = {__MODULE__, :message_event, [payload, state.handle]}
-    MessageTarget.run(state.target, build, snapshot)
+    MessageTarget.run(state.target, build, state.context)
     {:noreply, state}
   end
 

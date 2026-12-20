@@ -10,7 +10,6 @@ defmodule Web.BroadcastChannelTest do
   doctest Web.BroadcastChannel
 
   alias Web.ArrayBuffer
-  alias Web.AsyncContext.Snapshot
   alias Web.AsyncContext.Variable
   alias Web.BroadcastChannel
   alias Web.BroadcastChannel.Adapter
@@ -103,6 +102,15 @@ defmodule Web.BroadcastChannelTest do
   end
 
   defp listener_pid(%BroadcastChannel{address: pid}), do: :sys.get_state(pid).target.listener
+
+  defp metadata_gen, do: map_of(member_of([:a, :b, :c, :d]), integer(), max_length: 3)
+
+  defp logger_metadata do
+    case :logger.get_process_metadata() do
+      :undefined -> %{}
+      metadata -> metadata
+    end
+  end
 
   defp members(name), do: :pg.get_members(Web.BroadcastChannel, name)
 
@@ -226,20 +234,45 @@ defmodule Web.BroadcastChannelTest do
       assert to_string(buffer) == "shared"
     end
 
-    test "the listener runs in the async context of the sender", %{name: name} do
+    test "the listener runs in the empty async context, with the Logger metadata of the receiver",
+         %{name: name} do
       test = self()
       request_id = Variable.new(name: "request_id")
-      sender = open(name)
+      Logger.metadata(receiver: "test")
+      receiver = open(name)
+      Logger.metadata(receiver: "later")
 
-      BroadcastChannel.onmessage(open(name), fn _event ->
-        send(test, {:request_id, Variable.get(request_id)})
+      BroadcastChannel.onmessage(receiver, fn _event ->
+        request = Web.Request.new("http://127.0.0.1:1/")
+        aborted? = Web.AbortSignal.aborted?(request.signal)
+
+        context =
+          {Variable.get(request_id), Logger.metadata(), Process.get(:"$callers"), aborted?}
+
+        send(test, {:context, context})
       end)
 
-      Variable.run(request_id, "req-42", fn ->
-        BroadcastChannel.post_message(sender, "with context")
+      # The sender is a different process with a different context.
+      spawn_link(fn ->
+        Logger.metadata(session: "secret-session-id")
+        Process.put(:"$callers", [test])
+        signal = Web.AbortSignal.abort(:sender_gone)
+        sender = BroadcastChannel.new(name)
+
+        Variable.run(request_id, "req-42", fn ->
+          Web.AsyncContext.with_signal(signal, fn ->
+            BroadcastChannel.post_message(sender, "from the sender")
+          end)
+        end)
+
+        BroadcastChannel.close(sender)
       end)
 
-      assert_receive {:request_id, "req-42"}
+      # The AsyncContext proposal: the context of the sender does not go
+      # to the listener.
+      assert_receive {:context, {nil, metadata, nil, false}}
+      assert metadata[:receiver] == "test"
+      assert metadata[:session] == nil
     end
 
     test "a message that cannot be cloned raises DataCloneError", %{name: name} do
@@ -266,7 +299,7 @@ defmodule Web.BroadcastChannelTest do
         value: %StructuredData.Node{type: :regex, key: nil, data: {"(", []}}
       }
 
-      payload = %{record: record, origin: "node://other@host", snapshot: Snapshot.new()}
+      payload = %{record: record, origin: "node://other@host"}
       send(receiver.address, {:broadcast_channel_message, payload})
 
       assert_receive {:error,
@@ -285,8 +318,7 @@ defmodule Web.BroadcastChannelTest do
 
       payload = %{
         record: StructuredData.serialize("from a different node"),
-        origin: "node://remote@example",
-        snapshot: Snapshot.new()
+        origin: "node://remote@example"
       }
 
       send(receiver.address, {:broadcast_channel_message, payload})
@@ -643,7 +675,8 @@ defmodule Web.BroadcastChannelTest do
       assert :ok = BroadcastChannel.post_message(channel, "by the adapter")
 
       assert_receive {:spy_broadcast, ^name, ^server, {:broadcast_channel_message, payload}}
-      assert %{origin: "node://" <> _, record: record, snapshot: %Snapshot{}} = payload
+      assert %{origin: "node://" <> _, record: record} = payload
+      refute Map.has_key?(payload, :snapshot)
       assert StructuredData.deserialize(record) == "by the adapter"
 
       assert :ok = BroadcastChannel.close(channel)
@@ -670,6 +703,34 @@ defmodule Web.BroadcastChannelTest do
   # ---------------------------------------------------------------------------
 
   describe "properties" do
+    property "a listener gets the Logger metadata of the receiver, and no value of the sender",
+             %{name: name} do
+      check all(
+              receiver <- metadata_gen(),
+              sender <- metadata_gen(),
+              value <- integer(),
+              max_runs: 30
+            ) do
+        test = self()
+        variable = Variable.new(name: "value")
+        :logger.set_process_metadata(receiver)
+        listener = BroadcastChannel.new(name)
+
+        BroadcastChannel.onmessage(listener, fn _event ->
+          send(test, {:context, logger_metadata(), Variable.get(variable)})
+        end)
+
+        :logger.set_process_metadata(sender)
+        channel = BroadcastChannel.new(name)
+        Variable.run(variable, value, fn -> BroadcastChannel.post_message(channel, :hello) end)
+
+        assert_receive {:context, ^receiver, nil}
+        :logger.unset_process_metadata()
+        BroadcastChannel.close(channel)
+        BroadcastChannel.close(listener)
+      end
+    end
+
     property "each open channel gets the messages of the others, in sequence" do
       check all(
               count <- integer(2..4),

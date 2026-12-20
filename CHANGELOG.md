@@ -551,8 +551,7 @@ All notable changes to this project are documented in this file.
 - `Web.Internal.EventTarget.Server` plus fixture coverage for registry-backed,
   process-local listener storage and abort-driven watcher cleanup.
 - `examples/cluster_auth_sync.exs`, demonstrating cross-node
-  `BroadcastChannel` delivery, structured-clone isolation, and
-  `AsyncContext` propagation.
+  `BroadcastChannel` delivery and structured-clone isolation.
 - `examples/secure_worker.exs`, demonstrating capability handover with a
   private `MessagePort` and a secret-holding worker.
 - `Web.structured_clone/1` and `Web.structured_clone/2`, backed by
@@ -3331,6 +3330,18 @@ All notable changes to this project are documented in this file.
   tag, and the port takes an answer only with the tag of the item that
   the listener process has. The specification `tla/MessagePort.tla` has
   the answers of other processes (audit M-13).
+- The listeners of a `Web.MessagePort` and of a `Web.BroadcastChannel` run
+  in the empty `Web.AsyncContext`, as the section "Web integration" of the
+  AsyncContext proposal specifies for the events of `MessagePort` and of
+  `BroadcastChannel`. Before, a message took the snapshot of the sender:
+  each listener got the values of the variables of the sender, its abort
+  signal (a `Web.Request` that a listener made had the aborted signal of
+  the sender), and its `Logger` metadata in the place of the metadata of
+  the receiver. Now the metadata of `Logger` in a listener is the metadata
+  of the process that made the port or the channel, and a message does not
+  carry a snapshot. Code that read a variable of the sender in a listener
+  must put the value in the message: see the README and
+  `examples/cluster_auth_sync.exs` (audit L-8).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

@@ -47,6 +47,18 @@ defmodule Web.MessagePort do
   `Web.EventTarget`. `dispatch_event/2` runs the listeners in the calling
   process, before it returns.
 
+  ## Context
+
+  The port runs its listeners in the empty `Web.AsyncContext`, as the
+  section "Web integration" of the AsyncContext proposal specifies for the
+  events of a port: the values of the variables of the sender, and the
+  abort signal of its request, do not go with a message. The metadata of
+  `Logger` in a listener is the metadata of the process that made the
+  channel, at the time that it made it. After a transfer, it is the
+  metadata of the port that got the message, or of the process that
+  called `Web.structured_clone/2`. Put in the message the values that the
+  receiver needs.
+
   ## A handle
 
   The struct is a handle to the port. A process can send the handle to a

@@ -23,6 +23,12 @@ defmodule Web.Internal.MessageTarget do
   # that the port or the channel fires. See
   # `Web.Internal.EventTarget.Dispatch`.
   #
+  # The listeners of a port or a channel run in the empty context of the
+  # AsyncContext proposal: the context of the sender does not go to them,
+  # as the section "Web integration" of the proposal specifies for the
+  # events of `MessagePort` and of `BroadcastChannel`. The metadata of
+  # `Logger` is the metadata of the receiver: see `listener_context/0`.
+  #
   # A handle has the pid of the server and a token. The server refuses a
   # request that does not have its token, thus only a process that got the
   # handle can use the port or the channel. A request to a server that
@@ -94,8 +100,21 @@ defmodule Web.Internal.MessageTarget do
   def request(%__MODULE__{}, _request), do: :unknown
 
   @doc """
+  The context of the listeners of a port or a channel that the calling
+  process makes or gets: no value for the variables, no abort signal, and
+  the metadata of `Logger` of the calling process.
+  """
+  @spec listener_context() :: Snapshot.t()
+  def listener_context do
+    case :logger.get_process_metadata() do
+      :undefined -> %Snapshot{}
+      metadata -> %Snapshot{logger_metadata: metadata}
+    end
+  end
+
+  @doc """
   Gives a task to the listener process. The function of `build` makes the
-  event in that process.
+  event in that process, in the context `snapshot`.
   """
   @spec run(t(), {module(), atom(), list()}, Snapshot.t(), {pid(), term()} | nil) :: :ok
   def run(%__MODULE__{} = target, build, snapshot, reply_to \\ nil) do

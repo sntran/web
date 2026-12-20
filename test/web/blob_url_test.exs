@@ -584,19 +584,20 @@ defmodule Web.BlobURLTest do
 
   # The steps "scheme fetch" for a blob of `size` bytes `0123456789`, with
   # the numbers of Elixir, which have no limit.
-  defp standard(first, last, size) do
-    start = if first == "", do: nil, else: String.to_integer(first)
-    stop = if last == "", do: nil, else: String.to_integer(last)
+  defp standard(first, last, size), do: standard_range(position(first), position(last), size)
 
-    cond do
-      start == nil and stop == nil -> :network_error
-      start != nil and stop != nil and start > stop -> :network_error
-      start == nil -> partial(size - stop, size - 1, size)
-      start >= size -> :network_error
-      stop == nil or stop >= size -> partial(start, size - 1, size)
-      true -> partial(start, stop, size)
-    end
-  end
+  defp position(""), do: nil
+  defp position(text), do: String.to_integer(text)
+
+  defp standard_range(nil, nil, _size), do: :network_error
+  defp standard_range(nil, stop, size), do: partial(size - stop, size - 1, size)
+  defp standard_range(start, stop, _size) when stop != nil and start > stop, do: :network_error
+  defp standard_range(start, _stop, size) when start >= size, do: :network_error
+
+  defp standard_range(start, stop, size) when stop == nil or stop >= size,
+    do: partial(start, size - 1, size)
+
+  defp standard_range(start, stop, size), do: partial(start, stop, size)
 
   # "Slice blob": a negative start counts from the end.
   defp partial(start, stop, size) do
@@ -623,7 +624,7 @@ defmodule Web.BlobURLTest do
     # A multipart body with one file of `bytes`.
     defp live_file(bytes) do
       body =
-        "--B\r\ncontent-disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\n\r\n" <>
+        ~s(--B\r\ncontent-disposition: form-data; name="f"; filename="a.bin"\r\n\r\n) <>
           bytes <> "\r\n--B--\r\n"
 
       headers = [{"content-type", "multipart/form-data; boundary=B"}]

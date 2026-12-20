@@ -772,4 +772,270 @@ defmodule Web.Security.FormsTest do
       end
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # M-18 and L-5: a Content-Type with bytes that are not UTF-8
+  # ---------------------------------------------------------------------------
+
+  @body_methods [:array_buffer, :blob, :bytes, :form_data, :json, :text]
+
+  # The outcome of a body method: `{:raised, error}` when the method raises
+  # in the caller, or the settled promise.
+  defp body_outcome(struct, method) do
+    promise = apply(struct.__struct__, method, [struct])
+    assert %Web.Promise{} = promise
+    Web.Promise.wait(promise)
+  rescue
+    error -> {:raised, error}
+  end
+
+  defp body_struct(:response, content_type, body),
+    do: Response.new(body, headers: [{"content-type", content_type}])
+
+  defp body_struct(:request, content_type, body) do
+    Request.new("http://in.example/",
+      method: "POST",
+      headers: [{"content-type", content_type}],
+      body: body
+    )
+  end
+
+  # A server on the loopback address that answers each request with the
+  # `content-type` of the request header `x-type`, and the body "a=1". It
+  # reads each request until the client closes the connection.
+  defp type_echo_server do
+    {:ok, listener} =
+      :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
+    {:ok, port} = :inet.port(listener)
+    server = spawn_link(fn -> accept_type_echo(listener) end)
+
+    on_exit(fn ->
+      Process.exit(server, :kill)
+      :gen_tcp.close(listener)
+    end)
+
+    "http://127.0.0.1:#{port}/"
+  end
+
+  defp accept_type_echo(listener) do
+    {:ok, socket} = :gen_tcp.accept(listener)
+    spawn(fn -> serve_type_echo(socket, "") end)
+    accept_type_echo(listener)
+  end
+
+  defp serve_type_echo(socket, buffer) do
+    case :binary.split(buffer, "\r\n\r\n") do
+      [head, rest] ->
+        type = head |> :binary.split("\r\n", [:global]) |> Enum.find_value(&x_type/1)
+        response = "HTTP/1.1 200 OK\r\ncontent-type: #{type}\r\ncontent-length: 3\r\n\r\na=1"
+        :ok = :gen_tcp.send(socket, response)
+        serve_type_echo(socket, rest)
+
+      [_incomplete] ->
+        case :gen_tcp.recv(socket, 0) do
+          {:ok, data} -> serve_type_echo(socket, buffer <> data)
+          {:error, _reason} -> :ok
+        end
+    end
+  end
+
+  defp x_type("x-type: " <> type), do: type
+  defp x_type(_line), do: nil
+
+  describe "M-18 and L-5: a Content-Type with bytes that are not UTF-8" do
+    # `Web.MIME` raised `ArgumentError` for bytes that are not UTF-8, and a
+    # body of 64 KiB or less converts in the caller: the method raised.
+    # RFC 9110, section 5.5, permits the bytes 0x80 to 0xFF in a field
+    # value, and the MIME Sniffing Standard parses each byte as one code
+    # point.
+    test "each body method gives a promise, and the type of the header is bytes" do
+      for kind <- [:response, :request], count <- [0, 20_000] do
+        body = "a=1" <> String.duplicate("&b=2", count)
+        size = byte_size(body)
+        urlencoded = body_struct(kind, "application/x-www-form-urlencoded; charset=\xE9", body)
+        assert {:fulfilled, form} = body_outcome(urlencoded, :form_data)
+        assert FormData.get(form, "a") == "1"
+
+        # The constructor of `Web.Blob` gives "" for a type with a byte
+        # that is not printable ASCII.
+        plain = body_struct(kind, "text/plain; charset=\xE9", body)
+        assert {:fulfilled, %Web.Blob{type: "", size: ^size}} = body_outcome(plain, :blob)
+
+        assert {:fulfilled, ^body} =
+                 body_outcome(body_struct(kind, "text/plain;x=\xFF", body), :text)
+      end
+
+      # A boundary with a byte that is not UTF-8 is a boundary.
+      multipart = multipart([field("a", "1")]) |> String.replace("--B", "--B\xFF")
+      response = body_struct(:response, "multipart/form-data; boundary=\"B\xFF\"", multipart)
+      assert {:fulfilled, form} = body_outcome(response, :form_data)
+      assert FormData.get(form, "a") == "1"
+    end
+
+    property "a body method never raises in the caller for the bytes of a header value" do
+      # Each byte that a header value can hold.
+      byte = member_of(Enum.to_list(1..255) -- [?\n, ?\r])
+
+      check all(
+              prefix <- member_of(["", "text/plain;x=", "multipart/form-data;boundary=", "a/b;"]),
+              bytes <- list_of(byte, max_length: 24),
+              kind <- member_of([:response, :request]),
+              method <- member_of(@body_methods),
+              max_runs: 500
+            ) do
+        content_type = prefix <> :binary.list_to_bin(bytes)
+        struct = body_struct(kind, content_type, "a=1")
+
+        case body_outcome(struct, method) do
+          {:fulfilled, %Web.Blob{type: type}} ->
+            mime = Web.MIME.parse(Headers.get(struct.headers, "content-type")) || ""
+            expected = if mime =~ ~r/\A[\x20-\x7E]*\z/, do: String.downcase(mime), else: ""
+            assert type == expected
+
+          {:fulfilled, _value} ->
+            :ok
+
+          {:rejected, error} ->
+            assert is_exception(error, Web.TypeError) or is_exception(error, Web.SyntaxError)
+        end
+      end
+    end
+
+    test "fetch gives a response whose body methods settle for such a header" do
+      url = type_echo_server()
+
+      for type <- ["text/plain; charset=\xE9", "application/x-www-form-urlencoded; x=\xFF"] do
+        assert {:fulfilled, %Web.Blob{type: "", size: 3}} =
+                 body_outcome(await(fetch(url, headers: [{"x-type", type}])), :blob)
+
+        assert {:fulfilled, "a=1"} =
+                 body_outcome(await(fetch(url, headers: [{"x-type", type}])), :text)
+      end
+
+      response =
+        await(fetch(url, headers: [{"x-type", "application/x-www-form-urlencoded; x=\xFF"}]))
+
+      assert {:fulfilled, form} = body_outcome(response, :form_data)
+      assert FormData.get(form, "a") == "1"
+    end
+
+    # The conversion of a body of 64 KiB or less runs in the caller. An
+    # exception there rejects the promise, as in the process of a promise.
+    test "an exception of a conversion rejects the promise" do
+      for size <- [3, 70_000] do
+        stream = Web.Body.stream(:binary.copy("a", size))
+        promise = Web.Body.__read_all_bytes__(stream, fn _bytes -> raise ArgumentError, "no" end)
+        assert {:rejected, %ArgumentError{message: "no"}} = Web.Promise.wait(promise)
+      end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # L-1 and L-28: the parameter boundary
+  # ---------------------------------------------------------------------------
+
+  # A multipart body with the boundary `boundary` and the field "a".
+  defp multipart_with(boundary) do
+    "--" <>
+      boundary <>
+      "\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--" <>
+      boundary <> "--\r\n"
+  end
+
+  defp form_outcome(content_type, body) do
+    case body_outcome(body_struct(:response, content_type, body), :form_data) do
+      {:fulfilled, form} -> {:fulfilled, form_entries(form)}
+      other -> other
+    end
+  end
+
+  describe "L-1 and L-28: the parameter boundary" do
+    # A regular expression found the boundary in the serialized type: a
+    # "boundary=" in the quoted value of an other parameter won. Node.js
+    # (undici) and the MIME Sniffing Standard take the parameter.
+    test "a boundary= in the quoted value of an other parameter is not the boundary" do
+      content_type = ~s(multipart/form-data; x="a;boundary=EVIL"; boundary=REAL)
+      assert form_outcome(content_type, multipart_with("REAL")) == {:fulfilled, [{"a", "1"}]}
+
+      assert {:rejected, %Web.TypeError{}} =
+               form_outcome(content_type, multipart_with(~s(EVIL")))
+
+      # The first parameter with the name wins.
+      content_type = "multipart/form-data; boundary=REAL; boundary=EVIL"
+      assert form_outcome(content_type, multipart_with("REAL")) == {:fulfilled, [{"a", "1"}]}
+    end
+
+    # The parser took a backslash outside quotation marks as an escape, and
+    # hid the parameter after it. MIME Sniffing, section 4.4, has escapes
+    # only in a quoted value: Node.js reads `boundary=EVIL`.
+    test "a backslash outside quotation marks does not hide the next parameter" do
+      content_type = "multipart/form-data; x=a\\;boundary=EVIL"
+      assert form_outcome(content_type, multipart_with("EVIL")) == {:fulfilled, [{"a", "1"}]}
+    end
+
+    property "the boundary is the first parameter boundary of the MIME type" do
+      token = string([?a..?z, ?0..?9, ?-], min_length: 1, max_length: 8)
+      junk = string([?a..?z, ?;, ?=, ?\s, ?\\], max_length: 12)
+
+      check all(real <- token, evil <- token, junk <- junk, max_runs: 100) do
+        escaped = String.replace(junk, "\\", "\\\\")
+
+        for content_type <- [
+              ~s(multipart/form-data; x="#{escaped};boundary=#{evil}"; boundary=#{real}),
+              "multipart/form-data; boundary=#{real}; boundary=#{evil}",
+              "multipart/form-data; x=#{junk}\\; boundary=#{real}"
+            ] do
+          assert form_outcome(content_type, multipart_with(real)) == {:fulfilled, [{"a", "1"}]},
+                 content_type
+        end
+      end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # L-29: the essence of the MIME type of a form
+  # ---------------------------------------------------------------------------
+
+  describe "L-29: the essence of the MIME type of a form" do
+    # The body was a form when the type started with the essence of a form.
+    # The steps "package data" of the Fetch Standard compare the essence.
+    test "a type that only starts with the essence of a form is not a form" do
+      for content_type <- [
+            "multipart/form-dataX; boundary=B",
+            "multipart/form-data-x; boundary=B",
+            "application/x-www-form-urlencodedjunk",
+            "application/x-www-form-urlencoded-evil"
+          ] do
+        body = if content_type =~ "multipart", do: multipart_with("B"), else: "a=1&b=2"
+
+        assert {:rejected, %Web.TypeError{message: "Cannot parse form data" <> _}} =
+                 form_outcome(content_type, body)
+      end
+    end
+
+    property "only the essence of a form, in each case, gives a form" do
+      check all(
+              essence <- member_of(["multipart/form-data", "application/x-www-form-urlencoded"]),
+              case_bits <- list_of(boolean(), length: 35),
+              suffix <- string([?a..?z, ?-, ?., ?+, ?0..?9], max_length: 4),
+              params <- member_of(["", ";charset=utf-8", " ; x=\"y;z\""])
+            ) do
+        cased =
+          for {char, upper?} <- Enum.zip(String.graphemes(essence), case_bits), into: "" do
+            if upper?, do: String.upcase(char), else: char
+          end
+
+        multipart? = String.starts_with?(essence, "multipart")
+        content_type = cased <> suffix <> params <> if(multipart?, do: ";boundary=B", else: "")
+        body = if multipart?, do: multipart_with("B"), else: "a=1"
+
+        if suffix == "" do
+          assert form_outcome(content_type, body) == {:fulfilled, [{"a", "1"}]}
+        else
+          assert {:rejected, %Web.TypeError{}} = form_outcome(content_type, body)
+        end
+      end
+    end
+  end
 end

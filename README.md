@@ -1609,9 +1609,15 @@ The value of a field is the UTF-8 decode of its bytes, as the Fetch Standard
 specifies: the bytes that are not UTF-8 become U+FFFD.
 The entries do not change with the chunks of the body.
 
+The essence of the MIME type of the header `content-type` selects the
+parser, as the Fetch Standard specifies: a type such as
+`multipart/form-dataX` is not a form. The boundary is the first parameter
+`boundary` of the MIME type. A header value is bytes: a byte above 0x7F
+is valid in a parameter, as RFC 9110 permits.
+
 A body that is not valid rejects `form_data/1` with `Web.TypeError`. These
-limits also reject it: a boundary of more than 70 bytes (RFC 2046), and a
-header section of a part that is too large.
+limits also reject it: a boundary of more than 70 bytes, or with a space
+at its end (RFC 2046), and a header section of a part that is too large.
 A part header that is not UTF-8 also rejects it.
 
 | Setting | Default | Effect |

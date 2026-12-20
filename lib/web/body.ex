@@ -81,6 +81,12 @@ defmodule Web.Body do
 
       @doc """
       Reads the body and resolves with `%Web.FormData{}`.
+
+      The essence of the MIME type of the header `content-type` selects
+      the parser, as the Fetch Standard specifies: `multipart/form-data`,
+      with the first parameter `boundary`, or
+      `application/x-www-form-urlencoded`. Each other type rejects with
+      `Web.TypeError`, also a type such as `multipart/form-dataX`.
       """
       @impl Web.Body
       def form_data(%{body: _} = struct) do
@@ -106,7 +112,10 @@ defmodule Web.Body do
       @doc """
       Reads the body to completion and resolves with a `Web.Blob`.
 
-      Uses the `content-type` header as the Blob MIME type.
+      Uses the `content-type` header as the Blob MIME type. A header value
+      is bytes: a byte above 0x7F is valid in a parameter. The type of the
+      blob is then `""`, as the constructor of `Web.Blob` gives for a type
+      that is not printable ASCII.
       """
       @impl Web.Body
       def blob(%{body: _} = struct) do
@@ -275,14 +284,19 @@ defmodule Web.Body do
   # The signal of a request does not stop the read of its body, as the steps
   # "consume body" specify: only the ambient signal of the time when the
   # struct was made does, for example the signal of a `fetch` response.
+  #
+  # The steps "package data" of the Fetch Standard compare the essence of
+  # the MIME type: a type such as `multipart/form-dataX` is not a form. The
+  # parse of the MIME type cannot fail with an exception: see `Web.MIME`.
+  # Each other step that can fail runs in the promise.
   def form_data(%{body: body} = struct) do
     owner = self()
     struct_snapshot = Map.get(struct, :snapshot)
     signal = struct_snapshot && struct_snapshot.ambient_signal
-    content_type = content_type(struct)
+    mime_type = mime_type(struct)
 
-    case form_type(content_type) do
-      :multipart ->
+    case Web.MIME.essence(mime_type) do
+      "multipart/form-data" ->
         Web.Promise.new(fn resolve, reject ->
           try do
             ensure_usable!(body)
@@ -290,7 +304,7 @@ defmodule Web.Body do
 
             body = limit_form(body, Web.Application.max_body_size())
 
-            case parse_multipart(body, content_type, signal, struct_snapshot, owner) do
+            case parse_multipart(body, mime_type, signal, struct_snapshot, owner) do
               {:ok, form_data} -> resolve.(form_data)
               {:error, reason} -> reject.(reason)
             end
@@ -299,29 +313,21 @@ defmodule Web.Body do
           end
         end)
 
-      type ->
-        consume(body, fn binary -> parse_form_bytes(type, binary, content_type) end, fn ->
+      essence ->
+        consume(body, fn binary -> parse_form_bytes(essence, binary, mime_type) end, fn ->
           Web.AbortSignal.check!(signal)
         end)
     end
   end
 
-  defp form_type(content_type) do
-    lower = String.downcase(content_type)
-
-    cond do
-      String.starts_with?(lower, "multipart/form-data") -> :multipart
-      String.starts_with?(lower, "application/x-www-form-urlencoded") -> :urlencoded
-      true -> :other
-    end
-  end
-
-  defp parse_form_bytes(:urlencoded, binary, _content_type),
+  defp parse_form_bytes("application/x-www-form-urlencoded", binary, _mime_type),
     do: {:ok, parse_urlencoded_form_data(binary)}
 
-  defp parse_form_bytes(:other, _binary, content_type) do
+  defp parse_form_bytes(_essence, _binary, mime_type) do
     {:error,
-     Web.TypeError.exception("Cannot parse form data from content-type #{inspect(content_type)}")}
+     Web.TypeError.exception(
+       "Cannot parse form data from content-type #{inspect(Web.MIME.serialize(mime_type) || "")}"
+     )}
   end
 
   @doc false
@@ -339,9 +345,12 @@ defmodule Web.Body do
   end
 
   @doc false
+  # The type of the blob is the MIME type of the header `content-type`, as
+  # the steps "get the MIME type" specify. The constructor of `Web.Blob`
+  # gives `""` for a type with a byte outside U+0020 to U+007E, as undici.
   def blob(%{body: body} = struct) do
     consume_body(body, fn binary ->
-      Web.Blob.new([binary], type: content_type(struct))
+      Web.Blob.new([binary], type: Web.MIME.serialize(mime_type(struct)) || "")
     end)
   end
 
@@ -437,6 +446,9 @@ defmodule Web.Body do
     end
   end
 
+  # The conversion runs in the calling process. An exception of the
+  # conversion rejects the promise, as in the process of a promise: the
+  # method does not raise in the caller.
   defp settle_now(binary, convert, check) do
     check.()
 
@@ -445,6 +457,8 @@ defmodule Web.Body do
       {:error, reason} -> Web.Promise.reject(reason)
       value -> Web.Promise.resolve(value)
     end
+  rescue
+    error -> Web.Promise.reject(error)
   catch
     :throw, {:abort, reason} -> Web.Promise.reject(reason)
   end
@@ -658,8 +672,8 @@ defmodule Web.Body do
       else: Web.TransformStreamDefaultController.enqueue(controller, chunk)
   end
 
-  defp parse_multipart(body, content_type, signal, struct_snapshot, owner) do
-    with {:ok, boundary} <- multipart_boundary(content_type) do
+  defp parse_multipart(body, mime_type, signal, struct_snapshot, owner) do
+    with {:ok, boundary} <- multipart_boundary(mime_type) do
       {:ok,
        Web.FormData.parse(body, boundary,
          signal: signal,
@@ -681,32 +695,24 @@ defmodule Web.Body do
     |> Web.FormData.__new__()
   end
 
-  defp multipart_boundary(content_type) do
-    pattern = ~S/(?:^|;\s*)boundary=(?:"([^"]+)"|([^;]+))/
-
-    case :re.run(content_type, pattern, [{:capture, :all_but_first, :binary}]) do
-      {:match, captures} ->
-        captures
-        |> Enum.find("", &(is_binary(&1) and &1 != ""))
-        |> String.trim()
-        |> case do
-          "" -> {:error, Web.TypeError.exception("multipart/form-data boundary is missing")}
-          "\"\"" -> {:error, Web.TypeError.exception("multipart/form-data boundary is missing")}
-          boundary -> {:ok, boundary}
-        end
-
-      _ ->
+  # The value of the parameter `boundary` of the MIME type, as the steps
+  # "package data" of the Fetch Standard specify. The parser of `Web.MIME`
+  # gives each parameter name one time: the first parameter wins. A
+  # parameter in the quoted value of an other parameter is not a parameter.
+  defp multipart_boundary(mime_type) do
+    case Web.MIME.parameter(mime_type, "boundary") do
+      boundary when boundary in [nil, ""] ->
         {:error, Web.TypeError.exception("multipart/form-data boundary is missing")}
+
+      boundary ->
+        {:ok, boundary}
     end
   end
 
-  # The MIME type comes only from the header `content-type`, as the Fetch
-  # Standard specifies. The content of the body has no effect.
-  defp content_type(%{headers: %Web.Headers{} = headers}) do
-    (Web.Headers.get(headers, "content-type") || "")
-    |> Web.MIME.parse()
-    |> Kernel.||("")
-  end
+  # The MIME type of the header `content-type`: a MIME type record, or
+  # `nil`. The content of the body has no effect.
+  defp mime_type(%{headers: %Web.Headers{} = headers}),
+    do: headers |> Web.Headers.get("content-type") |> Web.MIME.record()
 
-  defp content_type(_), do: ""
+  defp mime_type(_struct), do: nil
 end

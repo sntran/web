@@ -161,7 +161,7 @@ defmodule Web.URL.RegexEquivalenceTest do
 
     assert Web.MIME.parse("text\n/html") == nil
     assert Web.MIME.parse("Text/HTML;Charset=UTF-8") == "text/html;charset=UTF-8"
-    assert_raise ArgumentError, fn -> Web.MIME.parse(<<"text/", 0xFF>>) end
+    assert Web.MIME.parse(<<"text/", 0xFF>>) == nil
   end
 
   property "the URL functions with no regular expression give the same URL" do

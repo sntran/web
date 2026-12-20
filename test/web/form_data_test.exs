@@ -1648,17 +1648,18 @@ defmodule Web.FormDataTest do
 
   describe "the limits and the decode of a multipart body" do
     # RFC 2046, section 5.1.1, and RFC 7578: a boundary has 1 to 70
-    # characters.
+    # characters, and its last character is not a space. A space before
+    # stays: the boundary is the value of the parameter with no change.
     test "parse takes a boundary of 1 to 70 bytes, and raises TypeError for a different size" do
-      for boundary <- ["b", String.duplicate("b", 70)] do
+      for boundary <- ["b", " b", "a b", String.duplicate("b", 70)] do
         payload = multipart_payload(boundary, [%{name: "a", value: "v"}])
         assert Web.FormData.get(Web.FormData.parse(payload, boundary), "a") == "v"
       end
 
-      for boundary <- ["", "  ", String.duplicate("b", 71), String.duplicate("b", 10_000)] do
+      for boundary <- ["", "  ", "b ", String.duplicate("b", 71), String.duplicate("b", 10_000)] do
         stream = ReadableStream.from(["--b--\r\n"])
 
-        assert_raise Web.TypeError, ~r/must have 1 to 70 bytes/, fn ->
+        assert_raise Web.TypeError, ~r/must have 1 to 70 bytes|must not end with a space/, fn ->
           Web.FormData.parse(stream, boundary)
         end
 
@@ -1958,7 +1959,9 @@ defmodule Web.FormDataTest do
       {collected, reference} =
         if live? do
           body = collect_body(initial)
-          {Web.FormData.parse(body, "B"), Web.FormData.parse(body, "B")}
+          collected = Web.FormData.parse(body, "B")
+          # Each parse gives a new random boundary.
+          {collected, %{Web.FormData.parse(body, "B") | boundary: collected.boundary}}
         else
           form = Enum.reduce(initial, Web.FormData.new(), &append_entry/2)
           {form, form}

@@ -100,7 +100,9 @@ defmodule Web.FormData do
   The parse of a body that is not valid fails with `Web.TypeError`. These
   limits also make the parse fail:
 
-    * the boundary has 1 to 70 bytes, as RFC 2046 and RFC 7578 specify;
+    * the boundary has 1 to 70 bytes, and its last byte is not a space,
+      as RFC 2046 and RFC 7578 specify. The boundary is the value of the
+      parameter with no change;
     * the header section of a part has 256 KiB (262144 bytes) at most,
       without the empty line at its end: the limit of the header section
       of an HTTP/1.1 response. The setting `form_data_max_header_size`
@@ -512,20 +514,27 @@ defmodule Web.FormData do
   # The parser keeps the bytes of one delimiter from each chunk, and scans
   # them again with the next chunk. The limit of RFC 2046 thus also limits
   # this work.
+  #
+  # The boundary is the value of the parameter, with no change, as the
+  # Fetch Standard specifies: a space in a quoted value stays. RFC 2046
+  # does not permit a space as the last character.
   @max_boundary_size 70
 
   defp normalize_boundary(boundary) do
-    normalized =
-      boundary
-      |> to_string()
-      |> String.trim()
+    normalized = to_string(boundary)
 
-    if byte_size(normalized) in 1..@max_boundary_size do
-      normalized
-    else
-      raise Web.TypeError,
-            "The boundary of a multipart/form-data body must have 1 to " <>
-              "#{@max_boundary_size} bytes, not #{byte_size(normalized)}."
+    cond do
+      byte_size(normalized) not in 1..@max_boundary_size ->
+        raise Web.TypeError,
+              "The boundary of a multipart/form-data body must have 1 to " <>
+                "#{@max_boundary_size} bytes, not #{byte_size(normalized)}."
+
+      :binary.last(normalized) == ?\s ->
+        raise Web.TypeError,
+              "The boundary of a multipart/form-data body must not end with a space."
+
+      true ->
+        normalized
     end
   end
 

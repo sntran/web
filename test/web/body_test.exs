@@ -399,12 +399,16 @@ defmodule Web.BodyTest do
              catch_exit(await(Response.form_data(response)))
   end
 
+  # The value of a quoted boundary stays as it is. RFC 2046 does not permit
+  # a space as the last character of a boundary.
   test "Response.form_data/1 rejects multipart bodies with a whitespace-only boundary" do
     response =
       Response.new("", headers: [{"content-type", ~s(multipart/form-data; boundary="   ")}])
 
-    assert %Web.TypeError{message: "multipart/form-data boundary is missing"} =
+    assert %Web.TypeError{message: "The boundary of a multipart/form-data body" <> rest} =
              catch_exit(await(Response.form_data(response)))
+
+    assert rest == " must not end with a space."
   end
 
   test "Response.form_data/1 rescues malformed multipart parser errors" do

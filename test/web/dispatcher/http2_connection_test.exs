@@ -15,6 +15,7 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
   alias Web.Dispatcher.HTTP.HTTP2
   alias Web.Dispatcher.HTTP.HTTP2.Frame
   alias Web.Socket.Transport
+  alias Web.Test.Cost
 
   @preface "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
   @connection_window 16_777_216
@@ -175,6 +176,61 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
   # ---------------------------------------------------------------------------
   # The start
   # ---------------------------------------------------------------------------
+
+  # An increment of the window of a stream: small, or near the largest
+  # window.
+  defp window_increment do
+    one_of([integer(0..1_000), integer((0x7FFFFFFF - 66_535)..(0x7FFFFFFF - 65_535))])
+  end
+
+  # A value of SETTINGS_INITIAL_WINDOW_SIZE: small, or near the largest
+  # window.
+  defp initial_window do
+    one_of([integer(0..100_000), integer((0x7FFFFFFF - 2_000)..0x7FFFFFFF)])
+  end
+
+  # The windows of the streams after the frames, or the error. Each stream
+  # has a request with a body from a stream, and the server adds the
+  # increment to its window.
+  defp settings_outcome(context, increments, frames) do
+    {conn, server} = ready(context)
+
+    conn =
+      Enum.reduce(Enum.with_index(increments, 1), conn, fn {increment, index}, conn ->
+        assert {:ok, conn, _ref} = HTTP2.request(conn, "POST", "/", [], :stream)
+        assert {:ok, conn, []} = push(conn, [{:window_update, 2 * index - 1, max(increment, 1)}])
+        conn
+      end)
+
+    outcome =
+      case push(conn, frames) do
+        {:ok, conn, []} ->
+          windows = Map.new(conn.streams, fn {id, stream} -> {id, stream.send_window} end)
+          {:ok, windows, HTTP2.get_server_setting(conn, :initial_window_size)}
+
+        {:error, _conn, reason, []} ->
+          {:error, reason}
+      end
+
+    :gen_tcp.close(server)
+    Transport.close(conn.socket)
+    outcome
+  end
+
+  # The reductions of the frames on a connection with `count` streams.
+  defp settings_cost(context, count, frames) do
+    {conn, server} = ready(context)
+
+    conn =
+      Enum.reduce(1..count, conn, fn _index, conn ->
+        assert {:ok, conn, _ref} = HTTP2.request(conn, "GET", "/", [], nil)
+        conn
+      end)
+
+    cost = Cost.reductions(fn -> assert {:ok, _conn, []} = push(conn, frames) end)
+    :gen_tcp.close(server)
+    cost
+  end
 
   describe "the start of a connection (section 3.4)" do
     test "sends the preface, the settings, and the window of the connection", context do
@@ -2771,6 +2827,43 @@ defmodule Web.Dispatcher.HTTP.HTTP2ConnectionTest do
       assert {:ok, conn, []} = push(conn, [{:settings, [initial_window_size: 0x7FFFFFFF]}])
       assert HTTP2.get_window_size(conn, {:request, ref}) == 0x7FFFFFFF
       assert sent(server, 1) == [:settings_ack]
+    end
+
+    # Section 6.5.3: the values of a SETTINGS frame are used in their
+    # sequence. One frame with many values thus has the effect of one frame
+    # for each value: the same windows, or the same first error.
+    property "a SETTINGS frame with many values has the effect of a frame for each value",
+             context do
+      check all(
+              increments <- list_of(window_increment(), max_length: 3),
+              values <- list_of(initial_window(), min_length: 1, max_length: 6),
+              push_at <- one_of([constant(nil), integer(0..6)]),
+              max_runs: 50
+            ) do
+        parameters = Enum.map(values, &{:initial_window_size, &1})
+
+        parameters =
+          if push_at,
+            do: List.insert_at(parameters, push_at, {:enable_push, true}),
+            else: parameters
+
+        one = settings_outcome(context, increments, [{:settings, parameters}])
+        each = settings_outcome(context, increments, Enum.map(parameters, &{:settings, [&1]}))
+        assert one == each
+      end
+    end
+
+    # A SETTINGS frame of 16,384 bytes has 2,730 values. Each value of
+    # SETTINGS_INITIAL_WINDOW_SIZE changed the window of each stream: the
+    # cost was the values times the streams. Now the windows change one
+    # time, at the end of the frame.
+    test "a SETTINGS frame with many window values costs the values plus the streams",
+         context do
+      values = for index <- 1..2_730, do: {:initial_window_size, 65_535 + rem(index, 2)}
+      frames = [{:settings, values}]
+      few = settings_cost(context, 1, frames)
+      many = settings_cost(context, 100, frames)
+      assert many - few < 100_000
     end
   end
 

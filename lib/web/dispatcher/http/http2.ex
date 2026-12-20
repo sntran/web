@@ -1177,10 +1177,14 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
     end
   end
 
-  # SETTINGS (section 6.5). The client sends the acknowledgement after it
-  # uses the values.
+  # SETTINGS (section 6.5). The client uses the values in the sequence of
+  # the frame (section 6.5.3), and then sends the acknowledgement. The
+  # windows of the streams change one time, with the sum of the changes of
+  # SETTINGS_INITIAL_WINDOW_SIZE: see `window_setting/5`.
   defp handle({:settings, parameters}, conn, events) do
-    conn = Enum.reduce(parameters, conn, &setting(&1, &2, events))
+    base = conn.settings.initial_window_size
+    {conn, _largest} = Enum.reduce(parameters, {conn, :unknown}, &setting(&1, &2, base, events))
+    conn = move_windows(conn, conn.settings.initial_window_size - base)
     {%{conn | out: [Frame.encode(:settings_ack) | conn.out]}, events}
   end
 
@@ -1315,23 +1319,6 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
     connection_error(conn, :protocol_error, text, events)
   end
 
-  # Section 6.9.2: the change goes to the window of each stream.
-  defp setting({:initial_window_size, size} = setting, conn, events) do
-    change = size - conn.settings.initial_window_size
-
-    streams =
-      Map.new(conn.streams, fn {id, stream} ->
-        {id, %{stream | send_window: stream.send_window + change}}
-      end)
-
-    if Enum.any?(streams, fn {_id, stream} -> stream.send_window > @max_window end) do
-      text = "SETTINGS_INITIAL_WINDOW_SIZE makes a window larger than 2^31-1"
-      connection_error(conn, :flow_control_error, text, events)
-    else
-      put_setting(%{conn | streams: streams}, setting)
-    end
-  end
-
   # RFC 9218, section 2.1: the value of the first SETTINGS frame stays. A
   # server must not change it, and the client can ignore a change.
   defp setting({:no_rfc7540_priorities, _value} = setting, conn, _events) do
@@ -1345,6 +1332,53 @@ defmodule Web.Dispatcher.HTTP.HTTP2 do
 
   defp put_setting(conn, {name, value}),
     do: %{conn | settings: Map.put(conn.settings, name, value)}
+
+  # A value of a SETTINGS frame, with the largest window of a stream: see
+  # `window_setting/5`.
+  defp setting({:initial_window_size, size}, {conn, largest}, base, events),
+    do: window_setting(size, conn, largest, base, events)
+
+  defp setting(parameter, {conn, largest}, _base, events),
+    do: {setting(parameter, conn, events), largest}
+
+  # Section 6.9.2: each value of SETTINGS_INITIAL_WINDOW_SIZE changes the
+  # window of each stream, and a value that makes a window larger than
+  # 2^31-1 is an error. After the values before it, the window of a stream
+  # is its window at the start of the frame, plus the value, minus `base`:
+  # the value at the start of the frame. Thus the client checks each value
+  # with the largest window at the start of the frame, and changes the
+  # windows one time, at the end of the frame. A frame with many values
+  # then costs the values plus the streams, not the values times the
+  # streams. `largest` is `:unknown` before the first value of the frame,
+  # and `nil` when the connection has no stream.
+  defp window_setting(size, conn, :unknown, base, events),
+    do: window_setting(size, conn, largest_window(conn.streams), base, events)
+
+  defp window_setting(size, conn, largest, base, events)
+       when is_integer(largest) and largest + size - base > @max_window do
+    text = "SETTINGS_INITIAL_WINDOW_SIZE makes a window larger than 2^31-1"
+    connection_error(conn, :flow_control_error, text, events)
+  end
+
+  defp window_setting(size, conn, largest, _base, _events),
+    do: {put_setting(conn, {:initial_window_size, size}), largest}
+
+  defp largest_window(streams) do
+    Enum.reduce(streams, nil, fn {_id, stream}, largest ->
+      if largest == nil, do: stream.send_window, else: max(largest, stream.send_window)
+    end)
+  end
+
+  defp move_windows(conn, 0), do: conn
+
+  defp move_windows(conn, change) do
+    streams =
+      Map.new(conn.streams, fn {id, stream} ->
+        {id, %{stream | send_window: stream.send_window + change}}
+      end)
+
+    %{conn | streams: streams}
+  end
 
   # ---------------------------------------------------------------------------
   # The body of a response

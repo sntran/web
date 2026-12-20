@@ -2960,6 +2960,14 @@ All notable changes to this project are documented in this file.
   times at most. A request that an HTTP/2 server did not process (RFC
   9113, section 8.7) goes again as before. The specification
   `tla/RequestRetry.tla` has the design (audit M-3).
+- An HTTP/2 connection uses a SETTINGS frame with many values of
+  SETTINGS_INITIAL_WINDOW_SIZE in a time that grows with the values plus
+  the streams. Before, each value changed the window of each stream: one
+  frame of 16 KB has 2,730 values, and 4 such frames on a connection with
+  400 streams took 611 ms of the process and 87.8 million reductions. Now
+  they take 14 ms and 0.3 million reductions. The client still checks
+  each value in its sequence (RFC 9113, sections 6.5.3 and 6.9.2), and
+  changes the windows one time (audit L-13).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

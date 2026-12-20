@@ -306,14 +306,10 @@ defmodule Web.TLA.RequestRetryPropertyTest do
 
   defp content_length(fields) do
     Enum.find_value(fields, 0, fn field ->
-      case String.split(field, ":", parts: 2) do
-        [name, value] ->
-          if String.downcase(name) == "content-length",
-            do: value |> String.trim() |> String.to_integer()
-
-        [_name] ->
-          nil
-      end
+      with [name, value] <- String.split(field, ":", parts: 2),
+           "content-length" <- String.downcase(name),
+           do: value |> String.trim() |> String.to_integer(),
+           else: (_other -> nil)
     end)
   end
 end

@@ -724,6 +724,12 @@ defmodule Web do
       in curl. A response with more codings rejects with the cause
       `:too_many_content_codings`: each coding has a decoder, and each
       decoder takes memory.
+    - `config :web, max_brotli_windows: bytes` - the largest sum of the
+      windows of the `br` codings of a response. The default is 32 MiB:
+      two codings with the largest window of RFC 7932 (16 MiB). A larger
+      sum rejects a read of the body with `Web.TypeError`. The brotli
+      decoder in Elixir keeps 1.25 times each window at most. `:infinity`
+      gives no limit.
     - `config :web, max_body_size: bytes` - the largest body, after the
       content decoding, that a read of all the bytes takes: for example
       `Web.Response.text/1`. The default is `:infinity` (no limit). A

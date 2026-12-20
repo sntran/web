@@ -31,6 +31,11 @@ defmodule Web.Internal.ContentDecoder do
   #   * The window of `zstd` is 8 MiB at most, as RFC 9659 (section 3)
   #     specifies for HTTP. A frame with a larger window is not valid. The
   #     default of the module `:zstd` is 128 MiB.
+  #   * The sum of the windows of the `br` codings of a response is
+  #     `Web.Application.max_brotli_windows/0` at most (32 MiB by default).
+  #     The window of one brotli stream is 16 MiB at most (RFC 7932), thus
+  #     each stacked coding can add 16 MiB to the memory of the decoder.
+  #     See `add_input/3`.
   #   * One pull does a limited quantity of work, whatever the number of
   #     stages: see "The work of a pull". Thus the caller can answer its
   #     other messages, for example an abort, between two pulls.
@@ -45,8 +50,10 @@ defmodule Web.Internal.ContentDecoder do
 
   defmodule Error do
     @moduledoc false
-    # The reason is `:invalid` for data that is not valid, and `:incomplete`
-    # for data that ends before the end of its compressed form.
+    # The reason is `:invalid` for data that is not valid, `:incomplete`
+    # for data that ends before the end of its compressed form, and
+    # `{:max_brotli_windows, limit}` for brotli windows larger than the
+    # setting.
     defexception [:message, :coding, :reason]
   end
 
@@ -58,6 +65,10 @@ defmodule Web.Internal.ContentDecoder do
 
   # The work of one pull: see "The work of a pull".
   @budget 262_144
+
+  # The steps of the brotli decoder in one step of a stage: see "The work
+  # of a pull".
+  @steps 16_384
 
   # The window of zstd in HTTP, RFC 9659: 2^23 bytes (8 MiB).
   @zstd_window_log_max 23
@@ -194,7 +205,16 @@ defmodule Web.Internal.ContentDecoder do
 
   # The codings are in the sequence in which the server applied them. The
   # decoder removes the last one first.
-  defp stages(codings), do: codings |> Enum.reverse() |> Enum.map(&stage/1)
+  defp stages(codings) do
+    limit = Web.Application.max_brotli_windows()
+
+    codings
+    |> Enum.reverse()
+    |> Enum.map(fn
+      "br" -> brotli_stage("br", false, limit)
+      coding -> stage(coding)
+    end)
+  end
 
   @doc """
   Makes the decoder of a format of the Compression Standard, for
@@ -204,7 +224,7 @@ defmodule Web.Internal.ContentDecoder do
   raise.
   """
   @spec format(String.t()) :: [map()]
-  def format("brotli"), do: [brotli_stage("brotli", true)]
+  def format("brotli"), do: [brotli_stage("brotli", true, :infinity)]
   def format("gzip"), do: [zlib_stage("gzip", 31, true)]
   def format("deflate"), do: [zlib_stage("deflate", 15, true)]
   def format("deflate-raw"), do: [zlib_stage("deflate-raw", -15, true)]
@@ -217,8 +237,6 @@ defmodule Web.Internal.ContentDecoder do
   defp stage("deflate") do
     %{coding: "deflate", kind: :deflate, buffer: <<>>, input: :queue.new(), ended?: false}
   end
-
-  defp stage("br"), do: brotli_stage("br", false)
 
   # The context refuses a frame with a window larger than 8 MiB: the
   # stream raises, and the stage gives "not valid". The parameter
@@ -239,8 +257,10 @@ defmodule Web.Internal.ContentDecoder do
   end
 
   # A strict stage refuses data after the end of the compressed data, and an
-  # empty input. An HTTP body has no such rule.
-  defp brotli_stage(coding, strict?) do
+  # empty input. An HTTP body has no such rule. The window of the stage
+  # comes from its first byte, and `limit` is the largest sum of the windows
+  # of the stage and the brotli stages before it: see `add_input/3`.
+  defp brotli_stage(coding, strict?, limit) do
     stage = %{
       coding: coding,
       kind: :brotli,
@@ -249,7 +269,12 @@ defmodule Web.Internal.ContentDecoder do
       fed?: false,
       input: :queue.new(),
       ended?: false,
-      done?: false
+      done?: false,
+      window: nil,
+      limit: limit,
+      # The work that the next piece counts: see `owe/2`, and
+      # `pull_native/1`.
+      debt: 0
     }
 
     case brotli_setting() do
@@ -285,10 +310,18 @@ defmodule Web.Internal.ContentDecoder do
     }
   end
 
-  @doc "Gives a chunk of the body to the decoder."
+  @doc """
+  Gives a chunk of the body to the decoder. A chunk that the decoder
+  refuses at once gives a decoder whose next pull raises.
+  """
   @spec push([map()], binary()) :: [map()]
   def push([%{kind: :failed}] = failed, _data), do: failed
-  def push([first | rest], data), do: [add_input(first, data) | rest]
+
+  def push([first | rest] = stages, data) do
+    [add_input(first, data, 0) | rest]
+  rescue
+    error in Error -> [%{kind: :failed, error: error, stages: stages}]
+  end
 
   @doc """
   Closes the zlib handles of a decoder that stops before its end. A handle
@@ -314,6 +347,10 @@ defmodule Web.Internal.ContentDecoder do
   def finish([%{kind: :failed}] = failed), do: failed
   def finish([first | rest]), do: [%{first | ended?: true} | rest]
 
+  @doc "The units of work of one pull: see `pull/2`."
+  @spec budget() :: pos_integer()
+  def budget, do: @budget
+
   @doc """
   Takes the next piece of the output. Returns `{:more, stages}` when the
   decoder needs the next chunk of the body, and `{:done, stages}` after the
@@ -323,11 +360,30 @@ defmodule Web.Internal.ContentDecoder do
   """
   @spec pull([map()]) ::
           {:piece, binary(), [map()]} | {:more, [map()]} | {:done, [map()]} | {:yield, [map()]}
-  def pull([%{kind: :failed, error: error}]), do: raise(error)
-
   def pull(stages) do
-    case collect(:lists.reverse(stages), [], 0, @budget) do
-      {:piece, piece, reversed} -> {:piece, piece, :lists.reverse(reversed)}
+    case pull(stages, @budget) do
+      {:piece, piece, stages, _left} -> {:piece, piece, stages}
+      other -> other
+    end
+  end
+
+  @doc """
+  The same as `pull/1`, with `budget` units of work. A piece comes with the
+  units that the pull did not use: a caller that pulls again in the same
+  turn gives them to the next pull. Thus the pulls of one turn do the work
+  of one budget, also when each pull gives a small piece. The value is
+  zero or negative when the budget is spent.
+  """
+  @spec pull([map()], integer()) ::
+          {:piece, binary(), [map()], integer()}
+          | {:more, [map()]}
+          | {:done, [map()]}
+          | {:yield, [map()]}
+  def pull([%{kind: :failed, error: error}], _budget), do: raise(error)
+
+  def pull(stages, budget) do
+    case collect(:lists.reverse(stages), [], 0, budget) do
+      {:piece, piece, reversed, left} -> {:piece, piece, :lists.reverse(reversed), left}
       {status, reversed} -> {status, :lists.reverse(reversed)}
     end
   end
@@ -344,23 +400,29 @@ defmodule Web.Internal.ContentDecoder do
   #
   # Thus a pull has a budget of `@budget` units of work. A step of a stage
   # takes `@slice` bytes of input at most, and costs `@slice` units and the
-  # bytes of its output. When the budget is spent, the pull returns the
-  # output that it has, or `{:yield, stages}`. The work and the memory of
-  # one pull thus have a limit, whatever the number of stages and whatever
-  # the data. The stages are in the reverse sequence here: the last stage,
-  # which gives the output, comes first.
+  # bytes of its output. A step of the brotli decoder in Elixir also has a
+  # budget of `@steps` steps of the decoder, and costs the steps that it
+  # did: the work of a header of a meta-block does not depend on the size
+  # of its input. See "The budget of steps" in
+  # `Web.Internal.Brotli.Decoder`. A step of the C decoder of brotli also
+  # costs the output of its call, which can be much larger than its piece:
+  # see `pull_native/1`. When the budget is spent, the pull
+  # returns the output that it has, or `{:yield, stages}`. The work and the
+  # memory of one pull thus have a limit, whatever the number of stages and
+  # whatever the data. The stages are in the reverse sequence here: the
+  # last stage, which gives the output, comes first.
   # ---------------------------------------------------------------------------
 
   # The output of a stage comes in small parts: zlib gives 16 KiB at most.
   # The pieces have `@piece_size` bytes when the data has them.
-  defp collect(stages, acc, size, _budget) when size >= @piece_size do
-    {:piece, IO.iodata_to_binary(acc), stages}
+  defp collect(stages, acc, size, budget) when size >= @piece_size do
+    {:piece, IO.iodata_to_binary(acc), stages, budget}
   end
 
   defp collect(stages, _acc, 0, budget) when budget <= 0, do: {:yield, stages}
 
   defp collect(stages, acc, _size, budget) when budget <= 0,
-    do: {:piece, IO.iodata_to_binary(acc), stages}
+    do: {:piece, IO.iodata_to_binary(acc), stages, budget}
 
   # The Compression Standard enqueues the output of a chunk before the error
   # for data after the end. Thus an error after a part of a piece gives the
@@ -377,33 +439,92 @@ defmodule Web.Internal.ContentDecoder do
         {status, stages}
 
       {_status, stages} ->
-        {:piece, IO.iodata_to_binary(acc), stages}
+        {:piece, IO.iodata_to_binary(acc), stages, budget}
     end
   rescue
     error in Error ->
-      if size == 0,
-        do: reraise(error, __STACKTRACE__),
-        else: {:piece, IO.iodata_to_binary(acc), [%{kind: :failed, error: error, stages: stages}]}
+      if size == 0 do
+        reraise(error, __STACKTRACE__)
+      else
+        failed = [%{kind: :failed, error: error, stages: stages}]
+        {:piece, IO.iodata_to_binary(acc), failed, budget}
+      end
   end
 
-  defp add_input(stage, <<>>), do: stage
-  defp add_input(stage, data), do: %{stage | input: :queue.in(data, stage.input)}
+  # A stage takes its input in a queue. `windows` is the sum of the windows
+  # of the brotli stages before it.
+  #
+  # The first byte of a brotli stream gives the size of its window (RFC
+  # 7932, section 9.1), and the decoder keeps up to that size of its
+  # output. Thus stacked `br` codings can make a small body keep 16 MiB for
+  # each coding. A brotli stage checks the sum of the windows when it takes
+  # its first byte, before it decodes. The stages before it took their
+  # first bytes earlier: they gave the data of this stage.
+  defp add_input(stage, <<>>, _windows), do: stage
+
+  defp add_input(%{window: nil} = stage, <<first, _rest::binary>> = data, windows) do
+    window = window_size(<<first>>)
+
+    if windows + window > stage.limit do
+      raise Error,
+        message:
+          "The windows of the br codings are larger than the setting " <>
+            "max_brotli_windows (#{stage.limit} bytes).",
+        coding: stage.coding,
+        reason: {:max_brotli_windows, stage.limit}
+    end
+
+    add_input(%{stage | window: window}, data, windows)
+  end
+
+  defp add_input(stage, data, _windows), do: %{stage | input: :queue.in(data, stage.input)}
+
+  defp windows(stages) do
+    Enum.reduce(stages, 0, fn
+      %{window: window}, sum -> sum + window
+      _stage, sum -> sum
+    end)
+  end
+
+  # The bits of the first byte, from the low bit up: see RFC 7932, section
+  # 9.1. The size is the window bits (WBITS) of the stream. The large window
+  # of RFC 9841 (the bits 0010001) is not RFC 7932: the decoder refuses it,
+  # and its size is 0 here.
+  defp window_size(<<_rest::7, 0::1>>), do: (1 <<< 16) - 16
+  defp window_size(<<_rest::4, n::3, 1::1>>) when n > 0, do: (1 <<< (17 + n)) - 16
+  defp window_size(<<_rest::1, 0::3, 0::3, 1::1>>), do: (1 <<< 17) - 16
+  defp window_size(<<_rest::1, 1::3, 0::3, 1::1>>), do: 0
+  defp window_size(<<_rest::1, m::3, 0::3, 1::1>>), do: (1 <<< (8 + m)) - 16
 
   # One step of the chain: one step of the last stage. A last stage that
   # needs input gets one piece of the stage before it, from one step of
   # that stage, and then the step ends. Thus each stage does one step at
   # most. A step that gives no output for the caller is `{:work, cost,
-  # stages}`.
+  # stages}`. A stage that did other work gives its units with the piece.
   defp step([last | before]) do
     case pull_stage(last) do
       {:piece, piece, last} -> {:piece, piece, cost(piece), [last | before]}
+      {:piece, piece, work, last} -> {:piece, piece, cost(piece) + work, [last | before]}
+      {:drop, last} -> {:more, drop(last, before)}
       {:more, last} when before != [] -> feed(last, step(before))
       {status, last} -> {status, [last | before]}
     end
   end
 
+  # A stage that ended drops the data after its end: the stages before it
+  # do not decode that data. They stop, and the stage takes the chunks of
+  # the body. Thus a body whose later coding ended does not decode the rest
+  # of its earlier codings. The stage gets the end of the body from the
+  # first stage.
+  defp drop(last, []), do: [last]
+
+  defp drop(last, before) do
+    close(before)
+    [%{last | ended?: List.last(before).ended?}]
+  end
+
   defp feed(last, {:piece, piece, cost, before}),
-    do: {:work, cost, [add_input(last, piece) | before]}
+    do: {:work, cost, [add_input(last, piece, windows(before)) | before]}
 
   defp feed(last, {:work, cost, before}), do: {:work, cost, [last | before]}
   defp feed(last, {:more, before}), do: {:more, [last | before]}
@@ -478,7 +599,7 @@ defmodule Web.Internal.ContentDecoder do
 
   defp pull_stage(%{kind: :brotli, done?: true} = stage), do: {:done, stage}
 
-  defp pull_stage(%{kind: :brotli} = stage), do: brotli_run(stage, true)
+  defp pull_stage(%{kind: :brotli} = stage), do: brotli_run(stage, true, @steps)
 
   defp pull_stage(%{kind: :native_brotli} = stage), do: pull_native(stage)
 
@@ -504,35 +625,48 @@ defmodule Web.Internal.ContentDecoder do
 
   defp pull_stage(%{kind: :zstd} = stage), do: decompress(stage, stage.remaining)
 
-  # The decoder runs until it has a piece, or until it needs more input.
-  # A step gives it one slice of input at most (`feed?`): after that slice,
-  # a decoder with no output ends the step with an empty piece.
-  defp brotli_run(stage, feed?) do
-    case Brotli.run(stage.decoder, @piece_size) do
-      {:output, piece, decoder} -> {:piece, piece, %{stage | decoder: decoder}}
-      {:more, decoder} when feed? -> brotli_input(%{stage | decoder: decoder})
-      {:more, decoder} -> {:piece, <<>>, %{stage | decoder: decoder}}
-      {:end, decoder} -> brotli_end(%{stage | decoder: decoder})
+  # The decoder runs until it has a piece, until it needs more input, or
+  # until it did `@steps` steps. A step gives it one slice of input at most
+  # (`feed?`): after that slice, a decoder with no output ends the step with
+  # an empty piece. The second run of a step has the steps that the first
+  # run did not use.
+  defp brotli_run(stage, feed?, budget) do
+    case Brotli.run(stage.decoder, @piece_size, budget) do
+      {:output, piece, decoder} -> brotli_piece(stage, decoder, piece)
+      {:yield, decoder} -> brotli_piece(stage, decoder, <<>>)
+      {:more, decoder} when feed? -> brotli_input(stage, decoder)
+      {:more, decoder} -> brotli_piece(stage, decoder, <<>>)
+      {:end, decoder} -> brotli_end(owe(stage, decoder))
       {:error, :invalid} -> invalid!(stage)
     end
   end
 
+  # A piece costs the steps of the decoder, also the steps of the steps
+  # before that gave no piece.
+  defp brotli_piece(stage, decoder, piece) do
+    %{debt: debt} = stage = owe(stage, decoder)
+    {:piece, piece, debt, %{stage | debt: 0}}
+  end
+
+  defp owe(stage, decoder),
+    do: %{stage | decoder: decoder, debt: stage.debt + @steps - Brotli.left(decoder)}
+
   # The brotli decoder takes the next chunk when it needs more input. A
   # stage that got no data is an empty body. A strict stage needs data.
-  defp brotli_input(stage) do
+  defp brotli_input(stage, decoder) do
     case next_input(stage) do
       {:ok, data, stage} ->
-        decoder = Brotli.append(stage.decoder, data)
-        brotli_run(%{stage | decoder: decoder, fed?: true}, false)
+        decoder = Brotli.append(decoder, data)
+        brotli_run(%{stage | decoder: decoder, fed?: true}, false, Brotli.left(decoder))
 
       :empty when stage.ended? and not stage.fed? and not stage.strict? ->
-        {:done, %{stage | done?: true}}
+        {:done, %{stage | decoder: decoder, done?: true}}
 
       :empty when stage.ended? ->
         not_complete!(stage)
 
       :empty ->
-        {:more, stage}
+        {:more, owe(stage, decoder)}
     end
   end
 
@@ -547,7 +681,7 @@ defmodule Web.Internal.ContentDecoder do
         {:done, %{stage | done?: true}}
 
       true ->
-        {:more, %{stage | input: :queue.new()}}
+        {:drop, %{stage | input: :queue.new()}}
     end
   end
 
@@ -562,9 +696,11 @@ defmodule Web.Internal.ContentDecoder do
   # bytes of the input that it did not use. `decoder_take_output/1` gives
   # the output of the ring buffer. Thus one call gives the size of the
   # window (16 MiB) at most, and the stage gives it in pieces of
-  # `@piece_size` bytes. The function `brotli_decoder:stream/2` of the
-  # package gives all the output of a chunk in one binary, with no limit:
-  # the stage does not use it.
+  # `@piece_size` bytes. A call cannot stop before the ring buffer is full:
+  # thus the first piece after a call also costs the output of the call,
+  # and the pull ends after the piece. The function `brotli_decoder:stream/2`
+  # of the package gives all the output of a chunk in one binary, with no
+  # limit: the stage does not use it.
   #
   # `:ok` does not tell the bytes after the end of the stream. Thus the
   # stage holds back the last byte of its input, and gives it alone. When
@@ -578,7 +714,7 @@ defmodule Web.Internal.ContentDecoder do
     # `collect/3` copies the piece: the piece does not keep the output.
     size = min(byte_size(output), @piece_size)
     rest = binary_part(output, size, byte_size(output) - size)
-    {:piece, binary_part(output, 0, size), %{stage | output: rest}}
+    {:piece, binary_part(output, 0, size), stage.debt, %{stage | output: rest, debt: 0}}
   end
 
   # The end of the stream, as `brotli_end/1`. A pull after the end gives
@@ -592,7 +728,7 @@ defmodule Web.Internal.ContentDecoder do
         {:done, stage}
 
       true ->
-        {:more, %{stage | rest: <<>>, input: :queue.new()}}
+        {:drop, %{stage | rest: <<>>, input: :queue.new()}}
     end
   end
 
@@ -604,7 +740,8 @@ defmodule Web.Internal.ContentDecoder do
         else: {rest, <<>>}
 
     result = :brotli_nif.decoder_decompress_stream(stage.decoder, part)
-    stage = %{stage | output: take_output(stage.decoder, []), resume?: false}
+    output = take_output(stage.decoder, [])
+    stage = %{stage | output: output, resume?: false, debt: stage.debt + byte_size(output)}
 
     case result do
       :ok ->

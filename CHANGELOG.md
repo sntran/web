@@ -3315,6 +3315,65 @@ All notable changes to this project are documented in this file.
   pathname, a search, or a hash, and matched a username or a password
   with the bytes, and `new/2` raised `UnicodeConversionError`. (audit L-6)
 
+- The brotli decoder in Elixir has a budget of steps for each run, and
+  the content decoder of `fetch` counts these steps in the work of a
+  pull. A loop of a header of a meta-block costs one step for each entry:
+  the values of a context map, the inverse move-to-front transform, the
+  code lengths, and the entries of the tables. The transform uses a binary
+  of 256 bytes, not a list. The pulls of one message of the process of a
+  request share one budget, also when each pull gives a small piece.
+  Before, a meta-block of 462 bytes with a context map of 16,384 values
+  used 4.6 million reductions for one byte of output, and one pull did the
+  work of all the meta-blocks of its input: a body of 265 KB used 2.6
+  billion reductions (49 s) in one pull, and an abort with
+  `AbortSignal.timeout(1_000)` settled after 9.9 s. Now one pull of this
+  body uses 0.9 million reductions (29 ms) at most, approximately as a
+  pull of a normal body (0.7 million), and the abort settles 26 ms after
+  the signal. The promise of `fetch` also settles at the end of its wait
+  for the body when small pieces of the body continue to come: before, it
+  waited for the end of the decode. The specification
+  `tla/DecoderWork.tla` counts the steps of the decoder, and the pulls of
+  one message. (audit H-1)
+
+- With the setting `brotli: :native`, the first piece after a call of
+  the C decoder counts all the output of the call in the work of the pull.
+  Before, a call that gave the output of its window (16 MiB at most)
+  counted as one piece of 64 KiB, and the pull continued after it. Now a
+  call with more output than the rest of the budget ends the pull after
+  its first piece, and the process answers its other messages, for
+  example an abort. One call stays one unit of work of 16 MiB at most:
+  the C library cannot stop in a call. (audit Informational 16)
+
+- The content decoder of `fetch` does not use the processor for a body
+  that no reader reads. While no reader waits, the process of the request
+  counts the pulls with no output: after four (approximately 1 MiB of
+  data that a later coding drops), the decoder waits for the next read.
+  When a later coding of `br` ends, the earlier codings stop, and do not
+  decode the data that it drops: an error in that data is not an error of
+  the body, as the data after the end of one coding. Before, a body of 981
+  bytes with the codings `gzip, br` used 6.9 s of the processor after its
+  first chunk, also with no reader. Now the process comes to rest after its
+  first chunk with the same work (in reductions) as the same text with no
+  dropped data. The specification `tla/DecoderWork.tla` has the new rule:
+  the decode ends, or it waits for a read. (audit Informational 15)
+
+- The new setting `:max_brotli_windows` limits the sum of the windows of
+  the `br` codings of a response: 32 MiB by default, thus two codings with
+  the largest window of RFC 7932 (16 MiB). The first byte of each brotli
+  stream gives the size of its window, and the decoder checks the sum
+  before it decodes the stream. A larger sum is a network error: a read of
+  the body rejects with `Web.TypeError`. A value that is not a positive
+  integer or `:infinity` rejects the request with `ArgumentError` as the
+  cause. A `DecompressionStream` has no such limit. The brotli decoder in
+  Elixir also copies its window to a new binary after a quarter of the
+  window, not after a half: it keeps 1.25 windows at most, not 1.5. Before,
+  a body of 184 bytes with five `br` codings made the decoders keep 72 MiB
+  for the first read, which gave 5 bytes. Now the third coding is a
+  network error, and the client keeps 16 MiB. The client keeps
+  approximately 40 MiB at most for the `br` codings of a response. Text
+  with long copies decodes up to 25% slower (450 to 340 MB/s); usual text
+  (55 MB/s) decodes at the same speed. (audit L-12)
+
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a
   task of that event loop, as the steps "processResponse" of the Fetch

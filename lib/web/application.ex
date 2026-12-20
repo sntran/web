@@ -49,6 +49,7 @@ defmodule Web.Application do
   @default_unread_body_timeout 300_000
   @default_max_content_codings 5
   @default_max_array_buffer_length 4_294_967_296
+  @default_max_brotli_windows 33_554_432
   @default_http_protocols [:http1]
   @http_protocols_key {__MODULE__, :http_protocols}
 
@@ -194,6 +195,28 @@ defmodule Web.Application do
         raise ArgumentError,
               "The setting :max_array_buffer_length of :web must be an integer from 0 to " <>
                 "2^53 - 1, got: #{inspect(length)}"
+    end
+  end
+
+  @doc false
+  # The largest sum, in bytes, of the windows of the `br` codings of a
+  # `Web.fetch/2` response, from the setting `:max_brotli_windows`: 32 MiB
+  # by default, thus two windows of the largest size of RFC 7932 (16 MiB).
+  # The first byte of a brotli stream gives the size of its window. A
+  # response with a larger sum is a network error. The brotli decoder in
+  # Elixir keeps 1.25 windows at most for each coding. A
+  # `Web.DecompressionStream` has no such limit. Raises `ArgumentError` for
+  # a value that is not a positive integer or `:infinity`.
+  @spec max_brotli_windows() :: pos_integer() | :infinity
+  def max_brotli_windows do
+    case Application.get_env(:web, :max_brotli_windows, @default_max_brotli_windows) do
+      size when (is_integer(size) and size > 0) or size == :infinity ->
+        size
+
+      size ->
+        raise ArgumentError,
+              "The setting :max_brotli_windows of :web must be a positive integer or " <>
+                ":infinity, got: #{inspect(size)}"
     end
   end
 

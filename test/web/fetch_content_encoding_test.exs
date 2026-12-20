@@ -11,6 +11,8 @@ defmodule Web.FetchContentEncodingTest do
   alias Web.Internal.Brotli.Encoder, as: Brotli
   alias Web.Internal.ContentDecoder
   alias Web.Test.BanditServer
+  alias Web.Test.ScriptedIterator
+  alias Web.TestBrotliBomb, as: Bomb
   alias Web.TestBrotliWriter, as: B
 
   @table __MODULE__
@@ -137,6 +139,31 @@ defmodule Web.FetchContentEncodingTest do
 
   # A server of one request: it sends the response, and then tells the
   # test when the client closes the connection.
+  # A body with the codings `br, br`. The second stream gives "first",
+  # skips a metadata block of 16 MiB, and gives "second". The first stream
+  # gives the 16 MiB of the skip from a meta-block of zeros of a few bytes.
+  defp skip_body do
+    size = 1 <<< 24
+
+    head =
+      B.bytes([
+        [B.window(16), B.header(false, 5, true), :align, {:bytes, "first"}],
+        [{0, 1}, {3, 2}, {0, 1}, {3, 2}, {size - 1, 24}, :align]
+      ])
+
+    tail = B.bytes([B.header(false, 6, true), :align, {:bytes, "second"}, B.last_empty()])
+    {literal, _literals} = B.simple([0], 256)
+    {command, commands} = B.simple([399], 704)
+    {distance, distances} = B.simple([16], 64)
+
+    B.bytes([
+      [B.window(16), B.header(false, byte_size(head), true), :align, {:bytes, head}],
+      [B.header(false, size), B.one_of_each(literal, command, distance)],
+      [B.symbol(commands, 399), {size - 1 - 2118, 24}, B.symbol(distances, 16), {0, 1}],
+      [B.header(false, byte_size(tail), true), :align, {:bytes, tail}, B.last_empty()]
+    ])
+  end
+
   defp serve_once(headers, body) do
     test = self()
 
@@ -391,6 +418,59 @@ defmodule Web.FetchContentEncodingTest do
     end
   end
 
+  # The first byte of each brotli stream gives the size of its window: 16
+  # MiB at most (WBITS 24).
+  describe "the setting max_brotli_windows" do
+    test "is 32 MiB by default: two br codings with the largest window, not three",
+         %{base: base} do
+      assert Web.Application.max_brotli_windows() == 33_554_432
+      two = Bomb.stack([24, 24], "two")
+      url = serve(base, %{headers: [{"content-encoding", "br, br"}], chunks: {:full, two}})
+      assert text(url) == "two"
+
+      three = Bomb.stack([24, 24, 10], "three")
+      url = serve(base, %{headers: [{"content-encoding", "br, br, br"}], chunks: {:full, three}})
+      error = catch_exit(text(url))
+
+      assert %TypeError{
+               message: "The response body cannot be decoded.",
+               cause: %ContentDecoder.Error{reason: {:max_brotli_windows, 33_554_432}} = cause
+             } = error
+
+      assert cause.message ==
+               "The windows of the br codings are larger than the setting " <>
+                 "max_brotli_windows (33554432 bytes)."
+    end
+
+    test "changes the limit, and a value that is not valid rejects the request", %{base: base} do
+      five = Bomb.stack(List.duplicate(24, 5), "five")
+      header = Enum.join(List.duplicate("br", 5), ", ")
+      url = serve(base, %{headers: [{"content-encoding", header}], chunks: {:full, five}})
+      set_env(:max_brotli_windows, :infinity)
+      assert text(url) == "five"
+
+      Application.put_env(:web, :max_brotli_windows, 1_008)
+
+      small =
+        serve(base, %{
+          headers: [{"content-encoding", "br"}],
+          chunks: {:full, Bomb.stack([10], "a")}
+        })
+
+      assert text(small) == "a"
+      assert %TypeError{cause: %ContentDecoder.Error{}} = catch_exit(text(url))
+
+      for value <- [0, -1, 1.5, "1"] do
+        Application.put_env(:web, :max_brotli_windows, value)
+        error = catch_exit(await(fetch(small)))
+        assert %TypeError{cause: %ArgumentError{message: message}} = error
+
+        assert message =~
+                 "The setting :max_brotli_windows of :web must be a positive integer or :infinity"
+      end
+    end
+  end
+
   describe "a zstd response" do
     test "with a window larger than 8 MiB gives a TypeError to the reader", %{base: base} do
       # RFC 9659: the window of zstd in HTTP is 8 MB at most. The frame has
@@ -427,6 +507,69 @@ defmodule Web.FetchContentEncodingTest do
 
       assert {:rejected, %DOMException{name: "AbortError"}} =
                Promise.wait(ReadableStreamDefaultReader.read(reader))
+    end
+
+    # Each meta-block of `Web.TestBrotliBomb` gives one byte, but needs
+    # approximately 50,000 steps of the decoder. Before the budget of
+    # steps, the first pull did the work of all the meta-blocks of the
+    # body: the promise of the fetch and the abort waited for its end. A
+    # body of 265 KB took 48 s.
+    test "an abort stops the decode of brotli meta-blocks with large headers", %{base: base} do
+      body = Bomb.stream(Bomb.count_for(1_000_000))
+      url = serve(base, %{headers: [{"content-encoding", "br"}], chunks: {:full, body}})
+      controller = AbortController.new()
+
+      start = System.monotonic_time(:millisecond)
+      promise = fetch(url, signal: controller.signal)
+      response = await(promise)
+      reader = ReadableStream.get_reader(response.body)
+      assert %{value: chunk} = await(ReadableStreamDefaultReader.read(reader))
+      read = System.monotonic_time(:millisecond)
+      assert chunk |> to_string() |> String.trim_leading("A") == ""
+
+      ref = Process.monitor(promise.pid)
+      AbortController.abort(controller)
+      aborted = System.monotonic_time(:millisecond)
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}, 5_000
+      stopped = System.monotonic_time(:millisecond)
+
+      assert {:rejected, %DOMException{name: "AbortError"}} =
+               Promise.wait(ReadableStreamDefaultReader.read(reader))
+
+      # The decode of all the body takes more than 10 s.
+      assert read - start < 2_000
+      assert stopped - aborted < 2_000
+    end
+
+    # The skip of `skip_body/0` gives no output: with no reader, the decoder
+    # waits for a reader after 4 budgets of work (1 MiB of the skip). The
+    # next read continues the work.
+    test "with no reader, the decoder waits for a read after a limited work", %{base: base} do
+      body = skip_body()
+      url = serve(base, %{headers: [{"content-encoding", "br, br"}], chunks: {:full, body}})
+      promise = fetch(url)
+      response = await(promise)
+      reader = ReadableStream.get_reader(response.body)
+      assert %{value: first} = await(ReadableStreamDefaultReader.read(reader))
+      assert to_string(first) == "first"
+
+      # No reader waits: the process comes to rest, and its decoder waits.
+      ScriptedIterator.settle([promise.pid])
+      {:dictionary, dictionary} = Process.info(promise.pid, :dictionary)
+      assert {{Web.Dispatcher.HTTP.Exchange, :waits}, true} in dictionary
+
+      assert %{value: second} = await(ReadableStreamDefaultReader.read(reader))
+      assert to_string(second) == "second"
+      assert %{done: true} = await(ReadableStreamDefaultReader.read(reader))
+    end
+
+    # A read of all the bytes waits for each piece: the decoder does not
+    # wait.
+    test "text/1 gets the text after the work with no output", %{base: base} do
+      url =
+        serve(base, %{headers: [{"content-encoding", "br, br"}], chunks: {:full, skip_body()}})
+
+      assert text(url) == "firstsecond"
     end
 
     test "the promise of the fetch fulfils while the decoder works", %{base: base} do

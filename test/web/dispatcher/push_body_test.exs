@@ -76,6 +76,25 @@ defmodule Web.Dispatcher.PushBodyTest do
     assert_receive {^tag, {:error, :stop}}
   end
 
+  # The body ended before the reader: the process gives the end at once,
+  # and does not wait for a piece.
+  test "a reader after an abort gets the abort reason", %{url: url} do
+    controller = Web.AbortController.new()
+    promise = Web.fetch(url, signal: controller.signal)
+    assert_receive {:event_stream_request, conn, _request}
+    :ok = Server.respond(conn, 200, [])
+    {:fulfilled, response} = Web.Promise.wait(promise)
+    %Web.ReadableStream{lazy: lazy} = response.body
+    assert LazyStream.take(lazy) == :held
+
+    Web.AbortController.abort(controller, :stop)
+    tag = RequestProcess.push_body(lazy)
+    assert_receive {^tag, {:error, :stop}}
+
+    # The process did not fail: it keeps the outcome of its promise.
+    assert {:fulfilled, ^response} = Web.Promise.wait(promise)
+  end
+
   test "the connection closes when the reader stops", %{url: url} do
     test = self()
     {conn, lazy, _holder} = held_body(url)

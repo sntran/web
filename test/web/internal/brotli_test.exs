@@ -7,6 +7,7 @@ defmodule Web.Internal.BrotliTest do
   alias Web.Internal.Brotli.Decoder
   alias Web.Internal.Brotli.Dictionary
   alias Web.Internal.Brotli.Encoder
+  alias Web.TestBrotliBomb, as: Bomb
   alias Web.TestBrotliWriter, as: B
 
   # Test vectors of the reference implementation: the directory
@@ -67,11 +68,12 @@ defmodule Web.Internal.BrotliTest do
     {result, IO.iodata_to_binary(pieces)}
   end
 
-  # The same as `decode/2`, with the list of the pieces.
-  defp pieces(chunks, limit) do
+  # The same as `decode/2`, with the list of the pieces. Each run of the
+  # decoder has `budget` steps.
+  defp pieces(chunks, limit, budget \\ 16_384) do
     {result, pieces} =
       Enum.reduce_while(chunks, {{:more, Decoder.new()}, []}, fn chunk, {{_, decoder}, acc} ->
-        case drain(Decoder.append(decoder, chunk), limit, acc) do
+        case drain(Decoder.append(decoder, chunk), limit, budget, acc) do
           {{:error, _reason}, _acc} = error -> {:halt, error}
           other -> {:cont, other}
         end
@@ -87,11 +89,64 @@ defmodule Web.Internal.BrotliTest do
     {result, Enum.reverse(pieces)}
   end
 
-  defp drain(decoder, limit, acc) do
-    case Decoder.run(decoder, limit) do
-      {:output, piece, decoder} -> drain(decoder, limit, [piece | acc])
+  defp drain(decoder, limit, budget, acc) do
+    case run(decoder, limit, budget) do
+      {:output, piece, decoder} -> drain(decoder, limit, budget, [piece | acc])
       other -> {other, acc}
     end
+  end
+
+  # Runs the decoder with a budget of steps, and again after each yield.
+  defp run(decoder, limit, budget \\ 16_384) do
+    case Decoder.run(decoder, limit, budget) do
+      {:yield, decoder} -> run(decoder, limit, budget)
+      other -> other
+    end
+  end
+
+  # Runs the decoder on the stream with a budget of 16,384 steps for each
+  # run. Returns the steps and the reductions of each run, and the output.
+  defp budget_runs(stream), do: budget_runs(Decoder.append(Decoder.new(), stream), [], [])
+
+  defp budget_runs(decoder, runs, output) do
+    {:reductions, start} = Process.info(self(), :reductions)
+    result = Decoder.run(decoder, 65_536, 16_384)
+    {:reductions, stop} = Process.info(self(), :reductions)
+    decoder = elem(result, tuple_size(result) - 1)
+    runs = [{16_384 - Decoder.left(decoder), stop - start} | runs]
+
+    case result do
+      {:output, piece, decoder} -> budget_runs(decoder, runs, [output | piece])
+      {:yield, decoder} -> budget_runs(decoder, runs, output)
+      {:end, _decoder} -> {Enum.reverse(runs), IO.iodata_to_binary(output)}
+    end
+  end
+
+  # Runs the decoder to the end. Returns the size of the output, and the
+  # largest history after a piece. Each piece has only zeros.
+  defp history_runs(decoder, limit, output, largest) do
+    case run(decoder, limit) do
+      {:output, piece, decoder} ->
+        assert piece == :binary.copy(<<0>>, byte_size(piece))
+        largest = max(largest, byte_size(decoder.hist))
+        history_runs(decoder, limit, output + byte_size(piece), largest)
+
+      {:end, _decoder} ->
+        {output, largest}
+    end
+  end
+
+  # A stream with one meta-block of `size` zeros (2,119 at least): one
+  # literal 0, and a copy of `size - 1` bytes at the distance 1.
+  defp zeros_stream(wbits, size) do
+    {literal, _literals} = B.simple([0], 256)
+    {command, commands} = B.simple([399], 704)
+    {distance, distances} = B.simple([16], 64)
+
+    B.bytes([
+      [B.window(wbits), B.header(true, size), B.one_of_each(literal, command, distance)],
+      [B.symbol(commands, 399), {size - 1 - 2118, 24}, B.symbol(distances, 16), {0, 1}]
+    ])
   end
 
   defp split(binary, sizes) do
@@ -225,14 +280,18 @@ defmodule Web.Internal.BrotliTest do
     # The input has 40 bytes or more in some chunks: the fast loop of the
     # commands starts and stops at many positions. The limit stops it in
     # the literals and in the copies.
-    property "gives the same output for each split of the input and each limit" do
+    # The budget of steps stops the decoder in each loop of a header: in the
+    # values of a context map, in the code lengths, and in the tables.
+    property "gives the same output for each split of the input, each limit, and each budget" do
       check all(
               {_name, hex, size, digest} <- member_of([@switches | @vectors]),
               sizes <- list_of(integer(1..80), max_length: 12),
               limit <- one_of([integer(1..40), constant(65_536)]),
+              budget <- one_of([integer(1..300), constant(16_384)]),
               max_runs: 200
             ) do
-        {result, pieces} = pieces(split(Base.decode16!(hex, case: :lower), sizes), limit)
+        chunks = split(Base.decode16!(hex, case: :lower), sizes)
+        {result, pieces} = pieces(chunks, limit, budget)
         output = IO.iodata_to_binary(pieces)
         assert result == {:end, 0}
         assert byte_size(output) == size
@@ -245,7 +304,7 @@ defmodule Web.Internal.BrotliTest do
       {"zeros", hex, size, _digest} = Enum.at(@vectors, 5)
       input = Base.decode16!(hex, case: :lower)
       decoder = Decoder.append(Decoder.new(), input)
-      assert {:output, piece, _decoder} = Decoder.run(decoder, 1000)
+      assert {:output, piece, _decoder} = run(decoder, 1000)
       assert piece == :binary.copy(<<0>>, 1000)
       assert decode([input], 1000) == {{:end, 0}, :binary.copy(<<0>>, size)}
 
@@ -256,6 +315,35 @@ defmodule Web.Internal.BrotliTest do
           limit <- [1, 2, 3, 7] do
         {result, output} = decode([Base.decode16!(hex, case: :lower)], limit)
         assert {result, hash(output)} == {{:end, 0}, digest}, "#{name} with the limit #{limit}"
+      end
+    end
+
+    # Each meta-block of `Web.TestBrotliBomb` has a context map of 16,384
+    # values of 0 bits, and gives one byte. Before the budget of steps, one
+    # run did the work of all the meta-blocks of its input.
+    test "counts a step for each value of a context map and of its transform" do
+      steps = fn options ->
+        {runs, output} = budget_runs(Bomb.stream(10, options))
+        assert output == String.duplicate("A", 10)
+        runs |> Enum.map(&elem(&1, 0)) |> Enum.sum()
+      end
+
+      # The values, and the map of the commands.
+      plain = steps.(transform: false)
+      assert plain >= 10 * 2 * 16_384
+      assert steps.([]) - plain == 10 * 16_384
+    end
+
+    test "stops a run at its budget, also in the header of a meta-block" do
+      {runs, output} = budget_runs(Bomb.stream(10))
+      assert output == String.duplicate("A", 10)
+      assert length(runs) > 2 * 10
+
+      # After the budget, a run does one step of the decoder at most. The
+      # largest step is the transform of a context map of literals.
+      for {steps, reductions} <- runs do
+        assert steps <= 2 * 16_384
+        assert reductions < 400_000
       end
     end
 
@@ -323,6 +411,26 @@ defmodule Web.Internal.BrotliTest do
       expected = start <> binary_part(start, byte_size(start) - 1000, 5)
       assert decode([B.bytes(fields)]) == {{:end, 0}, expected}
       assert decode([B.bytes(fields)], 5000) == {{:end, 0}, expected}
+    end
+
+    # The decoder keeps the window, and a quarter of the window (64 KiB at
+    # least) before it copies the window to a new binary. Each piece can add
+    # its size to that.
+    property "keeps a window and a quarter at most, after each piece" do
+      check all(
+              wbits <- integer(16..22),
+              factor <- float(min: 1.3, max: 3.0),
+              limit <- member_of([4_096, 65_536]),
+              max_runs: 20
+            ) do
+        window = (1 <<< wbits) - 16
+        size = round(factor * (window + 65_536))
+        decoder = Decoder.append(Decoder.new(), zeros_stream(wbits, size))
+        {output, largest} = history_runs(decoder, limit, 0, 0)
+
+        assert output == size
+        assert largest <= window + max(div(window, 4), 65_536)
+      end
     end
 
     test "copies the words of the static dictionary" do
@@ -538,19 +646,19 @@ defmodule Web.Internal.BrotliTest do
       four = B.bytes(List.duplicate({extra, bits}, 4))
 
       assert {:more, decoder} =
-               Decoder.run(
+               run(
                  Decoder.append(Decoder.new(), head <> :binary.copy(four, 4_194_303)),
                  1
                )
 
       # 2^24 - 1 commands: the count has one command more.
-      assert {:error, :invalid} = Decoder.run(Decoder.append(decoder, four), 1)
+      assert {:error, :invalid} = run(Decoder.append(decoder, four), 1)
     end
 
     test "a decoder that raises gives the error of data that is not valid" do
       # The input controls the state: a state that the decoder cannot
       # continue is data that it cannot decode.
-      assert Decoder.run(%{Decoder.new() | step: :unknown}, 1) == {:error, :invalid}
+      assert Decoder.run(%{Decoder.new() | step: :unknown}, 1, 1) == {:error, :invalid}
     end
 
     # Random bytes, and valid streams with bytes that a test changed. Each
@@ -597,7 +705,7 @@ defmodule Web.Internal.BrotliTest do
   defp bounded_run(_decoder, 0), do: :limit
 
   defp bounded_run(decoder, pieces) do
-    case Decoder.run(decoder, 65_536) do
+    case run(decoder, 65_536) do
       {:output, _piece, decoder} -> bounded_run(decoder, pieces - 1)
       {:more, _decoder} -> :more
       {:end, _decoder} -> :end

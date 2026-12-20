@@ -487,8 +487,14 @@ it. Thus a read of the body stream, for example with `get_reader/1` or
 quantity of memory. Each
 stage of the decoder makes output only when the next stage or the reader
 takes it, and one pull of the decoder does a limited quantity of work.
-Thus a body whose decode gives much data that a later coding drops does
-not stop the process: an abort or a cancel stops the decode at once.
+The work counts the steps of the brotli decoder also: a header of a
+meta-block can need much work for few bytes. Thus a body whose decode
+gives much data that a later coding drops, or that needs much work for
+little output, does not stop the process: an abort or a cancel stops the
+decode at once. While no reader waits for the body, the decoder does the
+work of four pulls with no output at most, and then waits for the next
+read. When a later coding of `br` ends, the earlier codings stop: they do
+not decode the data that it drops.
 
 A read of all the bytes, for example `Web.Response.text/1`, keeps all the
 decoded body in memory. A small compressed body can expand much: for
@@ -503,6 +509,7 @@ connection. It does not read the rest of the body.
 | --- | --- | --- |
 | `config :web, max_body_size: bytes` | `:infinity` (no limit) | The largest body, after the content decoding, that a read of all the bytes takes: `array_buffer/1`, `blob/1`, `bytes/1`, `form_data/1`, `json/1`, and `text/1`. For `multipart/form-data`, the limit applies to all the bytes that the parser of the form takes, also the entries that it keeps in memory for a later call. A larger body rejects the read with `Web.TypeError`, and the read cancels the body: the connection closes, and the decoder stops. With no setting, the parser of a live form can keep in memory up to the size of the body for entries that a caller did not ask for yet, for example the entries before the last entry when the caller asks for the last entry first. |
 | `config :web, max_content_codings: count` | 5 | The largest number of content codings in the headers `Content-Encoding` of a response, also codings that the library does not know. A response with more codings is a network error: `fetch` rejects with `Web.TypeError`, and the field `cause` is `:too_many_content_codings`. curl has the same limit. |
+| `config :web, max_brotli_windows: bytes` | 33554432 (32 MiB) | The largest sum of the windows of the `br` codings of a response. The first byte of each brotli stream gives the size of its window: 16 MiB at most. Thus the default accepts two `br` codings with the largest window. A larger sum is a network error: a read of the body rejects with `Web.TypeError`. The brotli decoder in Elixir keeps 1.25 times each window at most, thus approximately 40 MiB for the codings of a response by default. `:infinity` gives no limit. A `DecompressionStream` has no such limit: its stages are the choice of the caller. |
 
 A connection of HTTP/2 that the requests share does not stop for one
 request. There, the window of a stream goes back to the server only for
@@ -726,7 +733,11 @@ do not change. A request with no header `accept-encoding` sends the codings
 that the library can decode. A body with a coding that the library does
 not know is not changed. The window of `zstd` is 8 MiB at most, as RFC 9659
 specifies for HTTP: a frame with a larger window is not valid, and a read
-of the body rejects with `Web.TypeError`.
+of the body rejects with `Web.TypeError`. The window of `br` is 16 MiB at
+most (RFC 7932), and the first byte of each brotli stream gives its size.
+The setting `:max_brotli_windows` limits the sum of the windows of the `br`
+codings of a response: see the table of settings in "Zero-Buffer
+Streaming".
 
 The default decoder of brotli is in Elixir. It is approximately 5 to 7
 times slower than the C decoder of brotli: on one core it gives 30 to 45 MB
@@ -743,7 +754,9 @@ format `"brotli"` of `DecompressionStream`:
 | `config :web, brotli: :not_requested` | A request does not accept `br`: the header is `gzip, deflate, zstd`. A server that sends `br` all the same gets the decoder in Elixir. |
 
 One call of the C decoder gives the output of its window at most (16 MiB),
-and the library gives this output in pieces of 64 KiB. A setting that is
+and the library gives this output in pieces of 64 KiB. The pull that
+makes the call counts all its output in its work: thus the process
+answers its other messages after a call with much output. A setting that is
 not valid, and `:native` when the application does not have the package
 `brotli`, raise `ArgumentError`: `fetch` then rejects with a
 `Web.TypeError`, and the field `cause` has the error.
@@ -2163,7 +2176,7 @@ easy to make and hard to find with an example test:
 | `RequestRetry.tla`  | The new attempts of a request after the failure of an idle connection: a request with a method that is not idempotent goes to the server one time at most, one new attempt at most, and a failure only when a new attempt is not safe or is over the limit. |
 | `RequestFraming.tla` | A request body from a stream with a `Content-Length` of the caller: no byte after the length, a request that fails closes its connection, a connection in the pool is at the end of a request, `Connection: close` is not used again, and each request ends. |
 | `SocketFlow.tla`     | A request reads its socket one message at a time, at the limit. |
-| `DecoderWork.tla`    | The work of the content decoder of a request: one quantity of work for each message, one message `decode` at most in the mailbox, no read of the socket while the decoder has work, and an abort that waits for two messages at most. |
+| `DecoderWork.tla`    | The work of the content decoder of a request: one quantity of work for each message, also for the pulls of one message that each give output, one message `decode` at most in the mailbox, no read of the socket while the decoder has work, and an abort that waits for two messages at most. The work counts the steps of the decoder, not only the bytes of the input. While no reader waits, the work with no output has a limit, and the decode ends or waits for a read. |
 | `SocketClose.tla`    | The close of a socket, the half close, and `startTls()`, as the Sockets API specifies. |
 | `SharedConnection.tla` | HTTP/2 streams: one run of each request, the limit, GOAWAY, the limit of the new attempts after a refusal or a GOAWAY frame, the wait before the third attempt, which an abort stops, and the idle stop: it leaves the registry first, it does not occur while a stream is open, and a request that comes after it goes again with no count. |
 | `Http2Flow.tla`      | The flow control of an HTTP/2 connection: no DATA frame of the client above a window, no window above 2^31-1, and each byte that the client took back to the server as window. |

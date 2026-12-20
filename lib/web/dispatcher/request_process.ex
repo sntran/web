@@ -57,7 +57,9 @@ defmodule Web.Dispatcher.RequestProcess do
   # run in the process of the request, and keep their state in its process
   # dictionary. It gives the events of the response in their sequence:
   # first the events of the dispatcher, then `{:data, piece}` for each piece
-  # of the body, and `:done` or `{:error, reason}` at the end.
+  # of the body, and `:done` or `{:error, reason}` at the end. A reader that
+  # waits for the next piece calls `read/0` of the network: with no reader,
+  # the network can stop the work that gives no piece.
 
   alias Web.AsyncContext.Snapshot
   alias Web.Internal.ContentDecoder
@@ -83,6 +85,12 @@ defmodule Web.Dispatcher.RequestProcess do
 
   @doc "Bytes of the body left the buffer of the process."
   @callback credit(non_neg_integer()) :: :ok
+
+  @doc """
+  A reader waits for the next piece of the body. While no reader waits, the
+  network can stop the work that gives no piece.
+  """
+  @callback read() :: :ok
 
   @doc "The process used the end of the response, after the promise settled."
   @callback finish() :: :ok
@@ -372,9 +380,14 @@ defmodule Web.Dispatcher.RequestProcess do
     max(div(until - System.monotonic_time(:microsecond) + 999, 1_000), 0)
   end
 
+  # The time can end while pieces come: for example the content decoder
+  # gives a small piece for each pull of a body that takes long to decode.
   defp collect_event({:data, piece}, body, until) do
     body = add_piece(body, piece)
-    if body.size >= @held_high_water_mark, do: settle_held(body), else: collect(body, until)
+
+    if body.size >= @held_high_water_mark or collect_wait(until) == 0,
+      do: settle_held(body),
+      else: collect(body, until)
   end
 
   # The body is complete: it goes in the struct, and the process stops.
@@ -521,7 +534,7 @@ defmodule Web.Dispatcher.RequestProcess do
     cond do
       body.size > body.limit -> refuse_take(body)
       body.ended -> answer_take(body)
-      true -> body
+      true -> wait_piece(body)
     end
   end
 
@@ -549,7 +562,7 @@ defmodule Web.Dispatcher.RequestProcess do
   end
 
   defp reader_request(%{mode: :stream, pieces: [_ | _]} = body, :pull), do: flush_pieces(body)
-  defp reader_request(body, :pull), do: %{body | stream_wants?: true}
+  defp reader_request(body, :pull), do: wait_piece(%{body | stream_wants?: true})
 
   # A reader that takes each piece in a message: see `push_body/1`. The
   # process monitors it as it monitors a stream process. The bytes that
@@ -558,14 +571,24 @@ defmodule Web.Dispatcher.RequestProcess do
     %{body | mode: :push, taker: {tag, pid}, reader_monitor: Process.monitor(pid)}
     |> push_pieces()
     |> push_end()
+    |> wait_piece()
   end
 
   # The reader of `push_body/1` used the bytes: they leave the count of the
-  # network.
+  # network, and the reader waits for the next piece.
   defp reader_request(body, {:credit, bytes}) do
     body.network.credit(bytes)
+    wait_piece(body)
+  end
+
+  # The reader waits for the next piece of a body that did not end: the
+  # network continues its work. See `Web.Dispatcher.HTTP.Exchange`.
+  defp wait_piece(%{ended: nil} = body) do
+    body.network.read()
     body
   end
+
+  defp wait_piece(body), do: body
 
   defp other_message(body, {:DOWN, monitor, :process, _pid, _reason})
        when monitor == body.reader_monitor do
@@ -621,7 +644,7 @@ defmodule Web.Dispatcher.RequestProcess do
   # A stream that wants a chunk gets it.
   defp take_piece(%{mode: :take} = body, piece) do
     body.network.credit(byte_size(piece))
-    if body.size > body.limit, do: refuse_take(body), else: body
+    if body.size > body.limit, do: refuse_take(body), else: wait_piece(body)
   end
 
   defp take_piece(%{mode: :stream, stream_wants?: true} = body, _piece), do: flush_pieces(body)

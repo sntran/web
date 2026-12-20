@@ -1,13 +1,17 @@
 defmodule Web.Internal.ContentDecoderBrotliTest do
-  # The setting `:brotli` of the application. A setting is global, thus
-  # the tests do not run at the same time as other tests.
+  # The settings `:brotli` and `:max_brotli_windows` of the application. A
+  # setting is global, thus the tests do not run at the same time as other
+  # tests.
   use ExUnit.Case, async: false
   use ExUnitProperties
   use Web
 
+  import Bitwise
+
   alias Web.Internal.Brotli.Encoder, as: Brotli
   alias Web.Internal.ContentDecoder, as: Decoder
   alias Web.Internal.ContentDecoder.Error
+  alias Web.TestBrotliBomb, as: Bomb
   alias Web.TestBrotliWriter, as: B
   alias Web.TestFakeBrotliNif, as: FakeNif
 
@@ -68,6 +72,21 @@ defmodule Web.Internal.ContentDecoderBrotliTest do
       {:piece, piece, stages} -> drain(stages, [piece | pieces])
       {:yield, stages} -> drain(stages, pieces)
       {status, stages} -> {status, pieces, stages}
+    end
+  end
+
+  # Pulls with `budget` units until the end. Returns the pieces, and the
+  # units that the pulls with a piece used.
+  defp budget_pulls(stages, budget, pieces, used) do
+    case Decoder.pull(stages, budget) do
+      {:piece, piece, stages, left} ->
+        budget_pulls(stages, budget, [pieces | piece], used + budget - left)
+
+      {:yield, stages} ->
+        budget_pulls(stages, budget, pieces, used)
+
+      {:done, _stages} ->
+        {pieces, used}
     end
   end
 
@@ -135,6 +154,65 @@ defmodule Web.Internal.ContentDecoderBrotliTest do
     end
   end
 
+  # The first byte of each brotli stream gives the size of its window. The
+  # check is the same for the decoder in Elixir and for the native decoder.
+  describe "the setting :max_brotli_windows" do
+    setup do
+      previous = Application.fetch_env(:web, :max_brotli_windows)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:web, :max_brotli_windows, value)
+          :error -> Application.delete_env(:web, :max_brotli_windows)
+        end
+      end)
+    end
+
+    property "refuses the br codings whose sum of windows is larger than the setting" do
+      check all(
+              wbits <- list_of(integer(10..24), min_length: 1, max_length: 5),
+              sum = wbits |> Enum.map(&((1 <<< &1) - 16)) |> Enum.sum(),
+              limit <- one_of([integer(1..50_000_000), member_of([sum - 1, sum, :infinity])]),
+              setting <- member_of([:elixir, :native]),
+              sizes <- list_of(integer(1..20), max_length: 10),
+              max_runs: 100
+            ) do
+        Application.put_env(:web, :brotli, setting)
+        Application.put_env(:web, :max_brotli_windows, limit)
+        codings = Enum.map_join(wbits, ", ", fn _wbits -> "br" end)
+        stages = Decoder.new([{"content-encoding", codings}])
+        chunks = split(Bomb.stack(wbits, "data"), sizes)
+
+        if sum > limit do
+          error = assert_raise Error, fn -> decode(stages, chunks) end
+          assert error.reason == {:max_brotli_windows, limit}
+          assert error.coding == "br"
+        else
+          assert decode(stages, chunks) == "data"
+        end
+      end
+    end
+
+    test "a first stream with a larger window gives a decoder whose pull raises" do
+      Application.put_env(:web, :max_brotli_windows, 1_000)
+      failed = Decoder.push(br(), Bomb.stack([10], "data"))
+
+      message =
+        "The windows of the br codings are larger than the setting max_brotli_windows " <>
+          "(1000 bytes)."
+
+      assert_raise Error, message, fn -> Decoder.pull(failed) end
+      assert Decoder.push(failed, "more") == failed
+      assert Decoder.finish(failed) == failed
+      assert Decoder.close(failed) == :ok
+    end
+
+    test "does not limit the format brotli of the Compression Standard" do
+      Application.put_env(:web, :max_brotli_windows, 1)
+      assert decode(Decoder.format("brotli"), [Bomb.stack([24], "data")]) == "data"
+    end
+  end
+
   # ---------------------------------------------------------------------------
   # The decoder of the Hex package
   # ---------------------------------------------------------------------------
@@ -185,6 +263,52 @@ defmodule Web.Internal.ContentDecoderBrotliTest do
 
       {yields, {:piece, "hello", _stages}} = count_yields(Decoder.push(br(), stream))
       assert yields >= 3
+    end
+
+    # One call of the C library can give the output of its window: 16 MiB
+    # with a window of 16 MiB. The fake library gives 100,000 bytes. The
+    # first piece after the call costs the units of the piece and of the
+    # output of the call: thus the pull ends after that piece.
+    test "a pull counts the output of a call of the C library" do
+      stages = Decoder.push(br(), brotli(:binary.copy("x", 300_000)))
+      budget = 1_000_000
+
+      assert {:piece, piece, stages, left} = Decoder.pull(stages, budget)
+      assert byte_size(piece) == 65_536
+      assert left == budget - (16_384 + 65_536) - 100_000
+
+      # The rest of the output of the first call costs its bytes only. Then
+      # a second call gives 100,000 bytes.
+      assert {:piece, piece, _stages, left} = Decoder.pull(stages, budget)
+      assert byte_size(piece) == 100_000 - 65_536 + 65_536
+      assert left == budget - (16_384 + 100_000 - 65_536) - (16_384 + 65_536) - 100_000
+    end
+
+    # Each byte of the output costs one unit in its call, and one unit in
+    # its piece.
+    property "the pulls with each budget give the data, and count the output of each call" do
+      check all(
+              unit <- binary(min_length: 1, max_length: 40),
+              size <- integer(50_000..400_000),
+              budget <- integer(1..400_000),
+              max_runs: 15
+            ) do
+        data = unit |> :binary.copy(div(size, byte_size(unit)) + 1) |> binary_part(0, size)
+        stages = Decoder.finish(Decoder.push(br(), brotli(data)))
+        {pieces, used} = budget_pulls(stages, budget, [], 0)
+        assert IO.iodata_to_binary(pieces) == data
+        assert used >= 2 * size
+      end
+    end
+
+    # The later stage drops the zeros after its end: the gzip stage stops,
+    # and does not decode them.
+    test "the stages before a stage that ended do not decode the data that it drops" do
+      body = :zlib.gzip(brotli("hello") <> :binary.copy(<<0>>, 4_000_000))
+      stages = Decoder.push(Decoder.new([{"content-encoding", "br, gzip"}]), body)
+      assert {:piece, "hello", stages} = Decoder.pull(stages)
+      assert {:more, [%{kind: :native_brotli}] = stages} = Decoder.pull(stages)
+      assert {:done, _stages} = Decoder.pull(Decoder.finish(stages))
     end
 
     test "drops the data after the end of an HTTP body" do

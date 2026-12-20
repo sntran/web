@@ -1163,11 +1163,20 @@ defmodule Web.TLA.ModelCheckTest do
     end
 
     test "the design has all its properties with more chunks" do
-      assert_holds(SpecModel.check("DecoderWork", [{"Chunks = 2", "Chunks = 3"}]))
+      constants = [{"Chunks = 2", "Chunks = 3"}, {"MaxWork = 4", "MaxWork = 3"}]
+      assert_holds(SpecModel.check("DecoderWork", constants))
     end
 
     test "a pull that does all the work of a chunk is found" do
       assert_violates(SpecModel.check("DecoderWork", bug("no_yield")), "AbortPrompt")
+    end
+
+    test "a budget that counts only the bytes of the input is found" do
+      assert_violates(SpecModel.check("DecoderWork", bug("input_bytes")), "AbortPrompt")
+    end
+
+    test "a drain that gives each pull its own budget is found" do
+      assert_violates(SpecModel.check("DecoderWork", bug("pull_budget")), "AbortPrompt")
     end
 
     test "a message decode that does not pull again is found" do
@@ -1182,8 +1191,19 @@ defmodule Web.TLA.ModelCheckTest do
       assert_violates(SpecModel.check("DecoderWork", bug("lost_yield")), "FlagMatchesMailbox")
     end
 
+    # With a large MaxIdle, the decoder does not wait for a reader: the
+    # check finds the work of two chunks in the decoder.
     test "a process that reads its socket while the decoder has work is found" do
-      assert_violates(SpecModel.check("DecoderWork", bug("ask_while_busy")), "InputBounded")
+      constants = [bug("ask_while_busy"), {"MaxIdle = 2", "MaxIdle = 9"}]
+      assert_violates(SpecModel.check("DecoderWork", constants), "InputBounded")
+    end
+
+    test "a decoder that does not wait for a reader after the work with no output is found" do
+      assert_violates(SpecModel.check("DecoderWork", bug("no_idle_bound")), "IdleBounded")
+    end
+
+    test "a decoder that waits while a reader waits for output is found" do
+      assert_violates(SpecModel.check("DecoderWork", bug("pause_while_waiting")), "DecodeEnds")
     end
   end
 

@@ -938,4 +938,111 @@ defmodule Web.Security.StreamsTest do
 
   defp infinity_hwm(_double, :infinity), do: :infinity
   defp infinity_hwm(double, _hwm), do: double
+
+  # ---------------------------------------------------------------------------
+  # L-36: the options of a pipe as a map
+  # ---------------------------------------------------------------------------
+
+  # Runs `fun` in a task. A call that does not return in 2,000 ms fails the
+  # test: before the fix, a pipe with a map of options did not return.
+  defp returns(fun) do
+    task = Task.async(fun)
+    assert {:ok, result} = Task.yield(task, 2_000) || Task.shutdown(task, :brutal_kill)
+    result
+  end
+
+  # A destination that records its close.
+  defp recording_writable do
+    test = self()
+
+    WritableStream.new(%{
+      write: fn chunk, _controller -> send(test, {:written, chunk}) end,
+      close: fn _controller -> send(test, :closed) end
+    })
+  end
+
+  describe "the options of a pipe (audit L-36)" do
+    test "pipe_to/3 takes a map of options" do
+      destination = recording_writable()
+
+      result =
+        returns(fn ->
+          Web.await(ReadableStream.pipe_to(stream_of(["a"]), destination, %{prevent_close: true}))
+        end)
+
+      assert result == :ok
+      assert_received {:written, "a"}
+      refute_received :closed
+    end
+
+    test "pipe_through/3 takes a map of options" do
+      transform = Web.TransformStream.new()
+
+      readable =
+        returns(fn ->
+          ReadableStream.pipe_through(stream_of(["a"]), transform, %{prevent_close: false})
+        end)
+
+      reader = ReadableStream.get_reader(readable)
+      assert Web.await(ReadableStreamDefaultReader.read(reader)) == %{value: "a", done: false}
+    end
+
+    test "nil options are the default options" do
+      destination = recording_writable()
+
+      assert returns(fn ->
+               Web.await(ReadableStream.pipe_to(stream_of(["a"]), destination, nil))
+             end) ==
+               :ok
+
+      assert_received {:written, "a"}
+      assert_receive :closed, 1_000
+    end
+
+    test "options that are not a dictionary give Web.TypeError, and lock no stream" do
+      for options <- ["prevent_close", [1, 2], 42] do
+        source = stream_of(["a"])
+        destination = recording_writable()
+
+        assert {:rejected, %Web.TypeError{}} =
+                 returns(fn ->
+                   Web.Promise.wait(ReadableStream.pipe_to(source, destination, options))
+                 end)
+
+        assert_raise Web.TypeError, fn ->
+          ReadableStream.pipe_through(source, Web.TransformStream.new(), options)
+        end
+
+        refute ReadableStream.locked?(source)
+        refute WritableStream.locked?(destination)
+      end
+    end
+
+    property "a map and a keyword list of options give the same pipe" do
+      check all(
+              prevent_close <- boolean(),
+              extra <- member_of([[], [unknown: true]]),
+              chunks <- list_of(binary(max_length: 3), max_length: 4),
+              max_runs: 50
+            ) do
+        options = [prevent_close: prevent_close] ++ extra
+
+        for form <- [options, Map.new(options)] do
+          destination = recording_writable()
+
+          result =
+            returns(fn ->
+              Web.await(ReadableStream.pipe_to(stream_of(chunks), destination, form))
+            end)
+
+          assert result == :ok
+          for chunk <- chunks, do: assert_received({:written, ^chunk})
+
+          if prevent_close,
+            do: refute_received(:closed),
+            else: assert_receive(:closed, 1_000)
+        end
+      end
+    end
+  end
 end

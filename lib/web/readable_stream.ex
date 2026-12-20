@@ -1173,7 +1173,9 @@ defmodule Web.ReadableStream do
   ## Options
 
   The options are the members of the dictionary `StreamPipeOptions` of the
-  Streams Standard:
+  Streams Standard, as a keyword list or a map. Each other value rejects
+  with `Web.TypeError`, as WebIDL converts the dictionary before the steps
+  of the method:
 
     * `:prevent_close` - do not close the destination when the source
       closes.
@@ -1186,8 +1188,15 @@ defmodule Web.ReadableStream do
       of the signal. Each other value except `nil` rejects with
       `Web.TypeError`, as the type `AbortSignal` of the member specifies.
   """
-  @spec pipe_to(t(), WritableStream.t(), keyword()) :: Promise.t()
+  @spec pipe_to(t(), WritableStream.t(), keyword() | map()) :: Promise.t()
   def pipe_to(readable, writable, options \\ []) do
+    case pipe_options(options) do
+      {:ok, options} -> pipe_to_with_options(readable, writable, options)
+      {:error, error} -> Promise.reject(error)
+    end
+  end
+
+  defp pipe_to_with_options(readable, writable, options) do
     {ready, wait_for_locks} = pipe_lock_signal()
 
     promise =
@@ -1288,20 +1297,25 @@ defmodule Web.ReadableStream do
 
   The transform is the dictionary `ReadableWritablePair`: a map or a struct
   with the fields `readable` and `writable`, for example a
-  `Web.TransformStream`. The options are the options of `pipe_to/3`. The
-  pipe from this stream to the writable side runs in a different process.
+  `Web.TransformStream`. The options are the options of `pipe_to/3`, as a
+  keyword list or a map. The pipe from this stream to the writable side
+  runs in a different process.
 
-  Raises `Web.TypeError` if this stream or the writable side is locked.
+  Raises `Web.TypeError` if this stream or the writable side is locked, and
+  for options that are not a keyword list or a map.
   """
-  @spec pipe_through(t(), %{readable: t(), writable: WritableStream.t()}, keyword()) :: t()
+  @spec pipe_through(t(), %{readable: t(), writable: WritableStream.t()}, keyword() | map()) ::
+          t()
   def pipe_through(
         readable,
         %{readable: transformed_readable, writable: transformed_writable},
         options \\ []
       ) do
     # A stream that is locked raises here, as in the Streams Standard.
-    case start_pipe(readable, transformed_writable, options) do
-      :ok -> transformed_readable
+    with {:ok, options} <- pipe_options(options),
+         :ok <- start_pipe(readable, transformed_writable, options) do
+      transformed_readable
+    else
       {:error, error} -> raise error
     end
   end
@@ -1309,6 +1323,24 @@ defmodule Web.ReadableStream do
   # ---------------------------------------------------------------------------
   # Private pipe helpers
   # ---------------------------------------------------------------------------
+
+  # The conversion of the dictionary `StreamPipeOptions`: a keyword list or
+  # a map. `nil` is `undefined`: no member. The pipe ignores other members.
+  defp pipe_options(nil), do: {:ok, []}
+  defp pipe_options(options) when is_map(options), do: {:ok, Map.to_list(options)}
+
+  defp pipe_options(options) when is_list(options) do
+    if Keyword.keyword?(options), do: {:ok, options}, else: invalid_pipe_options(options)
+  end
+
+  defp pipe_options(options), do: invalid_pipe_options(options)
+
+  defp invalid_pipe_options(options) do
+    {:error,
+     TypeError.exception(
+       "The options of a pipe must be a keyword list or a map, got: #{inspect(options)}"
+     )}
+  end
 
   # A member of `StreamPipeOptions` that is not given is `nil`.
   defp check_pipe_signal!(nil), do: :ok

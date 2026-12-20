@@ -3329,6 +3329,14 @@ All notable changes to this project are documented in this file.
   the range of a double is Infinity: the enqueue raises `Web.RangeError`,
   and the stream is errored. A high water mark above that range is
   `:infinity` (audit L-35).
+- `Web.ReadableStream.pipe_to/3` and `Web.ReadableStream.pipe_through/3`
+  take the options as a keyword list or a map, as the dictionary
+  `StreamPipeOptions` of the Streams Standard. Before, a map of options
+  stopped the process of the pipe, and the call did not return: no stream
+  closed, and the two streams stayed locked. Now a map gives the same pipe
+  as a keyword list. Options that are not a keyword list or a map give
+  `Web.TypeError` and lock no stream: `pipe_to/3` rejects, and
+  `pipe_through/3` raises (audit L-36).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

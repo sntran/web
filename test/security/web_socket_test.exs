@@ -410,8 +410,9 @@ defmodule Web.Security.WebSocketTest do
   end
 
   describe "finding ES-1: an event with no end" do
-    # The limit is a setting with the default `:infinity`: the tests set
-    # it. A limit of 4 MiB does not stop the data of the second test.
+    # The limit is a setting with the default 64 MiB: the tests set a
+    # smaller limit. A limit of 4 MiB does not stop the data of the second
+    # test.
     setup do
       put_setting(:event_source_max_event_size, 4 * @mib)
     end

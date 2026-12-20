@@ -3,8 +3,10 @@ defmodule Web.EventSourceSettingsTest do
   # setting is global: these tests do not run at the same time as other
   # tests. Each test puts the old value back when it ends.
   use ExUnit.Case, async: false
+  use ExUnitProperties
 
   alias Web.EventSource
+  alias Web.Internal.EventStream
   alias Web.Test.EventStreamServer, as: Server
 
   @stream [{"content-type", "text/event-stream"}]
@@ -102,6 +104,21 @@ defmodule Web.EventSourceSettingsTest do
     refute_received {:event_stream_request, _conn, _request}
   end
 
+  # Examines the state of the event source until its parser has a line of
+  # `size` bytes, or until the connection is not open.
+  defp line_size(source, size) do
+    case state(source).conn do
+      {:reading, %{parser: %{pending: line}}} when byte_size(line) < size ->
+        line_size(source, size)
+
+      {:reading, %{parser: %{pending: line}}} ->
+        byte_size(line)
+
+      other ->
+        other
+    end
+  end
+
   describe "event_source_min_reconnection_time" do
     test "the shortest wait is 500 ms by default", %{url: url} do
       put_setting(:event_source_min_reconnection_time, nil)
@@ -180,9 +197,61 @@ defmodule Web.EventSourceSettingsTest do
   end
 
   describe "event_source_max_event_size" do
-    test "the default is :infinity: a large event comes in full", %{url: url} do
+    # Audit M-2: the default was `:infinity`, and a server could send a
+    # line that filled the memory.
+    test "the default is 67108864 bytes (64 MiB): a longer line fails the connection",
+         %{url: url} do
       put_setting(:event_source_max_event_size, nil)
-      assert Web.Application.event_source_max_event_size() == :infinity
+      assert Web.Application.event_source_max_event_size() == 67_108_864
+      {source, conn} = open(url)
+      assert state(source).max_event_size == 67_108_864
+      piece = :binary.copy("x", 1_048_576)
+
+      # The line has 64 MiB with no end of line: it is not longer than the
+      # limit.
+      :ok = Server.chunk(conn, ["data: ", binary_part(piece, 0, 1_048_576 - 6)])
+      for _piece <- 2..64, do: :ok = Server.chunk(conn, piece)
+      assert line_size(source, 67_108_864) == 67_108_864
+
+      :ok = Server.chunk(conn, "x")
+      assert_failed(source, conn)
+      EventSource.close(source)
+    end
+
+    property "with the default, a line in pieces fails only when it is longer than 64 MiB" do
+      put_setting(:event_source_max_event_size, nil)
+      limit = 67_108_864
+      bytes = "data: " <> :binary.copy("x", limit + 2)
+
+      check all(
+              size <- integer((limit - 2)..(limit + 2)),
+              cuts <- uniq_list_of(integer(1..(size - 1)), max_length: 3),
+              max_runs: 10
+            ) do
+        points = [0 | Enum.sort(cuts)] ++ [size]
+
+        pieces =
+          points
+          |> Enum.chunk_every(2, 1, :discard)
+          |> Enum.map(fn [from, to] -> binary_part(bytes, from, to - from) end)
+
+        actions =
+          Enum.reduce(
+            pieces,
+            {[], EventStream.new("", Web.Application.event_source_max_event_size())},
+            fn piece, {actions, parser} ->
+              {new, parser} = EventStream.parse(parser, piece)
+              {actions ++ new, parser}
+            end
+          )
+          |> elem(0)
+
+        assert actions == if(size > limit, do: [:too_large], else: [])
+      end
+    end
+
+    test "with :infinity, a large event comes in full", %{url: url} do
+      put_setting(:event_source_max_event_size, :infinity)
       {source, conn} = open(url)
       data = :binary.copy("x", 1_048_576)
 

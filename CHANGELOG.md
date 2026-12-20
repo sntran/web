@@ -2933,6 +2933,14 @@ All notable changes to this project are documented in this file.
   `Proxy-Authorization` with the credentials of the proxy. The request
   `CONNECT` of the proxy also refuses a host with CR, LF, NUL, or a space
   (`{:proxy, :invalid_host}`), as a second guard. (audit M-4)
+- The setting `config :web, event_source_max_event_size: bytes` has the
+  default 67108864 (64 MiB), the same as the default of
+  `web_socket_max_message_size`. A line of the stream, or the data of one
+  event, that is longer fails the connection, and the event source keeps
+  none of its bytes. Before, the default was `:infinity`: a server that
+  sent a line with no end grew the memory of the node with each byte (a
+  line of 128 MiB took 138.6 MiB). `:infinity` stays a valid value. (audit
+  M-2)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

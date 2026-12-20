@@ -1368,7 +1368,7 @@ an event: a setting gives one.
 | --- | --- | --- |
 | `config :web, event_source_min_reconnection_time: ms` | 500 ms | The shortest wait before a new connection. A smaller reconnection time (the field `retry`) gives this wait. `0` gives no minimum. |
 | `config :web, event_source_max_backoff: ms` | 60000 ms | The longest wait of the backoff. The first failed attempt waits the reconnection time, and each next one in a row doubles it, but a wait is never shorter than the reconnection time. A response that opens the connection starts the count again. `0` gives no backoff. |
-| `config :web, event_source_max_event_size: bytes` | `:infinity` | The largest line of the stream and the largest data of one event, in bytes. A larger one fails the connection (the ready state becomes `closed/0` and the event `error` fires), and the event source keeps none of its bytes. `:infinity` gives no limit. |
+| `config :web, event_source_max_event_size: bytes` | 67108864 (64 MiB) | The largest line of the stream and the largest data of one event, in bytes, as the default of the largest message of a WebSocket. A larger one fails the connection (the ready state becomes `closed/0` and the event `error` fires), and the event source keeps none of its bytes. `:infinity` gives no limit: a server can then send a line that fills the memory. |
 
 `Web.Console` has the functions of `console` for the `Logger` of Elixir:
 the levels, the format of the Console Standard, tables, groups, timers,

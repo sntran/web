@@ -93,7 +93,7 @@ defmodule Web.Internal.EventSource do
   # ## The size of an event
   #
   # The Standard has no limit for a line or for the data of an event. The
-  # setting `event_source_max_event_size` (`:infinity` by default) is the
+  # setting `event_source_max_event_size` (64 MiB by default) is the
   # largest size of a line and of the data of one event, in bytes. A larger
   # one fails the connection: see `too_large/2`.
 

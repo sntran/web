@@ -297,13 +297,23 @@ defmodule Web.Application do
     end
   end
 
+  # The largest size of a line and of the data of one event of
+  # `Web.EventSource`: 64 MiB, the default of the largest message of a
+  # WebSocket.
+  @default_event_source_max_event_size 67_108_864
+
   @doc false
   # The largest size of a line and of the data of one event of
-  # `Web.EventSource`, in bytes: a positive integer, or `:infinity` (the
-  # default) for no limit. Raises `ArgumentError` for a different value.
+  # `Web.EventSource`, in bytes: a positive integer, or `:infinity` for no
+  # limit. The default is 67108864 (64 MiB). Raises `ArgumentError` for a
+  # different value.
   @spec event_source_max_event_size() :: pos_integer() | :infinity
   def event_source_max_event_size do
-    case Application.get_env(:web, :event_source_max_event_size, :infinity) do
+    case Application.get_env(
+           :web,
+           :event_source_max_event_size,
+           @default_event_source_max_event_size
+         ) do
       size when (is_integer(size) and size > 0) or size == :infinity ->
         size
 

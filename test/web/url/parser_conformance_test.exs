@@ -8,7 +8,7 @@ defmodule Web.URL.ParserConformanceTest do
   alias Web.URL
 
   # The serialized URL, or `nil` for a failure.
-  defp href(input, base) do
+  defp href(input, base \\ nil) do
     case URL.parse(input, base) do
       nil -> nil
       url -> URL.href(url)
@@ -103,6 +103,64 @@ defmodule Web.URL.ParserConformanceTest do
       if String.starts_with?(stripped, "#"),
         do: assert(href(input, base) != nil),
         else: assert(href(input, base) == nil)
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # The empty port
+  # ---------------------------------------------------------------------------
+
+  # The port state of the URL Standard: a ":" with no digits after the host
+  # is valid, and the port stays null. Before, the parser refused an empty
+  # port in a URL that is not special, and with a host in brackets. A file
+  # URL has no port state: "h:" is a drive letter, and other hosts with ":"
+  # are a failure.
+  test "an empty port after the host keeps the port null" do
+    for {input, base, expected} <- [
+          {"foo://h:/", nil, "foo://h/"},
+          {"foo://h:/x", nil, "foo://h/x"},
+          {"foo://h:", nil, "foo://h"},
+          {"foo://u@h:/", nil, "foo://u@h/"},
+          {"foo://u:p@h:/", nil, "foo://u:p@h/"},
+          {"foo://[::1]:/", nil, "foo://[::1]/"},
+          {"foo://h:?q", nil, "foo://h?q"},
+          {"foo://h:#f", nil, "foo://h#f"},
+          {"foo://%41:/", nil, "foo://%41/"},
+          {"//h:/x", "foo://a/b", "foo://h/x"},
+          {"http://[::1]:/", nil, "http://[::1]/"},
+          {"ws://[::1]:", nil, "ws://[::1]/"},
+          {"http://u@[::1]:/x", nil, "http://u@[::1]/x"},
+          {"foo://:/", nil, nil},
+          {"foo://u:p@:/", nil, nil},
+          {"foo://h::/", nil, nil},
+          {"foo://h:x/", nil, nil},
+          {"foo://[::1]::/", nil, nil},
+          {"foo://[::1]:x/", nil, nil},
+          {"foo://h:65536/", nil, nil},
+          {"file://h:/", nil, "file:///h:/"},
+          {"file://a.example:/x", nil, nil},
+          {"file://u@h:/", nil, nil}
+        ] do
+      assert href(input, base) == expected, "input #{inspect(input)}, base #{inspect(base)}"
+    end
+
+    url = URL.new("foo://h:/")
+    assert URL.port(url) == ""
+    assert URL.host(url) == "h"
+  end
+
+  property "an empty port gives the same URL as no port" do
+    check all(
+            scheme <- member_of(["foo", "sc", "http", "ws"]),
+            user <- member_of(["", "u@", "u:p@"]),
+            host <- member_of(["h", "a.example", "%41", "[::1]", "1.2.3.4"]),
+            tail <- member_of(["", "/", "/x/y", "?q", "#f", "/x?q#f"])
+          ) do
+      with_colon = href(scheme <> "://" <> user <> host <> ":" <> tail)
+      without = href(scheme <> "://" <> user <> host <> tail)
+
+      assert with_colon == without
+      assert with_colon != nil
     end
   end
 end

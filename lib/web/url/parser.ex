@@ -250,7 +250,7 @@ defmodule Web.URL.Parser do
 
       String.contains?(host_port, ":") ->
         [_host, port] = String.split(host_port, ":", parts: 2)
-        port == "" or Ascii.digits?(port)
+        port_text?(port)
 
       true ->
         true
@@ -837,6 +837,10 @@ defmodule Web.URL.Parser do
 
   defp file_drive_root_mode(_merged_path, _base_path, _source), do: :unchanged
 
+  # The port state of the URL Standard: digits, or no digits. With no
+  # digits, the port stays null, as in "foo://h:/".
+  defp port_text?(port), do: port == "" or Ascii.digits?(port)
+
   defp valid_non_special_authority?(authority) do
     host_port = authority |> String.split("@") |> List.last()
 
@@ -849,7 +853,7 @@ defmodule Web.URL.Parser do
 
       String.contains?(host_port, ":") ->
         [host_part, port] = String.split(host_port, ":", parts: 2)
-        host_part != "" and Ascii.digits?(port)
+        host_part != "" and port_text?(port)
 
       true ->
         true
@@ -1052,7 +1056,7 @@ defmodule Web.URL.Parser do
       [inside, tail] when inside != "" ->
         case tail do
           "" -> true
-          ":" <> port -> Ascii.digits?(port)
+          ":" <> port -> port_text?(port)
           _other -> false
         end
 

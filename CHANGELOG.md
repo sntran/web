@@ -3442,6 +3442,11 @@ All notable changes to this project are documented in this file.
 - The empty input with a base that has an opaque path, such as `""` with
   the base `"about:blank"`, is a failure, as the "no scheme state" of the
   URL Standard specifies. Before, it gave the base.
+- A ":" with no digits after the host, as in `"foo://h:/"`,
+  `"http://[::1]:/"`, or `"//h:/x"` with the base `"foo://a/b"`, is valid,
+  and the port stays null, as the "port state" of the URL Standard
+  specifies. Before, the parser refused an empty port in a URL that is not
+  special, and after a host in brackets.
 
 ## [0.4.0] - 2026-04-17
 

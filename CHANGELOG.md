@@ -2989,11 +2989,11 @@ All notable changes to this project are documented in this file.
   continued with no body. undici also checks the body first. (audit L-37)
 - A redirect response with two `Location` fields or more is a network
   error with the cause `:redirect_invalid_location` in the mode
-  `"follow"`, and `:redirect_error` in the mode `"error"`. Before, `fetch`
-  followed the first field, and the mode `"error"` gave the response. The
-  Fetch Standard gives failure for two values of a field that has one
-  value ("extract header list values"). The mode `"manual"` gives the
-  response, as before. (audit Informational 1)
+  `"follow"`, and `:redirect_error` in the mode `"error"`, as before.
+  Before, `fetch` followed the first field. The Fetch Standard gives
+  failure for two values of a field that has one value ("extract header
+  list values"). The mode `"manual"` gives the response, as before.
+  (audit Informational 1)
 - The documentation of `Web.fetch/2`, `Web.connect/2`, `Web.Socket`, and
   the README tells the limits for an untrusted URL or address: a redirect
   to a different origin keeps the header fields of the caller (but

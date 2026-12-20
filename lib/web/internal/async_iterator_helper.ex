@@ -21,6 +21,11 @@ defmodule Web.Internal.AsyncIteratorHelper do
   #     the sequence of its read. The first job gives its result to the
   #     first entry, and so on. The process starts the read of each job,
   #     thus each iterator gets the reads in their sequence.
+  #   * `waiting` is a queue with its count. `jobs` is a tree with the
+  #     sequence number of each job as its key, with indexes: the reference
+  #     of each job, and the jobs of each generation of `flatMap`. Thus each
+  #     call and each result costs the same work, also with many calls at
+  #     the same time (audit L-34).
   #   * A job gives its result only when each job before it gave its
   #     result. A job that ends the iteration (the end of the source, or an
   #     error) ends the entries after it at once with `done: true`: after
@@ -164,13 +169,25 @@ defmodule Web.Internal.AsyncIteratorHelper do
       # TRUE when a job ended the iteration: the source is at its end, or a
       # step failed.
       completed: false,
-      waiting: [],
-      # Each job: `%{ref: ref, status: status, gen: gen, permit: permit}`.
-      # `gen` is the generation of the inner iterator that a job of
-      # `flatMap` reads, or `:outer` for its read of the source. `permit` is
-      # the permit that a job of `buffered` keeps until its result goes to a
-      # call.
-      jobs: [],
+      # The calls that wait for a result, and their count.
+      waiting: :queue.new(),
+      waiting_count: 0,
+      # Each job, by its sequence number: `%{ref: ref, pid: pid, status:
+      # status, gen: gen, permit: permit}`. `gen` is the generation of the
+      # inner iterator that a job of `flatMap` reads, or `:outer` for its
+      # read of the source. `permit` is the permit that a job of `buffered`
+      # keeps until its result goes to a call.
+      jobs: :gb_trees.empty(),
+      # The sequence number of the next job.
+      next_seq: 0,
+      # The sequence number of the job of each reference.
+      seqs: %{},
+      # The sequence numbers of the jobs of each generation of `flatMap`,
+      # and of the jobs of each generation that run.
+      gens: %{},
+      running_gens: %{},
+      # The sequence numbers of the jobs with a deferred error.
+      deferred: :gb_sets.empty(),
       # The `return()`, or the call of `take` after its limit, that waits
       # for the calls before it.
       pending_close: nil,
@@ -192,8 +209,8 @@ defmodule Web.Internal.AsyncIteratorHelper do
       {:"$web_async_iterator", {:return, _value}, target} ->
         state |> return_call(target) |> continue()
 
-      {:job, ref, result} ->
-        state |> job_result(ref, result) |> continue()
+      {:job, pid, ref, result} ->
+        state |> job_result(pid, ref, result) |> continue()
 
       {:closed, ref, completion} when ref == state.closing.ref ->
         state |> closed(completion) |> continue()
@@ -231,8 +248,9 @@ defmodule Web.Internal.AsyncIteratorHelper do
   # A helper is done after `return()`, after the end of `take`, and after
   # the end of the source when no job keeps a result for a later call.
   defp done?(state) do
-    (not state.accepting or (state.completed and state.jobs == [])) and state.waiting == [] and
-      is_nil(state.pending_close) and is_nil(state.closing) and map_size(state.running) == 0
+    (not state.accepting or (state.completed and job_count(state) == 0)) and
+      state.waiting_count == 0 and is_nil(state.pending_close) and is_nil(state.closing) and
+      map_size(state.running) == 0
   end
 
   defp stop_jobs(state) do
@@ -258,10 +276,10 @@ defmodule Web.Internal.AsyncIteratorHelper do
 
   defp next_call(%{kind: :take, remaining: remaining} = state, target)
        when is_integer(remaining) do
-    %{state | waiting: state.waiting ++ [target], remaining: remaining - 1}
+    %{add_waiting(state, target) | remaining: remaining - 1}
   end
 
-  defp next_call(state, target), do: %{state | waiting: state.waiting ++ [target], started: true}
+  defp next_call(state, target), do: %{add_waiting(state, target) | started: true}
 
   # AsyncGeneratorReturn: the return comes after the calls before it. After
   # the end of the source, `buffered` drops the results that no call took.
@@ -272,13 +290,13 @@ defmodule Web.Internal.AsyncIteratorHelper do
 
   defp return_call(%{completed: true} = state, target) do
     AsyncStep.reply(target, {:fulfilled, AsyncStep.done()})
-    %{truncate_jobs(state, length(state.waiting)) | accepting: false}
+    %{truncate_jobs(state, state.waiting_count) | accepting: false}
   end
 
   # The reads that `buffered` did ahead of the calls give no result: no call
   # can take them.
   defp return_call(state, target) do
-    %{truncate_jobs(state, length(state.waiting)) | accepting: false, pending_close: target}
+    %{truncate_jobs(state, state.waiting_count) | accepting: false, pending_close: target}
   end
 
   # ---------------------------------------------------------------------------
@@ -287,88 +305,109 @@ defmodule Web.Internal.AsyncIteratorHelper do
 
   # The permit of a job of `limit` goes back before its result goes to the
   # call, as `wrapIterator` releases its token before its promise settles.
-  defp job_result(state, ref, result) do
-    state = AsyncPermit.release_job(state, ref)
+  defp job_result(state, pid, ref, result) do
+    state = AsyncPermit.release_process(state, pid, ref)
 
-    case Enum.find_index(state.jobs, &(&1.ref == ref and &1.status == :running)) do
+    case running_job(state, ref) do
       # A job after the end of the iteration, or a job that a different job
       # of `flatMap` removed.
       nil -> state
-      index -> state |> clear_dropping(ref) |> record(index, result)
+      seq -> state |> clear_dropping(ref) |> record(seq, result)
     end
   end
 
   defp clear_dropping(%{dropping: ref} = state, ref), do: %{state | dropping: nil}
   defp clear_dropping(state, _ref), do: state
 
-  defp record(state, index, {:value, value}), do: put_status(state, index, {:value, value})
+  defp record(state, seq, {:value, value}), do: put_status(state, seq, {:value, value})
 
   # `filter` does not select the value: the next job reads the next value.
-  defp record(state, index, :skip), do: %{state | jobs: List.delete_at(state.jobs, index)}
+  defp record(state, seq, :skip), do: state |> take_job(seq) |> elem(1)
 
   # `flatMap` has the result of its mapper. This process gets the inner
   # iterator (GetIteratorFlattenable): thus it holds the lock of an inner
   # stream while it reads the stream. The job gives no result: the calls
   # with no job read the inner iterator. A value that is not an iterable is
   # an error of the mapper.
-  defp record(state, index, {:mapped, mapped, gen}) do
+  defp record(state, seq, {:mapped, mapped, gen}) do
     case flattenable(mapped) do
       {:ok, iterator} ->
-        %{
-          state
-          | jobs: List.delete_at(state.jobs, index),
-            inner: %{gen: gen, iterator: iterator, failed: false}
-        }
+        {_job, state} = take_job(state, seq)
+        %{state | inner: %{gen: gen, iterator: iterator, failed: false}}
 
       {:error, error} ->
-        end_with_error(state, index, error, true)
+        end_with_error(state, seq, error, true)
     end
   end
 
   # `flatMap`: the inner iterator has no value at this position. The job,
   # and each later job of its generation, go out of `jobs`.
-  defp record(state, index, :inner_done) do
-    %{gen: gen} = Enum.at(state.jobs, index)
-    {before, rest} = Enum.split(state.jobs, index)
-    later = Enum.reject(rest, &(&1.gen == gen))
-    state = %{state | jobs: before ++ later}
+  defp record(state, seq, :inner_done) do
+    %{gen: gen} = :gb_trees.get(seq, state.jobs)
+
+    state =
+      seq
+      |> :gb_sets.iterator_from(Map.fetch!(state.gens, gen))
+      |> later_seqs([])
+      |> Enum.reduce(state, fn later, state -> state |> take_job(later) |> elem(1) end)
+
     if match?(%{gen: ^gen}, state.inner), do: %{state | inner: nil}, else: state
   end
 
   # The source is at its end. The entries from this job on are done.
-  defp record(state, index, :done) do
-    state
-    |> complete(index)
-    |> truncate_jobs(index)
-  end
+  defp record(state, seq, :done), do: end_iteration(state, seq, [])
 
   # A step failed. The entries after this job are done, and this job gives
   # the error when it is the first job. A read of an inner iterator of
   # `flatMap` waits for the reads of that iterator before it.
-  defp record(state, index, {:error, reason, close}) do
-    if pending_before?(state, index) do
-      state |> put_status(index, {:deferred, reason}) |> fail_inner(index)
+  defp record(state, seq, {:error, reason, close}) do
+    if pending_before?(state, seq) do
+      state |> put_status(seq, {:deferred, reason}) |> fail_inner(seq)
     else
-      end_with_error(state, index, reason, close)
+      end_with_error(state, seq, reason, close)
     end
   end
 
-  defp end_with_error(state, index, reason, close) do
+  defp later_seqs(iterator, seqs) do
+    case :gb_sets.next(iterator) do
+      {seq, iterator} -> later_seqs(iterator, [seq | seqs])
+      :none -> seqs
+    end
+  end
+
+  defp end_with_error(state, seq, reason, close) do
     state
-    |> put_status(index, {:error, reason, close})
-    |> complete(index + 1)
-    |> truncate_jobs(index + 1)
+    |> put_status(seq, {:error, reason, close})
+    |> end_iteration(seq + 1, [])
+  end
+
+  # The iteration ends at the job `seq`: the jobs from it on give no result,
+  # and each entry with no job before it gets `done: true` (see
+  # `complete/2`). A job of `buffered` keeps its permit until its read
+  # settles. The entries end before the permits go back.
+  defp end_iteration(state, seq, dropped) do
+    case largest_job(state) do
+      {last, _job} when last >= seq ->
+        {job, state} = take_job(state, last)
+        end_iteration(state, seq, [job | dropped])
+
+      _before ->
+        state = complete(state, job_count(state))
+        Enum.reduce(dropped, state, &drop_permit(&2, &1))
+    end
   end
 
   # TRUE for a read of an inner iterator of `flatMap` when a read of the
   # same iterator before it runs: that read can still give `done: true`. (A
   # deferred error has such a read before it: else it is not deferred.)
-  defp pending_before?(state, index) do
-    case Enum.at(state.jobs, index) do
+  defp pending_before?(state, seq) do
+    case :gb_trees.get(seq, state.jobs) do
       %{gen: gen} when is_integer(gen) ->
-        state.jobs
-        |> Enum.take(index)
-        |> Enum.any?(&(&1.gen == gen and &1.status == :running))
+        case state.running_gens do
+          # An index has no empty set: see `remove_index/3`.
+          %{^gen => seqs} -> :gb_sets.smallest(seqs) < seq
+          _none -> false
+        end
 
       _other ->
         false
@@ -376,8 +415,8 @@ defmodule Web.Internal.AsyncIteratorHelper do
   end
 
   # No read of an inner iterator with a deferred error starts.
-  defp fail_inner(state, index) do
-    %{gen: gen} = Enum.at(state.jobs, index)
+  defp fail_inner(state, seq) do
+    %{gen: gen} = :gb_trees.get(seq, state.jobs)
 
     case state.inner do
       %{gen: ^gen} = inner -> %{state | inner: %{inner | failed: true}}
@@ -388,34 +427,28 @@ defmodule Web.Internal.AsyncIteratorHelper do
   # A deferred error stays when the reads before it of its inner iterator
   # gave values.
   defp finalize_deferred(state) do
-    with index when is_integer(index) <-
-           Enum.find_index(state.jobs, &match?(%{status: {:deferred, _reason}}, &1)),
-         false <- pending_before?(state, index) do
-      {:deferred, reason} = Enum.at(state.jobs, index).status
-      end_with_error(state, index, reason, true)
+    with false <- :gb_sets.is_empty(state.deferred),
+         seq = :gb_sets.smallest(state.deferred),
+         false <- pending_before?(state, seq) do
+      {:deferred, reason} = :gb_trees.get(seq, state.jobs).status
+      end_with_error(state, seq, reason, true)
     else
-      _pending -> state
+      _none_or_pending -> state
     end
-  end
-
-  defp put_status(state, index, status) do
-    %{state | jobs: List.update_at(state.jobs, index, &%{&1 | status: status})}
   end
 
   # The iteration ends at the entry `index`: each entry from it on, and a
   # close that waits, get `done: true`. `buffered` still gives the results
   # of its jobs before the end to later calls.
   defp complete(state, index) do
-    {waiting, ended} = Enum.split(state.waiting, index)
-    Enum.each(ended, &AsyncStep.reply(&1, {:fulfilled, AsyncStep.done()}))
+    state = end_waiting(state, index)
 
     if state.pending_close,
       do: AsyncStep.reply(state.pending_close, {:fulfilled, AsyncStep.done()})
 
     %{
       state
-      | waiting: waiting,
-        pending_close: nil,
+      | pending_close: nil,
         accepting: state.accepting and state.kind == :buffered,
         completed: true,
         inner: nil
@@ -424,15 +457,21 @@ defmodule Web.Internal.AsyncIteratorHelper do
 
   # Keeps the first `count` jobs. The others give no result. A job of
   # `buffered` keeps its permit until its read settles.
-  defp truncate_jobs(state, count) do
-    {kept, dropped} = Enum.split(state.jobs, count)
-    Enum.reduce(dropped, %{state | jobs: kept}, &drop_permit(&2, &1))
+  defp truncate_jobs(state, count), do: drop_after(state, count, [])
+
+  defp drop_after(state, count, dropped) do
+    if job_count(state) > count do
+      {last, _job} = largest_job(state)
+      {job, state} = take_job(state, last)
+      drop_after(state, count, [job | dropped])
+    else
+      Enum.reduce(dropped, state, &drop_permit(&2, &1))
+    end
   end
 
   defp drop_permit(state, %{permit: nil}), do: state
 
-  defp drop_permit(state, %{status: :running, ref: ref, permit: permit}) do
-    {pid, _entry} = Enum.find(state.running, fn {_pid, entry} -> entry.ref == ref end)
+  defp drop_permit(state, %{status: :running, pid: pid, permit: permit}) do
     put_in(state.running[pid].permit, permit)
   end
 
@@ -441,42 +480,49 @@ defmodule Web.Internal.AsyncIteratorHelper do
   # After the end, an entry with no job gets `done: true`. Such an entry
   # comes from a value that `filter` did not select, or a read of `flatMap`
   # that an end removed.
-  defp end_unmatched(%{completed: true} = state) do
-    {waiting, ended} = Enum.split(state.waiting, length(state.jobs))
-    Enum.each(ended, &AsyncStep.reply(&1, {:fulfilled, AsyncStep.done()}))
-    %{state | waiting: waiting}
+  defp end_unmatched(%{completed: true} = state), do: end_waiting(state, job_count(state))
+  defp end_unmatched(state), do: state
+
+  # Keeps the first `count` entries. Each other entry gets `done: true`, in
+  # the sequence of the calls.
+  defp end_waiting(state, count), do: end_waiting(state, count, [])
+
+  defp end_waiting(%{waiting_count: waiting_count} = state, count, ended)
+       when waiting_count > count do
+    {{:value, target}, waiting} = :queue.out_r(state.waiting)
+    state = %{state | waiting: waiting, waiting_count: waiting_count - 1}
+    end_waiting(state, count, [target | ended])
   end
 
-  defp end_unmatched(state), do: state
+  defp end_waiting(state, _count, ended) do
+    Enum.each(ended, &AsyncStep.reply(&1, {:fulfilled, AsyncStep.done()}))
+    state
+  end
 
   # Gives the results of the first jobs that have their results. A job of
   # `buffered` gives its permit back with its result.
-  defp drain(
-         %{
-           closing: nil,
-           jobs: [%{status: {:value, value}} = job | jobs],
-           waiting: [target | waiting]
-         } =
-           state
-       ) do
-    AsyncStep.reply(target, {:fulfilled, %{value: value, done: false}})
-    drain(release_held(%{state | jobs: jobs, waiting: waiting}, job))
-  end
+  defp drain(%{closing: nil, waiting_count: waiting_count} = state) when waiting_count > 0 do
+    case smallest_job(state) do
+      {seq, %{status: {:value, value}}} ->
+        {target, state} = take_waiting(state)
+        AsyncStep.reply(target, {:fulfilled, %{value: value, done: false}})
+        {job, state} = take_job(state, seq)
+        drain(release_held(state, job))
 
-  defp drain(
-         %{
-           closing: nil,
-           jobs: [%{status: {:error, reason, close}} = job | jobs],
-           waiting: [target | waiting]
-         } = state
-       ) do
-    state = release_held(%{state | jobs: jobs, waiting: waiting}, job)
+      {seq, %{status: {:error, reason, close}}} ->
+        {target, state} = take_waiting(state)
+        {job, state} = take_job(state, seq)
+        state = release_held(state, job)
 
-    if close do
-      start_close(state, {:throw, reason}, {:reject, target, reason})
-    else
-      AsyncStep.reply(target, {:rejected, reason})
-      drain(state)
+        if close do
+          start_close(state, {:throw, reason}, {:reject, target, reason})
+        else
+          AsyncStep.reply(target, {:rejected, reason})
+          drain(state)
+        end
+
+      _running_or_none ->
+        state
     end
   end
 
@@ -493,7 +539,7 @@ defmodule Web.Internal.AsyncIteratorHelper do
   # results. The end of the iteration gives `done: true` to a close that
   # waits (see `complete/2`). Thus the source of a close that waits is
   # open, and the process closes its source one time only.
-  defp pending_close(%{pending_close: target, waiting: [], closing: nil} = state)
+  defp pending_close(%{pending_close: target, waiting_count: 0, closing: nil} = state)
        when not is_nil(target) do
     start_close(%{state | pending_close: nil}, {:normal, nil}, {:return, target})
   end
@@ -549,7 +595,7 @@ defmodule Web.Internal.AsyncIteratorHelper do
   # The start of the jobs
   # ---------------------------------------------------------------------------
 
-  defp unstarted(state), do: length(state.waiting) - length(state.jobs)
+  defp unstarted(state), do: state.waiting_count - job_count(state)
 
   defp start_jobs(%{completed: true} = state), do: state
 
@@ -573,7 +619,7 @@ defmodule Web.Internal.AsyncIteratorHelper do
   # iterator is open. Each call with no job reads the open inner iterator.
   defp start_next(%{kind: :flat_map} = state) do
     cond do
-      Enum.any?(state.jobs, &(&1.gen == :outer)) -> state
+      Map.has_key?(state.gens, :outer) -> state
       is_nil(state.inner) -> start_outer(state)
       state.inner.failed -> state
       true -> state |> start_inner_read() |> start_jobs()
@@ -631,11 +677,9 @@ defmodule Web.Internal.AsyncIteratorHelper do
 
     entry = %{role: :job, ref: job.ref, permit: released_at_result}
 
-    %{
-      state
-      | jobs: state.jobs ++ [%{ref: job.ref, status: :running, gen: gen, permit: held}],
-        running: Map.put(state.running, job.pid, entry)
-    }
+    state
+    |> put_job(%{ref: job.ref, pid: job.pid, status: :running, gen: gen, permit: held})
+    |> Map.put(:running, Map.put(state.running, job.pid, entry))
   end
 
   defp new_job(state, work) do
@@ -655,7 +699,7 @@ defmodule Web.Internal.AsyncIteratorHelper do
       spawn_link(fn ->
         Promise.put_owner(context.owner)
         Snapshot.restore(context.snapshot)
-        send(coordinator, {:job, ref, run(work, context)})
+        send(coordinator, {:job, self(), ref, run(work, context)})
       end)
 
     %{ref: ref, pid: pid}
@@ -769,9 +813,9 @@ defmodule Web.Internal.AsyncIteratorHelper do
       # The governor rejected the acquisition. The entry gets the error as
       # the error of a step, and the helper closes its source.
       {:error, reason, state} ->
-        index = length(state.jobs)
-        job = %{ref: make_ref(), status: :running, gen: nil, permit: nil}
-        record(%{state | jobs: state.jobs ++ [job]}, index, {:error, reason, true})
+        seq = state.next_seq
+        job = %{ref: make_ref(), pid: nil, status: :running, gen: nil, permit: nil}
+        state |> put_job(job) |> record(seq, {:error, reason, true})
 
       {:ignored, state} ->
         state
@@ -786,21 +830,115 @@ defmodule Web.Internal.AsyncIteratorHelper do
   defp process_exit(state, pid, reason) do
     {entry, running} = Map.pop!(state.running, pid)
     state = %{state | running: running}
-    state = if reason == :normal, do: state, else: failed(state, entry, reason)
+    state = if reason == :normal, do: state, else: failed(state, entry, reason, pid)
     AsyncPermit.release(state, entry.permit)
   end
 
-  defp failed(state, %{role: :job, ref: ref}, reason) do
-    job_result(state, ref, {:error, reason, true})
+  defp failed(state, %{role: :job, ref: ref}, reason, pid) do
+    job_result(state, pid, ref, {:error, reason, true})
   end
 
-  defp failed(state, %{role: :close, ref: ref}, reason) do
+  defp failed(state, %{role: :close, ref: ref}, reason, _pid) do
     if match?(%{ref: ^ref}, state.closing), do: closed(state, {:throw, reason}), else: state
   end
 
   # An acquisition that stops after its outcome has no effect.
-  defp failed(state, %{role: :permit, ref: ref}, reason) do
+  defp failed(state, %{role: :permit, ref: ref}, reason, _pid) do
     rejected = {:rejected, reason}
     if AsyncPermit.acquiring?(state, ref), do: permit(state, ref, rejected), else: state
+  end
+
+  # ---------------------------------------------------------------------------
+  # The calls that wait, and the jobs
+  # ---------------------------------------------------------------------------
+
+  defp add_waiting(state, target) do
+    %{state | waiting: :queue.in(target, state.waiting), waiting_count: state.waiting_count + 1}
+  end
+
+  defp take_waiting(state) do
+    {{:value, target}, waiting} = :queue.out(state.waiting)
+    {target, %{state | waiting: waiting, waiting_count: state.waiting_count - 1}}
+  end
+
+  defp job_count(state), do: :gb_trees.size(state.jobs)
+
+  defp smallest_job(state) do
+    if :gb_trees.is_empty(state.jobs), do: nil, else: :gb_trees.smallest(state.jobs)
+  end
+
+  defp largest_job(state) do
+    if :gb_trees.is_empty(state.jobs), do: nil, else: :gb_trees.largest(state.jobs)
+  end
+
+  # The sequence number of the job `ref` while it runs, or nil.
+  defp running_job(state, ref) do
+    with {:ok, seq} <- Map.fetch(state.seqs, ref),
+         %{status: :running} <- :gb_trees.get(seq, state.jobs) do
+      seq
+    else
+      _other -> nil
+    end
+  end
+
+  # Adds a job after the other jobs.
+  defp put_job(state, job) do
+    seq = state.next_seq
+
+    %{
+      state
+      | jobs: :gb_trees.insert(seq, job, state.jobs),
+        next_seq: seq + 1,
+        seqs: Map.put(state.seqs, job.ref, seq),
+        gens: add_index(state.gens, job.gen, seq),
+        running_gens: add_index(state.running_gens, job.gen, seq)
+    }
+  end
+
+  # Removes the job `seq`, and returns it.
+  defp take_job(state, seq) do
+    {job, jobs} = :gb_trees.take(seq, state.jobs)
+
+    state = %{
+      state
+      | jobs: jobs,
+        seqs: Map.delete(state.seqs, job.ref),
+        gens: remove_index(state.gens, job.gen, seq),
+        deferred: :gb_sets.del_element(seq, state.deferred)
+    }
+
+    {job, not_running(state, job, seq)}
+  end
+
+  defp put_status(state, seq, status) do
+    job = :gb_trees.get(seq, state.jobs)
+    state = %{state | jobs: :gb_trees.update(seq, %{job | status: status}, state.jobs)}
+
+    state =
+      if match?({:deferred, _reason}, status),
+        do: %{state | deferred: :gb_sets.add_element(seq, state.deferred)},
+        else: %{state | deferred: :gb_sets.del_element(seq, state.deferred)}
+
+    not_running(state, job, seq)
+  end
+
+  defp not_running(state, %{status: :running, gen: gen}, seq),
+    do: %{state | running_gens: remove_index(state.running_gens, gen, seq)}
+
+  defp not_running(state, _job, _seq), do: state
+
+  # The indexes of the generations of `flatMap`. A job of a different helper
+  # has no generation.
+  defp add_index(index, nil, _seq), do: index
+
+  defp add_index(index, gen, seq) do
+    Map.update(index, gen, :gb_sets.singleton(seq), &:gb_sets.add_element(seq, &1))
+  end
+
+  defp remove_index(index, nil, _seq), do: index
+
+  defp remove_index(index, gen, seq) do
+    seqs = :gb_sets.del_element(seq, Map.fetch!(index, gen))
+    if :gb_sets.is_empty(seqs), do: Map.delete(index, gen), else: Map.put(index, gen, seqs)
   end
 end

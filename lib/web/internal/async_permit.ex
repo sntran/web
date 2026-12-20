@@ -135,6 +135,22 @@ defmodule Web.Internal.AsyncPermit do
     end
   end
 
+  @doc """
+  Gives back the permit of the process `pid` with the reference `ref`, at
+  the end of its work, as `release_job/2` does. The process `pid` is a key
+  of `running`: thus the cost does not depend on the count of processes.
+  """
+  @spec release_process(map(), pid(), reference()) :: map()
+  def release_process(state, pid, ref) do
+    case state.running do
+      %{^pid => %{ref: ^ref} = entry} ->
+        state |> release(entry.permit) |> put_in([:running, pid, :permit], nil)
+
+      _other ->
+        state
+    end
+  end
+
   @doc "Gives a permit back."
   @spec release(map(), :count | {:token, GovernorToken.t()} | nil) :: map()
   def release(%{permit: %{in_use: in_use} = permit} = state, :count) do

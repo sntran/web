@@ -3319,7 +3319,13 @@ All notable changes to this project are documented in this file.
   makes that copy (audit M-16).
 - The pending BYOB reads of a byte stream are a queue. Before, each read
   appended its descriptor to a list: 20,000 pending reads took 4.2 s. Now
-  each read costs one step (audit L-34).
+  each read costs one step. The async iterator helpers of
+  `Web.AsyncIterator` keep their calls in a queue and their jobs in a tree
+  by sequence number. Before, each call of `next/1` and each result walked
+  the lists of the calls and of the jobs: `map` with 16,000 calls that
+  waited took 45 s, and `buffered(16_000)` took 55 s. Now they take 0.7 s
+  and 1.0 s, and 4 times the calls cost approximately 4 times the work
+  (audit L-34).
 - The total size of a queue is a double, as the Streams Standard
   specifies. Before, a total above the range of a double stopped the
   stream process: two chunks of size `1.0e308`, a size or a high water

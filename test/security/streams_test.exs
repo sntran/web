@@ -13,6 +13,7 @@ defmodule Web.Security.StreamsTest do
   import ExUnit.CaptureLog
 
   alias Web.ArrayBuffer
+  alias Web.AsyncIterator
   alias Web.Promise
   alias Web.PromiseRejectionEvent
   alias Web.ReadableStream
@@ -845,11 +846,54 @@ defmodule Web.Security.StreamsTest do
     done - before
   end
 
+  # The work of the process of an async iterator helper for `count` calls
+  # of `next()` that wait at the same time. The source does not end, thus
+  # the helper stays after the calls.
+  defp helper_work(kind, count) do
+    source = AsyncIterator.from(Stream.iterate(0, &(&1 + 1)))
+
+    helper =
+      case kind do
+        :map ->
+          AsyncIterator.map(source, &(&1 * 2))
+
+        :filter ->
+          AsyncIterator.filter(source, &(rem(&1, 2) == 0))
+
+        :buffered ->
+          AsyncIterator.buffered(source, count)
+
+        :limit ->
+          AsyncIterator.limit(source, count)
+
+        # One inner iterator gives all the values.
+        :flat_map ->
+          AsyncIterator.flat_map(AsyncIterator.from([0]), &Stream.iterate(&1, fn x -> x + 1 end))
+      end
+
+    {:reductions, before} = Process.info(helper.pid, :reductions)
+    calls = for _call <- 1..count, do: AsyncIterator.next(helper)
+    assert Enum.all?(calls, &(Web.await(&1).done == false))
+    {:reductions, done} = Process.info(helper.pid, :reductions)
+    done - before
+  end
+
   describe "the pending reads (audit L-34)" do
     test "each pending BYOB read costs the same work" do
       small = byob_work(1_000)
       large = byob_work(4_000)
       assert large < 6 * small, "1,000 reads: #{small}, 4,000 reads: #{large}"
+    end
+
+    # Before, `map` with 16,000 calls that waited took 45 s, and
+    # `buffered(16_000)` took 55 s: each call and each result walked the
+    # lists of the calls and of the jobs.
+    test "each call of next/1 of an async iterator helper costs the same work" do
+      for kind <- [:map, :filter, :buffered, :limit, :flat_map] do
+        small = helper_work(kind, 1_000)
+        large = helper_work(kind, 4_000)
+        assert large < 6 * small, "#{kind}: 1,000 calls: #{small}, 4,000 calls: #{large}"
+      end
     end
   end
 

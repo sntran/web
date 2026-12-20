@@ -440,7 +440,11 @@ listener. `AbortSignal.timeout/1` aborts with a `TimeoutError`, and
 `EventTarget`: the listeners of its event `abort` run in the process that
 aborts it, before `AbortController.abort/2` returns. `AbortSignal.aborted?/1`,
 `AbortSignal.reason/1`, and `AbortSignal.throw_if_aborted/1` do not wait for
-the process of the signal.
+the process of the signal. The signal of `AbortSignal.any/1` has the reason of
+the first abort. It is lazy, as the signal of a request: it gets a process only
+for an operation that needs one, and that process stops when it has no use.
+Thus a process that lives for a long time can call `AbortSignal.any/1` for each
+request.
 
 ```elixir
 use Web

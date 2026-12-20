@@ -1,0 +1,103 @@
+defmodule Web.LockManagerRestartTest do
+  # M-6 of the security audit: the stop of the lock manager of the node. Its
+  # supervisor starts a new lock manager with no state. The test stops the
+  # lock manager one time: it runs alone (`async: false`), because the
+  # other tests use the same lock manager. See "The stop of the lock
+  # manager" in `Web.Internal.LockManager`, and `tla/WebLocks.tla`.
+  use ExUnit.Case, async: false
+
+  alias Web.DOMException
+  alias Web.LockManager
+
+  @manager Web.Internal.LockManager
+
+  defp unique, do: "restart test #{System.unique_integer([:positive])}"
+
+  # A callback that traps exits: the stop of the lock manager does not stop
+  # its process. It runs until the test sends `{tag, :release}` or
+  # `{tag, :stop}`.
+  defp trapping(tag) do
+    test = self()
+
+    fn _lock ->
+      Process.flag(:trap_exit, true)
+      send(test, {:started, tag, self()})
+
+      receive do
+        {^tag, :release} -> tag
+        {^tag, :stop} -> Web.Test.Signals.kill_self()
+      end
+    end
+  end
+
+  defp started(tag) do
+    assert_receive {:started, ^tag, pid}
+    pid
+  end
+
+  # The supervisor starts the new lock manager after the stop of the old
+  # one: the test examines the registered name until it has a new process.
+  defp await_manager(old) do
+    case Process.whereis(@manager) do
+      pid when is_pid(pid) and pid != old -> pid
+      _old_or_none -> await_manager(old)
+    end
+  end
+
+  defp modes(infos, name), do: for(info <- infos, info.name == name, do: info.mode)
+
+  defp state(name) do
+    %{held: held, pending: pending} = Web.await(LockManager.query())
+    %{held: modes(held, name), pending: modes(pending, name)}
+  end
+
+  test "a new lock manager grants no lock while a callback of the old lock manager runs" do
+    [kept_name, stopped_name, killed_name, next_name] = for _index <- 1..4, do: unique()
+    kept = LockManager.request(kept_name, trapping(:kept))
+    kept_pid = started(:kept)
+    stopped = LockManager.request(stopped_name, trapping(:stopped))
+    stopped_pid = started(:stopped)
+
+    # A callback that does not trap exits stops with the lock manager.
+    test = self()
+
+    _killed =
+      LockManager.request(killed_name, fn ->
+        send(test, {:started, :killed, self()})
+        receive(do: (:never -> :ok))
+      end)
+
+    killed_pid = started(:killed)
+    killed_monitor = Process.monitor(killed_pid)
+
+    # A request that waits goes away with the lock manager.
+    lost = LockManager.request(kept_name, fn -> :lost end)
+    assert state(kept_name) == %{held: ["exclusive"], pending: ["exclusive"]}
+
+    old = Process.whereis(@manager)
+    Process.exit(old, :kill)
+    new = await_manager(old)
+    assert_receive {:DOWN, ^killed_monitor, :process, ^killed_pid, :killed}
+
+    # The new lock manager knows no lock, and grants none: two callbacks of
+    # the old lock manager run.
+    next = LockManager.request(next_name, fn lock -> lock.mode end)
+    assert Web.await(LockManager.request(unique(), [if_available: true], & &1)) == nil
+    assert state(next_name) == %{held: [], pending: ["exclusive"]}
+    assert %{fenced: 2} = :sys.get_state(new)
+
+    # A stop of a callback process of the old lock manager rejects its
+    # promise. The fence stays for the other one.
+    send(stopped_pid, {:stopped, :stop})
+    assert {:rejected, %DOMException{name: "AbortError"}} = Web.Promise.wait(stopped)
+    assert state(next_name) == %{held: [], pending: ["exclusive"]}
+
+    # Its release goes to the new lock manager, and settles its promise.
+    # Then the new lock manager grants the locks.
+    send(kept_pid, {:kept, :release})
+    assert Web.await(kept) == :kept
+    assert Web.await(next) == "exclusive"
+    assert %{fenced: 0} = :sys.get_state(new)
+    assert Web.Promise.peek(lost) == :pending
+  end
+end

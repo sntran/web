@@ -3,7 +3,12 @@ defmodule Web.TLA.WebLocksConformanceTest do
   # specification `tla/WebLocks.tla`.
   #
   # The test makes a random list of commands: requests, aborts of a signal,
-  # stops of a client, ends of a callback, and stops of a callback process.
+  # stops of a client, ends of a callback, stops of a callback process, and
+  # messages of a different process to the lock manager (a message of a
+  # different form, a monitor message of a monitor that the lock manager did
+  # not make, and an abort message of a signal that did not abort). With
+  # the configuration `@silent`, the process of the signal does not answer
+  # the lock manager.
   # It does each command on the real lock manager and on the specification.
   # After each command it lets the specification do its steps with no
   # command, and waits until the real lock manager has the same held locks
@@ -27,14 +32,17 @@ defmodule Web.TLA.WebLocksConformanceTest do
               for(c <- ["c1", "c2"], a <- ["MRequest", "MClientDown"], do: {a, [c]}) ++
               for(
                 r <- ["r1", "r2", "r3"],
-                a <- ["MSignal", "MCallback", "XKilled", "XNil"],
+                a <- ["SignalStep", "MSignal", "MCallback", "XKilled", "XNil"],
                 do: {a, [r]}
               )
+
+  # Each configuration has messages of other processes.
+  @forge {"Forge = FALSE", "Forge = TRUE"}
 
   # The configuration of `tla/WebLocks.cfg`: "r1" (with a signal) and "r2"
   # (shared) of the client "c1", and "r3" of the client "c2".
   @plain %{
-    replace: nil,
+    replace: [@forge],
     requests: ["r1", "r2", "r3"],
     clients: %{"r1" => "c1", "r2" => "c1", "r3" => "c2"},
     options: %{"r1" => [], "r2" => [mode: "shared"], "r3" => []}
@@ -44,6 +52,7 @@ defmodule Web.TLA.WebLocksConformanceTest do
   # up to 2, and the stop of "c2" ends two requests.
   @two_shared %{
     replace: [
+      @forge,
       {~s(Shared = {"r2"}), ~s(Shared = {"r1", "r2"})},
       {~s(SecondClient = {"r3"}), ~s(SecondClient = {"r2", "r3"})}
     ],
@@ -54,6 +63,7 @@ defmodule Web.TLA.WebLocksConformanceTest do
 
   @steal %{
     replace: [
+      @forge,
       {~s(Requests = {"r1", "r2", "r3"}), ~s(Requests = {"r1", "r3"})},
       {"Steal = {}", ~s(Steal = {"r3"})}
     ],
@@ -64,6 +74,7 @@ defmodule Web.TLA.WebLocksConformanceTest do
 
   @if_available %{
     replace: [
+      @forge,
       {~s(Requests = {"r1", "r2", "r3"}), ~s(Requests = {"r2", "r3"})},
       {"IfAvailable = {}", ~s(IfAvailable = {"r2"})}
     ],
@@ -72,13 +83,19 @@ defmodule Web.TLA.WebLocksConformanceTest do
     options: %{"r2" => [mode: "shared", if_available: true], "r3" => []}
   }
 
+  # M-8 of the security audit: the process of the signal of "r1" answers
+  # the check of the calling process, and does not answer the lock manager.
+  @silent %{@plain | replace: [@forge, {~s(Silent = {}), ~s(Silent = {"r1"})}]}
+
   defp command(config) do
     one_of([
       tuple({constant(:request), member_of(config.requests)}),
       tuple({constant(:finish), member_of(config.requests)}),
       constant({:abort, "r1"}),
       constant({:stop, "c2"}),
-      constant({:crash, "r3"})
+      constant({:crash, "r3"}),
+      constant(:stray),
+      constant({:forged_abort, "r1"})
     ])
   end
 
@@ -96,6 +113,10 @@ defmodule Web.TLA.WebLocksConformanceTest do
 
   property "a request with if_available does each step as the specification permits" do
     check_config(@if_available)
+  end
+
+  property "a signal that does not answer the lock manager stops only its own request" do
+    check_config(@silent)
   end
 
   defp check_config(config) do
@@ -125,6 +146,11 @@ defmodule Web.TLA.WebLocksConformanceTest do
     clients = Map.new(["c1", "c2"], &{&1, spawn(fn -> receive(do: (:stop -> :ok)) end)})
     controller = Web.AbortController.new()
 
+    signal =
+      if config == @silent,
+        do: %Web.AbortSignal{pid: spawn(&silent_signal/0), ref: make_ref()},
+        else: controller.signal
+
     # A callback process, and a client, is a request when the mode and the
     # client tell it.
     ids =
@@ -139,6 +165,7 @@ defmodule Web.TLA.WebLocksConformanceTest do
       config: config,
       clients: clients,
       controller: controller,
+      signal: signal,
       ids: ids,
       promises: %{},
       pids: %{}
@@ -148,6 +175,7 @@ defmodule Web.TLA.WebLocksConformanceTest do
   # The stop of the clients ends each request of the run: the lock manager
   # then keeps no request and no monitor of the run.
   defp stop_system(system) do
+    if system.signal != system.controller.signal, do: Process.exit(system.signal.pid, :kill)
     Enum.each(system.clients, fn {_c, pid} -> Process.exit(pid, :kill) end)
     Enum.each(system.pids, fn {_r, {pid, _monitor}} -> Process.exit(pid, :kill) end)
     clients = Map.values(system.clients)
@@ -174,7 +202,7 @@ defmodule Web.TLA.WebLocksConformanceTest do
   defp run({:request, r}, model, system) do
     if SpecModel.enabled?(model, "Request", [r]) do
       options = system.config.options[r]
-      options = if r == "r1", do: [signal: system.controller.signal] ++ options, else: options
+      options = if r == "r1", do: [signal: system.signal] ++ options, else: options
       test = self()
       run = system.run
 
@@ -207,6 +235,35 @@ defmodule Web.TLA.WebLocksConformanceTest do
     if SpecModel.enabled?(model, "Abort", [r]) do
       Web.AbortController.abort(system.controller, :abort_r1)
       {SpecModel.step!(model, "Abort", [r]), system}
+    else
+      {model, system}
+    end
+  end
+
+  defp run(:stray, model, system) do
+    if SpecModel.enabled?(model, "MStray") do
+      for message <- [
+            :hello,
+            {:DOWN, make_ref(), :process, self(), :killed},
+            {:request, :x},
+            {:request, %{ref: make_ref()}},
+            {:release, make_ref(), {:fulfilled, :x}},
+            {:release, make_ref(), :x},
+            {:EXIT, self(), :killed},
+            {make_ref(), :ok}
+          ],
+          do: send(Web.Internal.LockManager, message)
+
+      {SpecModel.step!(model, "MStray"), system}
+    else
+      {model, system}
+    end
+  end
+
+  defp run({:forged_abort, r}, model, system) do
+    if SpecModel.enabled?(model, "MForgedAbort", [r]) do
+      send(Web.Internal.LockManager, {:abort, system.signal.ref, :forged})
+      {SpecModel.step!(model, "MForgedAbort", [r]), system}
     else
       {model, system}
     end
@@ -307,6 +364,20 @@ defmodule Web.TLA.WebLocksConformanceTest do
 
   defp assert_outcome(system, r, expected) do
     assert kind(Web.Promise.wait(system.promises[r])) == expected
+  end
+
+  # The process of a signal that answers the check of a calling process,
+  # and does not answer the subscription of the lock manager.
+  defp silent_signal do
+    receive do
+      {:"$gen_call", {pid, _tag} = from, {:subscribe, _subscriber}} ->
+        if pid != Process.whereis(Web.Internal.LockManager), do: GenServer.reply(from, :ok)
+
+      _other ->
+        :ok
+    end
+
+    silent_signal()
   end
 
   defp kind({:fulfilled, _value}), do: "fulfilled"

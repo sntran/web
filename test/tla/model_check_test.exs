@@ -2863,6 +2863,28 @@ defmodule Web.TLA.ModelCheckTest do
       {~s(Shared = {"r2"}), ~s(Shared = {"r1", "r2"})},
       {~s(SecondClient = {"r3"}), ~s(SecondClient = {"r2", "r3"})}
     ]
+    # M-6 and M-8 of the security audit. Messages of a different process,
+    # with two requests: "r1" with a signal, and "r3".
+    @locks_forge [
+      {~s(Requests = {"r1", "r2", "r3"}), ~s(Requests = {"r1", "r3"})},
+      {"Forge = FALSE", "Forge = TRUE"}
+    ]
+    # The process of the signal of "r1" does not answer.
+    @locks_silent [{~s(Silent = {}), ~s(Silent = {"r1"})}]
+    # The lock manager can stop one time: two exclusive requests of two
+    # clients, and a request with if_available that gets no lock.
+    @locks_kill [
+      {~s(Requests = {"r1", "r2", "r3"}), ~s(Requests = {"r1", "r3"})},
+      {~s(Signal = {"r1"}), ~s(Signal = {})},
+      {~s(Crashes = {"r3"}), ~s(Crashes = {})},
+      {"Kill = FALSE", "Kill = TRUE"}
+    ]
+    @locks_kill_if_available [
+      {~s(Requests = {"r1", "r2", "r3"}), ~s(Requests = {"r2", "r3"})},
+      {"IfAvailable = {}", ~s(IfAvailable = {"r2"})},
+      {~s(Crashes = {"r3"}), ~s(Crashes = {})},
+      {"Kill = FALSE", "Kill = TRUE"}
+    ]
 
     defp web_locks(replace \\ []), do: SpecModel.check("WebLocks", replace)
 
@@ -2875,6 +2897,50 @@ defmodule Web.TLA.ModelCheckTest do
       assert_holds(web_locks(@locks_if_available))
       assert_holds(web_locks(@locks_loop))
       assert_holds(web_locks(@locks_two_shared))
+    end
+
+    test "the design has all its properties with messages of other processes" do
+      assert_holds(web_locks(@locks_forge))
+    end
+
+    test "the design has all its properties with a signal that does not answer" do
+      assert_holds(web_locks(@locks_silent))
+    end
+
+    test "the design has all its properties with a stop of the lock manager" do
+      assert_holds(web_locks(@locks_kill))
+      assert_holds(web_locks(@locks_kill_if_available))
+    end
+
+    # M-6 of the security audit: a message with no clause stopped the lock
+    # manager, and its supervisor started an empty lock manager.
+    test "a lock manager that stops at a message of a different process is found" do
+      assert_violates(web_locks([bug("stray_stops") | @locks_forge]), "ManagerRuns")
+    end
+
+    test "a lock manager that uses a forged abort message is found" do
+      assert_violates(web_locks([bug("forged_abort") | @locks_forge]), "AbortOnlyBySignal")
+    end
+
+    # M-8 of the security audit: the lock manager called the process of the
+    # signal, and each lock of the node waited for it.
+    test "a lock manager that waits for the answer of a signal is found" do
+      assert_violates(web_locks([bug("wait_subscribe") | @locks_silent]), "NoLostRequest")
+    end
+
+    # M-6 of the security audit: after a stop of the lock manager, a
+    # callback of the old lock manager ran, and the new lock manager granted
+    # the same lock to a different client.
+    test "a new lock manager that does not wait for the old callbacks is found" do
+      assert_violates(web_locks([bug("no_fence") | @locks_kill]), "Exclusion")
+    end
+
+    test "a callback process that does not examine its lock manager is found" do
+      assert_violates(web_locks([bug("no_alive_check") | @locks_kill]), "Exclusion")
+    end
+
+    test "a callback process that examines its lock manager before it registers is found" do
+      assert_violates(web_locks([bug("check_first") | @locks_kill]), "Exclusion")
     end
 
     test "a grant of a request that is not the first of the queue is found" do
@@ -2918,7 +2984,7 @@ defmodule Web.TLA.ModelCheckTest do
     end
 
     test "a monitor that stays after the release is found" do
-      assert_violates(web_locks([bug("no_flush")]), "ManagerRuns")
+      assert_violates(web_locks([bug("no_flush")]), "NoStaleMonitor")
     end
 
     test "a steal that keeps the held locks is found" do

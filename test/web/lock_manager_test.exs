@@ -5,6 +5,7 @@ defmodule Web.LockManagerTest do
   # compares random sequences of requests, releases, aborts, and stops with
   # the specification `tla/WebLocks.tla`.
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias Web.AbortController
   alias Web.AsyncContext.Variable
@@ -234,6 +235,8 @@ defmodule Web.LockManagerTest do
       controller = AbortController.new()
       AbortController.abort(controller, :why)
       promise = LockManager.request(name, [signal: controller.signal], fn -> :ok end)
+      # The calling process does the check: the promise rejected at once.
+      assert Web.Promise.peek(promise) == {:rejected, :why}
       assert rejection(promise) == :why
       assert state(name) == free()
     end
@@ -293,8 +296,8 @@ defmodule Web.LockManagerTest do
       assert Enum.map(promises, &Web.await/1) == [1, 2, 3]
     end
 
-    # The queue of a name is a `:queue`: an add at its end costs constant
-    # time. The sequence stays through an abort in its middle, a steal at
+    # The queue of a name is a list with links in the index of the lock
+    # manager: an add at its end costs constant time. The sequence stays through an abort in its middle, a steal at
     # its start, and a request with if_available.
     test "a long queue keeps its sequence through an abort, a steal, and the grants" do
       name = unique()
@@ -367,7 +370,9 @@ defmodule Web.LockManagerTest do
   defp in_manager(fun) do
     task =
       Task.async(fn ->
-        {:ok, state} = Manager.init(nil)
+        # The test does not read the registry: the callback processes of the
+        # lock manager of the node are not callback processes of this state.
+        {:ok, state, {:continue, :fence}} = Manager.init(nil)
         fun.(state, self())
       end)
 
@@ -896,6 +901,250 @@ defmodule Web.LockManagerTest do
       Process.exit(loop, :kill)
       assert await_state(name, free()) == free()
     end
+  end
+
+  # ---------------------------------------------------------------------------
+  # The messages of other processes (M-6 and M-8 of the security audit)
+  # ---------------------------------------------------------------------------
+
+  describe "the messages of other processes" do
+    # M-6: one message with no clause stopped the lock manager. Its
+    # supervisor started an empty lock manager: a callback of the old lock
+    # manager continued, and a different client got the same lock.
+    test "a message that the lock manager does not know has no effect" do
+      name = unique()
+      manager = Process.whereis(Web.Internal.LockManager)
+      held = LockManager.request(name, holding(:held))
+      {pid, _lock} = started(:held)
+      _waiting = LockManager.request(name, fn -> :waited end)
+      assert state(name) == %{held: ["exclusive"], pending: ["exclusive"]}
+
+      for message <- [
+            :hello,
+            {:request, :x},
+            {:request, %{ref: make_ref()}},
+            {:release, make_ref(), {:fulfilled, :x}},
+            {:release, make_ref(), :not_an_outcome},
+            {:abort, make_ref(), :x},
+            {:DOWN, make_ref(), :process, pid, :killed},
+            {:EXIT, pid, :killed},
+            {make_ref(), :ok}
+          ],
+          do: send(manager, message)
+
+      # An exit signal of a different process is a message.
+      Process.exit(manager, :stop)
+
+      assert state(name) == %{held: ["exclusive"], pending: ["exclusive"]}
+      assert Process.whereis(Web.Internal.LockManager) == manager
+      release(pid, :held, :kept)
+      assert Web.await(held) == :kept
+    end
+
+    test "a request with fields of a wrong type has no effect" do
+      name = unique()
+      manager = Process.whereis(Web.Internal.LockManager)
+      request = LockRequest.new(name, self())
+
+      for change <- [
+            %{client: :not_a_pid},
+            %{mode: "both"},
+            %{reject: :not_a_function},
+            %{group_leader: nil},
+            %{snapshot: nil},
+            %{signal: :signal}
+          ],
+          do: send(manager, {:request, Map.merge(request, change)})
+
+      assert state(name) == free()
+      assert Process.whereis(Web.Internal.LockManager) == manager
+    end
+
+    # A process that has the signal knows its reference: it can send an
+    # abort message of the signal.
+    test "an abort message of a signal that did not abort has no effect" do
+      name = unique()
+      held = LockManager.request(name, holding(:held))
+      {pid, _lock} = started(:held)
+      controller = AbortController.new()
+      waiting = LockManager.request(name, [signal: controller.signal], fn -> :waited end)
+      assert state(name) == %{held: ["exclusive"], pending: ["exclusive"]}
+
+      send(Web.Internal.LockManager, {:abort, controller.signal.ref, :forged})
+      assert state(name) == %{held: ["exclusive"], pending: ["exclusive"]}
+      assert Web.Promise.peek(waiting) == :pending
+
+      # The real abort uses the reason of the signal.
+      AbortController.abort(controller, :real)
+      assert Web.Promise.wait(waiting) == {:rejected, :real}
+      release(pid, :held)
+      assert Web.await(held) == :done
+    end
+
+    # A signal that aborts with no reason in the store: the lock manager
+    # ignores the abort message, and the stop of the process of the signal
+    # ends the request.
+    test "the stop of the process of an aborted signal ends the request with its reason" do
+      name = unique()
+      _held = LockManager.request(name, holding(:held))
+      {pid, _lock} = started(:held)
+      controller = AbortController.new()
+      waiting = LockManager.request(name, [signal: controller.signal], fn -> :waited end)
+      assert state(name) == %{held: ["exclusive"], pending: ["exclusive"]}
+
+      AbortController.abort(controller, nil)
+      assert Web.Promise.wait(waiting) == {:rejected, nil}
+      release(pid, :held)
+    end
+
+    # M-8: the lock manager called the process of the signal of each
+    # request. A signal that did not answer stopped each lock of the node
+    # for 10 s.
+    test "a signal that does not answer the lock manager delays no other request" do
+      name = unique()
+      signal = fake_signal(fn _request -> :no_answer end)
+      _held = LockManager.request(name, holding(:held))
+      {pid, _lock} = started(:held)
+      waiting = LockManager.request(name, [signal: signal], fn -> :waited end)
+      assert state(name) == %{held: ["exclusive"], pending: ["exclusive"]}
+
+      # The lock manager takes the next requests at once.
+      assert Web.await(LockManager.request(unique(), fn -> :other end)) == :other
+      release(pid, :held)
+      assert Web.await(waiting) == :waited
+      assert await_state(name, free()) == free()
+    end
+
+    # The signal aborts after the check of the calling process, and before
+    # the subscription of the lock manager.
+    test "the answer aborted of the signal ends the request that waits" do
+      name = unique()
+      signal = fake_signal(fn _request -> {:reply, {:error, :aborted}} end)
+      _held = LockManager.request(name, holding(:held))
+      {pid, _lock} = started(:held)
+      waiting = LockManager.request(name, [signal: signal], fn -> :waited end)
+
+      assert {:rejected, %DOMException{name: "AbortError"}} = Web.Promise.wait(waiting)
+      assert state(name) == %{held: ["exclusive"], pending: []}
+      release(pid, :held)
+    end
+
+    test "the stop of the process of the signal before its answer ends the request" do
+      name = unique()
+      signal = fake_signal(fn _request -> :stop end)
+      _held = LockManager.request(name, holding(:held))
+      {pid, _lock} = started(:held)
+      waiting = LockManager.request(name, [signal: signal], fn -> :waited end)
+
+      assert {:rejected, %DOMException{name: "AbortError"}} = Web.Promise.wait(waiting)
+      assert state(name) == %{held: ["exclusive"], pending: []}
+      release(pid, :held)
+    end
+
+    # The lock manager grants the lock before the answer of the signal.
+    # The signal aborts then: the abort has no effect on a held lock.
+    test "the answer aborted of the signal after the grant has no effect" do
+      name = unique()
+      test = self()
+      signal = fake_signal(fn _request -> {:forward, test} end)
+      held = LockManager.request(name, [signal: signal], holding(:held))
+      {pid, _lock} = started(:held)
+      assert_receive {:subscription, from}
+
+      GenServer.reply(from, {:error, :aborted})
+      assert state(name) == %{held: ["exclusive"], pending: []}
+      release(pid, :held)
+      assert Web.await(held) == :done
+    end
+
+    # The signal of a `Web.Request` has no process: the lock manager
+    # subscribes to the source of the signal.
+    test "a request with the signal of a Web.Request waits for the source of the signal" do
+      name = unique()
+      _held = LockManager.request(name, holding(:held))
+      {pid, _lock} = started(:held)
+      controller = AbortController.new()
+      dependent = Web.Request.new("https://example.com/", signal: controller.signal).signal
+      no_source = Web.Request.new("https://example.com/").signal
+      waiting = LockManager.request(name, [signal: dependent], fn -> :waited end)
+      kept = LockManager.request(name, [signal: no_source], fn -> :kept end)
+      assert state(name) == %{held: ["exclusive"], pending: ["exclusive", "exclusive"]}
+
+      AbortController.abort(controller, :stop)
+      assert Web.Promise.wait(waiting) == {:rejected, :stop}
+      release(pid, :held)
+      assert Web.await(kept) == :kept
+    end
+
+    property "the lock manager answers each request with any signal that answers or not" do
+      check all(
+              answers <- list_of(member_of([:ok, :aborted, :no_answer, :stop]), max_length: 6),
+              max_runs: 30
+            ) do
+        name = unique()
+        _held = LockManager.request(name, holding(:held))
+        {pid, _lock} = started(:held)
+
+        waiting =
+          for answer <- answers do
+            signal = fake_signal(&fake_answer(answer, &1))
+            {answer, LockManager.request(name, [signal: signal], fn -> answer end)}
+          end
+
+        # Each signal answers, or not: the lock manager takes the next
+        # request at once.
+        assert Web.await(LockManager.request(unique(), fn -> :other end)) == :other
+
+        # The release comes after each answer: an answer after the grant
+        # has no effect.
+        kept = Enum.count(answers, &(&1 in [:ok, :no_answer]))
+        expected = %{held: ["exclusive"], pending: List.duplicate("exclusive", kept)}
+        assert await_state(name, expected) == expected
+        release(pid, :held)
+
+        for {answer, promise} <- waiting do
+          if answer in [:ok, :no_answer],
+            do: assert(Web.await(promise) == answer),
+            else: assert({:rejected, %DOMException{}} = Web.Promise.wait(promise))
+        end
+
+        assert await_state(name, free()) == free()
+      end
+    end
+  end
+
+  defp fake_answer(:ok, _request), do: {:reply, :ok}
+  defp fake_answer(:aborted, _request), do: {:reply, {:error, :aborted}}
+  defp fake_answer(answer, _request), do: answer
+
+  # A signal whose process answers the check of the calling process, and
+  # gives `answer.(request)` to the subscription of the lock manager:
+  # `{:reply, reply}`, `:no_answer`, `:stop`, or `{:forward, pid}`. With
+  # `{:forward, pid}`, `pid` gets `{:subscription, from}` and answers.
+  defp fake_signal(answer) do
+    pid = spawn(fn -> fake_signal_loop(answer) end)
+    %Web.AbortSignal{pid: pid, ref: make_ref()}
+  end
+
+  defp fake_signal_loop(answer) do
+    receive do
+      {:"$gen_call", {pid, _tag} = from, {:subscribe, _subscriber} = request} ->
+        if pid == Process.whereis(Web.Internal.LockManager) do
+          case answer.(request) do
+            {:reply, reply} -> GenServer.reply(from, reply)
+            :no_answer -> :ok
+            :stop -> exit(:normal)
+            {:forward, to} -> send(to, {:subscription, from})
+          end
+        else
+          GenServer.reply(from, :ok)
+        end
+
+      _other ->
+        :ok
+    end
+
+    fake_signal_loop(answer)
   end
 
   # Waits until the mailbox of `pid` has the release with the value `value`.

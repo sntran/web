@@ -3254,6 +3254,32 @@ All notable changes to this project are documented in this file.
   not UTF-8, which a parse of the body changed to U+FFFD. Now `append/4`
   and a parse give the same entries, as `Web.URLSearchParams` does (found
   in the check of the audit item about non-UTF-8 text).
+- The lock manager of the Web Locks API ignores a message that it does
+  not expect: a `:DOWN` message of a monitor that it did not make, an
+  abort message that its signal did not send, and a request, a release,
+  or another message with the wrong form. Before, one such message
+  stopped the lock manager. Its supervisor started a new lock manager,
+  which did not know the held locks: a callback of the old lock manager
+  held a lock, and a callback of the new lock manager got the same
+  exclusive lock. After 4 such messages in 1 s, `Web.Supervisor` stopped.
+  Now the lock manager stays with its state. Also, the process of each
+  callback has a link to the lock manager and records its lock: when the
+  lock manager stops, a callback that does not trap exits stops, and a
+  new lock manager grants no lock until each callback of the old lock
+  manager released its lock or stopped. Thus two callbacks never hold the
+  same exclusive lock. A request that waited in the old lock manager
+  stays pending. The specification `tla/WebLocks.tla` has the design
+  (audit M-6).
+- The lock manager does not wait for the process of the signal of a
+  request. Before, it made a call to the signal process for each request
+  with a signal: a signal process that did not answer stopped all the
+  lock requests of the node for 9.95 s, and then the request rejected
+  with an `"AbortError"`, but the signal did not abort. Now the lock
+  manager sends the subscription and gets the answer later as a message:
+  the other requests do not wait, and a signal that does not answer stops
+  only its own request. The calling process checks if the signal aborted,
+  as the steps of `request()` in the Standard specify, and the promise
+  rejects at once (audit M-8).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

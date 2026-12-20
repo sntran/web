@@ -62,6 +62,25 @@ defmodule Web.LockManager do
   specifies. Plain Elixir has no event loop: the callback runs as soon as
   the lock is granted.
 
+  ## The process of the lock manager
+
+  The lock manager is one process of the node. It does not wait for a
+  different process: it sends the subscription to the signal of a request,
+  and gets the answer later. Thus a signal process that does not answer
+  stops only its own request. The lock manager ignores a message that it
+  does not expect: a `:DOWN` message of a monitor that it did not make, an
+  abort message that the signal did not send, and a message with a wrong
+  form.
+
+  The supervisor of the library starts the lock manager again when it
+  stops. Each callback process has a link to the lock manager: when the
+  lock manager stops, a callback process that does not trap exits stops
+  too. The new lock manager grants no lock until each callback of the old
+  lock manager released its lock or stopped. Thus two callbacks never hold
+  the same exclusive lock. The promise of a callback that stopped rejects
+  with a `Web.DOMException` `"AbortError"`. A request that waited in the
+  old lock manager stays pending.
+
   ## Errors
 
   The promise of `request/3` rejects, and no request is made:
@@ -74,8 +93,8 @@ defmodule Web.LockManager do
       starts with `"-"`, the options `steal` and `if_available` together,
       the option `steal` with the mode `"shared"`, and the option `signal`
       with `steal` or `if_available`;
-    * with the reason of the signal, for a signal that is aborted. The lock
-      manager does this check, thus the promise rejects after the call.
+    * with the reason of the signal, for a signal that is aborted. The
+      calling process does this check, as the Standard specifies.
 
   ## Examples
 
@@ -241,12 +260,23 @@ defmodule Web.LockManager do
     )
   end
 
-  # The steps of the method `request()`, steps 5 to 9. The lock manager does
-  # the check of an aborted signal (step 10): it subscribes to the signal.
+  # The checks of the method `request()`, then the check of an aborted
+  # signal. The calling process does the check of the signal, thus the lock
+  # manager does not wait for the process of a signal.
   defp check!(name, mode, if_available, steal, signal) do
     if String.starts_with?(name, "-"),
       do: not_supported("A name that starts with \"-\" is reserved."),
       else: check_options!(mode, if_available, steal, signal)
+
+    check_signal!(signal)
+  end
+
+  defp check_signal!(nil), do: :ok
+
+  defp check_signal!(signal) do
+    Web.AbortSignal.throw_if_aborted(signal)
+  catch
+    :error, reason -> throw({:rejected, reason})
   end
 
   defp check_options!(mode, if_available, steal, signal) do

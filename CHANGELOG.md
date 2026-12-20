@@ -3317,6 +3317,9 @@ All notable changes to this project are documented in this file.
   takes 66 ms. `Web.ReadableStreamBYOBRequest.view/1` gives the buffer with
   the bytes of the earlier fills, as before; the process that calls it
   makes that copy (audit M-16).
+- The pending BYOB reads of a byte stream are a queue. Before, each read
+  appended its descriptor to a list: 20,000 pending reads took 4.2 s. Now
+  each read costs one step (audit L-34).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

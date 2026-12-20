@@ -752,4 +752,42 @@ defmodule Web.Security.StreamsTest do
       end
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # L-34: the pending reads
+  # ---------------------------------------------------------------------------
+
+  # The work (reductions) of the stream process for `count` pending BYOB
+  # reads that each get one byte. A step that copies the list of the pending
+  # reads makes the work grow with the square of `count`.
+  defp byob_work(count) do
+    test = self()
+
+    stream =
+      ReadableStream.new(
+        %{type: "bytes", start: fn controller -> send(test, {:controller, controller}) end},
+        high_water_mark: 0
+      )
+
+    assert_receive {:controller, controller}
+    reader = ReadableStream.get_reader(stream, mode: "byob")
+    {:reductions, before} = Process.info(stream.controller_pid, :reductions)
+
+    reads =
+      for _read <- 1..count,
+          do: ReadableStreamBYOBReader.read(reader, Uint8Array.new(ArrayBuffer.new(1)))
+
+    for _chunk <- 1..count, do: ReadableByteStreamController.enqueue(controller, "x")
+    assert Enum.all?(reads, &(Web.await(&1).done == false))
+    {:reductions, done} = Process.info(stream.controller_pid, :reductions)
+    done - before
+  end
+
+  describe "the pending reads (audit L-34)" do
+    test "each pending BYOB read costs the same work" do
+      small = byob_work(1_000)
+      large = byob_work(4_000)
+      assert large < 6 * small, "1,000 reads: #{small}, 4,000 reads: #{large}"
+    end
+  end
 end

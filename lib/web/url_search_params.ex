@@ -11,7 +11,11 @@ defmodule Web.URLSearchParams do
   A name or a value becomes a string, as Web IDL converts a value to a
   `USVString`: `nil` is the JavaScript `null`, thus the text `"null"`. The
   optional value of `delete/3` and `has/3` is the exception: `nil` there is
-  a value that is not given.
+  a value that is not given. Bytes that are not UTF-8 become U+FFFD, as the
+  UTF-8 decode of the Encoding Standard gives. This conversion also occurs
+  for the query string of `new/1`, before the parser reads it. Thus
+  `append/3` and the parser give the same pairs: a byte `0xFF` becomes
+  `%EF%BF%BD` in `to_string/1`, not `%FF`.
 
   The struct also has the `Access` behaviour: `params["name"]` gives the
   first value of the name, as `get/2`.
@@ -374,15 +378,27 @@ defmodule Web.URLSearchParams do
   end
 
   # The conversion of Web IDL to a `USVString`: `nil` is the JavaScript
-  # `null`, which becomes the text "null".
+  # `null`, which becomes the text "null". A string of JavaScript has no
+  # bytes that are not UTF-8: each sequence of such bytes becomes U+FFFD,
+  # as the UTF-8 decode of the Encoding Standard gives.
   defp usv_string(nil), do: "null"
-  defp usv_string(value), do: Kernel.to_string(value)
+  defp usv_string(value), do: value |> Kernel.to_string() |> replace_invalid()
+
+  defp replace_invalid(text),
+    do: if(String.valid?(text), do: text, else: String.replace_invalid(text, "\uFFFD"))
 
   # A change of the list: the list is not the query of its URL now.
   defp update(params, pairs), do: %{params | pairs: pairs, url_query: nil}
 
-  defp normalize_init("?" <> query), do: form_parse(query)
-  defp normalize_init(init) when is_binary(init), do: form_parse(init)
+  # A query string is a `USVString`: the conversion occurs before the
+  # parse, as in the constructor of the Standard.
+  defp normalize_init(init) when is_binary(init) do
+    case replace_invalid(init) do
+      "?" <> query -> form_parse(query)
+      query -> form_parse(query)
+    end
+  end
+
   defp normalize_init(init), do: Enum.map(init, &pair!/1)
 
   # A map gives tuples. A sequence of sequences gives lists.
@@ -420,9 +436,7 @@ defmodule Web.URLSearchParams do
   # without BOM: each sequence of bytes that is not valid UTF-8 becomes
   # U+FFFD. A byte order mark stays.
   defp form_decode(bytes) do
-    decoded = bytes |> :binary.replace("+", " ", [:global]) |> percent_decode()
-
-    if String.valid?(decoded), do: decoded, else: String.replace_invalid(decoded, "\uFFFD")
+    bytes |> :binary.replace("+", " ", [:global]) |> percent_decode() |> replace_invalid()
   end
 
   # A "%" that has no two hexadecimal digits after it stays.
@@ -449,14 +463,9 @@ defmodule Web.URLSearchParams do
   defp form_encode_byte(byte), do: "%" <> Base.encode16(<<byte>>)
 
   # The UTF-16 code units of a name, in big-endian byte order: the bytes
-  # sort in the sequence of the code units. Text that is not valid UTF-8
-  # gets U+FFFD for each sequence that is not valid.
-  defp code_units(name) do
-    case :unicode.characters_to_binary(name, :utf8, :utf16) do
-      units when is_binary(units) -> units
-      _invalid -> name |> String.replace_invalid("\uFFFD") |> code_units()
-    end
-  end
+  # sort in the sequence of the code units. Each name is valid UTF-8: see
+  # `usv_string/1` and `form_decode/1`.
+  defp code_units(name), do: :unicode.characters_to_binary(name, :utf8, :utf16)
 end
 
 defimpl Enumerable, for: Web.URLSearchParams do

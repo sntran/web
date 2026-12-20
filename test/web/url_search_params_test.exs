@@ -161,7 +161,77 @@ defmodule Web.URLSearchParamsTest do
     params = URLSearchParams.new([{<<0xFF>>, "1"}, {"\u{1F308}", "2"}, {"b", "3"}])
 
     assert URLSearchParams.to_list(URLSearchParams.sort(params)) ==
-             [{"b", "3"}, {"\u{1F308}", "2"}, {<<0xFF>>, "1"}]
+             [{"b", "3"}, {"\u{1F308}", "2"}, {"\uFFFD", "1"}]
+  end
+
+  # Web IDL converts each argument to a `USVString`, and a string of
+  # JavaScript has no bytes that are not UTF-8: these bytes become U+FFFD,
+  # as the UTF-8 decode of the Encoding Standard gives.
+  test "a byte that is not UTF-8 becomes U+FFFD in each function and in the parser" do
+    from_append = URLSearchParams.append(URLSearchParams.new(), "a", <<0xFF>>)
+    from_parser = URLSearchParams.new(<<"a=", 0xFF>>)
+
+    assert URLSearchParams.to_list(from_append) == [{"a", "\uFFFD"}]
+    assert URLSearchParams.to_list(from_parser) == [{"a", "\uFFFD"}]
+    assert URLSearchParams.to_string(from_append) == "a=%EF%BF%BD"
+    assert URLSearchParams.to_string(from_parser) == "a=%EF%BF%BD"
+
+    for init <- [%{<<0xFF>> => <<0xC3>>}, [{<<0xFF>>, <<0xC3>>}], [[<<0xFF>>, <<0xC3>>]]] do
+      assert URLSearchParams.to_list(URLSearchParams.new(init)) == [{"\uFFFD", "\uFFFD"}]
+    end
+
+    params = URLSearchParams.set(URLSearchParams.new("x=1"), <<0xFE>>, <<0xED, 0xA0, 0x80>>)
+    assert URLSearchParams.to_list(params) == [{"x", "1"}, {"\uFFFD", "\uFFFD\uFFFD\uFFFD"}]
+    assert URLSearchParams.get(params, <<0xFF>>) == "\uFFFD\uFFFD\uFFFD"
+    assert URLSearchParams.get_all(params, <<0xC0>>) == ["\uFFFD\uFFFD\uFFFD"]
+    assert URLSearchParams.has(params, <<0x80>>, <<0xED, 0xA0, 0x80>>)
+    assert URLSearchParams.delete(params, <<0xFF>>) |> URLSearchParams.to_list() == [{"x", "1"}]
+  end
+
+  test "the conversion of a query string to a USVString comes before the parse" do
+    # The byte 0xC3 and the escape "%A9" are the UTF-8 of U+00E9 only after
+    # the percent-decode. The conversion first makes the byte U+FFFD.
+    assert URLSearchParams.to_list(URLSearchParams.new(<<"a=", 0xC3, "%A9">>)) ==
+             [{"a", "\uFFFD\uFFFD"}]
+
+    assert URLSearchParams.to_list(URLSearchParams.new(<<"?", 0xFF, "=1">>)) ==
+             [{"\uFFFD", "1"}]
+
+    assert URLSearchParams.to_list(URLSearchParams.new(<<0xFF, "?a=1">>)) ==
+             [{"\uFFFD?a", "1"}]
+  end
+
+  property "append/3 and the parser of its serialization give the same pairs" do
+    check all(
+            pairs <- list_of({binary(max_length: 6), binary(max_length: 6)}, max_length: 5),
+            max_runs: 300
+          ) do
+      params =
+        Enum.reduce(pairs, URLSearchParams.new(), fn {name, value}, params ->
+          URLSearchParams.append(params, name, value)
+        end)
+
+      list = URLSearchParams.to_list(params)
+      reparsed = URLSearchParams.new(URLSearchParams.to_string(params))
+
+      assert URLSearchParams.to_list(reparsed) == list
+      assert URLSearchParams.to_list(URLSearchParams.new(pairs)) == list
+
+      assert list ==
+               Enum.map(pairs, fn {name, value} ->
+                 {String.replace_invalid(name), String.replace_invalid(value)}
+               end)
+    end
+  end
+
+  property "a query string gives the pairs of its USVString" do
+    check all(
+            input <- binary(max_length: 24),
+            max_runs: 300
+          ) do
+      assert URLSearchParams.to_list(URLSearchParams.new(input)) ==
+               URLSearchParams.to_list(URLSearchParams.new(String.replace_invalid(input)))
+    end
   end
 
   test "new/1 takes lists of two items, and refuses an item that is not a pair" do

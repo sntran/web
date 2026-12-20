@@ -2983,6 +2983,13 @@ All notable changes to this project are documented in this file.
   in the number of calls. The sequence of the entries, the results of the
   other functions, and the output of `inspect/2` do not change. (audit
   L-24)
+- `Web.URLSearchParams` converts each name, value, and query string to a
+  `USVString`, as Web IDL specifies: bytes that are not UTF-8 become
+  U+FFFD. Before, `append(params, "a", <<0xFF>>)` kept the byte, and
+  `to_string/1` gave `a=%FF`, but `new(<<"a=", 0xFF>>)` gave U+FFFD: two
+  parts of an application read different values from the same input. Now
+  the two give `a=%EF%BF%BD`. The conversion of a query string occurs
+  before the parse, as in the constructor of the URL Standard.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

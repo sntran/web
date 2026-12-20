@@ -191,6 +191,13 @@ defmodule Web.Internal.LockManager do
   alias Web.Internal.EventLoop
   alias Web.Internal.LazyStream
 
+  # The outcome of a callback: `nil` when the lock manager settles no
+  # promise.
+  defguardp is_outcome(outcome)
+            when outcome == nil or
+                   (is_tuple(outcome) and tuple_size(outcome) == 2 and
+                      elem(outcome, 0) in [:fulfilled, :rejected])
+
   @typedoc """
   A lock request. The fields `callback` to `snapshot` are the data of the
   callback process, and `group_leader` is its group leader. `subscription`
@@ -407,10 +414,7 @@ defmodule Web.Internal.LockManager do
   # release of a lock that the lock manager does not know (a stolen lock)
   # has no effect.
   def handle_info({:release, ref, outcome}, state)
-      when is_reference(ref) and
-             (outcome == nil or
-                (is_tuple(outcome) and tuple_size(outcome) == 2 and
-                   elem(outcome, 0) in [:fulfilled, :rejected])) do
+      when is_reference(ref) and is_outcome(outcome) do
     case Map.fetch(state.index, ref) do
       {:ok, {:held, name}} ->
         {request, state} = take_held(state, name, ref)
@@ -479,37 +483,40 @@ defmodule Web.Internal.LockManager do
 
   # The fields of a request that the lock manager and the callback process
   # use. A request of `request/6` has them.
+  # The caller matched a map.
   defp valid_request?(request) do
-    match?(
-      %{
-        ref: ref,
-        name: name,
-        mode: mode,
-        if_available: if_available,
-        steal: steal,
-        signal: signal,
-        callback: callback,
-        owner: owner,
-        group_leader: group_leader,
-        loop: loop,
-        client: client,
-        snapshot: %Snapshot{},
-        resolve: resolve,
-        reject: reject,
-        subscription: _,
-        pid: _,
-        monitor: _,
-        seq: _
-      }
-      when is_reference(ref) and is_binary(name) and mode in ["exclusive", "shared"] and
-             is_boolean(if_available) and is_boolean(steal) and
-             (signal == nil or is_struct(signal, Web.AbortSignal)) and
-             (is_function(callback, 0) or is_function(callback, 1)) and is_pid(owner) and
-             is_pid(group_leader) and (loop == nil or is_tuple(loop)) and is_pid(client) and
-             is_function(resolve, 1) and is_function(reject, 1),
-      request
-    )
+    Enum.all?(request_fields(), fn {key, valid?} ->
+      case Map.fetch(request, key) do
+        {:ok, value} -> valid?.(value)
+        :error -> false
+      end
+    end)
   end
+
+  defp request_fields do
+    [
+      ref: &is_reference/1,
+      name: &is_binary/1,
+      mode: &(&1 in ["exclusive", "shared"]),
+      if_available: &is_boolean/1,
+      steal: &is_boolean/1,
+      signal: &(&1 == nil or is_struct(&1, Web.AbortSignal)),
+      callback: &(is_function(&1, 0) or is_function(&1, 1)),
+      owner: &is_pid/1,
+      group_leader: &is_pid/1,
+      loop: &(&1 == nil or is_tuple(&1)),
+      client: &is_pid/1,
+      snapshot: &is_struct(&1, Snapshot),
+      resolve: &is_function(&1, 1),
+      reject: &is_function(&1, 1),
+      subscription: &any?/1,
+      pid: &any?/1,
+      monitor: &any?/1,
+      seq: &any?/1
+    ]
+  end
+
+  defp any?(_value), do: true
 
   # The lock manager subscribes to the signal of a request that waits, with
   # no wait: see "The signal". The process of the signal gets the call
@@ -568,9 +575,11 @@ defmodule Web.Internal.LockManager do
     state.signals
     |> Map.fetch!(signal_ref)
     |> Enum.sort_by(&elem(&1, 1))
-    |> Enum.reduce(state, fn {ref, _seq}, state ->
-      if queued?(state, ref), do: abort(state, ref, fn _request -> reason end), else: state
-    end)
+    |> Enum.reduce(state, fn {ref, _seq}, state -> abort_queued(state, ref, reason) end)
+  end
+
+  defp abort_queued(state, ref, reason) do
+    if queued?(state, ref), do: abort(state, ref, fn _request -> reason end), else: state
   end
 
   # The reason of a signal with a process that stopped: the exit reason of

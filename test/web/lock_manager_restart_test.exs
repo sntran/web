@@ -8,6 +8,7 @@ defmodule Web.LockManagerRestartTest do
 
   alias Web.DOMException
   alias Web.LockManager
+  alias Web.Test.Signals
 
   @manager Web.Internal.LockManager
 
@@ -25,7 +26,7 @@ defmodule Web.LockManagerRestartTest do
 
       receive do
         {^tag, :release} -> tag
-        {^tag, :stop} -> Web.Test.Signals.kill_self()
+        {^tag, :stop} -> Signals.kill_self()
       end
     end
   end

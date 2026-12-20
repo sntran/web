@@ -919,8 +919,15 @@ defmodule Web.LockManagerTest do
       _waiting = LockManager.request(name, fn -> :waited end)
       assert state(name) == %{held: ["exclusive"], pending: ["exclusive"]}
 
+      held_ref =
+        Enum.find_value(:sys.get_state(manager).index, fn
+          {ref, {:held, ^name}} -> ref
+          _entry -> nil
+        end)
+
       for message <- [
             :hello,
+            {:release, held_ref, :not_an_outcome},
             {:request, :x},
             {:request, %{ref: make_ref()}},
             {:release, make_ref(), {:fulfilled, :x}},

@@ -16,8 +16,9 @@ defmodule Web.TLA.DecoderWorkConformanceTest do
   # The test makes a random list of steps. It does each step on the
   # exchange and on the specification, and it compares the messages of the
   # mailbox, the flag of the exchange, the mode of the socket, the units of
-  # work that the decoder has, and the output. It also measures the
-  # reductions of each message: the work of one message has a limit.
+  # work that the decoder has, the output, the reader that waits, and the
+  # count of the drains with no output. It also measures the reductions of
+  # each message: the work of one message has a limit.
   use ExUnit.Case, async: true
   use ExUnitProperties
 
@@ -30,12 +31,18 @@ defmodule Web.TLA.DecoderWorkConformanceTest do
 
   @decode {Exchange, :decode}
 
-  @max_work 4
-  @constants [{"Chunks = 2", "Chunks = 3"}, {"MaxWork = 4", "MaxWork = #{@max_work}"}]
+  @max_work 6
+
+  # `MaxIdle` is the limit of the exchange: 4 drains with no output.
+  @constants [
+    {"Chunks = 2", "Chunks = 3"},
+    {"MaxWork = 4", "MaxWork = #{@max_work}"},
+    {"MaxIdle = 2", "MaxIdle = 4"}
+  ]
 
   # The meta-blocks of a chunk of `work` units: a chunk of 0 meta-blocks
   # needs one unit. `setup_all` examines these numbers.
-  @meta_blocks %{1 => 0, 2 => 3, 3 => 5, 4 => 7}
+  @meta_blocks %{1 => 0, 2 => 3, 3 => 5, 4 => 7, 5 => 10, 6 => 12}
 
   # The most reductions of one message. One unit of work of the crafted
   # chunks takes approximately 700,000 reductions.
@@ -56,22 +63,21 @@ defmodule Web.TLA.DecoderWorkConformanceTest do
     :ok
   end
 
+  # Few reads and aborts, and more chunks with no output: thus the decoder
+  # does more drains with no output and no reader, and waits for a reader.
   defp command do
-    send = tuple({constant("ServerSend"), integer(1..@max_work), boolean()})
-
-    one_of([
-      send,
-      send,
-      constant("Handle"),
-      constant("Handle"),
-      constant("Handle"),
-      constant("Read"),
-      constant("Abort")
+    frequency([
+      {3, tuple({constant("ServerSend"), integer(1..@max_work), output()})},
+      {5, constant("Handle")},
+      {1, constant("Read")},
+      {1, constant("Abort")}
     ])
   end
 
+  defp output, do: frequency([{3, constant(false)}, {1, constant(true)}])
+
   property "the exchange gives the work of its decoder to its mailbox as the specification permits" do
-    check all(commands <- list_of(command(), max_length: 40), max_runs: 60) do
+    check all(commands <- list_of(command(), max_length: 50), max_runs: 80) do
       server = start_server()
       start_exchange(server)
 
@@ -301,8 +307,8 @@ defmodule Web.TLA.DecoderWorkConformanceTest do
       receive do
         {:tcp, _socket, _data} = message -> :handled = Exchange.handle(message)
         @decode -> :handled = Exchange.handle(@decode)
-        # A reader takes the bytes that it has: the decoder pulls.
-        :read -> Exchange.credit(0)
+        # A reader waits for the next piece.
+        :read -> Exchange.read()
         :abort -> Exchange.close()
       end
 
@@ -380,10 +386,16 @@ defmodule Web.TLA.DecoderWorkConformanceTest do
       state = exchange()
       decoding = Process.get({Exchange, :decoding})
       assert decoding == SpecModel.get(model, "decoding")
+      assert Process.get({Exchange, :reader}) == SpecModel.get(model, "waiting")
+      assert Process.get({Exchange, :idle}) == SpecModel.get(model, "idle")
+
+      # The decoder waits for a reader when it has work and no flag.
+      work = SpecModel.get(model, "work")
+      assert Process.get({Exchange, :waits}) == (work > 0 and not decoding)
 
       # The specification counts the units of work. The decoder after a
       # yield needs one drain less than the units that it has.
-      assert units(state.decoder) == max(SpecModel.get(model, "work") - 1, 0)
+      assert units(state.decoder) == max(work - 1, 0)
 
       socket = Conn.get_socket(state.conn)
       {:ok, [active: active]} = :inet.getopts(socket, [:active])

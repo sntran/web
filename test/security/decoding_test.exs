@@ -13,6 +13,7 @@ defmodule Web.Security.DecodingTest do
   import Bitwise
   import ExUnit.CaptureLog
 
+  alias Web.Test.ScriptedIterator
   alias Web.TestBrotliWriter, as: B
 
   @mib 1_048_576
@@ -256,6 +257,46 @@ defmodule Web.Security.DecodingTest do
 
       assert match?({:fulfilled, _chunk}, outcome) or
                match?({:rejected, %Web.TypeError{}}, outcome)
+
+      assert attack < 2 * base + 500_000,
+             "A body of #{size} bytes costs #{attack} reductions, and the same text " <>
+               "with no dropped data costs #{base}"
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # FB-2, after the first chunk: the work with no reader
+  # ---------------------------------------------------------------------------
+
+  describe "FB-2 after the first chunk: the work with no reader" do
+    # The coding br gives 1 GiB of zeros after the gzip member, and the
+    # coding gzip drops them. After the first chunk, no reader waits: the
+    # decoder waits for a reader after a limited work, and the process
+    # comes to rest. Before, the process decoded all the zeros: 6.9 s of
+    # the processor for a body of 981 bytes.
+    test "the client does not decode 1 GiB that the gzip coding drops while no reader waits" do
+      cost = fn count ->
+        body = brotli(:zlib.gzip("hello"), count)
+        {url, server} = serve(open_response([{"content-encoding", "gzip, br"}], body))
+        promise = fetch(url)
+        {:fulfilled, response} = Web.Promise.wait(promise)
+        reader = ReadableStream.get_reader(response.body)
+        outcome = Web.Promise.wait(ReadableStreamDefaultReader.read(reader))
+
+        ScriptedIterator.settle([promise.pid])
+        {:reductions, reductions} = Process.info(promise.pid, :reductions)
+        stop_request(promise)
+        send(server, :close)
+        {outcome, reductions, byte_size(body)}
+      end
+
+      {base_outcome, base, _base_size} = cost.(0)
+      {outcome, attack, size} = cost.(64)
+
+      for outcome <- [base_outcome, outcome] do
+        assert {:fulfilled, %{value: hello}} = outcome
+        assert to_string(hello) == "hello"
+      end
 
       assert attack < 2 * base + 500_000,
              "A body of #{size} bytes costs #{attack} reductions, and the same text " <>

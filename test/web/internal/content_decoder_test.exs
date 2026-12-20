@@ -205,6 +205,39 @@ defmodule Web.Internal.ContentDecoderTest do
       assert yields >= div(64 * 1_048_576, 2 * @budget)
     end
 
+    # The coding br of the body holds a stream of br that ends after
+    # "hello", and 64 MiB of zeros after it. The later stage drops the
+    # zeros: the first stage stops, and does not decode them.
+    test "the stages before a stage that ended do not decode the data that it drops" do
+      inner = brotli("hello")
+
+      for {codings, body} <- [
+            {"br, br", brotli_after(inner, 4)},
+            {"br, gzip", :zlib.gzip(inner <> :binary.copy(<<0>>, 4_000_000))}
+          ] do
+        stages = Decoder.push(decoder(codings), body)
+        assert {:piece, "hello", stages} = Decoder.pull(stages)
+        assert {:more, [%{kind: :brotli}] = stages} = Decoder.pull(stages)
+        assert {:done, _stages} = Decoder.pull(Decoder.finish(stages)), codings
+      end
+    end
+
+    # The data after the end of the later stream can be any data: the stages
+    # before do not read it.
+    property "a later stage that ended drops the rest of each earlier coding" do
+      check all(
+              data <- binary(max_length: 2_000),
+              rest <- binary(max_length: 2_000),
+              coding <- member_of(["br", "gzip"]),
+              sizes <- list_of(integer(1..500), max_length: 8),
+              max_runs: 50
+            ) do
+        body = encode(coding, brotli(data) <> rest)
+        stages = decoder("br, " <> coding)
+        assert decode(stages, split(body, sizes)) == data
+      end
+    end
+
     test "zstd skips a skippable frame, and brotli skips a metadata block, in steps" do
       skippable =
         <<0x184D2A50::32-little, 1_048_576::32-little>> <> :binary.copy(<<0>>, 1_048_576)

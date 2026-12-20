@@ -2952,6 +2952,19 @@ All notable changes to this project are documented in this file.
   example an abort. One call stays one unit of work of 16 MiB at most:
   the C library cannot stop in a call. (audit Informational 16)
 
+- The content decoder of `fetch` does not use the processor for a body
+  that no reader reads. While no reader waits, the process of the request
+  counts the pulls with no output: after four (approximately 1 MiB of
+  data that a later coding drops), the decoder waits for the next read.
+  When a later coding of `br` ends, the earlier codings stop, and do not
+  decode the data that it drops: an error in that data is not an error of
+  the body, as the data after the end of one coding. Before, a body of 981
+  bytes with the codings `gzip, br` used 6.9 s of the processor after its
+  first chunk, also with no reader. Now the process comes to rest after its
+  first chunk with the same work (in reductions) as the same text with no
+  dropped data. The specification `tla/DecoderWork.tla` has the new rule:
+  the decode ends, or it waits for a read. (audit Informational 15)
+
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a
   task of that event loop, as the steps "processResponse" of the Fetch

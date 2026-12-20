@@ -437,9 +437,22 @@ defmodule Web.Internal.ContentDecoder do
     case pull_stage(last) do
       {:piece, piece, last} -> {:piece, piece, cost(piece), [last | before]}
       {:piece, piece, work, last} -> {:piece, piece, cost(piece) + work, [last | before]}
+      {:drop, last} -> {:more, drop(last, before)}
       {:more, last} when before != [] -> feed(last, step(before))
       {status, last} -> {status, [last | before]}
     end
+  end
+
+  # A stage that ended drops the data after its end: the stages before it
+  # do not decode that data. They stop, and the stage takes the chunks of
+  # the body. Thus a body whose later coding ended does not decode the rest
+  # of its earlier codings. The stage gets the end of the body from the
+  # first stage.
+  defp drop(last, []), do: [last]
+
+  defp drop(last, before) do
+    close(before)
+    [%{last | ended?: List.last(before).ended?}]
   end
 
   defp feed(last, {:piece, piece, cost, before}),
@@ -600,7 +613,7 @@ defmodule Web.Internal.ContentDecoder do
         {:done, %{stage | done?: true}}
 
       true ->
-        {:more, %{stage | input: :queue.new()}}
+        {:drop, %{stage | input: :queue.new()}}
     end
   end
 
@@ -647,7 +660,7 @@ defmodule Web.Internal.ContentDecoder do
         {:done, stage}
 
       true ->
-        {:more, %{stage | rest: <<>>, input: :queue.new()}}
+        {:drop, %{stage | rest: <<>>, input: :queue.new()}}
     end
   end
 

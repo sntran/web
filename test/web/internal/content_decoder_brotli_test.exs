@@ -238,6 +238,16 @@ defmodule Web.Internal.ContentDecoderBrotliTest do
       end
     end
 
+    # The later stage drops the zeros after its end: the gzip stage stops,
+    # and does not decode them.
+    test "the stages before a stage that ended do not decode the data that it drops" do
+      body = :zlib.gzip(brotli("hello") <> :binary.copy(<<0>>, 4_000_000))
+      stages = Decoder.push(Decoder.new([{"content-encoding", "br, gzip"}]), body)
+      assert {:piece, "hello", stages} = Decoder.pull(stages)
+      assert {:more, [%{kind: :native_brotli}] = stages} = Decoder.pull(stages)
+      assert {:done, _stages} = Decoder.pull(Decoder.finish(stages))
+    end
+
     test "drops the data after the end of an HTTP body" do
       assert decode(br(), [brotli("data") <> "x", "more data"]) == "data"
       assert decode(br(), [brotli("data"), "x"]) == "data"

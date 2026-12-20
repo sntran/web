@@ -11,6 +11,7 @@ defmodule Web.FetchContentEncodingTest do
   alias Web.Internal.Brotli.Encoder, as: Brotli
   alias Web.Internal.ContentDecoder
   alias Web.Test.BanditServer
+  alias Web.Test.ScriptedIterator
   alias Web.TestBrotliBomb, as: Bomb
   alias Web.TestBrotliWriter, as: B
 
@@ -138,6 +139,31 @@ defmodule Web.FetchContentEncodingTest do
 
   # A server of one request: it sends the response, and then tells the
   # test when the client closes the connection.
+  # A body with the codings `br, br`. The second stream gives "first",
+  # skips a metadata block of 16 MiB, and gives "second". The first stream
+  # gives the 16 MiB of the skip from a meta-block of zeros of a few bytes.
+  defp skip_body do
+    size = 1 <<< 24
+
+    head =
+      B.bytes([
+        [B.window(16), B.header(false, 5, true), :align, {:bytes, "first"}],
+        [{0, 1}, {3, 2}, {0, 1}, {3, 2}, {size - 1, 24}, :align]
+      ])
+
+    tail = B.bytes([B.header(false, 6, true), :align, {:bytes, "second"}, B.last_empty()])
+    {literal, _literals} = B.simple([0], 256)
+    {command, commands} = B.simple([399], 704)
+    {distance, distances} = B.simple([16], 64)
+
+    B.bytes([
+      [B.window(16), B.header(false, byte_size(head), true), :align, {:bytes, head}],
+      [B.header(false, size), B.one_of_each(literal, command, distance)],
+      [B.symbol(commands, 399), {size - 1 - 2118, 24}, B.symbol(distances, 16), {0, 1}],
+      [B.header(false, byte_size(tail), true), :align, {:bytes, tail}, B.last_empty()]
+    ])
+  end
+
   defp serve_once(headers, body) do
     test = self()
     {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
@@ -457,6 +483,37 @@ defmodule Web.FetchContentEncodingTest do
       # The decode of all the body takes more than 10 s.
       assert read - start < 2_000
       assert stopped - aborted < 2_000
+    end
+
+    # The skip of `skip_body/0` gives no output: with no reader, the decoder
+    # waits for a reader after 4 budgets of work (1 MiB of the skip). The
+    # next read continues the work.
+    test "with no reader, the decoder waits for a read after a limited work", %{base: base} do
+      body = skip_body()
+      url = serve(base, %{headers: [{"content-encoding", "br, br"}], chunks: {:full, body}})
+      promise = fetch(url)
+      response = await(promise)
+      reader = ReadableStream.get_reader(response.body)
+      assert %{value: first} = await(ReadableStreamDefaultReader.read(reader))
+      assert to_string(first) == "first"
+
+      # No reader waits: the process comes to rest, and its decoder waits.
+      ScriptedIterator.settle([promise.pid])
+      {:dictionary, dictionary} = Process.info(promise.pid, :dictionary)
+      assert {{Web.Dispatcher.HTTP.Exchange, :waits}, true} in dictionary
+
+      assert %{value: second} = await(ReadableStreamDefaultReader.read(reader))
+      assert to_string(second) == "second"
+      assert %{done: true} = await(ReadableStreamDefaultReader.read(reader))
+    end
+
+    # A read of all the bytes waits for each piece: the decoder does not
+    # wait.
+    test "text/1 gets the text after the work with no output", %{base: base} do
+      url =
+        serve(base, %{headers: [{"content-encoding", "br, br"}], chunks: {:full, skip_body()}})
+
+      assert text(url) == "firstsecond"
     end
 
     test "the promise of the fetch fulfils while the decoder works", %{base: base} do

@@ -2976,6 +2976,12 @@ All notable changes to this project are documented in this file.
   (`http://%FF@a.example/`), and the other setters raised
   `Web.TypeError`. `Web.URL.new/2` still raises `Web.TypeError` for such
   text. (audit review, text that is not UTF-8)
+- `Web.URLPattern.test/3` and `exec/3` give no match for a map with a
+  string that is not valid UTF-8, and `Web.URLPattern.new/2` raises
+  `Web.TypeError` for such a string, as `Web.URL.new/2` does. Before,
+  `test/3` and `exec/3` raised `FunctionClauseError` for a hostname, a
+  pathname, a search, or a hash, and matched a username or a password
+  with the bytes, and `new/2` raised `UnicodeConversionError`. (audit L-6)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

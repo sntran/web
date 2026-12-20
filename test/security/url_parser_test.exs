@@ -514,4 +514,57 @@ defmodule Web.Security.URLParserTest do
   rescue
     error in Web.TypeError -> {:raised, error.__struct__}
   end
+
+  # ---------------------------------------------------------------------------
+  # L-6: URLPattern and text that is not UTF-8
+  # ---------------------------------------------------------------------------
+
+  @components [:protocol, :username, :password, :hostname, :port, :pathname, :search, :hash]
+
+  # L-6 (low). A map with a value that is not UTF-8 raised
+  # `FunctionClauseError` in `test/3` and `exec/3`, and
+  # `UnicodeConversionError` in `new/2`. `Web.URL.new/2` raises
+  # `Web.TypeError` for such text, thus a URLPattern does the same: `new/2`
+  # raises `Web.TypeError`, and a match gives no match.
+  test "L-6: URLPattern gives no match for a map with text that is not UTF-8" do
+    pattern = URLPattern.new(%{pathname: "/*"})
+
+    refute URLPattern.test(pattern, %{pathname: "/\xFF"})
+    assert URLPattern.exec(pattern, %{pathname: "/\xFF"}) == nil
+    refute URLPattern.test(pattern, %{pathname: "/\xFF", base_url: "https://a.example/"})
+    refute URLPattern.test(pattern, %{pathname: "x", base_url: "https://a.example/\xFF"})
+    refute URLPattern.test(URLPattern.new(%{hostname: "*"}), %{hostname: "a\xFF"})
+    refute URLPattern.test(URLPattern.new(%{search: "*"}), %{search: "a\xFF"})
+    refute URLPattern.test(URLPattern.new(%{username: "*"}), %{username: "\xFF"})
+    refute URLPattern.test(pattern, "https://a.example/\xFF")
+    refute URLPattern.test(pattern, "x", "https://a.example/\xFF")
+  end
+
+  test "L-6: URLPattern.new/2 raises Web.TypeError for text that is not UTF-8" do
+    assert_raise Web.TypeError, "The pathname of a URLPatternInit is not valid UTF-8.", fn ->
+      URLPattern.new(%{pathname: "/\xFF"})
+    end
+
+    assert_raise Web.TypeError, "The pattern string is not valid UTF-8.", fn ->
+      URLPattern.new("https://a.example/\xFF")
+    end
+
+    assert_raise Web.TypeError, fn -> URLPattern.new(%{"baseURL" => "https://a.example/\xFF"}) end
+    assert_raise Web.TypeError, fn -> URLPattern.new("/x", "https://a.example/\xFF") end
+  end
+
+  property "L-6: text that is not UTF-8 is no match, or Web.TypeError for a pattern" do
+    any = URLPattern.new(%{})
+
+    check all(
+            value <- filter(binary(min_length: 1, max_length: 6), &(not String.valid?(&1))),
+            key <- member_of(@components)
+          ) do
+      refute URLPattern.test(any, %{key => value})
+      assert URLPattern.exec(any, %{key => value}) == nil
+      refute URLPattern.test(any, "https://a.example/" <> value)
+      assert_raise Web.TypeError, fn -> URLPattern.new(%{key => value}) end
+      assert_raise Web.TypeError, fn -> URLPattern.new("https://a.example/" <> value) end
+    end
+  end
 end

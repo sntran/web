@@ -5,6 +5,13 @@
 # needs `epmd`: the script starts `epmd -daemon` when `epmd` is on the
 # PATH.
 #
+# A channel trusts each connected node. Erlang distribution gives each
+# node full access to the other nodes, and a channel does not check a
+# message from a node: a process of a connected node can send a message
+# that revokes a token, or one that does not, with each `origin`. Thus,
+# the revocation is only as safe as each node of the cluster, and its
+# cookie. Connect only the nodes that you trust.
+#
 # Usage: mix run examples/cluster_auth_sync.exs
 
 use Web

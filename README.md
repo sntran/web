@@ -1307,6 +1307,12 @@ in their sequence. The setting `config :web, broadcast_governor: governor`
 limits the rate of `post_message/2`: the sender waits for a token of the
 governor.
 
+A channel trusts each connected node. Erlang distribution gives each node
+full access to the other nodes, and a channel does not check a message
+from a node: a process of a connected node can send each message, with
+each `origin`, and the queue of a channel has no limit. Connect only the
+nodes that you trust.
+
 For a full cross-node example, run:
 
 ```shell

@@ -3020,6 +3020,25 @@ All notable changes to this project are documented in this file.
   needs it: `mix deps.get` gets a public repository, and
   `mix coveralls.github` reads the variable `GITHUB_TOKEN`. (audit L-17,
   and Informational 12)
+- The docs tell two limits of trust. The moduledoc of `Web.Performance`
+  says that the table of the resource timing entries is public: each
+  process of the node can read the entries, and an entry has the full URL
+  of the request, also its query (audit, Informational 4). The moduledoc
+  of `Web.BroadcastChannel`, the README, and
+  `examples/cluster_auth_sync.exs` say that a channel trusts each
+  connected node: a process of a connected node can send each message,
+  with each `origin`, and the queue of a channel has no limit (audit,
+  Informational 7). The behavior does not change.
+- `examples/streaming_upload_proxy.exs` encodes the field `destination`
+  of the client as one path segment, as `encodeURIComponent`, and refuses
+  `""`, `"."`, and `".."`. Before, the field went into the path of the
+  upstream request with no encoding: a value such as `"../admin?x=1"`
+  changed the path and the query (audit, Informational 11).
+  `examples/smtp_client.exs` now says that `SMTP_VERIFY=none` stops the
+  verification of the certificate for each new TLS connection of the
+  node, not only for its socket: the setting `:tls_options` is for the
+  node, and `Web.connect/2` has no option for one connection (audit,
+  Informational 10).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

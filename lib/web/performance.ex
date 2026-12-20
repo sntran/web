@@ -66,7 +66,9 @@ defmodule Web.Performance do
   message that it waits for. The global object starts a server only for
   an observer, a listener, or the handler `onresourcetimingbufferfull/1`.
   The observers get an entry when that server gets it: an observer that
-  starts just after the end of a body can get that entry.
+  starts just after the end of a body can get that entry. The table is
+  public: each process of the node can read the entries, and an entry has
+  the full URL of the request, also its query.
 
   ## Events
 

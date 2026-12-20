@@ -3281,6 +3281,16 @@ All notable changes to this project are documented in this file.
   only its own request. The calling process checks if the signal aborted,
   as the steps of `request()` in the Standard specify, and the promise
   rejects at once (audit M-8).
+- A `Web.CountingGovernor` removes a waiter that aborts or stops in
+  constant time. Before, each removal read the full queue: the stop of
+  20,000 waiters cost 24.9 times the time of 5,000. Now the cost grows as
+  the count: the abort of 20,000 waiters costs 1.34 million reductions of
+  the governor, and of 5,000, 0.33 million (4.0 times). The queue keeps
+  the reference of a waiter that went away until a grant comes to it, or
+  until the queue has more such references than waiters. Also, the
+  governor ignores a cast, a call, or an acquisition that it does not
+  know. Before, one such cast stopped the governor: its waiters rejected,
+  and its tokens went away (audit M-12).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

@@ -161,7 +161,9 @@ defmodule Web.GovernorPropertyTest do
     %{
       model
       | in_use: state.in_use,
-        queue: :queue.len(state.queue),
+        # The queue also keeps the references of the waiters that went
+        # away: the waiters are the acquisitions that wait.
+        queue: map_size(state.waiting),
         clients:
           Map.new(clients, fn {name, pid} ->
             if Process.alive?(pid) do
@@ -286,5 +288,87 @@ defmodule Web.GovernorPropertyTest do
       wait_until(fn -> :sys.get_state(governor.pid).in_use == 0 end)
       Process.exit(governor.pid, :kill)
     end
+  end
+
+  # M-12: the governor removes the reference of a waiter that went away from
+  # its queue later. The queue keeps at most as many such references as
+  # waiters, and the grants keep the sequence of the acquisitions.
+  property "the queue of the governor has at most two times its waiters, in their sequence" do
+    check all(
+            capacity <- integer(0..2),
+            steps <-
+              list_of(
+                tuple({member_of([:acquire, :abort, :stop, :release]), integer(0..30)}),
+                max_length: 80
+              ),
+            max_runs: 100
+          ) do
+      {:ok, state} = CountingGovernor.init(%{capacity: capacity, owner: nil, linger: nil})
+
+      Enum.reduce(steps, {state, %{capacity: capacity, queue: [], tokens: []}}, fn step,
+                                                                                   {state, model} ->
+        {state, model} = queue_step(step, state, model)
+        assert_queue(state, model)
+        {state, model}
+      end)
+    end
+  end
+
+  # One step on the state of the governor and on the model. This process is
+  # the waiter and the holder of each acquisition.
+  defp queue_step({:acquire, _index}, state, model) do
+    ref = make_ref()
+    message = {:acquire, self(), ref, self(), :atomics.new(1, signed: false)}
+    {:noreply, state} = CountingGovernor.handle_cast(message, state)
+    {state, grant(%{model | queue: model.queue ++ [ref]})}
+  end
+
+  defp queue_step({:release, index}, state, %{tokens: [_ | _] = tokens} = model) do
+    {_ref, token} = Enum.at(tokens, rem(index, length(tokens)))
+    {:noreply, state} = CountingGovernor.handle_cast({:release, token}, state)
+    {state, grant(%{model | tokens: List.keydelete(tokens, token, 1)})}
+  end
+
+  defp queue_step({removal, index}, state, %{queue: [_ | _] = queue} = model)
+       when removal in [:abort, :stop] do
+    ref = Enum.at(queue, rem(index, length(queue)))
+    {:noreply, state} = remove_waiter(removal, ref, state)
+    {state, %{model | queue: List.delete(queue, ref)}}
+  end
+
+  # A release with no token, and a removal with no waiter.
+  defp queue_step(_step, state, model), do: {state, model}
+
+  defp remove_waiter(:abort, ref, state) do
+    result = CountingGovernor.handle_cast({:abort_waiter, ref}, state)
+    assert_received {:governor_rejected, ^ref, _reason}
+    result
+  end
+
+  defp remove_waiter(:stop, ref, state) do
+    monitor = state.waiting[ref].monitor_ref
+    CountingGovernor.handle_info({:DOWN, monitor, :process, self(), :killed}, state)
+  end
+
+  # The model grants the oldest acquisitions while a token is free. The
+  # governor sends each grant to this process, in the same sequence.
+  defp grant(%{queue: [ref | queue], tokens: tokens} = model)
+       when length(tokens) < model.capacity do
+    assert_received {:governor_granted, granted, token}
+    assert granted == ref
+    grant(%{model | queue: queue, tokens: [{ref, token} | tokens]})
+  end
+
+  defp grant(model) do
+    refute_received {:governor_granted, _ref, _token}
+    model
+  end
+
+  defp assert_queue(state, model) do
+    queue = :queue.to_list(state.queue)
+    assert Enum.filter(queue, &is_map_key(state.waiting, &1)) == model.queue
+    assert state.stale == length(queue) - length(model.queue)
+    assert length(queue) <= 2 * length(model.queue)
+    assert state.in_use == length(model.tokens)
   end
 end

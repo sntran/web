@@ -6,7 +6,10 @@ defmodule Web.CountingGovernor do
 
   The field `capacity` is the number of tokens. An acquisition gets a
   token when a token is free. Else it waits in a queue, and gets the token
-  of the next release, in the sequence of the acquisitions.
+  of the next release, in the sequence of the acquisitions. An
+  acquisition, a release, an abort, and the stop of a waiter cost constant
+  time, also with a long queue. The governor ignores a message that it
+  does not know.
 
       iex> governor = Web.CountingGovernor.new(1)
       iex> token = Web.await(Web.Governor.acquire(governor))
@@ -81,7 +84,8 @@ defmodule Web.CountingGovernor do
           linger: non_neg_integer() | :infinity | nil,
           capacity: non_neg_integer(),
           in_use: non_neg_integer(),
-          queue: :queue.queue(waiter()),
+          queue: :queue.queue(reference()),
+          stale: non_neg_integer(),
           active_tokens: %{optional(reference()) => reference()},
           holder_monitors: %{optional(reference()) => reference()},
           waiting: %{optional(reference()) => waiter()},
@@ -182,7 +186,10 @@ defmodule Web.CountingGovernor do
        linger: linger,
        capacity: capacity,
        in_use: 0,
+       # The references of the waiters, the oldest first, and the count of
+       # the references of waiters that went away: see `drop_waiter/1`.
        queue: :queue.new(),
+       stale: 0,
        # token_ref => the monitor of the process that holds the token
        active_tokens: %{},
        # the monitor of a holder => token_ref
@@ -199,6 +206,10 @@ defmodule Web.CountingGovernor do
       {:noreply, state, time} -> {:reply, state.capacity, state, time}
     end
   end
+
+  # A call that the governor does not know: the governor ignores it, and the
+  # caller gets no answer.
+  def handle_call(_request, _from, state), do: with_lifetime({:noreply, state})
 
   @doc false
   def handle_cast(message, state), do: message |> do_cast(state) |> with_lifetime()
@@ -244,26 +255,24 @@ defmodule Web.CountingGovernor do
 
   defp stop_after(_state), do: nil
 
-  defp do_cast({:acquire, waiter_pid, waiter_ref, holder, flag}, state) do
+  # A process that is not a waiter can send an acquisition with a known
+  # reference, or with a flag that is not an array of atomics: the governor
+  # ignores it.
+  defp do_cast({:acquire, waiter_pid, waiter_ref, holder, flag}, state)
+       when is_pid(waiter_pid) and is_reference(waiter_ref) and is_pid(holder) and
+              is_reference(flag) and not is_map_key(state.waiting, waiter_ref) do
     # The abort function sets the flag before it sends its message. Thus an
     # abort that came before this call is not lost.
-    if aborted?(flag) do
-      send(waiter_pid, {:governor_rejected, waiter_ref, abort_reason()})
-      {:noreply, state}
-    else
-      monitor_ref = Process.monitor(waiter_pid)
+    case aborted?(flag) do
+      true ->
+        send(waiter_pid, {:governor_rejected, waiter_ref, abort_reason()})
+        {:noreply, state}
 
-      waiter = %{
-        waiter_ref: waiter_ref,
-        pid: waiter_pid,
-        holder: holder,
-        monitor_ref: monitor_ref
-      }
+      false ->
+        acquire(waiter_pid, waiter_ref, holder, state)
 
-      state = put_in(state.waiting[waiter_ref], waiter)
-      state = put_in(state.waiter_monitors[monitor_ref], waiter_ref)
-
-      {:noreply, maybe_grant_or_queue(waiter, state)}
+      nil ->
+        {:noreply, state}
     end
   end
 
@@ -282,7 +291,7 @@ defmodule Web.CountingGovernor do
          state
          |> Map.put(:waiting, waiting)
          |> update_in([:waiter_monitors], &Map.delete(&1, waiter.monitor_ref))
-         |> drop_waiter_from_queue(waiter_ref)}
+         |> drop_waiter()}
     end
   end
 
@@ -307,6 +316,25 @@ defmodule Web.CountingGovernor do
     end
   end
 
+  # A cast that the governor does not know.
+  defp do_cast(_message, state), do: {:noreply, state}
+
+  defp acquire(waiter_pid, waiter_ref, holder, state) do
+    monitor_ref = Process.monitor(waiter_pid)
+
+    waiter = %{
+      waiter_ref: waiter_ref,
+      pid: waiter_pid,
+      holder: holder,
+      monitor_ref: monitor_ref
+    }
+
+    state = put_in(state.waiting[waiter_ref], waiter)
+    state = put_in(state.waiter_monitors[monitor_ref], waiter_ref)
+
+    {:noreply, maybe_grant_or_queue(waiter, state)}
+  end
+
   defp do_info({:DOWN, monitor_ref, :process, _pid, _reason}, state) do
     case Map.pop(state.waiter_monitors, monitor_ref) do
       {nil, _waiter_monitors} ->
@@ -317,7 +345,7 @@ defmodule Web.CountingGovernor do
           state
           |> Map.put(:waiter_monitors, waiter_monitors)
           |> update_in([:waiting], &Map.delete(&1, waiter_ref))
-          |> drop_waiter_from_queue(waiter_ref)
+          |> drop_waiter()
 
         {:noreply, state}
     end
@@ -377,7 +405,14 @@ defmodule Web.CountingGovernor do
   end
 
   defp new_abort_flag, do: :atomics.new(1, signed: false)
-  defp aborted?(flag), do: :atomics.get(flag, 1) == 1
+
+  # `nil` for a reference that is not an array of atomics.
+  defp aborted?(flag) do
+    :atomics.get(flag, 1) == 1
+  rescue
+    ArgumentError -> nil
+  end
+
   defp abort_reason, do: Web.DOMException.abort_error()
 
   defp maybe_grant_or_queue(waiter, state) do
@@ -408,10 +443,14 @@ defmodule Web.CountingGovernor do
         {:empty, state}
 
       {{:value, waiter_ref}, queue} ->
-        # Each waiter of the queue is in `waiting`: an abort and the stop of
-        # a waiter remove it from the two places.
-        {waiter, waiting} = Map.pop!(state.waiting, waiter_ref)
-        {:waiter, waiter, %{state | queue: queue, waiting: waiting}}
+        case Map.pop(state.waiting, waiter_ref) do
+          # A waiter that went away: see `drop_waiter/1`.
+          {nil, _waiting} ->
+            pop_next_waiter(%{state | queue: queue, stale: state.stale - 1})
+
+          {waiter, waiting} ->
+            {:waiter, waiter, compact(%{state | queue: queue, waiting: waiting})}
+        end
     end
   end
 
@@ -431,13 +470,16 @@ defmodule Web.CountingGovernor do
     |> Map.put(:in_use, state.in_use + 1)
   end
 
-  defp drop_waiter_from_queue(state, waiter_ref) do
-    queue =
-      state.queue
-      |> :queue.to_list()
-      |> Enum.reject(&(&1 == waiter_ref))
-      |> :queue.from_list()
+  # An abort and the stop of a waiter remove it from `waiting` only: its
+  # reference stays in the queue, and `pop_next_waiter/1` skips it. Thus a
+  # removal costs constant time. When the queue has more such references
+  # than waiters, one pass removes them: its cost is less than two times the
+  # removals before it. Thus the queue has at most two times the waiters.
+  defp drop_waiter(state), do: compact(%{state | stale: state.stale + 1})
 
-    %{state | queue: queue}
+  defp compact(%{stale: stale, waiting: waiting} = state) when stale > map_size(waiting) do
+    %{state | queue: :queue.filter(&is_map_key(waiting, &1), state.queue), stale: 0}
   end
+
+  defp compact(state), do: state
 end

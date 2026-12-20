@@ -763,6 +763,7 @@ defmodule Web.GovernorTest do
       capacity: 1,
       in_use: 0,
       queue: :queue.new(),
+      stale: 0,
       active_tokens: %{},
       holder_monitors: %{},
       waiting: %{},
@@ -810,6 +811,45 @@ defmodule Web.GovernorTest do
 
     assert {:noreply, ^state} =
              CountingGovernor.handle_info({:DOWN, make_ref(), :process, self(), :normal}, state)
+  end
+
+  # M-12: a cast that the governor did not know stopped the governor, and
+  # its tokens and its waiters went away.
+  test "a call, a cast, and an acquisition of a wrong form do not change the governor" do
+    governor = CountingGovernor.new(1)
+    token = await(Governor.acquire(governor))
+    waiting = Governor.acquire(governor)
+    before = await_waiters(governor, 1)
+    [waiter_ref] = Map.keys(before.waiting)
+    flag = :atomics.new(1, signed: false)
+
+    for message <- [
+          :hello,
+          {:acquire, :x},
+          {:acquire, :not_a_pid, make_ref(), self(), flag},
+          # The flag is not an array of atomics.
+          {:acquire, self(), make_ref(), self(), make_ref()},
+          # The reference of a waiter that waits.
+          {:acquire, self(), waiter_ref, self(), flag}
+        ],
+        do: GenServer.cast(governor.pid, message)
+
+    assert {:timeout, _call} = catch_exit(GenServer.call(governor.pid, :hello, 0))
+    assert governor_state(governor) == before
+    assert :ok = GovernorToken.release(token)
+    assert %GovernorToken{} = await(waiting)
+  end
+
+  # M-12: an abort and the stop of a waiter read the full queue. Thus the
+  # stop of 20,000 waiters cost 24.9 times the time of 5,000.
+  test "the removal of a waiter costs constant time, also with a long queue" do
+    for removal <- [:abort, :stop] do
+      small = removal_cost(removal, 2_000)
+      large = removal_cost(removal, 4_000)
+
+      assert large < 2.5 * small,
+             "#{removal}: 2,000 removals cost #{small} reductions, 4,000 cost #{large}"
+    end
   end
 
   test "an abort of a registered waiter removes it and rejects its acquisition" do
@@ -1052,6 +1092,70 @@ defmodule Web.GovernorTest do
 
   defp governor_state(governor) do
     :sys.get_state(governor.pid)
+  end
+
+  # Returns the state of the governor when `count` acquisitions wait.
+  defp await_waiters(governor, count) do
+    state = governor_state(governor)
+    if map_size(state.waiting) == count, do: state, else: await_waiters(governor, count)
+  end
+
+  # The reductions of `count` removals of waiters (`:abort` or `:stop`) from
+  # the queue of a governor, in a new process with a large heap.
+  defp removal_cost(removal, count) do
+    parent = self()
+    tag = make_ref()
+
+    {pid, monitor} =
+      :erlang.spawn_opt(
+        fn ->
+          {:ok, state} = CountingGovernor.init(%{capacity: 1, owner: nil, linger: nil})
+          [_granted | refs] = for _index <- 0..count, do: make_ref()
+          flag = :atomics.new(1, signed: false)
+
+          # The waiter is a different process: the messages of the governor
+          # to it do not go to the mailbox of this process.
+          waiter = spawn_link(fn -> receive(do: (:stop -> :ok)) end)
+
+          state =
+            Enum.reduce([make_ref() | refs], state, fn ref, state ->
+              message = {:acquire, waiter, ref, waiter, flag}
+              {:noreply, state} = CountingGovernor.handle_cast(message, state)
+              state
+            end)
+
+          messages = Enum.map(refs, &removal_message(removal, &1, state))
+          {:reductions, before} = Process.info(self(), :reductions)
+
+          state =
+            Enum.reduce(messages, state, fn {callback, message}, state ->
+              {:noreply, state} = apply(CountingGovernor, callback, [message, state])
+              state
+            end)
+
+          {:reductions, later} = Process.info(self(), :reductions)
+          send(waiter, :stop)
+          assert :queue.is_empty(state.queue)
+          send(parent, {tag, later - before})
+        end,
+        [:monitor, min_heap_size: 1_000_000]
+      )
+
+    receive do
+      {^tag, cost} ->
+        assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}
+        cost
+
+      {:DOWN, ^monitor, :process, ^pid, reason} ->
+        exit(reason)
+    end
+  end
+
+  defp removal_message(:abort, ref, _state), do: {:handle_cast, {:abort_waiter, ref}}
+
+  defp removal_message(:stop, ref, state) do
+    waiter = state.waiting[ref]
+    {:handle_info, {:DOWN, waiter.monitor_ref, :process, waiter.pid, :killed}}
   end
 
   defp queue_length(governor) do

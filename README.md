@@ -202,7 +202,9 @@ an `AbortError`.
 
 A token belongs to the process that acquired it. When that process stops,
 also with a failure, the governor takes the token back. Thus the capacity
-cannot decrease.
+cannot decrease. An acquisition, a release, an abort, and the stop of a
+waiter cost constant time, also with a long queue. The governor ignores a
+message that it does not know.
 
 A governor from `CountingGovernor.new/1` belongs to the process that made
 it, and stops after that process. For a governor that all the processes of

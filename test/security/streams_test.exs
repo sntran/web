@@ -268,4 +268,76 @@ defmodule Web.Security.StreamsTest do
       end
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # Second-pass Informational 2: the lock of a reader is a pid
+  # ---------------------------------------------------------------------------
+
+  # The requests that a process can send with the pid of the reader.
+  defp forged_requests(reader_pid) do
+    [
+      {:read, reader_pid},
+      {:read_batch, reader_pid, 64},
+      {:byob_read, reader_pid, Uint8Array.new(ArrayBuffer.new(1)), 1},
+      {:release_lock, :reader, reader_pid}
+    ]
+  end
+
+  describe "a request that names the process of a reader (second-pass Informational 2)" do
+    test "takes no chunk, and does not release the lock" do
+      stream = stream_of(["a", "b"])
+      reader = ReadableStream.get_reader(stream)
+      pid = stream.controller_pid
+
+      task =
+        Task.async(fn ->
+          for request <- forged_requests(self()) ++ forged_requests(reader.owner_pid) do
+            :gen_statem.call(pid, request)
+          end
+        end)
+
+      assert Enum.all?(Task.await(task), &(&1 in [:ok, {:error, :not_locked_by_reader}]))
+      assert ReadableStream.locked?(stream)
+      assert Web.await(ReadableStreamDefaultReader.read(reader)) == %{value: "a", done: false}
+    end
+
+    test "with the pid of the reader in its from takes no chunk" do
+      stream = stream_of(["a"])
+      reader = ReadableStream.get_reader(stream)
+      tag = make_ref()
+
+      # The reply goes to the reader: the test is that process.
+      send(stream.controller_pid, {:"$gen_call", {self(), tag}, {:read, self()}})
+      assert_receive {^tag, {:error, :not_locked_by_reader}}
+      assert Web.await(ReadableStreamDefaultReader.read(reader)) == %{value: "a", done: false}
+    end
+
+    property "a reader gets each chunk while a different process sends requests with its pid" do
+      check all(
+              chunks <- list_of(binary(min_length: 1), min_length: 1, max_length: 10),
+              forged <- list_of(integer(0..3), max_length: 20),
+              max_runs: 50
+            ) do
+        stream = stream_of(chunks)
+        reader = ReadableStream.get_reader(stream)
+        pid = stream.controller_pid
+        requests = forged_requests(self())
+
+        forger =
+          Task.async(fn ->
+            for index <- forged, do: :gen_statem.call(pid, Enum.at(requests, index))
+          end)
+
+        values =
+          for _chunk <- chunks do
+            %{value: value, done: false} = Web.await(ReadableStreamDefaultReader.read(reader))
+            value
+          end
+
+        assert Enum.all?(Task.await(forger), &(&1 in [:ok, {:error, :not_locked_by_reader}]))
+        assert values == chunks
+        assert ReadableStream.locked?(stream)
+      end
+    end
+  end
 end

@@ -82,9 +82,11 @@ defmodule Web.Internal.ReadableByteStreamTee do
   @impl true
   def init({source, caller}) do
     case ReadableStream.__get_reader__(source) do
-      :ok ->
+      {:ok, lock} ->
         state = %{
           source: source,
+          # The reference of the reader lock: the reads name it.
+          lock: lock,
           caller: Process.monitor(caller),
           branches: nil,
           # The kind of the reader of the source: `:default` or `:byob`.
@@ -194,7 +196,7 @@ defmodule Web.Internal.ReadableByteStreamTee do
   defp pull_with_default_reader(state) do
     case use_reader(state, :default) do
       {:ok, state} ->
-        id = :gen_statem.send_request(state.source, {:read, self()})
+        id = :gen_statem.send_request(state.source, {:read, state.lock})
         %{state | read: {id, :default}}
 
       :released ->
@@ -205,7 +207,7 @@ defmodule Web.Internal.ReadableByteStreamTee do
   defp pull_with_byob_reader(index, request, state) do
     case use_reader(state, :byob) do
       {:ok, state} ->
-        id = :gen_statem.send_request(state.source, {:byob_read, self(), request.view, 1})
+        id = :gen_statem.send_request(state.source, {:byob_read, state.lock, request.view, 1})
         %{state | read: {id, {:byob, index, request}}}
 
       :released ->
@@ -222,9 +224,9 @@ defmodule Web.Internal.ReadableByteStreamTee do
   defp use_reader(state, kind) do
     mode = if kind == :byob, do: [mode: "byob"], else: []
 
-    with :ok <- ReadableStream.release_lock(state.source, self()),
-         :ok <- ReadableStream.__get_reader__(state.source, mode) do
-      {:ok, %{state | reader: kind, closed_request: wait_closed(state.source)}}
+    with :ok <- ReadableStream.release_lock(state.source, state.lock),
+         {:ok, lock} <- ReadableStream.__get_reader__(state.source, mode) do
+      {:ok, %{state | reader: kind, lock: lock, closed_request: wait_closed(state.source)}}
     else
       _released -> :released
     end

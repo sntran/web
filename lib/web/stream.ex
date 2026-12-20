@@ -97,6 +97,13 @@ defmodule Web.Stream do
   @sent :"$web_sent"
   @sequence_forms [@fence, @fenced, @sent]
 
+  # The reference of the reader lock of the stream: a request of the reader
+  # names its lock, not its process. Only the process that took the lock
+  # has the reference. A process can name the process of a reader, thus a
+  # pid cannot tell the reader.
+  defguardp is_reader_lock(lock, data)
+            when is_reference(lock) and lock == :erlang.map_get(:reader_ref, data)
+
   # ---------------------------------------------------------------------------
   # Engine data
   # ---------------------------------------------------------------------------
@@ -1374,35 +1381,35 @@ defmodule Web.Stream do
 
   # A read of an algorithm of this library, for example a tee or a pipe,
   # while a size function runs: see "The size function of an enqueue".
-  defp handle_common({:call, from}, {:read, pid} = read, state, %{sizing: sizing} = data)
+  defp handle_common({:call, from}, {:read, lock} = read, state, %{sizing: sizing} = data)
        when map_size(sizing) > 0 and data.type in [:producer, :producer_consumer] do
-    if state == :readable and pid == data.reader_pid and :queue.is_empty(data.queue),
+    if state == :readable and is_reader_lock(lock, data) and :queue.is_empty(data.queue),
       do: {:keep_state, hold_read(data, from, read)},
-      else: handle_read_request(from, pid, state, data)
+      else: handle_read_request(from, lock, state, data)
   end
 
   # Read a chunk
-  defp handle_common({:call, from}, {:read, pid}, state, data)
+  defp handle_common({:call, from}, {:read, lock}, state, data)
        when data.type in [:producer, :producer_consumer] do
-    handle_read_request(from, pid, state, data)
+    handle_read_request(from, lock, state, data)
   end
 
-  defp handle_common({:call, from}, {:read_batch, pid, max}, state, data)
+  defp handle_common({:call, from}, {:read_batch, lock, max}, state, data)
        when data.type in [:producer, :producer_consumer] do
-    handle_read_batch(from, pid, max, state, data)
+    handle_read_batch(from, lock, max, state, data)
   end
 
-  defp handle_common({:call, from}, {:byob_read, pid, view, min}, state, data)
+  defp handle_common({:call, from}, {:byob_read, lock, view, min}, state, data)
        when data.type in [:producer, :producer_consumer] do
-    handle_byob_read_request(from, pid, view, min, state, data)
+    handle_byob_read_request(from, lock, view, min, state, data)
   end
 
   # The release of the lock of one side. The two sides of a transform stream
   # have separate locks, thus the caller names the side. A release by a
   # process that does not hold the lock has no effect, as in the Streams
   # Standard.
-  defp handle_common({:call, from}, {:release_lock, :reader, pid}, _state, data) do
-    if pid == data.reader_pid do
+  defp handle_common({:call, from}, {:release_lock, :reader, lock}, _state, data) do
+    if is_reader_lock(lock, data) do
       if(data.reader_ref, do: Process.demonitor(data.reader_ref, [:flush]))
       data = release_closed_promise(data)
 
@@ -1415,7 +1422,7 @@ defmodule Web.Stream do
         |> :queue.to_list()
         |> Enum.map(&{:reply, &1, {:error, :not_locked_by_reader}})
 
-      {data, closed_actions} = release_closed_waiters(data, :reader, pid)
+      {data, closed_actions} = release_closed_waiters(data, :reader, data.reader_pid)
 
       new_data = %{
         data
@@ -1717,7 +1724,7 @@ defmodule Web.Stream do
         %{sink: pid} -> {pid, :writer}
       end
 
-    _released = call(original, {:release_lock, side, self()}, :ok)
+    _released = call(original, {:release_lock, side, transfer_holder(transfer, side)}, :ok)
     {:stop, :normal, data}
   end
 
@@ -1825,9 +1832,12 @@ defmodule Web.Stream do
     writable_desired_size =
       if(state in [:closed, :errored], do: nil, else: internal_desired_size(data))
 
+    # The reference of the reader lock stays in the stream: only the reader
+    # has it.
     slots =
       data
       |> Map.from_struct()
+      |> Map.delete(:reader_ref)
       |> Map.put(:state, state)
       |> Map.put(:desired_size, slot_desired_size(data, state))
       |> Map.put(:readable_desired_size, readable_desired_size)
@@ -2318,9 +2328,9 @@ defmodule Web.Stream do
   # `{monitors, reads}`.
   # ---------------------------------------------------------------------------
 
-  defp reader_request(from, {:read, pid}, state, data)
+  defp reader_request(from, {:read, lock}, state, data)
        when data.type in [:producer, :producer_consumer],
-       do: handle_read_request(from, pid, state, data)
+       do: handle_read_request(from, lock, state, data)
 
   defp reader_request(from, message, state, data),
     do: handle_common({:call, from}, message, state, data)
@@ -2460,12 +2470,11 @@ defmodule Web.Stream do
     {:keep_state, disturbed_data, [{:reply, from, {:error, {:errored, data.error_reason}}}]}
   end
 
-  defp handle_read_request(from, pid, _state, data) when pid != data.reader_pid do
+  defp handle_read_request(from, lock, _state, data) when not is_reader_lock(lock, data) do
     {:keep_state_and_data, [{:reply, from, {:error, :not_locked_by_reader}}]}
   end
 
-  defp handle_read_request(from, pid, _state, %{reader_mode: :byob} = data)
-       when pid == data.reader_pid do
+  defp handle_read_request(from, _lock, _state, %{reader_mode: :byob}) do
     {:keep_state_and_data, [{:reply, from, {:error, :not_locked_by_reader}}]}
   end
 
@@ -2513,8 +2522,8 @@ defmodule Web.Stream do
   # pulls: the stream pulls only as the Streams Standard specifies. Thus a
   # batch has more than one chunk only when the source enqueues more than
   # one chunk for one pull, or when the high water mark is above 1.
-  defp handle_read_batch(from, pid, max, state, data)
-       when pid == data.reader_pid and data.reader_mode != :byob and state != :errored and
+  defp handle_read_batch(from, lock, max, state, data)
+       when is_reader_lock(lock, data) and data.reader_mode != :byob and state != :errored and
               is_nil(data.bytes) do
     data = %{data | disturbed: true}
 
@@ -2525,8 +2534,8 @@ defmodule Web.Stream do
     end
   end
 
-  defp handle_read_batch(from, pid, _max, state, data) do
-    handle_read_request(from, pid, state, data)
+  defp handle_read_batch(from, lock, _max, state, data) do
+    handle_read_request(from, lock, state, data)
   end
 
   defp pop_queued_chunks(from, max, data) do
@@ -2580,8 +2589,8 @@ defmodule Web.Stream do
     {:keep_state, disturbed_data, [{:reply, from, {:error, {:errored, data.error_reason}}}]}
   end
 
-  defp handle_byob_read_request(from, pid, view, min, state, data)
-       when pid == data.reader_pid and data.reader_mode == :byob do
+  defp handle_byob_read_request(from, lock, view, min, state, data)
+       when is_reader_lock(lock, data) and data.reader_mode == :byob do
     data
     |> Map.put(:disturbed, true)
     |> ByteStreamController.pull_into(state, from, view, min)
@@ -5316,12 +5325,17 @@ defmodule Web.Stream do
   # (two messages).
   # ---------------------------------------------------------------------------
 
+  # The reader lock names the reader. The writer lock of a transfer names
+  # its process.
+  defp transfer_holder(%{lock: lock}, :reader), do: lock
+  defp transfer_holder(_transfer, :writer), do: self()
+
   defp transfer_lock(nil), do: {:ok, nil}
 
   defp transfer_lock({:source, pid}) do
     case call(pid, {:get_reader, self()}, {:error, :released}) do
-      {:ok, _lock} ->
-        transfer = %{source: pid, monitor: Process.monitor(pid), read: nil, held: nil}
+      {:ok, lock} ->
+        transfer = %{source: pid, lock: lock, monitor: Process.monitor(pid), read: nil, held: nil}
         {:ok, read_ahead(transfer)}
 
       {:error, _reason} ->
@@ -5364,7 +5378,7 @@ defmodule Web.Stream do
 
   defp read_ahead(transfer) do
     ref = make_ref()
-    send(transfer.source, {:"$gen_call", {self(), ref}, {:read, self()}})
+    send(transfer.source, {:"$gen_call", {self(), ref}, {:read, transfer.lock}})
     %{transfer | read: ref}
   end
 

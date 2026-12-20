@@ -506,10 +506,10 @@ defmodule Web.ReadableByteStreamTest do
 
       # A request that names a process with no BYOB lock: the default lock
       # of this process, and no lock.
-      :ok = ReadableStream.__get_reader__(pid)
-      read = {:byob_read, self(), view(1), 1}
+      {:ok, lock} = ReadableStream.__get_reader__(pid)
+      read = {:byob_read, lock, view(1), 1}
       assert :gen_statem.call(pid, read) == {:error, :not_locked_by_reader}
-      :ok = ReadableStream.release_lock(pid)
+      :ok = ReadableStream.release_lock(pid, lock)
       assert :gen_statem.call(pid, read) == {:error, :not_locked_by_reader}
     end
 

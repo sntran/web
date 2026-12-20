@@ -82,7 +82,7 @@ defmodule Web.StreamLifetimeTest do
       assert ReadableStream.disturbed?(stream)
       assert await(ReadableStream.cancel(stream)) == :ok
       assert ReadableStream.get_desired_size(stream.controller_pid) == nil
-      assert ReadableStream.release_lock(stream.controller_pid) == :ok
+      assert ReadableStream.release_lock(stream.controller_pid, make_ref()) == :ok
 
       assert_raise TypeError, ~r/The stream is not available/, fn ->
         ReadableStream.get_reader(stream)

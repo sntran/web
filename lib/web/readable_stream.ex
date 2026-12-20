@@ -838,12 +838,10 @@ defmodule Web.ReadableStream do
 
   @doc false
   # The lock of a reader for this process on the stream process `pid`, with
-  # no reader struct: `:ok` or `{:error, reason}`.
+  # no reader struct: `{:ok, lock}` with the reference of the lock, or
+  # `{:error, reason}`. The requests of the reader name the lock.
   def __get_reader__(pid, opts \\ []) when is_pid(pid) and is_list(opts) do
-    case lock_reader(pid, reader_mode_from_options(opts)) do
-      {:ok, _lock} -> :ok
-      {:error, reason} -> {:error, reason}
-    end
+    lock_reader(pid, reader_mode_from_options(opts))
   end
 
   @doc false
@@ -920,32 +918,17 @@ defmodule Web.ReadableStream do
   end
 
   @doc false
-  # A batch read of `max` chunks at most, for the lock of `owner`. See the
+  # A batch read of `max` chunks at most, for the reader lock `lock`. See the
   # request `:read_batch` of `Web.Stream`. The answer is `{:chunks, list}`,
   # `{:ok, chunk}`, `:done`, or `{:error, reason}`.
-  def read_batch(pid, owner, max) when is_pid(pid) and is_integer(max) and max > 0 do
-    Web.Stream.request(pid, {:read_batch, owner, max}, {:error, :not_locked_by_reader})
+  def read_batch(pid, lock, max) when is_pid(pid) and is_integer(max) and max > 0 do
+    Web.Stream.request(pid, {:read_batch, lock, max}, {:error, :not_locked_by_reader})
   end
 
   @doc false
-  # The release of the reader lock of `owner` on the stream process `pid`.
-  def release_lock(pid, owner \\ self()) do
-    Web.Stream.call(pid, {:release_lock, :reader, owner}, :ok)
-  end
-
-  @doc false
-  # The promise `closed` of a reader.
-  def reader_closed(pid, owner) do
-    Web.Stream.promise_call(pid, {:wait_closed, :reader, owner}, :ok, fn
-      :ok ->
-        {:ok, :ok}
-
-      {:error, {:errored, reason}} ->
-        {:error, reason}
-
-      {:error, :lock_released} ->
-        {:error, %TypeError{message: "This reader is no longer locked."}}
-    end)
+  # The release of the reader lock `lock` on the stream process `pid`.
+  def release_lock(pid, lock) do
+    Web.Stream.call(pid, {:release_lock, :reader, lock}, :ok)
   end
 
   @doc false
@@ -1270,7 +1253,7 @@ defmodule Web.ReadableStream do
         ready.(:ok)
 
         # The pipe releases its locks before its promise settles.
-        case ReadableStreamPipe.run(reader.controller_pid, writer.controller_pid, options) do
+        case ReadableStreamPipe.run(reader, writer.controller_pid, options) do
           :ok -> resolve.(:ok)
           {:error, reason} -> reject.(reason)
         end
@@ -1401,7 +1384,7 @@ defmodule Web.ReadableStream do
     end
   end
 
-  defp release_reader_lock(reader), do: release_lock(reader.controller_pid)
+  defp release_reader_lock(reader), do: release_lock(reader.controller_pid, reader.lock)
 end
 
 defimpl Enumerable, for: Web.ReadableStream do

@@ -470,7 +470,7 @@ defmodule Web.Body do
   # The steps of "consume body" that run before the function returns: the
   # check "unusable", and "get a reader". Returns `{:bytes, binary}` for a
   # body with its bytes in memory, `{:held, lazy}` for a body that a
-  # process holds, `{:reader, pid, owner}` for a stream process, or
+  # process holds, `{:reader, pid, lock}` for a stream process, or
   # `{:error, reason}`.
   defp acquire(nil), do: {:bytes, ""}
   defp acquire(body) when is_binary(body), do: {:bytes, body}
@@ -512,9 +512,9 @@ defmodule Web.Body do
     owner = Web.Promise.owner()
 
     with false <- Web.Stream.call(pid, :disturbed?, {:error, :released}),
-         {:ok, _lock} <- Web.Stream.call(pid, {:get_reader, owner}, {:error, :released}) do
+         {:ok, lock} <- Web.Stream.call(pid, {:get_reader, owner}, {:error, :released}) do
       :ok = Web.Stream.call(pid, :disturb, :ok)
-      {:reader, pid, owner}
+      {:reader, pid, lock}
     else
       {:error, :already_locked} -> {:error, Web.TypeError.exception(@locked_message)}
       {:error, :released} -> {:error, :released}
@@ -542,8 +542,8 @@ defmodule Web.Body do
   defp read_acquired({:bytes, binary}, _limit), do: {:ok, binary}
   defp read_acquired({:held, lazy}, _limit), do: LazyStream.take_held(lazy)
 
-  defp read_acquired({:reader, pid, owner}, limit),
-    do: read_stream_chunks(pid, owner, [], 0, limit)
+  defp read_acquired({:reader, pid, lock}, limit),
+    do: read_stream_chunks(pid, lock, [], 0, limit)
 
   # A read from an errored stream rejects with the error of the stream, as
   # the Streams Standard specifies. A stream that stopped in the middle of a
@@ -559,28 +559,28 @@ defmodule Web.Body do
   # them, thus the source can work ahead. The reader keeps its lock at the
   # end, as in the Fetch Standard. `size` is the number of bytes that the
   # read has. More bytes than the setting `:max_body_size` stop the read.
-  defp read_stream_chunks(pid, owner, acc, size, limit) do
-    case Web.ReadableStream.read_batch(pid, owner, 64) do
-      {:chunks, chunks} -> add_chunks(pid, owner, chunks, acc, size, limit)
-      {:ok, chunk} -> add_chunks(pid, owner, [chunk], acc, size, limit)
+  defp read_stream_chunks(pid, lock, acc, size, limit) do
+    case Web.ReadableStream.read_batch(pid, lock, 64) do
+      {:chunks, chunks} -> add_chunks(pid, lock, chunks, acc, size, limit)
+      {:ok, chunk} -> add_chunks(pid, lock, [chunk], acc, size, limit)
       :done -> {:ok, join_chunks(acc)}
       {:error, reason} -> {:error, stream_error(reason)}
     end
   end
 
-  defp add_chunks(pid, owner, [], acc, size, limit),
-    do: read_stream_chunks(pid, owner, acc, size, limit)
+  defp add_chunks(pid, lock, [], acc, size, limit),
+    do: read_stream_chunks(pid, lock, acc, size, limit)
 
   # The Fetch Standard requires a `Uint8Array` chunk. A binary and iodata
   # are the forms of bytes of Elixir, and a `Web.ArrayBuffer` is accepted
   # also: see `Web.Internal.Bytes`. Each other chunk gives a `TypeError`.
-  defp add_chunks(pid, owner, [chunk | chunks], acc, size, limit) do
+  defp add_chunks(pid, lock, [chunk | chunks], acc, size, limit) do
     case Bytes.to_binary(chunk) do
       {:ok, binary} when size + byte_size(binary) > limit ->
         stop_read(pid, limit)
 
       {:ok, binary} ->
-        add_chunks(pid, owner, chunks, [binary | acc], size + byte_size(binary), limit)
+        add_chunks(pid, lock, chunks, [binary | acc], size + byte_size(binary), limit)
 
       :error ->
         {:error, chunk_error()}

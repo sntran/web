@@ -447,15 +447,15 @@ defmodule Web.QueuingStrategyTest do
       old =
         Task.async(fn ->
           reader = ReadableStream.get_reader(stream)
-          request = :gen_statem.send_request(pid, {:read, self()})
+          request = :gen_statem.send_request(pid, {:read, reader.lock})
           Reader.release_lock(reader)
           send(test, :released)
           :gen_statem.receive_response(request, 5_000)
         end)
 
       assert_receive :released
-      _reader = ReadableStream.get_reader(stream)
-      request = :gen_statem.send_request(pid, {:read, self()})
+      reader = ReadableStream.get_reader(stream)
+      request = :gen_statem.send_request(pid, {:read, reader.lock})
       send(sizer, :return)
       assert_receive {:enqueued, :ok}
 

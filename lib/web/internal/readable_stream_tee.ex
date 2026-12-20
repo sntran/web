@@ -81,9 +81,11 @@ defmodule Web.Internal.ReadableStreamTee do
   @impl true
   def init({source, caller, clone?}) do
     case ReadableStream.__get_reader__(source) do
-      :ok ->
+      {:ok, lock} ->
         state = %{
           source: source,
+          # The reference of the reader lock: the reads name it.
+          lock: lock,
           clone?: clone?,
           # The process that makes the branches. If it stops before it gives
           # the branches, no process can use this tee.
@@ -202,7 +204,7 @@ defmodule Web.Internal.ReadableStreamTee do
   end
 
   defp start_read(state) do
-    request = :gen_statem.send_request(state.source, {:read, self()})
+    request = :gen_statem.send_request(state.source, {:read, state.lock})
     %{state | request: request, pull_wanted?: false}
   end
 

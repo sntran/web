@@ -9,7 +9,10 @@ defmodule Web.ReadableStreamDefaultReader do
 
   The lock belongs to the reader, not to its process: a reader that
   released its lock has no effect on the stream, also when the same
-  process has a new reader.
+  process has a new reader. The stream identifies the lock by a reference
+  that only the reader struct has: a process that knows the pid of the
+  reader, but does not have the reader, cannot read from the stream or
+  release the lock.
   """
   defstruct [:controller_pid, :owner_pid, :lock]
 
@@ -73,7 +76,7 @@ defmodule Web.ReadableStreamDefaultReader do
   def read(%__MODULE__{controller_pid: pid} = reader) do
     Web.Stream.read_call(
       pid,
-      as_reader(reader, {:read, owner(reader)}),
+      as_reader(reader, {:read, reader.lock}),
       {:error, :not_locked_by_reader},
       &read_result/1
     )
@@ -90,7 +93,7 @@ defmodule Web.ReadableStreamDefaultReader do
   def read_now(%__MODULE__{controller_pid: pid} = reader) do
     pid
     |> Web.Stream.request(
-      as_reader(reader, {:read, owner(reader)}),
+      as_reader(reader, {:read, reader.lock}),
       {:error, :not_locked_by_reader}
     )
     |> read_result()
@@ -105,7 +108,7 @@ defmodule Web.ReadableStreamDefaultReader do
   # with the rejection reason of a read.
   def read_batch_now(%__MODULE__{controller_pid: pid} = reader, max) do
     pid
-    |> ReadableStream.read_batch(owner(reader), max)
+    |> ReadableStream.read_batch(reader.lock, max)
     |> batch_result()
   end
 
@@ -125,15 +128,11 @@ defmodule Web.ReadableStreamDefaultReader do
 
   defp read_result({:error, {:errored, reason}}), do: {:error, reason}
 
-  # The process that has the lock. A reader from `get_reader/1` has it in
-  # the struct, thus each process can use the reader.
-  defp owner(%__MODULE__{owner_pid: owner}) when is_pid(owner), do: owner
-  defp owner(%__MODULE__{}), do: self()
-
   # A request of this reader. A reader from `Web.ReadableStream.get_reader/1`
   # has the reference of its lock: a reader that released its lock has no
-  # effect on the stream, also when the same process has a new reader.
-  defp as_reader(%__MODULE__{lock: nil}, message), do: message
+  # effect on the stream, also when the same process has a new reader. The
+  # stream does not accept the pid of a process as a reader: each process
+  # can name a pid. A reader with no reference has no effect.
   defp as_reader(%__MODULE__{lock: lock}, message), do: {:as_reader, lock, message}
 
   @doc """
@@ -142,12 +141,8 @@ defmodule Web.ReadableStreamDefaultReader do
 
   A second call, or a call after a new reader took the lock, has no effect.
   """
-  def release_lock(%__MODULE__{lock: nil, controller_pid: pid} = reader) do
-    ReadableStream.release_lock(pid, owner(reader))
-  end
-
   def release_lock(%__MODULE__{controller_pid: pid} = reader) do
-    Web.Stream.call(pid, as_reader(reader, {:release_lock, :reader, owner(reader)}), :ok)
+    Web.Stream.call(pid, as_reader(reader, {:release_lock, :reader, reader.lock}), :ok)
   end
 
   @doc """
@@ -163,10 +158,6 @@ defmodule Web.ReadableStreamDefaultReader do
   that time, each call gives a new promise that is rejected with
   `Web.TypeError`. Thus the stream keeps no promise of a released lock.
   """
-  def closed(%__MODULE__{lock: nil, controller_pid: pid} = reader) do
-    ReadableStream.reader_closed(pid, owner(reader))
-  end
-
   def closed(%__MODULE__{controller_pid: pid, lock: lock}) do
     case Web.Stream.call(pid, {:reader_closed, lock}, :gone) do
       %Web.Promise{} = promise -> promise
@@ -184,10 +175,6 @@ defmodule Web.ReadableStreamDefaultReader do
   released its lock gives a promise that rejects with `Web.TypeError`.
   """
   def cancel(reader, reason \\ nil)
-
-  def cancel(%__MODULE__{lock: nil, controller_pid: pid}, reason) do
-    ReadableStream.__cancel__(pid, reason)
-  end
 
   def cancel(%__MODULE__{controller_pid: pid} = reader, reason) do
     Web.Stream.promise_call(pid, as_reader(reader, {:terminate, :cancel, reason}), :ok, fn

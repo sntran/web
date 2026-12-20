@@ -65,30 +65,18 @@ defmodule Web.ReadableStreamReaderTest do
     end
   end
 
+  # The process of a reader is not its lock: each process can name a pid.
   describe "a reader with no reference of its lock" do
-    test "has the lock of its process" do
+    test "has no effect on the stream, also in the process that holds the lock" do
       {stream, _controller} = readable()
-      :ok = ReadableStream.__get_reader__(stream.controller_pid)
-      reader = %Reader{controller_pid: stream.controller_pid}
-      closed = Reader.closed(reader)
+      {:ok, _lock} = ReadableStream.__get_reader__(stream.controller_pid)
+      reader = %Reader{controller_pid: stream.controller_pid, owner_pid: self()}
 
-      assert :ok = await(Reader.cancel(reader, :stop))
-      assert await(closed) == :ok
+      assert %Web.TypeError{} = rejection(Reader.read(reader))
+      assert %Web.TypeError{} = rejection(Reader.cancel(reader, :stop))
+      assert %Web.TypeError{} = rejection(Reader.closed(reader))
       :ok = Reader.release_lock(reader)
-      refute ReadableStream.locked?(stream)
-    end
-
-    test "gets the error of the stream, or a TypeError after the release, from closed" do
-      {stream, controller} = readable()
-      :ok = ReadableStream.__get_reader__(stream.controller_pid)
-      reader = %Reader{controller_pid: stream.controller_pid}
-      closed = Reader.closed(reader)
-      :ok = Reader.release_lock(reader)
-      assert %Web.TypeError{} = rejection(closed)
-
-      :ok = ReadableStream.__get_reader__(stream.controller_pid)
-      Controller.error(controller, :failed)
-      assert rejection(Reader.closed(reader)) == :failed
+      assert ReadableStream.locked?(stream)
     end
   end
 

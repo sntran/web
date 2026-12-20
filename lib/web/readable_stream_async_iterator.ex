@@ -58,7 +58,7 @@ defmodule Web.ReadableStreamAsyncIterator do
     # stream gets the reads of one process in their sequence.
     Web.Stream.read_call(
       reader.controller_pid,
-      {:read, reader.owner_pid},
+      {:read, reader.lock},
       :finished,
       &next_result(&1, reader)
     )

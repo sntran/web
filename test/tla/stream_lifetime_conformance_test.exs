@@ -140,7 +140,10 @@ defmodule Web.TLA.StreamLifetimeConformanceTest do
 
   defp run({:lock, proc}, model, queue, system) do
     if SpecModel.enabled?(model, "Lock", [to_string(proc)]) do
-      result = call(system, proc, fn -> ReadableStream.__get_reader__(system.pid) end)
+      result =
+        call(system, proc, fn ->
+          with {:ok, _lock} <- ReadableStream.__get_reader__(system.pid), do: :ok
+        end)
 
       checked(result, :ok, model, queue, system, fn ->
         {SpecModel.step!(model, "Lock", [to_string(proc)]), queue}
@@ -152,7 +155,7 @@ defmodule Web.TLA.StreamLifetimeConformanceTest do
 
   defp run({:unlock, proc}, model, queue, system) do
     if SpecModel.enabled?(model, "Unlock", [to_string(proc)]) do
-      result = call(system, proc, fn -> ReadableStream.release_lock(system.pid) end)
+      result = call(system, proc, fn -> StreamEngine.release_reader(system.pid) end)
 
       checked(result, :ok, model, queue, system, fn ->
         {SpecModel.step!(model, "Unlock", [to_string(proc)]), queue}

@@ -3278,6 +3278,13 @@ All notable changes to this project are documented in this file.
   The promise keeps its identity while it lives, as the Streams Standard
   specifies. The specification `tla/ReleasedLock.tla` has the design
   (audit M-17).
+- A stream identifies the lock of a reader by a reference, not by a pid.
+  Before, the stream compared the pid in a request with the pid of the
+  reader: a process that knew that pid could read chunks from the stream,
+  or release the lock, with a direct message. Now each request has the
+  reference of the lock, which only the reader struct has: a request with
+  a different value gets `{:error, :not_locked_by_reader}` and takes no
+  chunk (audit second-pass Informational 2).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

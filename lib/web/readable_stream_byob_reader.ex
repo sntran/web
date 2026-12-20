@@ -89,7 +89,7 @@ defmodule Web.ReadableStreamBYOBReader do
 
     case view_refusal(view, min) do
       nil ->
-        message = as_reader(reader, {:byob_read, reader.owner_pid, view, min})
+        message = as_reader(reader, {:byob_read, reader.lock, view, min})
         Web.Stream.read_call(pid, message, {:error, :not_locked_by_reader}, &read_result/1)
 
       error ->
@@ -153,7 +153,7 @@ defmodule Web.ReadableStreamBYOBReader do
   """
   @spec release_lock(t()) :: :ok
   def release_lock(%__MODULE__{controller_pid: pid} = reader) do
-    Web.Stream.call(pid, as_reader(reader, {:release_lock, :reader, reader.owner_pid}), :ok)
+    Web.Stream.call(pid, as_reader(reader, {:release_lock, :reader, reader.lock}), :ok)
   end
 
   @doc """

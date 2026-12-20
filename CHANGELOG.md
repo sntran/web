@@ -3342,6 +3342,13 @@ All notable changes to this project are documented in this file.
   carry a snapshot. Code that read a variable of the sender in a listener
   must put the value in the message: see the README and
   `examples/cluster_auth_sync.exs` (audit L-8).
+- The documentation of `Web.WebSocket` and the README tell that on a
+  `ws:` URL the user and the password of the URL go as cleartext in the
+  authentication fetch after a 401. The behavior does not change: the
+  WebSockets Standard changes `ws:` to `http:`, and the steps of the Fetch
+  Standard for the credentials do not examine the scheme. Put credentials
+  only in a `wss:` URL. Node.js 22 (undici) never sends the credentials
+  of the URL (audit first pass Informational 5).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

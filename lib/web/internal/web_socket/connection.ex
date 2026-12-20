@@ -75,6 +75,13 @@ defmodule Web.Internal.WebSocket.Connection do
   # server did not process, and the HTTP/1.1 of a server with no extended
   # CONNECT, keep the field. No error and no log has the password.
   #
+  # The steps do not examine the scheme: the WebSockets Standard changes
+  # `ws` to `http`, and the Fetch Standard sends the credentials of an
+  # `http:` URL in the authentication fetch. Thus on `ws:` the field goes
+  # as cleartext. The documentation tells the user to put credentials only
+  # in a `wss:` URL. Node.js 22 (undici) does no authentication fetch: it
+  # does not send the credentials of the URL.
+  #
   # On HTTP/1.1, the new request goes on the connection of the 401 when
   # the connection can take it, as in a browser: the 401 is persistent (no
   # `Connection: close`), its body has a `Content-Length` or the chunked

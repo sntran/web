@@ -48,7 +48,10 @@ defmodule Web.WebSocket do
   status 401 then gives one new request with `Authorization: Basic` and
   the user and the password of the URL (the "authentication fetch" of the
   Fetch Standard), on a new connection or on a new tunnel of HTTP/2. A
-  second 401 fails the connection.
+  second 401 fails the connection. On `ws:`, the connection has no TLS:
+  the user and the password go over the network as cleartext, as for a
+  fetch of an `http:` URL. The Standards permit it: put credentials only
+  in a `wss:` URL.
 
   The socket offers the extension `permessage-deflate` (RFC 7692), as the
   browsers do, and accepts each parameter of the RFC in the response.

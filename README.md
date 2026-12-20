@@ -1211,6 +1211,14 @@ persistent and its body (a `Content-Length` or the chunked coding, of
 64 KiB at most) came completely, as in a browser. Else it goes on a new
 connection.
 
+A `ws:` URL has no TLS. The WebSockets Standard changes `ws:` to `http:`
+for the fetch, and the steps of the Fetch Standard for the credentials do
+not examine the scheme: on `ws:`, the user and the password thus go over
+the network as cleartext (Base64 is not an encryption), as for a fetch of
+an `http:` URL. Put credentials only in a `wss:` URL. Node.js 22 (undici)
+does not do the authentication fetch: it never sends the credentials of
+the URL, and a 401 fails the connection.
+
 With the setting `:http_protocols`, a WebSocket can use HTTP/2 (RFC 8441):
 
 | Setting | Transport of a WebSocket |

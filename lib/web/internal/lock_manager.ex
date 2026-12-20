@@ -76,7 +76,10 @@ defmodule Web.Internal.LockManager do
   # only its own request. The answer of the signal comes later as a
   # message:
   #
-  #   * `:ok`: the lock manager gets the abort as a message;
+  #   * `{:ok, token}`: the lock manager gets the abort as a message. The
+  #     cast that stops the subscription must have the token. When the
+  #     request does not wait any more, the lock manager sends that cast at
+  #     once: thus each subscription ends at the process of the signal;
   #   * `{:error, :aborted}`: the signal aborted after the check of the
   #     calling process. The lock manager removes the request, as for an
   #     abort.
@@ -91,12 +94,13 @@ defmodule Web.Internal.LockManager do
   #
   # An abort message has the reference of the signal, and each process
   # that has the signal knows it. Thus the lock manager uses an abort
-  # message only when the store of the reasons
-  # (`Web.AbortSignal.Reasons`) has the reason of that signal: the signal
-  # puts its reason there before it sends its abort messages. The promise
-  # rejects with the reason of the store. When the store has no reason,
-  # the monitor message of the process of the signal ends the request: the
-  # process stops after the abort.
+  # message for a request only when the store of the reasons
+  # (`Web.AbortSignal.Reasons`) has the reason that the process of its
+  # signal wrote: the signal puts its reason there before it sends its
+  # abort messages, and only that process can write a reason with its pid.
+  # The promise rejects with the reason of the store. When the store has no
+  # reason, the monitor message of the process of the signal ends the
+  # request: the process stops after the abort.
   #
   # ## The stops
   #
@@ -441,12 +445,8 @@ defmodule Web.Internal.LockManager do
   # abort after the grant. The reason comes from the store of the reasons:
   # see "The signal".
   def handle_info({:abort, signal_ref, _reason}, state)
-      when is_map_key(state.signals, signal_ref) do
-    case Reasons.get(signal_ref) do
-      nil -> {:noreply, state}
-      reason -> {:noreply, abort_signal(state, signal_ref, reason)}
-    end
-  end
+      when is_map_key(state.signals, signal_ref),
+      do: {:noreply, abort_signal(state, signal_ref)}
 
   # A monitor message of a monitor that the lock manager did not make, or
   # that it stopped, has no effect.
@@ -520,21 +520,21 @@ defmodule Web.Internal.LockManager do
 
   # The lock manager subscribes to the signal of a request that waits, with
   # no wait: see "The signal". The process of the signal gets the call
-  # `{:subscribe, pid}` of `Web.AbortSignal.subscribe/1`, and the cast
-  # `{:unsubscribe, pid}` of `Web.AbortSignal.unsubscribe/1` stops the
-  # subscription. The cast comes after the call, thus it stops the
-  # subscription also before the answer.
+  # `:subscribe` of `Web.AbortSignal.subscribe/1`, and answers with a
+  # token. The cast of `Web.AbortSignal.unsubscribe/1` with that token
+  # stops the subscription. The token is `nil` until the answer comes.
   defp subscribe(state, request) do
     case signal_process(request.signal) do
       {pid, signal_ref} ->
-        subscribing =
-          :gen_server.send_request(pid, {:subscribe, self()}, request.ref, state.subscribing)
+        label = {request.ref, pid}
+        subscribing = :gen_server.send_request(pid, :subscribe, label, state.subscribing)
 
         subscription = %{
           type: :abort_signal,
           pid: pid,
           ref: signal_ref,
-          monitor_ref: Process.monitor(pid)
+          monitor_ref: Process.monitor(pid),
+          token: nil
         }
 
         {%{state | subscribing: subscribing}, %{request | subscription: subscription}}
@@ -556,38 +556,63 @@ defmodule Web.Internal.LockManager do
 
   defp signal_process(_signal), do: nil
 
-  # The answer of the signal. A signal that aborted after the check of the
-  # calling process ends the request that waits. A process of the signal
-  # that stopped before its answer sends its monitor message too.
-  defp subscribed(state, ref, {:reply, {:error, :aborted}}) do
+  # The answer of the signal. The token goes into the subscription of a
+  # request that waits. For a request that does not wait any more, the
+  # lock manager stops the subscription with the token at once. A signal
+  # that aborted after the check of the calling process ends the request
+  # that waits. A process of the signal that stopped before its answer
+  # sends its monitor message too.
+  defp subscribed(state, {ref, pid}, {:reply, {:ok, token}}) do
     case Map.fetch(state.index, ref) do
-      {:ok, {:queued, %{subscription: %{ref: signal_ref}}, _previous, _next}} ->
-        abort(state, ref, fn _request -> Reasons.get(signal_ref) || default_reason() end)
+      {:ok, {:queued, %{subscription: %{pid: ^pid} = subscription} = request, previous, next}} ->
+        request = %{request | subscription: %{subscription | token: token}}
+        %{state | index: Map.put(state.index, ref, {:queued, request, previous, next})}
+
+      _not_waiting ->
+        GenServer.cast(pid, {:unsubscribe, self(), token})
+        state
+    end
+  end
+
+  defp subscribed(state, {ref, _pid}, {:reply, {:error, :aborted}}) do
+    case Map.fetch(state.index, ref) do
+      {:ok, {:queued, %{subscription: subscription}, _previous, _next}} ->
+        abort(state, ref, fn _request -> signal_reason(subscription) || default_reason() end)
 
       _not_waiting ->
         state
     end
   end
 
-  defp subscribed(state, _ref, _response), do: state
+  defp subscribed(state, _label, _response), do: state
 
-  defp abort_signal(state, signal_ref, reason) do
+  defp abort_signal(state, signal_ref) do
     state.signals
     |> Map.fetch!(signal_ref)
     |> Enum.sort_by(&elem(&1, 1))
-    |> Enum.reduce(state, fn {ref, _seq}, state -> abort_queued(state, ref, reason) end)
+    |> Enum.reduce(state, fn {ref, _seq}, state -> abort_queued(state, ref) end)
   end
 
-  defp abort_queued(state, ref, reason) do
-    if queued?(state, ref), do: abort(state, ref, fn _request -> reason end), else: state
+  # A request that waits aborts only with the reason that the process of
+  # its signal wrote in the store.
+  defp abort_queued(state, ref) do
+    with {:ok, {:queued, request, _previous, _next}} <- Map.fetch(state.index, ref),
+         reason when reason != nil <- signal_reason(request.subscription) do
+      abort(state, ref, fn _request -> reason end)
+    else
+      _no_abort -> state
+    end
   end
+
+  # The reason that the process of the signal wrote in the store, or nil.
+  defp signal_reason(subscription), do: Reasons.get(subscription.ref, subscription.pid)
 
   # The reason of a signal with a process that stopped: the exit reason of
   # an abort, else the reason of the store, else the default reason.
   defp stop_reason(_request, {:shutdown, {:aborted, reason}}), do: reason
 
   defp stop_reason(request, _exit_reason),
-    do: Reasons.get(request.subscription.ref) || default_reason()
+    do: signal_reason(request.subscription) || default_reason()
 
   defp default_reason, do: Web.AbortSignal.default_reason()
 
@@ -604,8 +629,6 @@ defmodule Web.Internal.LockManager do
     request.reject.(reason.(request))
     state
   end
-
-  defp queued?(state, ref), do: match?({:ok, {:queued, _, _, _}}, Map.fetch(state.index, ref))
 
   # The callback process stopped before its release: its lock is released.
   defp holder_down(state, {:fenced, holder}, ref, _reason) do
@@ -896,9 +919,14 @@ defmodule Web.Internal.LockManager do
   end
 
   # Stops the subscription of a request to its signal: no abort message, and
-  # no monitor message of the signal, comes after this.
+  # no monitor message of the signal, comes after this. With no token, the
+  # answer of the signal did not come: the lock manager stops the
+  # subscription when it comes (see `subscribed/3`).
   defp unsubscribe(state, %{subscription: %{type: :abort_signal} = subscription} = request) do
-    Web.AbortSignal.unsubscribe(subscription)
+    if subscription.token,
+      do: Web.AbortSignal.unsubscribe(subscription),
+      else: Process.demonitor(subscription.monitor_ref, [:flush])
+
     waiting = state.signals |> Map.fetch!(subscription.ref) |> Map.delete(request.ref)
 
     signals =

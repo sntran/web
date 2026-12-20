@@ -3073,6 +3073,13 @@ defmodule Web.TLA.ModelCheckTest do
       assert_violates(web_locks([bug("forged_abort") | @locks_forge]), "AbortOnlyBySignal")
     end
 
+    # The cast that stops a subscription must have the token of the answer
+    # of the signal. A lock manager that drops the answer of a request that
+    # does not wait leaves its subscription at the process of the signal.
+    test "a lock manager that drops the answer of a stopped subscription is found" do
+      assert_violates(web_locks([bug("drop_answer")]), "SubscriptionEnds")
+    end
+
     # M-8 of the security audit: the lock manager called the process of the
     # signal, and each lock of the node waited for it.
     test "a lock manager that waits for the answer of a signal is found" do

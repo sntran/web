@@ -31,11 +31,11 @@
 (* the request in the queue at once: it does not wait for the answer. The  *)
 (* process of a signal in Silent does not answer (for example, it is       *)
 (* suspended). The answer "aborted" ends a request that waits, as an abort *)
-(* message does. The answer "ok" changes nothing in the lock manager: the  *)
-(* module has it only for the Bug "wait_subscribe". The cast that stops a  *)
-(* subscription comes after the call of the subscription: the module      *)
-(* stops the subscription at once, also when the call waits. Then the      *)
-(* answer of the call has no effect: the request does not wait.            *)
+(* message does. The answer "ok" has the token of the subscription: the    *)
+(* cast that stops the subscription must have it. When the lock manager    *)
+(* stops a subscription before the answer, it sends that cast when the     *)
+(* answer "ok" comes: the request does not wait any more. Thus each        *)
+(* subscription of the lock manager ends at the process of the signal.     *)
 (*                                                                          *)
 (* A client can stop. The lock manager then removes the requests of the    *)
 (* client that wait, and stops the callback processes of the client. It    *)
@@ -69,8 +69,9 @@
 (* processes of a client that stopped stop, that the lock manager gets no  *)
 (* monitor message of a request that it removed, that a message of a       *)
 (* different process does not stop the lock manager, that each request     *)
-(* ends (also with a signal that does not answer), and that an add to the  *)
-(* queue costs constant time.                                              *)
+(* ends (also with a signal that does not answer), that each subscription *)
+(* of the lock manager ends at the process of the signal, and that an add  *)
+(* to the queue costs constant time.                                       *)
 (*                                                                          *)
 (* The lock manager keeps the count of the shared locks with the held      *)
 (* locks of a name, and the requests of each client. Thus a grant, a       *)
@@ -127,8 +128,8 @@ VARIABLES
     sub,       \* sub[r] is TRUE while the process of the signal of r has
                \* the lock manager as a subscriber
     sc,        \* sc[r] is the channel from the process of the signal of r
-               \* to the lock manager: the answer "aborted" (and "ok" with
-               \* the Bug "wait_subscribe"), and the abort message "abort"
+               \* to the lock manager: the answer "ok" (with the token) or
+               \* "aborted", and the abort message "abort"
     block,     \* the request whose answer the lock manager waits for, or
                \* "none"
     aborted,   \* aborted[r] is TRUE when the signal of r aborted
@@ -219,10 +220,17 @@ CountWithout(S) ==
 \* The lock manager knows the request r no more.
 Forget(r) == [known EXCEPT ![Client(r)] = @ \ {r}]
 
-\* The lock manager stops its subscription to the signal of r.
+\* The lock manager has the token of the subscription of r: the answer "ok"
+\* came, or no answer "ok" can come.
+HasToken(r) == ~ss[r] /\ "ok" \notin Range(sc[r])
+
+\* The lock manager stops its subscription to the signal of r. The cast
+\* that stops it has the token. With no token, the call of the
+\* subscription waits, and the lock manager sends the cast when the answer
+\* "ok" comes (see MSignal).
 Unsub(r) ==
-    /\ ss' = [ss EXCEPT ![r] = FALSE]
-    /\ sub' = [sub EXCEPT ![r] = FALSE]
+    /\ ss' = ss
+    /\ sub' = IF HasToken(r) THEN [sub EXCEPT ![r] = FALSE] ELSE sub
 
 \* The places of the queue that the lock manager can grant.
 GrantPlaces == {i \in 1..Len(queue) : (i = 1 \/ Bug = "grant_any") /\ Grantable(queue[i])}
@@ -316,10 +324,7 @@ SignalStep(r) ==
     /\ r \notin Silent /\ ss[r]
     /\ ss' = [ss EXCEPT ![r] = FALSE]
     /\ sub' = [sub EXCEPT ![r] = ~aborted[r]]
-    /\ sc' = [sc EXCEPT ![r] =
-                IF aborted[r] THEN Append(@, "aborted")
-                ELSE IF Bug = "wait_subscribe" THEN Append(@, "ok")
-                ELSE @]
+    /\ sc' = [sc EXCEPT ![r] = Append(@, IF aborted[r] THEN "aborted" ELSE "ok")]
     /\ UNCHANGED <<alive, called, cm, entered, queue, held, unavail, msub, block,
                    aborted, phase, nolock, xrej, xm, mon, killed, stolen, outcome,
                    gone, crashed, stale, made, shared, known>>
@@ -443,8 +448,8 @@ MClientDown(c) ==
        IN
        /\ queue' = Remove(queue, waiting)
        /\ msub' = [r \in Requests |-> IF r \in waiting THEN FALSE ELSE msub[r]]
-       /\ ss' = [r \in Requests |-> IF r \in waiting THEN FALSE ELSE ss[r]]
-       /\ sub' = [r \in Requests |-> IF r \in waiting THEN FALSE ELSE sub[r]]
+       /\ ss' = ss
+       /\ sub' = [r \in Requests |-> IF r \in waiting /\ HasToken(r) THEN FALSE ELSE sub[r]]
        /\ killed' = IF Bug = "client_stop_keeps" THEN killed
                     ELSE killed \cup (mine \cap (held \cup unavail))
        /\ IF Bug = "client_stop_releases_at_once"
@@ -459,8 +464,10 @@ MClientDown(c) ==
 
 \* The next message of the process of the signal of r: an answer, or an
 \* abort message. The answer "aborted" and the abort message do the steps
-\* "abort the request" for a request that waits. While the lock manager
-\* waits for the answer of r, it takes only that answer.
+\* "abort the request" for a request that waits. The answer "ok" for a
+\* subscription that the lock manager stopped makes it send the cast with
+\* the token. While the lock manager waits for the answer of r, it takes
+\* only that answer.
 MSignal(r) ==
     /\ ~crashed /\ GrantPlaces = {} /\ block \in {"none", r}
     /\ sc[r] # <<>>
@@ -472,7 +479,9 @@ MSignal(r) ==
             /\ Unsub(r)
             /\ outcome' = [outcome EXCEPT ![r] = Settle(r, "aborted")]
             /\ known' = Forget(r)
-       ELSE UNCHANGED <<queue, msub, ss, sub, outcome, known>>
+       ELSE /\ sub' = IF Head(sc[r]) = "ok" /\ ~msub[r] /\ Bug # "drop_answer"
+                      THEN [sub EXCEPT ![r] = FALSE] ELSE sub
+            /\ UNCHANGED <<queue, msub, ss, outcome, known>>
     /\ UNCHANGED <<alive, called, cm, entered, held, unavail, aborted, phase,
                    nolock, xrej, xm, mon, killed, stolen, gone, crashed, stale, made,
                    shared>>
@@ -848,6 +857,10 @@ ClientIndex ==
 NoLostRequest ==
     \A r \in Requests :
         r \in Range(called) ~> (outcome[r] # "none" \/ ~alive[Client(r)] \/ r \in lost)
+
+\* Each subscription that the lock manager stopped ends at the process of
+\* the signal, also when the lock manager stopped it before the answer.
+SubscriptionEnds == \A r \in Requests : (~msub[r] /\ sub[r]) ~> ~sub[r]
 
 \* At the end, no lock is held, no request waits, and the fence is open.
 AllReleased == <>[](held = {} /\ queue = <<>> /\ unavail = {} /\ fenced = {})

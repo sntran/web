@@ -13,8 +13,10 @@ defmodule Web.TLA.WebLocksConformanceTest do
   # After each command it lets the specification do its steps with no
   # command, and waits until the real lock manager has the same held locks
   # and the same queue, the same count of the shared locks, and the same
-  # requests for each client. Then it compares the callbacks that run, the
-  # callback processes that stopped, and the outcomes of the promises. Thus
+  # requests for each client, and the same subscription of the lock manager
+  # at the process of a real signal that did not abort. Then it compares
+  # the callbacks that run, the callback processes that stopped, and the
+  # outcomes of the promises. Thus
   # the real system keeps the invariants of the specification: one holder
   # of an exclusive lock, no shared lock with an exclusive lock, the grant
   # order, the count of the shared locks, and the requests of each client.
@@ -320,7 +322,8 @@ defmodule Web.TLA.WebLocksConformanceTest do
       held: model |> SpecModel.get("held") |> MapSet.new(),
       pending: SpecModel.get(model, "queue"),
       shared: SpecModel.get(model, "shared"),
-      known: Map.new(["c1", "c2"], &{&1, MapSet.new(known[&1])})
+      known: Map.new(["c1", "c2"], &{&1, MapSet.new(known[&1])}),
+      subscribed: subscribed(model, system)
     }
 
     assert await_state(expected, system, 100_000) == expected
@@ -372,8 +375,9 @@ defmodule Web.TLA.WebLocksConformanceTest do
   # and does not answer the subscription of the lock manager.
   defp silent_signal do
     receive do
-      {:"$gen_call", {pid, _tag} = from, {:subscribe, _subscriber}} ->
-        if pid != Process.whereis(Web.Internal.LockManager), do: GenServer.reply(from, :ok)
+      {:"$gen_call", {pid, _tag} = from, :subscribe} ->
+        if pid != Process.whereis(Web.Internal.LockManager),
+          do: GenServer.reply(from, {:ok, make_ref()})
 
       _other ->
         :ok
@@ -393,11 +397,20 @@ defmodule Web.TLA.WebLocksConformanceTest do
   # commands of the test. The stop of a process comes from that process: the
   # query asks again until the lock manager has it.
   defp await_state(expected, system, tries) do
-    state = lock_state(system)
+    state = lock_state(system, expected.subscribed)
     if state == expected or tries == 0, do: state, else: await_state(expected, system, tries - 1)
   end
 
-  defp lock_state(system) do
+  # The specification has the subscription of the lock manager at the
+  # process of the real signal, until the signal aborts: the process of an
+  # aborted signal stops. The fake signal of `@silent` has no subscriber.
+  defp subscribed(model, system) do
+    if system.signal == system.controller.signal and
+         SpecModel.get(model, "aborted")["r1"] == false,
+       do: SpecModel.get(model, "sub")["r1"]
+  end
+
+  defp lock_state(system, subscribed) do
     %{held: held, pending: pending} = Web.await(Web.LockManager.query())
     id = &Map.fetch!(system.ids, {&1.client_id, &1.mode})
     state = :sys.get_state(Web.Internal.LockManager)
@@ -406,8 +419,14 @@ defmodule Web.TLA.WebLocksConformanceTest do
       held: held |> Enum.filter(&(&1.name == system.name)) |> MapSet.new(id),
       pending: pending |> Enum.filter(&(&1.name == system.name)) |> Enum.map(id),
       shared: state.held |> Map.get(system.name, %{shared: 0}) |> Map.fetch!(:shared),
-      known: Map.new(system.clients, fn {c, pid} -> {c, known(state, pid, system.ids)} end)
+      known: Map.new(system.clients, fn {c, pid} -> {c, known(state, pid, system.ids)} end),
+      subscribed: if(subscribed != nil, do: subscriber?(system.signal.pid))
     }
+  end
+
+  defp subscriber?(signal_pid) do
+    manager = Process.whereis(Web.Internal.LockManager)
+    is_map_key(:sys.get_state(signal_pid).subscribers, manager)
   end
 
   # The requests that the lock manager keeps for the client `pid`, as the

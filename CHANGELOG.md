@@ -3672,6 +3672,18 @@ All notable changes to this project are documented in this file.
   bytes for each chunk in addition to the chunk. Each transfer of a stream
   adds one process to a chain, as the cross-realm streams of the Standard
   do. The behavior does not change (audit second-pass Informational 10).
+- The lock manager of the Web Locks API stops each subscription to the
+  process of a signal with the token that the answer of that process
+  gives. When a request stops to wait before the answer, the lock manager
+  sends the cast with the token when the answer comes: each subscription
+  of the lock manager ends at the process of the signal. An abort message
+  ends a request that waits only when the store of the reasons has the
+  reason that the process of the signal of that request wrote. Thus a
+  process that makes a signal with the reference of a different signal,
+  and with a process of its own, aborts only the requests with its own
+  process. `tla/WebLocks.tla` has the token, the property
+  SubscriptionEnds, and the bug value "drop_answer" (audit M-6, M-8, and
+  second-pass Informational 3).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

@@ -536,14 +536,13 @@ defmodule Web.Promise do
   # promise sends the outcome to a reference that is no alias, thus the
   # outcome goes nowhere. A stream uses this function for the promises of a
   # lock that it released: see "The promises of a released lock" in
-  # `Web.Stream`. A promise with no process has no linger time.
+  # `Web.Stream`. The release rejects a promise that was pending, thus the
+  # promise has a process.
   @spec __forget__(t()) :: :ok
   def __forget__(%__MODULE__{pid: pid}) when is_pid(pid) do
     send(pid, {:subscribe, make_ref()})
     :ok
   end
-
-  def __forget__(%__MODULE__{}), do: :ok
 
   @doc false
   # Returns the outcome if the promise is settled, or `:pending`.

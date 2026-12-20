@@ -20,6 +20,8 @@ defmodule Web.Security.StreamsTest do
   alias Web.ReadableStreamBYOBReader
   alias Web.ReadableStreamDefaultController
   alias Web.ReadableStreamDefaultReader
+  alias Web.Test.ReportForwarder
+  alias Web.TextDecoder
   alias Web.Uint8Array
   alias Web.WritableStream
   alias Web.WritableStreamDefaultWriter
@@ -462,7 +464,7 @@ defmodule Web.Security.StreamsTest do
   # ---------------------------------------------------------------------------
 
   # The state process of a decoder, or nil.
-  defp decoder_pid(decoder), do: GenServer.whereis(Web.TextDecoder.State.name(decoder.ref))
+  defp decoder_pid(decoder), do: GenServer.whereis(TextDecoder.State.name(decoder.ref))
 
   # The input of one call of a concurrent caller: ASCII text with
   # `stream: true`, or the end of the data. The text of ASCII bytes is the
@@ -475,41 +477,41 @@ defmodule Web.Security.StreamsTest do
   end
 
   defp decode_call(decoder, {:stream, text}),
-    do: {text, Web.TextDecoder.decode(decoder, text, %{stream: true})}
+    do: {text, TextDecoder.decode(decoder, text, %{stream: true})}
 
-  defp decode_call(decoder, :final), do: {"", Web.TextDecoder.decode(decoder)}
+  defp decode_call(decoder, :final), do: {"", TextDecoder.decode(decoder)}
 
   describe "the process of a text decoder (audit M-15)" do
     test "a decoder with no stream option starts no process" do
       before = :erlang.system_info(:process_count)
 
       for _round <- 1..20_000 do
-        decoder = Web.TextDecoder.new()
-        assert Web.TextDecoder.decode(decoder, "message") == "message"
-        assert Web.TextDecoder.decode(decoder, <<0xE2, 0x82>>, %{stream: true}) == ""
-        assert Web.TextDecoder.decode(decoder, <<0xAC>>) == "€"
+        decoder = TextDecoder.new()
+        assert TextDecoder.decode(decoder, "message") == "message"
+        assert TextDecoder.decode(decoder, <<0xE2, 0x82>>, %{stream: true}) == ""
+        assert TextDecoder.decode(decoder, <<0xAC>>) == "€"
       end
 
       assert :erlang.system_info(:process_count) - before < 50
     end
 
     test "a stream keeps one process until the call with no stream option" do
-      decoder = Web.TextDecoder.new()
+      decoder = TextDecoder.new()
       assert decoder_pid(decoder) == nil
 
-      assert Web.TextDecoder.decode(decoder, <<0xE2, 0x82>>, %{stream: true}) == ""
+      assert TextDecoder.decode(decoder, <<0xE2, 0x82>>, %{stream: true}) == ""
       pid = decoder_pid(decoder)
       assert is_pid(pid)
 
       # A copy of the decoder in a different process uses the same state.
-      assert Task.await(Task.async(fn -> Web.TextDecoder.decode(decoder, <<0xAC>>) end)) == "€"
+      assert Task.await(Task.async(fn -> TextDecoder.decode(decoder, <<0xAC>>) end)) == "€"
       assert_stops(pid)
       assert decoder_pid(decoder) == nil
     end
 
     test "a call gives Web.TypeError when a process stops the state process during the call" do
-      decoder = Web.TextDecoder.new()
-      assert Web.TextDecoder.decode(decoder, <<0xE2>>, %{stream: true}) == ""
+      decoder = TextDecoder.new()
+      assert TextDecoder.decode(decoder, <<0xE2>>, %{stream: true}) == ""
       pid = decoder_pid(decoder)
 
       :ok = :sys.suspend(pid)
@@ -518,7 +520,7 @@ defmodule Web.Security.StreamsTest do
       spawn(fn ->
         result =
           try do
-            {:ok, Web.TextDecoder.decode(decoder, <<0x82, 0xAC>>)}
+            {:ok, TextDecoder.decode(decoder, <<0x82, 0xAC>>)}
           rescue
             error in Web.TypeError -> {:raise, error}
           end
@@ -534,21 +536,21 @@ defmodule Web.Security.StreamsTest do
     end
 
     test "the state process ignores a message that it does not know" do
-      decoder = Web.TextDecoder.new()
-      assert Web.TextDecoder.decode(decoder, <<0xE2, 0x82>>, %{stream: true}) == ""
+      decoder = TextDecoder.new()
+      assert TextDecoder.decode(decoder, <<0xE2, 0x82>>, %{stream: true}) == ""
       send(decoder_pid(decoder), :unknown_message)
-      assert Web.TextDecoder.decode(decoder, <<0xAC>>) == "€"
+      assert TextDecoder.decode(decoder, <<0xAC>>) == "€"
     end
 
     test "a decoder gives Web.TypeError after the stop of its owner" do
       test = self()
-      owner = spawn(fn -> send(test, {:decoder, Web.TextDecoder.new()}) end)
+      owner = spawn(fn -> send(test, {:decoder, TextDecoder.new()}) end)
       assert_receive {:decoder, decoder}
       assert_stops(owner)
 
       for options <- [%{stream: true}, %{}] do
         assert_raise Web.TypeError, ~r/not available/, fn ->
-          Web.TextDecoder.decode(decoder, <<0xE2>>, options)
+          TextDecoder.decode(decoder, <<0xE2>>, options)
         end
       end
 
@@ -561,7 +563,7 @@ defmodule Web.Security.StreamsTest do
                 list_of(list_of(decoder_call(), max_length: 8), min_length: 2, max_length: 4),
               max_runs: 100
             ) do
-        decoder = Web.TextDecoder.new()
+        decoder = TextDecoder.new()
 
         tasks =
           Enum.map(lists, fn calls ->
@@ -580,7 +582,7 @@ defmodule Web.Security.StreamsTest do
           assert text == expected
         end
 
-        assert Web.TextDecoder.decode(decoder) == ""
+        assert TextDecoder.decode(decoder) == ""
         assert decoder_pid(decoder) == nil
       end
     end
@@ -1059,8 +1061,8 @@ defmodule Web.Security.StreamsTest do
 
   describe "the setting :unawaited_promise_timeout (audit L-30)" do
     setup do
-      Web.Test.ReportForwarder.attach(self())
-      on_exit(fn -> Web.Test.ReportForwarder.detach(self()) end)
+      ReportForwarder.attach(self())
+      on_exit(fn -> ReportForwarder.detach(self()) end)
     end
 
     test "the promises of fire-and-forget code in a long process stop after the time" do

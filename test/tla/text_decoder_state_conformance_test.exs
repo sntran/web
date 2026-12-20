@@ -21,8 +21,8 @@ defmodule Web.TLA.TextDecoderStateConformanceTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  alias Web.TextDecoder
   alias Web.Test.SpecModel
+  alias Web.TextDecoder
 
   @callers [:c1, :c2]
   @replacement "\uFFFD"

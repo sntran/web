@@ -214,7 +214,12 @@ defmodule Web.MessagePortTest do
   # ---------------------------------------------------------------------------
 
   # Makes a channel, and closes its ports at the end of the test.
-  defp metadata_gen, do: map_of(member_of([:a, :b, :c, :d]), integer(), max_length: 3)
+  # Pairs with keys from a small set: a key that comes again replaces the
+  # earlier pair. `map_of/3` needs unique keys, and fails when it draws the
+  # same key too many times.
+  defp metadata_gen do
+    map(list_of(tuple({member_of([:a, :b, :c, :d]), integer()}), max_length: 3), &Map.new/1)
+  end
 
   defp logger_metadata do
     case :logger.get_process_metadata() do

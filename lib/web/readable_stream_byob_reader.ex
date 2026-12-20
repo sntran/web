@@ -65,11 +65,16 @@ defmodule Web.ReadableStreamBYOBReader do
   has bytes, and with `%{value: view, done: true}` when the stream is
   closed. The view of the result is in a new buffer. After a cancel, the
   value is `nil`. The promise rejects with the error of an errored stream.
+  As for `Web.ReadableStreamDefaultReader.read/1`, the promise keeps its
+  result only until its first delivery.
 
   ## Options
 
     * `:min` - the minimum number of bytes of the result. The default is 1.
-      A closed stream can give fewer bytes.
+      A closed stream can give fewer bytes. The stream keeps the bytes of
+      each fill, and writes them into the buffer one time when the read is
+      complete. Thus a read with a large `:min` costs the size of its
+      bytes, also with many small chunks.
 
   The view must be a `Web.Uint8Array`: the library has no other
   `ArrayBufferView`. The promise rejects with `Web.TypeError` when the view
@@ -87,8 +92,8 @@ defmodule Web.ReadableStreamBYOBReader do
 
     case view_refusal(view, min) do
       nil ->
-        message = as_reader(reader, {:byob_read, reader.owner_pid, view, min})
-        Web.Stream.promise_call(pid, message, {:error, :not_locked_by_reader}, &read_result/1)
+        message = as_reader(reader, {:byob_read, reader.lock, view, min})
+        Web.Stream.read_call(pid, message, {:error, :not_locked_by_reader}, &read_result/1)
 
       error ->
         Promise.reject(error)
@@ -151,7 +156,7 @@ defmodule Web.ReadableStreamBYOBReader do
   """
   @spec release_lock(t()) :: :ok
   def release_lock(%__MODULE__{controller_pid: pid} = reader) do
-    Web.Stream.call(pid, as_reader(reader, {:release_lock, :reader, reader.owner_pid}), :ok)
+    Web.Stream.call(pid, as_reader(reader, {:release_lock, :reader, reader.lock}), :ok)
   end
 
   @doc """
@@ -162,6 +167,10 @@ defmodule Web.ReadableStreamBYOBReader do
   Each call gives the same promise, as in the Streams Standard. A release of
   the lock of a stream that is closed or errored replaces the promise with
   a promise that is rejected with `Web.TypeError`.
+  The promise that the release rejects stays the same until it stops: the
+  release starts its linger time, also when no process awaits it. After
+  that time, each call gives a new promise that is rejected with
+  `Web.TypeError`. Thus the stream keeps no promise of a released lock.
   """
   @spec closed(t()) :: Promise.t()
   def closed(%__MODULE__{controller_pid: pid, lock: lock}) do

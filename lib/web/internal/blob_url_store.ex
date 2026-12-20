@@ -29,6 +29,12 @@ defmodule Web.Internal.BlobURLStore do
   # from one process come in their sequence. A request that read the table
   # before a revoke keeps the blob, as the URL Standard specifies: see
   # `Web.Request`.
+  #
+  # Each process of the node can send a message to the store. The store
+  # takes a `:DOWN` message only for a monitor that it made: a different
+  # process cannot revoke the URLs of a process. It ignores an add with a
+  # value of a wrong type, and a message, a call, or a cast that it does not
+  # know.
 
   use GenServer
 
@@ -71,7 +77,8 @@ defmodule Web.Internal.BlobURLStore do
   end
 
   @impl true
-  def handle_call({:add, url, blob, owner}, _from, state) do
+  def handle_call({:add, url, %struct{} = blob, owner}, _from, state)
+      when is_binary(url) and struct in [Web.Blob, Web.File] and is_pid(owner) do
     forget(state, url)
     true = :ets.insert(@table, {url, blob, owner})
     true = :ets.insert(state.owners, {{owner, url}})
@@ -85,15 +92,29 @@ defmodule Web.Internal.BlobURLStore do
     {:reply, :ok, state}
   end
 
+  # A call that the store does not know: the caller gets no answer.
+  def handle_call(_request, _from, state), do: {:noreply, state}
+
+  @impl true
+  def handle_cast(_request, state), do: {:noreply, state}
+
   # The key of the second table is bound in part: the store reads only the
   # keys of `owner`.
   @impl true
-  def handle_info({:DOWN, _ref, :process, owner, _reason}, state) do
-    urls = :ets.select(state.owners, [{{{owner, :"$1"}}, [], [:"$1"]}])
-    Enum.each(urls, &:ets.delete(@table, &1))
-    _count = :ets.select_delete(state.owners, [{{{owner, :_}}, [], [true]}])
-    {:noreply, %{state | monitors: Map.delete(state.monitors, owner)}}
+  def handle_info({:DOWN, ref, :process, owner, _reason}, state) do
+    case Map.fetch(state.monitors, owner) do
+      {:ok, ^ref} ->
+        urls = :ets.select(state.owners, [{{{owner, :"$1"}}, [], [:"$1"]}])
+        Enum.each(urls, &:ets.delete(@table, &1))
+        _count = :ets.select_delete(state.owners, [{{{owner, :_}}, [], [true]}])
+        {:noreply, %{state | monitors: Map.delete(state.monitors, owner)}}
+
+      _not_a_monitor ->
+        {:noreply, state}
+    end
   end
+
+  def handle_info(_message, state), do: {:noreply, state}
 
   # Removes the key of the owner of the entry of `url`, before a revoke, or
   # before an add that replaces the entry.

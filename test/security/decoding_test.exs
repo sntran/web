@@ -1,6 +1,7 @@
 defmodule Web.Security.DecodingTest do
   # The reproductions of the audit of the content codings of a response
-  # body (FB-1, FB-2, FB-3, FB-4) and of the brotli decoder (FB-9).
+  # body (FB-1, FB-2, FB-3, FB-4) and of the brotli decoder (FB-9, and the
+  # stacked windows of L-12 with FB-3).
   #
   # Each test asserts the safe behavior. A malicious server is a `:gen_tcp`
   # listener of the test.
@@ -13,6 +14,8 @@ defmodule Web.Security.DecodingTest do
   import Bitwise
   import ExUnit.CaptureLog
 
+  alias Web.Test.ScriptedIterator
+  alias Web.TestBrotliBomb, as: Bomb
   alias Web.TestBrotliWriter, as: B
 
   @mib 1_048_576
@@ -266,6 +269,46 @@ defmodule Web.Security.DecodingTest do
   end
 
   # ---------------------------------------------------------------------------
+  # FB-2, after the first chunk: the work with no reader
+  # ---------------------------------------------------------------------------
+
+  describe "FB-2 after the first chunk: the work with no reader" do
+    # The coding br gives 1 GiB of zeros after the gzip member, and the
+    # coding gzip drops them. After the first chunk, no reader waits: the
+    # decoder waits for a reader after a limited work, and the process
+    # comes to rest. Before, the process decoded all the zeros: 6.9 s of
+    # the processor for a body of 981 bytes.
+    test "the client does not decode 1 GiB that the gzip coding drops while no reader waits" do
+      cost = fn count ->
+        body = brotli(:zlib.gzip("hello"), count)
+        {url, server} = serve(open_response([{"content-encoding", "gzip, br"}], body))
+        promise = fetch(url)
+        {:fulfilled, response} = Web.Promise.wait(promise)
+        reader = ReadableStream.get_reader(response.body)
+        outcome = Web.Promise.wait(ReadableStreamDefaultReader.read(reader))
+
+        ScriptedIterator.settle([promise.pid])
+        {:reductions, reductions} = Process.info(promise.pid, :reductions)
+        stop_request(promise)
+        send(server, :close)
+        {outcome, reductions, byte_size(body)}
+      end
+
+      {base_outcome, base, _base_size} = cost.(0)
+      {outcome, attack, size} = cost.(64)
+
+      for outcome <- [base_outcome, outcome] do
+        assert {:fulfilled, %{value: hello}} = outcome
+        assert to_string(hello) == "hello"
+      end
+
+      assert attack < 2 * base + 500_000,
+             "A body of #{size} bytes costs #{attack} reductions, and the same text " <>
+               "with no dropped data costs #{base}"
+    end
+  end
+
+  # ---------------------------------------------------------------------------
   # FB-3: the window of zstd has the limit of zstd, not of RFC 9659
   # ---------------------------------------------------------------------------
 
@@ -317,6 +360,42 @@ defmodule Web.Security.DecodingTest do
           assert grown < 64 * @mib,
                  "A body of #{byte_size(body)} bytes makes the client keep #{grown} bytes"
       end
+    end
+  end
+
+  # The audit finding L-12: each brotli stream has a window of 16 MiB, and
+  # each stream but the last gives 24 MiB, thus each decoder but the last
+  # fills its window. The last stream gives "hello", and no stream ends: a
+  # later coding that ends drops the earlier codings.
+  describe "FB-3: the windows of stacked br codings" do
+    test "5 br codings with a body of 184 bytes do not make the client keep 4 windows" do
+      body = Bomb.stack(List.duplicate(24, 5), "hello", fill: true, end: false)
+      codings = Enum.join(List.duplicate("br", 5), ", ")
+      {url, server} = serve(open_response([{"content-encoding", codings}], body))
+
+      :erlang.garbage_collect()
+      before = :erlang.memory(:total)
+      promise = fetch(url)
+      {:fulfilled, response} = Web.Promise.wait(promise)
+      reader = ReadableStream.get_reader(response.body)
+      outcome = Web.Promise.wait(ReadableStreamDefaultReader.read(reader))
+
+      # A decoder copies its window to a new binary, and gives copies of
+      # its output: the old binaries stay until the next garbage collection
+      # of the process. The test measures the binaries that the process
+      # keeps.
+      :erlang.garbage_collect(promise.pid)
+      grown = :erlang.memory(:total) - before
+      send(server, :close)
+      stop_request(promise)
+
+      # The setting `:max_brotli_windows` (32 MiB by default) limits the
+      # sum of the windows: the decoder keeps 1.25 times that sum at most.
+      assert match?({:rejected, %Web.TypeError{}}, outcome) or
+               match?({:fulfilled, %{value: _chunk}}, outcome)
+
+      assert grown < 48 * @mib,
+             "A body of #{byte_size(body)} bytes makes the client keep #{grown} bytes"
     end
   end
 

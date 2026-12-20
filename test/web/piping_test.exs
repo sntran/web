@@ -275,8 +275,8 @@ defmodule Web.PipingTest do
     assert %Web.TypeError{message: "WritableStream is already locked"} =
              catch_exit(await(promise))
 
-    assert :ok = ReadableStream.__get_reader__(source.controller_pid)
-    assert :ok = ReadableStream.release_lock(source.controller_pid)
+    assert {:ok, lock} = ReadableStream.__get_reader__(source.controller_pid)
+    assert :ok = ReadableStream.release_lock(source.controller_pid, lock)
   end
 
   test "pipe_to/3 aborts promptly while blocked waiting for the source" do

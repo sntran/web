@@ -29,6 +29,10 @@ defmodule Web.Promise do
       data. It has no process and no lifetime limit.
     * A pending promise is a small process. It stops when its owner stops.
       The work of its executor stops at the same time.
+    * A different process cannot stop a promise with an exit signal that
+      the promise can trap: the promise ignores it, also when that process
+      linked to the promise. Only the stop of the executor has an effect.
+      Each process can stop each other process with the reason `:kill`.
     * After a pending promise settles, it keeps its outcome until its first
       delivery to a `Web.await/1` or to a chained promise. Then it keeps the
       outcome for the linger time, and stops.
@@ -40,6 +44,23 @@ defmodule Web.Promise do
   to change it. The value `:infinity` keeps each outcome until the owner
   stops.
 
+  The setting `config :web, unawaited_promise_timeout: ms` limits the time
+  that a settled promise keeps an outcome that no process got. The default
+  is `:infinity`: as in ECMAScript, a promise has no time limit, and a
+  settled promise that no process awaits stays until its owner stops. Thus
+  fire-and-forget code in a long process, for example
+  `Web.fetch(url) |> Web.Promise.then(&log/1)` in a `GenServer`, keeps one
+  process for each call. With a time, such a promise stops when that time
+  after its settlement is complete, and its executor stops if it did not
+  end. A rejection that no code handled has its report at that time, and an
+  await after that time exits with `Web.TypeError`. Use a time that is
+  longer than the longest wait between a settlement and its first await.
+
+  The promise of a read of a stream reader, for example
+  `Web.ReadableStreamDefaultReader.read/1`, has no linger time: it stops at
+  its first delivery. A reader often reads many small chunks, and the
+  linger time would keep each chunk and its process.
+
   Keep the awaited value, not the promise, when you need the value later.
 
   ## A rejection that no code handled
@@ -47,8 +68,9 @@ defmodule Web.Promise do
   A promise is handled when a process awaits it, or when a chained
   promise (`then/3`, `all/1`, a resolve with the promise, and so on) takes
   its outcome. A rejected promise that is not handled keeps its outcome
-  until its owner stops, thus code can handle it until that time. When
-  the promise stops with a rejection that no code handled, the library
+  until its owner stops (or until the time of the setting
+  `:unawaited_promise_timeout`), thus code can handle it until that time.
+  When the promise stops with a rejection that no code handled, the library
   reports it, as the event `unhandledrejection` of the HTML Standard: see
   `Web.PromiseRejectionEvent`. The report goes to `Logger` at the level
   `:error`.
@@ -116,6 +138,9 @@ defmodule Web.Promise do
   #   * `:linger` - the time in milliseconds to keep the outcome after its
   #     first delivery, or `:infinity`. The default is the setting
   #     `config :web, linger: ms`.
+  #   * `:unawaited` - the time in milliseconds to keep the outcome when no
+  #     process gets it, or `:infinity`. The default is the setting
+  #     `config :web, unawaited_promise_timeout: ms`.
   #   * `:detached` - if `true`, the executor continues to its end when the
   #     owner stops. The default is `false`.
   #   * `:handled` - if `true`, a rejection has no report, as a promise of
@@ -522,6 +547,20 @@ defmodule Web.Promise do
   def default_linger, do: Application.get_env(:web, :linger, @default_linger)
 
   @doc false
+  # Tells a promise that its holder does not need the outcome. A settled
+  # promise starts its linger time, as at a delivery, and it is handled. The
+  # promise sends the outcome to a reference that is no alias, thus the
+  # outcome goes nowhere. A stream uses this function for the promises of a
+  # lock that it released: see "The promises of a released lock" in
+  # `Web.Stream`. The release rejects a promise that was pending, thus the
+  # promise has a process.
+  @spec __forget__(t()) :: :ok
+  def __forget__(%__MODULE__{pid: pid}) when is_pid(pid) do
+    send(pid, {:subscribe, make_ref()})
+    :ok
+  end
+
+  @doc false
   # Returns the outcome if the promise is settled, or `:pending`.
   @spec peek(t()) :: outcome() | :pending | :released
   def peek(%__MODULE__{state: {status, _} = outcome}) when status in [:fulfilled, :rejected] do
@@ -612,20 +651,28 @@ defmodule Web.Promise do
     |> decide.()
   end
 
+  # The loop takes only the answers to its subscriptions. A different
+  # process can send a message to the executor, but it does not know the
+  # references: the loop ignores the message.
   defp combine_loop({waiting, results}, decide) do
-    {ref, outcome} = receive_outcome()
+    receive do
+      {:web_promise, ref, outcome} when is_map_key(waiting, ref) ->
+        combine_step({waiting, results}, decide, ref, outcome)
+
+      {:DOWN, ref, :process, _pid, _reason} when is_map_key(waiting, ref) ->
+        combine_step({waiting, results}, decide, ref, {:rejected, released_error()})
+
+      _other ->
+        combine_loop({waiting, results}, decide)
+    end
+  end
+
+  defp combine_step({waiting, results}, decide, ref, outcome) do
     {index, waiting} = Map.pop!(waiting, ref)
 
     case decide.([outcome, :pending]) do
       :pending -> combine_loop({waiting, Map.put(results, index, outcome)}, decide)
       early_end -> early_end
-    end
-  end
-
-  defp receive_outcome do
-    receive do
-      {:web_promise, ref, outcome} when is_reference(ref) -> {ref, outcome}
-      {:DOWN, ref, :process, _pid, _reason} -> {ref, {:rejected, released_error()}}
     end
   end
 
@@ -638,6 +685,7 @@ defmodule Web.Promise do
     owner = owner()
     detached? = Keyword.get(opts, :detached, false)
     linger = Keyword.get_lazy(opts, :linger, &default_linger/0)
+    unawaited = Keyword.get_lazy(opts, :unawaited, &Web.Application.unawaited_promise_timeout/0)
     snapshot = Snapshot.new()
     # The global object of the promise gets the report of a rejection that
     # no code handled: see `report_unhandled/1`.
@@ -653,6 +701,7 @@ defmodule Web.Promise do
           owner: owner,
           detached?: detached?,
           linger: linger,
+          unawaited: unawaited,
           handled?: Keyword.get(opts, :handled, false),
           host: host,
           executor: executor,
@@ -669,6 +718,7 @@ defmodule Web.Promise do
     cell = %{
       token: init.token,
       linger: init.linger,
+      unawaited: init.unawaited,
       detached?: init.detached?,
       owner: owner,
       owner_ref: Process.monitor(owner),
@@ -677,7 +727,8 @@ defmodule Web.Promise do
       status: :pending,
       adopt_ref: nil,
       waiters: [],
-      expiry_started?: false,
+      # TRUE after the first delivery of the outcome.
+      delivered?: false,
       # A delivery of the outcome, or a waiter, handles the promise.
       handled?: init.handled?,
       host: init.host
@@ -723,10 +774,10 @@ defmodule Web.Promise do
       {:settle, token, outcome} when token == cell.token ->
         cell |> handle_settle(outcome) |> cell_loop()
 
-      {:subscribe, ref} ->
+      {:subscribe, ref} when is_reference(ref) ->
         cell |> handle_subscribe(ref) |> cell_loop()
 
-      {:peek, ref} ->
+      {:peek, ref} when is_reference(ref) ->
         send(ref, {:web_promise, ref, public_status(cell.status)})
         cell_loop(cell)
 
@@ -749,12 +800,22 @@ defmodule Web.Promise do
       {:EXIT, pid, reason} when pid == cell.executor ->
         cell |> handle_executor_exit(reason) |> cell_loop()
 
-      {:EXIT, _pid, _reason} ->
-        stop_cell(cell)
-
       {:expire, token} when token == cell.token ->
         stop_cell(cell)
 
+      # The time of the setting `:unawaited_promise_timeout` after the
+      # settlement is complete, and no process got the outcome. The timer
+      # starts at the settlement. After a delivery, the linger time applies,
+      # and the message has no effect. See the step UnawaitedExpire of
+      # `tla/Promise.tla`.
+      {:unawaited, token}
+      when token == cell.token and is_tuple(cell.status) and not cell.delivered? ->
+        stop_cell(cell)
+
+      # The cell traps exits only to know the stop of its executor. An exit
+      # signal from a different process (a process that linked to the cell,
+      # or a call of `Process.exit/2`) and each other message have no
+      # effect. See the step StrayExit of `tla/Promise.tla`.
       _other ->
         cell_loop(cell)
     end
@@ -777,12 +838,16 @@ defmodule Web.Promise do
   defp handle_settle(%{status: :pending} = cell, outcome), do: settle(cell, outcome)
   defp handle_settle(cell, _outcome), do: cell
 
+  # The first delivery starts the linger time. A settlement with no delivery
+  # starts the time of the setting `:unawaited_promise_timeout`.
   defp settle(cell, outcome) do
     Enum.each(cell.waiters, &deliver(&1, outcome))
-    delivered? = cell.waiters != []
+    settled = %{cell | status: outcome, adopt_ref: nil, waiters: []}
+    settled = %{settled | handled?: handled?(cell, outcome)}
 
-    %{cell | status: outcome, adopt_ref: nil, waiters: [], handled?: handled?(cell, outcome)}
-    |> maybe_start_expiry(delivered?)
+    if cell.waiters == [],
+      do: start_unawaited_time(settled),
+      else: start_linger_time(settled)
   end
 
   # A rejection after the stop of the owner has no report: the global
@@ -794,7 +859,7 @@ defmodule Web.Promise do
 
   defp handle_subscribe(%{status: {_, _} = outcome} = cell, ref) do
     deliver(ref, outcome)
-    maybe_start_expiry(%{cell | handled?: true}, true)
+    start_linger_time(%{cell | handled?: true})
   end
 
   defp handle_subscribe(cell, ref), do: %{cell | waiters: [ref | cell.waiters], handled?: true}
@@ -811,13 +876,17 @@ defmodule Web.Promise do
 
   defp deliver(ref, outcome), do: send(ref, {:web_promise, ref, outcome})
 
-  defp maybe_start_expiry(%{expiry_started?: false, linger: linger} = cell, true)
-       when is_integer(linger) do
-    Process.send_after(self(), {:expire, cell.token}, linger)
-    %{cell | expiry_started?: true}
+  defp start_linger_time(%{delivered?: true} = cell), do: cell
+
+  defp start_linger_time(%{linger: linger} = cell) do
+    if is_integer(linger), do: Process.send_after(self(), {:expire, cell.token}, linger)
+    %{cell | delivered?: true}
   end
 
-  defp maybe_start_expiry(cell, _delivered?), do: cell
+  defp start_unawaited_time(%{unawaited: time} = cell) do
+    if is_integer(time), do: Process.send_after(self(), {:unawaited, cell.token}, time)
+    cell
+  end
 
   defp stop_cell(%{executor: executor} = cell) do
     if is_pid(executor), do: Process.exit(executor, :kill)

@@ -12,7 +12,8 @@ defmodule Web.URL do
   The fields of the struct are internal: use the functions.
 
   A setter converts its value to a string, as Web IDL converts a value to
-  a `USVString`: `nil` is the JavaScript `null`, thus the text `"null"`.
+  a `USVString`: `nil` is the JavaScript `null`, thus the text `"null"`,
+  and each sequence of bytes that is not valid UTF-8 becomes U+FFFD.
   For example, `port(url, nil)` does not change the port, and
   `hash(url, nil)` gives the fragment `"null"`. The empty string clears a
   port, a query, or a fragment.
@@ -69,8 +70,8 @@ defmodule Web.URL do
   `new URL(url, base)`. A `Web.URL` as the first argument is returned with
   no change.
 
-  Raises `Web.TypeError` when the string is not a valid URL, or when the
-  base URL is not valid.
+  Raises `Web.TypeError` when the string is not a valid URL, when it is
+  not valid UTF-8, or when the base URL is not valid.
 
   ## Examples
 
@@ -232,22 +233,22 @@ defmodule Web.URL do
       |> hd()
       |> String.downcase()
 
+    # A change that the Standard permits keeps a valid URL: the host of a
+    # special URL is valid for each special scheme, a file URL with an
+    # empty host keeps its scheme, and a non-special URL keeps its host
+    # and path.
     if scheme_name?(protocol) and protocol_transition_allowed?(url, protocol) do
-      try do
-        updated =
-          url
-          |> href()
-          |> String.replace_prefix(url.protocol, protocol <> ":")
-          |> new()
+      updated =
+        url
+        |> href()
+        |> String.replace_prefix(url.protocol, protocol <> ":")
+        |> new()
 
-        if updated.pathname == "/" and has_authority?(updated) and
-             not Parser.special_scheme?(updated.protocol) and updated.protocol != "file:" do
-          %{updated | pathname: ""}
-        else
-          updated
-        end
-      rescue
-        Web.TypeError -> url
+      if updated.pathname == "/" and has_authority?(updated) and
+           not Parser.special_scheme?(updated.protocol) and updated.protocol != "file:" do
+        %{updated | pathname: ""}
+      else
+        updated
       end
     else
       url
@@ -522,8 +523,13 @@ defmodule Web.URL do
         put_search(url, "")
 
       search ->
+        # The setter removes one "?" byte at the start. A slice of
+        # graphemes removes also a combining mark after the "?".
         stripped =
-          if String.starts_with?(search, "?"), do: String.slice(search, 1..-1//1), else: search
+          case search do
+            "?" <> query -> query
+            query -> query
+          end
 
         encoded = Encoding.encode_query_component(stripped, Parser.special_scheme?(url.protocol))
         put_search(url, encoded)
@@ -623,9 +629,11 @@ defmodule Web.URL do
   def search_params(%__MODULE__{} = url), do: url.search_params
 
   # The conversion of Web IDL to a `USVString` for a setter: `nil` is the
-  # JavaScript `null`, which becomes the text "null".
+  # JavaScript `null`, which becomes the text "null". Each sequence of bytes
+  # that is not valid UTF-8 becomes U+FFFD, as a lone surrogate does in
+  # JavaScript.
   defp usv_string(nil), do: "null"
-  defp usv_string(value), do: to_string(value)
+  defp usv_string(value), do: value |> to_string() |> String.replace_invalid("\uFFFD")
 
   # A lower-case letter, then lower-case letters, digits, "+", "-", and ".".
   defp scheme_name?(<<char, rest::binary>>) when char in ?a..?z, do: scheme_rest?(rest)
@@ -825,7 +833,8 @@ defmodule Web.URL do
 
     not ((current_special? and not next_special?) or
            (not current_special? and next_special?) or
-           (protocol == "file" and credentials_or_port?(url)))
+           (protocol == "file" and credentials_or_port?(url)) or
+           (url.protocol == "file:" and url.hostname == ""))
   end
 
   defp host_update_mode(url, hostname, port) do
@@ -890,66 +899,73 @@ defmodule Web.URL do
     if hostname == "" and url.port != "", do: :error, else: :ok
   end
 
+  # The host parser gets the value as the setter has it: only a value that
+  # starts with "[" is an IPv6 address, and a ":" outside the brackets is a
+  # failure. A failure gives the URL with no change.
   defp update_special_host(url, hostname, normalized_port) do
-    if hostname == "" or IP.valid_host?(hostname, url.protocol) do
-      normalized_host = IP.normalize_host(hostname, url.protocol)
+    case IP.parse_host(hostname, url.protocol) do
+      {:ok, normalized_host} ->
+        normalized = %{
+          url
+          | hostname: normalized_host,
+            port: normalize_default_port_for_setter(url.protocol, normalized_port),
+            authority_present?: authority_present_after_update?(url, normalized_host)
+        }
 
-      normalized = %{
+        %{normalized | pathname: normalize_path(normalized, url.pathname)}
+
+      :error ->
         url
-        | hostname: normalized_host,
-          port: normalize_default_port_for_setter(url.protocol, normalized_port),
-          authority_present?: authority_present_after_update?(url, normalized_host)
-      }
-
-      %{normalized | pathname: normalize_path(normalized, url.pathname)}
-    else
-      url
     end
   end
 
   defp update_special_hostname(url, candidate) do
-    if candidate == "" or IP.valid_host?(candidate, url.protocol) do
-      normalized_host = IP.normalize_host(candidate, url.protocol)
+    case IP.parse_host(candidate, url.protocol) do
+      {:ok, normalized_host} ->
+        normalized = %{
+          url
+          | hostname: normalized_host,
+            authority_present?: authority_present_after_update?(url, normalized_host)
+        }
 
-      normalized = %{
+        %{normalized | pathname: normalize_path(normalized, url.pathname)}
+
+      :error ->
         url
-        | hostname: normalized_host,
-          authority_present?: authority_present_after_update?(url, normalized_host)
-      }
-
-      %{normalized | pathname: normalize_path(normalized, url.pathname)}
-    else
-      url
     end
   end
 
   defp update_opaque_host(url, hostname, normalized_port) do
-    if hostname == "" or IP.valid_opaque_host?(hostname) do
-      normalized = %{
-        url
-        | hostname: IP.normalize_opaque_host(hostname),
-          port: if(hostname == "", do: "", else: normalized_port),
-          authority_present?: true
-      }
+    case IP.parse_host(hostname, url.protocol) do
+      {:ok, normalized_host} ->
+        normalized = %{
+          url
+          | hostname: normalized_host,
+            port: if(hostname == "", do: "", else: normalized_port),
+            authority_present?: true
+        }
 
-      %{normalized | pathname: normalize_path(normalized, url.pathname)}
-    else
-      url
+        %{normalized | pathname: normalize_path(normalized, url.pathname)}
+
+      :error ->
+        url
     end
   end
 
   defp update_opaque_hostname(url, candidate) do
-    if candidate == "" or IP.valid_opaque_host?(candidate) do
-      normalized = %{
-        url
-        | hostname: IP.normalize_opaque_host(candidate),
-          port: if(candidate == "", do: "", else: url.port),
-          authority_present?: true
-      }
+    case IP.parse_host(candidate, url.protocol) do
+      {:ok, normalized_host} ->
+        normalized = %{
+          url
+          | hostname: normalized_host,
+            port: if(candidate == "", do: "", else: url.port),
+            authority_present?: true
+        }
 
-      %{normalized | pathname: normalize_path(normalized, url.pathname)}
-    else
-      url
+        %{normalized | pathname: normalize_path(normalized, url.pathname)}
+
+      :error ->
+        url
     end
   end
 

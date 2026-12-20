@@ -24,14 +24,36 @@ defmodule Web.Internal.ByteStreamController do
   # The views of this library are `Web.Uint8Array` values. Thus the element
   # size of each pull-into descriptor is 1, and its view constructor is
   # %Uint8Array%.
+  #
+  # ## The bytes of a descriptor
+  #
+  # A buffer is a value: a write of bytes into a buffer makes a copy of all
+  # its bytes. A read with a large `min` gets many small fills. Thus a
+  # descriptor does not write each fill into its buffer. It keeps the bytes
+  # of the fills as iodata in the field `unwritten`, with their size in
+  # `unwritten_size`. These bytes end at the end of the filled bytes:
+  # `byte_offset + bytes_filled`. The commit writes them into the buffer one
+  # time (`flush/1`). Thus a read costs the size of its bytes, not the size
+  # of the buffer times the number of fills.
+  #
+  # The view of the BYOB request has the buffer with no unwritten bytes.
+  # `Web.ReadableStreamBYOBRequest.view/1` gets the unwritten bytes, and
+  # writes them into the buffer in the process that asks. A response with a
+  # binary adds its bytes to `unwritten`. A response with a buffer (a view
+  # of the request, or a new view) gives the buffer of the source: see
+  # `adopt/2`.
 
   alias Web.ArrayBuffer
+  alias Web.Internal.QueuingStrategy
   alias Web.RangeError
   alias Web.ReadableStreamBYOBRequest
   alias Web.TypeError
   alias Web.Uint8Array
 
-  defstruct pull_intos: [],
+  # `pull_intos` is a `:queue` of the pull-into descriptors: a read appends
+  # its descriptor, and the head gets the bytes. Thus many pending reads
+  # cost one step each.
+  defstruct pull_intos: :queue.new(),
             byob_request: nil,
             auto_allocate_chunk_size: nil,
             close_requested: false,
@@ -81,8 +103,8 @@ defmodule Web.Internal.ByteStreamController do
   defp enqueue_chunk(acc, chunk, from) do
     transferred = transfer(chunk.buffer)
 
-    case pull_intos(acc) do
-      [first | _rest] ->
+    case :queue.peek(pull_intos(acc)) do
+      {:value, first} ->
         if ArrayBuffer.detached?(first.buffer) do
           reply(acc, from, {:error, TypeError.exception(@detached_request)})
         else
@@ -94,7 +116,7 @@ defmodule Web.Internal.ByteStreamController do
           |> reply(from, :ok)
         end
 
-      [] ->
+      :empty ->
         acc
         |> enqueue_for_reader(transferred, chunk.byte_offset, chunk.byte_length)
         |> reply(from, :ok)
@@ -104,8 +126,8 @@ defmodule Web.Internal.ByteStreamController do
   # The head descriptor of a reader that released its lock: its bytes go to
   # the queue.
   defp enqueue_detached_head(acc) do
-    case pull_intos(acc) do
-      [%{reader_type: :none} = first | _rest] -> enqueue_detached_pull_into_to_queue(acc, first)
+    case :queue.peek(pull_intos(acc)) do
+      {:value, %{reader_type: :none} = first} -> enqueue_detached_pull_into_to_queue(acc, first)
       _other -> acc
     end
   end
@@ -137,7 +159,7 @@ defmodule Web.Internal.ByteStreamController do
       :queue.is_empty(field(acc, :read_requests)) ->
         enqueue_chunk_to_queue(acc, buffer, byte_offset, byte_length)
 
-      pull_intos(acc) == [] ->
+      :queue.is_empty(pull_intos(acc)) ->
         fulfill_read_request(acc, view(buffer, byte_offset, byte_length), false)
 
       true ->
@@ -174,8 +196,8 @@ defmodule Web.Internal.ByteStreamController do
   def byob_request(data, from) do
     acc = start(data)
 
-    case {data.bytes.byob_request, data.bytes.pull_intos} do
-      {nil, [first | _rest]} ->
+    case {data.bytes.byob_request, :queue.peek(data.bytes.pull_intos)} do
+      {nil, {:value, first}} ->
         view =
           view(
             first.buffer,
@@ -219,7 +241,7 @@ defmodule Web.Internal.ByteStreamController do
           descriptor(ArrayBuffer.new(size), 0, size, 1, :default)
 
         acc
-        |> update_bytes(&%{&1 | pull_intos: &1.pull_intos ++ [descriptor]})
+        |> append_pull_into(descriptor)
         |> add_read_request(from)
         |> call_pull_if_needed()
 
@@ -249,7 +271,7 @@ defmodule Web.Internal.ByteStreamController do
 
   defp pull_into_descriptor(acc, state, from, descriptor) do
     cond do
-      pull_intos(acc) != [] ->
+      not :queue.is_empty(pull_intos(acc)) ->
         acc |> append_pull_into(descriptor) |> add_read_into_request(from)
 
       state == :closed ->
@@ -306,12 +328,12 @@ defmodule Web.Internal.ByteStreamController do
         reply(acc, from, {:error, TypeError.exception(@detached_request)})
 
       true ->
-        [first | _rest] = data.bytes.pull_intos
+        {:value, first} = :queue.peek(data.bytes.pull_intos)
 
         case respond_refusal(state, first, bytes_written) do
           nil ->
             acc
-            |> update_head(&%{&1 | buffer: transfer(adopt(&1.buffer, view.buffer))})
+            |> update_head(&adopt_buffer(&1, adopt(&1.buffer, view.buffer)))
             |> respond_internal(state, bytes_written)
             |> reply(from, :ok)
 
@@ -346,6 +368,75 @@ defmodule Web.Internal.ByteStreamController do
   end
 
   @doc false
+  # The steps of `respond(bytesWritten)` with the bytes of an Elixir source:
+  # the bytes go after the filled bytes, with no copy of the buffer.
+  def respond_bytes(data, state, from, id, bytes) do
+    acc = start(data)
+
+    cond do
+      not current_request?(data, id) ->
+        reply(acc, from, {:error, TypeError.exception(@invalidated)})
+
+      ArrayBuffer.detached?(data.bytes.byob_request.view.buffer) ->
+        reply(acc, from, {:error, TypeError.exception(@detached_request)})
+
+      true ->
+        {:value, first} = :queue.peek(data.bytes.pull_intos)
+        size = byte_size(bytes)
+
+        case respond_refusal(state, first, size) do
+          nil ->
+            acc
+            |> update_head(&(&1 |> transfer_buffer() |> add_unwritten(bytes, size)))
+            |> respond_internal(state, 0)
+            |> reply(from, :ok)
+
+          error ->
+            reply(acc, from, {:error, error})
+        end
+    end
+    |> finish()
+  end
+
+  # The descriptor takes the buffer of the source. The buffer of the source
+  # comes from the view of the request, with or without the unwritten bytes
+  # (see `view/1`): its bytes at the unwritten position are the unwritten
+  # bytes, or the bytes of the buffer of the descriptor. A buffer without
+  # them gets them now: the response puts its bytes after them, thus they
+  # cannot stay unwritten. Different bytes there are bytes that the source
+  # wrote over the filled bytes: the buffer of the source has the bytes, as
+  # in the Streams Standard, where the source and the stream share the
+  # buffer.
+  defp adopt_buffer(%{unwritten_size: 0} = descriptor, buffer),
+    do: %{descriptor | buffer: transfer(buffer)}
+
+  defp adopt_buffer(descriptor, buffer) do
+    position = unwritten_position(descriptor)
+    size = descriptor.unwritten_size
+    region = binary_part(buffer.data, position, size)
+    stale? = region == binary_part(descriptor.buffer.data, position, size)
+    unwritten = IO.iodata_to_binary(descriptor.unwritten)
+    descriptor = %{descriptor | buffer: transfer(buffer), unwritten: [], unwritten_size: 0}
+
+    if stale? and region != unwritten,
+      do: %{descriptor | buffer: ArrayBuffer.replace(descriptor.buffer, position, unwritten)},
+      else: descriptor
+  end
+
+  defp transfer_buffer(descriptor), do: %{descriptor | buffer: transfer(descriptor.buffer)}
+
+  @doc false
+  # The unwritten bytes of the head descriptor for the view of the request
+  # `id`, as `{position, bytes}`, or `nil` when the request is not valid.
+  def request_view(data, id) do
+    if current_request?(data, id) do
+      {:value, first} = :queue.peek(data.bytes.pull_intos)
+      unwritten = if first.unwritten_size == 0, do: [], else: first.unwritten
+      {unwritten_position(first), unwritten}
+    end
+  end
+
+  @doc false
   # The steps of `respondWithNewView(view)` of the request `id`.
   def respond_with_new_view(data, state, from, id, %Uint8Array{} = view) do
     acc = start(data)
@@ -358,12 +449,12 @@ defmodule Web.Internal.ByteStreamController do
         reply(acc, from, {:error, TypeError.exception("The buffer of the view is detached.")})
 
       true ->
-        [first | _rest] = data.bytes.pull_intos
+        {:value, first} = :queue.peek(data.bytes.pull_intos)
 
         case new_view_refusal(state, first, view) do
           nil ->
             acc
-            |> update_head(&%{&1 | buffer: transfer(view.buffer)})
+            |> update_head(&adopt_buffer(&1, view.buffer))
             |> respond_internal(state, view.byte_length)
             |> reply(from, :ok)
 
@@ -398,7 +489,7 @@ defmodule Web.Internal.ByteStreamController do
 
   # ReadableByteStreamControllerRespondInternal.
   defp respond_internal(acc, state, bytes_written) do
-    [first | _rest] = pull_intos(acc)
+    {:value, first} = :queue.peek(pull_intos(acc))
     acc = invalidate_byob_request(acc)
 
     acc =
@@ -415,9 +506,12 @@ defmodule Web.Internal.ByteStreamController do
 
     if reader_type(acc) == :byob do
       count = :queue.len(bytes(acc).read_into_requests)
-      {filled, rest} = Enum.split(pull_intos(acc), count)
+      queue = pull_intos(acc)
+      {filled, rest} = :queue.split(min(count, :queue.len(queue)), queue)
 
-      Enum.reduce(filled, update_bytes(acc, &%{&1 | pull_intos: rest}), fn descriptor, acc ->
+      filled
+      |> :queue.to_list()
+      |> Enum.reduce(update_bytes(acc, &%{&1 | pull_intos: rest}), fn descriptor, acc ->
         commit_pull_into_descriptor(acc, descriptor, true)
       end)
     else
@@ -427,7 +521,7 @@ defmodule Web.Internal.ByteStreamController do
 
   defp respond_in_readable_state(acc, bytes_written) do
     acc = update_head(acc, &%{&1 | bytes_filled: &1.bytes_filled + bytes_written})
-    [descriptor | _rest] = pull_intos(acc)
+    {:value, descriptor} = :queue.peek(pull_intos(acc))
 
     cond do
       descriptor.reader_type == :none ->
@@ -459,9 +553,9 @@ defmodule Web.Internal.ByteStreamController do
   # queue.
   def release(%{bytes: bytes} = data) do
     pull_intos =
-      case bytes.pull_intos do
-        [first | _rest] -> [%{first | reader_type: :none}]
-        [] -> []
+      case :queue.peek(bytes.pull_intos) do
+        {:value, first} -> :queue.from_list([%{first | reader_type: :none}])
+        :empty -> :queue.new()
       end
 
     actions =
@@ -493,7 +587,7 @@ defmodule Web.Internal.ByteStreamController do
   end
 
   defp clear(bytes) do
-    %{bytes | pull_intos: [], byob_request: nil, read_into_requests: :queue.new()}
+    %{bytes | pull_intos: :queue.new(), byob_request: nil, read_into_requests: :queue.new()}
   end
 
   @doc false
@@ -503,7 +597,9 @@ defmodule Web.Internal.ByteStreamController do
     not data.bytes.close_requested and
       (not :queue.is_empty(data.read_requests) or
          not :queue.is_empty(data.bytes.read_into_requests) or
-         data.readable_hwm - data.total_queued_size > 0)
+         QueuingStrategy.positive?(
+           QueuingStrategy.desired(data.readable_hwm, data.total_queued_size)
+         ))
   end
 
   @doc false
@@ -559,6 +655,8 @@ defmodule Web.Internal.ByteStreamController do
   end
 
   defp enqueue_detached_pull_into_to_queue(acc, descriptor) do
+    descriptor = flush(descriptor)
+
     acc =
       if descriptor.bytes_filled > 0 do
         enqueue_cloned_chunk_to_queue(
@@ -580,8 +678,8 @@ defmodule Web.Internal.ByteStreamController do
   end
 
   defp process_pull_into_descriptors_using_queue(acc, filled \\ []) do
-    case {pull_intos(acc), field(acc, :total_queued_size)} do
-      {[descriptor | rest], size} when size > 0 ->
+    case {:queue.out(pull_intos(acc)), field(acc, :total_queued_size)} do
+      {{{:value, descriptor}, rest}, size} when size > 0 ->
         {ready, descriptor, acc} = fill_pull_into_descriptor_from_queue(acc, descriptor)
         fill_next_pull_into(acc, ready, descriptor, rest, filled)
 
@@ -597,7 +695,7 @@ defmodule Web.Internal.ByteStreamController do
   end
 
   defp fill_next_pull_into(acc, false, descriptor, rest, filled) do
-    {update_bytes(acc, &%{&1 | pull_intos: [descriptor | rest]}), Enum.reverse(filled)}
+    {update_bytes(acc, &%{&1 | pull_intos: :queue.in_r(descriptor, rest)}), Enum.reverse(filled)}
   end
 
   # ReadableByteStreamControllerFillPullIntoDescriptorFromQueue. Returns
@@ -609,14 +707,7 @@ defmodule Web.Internal.ByteStreamController do
 
     ready = descriptor.bytes_filled + max_bytes_to_copy >= descriptor.minimum_fill
     {parts, queue} = take_from_queue(field(acc, :queue), max_bytes_to_copy, [])
-    destination = descriptor.byte_offset + descriptor.bytes_filled
-    buffer = ArrayBuffer.replace(descriptor.buffer, destination, IO.iodata_to_binary(parts))
-
-    descriptor = %{
-      descriptor
-      | buffer: buffer,
-        bytes_filled: descriptor.bytes_filled + max_bytes_to_copy
-    }
+    descriptor = add_unwritten(descriptor, parts, max_bytes_to_copy)
 
     acc =
       update_data(
@@ -654,7 +745,32 @@ defmodule Web.Internal.ByteStreamController do
   end
 
   defp convert_pull_into_descriptor(descriptor) do
+    descriptor = flush(descriptor)
     view(transfer(descriptor.buffer), descriptor.byte_offset, descriptor.bytes_filled)
+  end
+
+  # Adds the bytes of a fill to the descriptor: `size` bytes after the
+  # filled bytes.
+  defp add_unwritten(descriptor, bytes, size) do
+    %{
+      descriptor
+      | unwritten: [descriptor.unwritten | bytes],
+        unwritten_size: descriptor.unwritten_size + size,
+        bytes_filled: descriptor.bytes_filled + size
+    }
+  end
+
+  # The position of the unwritten bytes in the buffer.
+  defp unwritten_position(descriptor),
+    do: descriptor.byte_offset + descriptor.bytes_filled - descriptor.unwritten_size
+
+  # Writes the unwritten bytes into the buffer: one copy of the buffer.
+  defp flush(%{unwritten_size: 0} = descriptor), do: descriptor
+
+  defp flush(descriptor) do
+    bytes = IO.iodata_to_binary(descriptor.unwritten)
+    buffer = ArrayBuffer.replace(descriptor.buffer, unwritten_position(descriptor), bytes)
+    %{descriptor | buffer: buffer, unwritten: [], unwritten_size: 0}
   end
 
   defp fulfill_read_request(acc, view, done) do
@@ -672,12 +788,12 @@ defmodule Web.Internal.ByteStreamController do
   defp invalidate_byob_request(acc), do: update_bytes(acc, &%{&1 | byob_request: nil})
 
   defp shift_pending_pull_into(acc) do
-    [descriptor | rest] = pull_intos(acc)
+    {{:value, descriptor}, rest} = :queue.out(pull_intos(acc))
     {descriptor, update_bytes(acc, &%{&1 | pull_intos: rest})}
   end
 
   defp append_pull_into(acc, descriptor) do
-    update_bytes(acc, &%{&1 | pull_intos: &1.pull_intos ++ [descriptor]})
+    update_bytes(acc, &%{&1 | pull_intos: :queue.in(descriptor, &1.pull_intos)})
   end
 
   defp add_read_request(acc, from) do
@@ -695,6 +811,8 @@ defmodule Web.Internal.ByteStreamController do
       byte_offset: byte_offset,
       byte_length: byte_length,
       bytes_filled: 0,
+      unwritten: [],
+      unwritten_size: 0,
       minimum_fill: minimum_fill,
       reader_type: reader_type
     }
@@ -741,8 +859,9 @@ defmodule Web.Internal.ByteStreamController do
   defp update_bytes(acc, fun), do: update_data(acc, &%{&1 | bytes: fun.(&1.bytes)})
 
   defp update_head(acc, fun) do
-    update_bytes(acc, fn %{pull_intos: [first | rest]} = bytes ->
-      %{bytes | pull_intos: [fun.(first) | rest]}
+    update_bytes(acc, fn %{pull_intos: queue} = bytes ->
+      {{:value, first}, rest} = :queue.out(queue)
+      %{bytes | pull_intos: :queue.in_r(fun.(first), rest)}
     end)
   end
 

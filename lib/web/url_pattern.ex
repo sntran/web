@@ -150,8 +150,8 @@ defmodule Web.URLPattern do
       default is `false`.
 
   Raises `Web.TypeError` when the pattern is not valid, when a relative
-  pattern string has no base URL, and when a map has a base URL in the
-  argument `base_url`.
+  pattern string has no base URL, when a map has a base URL in the
+  argument `base_url`, and when a string is not valid UTF-8.
 
   ## Examples
 
@@ -254,6 +254,9 @@ defmodule Web.URLPattern do
   end
 
   defp create_init(input, base_url) when is_binary(input) do
+    if not String.valid?(input),
+      do: raise(Web.TypeError, "The pattern string is not valid UTF-8.")
+
     init = ConstructorString.parse(input)
 
     cond do
@@ -331,8 +334,9 @@ defmodule Web.URLPattern do
 
   The input is a URL string, a `Web.URL`, a `Web.Request`, or a map of the
   components (a `URLPatternInit`). A relative URL string needs `base_url`.
-  An input that is not valid does not match. Raises `Web.TypeError` when
-  the input is a map and `base_url` is given.
+  An input that is not valid does not match, also an input with a string
+  that is not valid UTF-8. Raises `Web.TypeError` when the input is a map
+  and `base_url` is given.
 
   The match of a `Web.Request` uses its URL, and does not read its body.
 

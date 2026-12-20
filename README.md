@@ -202,7 +202,9 @@ an `AbortError`.
 
 A token belongs to the process that acquired it. When that process stops,
 also with a failure, the governor takes the token back. Thus the capacity
-cannot decrease.
+cannot decrease. An acquisition, a release, an abort, and the stop of a
+waiter cost constant time, also with a long queue. The governor ignores a
+message that it does not know.
 
 A governor from `CountingGovernor.new/1` belongs to the process that made
 it, and stops after that process. For a governor that all the processes of
@@ -246,7 +248,18 @@ owner, which is the process that made it. The promise stops when its owner
 stops. After a promise settles, it keeps its outcome until the first
 `await` or chained promise, and then for a linger time (5000 ms by default,
 `config :web, linger: ms`). Keep the awaited value, not the promise, when
-you need the value later.
+you need the value later. The promise of a read of a stream reader keeps its
+result only until the first `await` or chained promise: a loop of reads
+keeps no chunk that it took.
+
+A settled promise that no process awaits has no time limit, as on the Web:
+it stays until its owner stops. In a long process, fire-and-forget code
+such as `Web.fetch(url) |> Promise.then(&log/1)` thus keeps one process for
+each call. The setting limits that time:
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `config :web, unawaited_promise_timeout: ms` | `:infinity` (no limit) | The time that a settled promise keeps an outcome that no `await` or chained promise took. After that time, the promise stops: a rejection that no code handled has its report, and a later `await` exits with `Web.TypeError`. Use a time that is longer than the longest wait between a settlement and its first `await`. |
 
 `Promise.with_resolvers/0` gives a promise, and the functions `resolve` and
 `reject` that settle it from any process.
@@ -487,8 +500,14 @@ it. Thus a read of the body stream, for example with `get_reader/1` or
 quantity of memory. Each
 stage of the decoder makes output only when the next stage or the reader
 takes it, and one pull of the decoder does a limited quantity of work.
-Thus a body whose decode gives much data that a later coding drops does
-not stop the process: an abort or a cancel stops the decode at once.
+The work counts the steps of the brotli decoder also: a header of a
+meta-block can need much work for few bytes. Thus a body whose decode
+gives much data that a later coding drops, or that needs much work for
+little output, does not stop the process: an abort or a cancel stops the
+decode at once. While no reader waits for the body, the decoder does the
+work of four pulls with no output at most, and then waits for the next
+read. When a later coding of `br` ends, the earlier codings stop: they do
+not decode the data that it drops.
 
 A read of all the bytes, for example `Web.Response.text/1`, keeps all the
 decoded body in memory. A small compressed body can expand much: for
@@ -503,6 +522,7 @@ connection. It does not read the rest of the body.
 | --- | --- | --- |
 | `config :web, max_body_size: bytes` | `:infinity` (no limit) | The largest body, after the content decoding, that a read of all the bytes takes: `array_buffer/1`, `blob/1`, `bytes/1`, `form_data/1`, `json/1`, and `text/1`. For `multipart/form-data`, the limit applies to all the bytes that the parser of the form takes, also the entries that it keeps in memory for a later call. A larger body rejects the read with `Web.TypeError`, and the read cancels the body: the connection closes, and the decoder stops. With no setting, the parser of a live form can keep in memory up to the size of the body for entries that a caller did not ask for yet, for example the entries before the last entry when the caller asks for the last entry first. |
 | `config :web, max_content_codings: count` | 5 | The largest number of content codings in the headers `Content-Encoding` of a response, also codings that the library does not know. A response with more codings is a network error: `fetch` rejects with `Web.TypeError`, and the field `cause` is `:too_many_content_codings`. curl has the same limit. |
+| `config :web, max_brotli_windows: bytes` | 33554432 (32 MiB) | The largest sum of the windows of the `br` codings of a response. The first byte of each brotli stream gives the size of its window: 16 MiB at most. Thus the default accepts two `br` codings with the largest window. A larger sum is a network error: a read of the body rejects with `Web.TypeError`. The brotli decoder in Elixir keeps 1.25 times each window at most, thus approximately 40 MiB for the codings of a response by default. `:infinity` gives no limit. A `DecompressionStream` has no such limit: its stages are the choice of the caller. |
 
 A connection of HTTP/2 that the requests share does not stop for one
 request. There, the window of a stream goes back to the server only for
@@ -726,7 +746,11 @@ do not change. A request with no header `accept-encoding` sends the codings
 that the library can decode. A body with a coding that the library does
 not know is not changed. The window of `zstd` is 8 MiB at most, as RFC 9659
 specifies for HTTP: a frame with a larger window is not valid, and a read
-of the body rejects with `Web.TypeError`.
+of the body rejects with `Web.TypeError`. The window of `br` is 16 MiB at
+most (RFC 7932), and the first byte of each brotli stream gives its size.
+The setting `:max_brotli_windows` limits the sum of the windows of the `br`
+codings of a response: see the table of settings in "Zero-Buffer
+Streaming".
 
 The default decoder of brotli is in Elixir. It is approximately 5 to 7
 times slower than the C decoder of brotli: on one core it gives 30 to 45 MB
@@ -743,7 +767,9 @@ format `"brotli"` of `DecompressionStream`:
 | `config :web, brotli: :not_requested` | A request does not accept `br`: the header is `gzip, deflate, zstd`. A server that sends `br` all the same gets the decoder in Elixir. |
 
 One call of the C decoder gives the output of its window at most (16 MiB),
-and the library gives this output in pieces of 64 KiB. A setting that is
+and the library gives this output in pieces of 64 KiB. The pull that
+makes the call counts all its output in its work: thus the process
+answers its other messages after a call with much output. A setting that is
 not valid, and `:native` when the application does not have the package
 `brotli`, raise `ArgumentError`: `fetch` then rejects with a
 `Web.TypeError`, and the field `cause` has the error.
@@ -786,7 +812,9 @@ before the read.
 Encoding Standard gives to `TextDecoder`: UTF-8, UTF-16LE and UTF-16BE, the
 single-byte encodings (for example windows-1252, with the label `latin1`),
 GBK, gb18030, Big5, EUC-JP, ISO-2022-JP, Shift_JIS, EUC-KR, and
-x-user-defined. A character that two chunks divide is joined.
+x-user-defined. A character that two chunks divide is joined. A
+`TextDecoder` is data: it has a small process only while a call with
+`stream: true` keeps its state, until a call with no `stream` option.
 
 ```elixir
 use Web
@@ -1209,6 +1237,14 @@ persistent and its body (a `Content-Length` or the chunked coding, of
 64 KiB at most) came completely, as in a browser. Else it goes on a new
 connection.
 
+A `ws:` URL has no TLS. The WebSockets Standard changes `ws:` to `http:`
+for the fetch, and the steps of the Fetch Standard for the credentials do
+not examine the scheme: on `ws:`, the user and the password thus go over
+the network as cleartext (Base64 is not an encryption), as for a fetch of
+an `http:` URL. Put credentials only in a `wss:` URL. Node.js 22 (undici)
+does not do the authentication fetch: it never sends the credentials of
+the URL, and a 401 fails the connection.
+
 With the setting `:http_protocols`, a WebSocket can use HTTP/2 (RFC 8441):
 
 | Setting | Transport of a WebSocket |
@@ -1312,6 +1348,11 @@ The rules are those of a browser:
 
 * A port keeps its messages until it starts. `onmessage/2` starts the port.
   After `add_event_listener/4`, call `MessagePort.start/1`.
+* The queue of a port has no limit, and `post_message/3` does not wait,
+  as in the HTML Standard: a fast sender, or a port that does not start,
+  fills the memory. For backpressure, transfer a `ReadableStream` in a
+  message (the receiver reads each chunk when it needs it), or send the
+  next message after an answer of the receiver.
 * A port gets no event when the other port closes. The other port
   delivers the messages that came before the close, and a later message
   to the closed port is lost. The ports close when the process that holds
@@ -1324,35 +1365,38 @@ The rules are those of a browser:
   target of the library: `dispatch_event/2` runs the listeners in the
   calling process, before it returns, and the options `:capture`,
   `:passive`, `:once`, and `:signal` have their effect.
+* A listener runs in the empty `AsyncContext`, as the AsyncContext
+  proposal specifies for the events of `MessagePort` and of
+  `BroadcastChannel`: the values of the variables of the sender, and the
+  abort signal of its request, do not go with the message. The `Logger`
+  metadata of a listener is the metadata of the process that made the
+  channel, at the time that it made it. After a transfer, it is the
+  metadata of the port that got the message, or of the process that
+  transferred the port with `Web.structured_clone/2`. Put in the message the
+  values that the receiver needs.
 
 A port and a channel stay until `close/1`, or until the process that made
 them stops. Close them, or use `using`.
 
 `Web.BroadcastChannel` sends a message to each other open channel with the
 same name, in this VM and on each connected node. The event has the node of
-the sender in `origin` (`"node://name@host"`), and the listeners run in the
-`AsyncContext` of the sender.
+the sender in `origin` (`"node://name@host"`). The listeners run in the
+empty `AsyncContext`, with the `Logger` metadata of the process that made
+the channel, as for a port: put in the message the values that the
+receiver needs, for example a request ID.
 
 ```elixir
 use Web
-
-request_id = AsyncContext.Variable.new(name: "request_id")
 
 sender = BroadcastChannel.new("auth-sync")
 
 receiver =
   BroadcastChannel.new("auth-sync")
   |> BroadcastChannel.onmessage(fn event ->
-    IO.inspect({
-      event.origin,
-      event.data.token,
-      AsyncContext.Variable.get(request_id)
-    })
+    IO.inspect({event.origin, event.data.token, event.data.request_id})
   end)
 
-AsyncContext.Variable.run(request_id, "req-42", fn ->
-  BroadcastChannel.post_message(sender, %{token: "token-A"})
-end)
+BroadcastChannel.post_message(sender, %{token: "token-A", request_id: "req-42"})
 # Prints {"node://nonode@nohost", "token-A", "req-42"}.
 
 # The block closes `receiver` at its end.
@@ -1594,6 +1638,11 @@ server gets it.
 host. `Web.URLSearchParams` keeps the sequence of its pairs.
 `Web.URLPattern` matches URLs, as the URL Pattern Standard specifies.
 
+A setter of `Web.URL` converts its value as Web IDL converts a value to a
+`USVString`: the bytes that are not UTF-8 become U+FFFD. `URL.new/2` and
+`URLPattern.new/2` raise `Web.TypeError` for a string that is not valid
+UTF-8, and a match of `Web.URLPattern` with such a string gives no match.
+
 ```elixir
 use Web
 alias Web.URLPattern
@@ -1785,7 +1834,10 @@ is released. An add of a request to the queue of a name costs constant
 time, also for a long queue. A grant, a release, an abort by a signal, and
 the stop of a client cost constant time for each request that they change,
 also with many shared locks or many other requests: they do not read the
-other locks.
+other locks. The lock manager does not wait for the signal of a request,
+and it ignores a message that it does not expect. When it stops, the new
+lock manager grants no lock until each callback of the old lock manager
+released its lock or stopped.
 
 ```elixir
 use Web
@@ -2160,7 +2212,7 @@ easy to make and hard to find with an example test:
 | `RequestRetry.tla`  | The new attempts of a request after the failure of an idle connection: a request with a method that is not idempotent goes to the server one time at most, one new attempt at most, and a failure only when a new attempt is not safe or is over the limit. |
 | `RequestFraming.tla` | A request body from a stream with a `Content-Length` of the caller: no byte after the length, a request that fails closes its connection, a connection in the pool is at the end of a request, `Connection: close` is not used again, and each request ends. |
 | `SocketFlow.tla`     | A request reads its socket one message at a time, at the limit. |
-| `DecoderWork.tla`    | The work of the content decoder of a request: one quantity of work for each message, one message `decode` at most in the mailbox, no read of the socket while the decoder has work, and an abort that waits for two messages at most. |
+| `DecoderWork.tla`    | The work of the content decoder of a request: one quantity of work for each message, also for the pulls of one message that each give output, one message `decode` at most in the mailbox, no read of the socket while the decoder has work, and an abort that waits for two messages at most. The work counts the steps of the decoder, not only the bytes of the input. While no reader waits, the work with no output has a limit, and the decode ends or waits for a read. |
 | `SocketClose.tla`    | The close of a socket, the half close, and `startTls()`, as the Sockets API specifies. |
 | `SharedConnection.tla` | HTTP/2 streams: one run of each request, the limit, GOAWAY, the limit of the new attempts after a refusal or a GOAWAY frame, the wait before the third attempt, which an abort stops, and the idle stop: it leaves the registry first, it does not occur while a stream is open, and a request that comes after it goes again with no count. |
 | `Http2Flow.tla`      | The flow control of an HTTP/2 connection: no DATA frame of the client above a window, no window above 2^31-1, and each byte that the client took back to the server as window. |
@@ -2170,14 +2222,14 @@ easy to make and hard to find with an example test:
 | `WebSocketTunnel.tla` | The transport of a WebSocket handshake: the choice of HTTP/1.1 or a tunnel by the setting, the change to HTTP/1.1 when the server does not permit the extended `CONNECT`, one new attempt for a tunnel that the server did not process, and one time limit for all the attempts. |
 | `WebSocketAuth.tla`  | The authentication fetch of a WebSocket handshake on HTTP/1.1: the request with `Authorization` goes on the connection of the 401 only when the 401 is persistent and its body is complete and small, and goes on a new connection one time when the server closes the kept connection before it answers. |
 | `Http2Settings.tla`  | The SETTINGS rules of an HTTP/2 connection: the time limit for the acknowledgement with no timer, the first value of SETTINGS_NO_RFC7540_PRIORITIES, and PRIORITY_UPDATE as an error. |
-| `MessagePort.tla`    | The port message queue, the start, the transfer, and the close. |
+| `MessagePort.tla`    | The port message queue, the start, the transfer, the close, and the answers of other processes to the server of a port. |
 | `EventLoop.tla`      | The events of a `WebSocket` and an `EventSource` as tasks of the event loop of a host: one task at a time, in their sequence, each listener gets each event, and no event after the stop of the holder or of the event loop. |
 | `Timers.tla`         | The timers of `set_timeout/3` and `set_interval/3`: no callback after a clear or after the stop of the caller, one callback of an interval at a time, the repeats of an interval, and the host of the timers of a caller, which cancels the timer of a clear and stops with the caller. |
 | `StreamTransfer.tla` | The transfer of a stream: the chunks in their sequence, the close, the cancel, the abort, and the error on the two sides, a chunk that cannot be cloned, and the stop of each process. |
-| `WebLocks.tla`       | The lock manager of the Web Locks API: one holder of an exclusive lock, no shared holder with an exclusive holder, the grant order, `steal`, `if_available`, the abort by a signal, the stops of a client and of a callback, an add to the queue in constant time, the count of the shared locks, and the requests of each client. |
+| `WebLocks.tla`       | The lock manager of the Web Locks API: one holder of an exclusive lock, no shared holder with an exclusive holder, the grant order, `steal`, `if_available`, the abort by a signal, the stops of a client and of a callback, an add to the queue in constant time, the count of the shared locks, the requests of each client, the messages of other processes, the subscription to a signal with no wait, and a stop of the lock manager. |
 | `BroadcastChannel.tla` | The channels of one name, with a channel that is slow.   |
 | `EventSource.tla`    | The processing model of an event source: one fetch at a time, the ready state, the last event ID in each request, no event or fetch after the close, no new connection after a failure, the backoff of the wait after failed attempts, the fail for an event that is too large, and the stop. |
-| `WebSocket.tla`      | The life of a `WebSocket` and of a `WebSocketStream`: the ready state, one close frame from each side, no frame after the close frame, the closing timers, `bufferedAmount`, the events, the backpressure of the readable side, one pong in the writer with a pong for the last ping, and the stop of the holder. |
+| `WebSocket.tla`      | The life of a `WebSocket` and of a `WebSocketStream`: the ready state, one close frame from each side, no frame after the close frame, the closing timers, `bufferedAmount`, the events, the backpressure of the readable side, one pong in the writer with a pong for the last ping, the stop of the holder, and a send of a process with no handle. |
 | `Disposal.tla`       | The blocks of `using`: each resource is released one time. |
 | `Console.tla`        | The groups, the timers, and the counters of the console.   |
 | `Performance.tla`    | The marks and the measures of a process.                   |

@@ -303,7 +303,8 @@ defmodule Web.URLTest do
   test "an error in the setter of protocol and in a blob origin does not raise" do
     url = URL.new("https://example.com/")
 
-    # The new protocol makes a URL that is not valid: the URL does not change.
+    # A file URL with an empty host keeps its scheme, as the URL Standard
+    # specifies: the URL does not change.
     file = URL.new("file:///test")
     assert URL.protocol(file, "https") == file
     assert URL.protocol(URL.protocol(url, "wss")) == "wss:"
@@ -400,8 +401,9 @@ defmodule Web.URLTest do
   test "parser handles opaque bases, invalid bases, and url struct bases" do
     assert Parser.parse("child", 123) == {:error, "Invalid base URL"}
 
-    assert {:ok, fields} = Parser.parse("", "foo:bar")
-    assert fields.pathname == "bar"
+    # The no scheme state: with a base that has an opaque path, only a
+    # fragment is valid.
+    assert Parser.parse("", "foo:bar") == {:error, "Invalid URL"}
 
     assert {:ok, trimmed} = Parser.parse("foo:bar ")
     assert trimmed.pathname == "bar"

@@ -312,7 +312,7 @@ defmodule Web.Security.CryptoTest do
         }
       end
 
-    {:ok, state} = Manager.init(nil)
+    {:ok, state, {:continue, :fence}} = Manager.init(nil)
 
     cost =
       reductions_with_heap(fn ->
@@ -349,7 +349,7 @@ defmodule Web.Security.CryptoTest do
     {pid, monitor} =
       :erlang.spawn_opt(
         fn ->
-          {:ok, state} = Manager.init(nil)
+          {:ok, state, {:continue, :fence}} = Manager.init(nil)
           {state, data} = prepare.(state, self())
           {:reductions, before} = Process.info(self(), :reductions)
           _state = measure.(state, data)
@@ -422,18 +422,16 @@ defmodule Web.Security.CryptoTest do
       end)
 
     state = LockRequest.handle(state, {:request, LockRequest.new("mine", owner, [])})
-    signals = for _index <- 1..own, do: Web.AbortController.new().signal
+    controllers = for _index <- 1..own, do: Web.AbortController.new()
 
     state =
-      Enum.reduce(signals, state, fn signal, state ->
-        LockRequest.handle(
-          state,
-          {:request, LockRequest.new("mine", owner, client: client, signal: signal)}
-        )
+      Enum.reduce(controllers, state, fn controller, state ->
+        options = [client: client, signal: controller.signal]
+        LockRequest.handle(state, {:request, LockRequest.new("mine", owner, options)})
       end)
 
     assert map_size(state.signals) == own
-    {state, signals}
+    {state, controllers}
   end
 
   # A client process that waits until its owner stops.
@@ -455,11 +453,20 @@ defmodule Web.Security.CryptoTest do
   # 2,000 other locks than with 1,000.
   test "BR-8: an abort and the stop of a client cost the same with many other locks" do
     aborts = fn count ->
-      manager_cost(&crowd(&1, &2, count, &2, 100), fn state, signals ->
-        state = Enum.reduce(signals, state, &LockRequest.handle(&2, {:abort, &1.ref, :stop}))
-        assert Map.keys(state.queues) == ["busy"]
-        state
-      end)
+      manager_cost(
+        fn state, owner ->
+          {state, controllers} = crowd(state, owner, count, owner, 100)
+          # The lock manager uses an abort message only for a signal that
+          # aborted.
+          Enum.each(controllers, &Web.AbortController.abort(&1, :stop))
+          {state, Enum.map(controllers, & &1.signal)}
+        end,
+        fn state, signals ->
+          state = Enum.reduce(signals, state, &LockRequest.handle(&2, {:abort, &1.ref, :stop}))
+          assert Map.keys(state.queues) == ["busy"]
+          state
+        end
+      )
     end
 
     stop = fn count ->

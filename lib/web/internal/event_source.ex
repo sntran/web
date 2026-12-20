@@ -96,6 +96,15 @@ defmodule Web.Internal.EventSource do
   # setting `event_source_max_event_size` (64 MiB by default) is the
   # largest size of a line and of the data of one event, in bytes. A larger
   # one fails the connection: see `too_large/2`.
+  #
+  # ## The requests
+  #
+  # The message of `close/1` has the cell of the ready state, as the handle
+  # has it. A process that has only the pid of the event source (for
+  # example from the children of `Web.HandleSupervisor`) does not have it.
+  # The process ignores a close with a different cell, the message 2 of an
+  # event loop when it has no event loop, and a call or a cast that it does
+  # not know.
 
   use GenServer, restart: :temporary
 
@@ -184,7 +193,7 @@ defmodule Web.Internal.EventSource do
   @spec close(Web.EventSource.t()) :: :ok
   def close(%Web.EventSource{address: pid, ready: ready}) do
     :atomics.put(ready, 1, @closed)
-    GenServer.cast(pid, :close)
+    GenServer.cast(pid, {:close, ready})
   end
 
   # ---------------------------------------------------------------------------
@@ -253,8 +262,12 @@ defmodule Web.Internal.EventSource do
     {:reply, Store.local(request, client, nil), state}
   end
 
+  # A call that the process does not know: see "The requests" above.
+  def handle_call(_request, _from, state), do: {:noreply, state}
+
   @impl true
-  def handle_cast(:close, state), do: {:stop, :normal, state}
+  def handle_cast({:close, ready}, %{ready: ready} = state), do: {:stop, :normal, state}
+  def handle_cast(_request, state), do: {:noreply, state}
 
   # The outcome of the fetch: the steps "processResponse". With an event
   # loop, the outcome comes in a task of the event loop, as the Fetch
@@ -292,7 +305,10 @@ defmodule Web.Internal.EventSource do
   end
 
   # The event loop runs the next task: see `Web.Internal.EventLoop`. When
-  # no task waits after it, the bytes of the body go back.
+  # no task waits after it, the bytes of the body go back. With no event
+  # loop, the message does not come from an event loop.
+  def handle_info({:web_run_task, _ref}, %{loop: nil} = state), do: {:noreply, state}
+
   def handle_info({:web_run_task, ref}, state) do
     {task, loop} = EventLoop.take(state.loop, ref)
     state = %{state | loop: loop}

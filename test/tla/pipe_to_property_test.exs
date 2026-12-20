@@ -141,9 +141,9 @@ defmodule Web.TLA.PipeToPropertyTest do
     test = self()
 
     spawn_link(fn ->
-      :ok = ReadableStream.__get_reader__(source.controller_pid)
+      reader = ReadableStream.get_reader(source)
       %Web.WritableStreamDefaultWriter{} = WritableStream.get_writer(dest, :pipe)
-      result = ReadableStreamPipe.run(source.controller_pid, dest.controller_pid, options)
+      result = ReadableStreamPipe.run(reader, dest.controller_pid, options)
       send(test, {:pipe, outcome(result)})
       receive(do: (:stop -> :ok))
     end)

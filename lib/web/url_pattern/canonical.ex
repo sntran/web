@@ -74,12 +74,11 @@ defmodule Web.URLPattern.Canonical do
     do: {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary()}
 
   # "Host parsing" of a special URL, and the serialization of the host.
+  # Only a buffer that starts with "[" is an IPv6 address.
   defp host(buffer) do
-    if IP.valid_host?(buffer, "https:") do
-      host = IP.normalize_host(buffer, "https:")
-      if String.contains?(host, ":"), do: "[" <> host <> "]", else: host
-    else
-      invalid("hostname")
+    case IP.parse_host(buffer, "https:") do
+      {:ok, host} -> if String.contains?(host, ":"), do: "[" <> host <> "]", else: host
+      :error -> invalid("hostname")
     end
   end
 

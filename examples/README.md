@@ -41,7 +41,7 @@ means no network and no server outside the script.
 | --- | --- | --- |
 | `async_context.exs` | `Web.AsyncContext`: the value of a variable and the logger metadata go into the callbacks of promises and streams, and into `Snapshot.wrap/1`. | Nothing |
 | `secure_worker.exs` | `Web.MessageChannel`: a worker gets a port with a transfer, and its secrets stay behind that port. | Nothing |
-| `cluster_auth_sync.exs` | `Web.BroadcastChannel` between two nodes, with a structured clone of the message and the `AsyncContext` of the sender. | Erlang distribution: `epmd` (the script starts it when it is on the `PATH`), and a host name that the short names of Erlang can use. |
+| `cluster_auth_sync.exs` | `Web.BroadcastChannel` between two nodes, with a structured clone of the message. The listener runs in the empty `AsyncContext`: the message has the request ID. | Erlang distribution: `epmd` (the script starts it when it is on the `PATH`), and a host name that the short names of Erlang can use. |
 
 ## Other APIs of the platform
 

@@ -368,12 +368,12 @@ defmodule Web.PrioritySignalingTest do
         ReadableStream.new(%{start: fn c -> ReadableStreamDefaultController.enqueue(c, "a") end})
 
       pid = stream.controller_pid
-      :ok = ReadableStream.__get_reader__(pid)
+      {:ok, lock} = ReadableStream.__get_reader__(pid)
       tag = make_ref()
 
       cancel =
         while_suspended(pid, fn ->
-          send(pid, {:"$gen_call", {test, tag}, {:read, test}})
+          send(pid, {:"$gen_call", {test, tag}, {:read, lock}})
           ReadableStream.__cancel__(pid, :stop)
         end)
 

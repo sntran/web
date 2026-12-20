@@ -764,6 +764,9 @@ defmodule Web.FormData do
             parent: parent,
             owner: Keyword.fetch!(opts, :owner),
             source_pid: nil,
+            # The reference of the reader lock of the source: the reads
+            # name it.
+            source_lock: nil,
             source_lock_released?: false,
             signal_subscription: subscription,
             async_context: snapshot,
@@ -791,8 +794,8 @@ defmodule Web.FormData do
           }
 
           case lock_source(source) do
-            {:ok, source_pid} ->
-              {:ok, :running, %{data | source_pid: source_pid}}
+            {:ok, {source_pid, lock}} ->
+              {:ok, :running, %{data | source_pid: source_pid, source_lock: lock}}
 
             {:error, :already_locked} ->
               {:stop, TypeError.exception("ReadableStream is already locked")}
@@ -1492,7 +1495,7 @@ defmodule Web.FormData do
     defp read_more(data) do
       source = data.source_pid
       monitor = Process.monitor(source)
-      send(source, {:"$gen_call", {self(), monitor}, {:read, self()}})
+      send(source, {:"$gen_call", {self(), monitor}, {:read, data.source_lock}})
 
       case await_read(data, monitor) do
         {:reply, reply} ->
@@ -1689,7 +1692,7 @@ defmodule Web.FormData do
 
     # The two functions below have no effect on a source that stopped.
     defp release_source_lock(%{source_pid: source_pid} = data) do
-      _ = ReadableStream.release_lock(source_pid)
+      _ = ReadableStream.release_lock(source_pid, data.source_lock)
       %{data | source_lock_released?: true}
     end
 
@@ -1767,7 +1770,7 @@ defmodule Web.FormData do
     end
 
     defp safe_get_reader(pid) do
-      with :ok <- ReadableStream.__get_reader__(pid), do: {:ok, pid}
+      with {:ok, lock} <- ReadableStream.__get_reader__(pid), do: {:ok, {pid, lock}}
     catch
       :exit, reason ->
         {:error, normalize_call_exit(reason)}

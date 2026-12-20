@@ -69,6 +69,95 @@ defmodule Web.TLA.ModelCheckTest do
     test "a report of a rejection after the stop of the owner is found" do
       assert_violates(SpecModel.check("Promise", bug("report_late")), "NoFalseReport")
     end
+
+    test "a promise that stops at an exit signal of a different process is found" do
+      assert_violates(SpecModel.check("Promise", bug("stop_at_stray_exit")), "KeptWhilePending")
+    end
+  end
+
+  describe "Promise with the setting :unawaited_promise_timeout (audit L-30)" do
+    @unawaited {"Unawaited = FALSE", "Unawaited = TRUE"}
+
+    defp unawaited(replace \\ []), do: SpecModel.check("Promise", [@unawaited | replace])
+
+    test "the design has all its properties" do
+      assert_holds(unawaited())
+    end
+
+    test "a settled promise that does not stop when no client gets it is found" do
+      assert_violates(unawaited([bug("no_unawaited")]), "UnawaitedStops")
+    end
+
+    test "a time that starts before the settlement is found" do
+      assert_violates(unawaited([bug("unawaited_while_pending")]), "KeptWhilePending")
+    end
+
+    test "a time that stops a promise after its delivery is found" do
+      assert_violates(unawaited([bug("unawaited_after_delivery")]), "UnawaitedOnlyUndelivered")
+    end
+
+    test "a stop with no report of a rejection that no code handled is found" do
+      assert_violates(unawaited([bug("unawaited_no_report")]), "ReportsUnhandled")
+    end
+
+    test "an outcome that the linger time releases before a client gets it is found" do
+      assert_violates(unawaited([bug("expire_before_delivery")]), "KeptForOwner")
+    end
+  end
+
+  describe "TextDecoderState" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("TextDecoderState"))
+    end
+
+    test "a call with no process that does not check the owner is found" do
+      assert_violates(SpecModel.check("TextDecoderState", bug("no_owner_check")), "OneState")
+    end
+
+    test "a call that keeps bytes and starts no process is found" do
+      assert_violates(SpecModel.check("TextDecoderState", bug("no_start")), "OneState")
+    end
+
+    test "a start that replaces the state of a process that a different caller started is found" do
+      assert_violates(SpecModel.check("TextDecoderState", bug("overwrite")), "OneState")
+    end
+
+    test "a process that stays with the initial state is found" do
+      assert_violates(SpecModel.check("TextDecoderState", bug("keep_initial")), "NoIdleProcess")
+    end
+
+    test "a call that does not start again after the stop of the process is found" do
+      assert_violates(
+        SpecModel.check("TextDecoderState", bug("no_retry")),
+        "ErrorOnlyAfterOwner"
+      )
+    end
+  end
+
+  describe "ReleasedLock" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("ReleasedLock"))
+    end
+
+    test "a request that gives a promise that stopped is found" do
+      assert_violates(SpecModel.check("ReleasedLock", bug("no_alive_check")), "NoDeadPromise")
+    end
+
+    test "a release that drops the promise of the reader is found" do
+      assert_violates(SpecModel.check("ReleasedLock", bug("drop_entry")), "IdentityKept")
+    end
+
+    test "a released promise that does not start its linger time is found" do
+      assert_violates(SpecModel.check("ReleasedLock", bug("no_forget")), "EntryGoes")
+    end
+
+    test "a stream that does not monitor a released promise is found" do
+      assert_violates(SpecModel.check("ReleasedLock", bug("no_monitor")), "NoStaleEntry")
+    end
+
+    test "a stream that keeps the entry after the stop of the promise is found" do
+      assert_violates(SpecModel.check("ReleasedLock", bug("keep_entry")), "NoStaleEntry")
+    end
   end
 
   describe "ByteTee" do
@@ -577,6 +666,17 @@ defmodule Web.TLA.ModelCheckTest do
 
     test "a close that drops the messages on their way to the other port is found" do
       assert_violates(SpecModel.check("MessagePort", bug("close_drops_sent")), "SentNotLost")
+    end
+
+    test "the design has all its properties when a different process sends answers" do
+      assert_holds(SpecModel.check("MessagePort", {"Forge = FALSE", "Forge = TRUE"}))
+    end
+
+    test "an answer of a different process with the tag of a counter is found" do
+      assert_violates(
+        SpecModel.check("MessagePort", [bug("counter_tag"), {"Forge = FALSE", "Forge = TRUE"}]),
+        "NothingLost"
+      )
     end
   end
 
@@ -1179,11 +1279,20 @@ defmodule Web.TLA.ModelCheckTest do
     end
 
     test "the design has all its properties with more chunks" do
-      assert_holds(SpecModel.check("DecoderWork", [{"Chunks = 2", "Chunks = 3"}]))
+      constants = [{"Chunks = 2", "Chunks = 3"}, {"MaxWork = 4", "MaxWork = 3"}]
+      assert_holds(SpecModel.check("DecoderWork", constants))
     end
 
     test "a pull that does all the work of a chunk is found" do
       assert_violates(SpecModel.check("DecoderWork", bug("no_yield")), "AbortPrompt")
+    end
+
+    test "a budget that counts only the bytes of the input is found" do
+      assert_violates(SpecModel.check("DecoderWork", bug("input_bytes")), "AbortPrompt")
+    end
+
+    test "a drain that gives each pull its own budget is found" do
+      assert_violates(SpecModel.check("DecoderWork", bug("pull_budget")), "AbortPrompt")
     end
 
     test "a message decode that does not pull again is found" do
@@ -1198,8 +1307,19 @@ defmodule Web.TLA.ModelCheckTest do
       assert_violates(SpecModel.check("DecoderWork", bug("lost_yield")), "FlagMatchesMailbox")
     end
 
+    # With a large MaxIdle, the decoder does not wait for a reader: the
+    # check finds the work of two chunks in the decoder.
     test "a process that reads its socket while the decoder has work is found" do
-      assert_violates(SpecModel.check("DecoderWork", bug("ask_while_busy")), "InputBounded")
+      constants = [bug("ask_while_busy"), {"MaxIdle = 2", "MaxIdle = 9"}]
+      assert_violates(SpecModel.check("DecoderWork", constants), "InputBounded")
+    end
+
+    test "a decoder that does not wait for a reader after the work with no output is found" do
+      assert_violates(SpecModel.check("DecoderWork", bug("no_idle_bound")), "IdleBounded")
+    end
+
+    test "a decoder that waits while a reader waits for output is found" do
+      assert_violates(SpecModel.check("DecoderWork", bug("pause_while_waiting")), "DecodeEnds")
     end
   end
 
@@ -2566,6 +2686,21 @@ defmodule Web.TLA.ModelCheckTest do
     test "a process that does not see the stop of its holder is found" do
       assert_violates(SpecModel.check("WebSocket", bug("holder_ignored")), "HolderStopEnds")
     end
+
+    # A frame of the server at most: the messages "forged" double the
+    # states.
+    @ws_forge [{"Forge = FALSE", "Forge = TRUE"}, {"MaxFrames = 2", "MaxFrames = 1"}]
+
+    test "the design has all its properties with the messages of a process with no handle" do
+      assert_holds(SpecModel.check("WebSocket", @ws_forge))
+    end
+
+    test "a send of a process with no handle that the engine takes is found" do
+      assert_violates(
+        SpecModel.check("WebSocket", [bug("no_token") | @ws_forge]),
+        "NoForgedFrame"
+      )
+    end
   end
 
   describe "WebSocketTunnel" do
@@ -2879,6 +3014,28 @@ defmodule Web.TLA.ModelCheckTest do
       {~s(Shared = {"r2"}), ~s(Shared = {"r1", "r2"})},
       {~s(SecondClient = {"r3"}), ~s(SecondClient = {"r2", "r3"})}
     ]
+    # M-6 and M-8 of the security audit. Messages of a different process,
+    # with two requests: "r1" with a signal, and "r3".
+    @locks_forge [
+      {~s(Requests = {"r1", "r2", "r3"}), ~s(Requests = {"r1", "r3"})},
+      {"Forge = FALSE", "Forge = TRUE"}
+    ]
+    # The process of the signal of "r1" does not answer.
+    @locks_silent [{~s(Silent = {}), ~s(Silent = {"r1"})}]
+    # The lock manager can stop one time: two exclusive requests of two
+    # clients, and a request with if_available that gets no lock.
+    @locks_kill [
+      {~s(Requests = {"r1", "r2", "r3"}), ~s(Requests = {"r1", "r3"})},
+      {~s(Signal = {"r1"}), ~s(Signal = {})},
+      {~s(Crashes = {"r3"}), ~s(Crashes = {})},
+      {"Kill = FALSE", "Kill = TRUE"}
+    ]
+    @locks_kill_if_available [
+      {~s(Requests = {"r1", "r2", "r3"}), ~s(Requests = {"r2", "r3"})},
+      {"IfAvailable = {}", ~s(IfAvailable = {"r2"})},
+      {~s(Crashes = {"r3"}), ~s(Crashes = {})},
+      {"Kill = FALSE", "Kill = TRUE"}
+    ]
 
     defp web_locks(replace \\ []), do: SpecModel.check("WebLocks", replace)
 
@@ -2891,6 +3048,50 @@ defmodule Web.TLA.ModelCheckTest do
       assert_holds(web_locks(@locks_if_available))
       assert_holds(web_locks(@locks_loop))
       assert_holds(web_locks(@locks_two_shared))
+    end
+
+    test "the design has all its properties with messages of other processes" do
+      assert_holds(web_locks(@locks_forge))
+    end
+
+    test "the design has all its properties with a signal that does not answer" do
+      assert_holds(web_locks(@locks_silent))
+    end
+
+    test "the design has all its properties with a stop of the lock manager" do
+      assert_holds(web_locks(@locks_kill))
+      assert_holds(web_locks(@locks_kill_if_available))
+    end
+
+    # M-6 of the security audit: a message with no clause stopped the lock
+    # manager, and its supervisor started an empty lock manager.
+    test "a lock manager that stops at a message of a different process is found" do
+      assert_violates(web_locks([bug("stray_stops") | @locks_forge]), "ManagerRuns")
+    end
+
+    test "a lock manager that uses a forged abort message is found" do
+      assert_violates(web_locks([bug("forged_abort") | @locks_forge]), "AbortOnlyBySignal")
+    end
+
+    # M-8 of the security audit: the lock manager called the process of the
+    # signal, and each lock of the node waited for it.
+    test "a lock manager that waits for the answer of a signal is found" do
+      assert_violates(web_locks([bug("wait_subscribe") | @locks_silent]), "NoLostRequest")
+    end
+
+    # M-6 of the security audit: after a stop of the lock manager, a
+    # callback of the old lock manager ran, and the new lock manager granted
+    # the same lock to a different client.
+    test "a new lock manager that does not wait for the old callbacks is found" do
+      assert_violates(web_locks([bug("no_fence") | @locks_kill]), "Exclusion")
+    end
+
+    test "a callback process that does not examine its lock manager is found" do
+      assert_violates(web_locks([bug("no_alive_check") | @locks_kill]), "Exclusion")
+    end
+
+    test "a callback process that examines its lock manager before it registers is found" do
+      assert_violates(web_locks([bug("check_first") | @locks_kill]), "Exclusion")
     end
 
     test "a grant of a request that is not the first of the queue is found" do
@@ -2934,7 +3135,7 @@ defmodule Web.TLA.ModelCheckTest do
     end
 
     test "a monitor that stays after the release is found" do
-      assert_violates(web_locks([bug("no_flush")]), "ManagerRuns")
+      assert_violates(web_locks([bug("no_flush")]), "NoStaleMonitor")
     end
 
     test "a steal that keeps the held locks is found" do

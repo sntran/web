@@ -874,6 +874,25 @@ defmodule Web.EventSourceTest do
       assert_receive {:event, "message", %{data: "after"}, 1}
       EventSource.close(source)
     end
+
+    # L-18: each process that had the pid of the event source (from the
+    # children of `Web.HandleSupervisor`) could close it, and the message 2
+    # of an event loop stopped it with a failure.
+    test "a request of a process with no handle has no effect", %{url: url} do
+      {source, conn} = open(url)
+      ref = monitor(source)
+      GenServer.cast(source.address, :close)
+      GenServer.cast(source.address, {:close, :atomics.new(1, signed: false)})
+      send(source.address, {:web_run_task, make_ref()})
+      assert {:timeout, _call} = catch_exit(GenServer.call(source.address, :hello, 0))
+
+      :ok = Server.chunk(conn, "data: after\n\n")
+      assert_receive {:event, "message", %{data: "after"}, 1}
+      assert EventSource.ready_state(source) == 1
+      refute_received {:DOWN, ^ref, :process, _pid, _reason}
+      EventSource.close(source)
+      assert stopped(ref) == :normal
+    end
   end
 
   describe "the ready state" do

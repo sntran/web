@@ -75,6 +75,13 @@ defmodule Web.Internal.WebSocket.Connection do
   # server did not process, and the HTTP/1.1 of a server with no extended
   # CONNECT, keep the field. No error and no log has the password.
   #
+  # The steps do not examine the scheme: the WebSockets Standard changes
+  # `ws` to `http`, and the Fetch Standard sends the credentials of an
+  # `http:` URL in the authentication fetch. Thus on `ws:` the field goes
+  # as cleartext. The documentation tells the user to put credentials only
+  # in a `wss:` URL. Node.js 22 (undici) does no authentication fetch: it
+  # does not send the credentials of the URL.
+  #
   # On HTTP/1.1, the new request goes on the connection of the 401 when
   # the connection can take it, as in a browser: the 401 is persistent (no
   # `Connection: close`), its body has a `Content-Length` or the chunked
@@ -692,7 +699,7 @@ defmodule Web.Internal.WebSocket.Connection do
   defp complete(nil, _ok?, _engine, _ref), do: :ok
 
   defp complete({:sent, cells, index, bytes}, true, _engine, _ref),
-    do: :atomics.sub(cells, index, bytes)
+    do: subtract(cells, index, bytes)
 
   defp complete({:sent, _cells, _index, _bytes}, false, _engine, _ref), do: :ok
   defp complete({:reply, from}, _ok?, _engine, _ref), do: GenServer.reply(from, :ok)
@@ -705,5 +712,23 @@ defmodule Web.Internal.WebSocket.Connection do
   defp complete(done) do
     complete(done, true, self(), nil)
     :unknown
+  end
+
+  # The cell is unsigned: a subtraction of more than its value would give a
+  # very large number. The subtraction thus stops at 0.
+  defp subtract(cells, index, bytes) do
+    value = :atomics.get(cells, index)
+
+    case :atomics.compare_exchange(cells, index, value, max(value - bytes, 0)) do
+      :ok ->
+        :ok
+
+      # A call of `send/2` added bytes between the read and the
+      # compare-exchange: a test cannot make it at a known time.
+      # coveralls-ignore-start
+      _changed ->
+        subtract(cells, index, bytes)
+        # coveralls-ignore-stop
+    end
   end
 end

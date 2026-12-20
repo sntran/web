@@ -49,6 +49,7 @@ defmodule Web.Application do
   @default_unread_body_timeout 300_000
   @default_max_content_codings 5
   @default_max_array_buffer_length 4_294_967_296
+  @default_max_brotli_windows 33_554_432
   @default_http_protocols [:http1]
   @http_protocols_key {__MODULE__, :http_protocols}
 
@@ -198,6 +199,28 @@ defmodule Web.Application do
   end
 
   @doc false
+  # The largest sum, in bytes, of the windows of the `br` codings of a
+  # `Web.fetch/2` response, from the setting `:max_brotli_windows`: 32 MiB
+  # by default, thus two windows of the largest size of RFC 7932 (16 MiB).
+  # The first byte of a brotli stream gives the size of its window. A
+  # response with a larger sum is a network error. The brotli decoder in
+  # Elixir keeps 1.25 windows at most for each coding. A
+  # `Web.DecompressionStream` has no such limit. Raises `ArgumentError` for
+  # a value that is not a positive integer or `:infinity`.
+  @spec max_brotli_windows() :: pos_integer() | :infinity
+  def max_brotli_windows do
+    case Application.get_env(:web, :max_brotli_windows, @default_max_brotli_windows) do
+      size when (is_integer(size) and size > 0) or size == :infinity ->
+        size
+
+      size ->
+        raise ArgumentError,
+              "The setting :max_brotli_windows of :web must be a positive integer or " <>
+                ":infinity, got: #{inspect(size)}"
+    end
+  end
+
+  @doc false
   # The largest body in bytes that a read of all the bytes takes, after the
   # content decoding, from the setting `:max_body_size`: `:infinity` (no
   # limit) by default. The reads are the methods of the body mixin, such as
@@ -215,6 +238,29 @@ defmodule Web.Application do
         raise ArgumentError,
               "The setting :max_body_size of :web must be a positive integer or " <>
                 ":infinity, got: #{inspect(size)}"
+    end
+  end
+
+  @doc false
+  # The time in milliseconds that a settled `Web.Promise` keeps its outcome
+  # when no process gets it, from the setting `:unawaited_promise_timeout`:
+  # `:infinity` by default, as in ECMAScript, where a promise has no time
+  # limit. With a time, a settled promise that no `Web.await/1` or chained
+  # promise took in that time stops. A rejection that no code handled then
+  # has its report, and a later await exits with `Web.TypeError`. See
+  # "Lifetime" in `Web.Promise`, and `tla/Promise.tla`. Raises
+  # `ArgumentError` for a value that is not a positive integer or
+  # `:infinity`.
+  @spec unawaited_promise_timeout() :: pos_integer() | :infinity
+  def unawaited_promise_timeout do
+    case Application.get_env(:web, :unawaited_promise_timeout, :infinity) do
+      time when (is_integer(time) and time > 0) or time == :infinity ->
+        time
+
+      time ->
+        raise ArgumentError,
+              "The setting :unawaited_promise_timeout of :web must be a positive integer " <>
+                "or :infinity, got: #{inspect(time)}"
     end
   end
 

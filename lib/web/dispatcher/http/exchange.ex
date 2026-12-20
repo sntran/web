@@ -37,13 +37,20 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # stream of the request goes back to the server only for the bytes that
   # left the process: see `flow/1`.
   #
-  # One pull of the content decoder does a limited quantity of work. A pull
-  # that did its work and has no output yet sends the message `@decode` to
-  # the process, and the next pull comes when the process handles that
-  # message. Thus the process answers the messages that came first, for
-  # example an abort, between two pulls. While the decoder has this work,
-  # the process does not read its socket: the decoder keeps one message of
-  # the network at most. See `tla/DecoderWork.tla`.
+  # One message of the process does a limited quantity of work of the
+  # content decoder: the pulls of one drain share the budget of one pull,
+  # and the budget counts the steps of the brotli decoder also. A drain
+  # that spent its budget sends the message `@decode` to the process, and
+  # the next pull comes when the process handles that message. Thus the
+  # process answers the messages that came first, for example an abort,
+  # between two pulls. While the decoder has this work, the process does
+  # not read its socket: the decoder keeps one message of the network at
+  # most. While no reader waits for the body, the process counts the
+  # drains that did work and gave no piece. After `@max_idle` such drains,
+  # the decoder waits for a reader: no message `@decode` comes until
+  # `read/0`. Thus a body whose decode gives no output, for example data
+  # that a later coding drops, does not use the processor while no reader
+  # waits. See `tla/DecoderWork.tla`.
   #
   # ## The time limits
   #
@@ -144,6 +151,15 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # the decoder has work. It is not in the state, which has 32 keys.
   @decoding {__MODULE__, :decoding}
   @decode {__MODULE__, :decode}
+  # `true` while a reader waits for the next piece: see `read/0`. A piece
+  # sets it to `false`.
+  @reader {__MODULE__, :reader}
+  # The drains in a row that did work and gave no piece while no reader
+  # waited. A piece and `read/0` set it to 0.
+  @idle {__MODULE__, :idle}
+  # `true` while the decoder has work and waits for a reader: see
+  # `yield/2`.
+  @waits {__MODULE__, :waits}
   # The limit of the response head: `{:ready, ms}` before the request is
   # on the network, `{:until, time}` while the process waits for the final
   # head, and `:off` after it, at the end of the request, or for the
@@ -154,6 +170,11 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # them, and the largest body of a redirect that the process reads to its
   # end: a larger one closes its connection.
   @limit 65_536
+
+  # The drains with no piece while no reader waits, before the decoder waits
+  # for a reader: 4 budgets of the content decoder (1 MiB of data that a
+  # later coding drops).
+  @max_idle 4
 
   # The pieces of the body that are smaller than this size join into one
   # binary: see `join_data/1`.
@@ -256,6 +277,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     # The pool and the shared connection of the origin read the idle time
     # when they start.
     _limit = Web.Application.max_content_codings()
+    _windows = Web.Application.max_brotli_windows()
     _idle = Web.Application.pool_idle_timeout()
     _wait = Web.Application.pool_timeout()
     head_limit = Web.Application.headers_timeout()
@@ -264,6 +286,9 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     Process.put(@head, if(head_limit == :infinity, do: :off, else: {:ready, head_limit}))
     Process.put(@inflight, 0)
     Process.put(@decoding, false)
+    Process.put(@reader, false)
+    Process.put(@idle, 0)
+    Process.put(@waits, false)
     Process.put(@decoded, 0)
     Process.put(@refusals, 0)
     Process.put(@reconnects, 0)
@@ -374,9 +399,29 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   @spec credit(non_neg_integer()) :: :ok
   def credit(bytes) do
     Process.put(@inflight, Process.get(@inflight) - bytes)
+    resume()
+  end
 
-    # The decoder gives its next pieces first. The socket is read again when
-    # the decoder needs more data.
+  @doc """
+  A reader waits for the next piece of the body. A decoder that waits for a
+  reader continues: see `yield/2`.
+  """
+  @spec read() :: :ok
+  def read do
+    Process.put(@reader, true)
+    Process.put(@idle, 0)
+
+    if Process.get(@waits) do
+      Process.put(@waits, false)
+      resume()
+    else
+      :ok
+    end
+  end
+
+  # The decoder gives its next pieces first. The socket is read again when
+  # the decoder needs more data.
+  defp resume do
     case drain(Process.get(@state)) do
       %{phase: :finished} = state ->
         after_batch(state, nil)
@@ -684,7 +729,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # no decoder, and does nothing.
   defp handle(@decode, _state) do
     Process.put(@decoding, false)
-    credit(0)
+    resume()
     :handled
   end
 
@@ -1104,7 +1149,9 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   # The process reads its socket below the limit, and while the decoder has
   # no work: thus the decoder keeps one message of the network at most.
-  defp may_read?, do: Process.get(@inflight) < @limit and not Process.get(@decoding)
+  defp may_read? do
+    Process.get(@inflight) < @limit and not Process.get(@decoding) and not Process.get(@waits)
+  end
 
   # The socket gives its next message, and then waits. The connection of
   # the HTTP client stays in its passive mode: the client reads each message
@@ -1207,7 +1254,9 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     do: Process.get(@decoded) - inflight
 
   defp released(%{kind: :body}, inflight, credited) when inflight < @limit do
-    if Process.get(@decoding), do: credited, else: Process.get(@encoded) || 0
+    if Process.get(@decoding) or Process.get(@waits),
+      do: credited,
+      else: Process.get(@encoded) || 0
   end
 
   defp released(%{kind: :body}, _inflight, credited), do: credited
@@ -1569,10 +1618,13 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   # A piece of the body counts in the bytes that the process has, and in
   # the decoded size.
+  # A piece answers the reader that waits.
   defp emit_piece(piece) do
     emit({:data, piece})
     Process.put(@inflight, Process.get(@inflight) + byte_size(piece))
     Process.put(@decoded, Process.get(@decoded) + byte_size(piece))
+    Process.put(@reader, false)
+    Process.put(@idle, 0)
   end
 
   defp received(state, time) do
@@ -1586,40 +1638,72 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   # The decoder gives its pieces while the process has less than the limit
   # of bytes that no reader took. Thus a small compressed chunk that expands
-  # much does not fill the memory. A pull that did its work with no output
-  # gives the next pull to a message: see `yield/1`.
+  # much does not fill the memory. The pulls of one drain share the budget
+  # of one pull: a pull that gives a small piece gives the units that it
+  # did not use to the next pull. When the budget is spent, the next pull
+  # goes to a message: see `yield/2`. Thus one message of the process does
+  # the work of one budget at most, also when each pull gives one byte.
+  #
+  # A decoder that waits for a reader does no work: the data of a shared
+  # connection goes to its input, up to the window of the stream.
   defp drain(%{kind: :body, decoder: decoder} = state) when decoder != nil do
-    if Process.get(@inflight) >= @limit do
-      state
-    else
-      case ContentDecoder.pull(decoder) do
-        {:piece, piece, decoder} ->
-          emit_piece(piece)
-          drain(%{state | decoder: decoder})
+    if Process.get(@waits), do: state, else: drain(state, ContentDecoder.budget(), false)
+  end
 
-        {:more, decoder} ->
-          %{state | decoder: decoder}
+  defp drain(state), do: state
 
-        {:done, decoder} ->
-          finished(%{state | decoder: decoder})
+  # `piece?` is `true` after a piece of this drain.
+  defp drain(state, budget, piece?) do
+    cond do
+      Process.get(@inflight) >= @limit ->
+        state
 
-        {:yield, decoder} ->
-          yield(%{state | decoder: decoder})
-      end
+      budget <= 0 ->
+        yield(state, piece?)
+
+      true ->
+        case ContentDecoder.pull(state.decoder, budget) do
+          {:piece, piece, decoder, left} ->
+            emit_piece(piece)
+            drain(%{state | decoder: decoder}, left, true)
+
+          {:more, decoder} ->
+            %{state | decoder: decoder}
+
+          {:done, decoder} ->
+            finished(%{state | decoder: decoder})
+
+          {:yield, decoder} ->
+            yield(%{state | decoder: decoder}, piece?)
+        end
     end
   rescue
     error in ContentDecoder.Error -> state |> stop() |> failed(error)
   end
 
-  defp drain(state), do: state
-
   # The decoder has more work. The message `@decode` goes to the end of the
   # mailbox: the process handles the messages before it first. The mailbox
   # has one such message at most. The flag is set before the send.
-  defp yield(state) do
-    unless Process.get(@decoding) do
-      Process.put(@decoding, true)
-      send(self(), @decode)
+  #
+  # A drain with no piece while no reader waits counts in `@idle`. After
+  # `@max_idle` such drains, the decoder waits for a reader with its work,
+  # and no message comes: `read/0` continues the work. The process does
+  # not read its socket while the decoder waits.
+  defp yield(state, piece?) do
+    idle = Process.get(@idle)
+    idle = if piece? or Process.get(@reader), do: idle, else: idle + 1
+    Process.put(@idle, idle)
+
+    cond do
+      idle >= @max_idle ->
+        Process.put(@waits, true)
+
+      Process.get(@decoding) ->
+        :ok
+
+      true ->
+        Process.put(@decoding, true)
+        send(self(), @decode)
     end
 
     state

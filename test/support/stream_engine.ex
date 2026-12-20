@@ -8,9 +8,30 @@ defmodule Web.Test.StreamEngine do
 
   alias Web.WritableStream
 
-  @doc "A read for the reader lock of `owner`."
+  @doc """
+  A read for the reader lock of `owner`. A request of a reader names the
+  reference of its lock: the helper takes the reference from the state of
+  the stream when `owner` holds the lock.
+  """
   def read(pid, owner \\ self()) when is_pid(pid),
-    do: Web.Stream.call(pid, {:read, owner}, {:error, :not_locked_by_reader})
+    do: Web.Stream.call(pid, {:read, reader_lock(pid, owner)}, {:error, :not_locked_by_reader})
+
+  @doc """
+  The reference of the reader lock of `owner`, or a new reference when
+  `owner` does not hold the lock.
+  """
+  def reader_lock(pid, owner \\ self()) when is_pid(pid) do
+    case :sys.get_state(pid) do
+      {_state, %{reader_pid: ^owner, reader_ref: lock}} -> lock
+      _other -> make_ref()
+    end
+  catch
+    :exit, _reason -> make_ref()
+  end
+
+  @doc "Releases the reader lock of `owner`."
+  def release_reader(pid, owner \\ self()) when is_pid(pid),
+    do: Web.ReadableStream.release_lock(pid, reader_lock(pid, owner))
 
   @doc "Takes the writer lock for this process: `:ok` or `{:error, reason}`."
   def lock_writer(%WritableStream{controller_pid: pid}), do: lock_writer(pid)

@@ -551,8 +551,7 @@ All notable changes to this project are documented in this file.
 - `Web.Internal.EventTarget.Server` plus fixture coverage for registry-backed,
   process-local listener storage and abort-driven watcher cleanup.
 - `examples/cluster_auth_sync.exs`, demonstrating cross-node
-  `BroadcastChannel` delivery, structured-clone isolation, and
-  `AsyncContext` propagation.
+  `BroadcastChannel` delivery and structured-clone isolation.
 - `examples/secure_worker.exs`, demonstrating capability handover with a
   private `MessagePort` and a secret-holding worker.
 - `Web.structured_clone/1` and `Web.structured_clone/2`, backed by
@@ -3343,6 +3342,336 @@ All notable changes to this project are documented in this file.
   does not know. With an event loop, the timers stay in the event loop, as
   before. `tla/Timers.tla` has the host, and the bug values "no_cancel",
   "no_monitor", "stays_idle", and "drop_running" (audit L-33).
+- The host parser of `Web.URL` follows the URL Standard. Only a host that
+  starts with `[` is an IPv6 address. After the percent-decode, a host
+  with `:`, `[`, or `]` is a failure. Thus `http://%3A%3A1/`,
+  `http://%5B%3A%3A1%5D/`, and `https://%3A%3Affff%3A127.0.0.1/x` are
+  failures, and the setters `host` and `hostname` do not change the URL
+  for the value `%3A%3A1`, or for `::1`. The hostname of `Web.URLPattern`
+  has the same rules. Before, these hosts were `[::1]` and
+  `[::ffff:7f00:1]`: a filter that looked for `[` or `::1` in the text did
+  not find the loopback address, and a parser that follows the Standard
+  refused the URL. (audit H-3)
+- A host in brackets must be an IPv6 address: `foo://[evil.com]/` is a
+  failure. Before, it gave the host `evil.com`. The host of a `file:` URL
+  is all the authority, as the "file host state" specifies: thus
+  `file://https://evil/` is a failure, where before it gave
+  `file://https//evil/`. (audit L-27)
+- A host that ends in a number after the mapping of UTS #46 must be an
+  IPv4 address: `http://１.２.３.４.５/` is a failure. Before, it gave the
+  host `1.2.3.4.5`, because the check for a number was before the
+  mapping. (audit L-11)
+- A URL that starts with the scheme of its base, with no two slashes
+  after the scheme, is relative to the base, as the "special relative or
+  authority state" and the "relative state" of the URL Standard specify. A
+  second scheme in it is a part of the path. With the base
+  `http://good.example/dir/page`, `http:https://evil.example/x` gives
+  `http://good.example/dir/https://evil.example/x`. Before, it gave
+  `https://evil.example/x`, `http:file:///etc/passwd` gave a `file:` URL,
+  and `file:http://evil.example/` with a `file:` base gave an `http:` URL:
+  a part of a system that examined a link with a parser of the Standard,
+  and this library, went to different hosts and schemes. Also,
+  `http:///x` with no base gives `http://x/`, as the Standard specifies.
+  Before, it was a failure. (audit H-2)
+- A reference that starts with two slashes has an authority, also with a
+  base: `//@`, `//:`, `//::1`, and `//a@` with a special base are
+  failures, and `//@/C|/x` with a `file:` base is a failure. Before, the
+  first four gave the base URL, and the last gave `file:///C:/x`. (audit
+  L-27)
+- The path of a URL with an empty host, such as `foo:///x/../y/./z`, gets
+  the steps of each other path: the dot segments go away, and the path
+  percent-encode set applies. `foo:///x/../y/./z` gives the path `/y/z`,
+  and `foo:///<script>` gives `foo:///%3Cscript%3E`. Before, the path did
+  not change: the `Web.URLPattern` with the protocol `app` and the
+  pathname `/public/*` matched `app:///public/../admin/secret`. (audit
+  M-5)
+- The setter `search` of `Web.URL` removes only the byte `?` at the start
+  of the value. Before, it removed the first grapheme: thus `"?\u0301x"`
+  gave the query `x`, with no combining mark. Now it gives `%CC%81x`, as
+  the URL Standard specifies. (audit second pass, item 8)
+- Each setter of `Web.URL` converts its value as Web IDL converts a value
+  to a `USVString`: each sequence of bytes that is not valid UTF-8 becomes
+  U+FFFD, as the module documentation tells. Before, the setters
+  `username` and `password` percent-encoded the bytes
+  (`http://%FF@a.example/`), and the other setters raised
+  `Web.TypeError`. `Web.URL.new/2` still raises `Web.TypeError` for such
+  text. (audit review, text that is not UTF-8)
+- `Web.URLPattern.test/3` and `exec/3` give no match for a map with a
+  string that is not valid UTF-8, and `Web.URLPattern.new/2` raises
+  `Web.TypeError` for such a string, as `Web.URL.new/2` does. Before,
+  `test/3` and `exec/3` raised `FunctionClauseError` for a hostname, a
+  pathname, a search, or a hash, and matched a username or a password
+  with the bytes, and `new/2` raised `UnicodeConversionError`. (audit L-6)
+
+- The brotli decoder in Elixir has a budget of steps for each run, and
+  the content decoder of `fetch` counts these steps in the work of a
+  pull. A loop of a header of a meta-block costs one step for each entry:
+  the values of a context map, the inverse move-to-front transform, the
+  code lengths, and the entries of the tables. The transform uses a binary
+  of 256 bytes, not a list. The pulls of one message of the process of a
+  request share one budget, also when each pull gives a small piece.
+  Before, a meta-block of 462 bytes with a context map of 16,384 values
+  used 4.6 million reductions for one byte of output, and one pull did the
+  work of all the meta-blocks of its input: a body of 265 KB used 2.6
+  billion reductions (49 s) in one pull, and an abort with
+  `AbortSignal.timeout(1_000)` settled after 9.9 s. Now one pull of this
+  body uses 0.9 million reductions (29 ms) at most, approximately as a
+  pull of a normal body (0.7 million), and the abort settles 26 ms after
+  the signal. The promise of `fetch` also settles at the end of its wait
+  for the body when small pieces of the body continue to come: before, it
+  waited for the end of the decode. The specification
+  `tla/DecoderWork.tla` counts the steps of the decoder, and the pulls of
+  one message. (audit H-1)
+
+- With the setting `brotli: :native`, the first piece after a call of
+  the C decoder counts all the output of the call in the work of the pull.
+  Before, a call that gave the output of its window (16 MiB at most)
+  counted as one piece of 64 KiB, and the pull continued after it. Now a
+  call with more output than the rest of the budget ends the pull after
+  its first piece, and the process answers its other messages, for
+  example an abort. One call stays one unit of work of 16 MiB at most:
+  the C library cannot stop in a call. (audit Informational 16)
+
+- The content decoder of `fetch` does not use the processor for a body
+  that no reader reads. While no reader waits, the process of the request
+  counts the pulls with no output: after four (approximately 1 MiB of
+  data that a later coding drops), the decoder waits for the next read.
+  When a later coding of `br` ends, the earlier codings stop, and do not
+  decode the data that it drops: an error in that data is not an error of
+  the body, as the data after the end of one coding. Before, a body of 981
+  bytes with the codings `gzip, br` used 6.9 s of the processor after its
+  first chunk, also with no reader. Now the process comes to rest after its
+  first chunk with the same work (in reductions) as the same text with no
+  dropped data. The specification `tla/DecoderWork.tla` has the new rule:
+  the decode ends, or it waits for a read. (audit Informational 15)
+
+- The new setting `:max_brotli_windows` limits the sum of the windows of
+  the `br` codings of a response: 32 MiB by default, thus two codings with
+  the largest window of RFC 7932 (16 MiB). The first byte of each brotli
+  stream gives the size of its window, and the decoder checks the sum
+  before it decodes the stream. A larger sum is a network error: a read of
+  the body rejects with `Web.TypeError`. A value that is not a positive
+  integer or `:infinity` rejects the request with `ArgumentError` as the
+  cause. A `DecompressionStream` has no such limit. The brotli decoder in
+  Elixir also copies its window to a new binary after a quarter of the
+  window, not after a half: it keeps 1.25 windows at most, not 1.5. Before,
+  a body of 184 bytes with five `br` codings made the decoders keep 72 MiB
+  for the first read, which gave 5 bytes. Now the third coding is a
+  network error, and the client keeps 16 MiB. The client keeps
+  approximately 40 MiB at most for the `br` codings of a response. Text
+  with long copies decodes up to 25% slower (450 to 340 MB/s); usual text
+  (55 MB/s) decodes at the same speed. (audit L-12)
+- The lock manager of the Web Locks API ignores a message that it does
+  not expect: a `:DOWN` message of a monitor that it did not make, an
+  abort message that its signal did not send, a call or a cast that it
+  does not know, and a request, a release, or another message with the
+  wrong form. Before, one such message
+  stopped the lock manager. Its supervisor started a new lock manager,
+  which did not know the held locks: a callback of the old lock manager
+  held a lock, and a callback of the new lock manager got the same
+  exclusive lock. After 4 such messages in 1 s, `Web.Supervisor` stopped.
+  Now the lock manager stays with its state. Also, the process of each
+  callback has a link to the lock manager and records its lock: when the
+  lock manager stops, a callback that does not trap exits stops, and a
+  new lock manager grants no lock until each callback of the old lock
+  manager released its lock or stopped. Thus two callbacks never hold the
+  same exclusive lock. A request that waited in the old lock manager
+  stays pending. The specification `tla/WebLocks.tla` has the design
+  (audit M-6).
+- The lock manager does not wait for the process of the signal of a
+  request. Before, it made a call to the signal process for each request
+  with a signal: a signal process that did not answer stopped all the
+  lock requests of the node for 9.95 s, and then the request rejected
+  with an `"AbortError"`, but the signal did not abort. Now the lock
+  manager sends the subscription and gets the answer later as a message:
+  the other requests do not wait, and a signal that does not answer stops
+  only its own request. The calling process checks if the signal aborted,
+  as the steps of `request()` in the Standard specify, and the promise
+  rejects at once (audit M-8).
+- A `Web.CountingGovernor` removes a waiter that aborts or stops in
+  constant time. Before, each removal read the full queue: the stop of
+  20,000 waiters cost 24.9 times the time of 5,000. Now the cost grows as
+  the count: the abort of 20,000 waiters costs 1.34 million reductions of
+  the governor, and of 5,000, 0.33 million (4.0 times). The queue keeps
+  the reference of a waiter that went away until a grant comes to it, or
+  until the queue has more such references than waiters. Also, the
+  governor ignores a cast, a call, or an acquisition that it does not
+  know. Before, one such cast stopped the governor: its waiters rejected,
+  and its tokens went away (audit M-12).
+- The process of a `Web.WebSocket`, of a `Web.WebSocketStream`, and of a
+  `Web.EventSource` takes a request only with the cells of its handle,
+  or from its own streams and event loop. Before, each process that had
+  its pid (for example from the children of `Web.HandleSupervisor`) could
+  send frames with any opcode and with RSV bits, send a close frame with
+  the code 1006 and a payload of 302 bytes, close an event source, steal
+  the end of a pull of the readable stream, and stop the process with the
+  message of an event loop. Forged sends made `bufferedAmount`
+  18446744073709551570. Now the process ignores such messages and each
+  call that it does not know, and the writer subtracts from
+  `bufferedAmount` at most its value: it never goes below 0. The
+  specification `tla/WebSocket.tla` has the forged send. The listeners of
+  each event target of the library are still open to each process that
+  has the pid of the target (audit L-18).
+- The store of the URLs of `URL.create_object_url/1` removes the URLs of
+  a process only for the `:DOWN` message of its own monitor of that
+  process, and ignores each other message, call, or cast that it does not
+  know. Before, a forged `:DOWN` message revoked all the URLs of a
+  process that was alive, and an unknown message or call stopped the
+  store: all the URLs of the node went away. The scope of `:pg` of
+  `Web.BroadcastChannel` ignores a message, a call, or a cast that it
+  does not know, and a `:DOWN` message of a monitor that it did not make.
+  Before, one such message stopped the scope: the channels of the node
+  got no more messages. For the two processes, 4 such messages in 5
+  seconds stopped `Web.Supervisor` (audit check, new problem 4).
+- The promises `opened` and `closed` of a `Web.WebSocketStream` and of a
+  socket of `Web.connect/2` stop after the linger time of each promise
+  (`config :web, linger: ms`), as the other promises. Before, they kept
+  their outcome until the holder stopped: after the linger time, each
+  closed socket left 2 processes, and 300 sockets left 600 processes.
+  Now no process stays. Keep the awaited value, not the promise, when
+  you need the value later (audit M-14).
+- A `Web.MessagePort` gives each message to its listeners one time, also
+  when a different process sends messages to the process of the port.
+  Before, the answer of the listener process had the number of the item,
+  from a counter: a process with no handle sent each number, and one
+  posted message came 42 times. Now each item has a new reference as its
+  tag, and the port takes an answer only with the tag of the item that
+  the listener process has. The specification `tla/MessagePort.tla` has
+  the answers of other processes (audit M-13).
+- The listeners of a `Web.MessagePort` and of a `Web.BroadcastChannel` run
+  in the empty `Web.AsyncContext`, as the section "Web integration" of the
+  AsyncContext proposal specifies for the events of `MessagePort` and of
+  `BroadcastChannel`. Before, a message took the snapshot of the sender:
+  each listener got the values of the variables of the sender, its abort
+  signal (a `Web.Request` that a listener made had the aborted signal of
+  the sender), and its `Logger` metadata in the place of the metadata of
+  the receiver. Now the metadata of `Logger` in a listener is the metadata
+  of the process that made the port or the channel, and a message does not
+  carry a snapshot. Code that read a variable of the sender in a listener
+  must put the value in the message: see the README and
+  `examples/cluster_auth_sync.exs` (audit L-8).
+- The documentation of `Web.WebSocket` and the README tell that on a
+  `ws:` URL the user and the password of the URL go as cleartext in the
+  authentication fetch after a 401. The behavior does not change: the
+  WebSockets Standard changes `ws:` to `http:`, and the steps of the Fetch
+  Standard for the credentials do not examine the scheme. Put credentials
+  only in a `wss:` URL. Node.js 22 (undici) never sends the credentials
+  of the URL (audit first pass Informational 5).
+- The documentation of `Web.MessagePort` and the README tell that the
+  queue of a port has no limit, and that `post_message/3` does not wait,
+  as in the HTML Standard. The library adds no setting for a limit: a
+  limit that drops or refuses a message is not in the Standard, and a
+  sender that waits for the other port can wait with no end (two
+  listeners that send to each other, or a port that does not start). The
+  documentation gives two ways to get backpressure: a transferred
+  `Web.ReadableStream`, or an answer for each message (audit second pass
+  Informational 1).
+
+- A read of a stream reader keeps no chunk after the reader took it. The
+  promise of `Web.ReadableStreamDefaultReader.read/1`,
+  `Web.ReadableStreamBYOBReader.read/3`, and
+  `Web.ReadableStreamAsyncIterator.next/1` stops at its first delivery.
+  Before, it kept the chunk and its process for the linger time (5000 ms):
+  a loop of reads used the read rate × 5 s × (3.5 KB + the chunk size) of
+  memory, and a fast source of 100-byte chunks filled 530 MiB in 3 s. Now
+  the loop keeps no process and no chunk that it took. A second await of
+  the same read promise exits with `Web.TypeError` (found in the check of
+  the audit, new item 1).
+
+- A stream keeps no promise of a released reader or writer. Before, the
+  promise `closed` of each released reader, and the promises `ready` and
+  `closed` of each released writer, stayed in the stream for its lifetime:
+  10,000 cycles of a lock, a request of `closed`, and a release left
+  10,000 entries and 10,000 processes. After the linger time, a later
+  request gave a promise that had stopped. Now the release starts the
+  linger time of each promise that it rejects, and the stream drops the
+  entry when the promise stops: the same cycles leave no entry, and a
+  later request gets a new promise that is rejected with `Web.TypeError`.
+  The promise keeps its identity while it lives, as the Streams Standard
+  specifies. The specification `tla/ReleasedLock.tla` has the design
+  (audit M-17).
+- A stream identifies the lock of a reader by a reference, not by a pid.
+  Before, the stream compared the pid in a request with the pid of the
+  reader: a process that knew that pid could read chunks from the stream,
+  or release the lock, with a direct message. Now each request has the
+  reference of the lock, which only the reader struct has: a request with
+  a different value gets `{:error, :not_locked_by_reader}` and takes no
+  chunk (audit second-pass Informational 2).
+- A promise ignores an exit signal and a message that it did not cause.
+  Before, a pending promise stopped at each exit signal that it could trap,
+  from each process: a call of `Process.exit(pid, :normal)`, or the stop of
+  a process that linked to the promise, rejected each `Web.await/1` with
+  `Web.TypeError`. A message `{:subscribe, value}` or `{:peek, value}` with
+  a value that is not a reference stopped the promise with an exception,
+  and a message with an unknown reference to the executor of
+  `Web.Promise.all/1`, `any/1`, `race/1` or `all_settled/1` rejected the
+  combined promise. Now the promise stops only at the stop of its executor
+  or of its owner, and the combinator takes only the answers to its own
+  subscriptions. The step StrayExit of `tla/Promise.tla` has the design
+  (found in the check of the audit, new item 4).
+- A `Web.TextDecoder` starts no process for a call with no stream state.
+  Before, `Web.TextDecoder.new/2` started a process that stayed until the
+  owner stopped: 20,000 decoders in one process added 20,000 processes and
+  67 MiB. Now a decoder is data. A call with `stream: true` that keeps a
+  state starts one process, and the call that gives the initial state
+  again (a call with no `stream` option, for example) stops it. The same
+  20,000 decoders add no process. The decoder keeps the behavior of the
+  Encoding Standard, also when copies of the decoder in two processes
+  decode at the same time. After the stop of the owner, a call raises
+  `Web.TypeError`, as before. The specification
+  `tla/TextDecoderState.tla` has the design (audit M-15).
+- A BYOB read with a large `min` costs the size of its bytes. Before, each
+  fill of the read copied all the bytes of the buffer, in the stream
+  process for an enqueue, and in the source for `respond/2` with a binary:
+  a read of 1 MB in chunks of 1,000 bytes took 177 ms, and 4 MB took 2.0 s.
+  Now the stream keeps the bytes of the fills, and writes them into the
+  buffer one time when the read is complete: 1 MB takes 15 ms, and 4 MB
+  takes 66 ms. `Web.ReadableStreamBYOBRequest.view/1` gives the buffer with
+  the bytes of the earlier fills, as before; the process that calls it
+  makes that copy (audit M-16).
+- The pending BYOB reads of a byte stream are a queue. Before, each read
+  appended its descriptor to a list: 20,000 pending reads took 4.2 s. Now
+  each read costs one step (audit L-34).
+- The total size of a queue is a double, as the Streams Standard
+  specifies. Before, a total above the range of a double stopped the
+  stream process: two chunks of size `1.0e308`, a size or a high water
+  mark of `10 ** 400`, or a byte stream with the high water mark
+  `:infinity`. Now such a total is Infinity, and the desired size is
+  `:neg_infinity` (`:nan` with a high water mark of Infinity). A size above
+  the range of a double is Infinity: the enqueue raises `Web.RangeError`,
+  and the stream is errored. A high water mark above that range is
+  `:infinity` (audit L-35).
+- `Web.ReadableStream.pipe_to/3` and `Web.ReadableStream.pipe_through/3`
+  take the options as a keyword list or a map, as the dictionary
+  `StreamPipeOptions` of the Streams Standard. Before, a map of options
+  stopped the process of the pipe, and the call did not return: no stream
+  closed, and the two streams stayed locked. Now a map gives the same pipe
+  as a keyword list. Options that are not a keyword list or a map give
+  `Web.TypeError` and lock no stream: `pipe_to/3` rejects, and
+  `pipe_through/3` raises (audit L-36).
+- The new setting `config :web, unawaited_promise_timeout: ms` limits the
+  time that a settled `Web.Promise` keeps an outcome that no process took.
+  The default is `:infinity`, as before: ECMAScript gives a promise no time
+  limit. Before, fire-and-forget code in a long process kept each promise
+  until the process stopped: 20,000 calls of `Web.Promise.then/3` that no
+  process awaited kept 20,000 processes and 55 MiB, and a rejection that no
+  code handled had no report while the process lived. With a time, such a promise stops after that
+  time, and a rejection that no code handled has its report then. A
+  promise that a process got keeps its linger time. The specification
+  `tla/Promise.tla` has the step UnawaitedExpire (audit L-30).
+- The documentation of `Web.TextEncoder.encode_into/3`,
+  `Web.Uint8Array.set_from_base64/3`, and `Web.Uint8Array.set_from_hex/2`
+  tells their cost. A `Web.ArrayBuffer` is an immutable binary, thus each
+  call copies all the bytes of the buffer of the view, also when it writes
+  few bytes. A loop that writes small parts into one large buffer costs
+  the size of the buffer for each part. The behavior does not change
+  (audit second-pass Informational 7).
+- The documentation of `Web.ReadableStream.tee/1` and of the transfer of a
+  stream tells their cost. A branch of a tee that no process reads keeps
+  each chunk, as the Streams Standard specifies, with approximately 100
+  bytes for each chunk in addition to the chunk. Each transfer of a stream
+  adds one process to a chain, as the cross-realm streams of the Standard
+  do. The behavior does not change (audit second-pass Informational 10).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a
@@ -3799,6 +4128,38 @@ All notable changes to this project are documented in this file.
   parse rejected the body with `Web.TypeError`, thus `Web.FormData.append/4`
   with the name `""` gave a form that `Web.Response.form_data/1` could not
   read again.
+- `Web.URL.new/2`, `parse/2`, and `can_parse/2` parse the text of the
+  base first, as the URL Standard specifies: a base that is not a valid
+  URL is a failure, and the base gets the serialization of its URL. Before,
+  the parser used the text of the base with no parse: `"x"` with the base
+  `"  http://a.example/\t"` or `"http:a.example/x"` was a failure, and
+  `"//b.example/"` with the base `"file://h:1/c"`, which is not a valid
+  URL, gave `file://b.example/`.
+- The empty input with a base that has an opaque path, such as `""` with
+  the base `"about:blank"`, is a failure, as the "no scheme state" of the
+  URL Standard specifies. Before, it gave the base.
+- A ":" with no digits after the host, as in `"foo://h:/"`,
+  `"http://[::1]:/"`, or `"//h:/x"` with the base `"foo://a/b"`, is valid,
+  and the port stays null, as the "port state" of the URL Standard
+  specifies. Before, the parser refused an empty port in a URL that is not
+  special, and after a host in brackets.
+- A reference with a file base whose first path segment is a Windows
+  drive letter keeps that drive letter, as the "file slash state" and the
+  "shorten" step of the URL Standard specify. `"/b"` or `"file:/b"` with
+  the base `"file://h/c:/x"` gives `file://h/c:/b`, and `".."` with the
+  base `"file:///c:/x"` gives `file:///c:/`. Before, the result had no
+  drive letter.
+- A `file:` input uses the base only when the base is a file URL, as the
+  "file state" of the URL Standard specifies. `"file:.//b"` with the base
+  `"file:///x/y"` gives `file:///x//b`. With no file base, the rest of the
+  input is the path: `"file:..//b"` and `"file:%2e//b"` give `file:////b`.
+  Before, the parser did not use the file base for `"file:.//b"`, and the
+  empty segment after `".."` or `"%2e"` was lost.
+- A dot written as `%2e` or `%2E` in a path segment of a reference with a
+  base is a dot, as the "path state" of the URL Standard specifies:
+  `"/b/%2e/../c"` with the base `"http://h/x"` gives `http://h/c`. Before,
+  the merge with the base did not see `%2e`, `.%2e`, `%2e.` or `%2e%2e`
+  as a dot segment before a `".."`, and the result was `http://h/b/c`.
 
 ## [0.4.0] - 2026-04-17
 

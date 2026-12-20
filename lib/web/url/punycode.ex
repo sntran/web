@@ -27,29 +27,26 @@ defmodule Web.URL.Punycode do
             when char <= 0x20 or char == 0x7F or
                    char in [?#, ?%, ?/, ?:, ?<, ?>, ??, ?@, ?[, ?\\, ?], ?^, ?|]
 
-  # The full stops that the URL Standard changes to ".".
-  @separators ["\u3002", "\uFF0E", "\uFF61"]
+  @doc false
+  # The domain parser of the URL Standard with beStrict false: the ASCII
+  # domain, or `:error`. `domain` is valid UTF-8.
+  #
+  # The Standard gives a domain that is all ASCII in lowercase, whatever
+  # the result of Unicode ToASCII is, "due to web compatibility". Thus a
+  # label with the prefix "xn--" that is not valid Punycode, such as
+  # "xn--a", is a valid domain. WPT has these results (`toascii.json` and
+  # `urltestdata.json`).
+  @spec to_ascii(String.t()) :: {:ok, String.t()} | :error
+  def to_ascii(domain) do
+    result =
+      if Ascii.ascii?(domain),
+        do: {:ok, Ascii.downcase(domain)},
+        else: unicode_to_ascii(domain)
 
-  @spec host_to_ascii(String.t()) :: String.t()
-  def host_to_ascii(hostname) do
-    case to_ascii(hostname) do
-      {:ok, ascii} -> ascii
-      :error -> invalid_host_text(hostname)
+    case result do
+      {:ok, ascii} when ascii != "" -> if forbidden_domain_text?(ascii), do: :error, else: result
+      _failure -> :error
     end
-  end
-
-  # The text that `host_to_ascii/1` returns for a host that is not valid.
-  defp invalid_host_text(hostname) do
-    if String.valid?(hostname) do
-      hostname |> normalize_separators() |> String.downcase()
-    else
-      hostname
-    end
-  end
-
-  @spec valid_host?(String.t()) :: boolean()
-  def valid_host?(hostname) do
-    match?({:ok, _ascii}, to_ascii(hostname))
   end
 
   @doc false
@@ -72,55 +69,18 @@ defmodule Web.URL.Punycode do
     end
   end
 
-  defp to_ascii(hostname) do
-    if String.valid?(hostname) do
-      hostname |> normalize_separators() |> valid_text_to_ascii()
-    else
-      :error
-    end
-  end
-
-  defp valid_text_to_ascii(normalized) do
-    cond do
-      normalized == "" -> {:ok, ""}
-      ascii_passthrough_host?(normalized) -> {:ok, Ascii.downcase(normalized)}
-      ends_in_number?(normalized) -> :error
-      true -> unicode_to_ascii(normalized)
-    end
-  end
-
-  # The URL Standard gives an ASCII domain in lowercase, and does not use the
-  # result of Unicode ToASCII for it. This is also applicable to a label with
-  # the prefix "xn--" that is not valid, because browsers accept such a label.
-  defp ascii_passthrough_host?(hostname) do
-    hostname != "" and Ascii.ascii?(hostname) and not forbidden_domain_text?(hostname)
-  end
-
   defp forbidden_domain_text?(<<char, _rest::binary>>) when forbidden_domain_byte?(char),
     do: true
 
   defp forbidden_domain_text?(<<_char, rest::binary>>), do: forbidden_domain_text?(rest)
   defp forbidden_domain_text?(<<>>), do: false
 
-  # A host that ends in a number is an IPv4 address, not a domain.
-  defp ends_in_number?(hostname) do
-    last_label =
-      hostname
-      |> String.trim_trailing(".")
-      |> String.split(".", trim: false)
-      |> List.last()
-
-    Ascii.digits?(last_label)
-  end
-
   defp unicode_to_ascii(domain) do
     with {:ok, mapped} <- map_code_points(String.to_charlist(domain), []),
          normalized when is_list(normalized) <- :unicode.characters_to_nfc_list(mapped),
          {:ok, labels} <- normalized |> split_labels([], []) |> decode_labels([]),
          true <- valid_labels?(labels),
-         {:ok, ascii} <- labels_to_ascii(labels, []),
-         false <- ascii == "",
-         false <- forbidden_domain_text?(ascii) do
+         {:ok, ascii} <- labels_to_ascii(labels, []) do
       {:ok, ascii}
     else
       _ -> :error
@@ -312,15 +272,6 @@ defmodule Web.URL.Punycode do
   end
 
   defp ascii?(code_points), do: Enum.all?(code_points, &(&1 < 0x80))
-
-  # The separators are not ASCII: an ASCII host has none of them.
-  defp normalize_separators(hostname) do
-    cond do
-      Ascii.ascii?(hostname) -> hostname
-      :binary.match(hostname, @separators) == :nomatch -> hostname
-      true -> :binary.replace(hostname, @separators, ".", [:global])
-    end
-  end
 
   # ---------------------------------------------------------------------------
   # Punycode (RFC 3492)

@@ -97,6 +97,13 @@ defmodule Web.Stream do
   @sent :"$web_sent"
   @sequence_forms [@fence, @fenced, @sent]
 
+  # The reference of the reader lock of the stream: a request of the reader
+  # names its lock, not its process. Only the process that took the lock
+  # has the reference. A process can name the process of a reader, thus a
+  # pid cannot tell the reader.
+  defguardp is_reader_lock(lock, data)
+            when is_reference(lock) and lock == :erlang.map_get(:reader_ref, data)
+
   # ---------------------------------------------------------------------------
   # Engine data
   # ---------------------------------------------------------------------------
@@ -171,6 +178,9 @@ defmodule Web.Stream do
     writer_ready: nil,
     writer_closed: nil,
     released_writer_promises: %{},
+    # The monitors of the promises of the released locks: see "The promises
+    # of a released lock".
+    released_monitors: %{},
     # The lock of a writer that the stream released at an error or a
     # terminal event, not the writer: that writer still has the stream.
     cleared_writer_ref: nil,
@@ -292,37 +302,53 @@ defmodule Web.Stream do
   # gets the calls of one process in the sequence of the calls. The Streams
   # Standard specifies this for operations that are not awaited: a `write`
   # before a `close` is written before the close.
-  def promise_call(pid, message, gone, mapper) when is_pid(pid) and is_function(mapper, 1) do
-    {promise, from} = call_promise(pid, gone, mapper)
+  def promise_call(pid, message, gone, mapper) when is_pid(pid) and is_function(mapper, 1),
+    do: send_promise_call(pid, message, gone, mapper, [])
+
+  @doc false
+  # `promise_call/4` for a read of a reader. The promise stops at its first
+  # delivery: an await or a chained promise takes the chunk, and no process
+  # keeps the chunk after that. A loop of reads thus keeps no chunk that the
+  # reader took. With the linger time of the other promises, a source that
+  # gives many small chunks makes one process for each chunk, for 5000 ms.
+  def read_call(pid, message, gone, mapper) when is_pid(pid) and is_function(mapper, 1),
+    do: send_promise_call(pid, message, gone, mapper, linger: 0)
+
+  defp send_promise_call(pid, message, gone, mapper, opts) do
+    {promise, from} = call_promise(pid, gone, mapper, opts)
     deliver(pid, {:"$gen_call", from, message}, message)
     promise
   end
 
   # The promise of `promise_call/4`, and the `from` of its call: the
-  # process of the promise gets the reply.
-  defp call_promise(pid, gone, mapper) do
+  # process of the promise gets the reply. `opts` are the options of
+  # `Web.Promise.__new__/2`.
+  defp call_promise(pid, gone, mapper, opts) do
     caller = self()
     # The tag tells the sender of the call: see "Priority messages".
     tag = {@sent, caller, make_ref()}
 
     promise =
-      Web.Promise.detached(fn resolve, reject ->
-        monitor = Process.monitor(pid)
-        send(caller, {tag, self()})
+      Web.Promise.__new__(
+        fn resolve, reject ->
+          monitor = Process.monitor(pid)
+          send(caller, {tag, self()})
 
-        reply =
-          receive do
-            {^tag, reply} -> reply
-            {:DOWN, ^monitor, :process, _pid, _reason} -> gone
+          reply =
+            receive do
+              {^tag, reply} -> reply
+              {:DOWN, ^monitor, :process, _pid, _reason} -> gone
+            end
+
+          Process.demonitor(monitor, [:flush])
+
+          case mapper.(reply) do
+            {:ok, value} -> resolve.(value)
+            {:error, reason} -> reject.(reason)
           end
-
-        Process.demonitor(monitor, [:flush])
-
-        case mapper.(reply) do
-          {:ok, value} -> resolve.(value)
-          {:error, reason} -> reject.(reason)
-        end
-      end)
+        end,
+        [{:detached, true} | opts]
+      )
 
     # The process of the promise is ready for the reply. The stream sends the
     # reply to that process.
@@ -556,6 +582,7 @@ defmodule Web.Stream do
     :byob_request,
     :byob_request_view,
     :byob_respond,
+    :byob_respond_bytes,
     :byob_respond_with_new_view
   ]
 
@@ -801,7 +828,7 @@ defmodule Web.Stream do
   # Step 3. The stream answers with the promise of the abort. A stream that
   # stops gives no answer: the promise of the caller gets `gone`.
   defp abort_rest(pid, window, abort, gone, mapper) do
-    {promise, {_replier, tag} = from} = call_promise(pid, gone, mapper)
+    {promise, {_replier, tag} = from} = call_promise(pid, gone, mapper, [])
     monitor = Process.monitor(pid)
     message = {:abort_rest, {window, promise}, abort}
     deliver(pid, {:"$gen_call", from, message}, message)
@@ -1355,35 +1382,35 @@ defmodule Web.Stream do
 
   # A read of an algorithm of this library, for example a tee or a pipe,
   # while a size function runs: see "The size function of an enqueue".
-  defp handle_common({:call, from}, {:read, pid} = read, state, %{sizing: sizing} = data)
+  defp handle_common({:call, from}, {:read, lock} = read, state, %{sizing: sizing} = data)
        when map_size(sizing) > 0 and data.type in [:producer, :producer_consumer] do
-    if state == :readable and pid == data.reader_pid and :queue.is_empty(data.queue),
+    if state == :readable and is_reader_lock(lock, data) and :queue.is_empty(data.queue),
       do: {:keep_state, hold_read(data, from, read)},
-      else: handle_read_request(from, pid, state, data)
+      else: handle_read_request(from, lock, state, data)
   end
 
   # Read a chunk
-  defp handle_common({:call, from}, {:read, pid}, state, data)
+  defp handle_common({:call, from}, {:read, lock}, state, data)
        when data.type in [:producer, :producer_consumer] do
-    handle_read_request(from, pid, state, data)
+    handle_read_request(from, lock, state, data)
   end
 
-  defp handle_common({:call, from}, {:read_batch, pid, max}, state, data)
+  defp handle_common({:call, from}, {:read_batch, lock, max}, state, data)
        when data.type in [:producer, :producer_consumer] do
-    handle_read_batch(from, pid, max, state, data)
+    handle_read_batch(from, lock, max, state, data)
   end
 
-  defp handle_common({:call, from}, {:byob_read, pid, view, min}, state, data)
+  defp handle_common({:call, from}, {:byob_read, lock, view, min}, state, data)
        when data.type in [:producer, :producer_consumer] do
-    handle_byob_read_request(from, pid, view, min, state, data)
+    handle_byob_read_request(from, lock, view, min, state, data)
   end
 
   # The release of the lock of one side. The two sides of a transform stream
   # have separate locks, thus the caller names the side. A release by a
   # process that does not hold the lock has no effect, as in the Streams
   # Standard.
-  defp handle_common({:call, from}, {:release_lock, :reader, pid}, _state, data) do
-    if pid == data.reader_pid do
+  defp handle_common({:call, from}, {:release_lock, :reader, lock}, _state, data) do
+    if is_reader_lock(lock, data) do
       if(data.reader_ref, do: Process.demonitor(data.reader_ref, [:flush]))
       data = release_closed_promise(data)
 
@@ -1396,7 +1423,7 @@ defmodule Web.Stream do
         |> :queue.to_list()
         |> Enum.map(&{:reply, &1, {:error, :not_locked_by_reader}})
 
-      {data, closed_actions} = release_closed_waiters(data, :reader, pid)
+      {data, closed_actions} = release_closed_waiters(data, :reader, data.reader_pid)
 
       new_data = %{
         data
@@ -1698,7 +1725,7 @@ defmodule Web.Stream do
         %{sink: pid} -> {pid, :writer}
       end
 
-    _released = call(original, {:release_lock, side, self()}, :ok)
+    _released = call(original, {:release_lock, side, transfer_holder(transfer, side)}, :ok)
     {:stop, :normal, data}
   end
 
@@ -1806,9 +1833,12 @@ defmodule Web.Stream do
     writable_desired_size =
       if(state in [:closed, :errored], do: nil, else: internal_desired_size(data))
 
+    # The reference of the reader lock stays in the stream: only the reader
+    # has it.
     slots =
       data
       |> Map.from_struct()
+      |> Map.delete(:reader_ref)
       |> Map.put(:state, state)
       |> Map.put(:desired_size, slot_desired_size(data, state))
       |> Map.put(:readable_desired_size, readable_desired_size)
@@ -2112,6 +2142,12 @@ defmodule Web.Stream do
     then_handle({:keep_state, data}, held, state, data)
   end
 
+  # A promise of a released lock stopped: see "The promises of a released
+  # lock".
+  defp handle_common(:info, {:DOWN, ref, :process, _pid, _reason}, _state, data)
+       when is_map_key(data.released_monitors, ref),
+       do: {:keep_state, drop_released(data, ref)}
+
   defp handle_common(:info, {:DOWN, ref, :process, _pid, reason}, state, data) do
     cond do
       is_map_key(data.keepers, ref) ->
@@ -2293,9 +2329,9 @@ defmodule Web.Stream do
   # `{monitors, reads}`.
   # ---------------------------------------------------------------------------
 
-  defp reader_request(from, {:read, pid}, state, data)
+  defp reader_request(from, {:read, lock}, state, data)
        when data.type in [:producer, :producer_consumer],
-       do: handle_read_request(from, pid, state, data)
+       do: handle_read_request(from, lock, state, data)
 
   defp reader_request(from, message, state, data),
     do: handle_common({:call, from}, message, state, data)
@@ -2435,12 +2471,11 @@ defmodule Web.Stream do
     {:keep_state, disturbed_data, [{:reply, from, {:error, {:errored, data.error_reason}}}]}
   end
 
-  defp handle_read_request(from, pid, _state, data) when pid != data.reader_pid do
+  defp handle_read_request(from, lock, _state, data) when not is_reader_lock(lock, data) do
     {:keep_state_and_data, [{:reply, from, {:error, :not_locked_by_reader}}]}
   end
 
-  defp handle_read_request(from, pid, _state, %{reader_mode: :byob} = data)
-       when pid == data.reader_pid do
+  defp handle_read_request(from, _lock, _state, %{reader_mode: :byob}) do
     {:keep_state_and_data, [{:reply, from, {:error, :not_locked_by_reader}}]}
   end
 
@@ -2488,8 +2523,8 @@ defmodule Web.Stream do
   # pulls: the stream pulls only as the Streams Standard specifies. Thus a
   # batch has more than one chunk only when the source enqueues more than
   # one chunk for one pull, or when the high water mark is above 1.
-  defp handle_read_batch(from, pid, max, state, data)
-       when pid == data.reader_pid and data.reader_mode != :byob and state != :errored and
+  defp handle_read_batch(from, lock, max, state, data)
+       when is_reader_lock(lock, data) and data.reader_mode != :byob and state != :errored and
               is_nil(data.bytes) do
     data = %{data | disturbed: true}
 
@@ -2500,8 +2535,8 @@ defmodule Web.Stream do
     end
   end
 
-  defp handle_read_batch(from, pid, _max, state, data) do
-    handle_read_request(from, pid, state, data)
+  defp handle_read_batch(from, lock, _max, state, data) do
+    handle_read_request(from, lock, state, data)
   end
 
   defp pop_queued_chunks(from, max, data) do
@@ -2555,8 +2590,8 @@ defmodule Web.Stream do
     {:keep_state, disturbed_data, [{:reply, from, {:error, {:errored, data.error_reason}}}]}
   end
 
-  defp handle_byob_read_request(from, pid, view, min, state, data)
-       when pid == data.reader_pid and data.reader_mode == :byob do
+  defp handle_byob_read_request(from, lock, view, min, state, data)
+       when is_reader_lock(lock, data) and data.reader_mode == :byob do
     data
     |> Map.put(:disturbed, true)
     |> ByteStreamController.pull_into(state, from, view, min)
@@ -2585,6 +2620,9 @@ defmodule Web.Stream do
       {:byob_respond, id, bytes_written, view} ->
         ByteStreamController.respond(data, state, from, id, bytes_written, view)
 
+      {:byob_respond_bytes, id, bytes} ->
+        ByteStreamController.respond_bytes(data, state, from, id, bytes)
+
       {:byob_respond_with_new_view, id, view} ->
         ByteStreamController.respond_with_new_view(data, state, from, id, view)
     end
@@ -2592,7 +2630,7 @@ defmodule Web.Stream do
   end
 
   defp byob_request_view(data, from, id) do
-    {data, [{:reply, from, ByteStreamController.current_request?(data, id)}], :none}
+    {data, [{:reply, from, ByteStreamController.request_view(data, id)}], :none}
   end
 
   # Applies the result of an operation of the controller of a byte stream.
@@ -4198,13 +4236,14 @@ defmodule Web.Stream do
   #
   # `closed_promises` has the promise of the reader that holds the lock,
   # and the promises of the readers that released their lock of a readable
-  # stream: `{:pending, promise, resolve, reject}` or `{:settled, promise}`.
+  # stream. An entry has the form of an entry of a writer: see "The
+  # promises of a writer". See also "The promises of a released lock".
   # ---------------------------------------------------------------------------
 
   defp reader_closed(lock, state, data) do
     case Map.fetch(data.closed_promises, lock) do
       {:ok, entry} ->
-        {elem(entry, 1), data}
+        {entry_promise(entry), data}
 
       :error when lock == data.reader_ref and not is_nil(lock) ->
         new_reader_closed(lock, state, data)
@@ -4226,7 +4265,7 @@ defmodule Web.Stream do
             Web.Promise.__with_resolvers__(handled: true)
           end)
 
-        entry = {:pending, promise, resolve, reject}
+        entry = {:pending, promise, resolve, reject, data.reader_pid}
         {promise, %{data | closed_promises: Map.put(data.closed_promises, lock, entry)}}
 
       true ->
@@ -4239,10 +4278,12 @@ defmodule Web.Stream do
   # Returns the data, and `true` when the promise settled.
   defp settle_closed_promise(state, %{reader_ref: lock, closed_promises: promises} = data)
        when is_map_key(promises, lock) do
-    with {:pending, promise, resolve, reject} <- Map.fetch!(promises, lock),
+    with {:pending, _promise, _resolve, _reject, _owner} = entry <- Map.fetch!(promises, lock),
          false <- readable_side_open?(state, data) do
-      if state == :errored, do: reject.(data.error_reason), else: resolve.(:ok)
-      {%{data | closed_promises: Map.put(promises, lock, {:settled, promise})}, true}
+      status = if state == :errored, do: {:rejected, data.error_reason}, else: {:fulfilled, :ok}
+
+      {%{data | closed_promises: Map.put(promises, lock, settle_writer_entry(entry, status))},
+       true}
     else
       _pending_or_settled -> {data, false}
     end
@@ -4251,20 +4292,67 @@ defmodule Web.Stream do
   defp settle_closed_promise(_state, data), do: {data, false}
 
   # ReadableStreamReaderGenericRelease. A promise that is pending belongs to
-  # a readable stream: it rejects, and keeps its identity. A promise that
-  # settled belongs to a stream that is closed or errored: a request after
-  # the release gets a new promise.
+  # a readable stream: it rejects, and keeps its identity while its process
+  # is alive. A promise that settled belongs to a stream that is closed or
+  # errored: a request after the release gets a new promise.
   defp release_closed_promise(%{reader_ref: lock, closed_promises: promises} = data) do
     case Map.fetch(promises, lock) do
-      {:ok, {:pending, promise, _resolve, reject}} ->
-        reject.(released_reader_error())
-        %{data | closed_promises: Map.put(promises, lock, {:settled, promise})}
+      {:ok, {:pending, _promise, _resolve, _reject, _owner} = entry} ->
+        entry = settle_writer_entry(entry, {:rejected, released_reader_error()})
+        data = %{data | closed_promises: Map.put(promises, lock, entry)}
+        watch_released(data, entry, {:reader, lock})
 
-      {:ok, {:settled, _promise}} ->
+      {:ok, {:settled, _promise, _outcome, _owner}} ->
         %{data | closed_promises: Map.delete(promises, lock)}
 
       :error ->
         data
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # The promises of a released lock
+  #
+  # A reader or a writer that released its lock keeps its promises `closed`
+  # and `ready` that the release rejected: the Streams Standard keeps their
+  # identity. In JavaScript, the promise goes away with the object of the
+  # reader. Here, the stream keeps the entry only while the process of the
+  # promise is alive:
+  #
+  #   * At the release, the stream tells the promise that it needs no
+  #     outcome (`Web.Promise.__forget__/1`). Thus the promise stops after
+  #     its linger time, also when no process awaits it.
+  #   * The stream monitors the promise. At its stop, the entry goes away,
+  #     and a later request gets a new promise that is rejected with a
+  #     `TypeError`, the same outcome.
+  #
+  # Thus a stream that has many locks one after the other keeps no entry
+  # for each lock. The field `released_monitors` maps each monitor to
+  # `{:reader, lock}` or `{:writer, lock, field}`. See
+  # `tla/ReleasedLock.tla`.
+  # ---------------------------------------------------------------------------
+
+  defp watch_released(data, {:settled, promise, _outcome, _owner}, key) do
+    :ok = Web.Promise.__forget__(promise)
+    monitor = Process.monitor(promise.pid)
+    %{data | released_monitors: Map.put(data.released_monitors, monitor, key)}
+  end
+
+  defp drop_released(data, monitor) do
+    {key, monitors} = Map.pop!(data.released_monitors, monitor)
+    data = %{data | released_monitors: monitors}
+
+    case key do
+      {:reader, lock} ->
+        %{data | closed_promises: Map.delete(data.closed_promises, lock)}
+
+      {:writer, lock, field} ->
+        promises = data.released_writer_promises
+        entries = Map.put(Map.fetch!(promises, lock), field, nil)
+
+        if entries.ready == nil and entries.closed == nil,
+          do: %{data | released_writer_promises: Map.delete(promises, lock)},
+          else: %{data | released_writer_promises: Map.put(promises, lock, entries)}
     end
   end
 
@@ -4425,13 +4513,18 @@ defmodule Web.Stream do
         do: data.released_writer_promises,
         else: Map.put(data.released_writer_promises, lock, %{ready: ready, closed: closed})
 
-    %{
+    data = %{
       data
       | writer_ready: nil,
         writer_closed: nil,
         cleared_writer_ref: nil,
         released_writer_promises: released
     }
+
+    Enum.reduce([ready: ready, closed: closed], data, fn
+      {_field, nil}, data -> data
+      {field, entry}, data -> watch_released(data, entry, {:writer, lock, field})
+    end)
   end
 
   # A promise that settled before the release is replaced: the writer gets a
@@ -5236,12 +5329,17 @@ defmodule Web.Stream do
   # (two messages).
   # ---------------------------------------------------------------------------
 
+  # The reader lock names the reader. The writer lock of a transfer names
+  # its process.
+  defp transfer_holder(%{lock: lock}, :reader), do: lock
+  defp transfer_holder(_transfer, :writer), do: self()
+
   defp transfer_lock(nil), do: {:ok, nil}
 
   defp transfer_lock({:source, pid}) do
     case call(pid, {:get_reader, self()}, {:error, :released}) do
-      {:ok, _lock} ->
-        transfer = %{source: pid, monitor: Process.monitor(pid), read: nil, held: nil}
+      {:ok, lock} ->
+        transfer = %{source: pid, lock: lock, monitor: Process.monitor(pid), read: nil, held: nil}
         {:ok, read_ahead(transfer)}
 
       {:error, _reason} ->
@@ -5284,7 +5382,7 @@ defmodule Web.Stream do
 
   defp read_ahead(transfer) do
     ref = make_ref()
-    send(transfer.source, {:"$gen_call", {self(), ref}, {:read, self()}})
+    send(transfer.source, {:"$gen_call", {self(), ref}, {:read, transfer.lock}})
     %{transfer | read: ref}
   end
 

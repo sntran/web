@@ -201,11 +201,16 @@ defmodule Web.TLA.CountingGovernorConformanceTest do
     assert slots == MapSet.new(SpecModel.get(model, "slots"))
     assert governor.in_use == map_size(governor.active_tokens)
 
-    # The queue of the governor has the acquisitions, with their holders.
+    # The queue of the governor has the acquisitions, with their holders. It
+    # also keeps the references of the waiters that went away, at most as
+    # many as the waiters: they are not acquisitions.
     names_of_pids = Map.new(system.clients, fn {name, pid} -> {pid, name} end)
+    stale = Enum.count(:queue.to_list(governor.queue), &(not is_map_key(governor.waiting, &1)))
+    assert stale == governor.stale and stale <= map_size(governor.waiting)
 
     queue =
       for ref <- :queue.to_list(governor.queue),
+          is_map_key(governor.waiting, ref),
           do: Map.get(names_of_pids, governor.waiting[ref].holder)
 
     assert queue == SpecModel.get(model, "queue")

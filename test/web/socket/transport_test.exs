@@ -782,6 +782,25 @@ defmodule Web.Socket.TransportTest do
                Transport.upgrade(socket, "localhost")
     end
 
+    test "gives the error of a TLS option that the library refuses, with no connect", context do
+      refused = [tls_options: [verify_fun: fn _reasons -> true end]]
+      {:ok, socket, _times} = Transport.connect({127, 0, 0, 1}, context.port)
+
+      {result, calls} =
+        traced([{:ssl, :connect, 3}], fn -> Transport.upgrade(socket, "localhost", refused) end)
+
+      assert {:error, %ArgumentError{}} = result
+      assert calls == []
+
+      {result, calls} =
+        traced([{:gen_tcp, :connect, 4}, {:ssl, :connect, 4}], fn ->
+          Transport.connect({127, 0, 0, 1}, context.port, [tls: true] ++ refused)
+        end)
+
+      assert {:error, %ArgumentError{}} = result
+      assert calls == []
+    end
+
     test "has 5 seconds for the handshake, or the time of the caller", context do
       # The server of the test does not start TLS.
       upgrade = fn options ->

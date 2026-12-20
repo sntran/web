@@ -282,13 +282,7 @@ defmodule Web.Socket.TLSTest do
       refute Keyword.has_key?(options, :customize_hostname_check)
     end
 
-    test "keeps a verify_fun of a different form, and the other cases of the options" do
-      # A value that is not `{fun, state}`: `:ssl` validates it.
-      set_env(server_name_indication: :disable, verify_fun: :other)
-      options = TLS.options("example.com")
-      assert options[:verify_fun] == :other
-      refute Keyword.has_key?(options, :customize_hostname_check)
-
+    test "the other cases of the options" do
       # No check of the certificate: no check of the host name.
       set_env(server_name_indication: :disable, verify: :verify_none)
       options = TLS.options("example.com")
@@ -302,6 +296,191 @@ defmodule Web.Socket.TLSTest do
       assert options[:server_name_indication] == ~c"other.test"
       refute Keyword.has_key?(options, :verify_fun)
       assert options[:customize_hostname_check] == [match_fun: &TLS.match_fun/2]
+    end
+  end
+
+  # `:ssl` takes a function of arity 1 of old releases, with no
+  # documentation. The check of the host name with
+  # `server_name_indication: :disable` cannot cover that form: the library
+  # refuses each form of `:verify_fun` that is not `{fun, state}` with a
+  # function of arity 3 or 4.
+  describe "options/2 and the option :verify_fun" do
+    defp refused_verify_funs do
+      [
+        fn _reasons -> true end,
+        fn _cert, _event, _state -> :ok end,
+        {fn _cert, _event -> :ok end, :secret_state},
+        {fn -> :ok end, :secret_state},
+        {:not_a_function, :secret_state},
+        :other,
+        {}
+      ]
+    end
+
+    test "refuses a verify_fun that is not {fun, state} with a function of arity 3 or 4" do
+      for value <- refused_verify_funs(),
+          extra <- [[], [server_name_indication: :disable], [verify: :verify_none]] do
+        set_env([verify_fun: value] ++ extra)
+        error = assert_raise ArgumentError, fn -> TLS.options("example.com") end
+
+        assert Exception.message(error) ==
+                 "The TLS option :verify_fun must be {fun, state}, with a function of arity 3 or 4"
+
+        # The same from the options of the caller.
+        set_env(extra)
+
+        assert_raise ArgumentError, fn ->
+          TLS.options("example.com", tls_options: [verify_fun: value])
+        end
+      end
+
+      for fun <- [
+            fn _cert, _event, state -> {:valid, state} end,
+            fn _, _, _, s -> {:valid, s} end
+          ],
+          extra <- [[], [server_name_indication: :disable], [verify: :verify_none]] do
+        set_env([verify_fun: {fun, :state}] ++ extra)
+        assert [_options | _rest] = TLS.options("example.com")
+      end
+    end
+
+    test "keeps the last value of each key, as :ssl does" do
+      good = {fn _cert, _event, state -> {:valid, state} end, :state}
+      legacy = fn _reasons -> true end
+
+      # `:ssl` would use the second value.
+      set_env(verify_fun: good, verify_fun: legacy)
+      assert_raise ArgumentError, fn -> TLS.options("example.com") end
+
+      set_env(verify_fun: legacy, verify_fun: good, server_name_indication: :disable)
+      options = TLS.options("example.com")
+      assert {verify_host, {_reference, _check, ^good}} = options[:verify_fun]
+      assert verify_host == (&TLS.verify_host/4)
+
+      # The second value of `:server_name_indication` is `:disable`: the
+      # library checks the host name.
+      set_env(server_name_indication: ~c"example.com", server_name_indication: :disable)
+      options = TLS.options("example.com")
+      assert options[:server_name_indication] == :disable
+      assert {^verify_host, _state} = options[:verify_fun]
+      refute Keyword.has_key?(options, :customize_hostname_check)
+
+      # The trust store of the partial chain is the trust store of `:ssl`.
+      root = TestCertificates.root("Last Test CA")
+      other = TestCertificates.root("First Test CA")
+      peer = peer()
+
+      set_env(
+        cacerts: [other.cert],
+        cacerts: [root.cert],
+        verify: :verify_none,
+        verify: :verify_peer
+      )
+
+      options = TLS.options("example.com")
+      assert options[:cacerts] == [root.cert]
+      assert options[:verify] == :verify_peer
+      assert options[:partial_chain].([root.cert, peer]) == {:trusted_ca, root.cert}
+      assert options[:partial_chain].([other.cert, peer]) == :unknown_ca
+
+      # Options of the caller that are not a keyword list: an
+      # `ArgumentError`, which `Web.Socket.Transport` gives to the caller.
+      assert_raise ArgumentError, fn ->
+        TLS.options("example.com", tls_options: [{:reuse_sessions, false}, :reuse_sessions])
+      end
+    end
+
+    # The options of `:ssl` with `verify_peer` always have a check of the
+    # host name: `:customize_hostname_check` with a server name, or the
+    # function `verify_host/4` with `server_name_indication: :disable`.
+    property "gives :ssl a check of the host name with each verify_peer, or raises" do
+      good3 = {fn _cert, _event, state -> {:valid, state} end, :three}
+      good4 = {fn _cert, _event, state, _user -> {:valid, state} end, :four}
+      verify_funs = [good3, good4 | refused_verify_funs()]
+
+      entry =
+        one_of([
+          map(member_of(verify_funs), &{:verify_fun, &1}),
+          map(member_of([:disable, ~c"other.test"]), &{:server_name_indication, &1}),
+          map(member_of([:verify_peer, :verify_none]), &{:verify, &1}),
+          constant({:customize_hostname_check, match_fun: fn _, _ -> :default end}),
+          constant({:depth, 2})
+        ])
+
+      check all(
+              setting <- list_of(entry, max_length: 6),
+              caller <- list_of(entry, max_length: 4)
+            ) do
+        set_env(setting)
+        defaults = [server_name_indication: ~c"example.com", verify: :verify_peer]
+
+        effective = fn key ->
+          last_value(caller, key) || last_value(setting, key) || defaults[key]
+        end
+
+        user = effective.(:verify_fun)
+
+        if user in [nil, good3, good4] do
+          options = TLS.options("example.com", tls_options: caller)
+          assert Keyword.keys(options) == Enum.uniq(Keyword.keys(options))
+          assert options[:verify] == effective.(:verify)
+
+          cond do
+            options[:verify] == :verify_none ->
+              assert options[:verify_fun] == user
+
+            effective.(:server_name_indication) == :disable ->
+              assert {verify_host, {{:dns_id, ~c"example.com"}, _check, ^user}} =
+                       options[:verify_fun]
+
+              assert verify_host == (&TLS.verify_host/4)
+              refute Keyword.has_key?(options, :customize_hostname_check)
+
+            true ->
+              assert options[:server_name_indication] == ~c"other.test" or
+                       options[:server_name_indication] == ~c"example.com"
+
+              assert Keyword.has_key?(options, :customize_hostname_check)
+              assert options[:verify_fun] == user
+          end
+        else
+          assert_raise ArgumentError, fn -> TLS.options("example.com", tls_options: caller) end
+        end
+      end
+    end
+
+    defp last_value(list, key) do
+      list
+      |> Enum.filter(&match?({^key, _value}, &1))
+      |> List.last()
+      |> then(&(&1 && elem(&1, 1)))
+    end
+
+    test "fetch and connect reject with the error, with no crash report" do
+      set_env(verify_fun: fn _reasons -> true end)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          fetch = catch_exit(Web.Promise.await(Web.fetch("https://127.0.0.1:59999/")))
+          assert %Web.TypeError{message: "fetch failed", cause: %ArgumentError{}} = fetch
+
+          socket = Web.connect("127.0.0.1:59999", secure_transport: "on")
+          connect = catch_exit(Web.Promise.await(socket.opened))
+          assert %Web.TypeError{cause: %ArgumentError{}} = connect
+        end)
+
+      refute log =~ "[error]"
+
+      # The same for a setting that is not a keyword list.
+      set_env(:not_a_keyword_list)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          fetch = catch_exit(Web.Promise.await(Web.fetch("https://127.0.0.1:59999/")))
+          assert %Web.TypeError{message: "fetch failed", cause: %ArgumentError{}} = fetch
+        end)
+
+      refute log =~ "[error]"
     end
   end
 

@@ -127,8 +127,11 @@ defmodule Web.Socket.Transport do
           {:ok, socket(), times()} | {:error, term()}
   def connect(host, port, options \\ []) do
     timeout = Keyword.get_lazy(options, :timeout, &Web.Application.connect_timeout/0)
-    plan = plan(host, port, options)
 
+    with {:ok, plan} <- plan(host, port, options), do: connect_plan(host, plan, timeout)
+  end
+
+  defp connect_plan(host, plan, timeout) do
     case address(host) do
       {:ok, address} ->
         connect_each([address], plan, timeout, :infinity, nil)
@@ -148,26 +151,38 @@ defmodule Web.Socket.Transport do
     if Keyword.get(options, :tls, false) do
       host = Keyword.get_lazy(options, :host, fn -> text(host) end)
 
-      %{
-        port: port,
-        secure?: true,
-        test?: Keyword.has_key?(options, :ssl_connect_fun),
-        connect: Keyword.get(options, :ssl_connect_fun, &:ssl.connect/4),
-        options:
-          put_defaults(
-            Keyword.merge(tcp_options, TLS.options(host, options)),
-            send_options(options)
-          )
-      }
+      with {:ok, tls_options} <- tls_options(host, options) do
+        {:ok,
+         %{
+           port: port,
+           secure?: true,
+           test?: Keyword.has_key?(options, :ssl_connect_fun),
+           connect: Keyword.get(options, :ssl_connect_fun, &:ssl.connect/4),
+           options: put_defaults(Keyword.merge(tcp_options, tls_options), send_options(options))
+         }}
+      end
     else
-      %{
-        port: port,
-        secure?: false,
-        test?: Keyword.has_key?(options, :connect_fun),
-        connect: Keyword.get(options, :connect_fun, &:gen_tcp.connect/4),
-        options: put_defaults(tcp_options ++ @socket_options, send_options(options))
-      }
+      {:ok,
+       %{
+         port: port,
+         secure?: false,
+         test?: Keyword.has_key?(options, :connect_fun),
+         connect: Keyword.get(options, :connect_fun, &:gen_tcp.connect/4),
+         options: put_defaults(tcp_options ++ @socket_options, send_options(options))
+       }}
     end
+  end
+
+  # The TLS options. `Web.Socket.TLS.options/2` raises an `ArgumentError`
+  # for an option that the library refuses, and for a setting
+  # `:tls_options` that is not a keyword list. The error is the error of
+  # the connect: the caller gets it, and the process that connects does
+  # not stop with a crash report. For example, the promise of
+  # `Web.fetch/2` rejects with the error as its cause.
+  defp tls_options(host, options) do
+    {:ok, TLS.options(host, options)}
+  rescue
+    error in ArgumentError -> {:error, error}
   end
 
   # The buffer and `nodelay` of the module, and the options of the time
@@ -326,7 +341,9 @@ defmodule Web.Socket.Transport do
           {:ok, :ssl.sslsocket()} | {:error, term()}
   def upgrade(socket, host, options \\ []) do
     timeout = Keyword.get(options, :timeout, @handshake_timeout)
-    :ssl.connect(socket, host |> TLS.options(options) |> TLS.for_socket(), timeout)
+
+    with {:ok, tls_options} <- tls_options(host, options),
+         do: :ssl.connect(socket, TLS.for_socket(tls_options), timeout)
   end
 
   @doc "Tells if the socket is a TLS socket."

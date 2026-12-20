@@ -3309,6 +3309,15 @@ All notable changes to this project are documented in this file.
   second add of the same signal. The signal of `any/1` still stays while
   the process that made it is alive, as a signal of
   `Web.AbortController.new/0` (audit M-11).
+- A listener of a target of `Web.EventTarget.new/0` or of a signal belongs
+  to each process that added it. Before, a process that added a listener
+  with the same type, callback, and capture as a listener of a different
+  process did not add it, and the listener went away when that different
+  process stopped. Now the listener also belongs to the second process,
+  and goes away only when each process that it belongs to stopped. An
+  event handler, such as `onabort`, has the same rule.
+  `tla/EventTarget.tla` has the owners of each listener, and the bug
+  value "first_owner" (audit L-31).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

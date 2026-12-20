@@ -523,6 +523,69 @@ defmodule Web.Security.SignalsTest do
   end
 
   # ---------------------------------------------------------------------------
+  # The owners of a listener (audit L-31)
+  # ---------------------------------------------------------------------------
+
+  describe "a listener that two processes added" do
+    # Before the fix, the listener belonged only to the process that added
+    # it first: it went away when that process stopped.
+    test "stays on an event target when the first process stops" do
+      target = EventTarget.new()
+      test = self()
+      callback = fn -> send(test, :listener) end
+
+      {first, _target} =
+        in_process(fn -> EventTarget.add_event_listener(target, "x", callback) end)
+
+      EventTarget.add_event_listener(target, "x", callback)
+
+      stop_owner(target.pid, first)
+      {_target, true} = EventTarget.dispatch_event(target, Event.new("x"))
+      assert_received :listener
+      refute_received :listener
+    end
+
+    test "stays on a signal when the first process stops, also as an event handler" do
+      controller = AbortController.new()
+      signal = controller.signal
+      test = self()
+      callback = fn -> send(test, :listener) end
+      handler = fn -> send(test, :handler) end
+
+      {first, _signal} =
+        in_process(fn ->
+          EventTarget.add_event_listener(signal, "abort", callback)
+          AbortSignal.onabort(signal, handler)
+        end)
+
+      EventTarget.add_event_listener(signal, "abort", callback)
+      AbortSignal.onabort(signal, handler)
+
+      stop_owner(signal.pid, first)
+      assert AbortController.abort(controller, :real) == :ok
+      assert_received :listener
+      assert_received :handler
+    end
+
+    test "goes away when the two processes stopped" do
+      target = EventTarget.new()
+      test = self()
+      callback = fn -> send(test, :listener) end
+
+      {first, _target} =
+        in_process(fn -> EventTarget.add_event_listener(target, "x", callback) end)
+
+      {second, _target} =
+        in_process(fn -> EventTarget.add_event_listener(target, "x", callback) end)
+
+      stop_owner(target.pid, first)
+      stop_owner(target.pid, second)
+      {_target, true} = EventTarget.dispatch_event(target, Event.new("x"))
+      refute_received :listener
+    end
+  end
+
+  # ---------------------------------------------------------------------------
   # Wrong messages to the store of an event target
   # ---------------------------------------------------------------------------
 

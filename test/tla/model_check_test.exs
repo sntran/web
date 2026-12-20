@@ -481,6 +481,10 @@ defmodule Web.TLA.ModelCheckTest do
       )
     end
 
+    test "a listener that belongs only to the process that added it first is found" do
+      assert_violates(SpecModel.check("EventTarget", bug("first_owner")), "KeptForAdder")
+    end
+
     test "a target that stops while it has a listener is found" do
       assert_violates(SpecModel.check("EventTarget", bug("no_listener_rule")), "KeptForUse")
     end

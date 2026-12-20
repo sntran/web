@@ -6,10 +6,12 @@ defmodule Web.Internal.EventTarget.Listeners do
   # value: the process of a target keeps it. See
   # `Web.Internal.EventTarget.Store` and `Web.AbortSignal`.
   #
-  # Each listener belongs to the process that added it, its owner. The
-  # process of the target monitors the owners: when an owner stops, its
-  # listeners go away. Thus a target with no owner and no listener has no
-  # use, and its process can stop.
+  # Each listener belongs to each process that added it, its owners: a
+  # process that adds a listener that is in the list does not add it again,
+  # but the listener then also belongs to that process. The process of the
+  # target monitors the owners: when an owner stops, each listener that
+  # belongs to no other owner goes away. Thus a target with no owner and no
+  # listener has no use, and its process can stop.
   #
   # An event handler, such as `onabort`, is a listener with the callback
   # `:handler`. It has its place in the list from the time when it gets a
@@ -38,7 +40,7 @@ defmodule Web.Internal.EventTarget.Listeners do
           capture: boolean(),
           passive: boolean(),
           once: boolean(),
-          owner: pid()
+          owners: MapSet.t(pid())
         }
 
   # `entries` maps an id to its listener. `types` has the ids of each type,
@@ -60,8 +62,8 @@ defmodule Web.Internal.EventTarget.Listeners do
 
   @doc """
   The steps "add an event listener", from step 5: a listener with the same
-  type, callback, and capture is not added again. Returns
-  `{:added, id, list}` or `{:exists, list}`.
+  type, callback, and capture is not added again, but it then also belongs
+  to `owner`. Returns `{:added, id, list}` or `{:exists, list}`.
   """
   @spec add(t(), String.t(), callback(), map(), pid()) ::
           {:added, non_neg_integer(), t()} | {:exists, t()}
@@ -73,35 +75,53 @@ defmodule Web.Internal.EventTarget.Listeners do
     # as `===/2`.
     key = {type, callback, capture}
 
-    if Map.has_key?(list.index, key) do
-      {:exists, list}
-    else
-      id = list.next_id
-
-      entry = %{
-        id: id,
-        type: type,
-        callback: callback,
-        capture: capture,
-        passive: Map.get(options, :passive, false) == true,
-        once: Map.get(options, :once, false) == true,
-        owner: owner
-      }
-
-      ids = Map.get_lazy(list.types, type, &:gb_sets.empty/0)
-
-      list = %{
-        list
-        | entries: Map.put(list.entries, id, entry),
-          types: Map.put(list.types, type, :gb_sets.add_element(id, ids)),
-          index: Map.put(list.index, key, id),
-          owned: Map.update(list.owned, owner, MapSet.new([id]), &MapSet.put(&1, id)),
-          touched: [owner | list.touched],
-          next_id: id + 1
-      }
-
-      {:added, id, list}
+    case Map.fetch(list.index, key) do
+      {:ok, id} -> {:exists, add_owner(list, id, owner)}
+      :error -> add_new(list, key, options, owner)
     end
+  end
+
+  defp add_owner(list, id, owner) do
+    entry = Map.fetch!(list.entries, id)
+
+    if MapSet.member?(entry.owners, owner) do
+      list
+    else
+      %{
+        list
+        | entries: Map.put(list.entries, id, %{entry | owners: MapSet.put(entry.owners, owner)}),
+          owned: Map.update(list.owned, owner, MapSet.new([id]), &MapSet.put(&1, id)),
+          touched: [owner | list.touched]
+      }
+    end
+  end
+
+  defp add_new(list, {type, callback, capture} = key, options, owner) do
+    id = list.next_id
+
+    entry = %{
+      id: id,
+      type: type,
+      callback: callback,
+      capture: capture,
+      passive: Map.get(options, :passive, false) == true,
+      once: Map.get(options, :once, false) == true,
+      owners: MapSet.new([owner])
+    }
+
+    ids = Map.get_lazy(list.types, type, &:gb_sets.empty/0)
+
+    list = %{
+      list
+      | entries: Map.put(list.entries, id, entry),
+        types: Map.put(list.types, type, :gb_sets.add_element(id, ids)),
+        index: Map.put(list.index, key, id),
+        owned: Map.update(list.owned, owner, MapSet.new([id]), &MapSet.put(&1, id)),
+        touched: [owner | list.touched],
+        next_id: id + 1
+    }
+
+    {:added, id, list}
   end
 
   @doc "The steps of `removeEventListener`: the listener with this type, callback, and capture."
@@ -122,7 +142,7 @@ defmodule Web.Internal.EventTarget.Listeners do
 
       {entry, entries} ->
         ids = :gb_sets.delete(id, Map.fetch!(list.types, entry.type))
-        owned = MapSet.delete(Map.fetch!(list.owned, entry.owner), id)
+        list = Enum.reduce(entry.owners, list, &disown(&2, &1, id))
 
         %{
           list
@@ -132,27 +152,49 @@ defmodule Web.Internal.EventTarget.Listeners do
                 do: Map.delete(list.types, entry.type),
                 else: Map.put(list.types, entry.type, ids)
               ),
-            index: Map.delete(list.index, {entry.type, entry.callback, entry.capture}),
-            owned:
-              if(MapSet.size(owned) == 0,
-                do: Map.delete(list.owned, entry.owner),
-                else: Map.put(list.owned, entry.owner, owned)
-              ),
-            touched: [entry.owner | list.touched]
+            index: Map.delete(list.index, {entry.type, entry.callback, entry.capture})
         }
     end
   end
 
-  @doc "Removes the listeners and the event handlers of a process that stopped."
+  # The listener `id` does not belong to `owner` now.
+  defp disown(list, owner, id) do
+    owned = MapSet.delete(Map.fetch!(list.owned, owner), id)
+
+    owned =
+      if MapSet.size(owned) == 0,
+        do: Map.delete(list.owned, owner),
+        else: Map.put(list.owned, owner, owned)
+
+    %{list | owned: owned, touched: [owner | list.touched]}
+  end
+
+  @doc """
+  The steps for a process that stopped: its listeners and event handlers
+  do not belong to it now. Removes each listener and event handler that
+  belongs to no other process.
+  """
   @spec remove_owner(t(), pid()) :: t()
   def remove_owner(%__MODULE__{} = list, owner) do
-    ids = Map.get(list.owned, owner, MapSet.new())
+    list.owned
+    |> Map.get(owner, MapSet.new())
+    |> Enum.reduce(list, fn id, list ->
+      entry = Map.fetch!(list.entries, id)
+      owners = MapSet.delete(entry.owners, owner)
 
-    types =
-      for id <- ids, %{callback: :handler, type: type} <- [Map.fetch!(list.entries, id)], do: type
+      cond do
+        MapSet.size(owners) > 0 ->
+          list = %{list | entries: Map.put(list.entries, id, %{entry | owners: owners})}
+          disown(list, owner, id)
 
-    list = Enum.reduce(ids, list, &remove_id(&2, &1))
-    %{list | handlers: Map.drop(list.handlers, types)}
+        entry.callback == :handler ->
+          list = remove_id(list, id)
+          %{list | handlers: Map.delete(list.handlers, entry.type)}
+
+        true ->
+          remove_id(list, id)
+      end
+    end)
   end
 
   @doc "The processes that own a listener."

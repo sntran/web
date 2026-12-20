@@ -22,7 +22,8 @@ defmodule Web.TLA.EventTargetConformanceTest do
   # Only a target of `new/0` has the lifetime of the specification. A signal
   # removes the listeners of a process that stopped, and a store of a port
   # or a channel keeps them: the test stops a process only for the targets
-  # that remove its listeners.
+  # that remove its listeners. A listener that the test process and p1 both
+  # added belongs to the two processes: it stays when p1 stops.
   #
   # The test sets the linger time for the application. Thus it cannot run at
   # the same time as other tests.
@@ -256,11 +257,13 @@ defmodule Web.TLA.EventTargetConformanceTest do
   end
 
   defp act(model, {:add, name}, target, _event) do
-    if SpecModel.enabled?(model, "Add", [:main, l(name)]) do
-      add(target, name)
-      SpecModel.step!(model, "Add", [:main, l(name)])
-    else
-      model
+    case add_action(model, :main, name) do
+      nil ->
+        model
+
+      action ->
+        add(target, name)
+        SpecModel.step!(model, action, [:main, l(name)])
     end
   end
 
@@ -311,6 +314,12 @@ defmodule Web.TLA.EventTargetConformanceTest do
 
   defp act(model, :none, _target, _event), do: model
 
+  # A listener that is in the list is not added again: it then also
+  # belongs to the process (the action AddAgain).
+  defp add_action(model, process, name) do
+    Enum.find(["Add", "AddAgain"], &SpecModel.enabled?(model, &1, [process, l(name)]))
+  end
+
   defp run({:dispatch, script}, model, system) do
     model = SpecModel.step!(model, "Begin")
 
@@ -359,21 +368,25 @@ defmodule Web.TLA.EventTargetConformanceTest do
   # ---------------------------------------------------------------------------
 
   defp run({:add, :p1, name}, model, system) do
-    if SpecModel.enabled?(model, "Add", [:p1, l(name)]) do
-      send(system.p1, {:add, self()})
-      assert_receive {:added, _p1}
-      SpecModel.step!(model, "Add", [:p1, l(name)])
-    else
-      model
+    case add_action(model, :p1, name) do
+      nil ->
+        model
+
+      action ->
+        send(system.p1, {:add, self()})
+        assert_receive {:added, _p1}
+        SpecModel.step!(model, action, [:p1, l(name)])
     end
   end
 
   defp run({:add, :main, name}, model, system) do
-    if SpecModel.enabled?(model, "Add", [:main, l(name)]) do
-      add(system.target, name)
-      SpecModel.step!(model, "Add", [:main, l(name)])
-    else
-      model
+    case add_action(model, :main, name) do
+      nil ->
+        model
+
+      action ->
+        add(system.target, name)
+        SpecModel.step!(model, action, [:main, l(name)])
     end
   end
 
@@ -457,15 +470,15 @@ defmodule Web.TLA.EventTargetConformanceTest do
   defp real_list(system) do
     for entry <- Listeners.entries(:sys.get_state(store(system)).listeners) do
       name = if entry.callback == (&__MODULE__.l1/1), do: "l1", else: "l2"
-      {name, entry.owner}
+      {name, entry.owners}
     end
   end
 
   defp expected_list(model, system) do
-    owners = SpecModel.get(model, "owner")
+    owners = SpecModel.get(model, "owners")
 
     for name <- SpecModel.get(model, "list") do
-      {name, if(owners[name] == "p1", do: system.p1, else: self())}
+      {name, MapSet.new(owners[name], &if(&1 == "p1", do: system.p1, else: self()))}
     end
   end
 

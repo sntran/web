@@ -37,8 +37,11 @@ defmodule Web.EventTarget do
 
   ## The lifetime
 
-  A listener of a target of `new/0` or of a signal belongs to the process
-  that added it: when that process stops, its listeners go away. A target
+  A listener of a target of `new/0` or of a signal belongs to each process
+  that added it. A process that adds a listener with the same type,
+  callback, and capture does not add it again, but the listener then also
+  belongs to that process. A listener goes away when each process that it
+  belongs to stopped. A target
   of `new/0` is a small process. It stops when the process that made it
   stopped and it has no listener, after the linger time
   (`config :web, linger: ms`).

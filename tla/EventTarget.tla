@@ -7,8 +7,10 @@
 (* A process, the store, keeps the event listener list and answers each     *)
 (* request at once: it never runs the code of a user. The store of a        *)
 (* target of new/0 is its process, and the lifetime of that store is in     *)
-(* this module too: a listener belongs to the process that added it, and    *)
-(* when that process stops, the store removes its listeners.                *)
+(* this module too: a listener belongs to each process that added it. A     *)
+(* process that adds a listener that is in the list does not add it again,  *)
+(* but the listener then also belongs to that process. When a process       *)
+(* stops, the store removes each listener that belongs to no live process.  *)
 (*                                                                          *)
 (* The dispatch runs in the process that calls dispatch_event/2, Main. It   *)
 (* has two passes at the target: the capturing pass calls the listeners     *)
@@ -51,7 +53,10 @@ VARIABLES
     owner_alive,  \* TRUE while the owner of the target is alive
     live,         \* the processes of Procs that are alive
     list,         \* the event listener list, in the sequence of the adds
-    owner,        \* owner[l] is the process that added listener l
+    owners,       \* owners[l] has the processes that added listener l
+    asked,        \* asked[l] has the live processes that added listener l
+                  \* after its last remove: the same as owners[l], with no
+                  \* bug
     gen,          \* gen[l] is the number of adds of listener l: each add
                   \* makes a new entry of the list
     phase,        \* the dispatch: "idle", "capturing", or "bubbling"
@@ -71,8 +76,8 @@ VARIABLES
                   \* that runs now called, in their sequence
     errors        \* the rules that the dispatch broke
 
-vars == <<running, owner_alive, live, list, owner, gen, phase, clone, flag, raw, in_call,
-          called, bubbled, added, once_calls, cancels, result, inner, errors>>
+vars == <<running, owner_alive, live, list, owners, asked, gen, phase, clone, flag, raw,
+          in_call, called, bubbled, added, once_calls, cancels, result, inner, errors>>
 
 \* The largest number of adds of a listener of Again.
 MaxAdds == 2
@@ -90,7 +95,8 @@ Init ==
     /\ owner_alive = TRUE
     /\ live = Procs
     /\ list = <<>>
-    /\ owner = [l \in Listeners |-> Main]
+    /\ owners = [l \in Listeners |-> {}]
+    /\ asked = [l \in Listeners |-> {}]
     /\ gen = [l \in Listeners |-> 0]
     /\ phase = "idle"
     /\ clone = <<>>
@@ -117,7 +123,8 @@ Add(p, l) ==
     /\ p = Main \/ (p \in live /\ l \in Owned)
     /\ gen[l] < (IF l \in Again THEN MaxAdds ELSE 1)
     /\ list' = Append(list, l)
-    /\ owner' = [owner EXCEPT ![l] = p]
+    /\ owners' = [owners EXCEPT ![l] = {p}]
+    /\ asked' = [asked EXCEPT ![l] = {p}]
     /\ gen' = [gen EXCEPT ![l] = @ + 1]
     /\ once_calls' = [once_calls EXCEPT ![l] = 0]
     /\ added' = IF phase # "idle" THEN added \cup {l} ELSE added
@@ -126,26 +133,41 @@ Add(p, l) ==
     /\ UNCHANGED <<running, owner_alive, live, phase, flag, raw, in_call, called, bubbled,
                    cancels, result, inner, errors>>
 
+\* Process p adds listener l, which is in the list: the list does not
+\* change, but l now also belongs to p. With the bug "first_owner", l
+\* belongs only to the process that added it first.
+AddAgain(p, l) ==
+    /\ running /\ InList(l)
+    /\ p = Main \/ (p \in live /\ l \in Owned)
+    /\ owners' = IF Bug = "first_owner" THEN owners ELSE [owners EXCEPT ![l] = @ \cup {p}]
+    /\ asked' = [asked EXCEPT ![l] = @ \cup {p}]
+    /\ UNCHANGED <<running, owner_alive, live, list, gen, phase, clone, flag, raw, in_call,
+                   called, bubbled, added, once_calls, cancels, result, inner, errors>>
+
 \* A remove, or the abort of the signal of the listener.
 Remove(l) ==
     /\ running /\ InList(l)
     /\ list' = Without(list, l)
-    /\ UNCHANGED <<running, owner_alive, live, owner, gen, phase, clone, flag, raw, in_call,
+    /\ asked' = [asked EXCEPT ![l] = {}]
+    /\ UNCHANGED <<running, owner_alive, live, owners, gen, phase, clone, flag, raw, in_call,
                    called, bubbled, added, once_calls, cancels, result, inner, errors>>
 
-\* Process p stops. The store removes its listeners.
+\* Process p stops. The store removes each listener that belongs to no live
+\* process.
 ProcStop(p) ==
     /\ p \in live
     /\ live' = live \ {p}
+    /\ owners' = [l \in Listeners |-> owners[l] \ {p}]
+    /\ asked' = [l \in Listeners |-> asked[l] \ {p}]
     /\ list' = IF Bug = "keep_dead_listeners" THEN list
-               ELSE SelectSeq(list, LAMBDA x : owner[x] # p)
-    /\ UNCHANGED <<running, owner_alive, owner, gen, phase, clone, flag, raw, in_call,
+               ELSE SelectSeq(list, LAMBDA x : owners[x] \ {p} # {})
+    /\ UNCHANGED <<running, owner_alive, gen, phase, clone, flag, raw, in_call,
                    called, bubbled, added, once_calls, cancels, result, inner, errors>>
 
 OwnerStop ==
     /\ owner_alive
     /\ owner_alive' = FALSE
-    /\ UNCHANGED <<running, live, list, owner, gen, phase, clone, flag, raw, in_call,
+    /\ UNCHANGED <<running, live, list, owners, asked, gen, phase, clone, flag, raw, in_call,
                    called, bubbled, added, once_calls, cancels, result, inner, errors>>
 
 \* The linger time of a target with no use is complete: the store stops.
@@ -154,7 +176,7 @@ Expire ==
     /\ (list = <<>> \/ Bug = "no_listener_rule")
     /\ Bug # "stays_unused"
     /\ running' = FALSE
-    /\ UNCHANGED <<owner_alive, live, list, owner, gen, phase, clone, flag, raw, in_call,
+    /\ UNCHANGED <<owner_alive, live, list, owners, asked, gen, phase, clone, flag, raw, in_call,
                    called, bubbled, added, once_calls, cancels, result, inner, errors>>
 
 -----------------------------------------------------------------------------
@@ -174,7 +196,7 @@ Start(r) ==
     /\ cancels' = {}
     /\ result' = "none"
     /\ inner' = <<>>
-    /\ UNCHANGED <<running, owner_alive, live, list, owner, gen, in_call, once_calls,
+    /\ UNCHANGED <<running, owner_alive, live, list, owners, asked, gen, in_call, once_calls,
                    errors>>
 
 Begin ==
@@ -208,6 +230,9 @@ Visit ==
                      /\ list' = IF l \in Once /\ present
                                    /\ Bug \notin {"once_kept", "once_after_call"}
                                    THEN Without(list, l) ELSE list
+                     /\ asked' = IF l \in Once /\ present
+                                    /\ Bug \notin {"once_kept", "once_after_call"}
+                                    THEN [asked EXCEPT ![l] = {}] ELSE asked
                      /\ once_calls' = IF l \in Once
                                          THEN [once_calls EXCEPT ![l] = @ + 1]
                                          ELSE once_calls
@@ -219,8 +244,8 @@ Visit ==
                                   \cup (IF l \in called THEN {"called_twice"} ELSE {})
                                   \cup (IF l \in Capture /\ bubbled
                                            THEN {"capture_late"} ELSE {})
-                ELSE UNCHANGED <<in_call, list, once_calls, called, bubbled, errors>>
-    /\ UNCHANGED <<running, owner_alive, live, owner, gen, phase, flag, raw, added, cancels,
+                ELSE UNCHANGED <<in_call, list, asked, once_calls, called, bubbled, errors>>
+    /\ UNCHANGED <<running, owner_alive, live, owners, gen, phase, flag, raw, added, cancels,
                    result, inner>>
 
 \* The listener returns.
@@ -229,8 +254,10 @@ Return ==
     /\ in_call' = "none"
     /\ list' = IF Bug = "once_after_call" /\ in_call \in Once
                   THEN Without(list, in_call) ELSE list
+    /\ asked' = IF Bug = "once_after_call" /\ in_call \in Once
+                   THEN [asked EXCEPT ![in_call] = {}] ELSE asked
     /\ inner' = <<>>
-    /\ UNCHANGED <<running, owner_alive, live, owner, gen, phase, clone, flag, raw,
+    /\ UNCHANGED <<running, owner_alive, live, owners, gen, phase, clone, flag, raw,
                    called, bubbled, added, once_calls, cancels, result, errors>>
 
 \* The listener cancels the event. A listener with passive cannot cancel
@@ -240,8 +267,8 @@ Cancel ==
     /\ in_call # "none"
     /\ cancels' = IF in_call \notin Passive \/ Bug = "passive_ignored"
                      THEN cancels \cup {in_call} ELSE cancels
-    /\ UNCHANGED <<running, owner_alive, live, list, owner, gen, phase, clone, flag, raw,
-                   in_call, called, bubbled, added, once_calls, result, inner, errors>>
+    /\ UNCHANGED <<running, owner_alive, live, list, owners, asked, gen, phase, clone, flag,
+                   raw, in_call, called, bubbled, added, once_calls, result, inner, errors>>
 
 \* A listener dispatches the same event. The dispatch flag gives an
 \* InvalidStateError. With the bug "no_dispatch_flag", the dispatch starts
@@ -253,7 +280,7 @@ Nested ==
                /\ clone' = IF running THEN Entries ELSE <<>>
                /\ in_call' = "none"
                /\ added' = {}
-               /\ UNCHANGED <<running, owner_alive, live, list, owner, gen, flag, raw,
+               /\ UNCHANGED <<running, owner_alive, live, list, owners, asked, gen, flag, raw,
                               called, bubbled, once_calls, cancels, result, inner, errors>>
           ELSE UNCHANGED vars
 
@@ -273,10 +300,11 @@ NestedNew ==
     /\ in_call # "none"
     /\ inner' = Inner
     /\ list' = IF running THEN SelectSeq(list, LAMBDA x : x \notin Once) ELSE list
+    /\ asked' = [l \in Listeners |-> IF l \in Once /\ running THEN {} ELSE asked[l]]
     /\ once_calls' = [l \in Listeners |->
                          IF l \in Once /\ running /\ InList(l)
                             THEN once_calls[l] + 1 ELSE once_calls[l]]
-    /\ UNCHANGED <<running, owner_alive, live, owner, gen, phase, clone, flag, raw, in_call,
+    /\ UNCHANGED <<running, owner_alive, live, owners, gen, phase, clone, flag, raw, in_call,
                    called, bubbled, added, cancels, result, errors>>
 
 \* The end of the capturing pass: the bubbling pass takes a new clone.
@@ -285,7 +313,7 @@ NextPass ==
     /\ phase' = "bubbling"
     /\ clone' = IF running THEN Entries ELSE <<>>
     /\ added' = {}
-    /\ UNCHANGED <<running, owner_alive, live, list, owner, gen, flag, raw, in_call,
+    /\ UNCHANGED <<running, owner_alive, live, list, owners, asked, gen, flag, raw, in_call,
                    called, bubbled, once_calls, cancels, result, inner, errors>>
 
 \* The end of the dispatch. The result is "false" when a listener canceled
@@ -296,11 +324,11 @@ End ==
     /\ flag' = FALSE
     /\ added' = {}
     /\ result' = IF cancels = {} \/ Bug = "result_always_true" THEN "true" ELSE "false"
-    /\ UNCHANGED <<running, owner_alive, live, list, owner, gen, clone, raw, in_call,
+    /\ UNCHANGED <<running, owner_alive, live, list, owners, asked, gen, clone, raw, in_call,
                    called, bubbled, once_calls, cancels, inner, errors>>
 
 Next ==
-    \/ \E p \in Adders, l \in Listeners : Add(p, l)
+    \/ \E p \in Adders, l \in Listeners : Add(p, l) \/ AddAgain(p, l)
     \/ \E l \in Listeners : Remove(l)
     \/ \E p \in Procs : ProcStop(p)
     \/ OwnerStop \/ Expire
@@ -321,7 +349,8 @@ TypeOK ==
     /\ owner_alive \in BOOLEAN
     /\ live \subseteq Procs
     /\ \A i \in 1..Len(list) : list[i] \in Listeners
-    /\ owner \in [Listeners -> Adders]
+    /\ owners \in [Listeners -> SUBSET Adders]
+    /\ asked \in [Listeners -> SUBSET Adders]
     /\ phase \in {"idle", "capturing", "bubbling"}
     /\ gen \in [Listeners -> 0..MaxAdds]
     /\ \A i \in 1..Len(clone) : clone[i].l \in Listeners /\ clone[i].g \in 1..MaxAdds
@@ -365,7 +394,11 @@ ResultTells == result # "none" => ((result = "true") <=> (cancels = {}))
 InitializedOnly == ~(flag /\ raw)
 
 \* Each listener of the list belongs to a process that is alive.
-ListenersOfLive == \A i \in 1..Len(list) : owner[list[i]] \in live \cup {Main}
+ListenersOfLive == \A i \in 1..Len(list) : owners[list[i]] \cap (live \cup {Main}) # {}
+
+\* A listener stays while a live process that added it, after its last
+\* remove, is alive.
+KeptForAdder == \A l \in Listeners : asked[l] # {} => InList(l)
 
 \* The target stays while its owner is alive, and while it has a listener.
 KeptForUse == (owner_alive \/ list # <<>>) => running

@@ -10,11 +10,11 @@ defmodule Web.Internal.EventTarget.Store do
   #
   #   * `:linger`, for a target of `Web.EventTarget.new/0`. The process
   #     monitors its owner, the process that made the target, and the
-  #     owners of the listeners: a listener goes away when the process that
-  #     added it stops. When the owner stopped and no listener is left, the
-  #     target has no use. The process then waits for the linger time,
-  #     because a different process can have the target from a message,
-  #     and it stops when no request came in that time.
+  #     owners of the listeners: a listener goes away when each process
+  #     that added it stopped. When the owner stopped and no listener is
+  #     left, the target has no use. The process then waits for the linger
+  #     time, because a different process can have the target from a
+  #     message, and it stops when no request came in that time.
   #   * `:with_owner`, for a message port and a broadcast channel. The
   #     owner is the listener process of the port or the channel. The
   #     store stops when its owner stops: after the close or the transfer

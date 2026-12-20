@@ -3,7 +3,8 @@ defmodule Web.Internal.EventTargetListenersTest do
   # compared with a model: a list in the sequence of the adds, with the
   # steps of the DOM Standard on each item. The model is the simple form of
   # the steps. The real list keeps maps and trees, so that each step costs
-  # the same time for each size of the list (audit M-10).
+  # the same time for each size of the list (audit M-10). A listener
+  # belongs to each process that added it (audit L-31).
   use ExUnit.Case, async: true
   use ExUnitProperties
 
@@ -22,7 +23,14 @@ defmodule Web.Internal.EventTargetListenersTest do
     capture = Map.get(options, :capture, false) == true
 
     if Enum.any?(model.entries, &same?(&1, type, callback, capture)) do
-      {:exists, model}
+      entries =
+        Enum.map(model.entries, fn entry ->
+          if same?(entry, type, callback, capture),
+            do: %{entry | owners: MapSet.put(entry.owners, owner)},
+            else: entry
+        end)
+
+      {:exists, %{model | entries: entries}}
     else
       entry = %{
         id: model.next_id,
@@ -31,7 +39,7 @@ defmodule Web.Internal.EventTargetListenersTest do
         capture: capture,
         passive: Map.get(options, :passive, false) == true,
         once: Map.get(options, :once, false) == true,
-        owner: owner
+        owners: MapSet.new([owner])
       }
 
       {{:added, entry.id},
@@ -91,7 +99,8 @@ defmodule Web.Internal.EventTargetListenersTest do
     do: {Map.get(model.handlers, type), model}
 
   defp model_remove_owner(model, owner) do
-    {gone, kept} = Enum.split_with(model.entries, &(&1.owner == owner))
+    entries = Enum.map(model.entries, &%{&1 | owners: MapSet.delete(&1.owners, owner)})
+    {gone, kept} = Enum.split_with(entries, &(MapSet.size(&1.owners) == 0))
     types = for %{callback: :handler, type: type} <- gone, do: type
     %{model | entries: kept, handlers: Map.drop(model.handlers, types)}
   end
@@ -152,7 +161,12 @@ defmodule Web.Internal.EventTargetListenersTest do
           assert Listeners.entries(list) == model.entries
           assert list.handlers == model.handlers
           assert Listeners.empty?(list) == (model.entries == [])
-          assert after_step == MapSet.new(model.entries, & &1.owner)
+
+          assert after_step ==
+                   model.entries
+                   |> Enum.map(& &1.owners)
+                   |> Enum.reduce(MapSet.new(), &MapSet.union/2)
+
           for owner <- clients, do: assert(Listeners.owner?(list, owner) == owner in after_step)
           {list, model, monitors}
         end)

@@ -163,14 +163,7 @@ defmodule Web.TLA.AbortTimeoutsConformanceTest do
 
     if SpecModel.get(model, "up") do
       real = :sys.get_state(server())
-
-      for {t, signal} <- world.signals do
-        case Enum.at(state, t - 1) do
-          "pending" -> assert {_key, %{ended: false}} = entry(real, signal)
-          "ended" -> assert {_key, %{ended: true}} = entry(real, signal)
-          _other -> assert entry(real, signal) == nil
-        end
-      end
+      for {t, signal} <- world.signals, do: assert_same_entry(Enum.at(state, t - 1), real, signal)
 
       case SpecModel.get(model, "running") do
         0 -> assert real.running == nil
@@ -181,14 +174,23 @@ defmodule Web.TLA.AbortTimeoutsConformanceTest do
       for server <- world.servers, do: refute(Process.alive?(server))
     end
 
-    for {t, signal} <- world.signals do
-      case Enum.at(state, t - 1) do
-        "dropped" -> refute Process.alive?(signal.pid)
-        aborted when aborted in ["aborting", "stopped"] -> assert AbortSignal.aborted?(signal)
-        _waits -> refute AbortSignal.aborted?(signal)
-      end
-    end
+    for {t, signal} <- world.signals, do: assert_same_signal(Enum.at(state, t - 1), signal)
   end
+
+  defp assert_same_entry("pending", real, signal),
+    do: assert({_key, %{ended: false}} = entry(real, signal))
+
+  defp assert_same_entry("ended", real, signal),
+    do: assert({_key, %{ended: true}} = entry(real, signal))
+
+  defp assert_same_entry(_other, real, signal), do: assert(entry(real, signal) == nil)
+
+  defp assert_same_signal("dropped", signal), do: refute(Process.alive?(signal.pid))
+
+  defp assert_same_signal(aborted, signal) when aborted in ["aborting", "stopped"],
+    do: assert(AbortSignal.aborted?(signal))
+
+  defp assert_same_signal(_waits, signal), do: refute(AbortSignal.aborted?(signal))
 
   defp server, do: Process.get({AbortTimeouts, :server})
 

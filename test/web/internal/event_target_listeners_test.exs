@@ -23,13 +23,7 @@ defmodule Web.Internal.EventTargetListenersTest do
     capture = Map.get(options, :capture, false) == true
 
     if Enum.any?(model.entries, &same?(&1, type, callback, capture)) do
-      entries =
-        Enum.map(model.entries, fn entry ->
-          if same?(entry, type, callback, capture),
-            do: %{entry | owners: MapSet.put(entry.owners, owner)},
-            else: entry
-        end)
-
+      entries = Enum.map(model.entries, &add_owner(&1, type, callback, capture, owner))
       {:exists, %{model | entries: entries}}
     else
       entry = %{
@@ -45,6 +39,12 @@ defmodule Web.Internal.EventTargetListenersTest do
       {{:added, entry.id},
        %{model | entries: model.entries ++ [entry], next_id: model.next_id + 1}}
     end
+  end
+
+  defp add_owner(entry, type, callback, capture, owner) do
+    if same?(entry, type, callback, capture),
+      do: %{entry | owners: MapSet.put(entry.owners, owner)},
+      else: entry
   end
 
   defp same?(entry, type, callback, capture),

@@ -62,6 +62,15 @@ defmodule Web.LockManagerTest do
 
   defp free, do: %{held: [], pending: []}
 
+  # Tells if the lock manager waits for an answer of the process `pid`.
+  # Each try is a call to the lock manager: it comes after the messages
+  # that the lock manager got before it.
+  defp subscribing?(manager, pid, tries \\ 100_000) do
+    labels = :gen_server.reqids_to_list(:sys.get_state(manager).subscribing)
+    waiting? = Enum.any?(labels, fn {_id, {_ref, label_pid}} -> label_pid == pid end)
+    if waiting? and tries > 0, do: subscribing?(manager, pid, tries - 1), else: waiting?
+  end
+
   defp client_id(pid), do: pid |> :erlang.pid_to_list() |> List.to_string()
 
   defp spawn_client, do: spawn(fn -> receive(do: (:stop -> :ok)) end)
@@ -1069,10 +1078,12 @@ defmodule Web.LockManagerTest do
       assert {:rejected, %DOMException{name: "AbortError"}} = Web.Promise.wait(waiting)
       assert state(name) == %{held: ["exclusive"], pending: []}
 
-      # The subscription does not wait for an answer any more.
+      # The subscription does not wait for an answer any more. The stop of
+      # the process of the signal sends two monitor messages: the first one
+      # ends the request, and the second one, the answer of
+      # `:gen_server.send_request/4`, can come after the rejection.
       manager = Process.whereis(Web.Internal.LockManager)
-      labels = :gen_server.reqids_to_list(:sys.get_state(manager).subscribing)
-      refute Enum.any?(labels, fn {_id, {_ref, pid}} -> pid == signal.pid end)
+      refute subscribing?(manager, signal.pid)
       release(pid, :held)
     end
 

@@ -2958,6 +2958,13 @@ All notable changes to this project are documented in this file.
   failures, and `//@/C|/x` with a `file:` base is a failure. Before, the
   first four gave the base URL, and the last gave `file:///C:/x`. (audit
   L-27)
+- The path of a URL with an empty host, such as `foo:///x/../y/./z`, gets
+  the steps of each other path: the dot segments go away, and the path
+  percent-encode set applies. `foo:///x/../y/./z` gives the path `/y/z`,
+  and `foo:///<script>` gives `foo:///%3Cscript%3E`. Before, the path did
+  not change: the `Web.URLPattern` with the protocol `app` and the
+  pathname `/public/*` matched `app:///public/../admin/secret`. (audit
+  M-5)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

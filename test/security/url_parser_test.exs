@@ -399,4 +399,46 @@ defmodule Web.Security.URLParserTest do
       assert href("//:" <> port, @base) == nil
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # M-5: the path of a URL with an empty host
+  # ---------------------------------------------------------------------------
+
+  # M-5 (medium). "foo:///x/../y/./z" kept the dot segments, and
+  # "foo:///<script>" kept the "<" and the ">". The "path state" of the URL
+  # Standard applies to each path: it removes the dot segments and uses the
+  # path percent-encode set.
+  test "M-5: the path of a URL with an empty host has no dot segments and is percent-encoded" do
+    assert URL.pathname(URL.new("foo:///x/../y/./z")) == "/y/z"
+    assert href("foo:///<script>") == "foo:///%3Cscript%3E"
+    assert href("foo:///a b\"c`{}") == "foo:///a%20b%22c%60%7B%7D"
+    assert href("foo:///a/%2e%2E/b") == "foo:///b"
+    assert href("app:///public/../admin/secret") == "app:///admin/secret"
+    assert href("foo:///./") == "foo:///"
+  end
+
+  test "M-5: URLPattern does not match a path that leaves its directory with .." do
+    pattern = URLPattern.new(%{protocol: "app", pathname: "/public/*"})
+
+    refute URLPattern.test(pattern, "app:///public/../admin/secret")
+    refute URLPattern.test(pattern, "app:///public/%2e%2e/admin")
+    assert URLPattern.test(pattern, "app:///public/x")
+  end
+
+  defp path_text do
+    ["/", ".", "..", "%2e", "%2E", "a", " ", "<", ">", "\"", "`", "{", "}", "^", "|", "é", "\x01"]
+    |> member_of()
+    |> list_of(max_length: 8)
+    |> map(&Enum.join/1)
+  end
+
+  property "M-5: a path after an empty host is the path after a host" do
+    check all(path <- path_text(), max_runs: 300) do
+      empty_host = URL.new("foo:///" <> path)
+      host = URL.new("foo://h/" <> path)
+
+      assert URL.pathname(empty_host) == URL.pathname(host)
+      refute URL.pathname(empty_host) =~ ~r{(^|/)\.\.?(/|$)}
+    end
+  end
 end

@@ -123,7 +123,7 @@ defmodule Web.URL.Parser do
        password: "",
        hostname: "",
        port: "",
-       pathname: Encoding.percent_encode_non_ascii(pathname),
+       pathname: normalize_path("", protocol, pathname),
        search: normalized_search,
        fragment: normalized_fragment,
        search_params: Web.URLSearchParams.__parse__(normalized_search || ""),

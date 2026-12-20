@@ -2922,6 +2922,16 @@ All notable changes to this project are documented in this file.
   of a proxy to `CONNECT` (`{:proxy, :headers_timeout}`, also with
   `connect_timeout: :infinity`), and to each fetch of `Web.EventSource`.
   The specification `tla/HeadersTimeout.tla` has the design.
+- The import of an RSA key with a modulus of less than 512 bits is a
+  `DataError` in each format (`"spki"`, `"pkcs8"`, and `"jwk"`), as in
+  Chrome (BoringSSL). The generation had this limit already. Before, the
+  import took each size: a 12-bit key (n = 3233) was a valid key. This is
+  a hardening against weak keys, not a fix of an attack: the audit told
+  that a party that gives a JWK or an SPKI with a small modulus can forge
+  signatures, but such a party has the private key already, and can sign
+  with a strong key too. The limit stops an application that takes a key
+  from a different party from the use of a key that each party can
+  factor. (audit L-9)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

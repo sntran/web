@@ -1750,10 +1750,11 @@ SubtleCrypto.supports("generateKey", %{name: "AES-GCM", length: 100})
 library can do an operation with an algorithm and its parameters.
 `SubtleCrypto.get_public_key/2` gives the public key of a private key.
 
-The library has the limits of the browsers for an RSA key: a modulus of at
-most 16384 bits and a public exponent of at most 64 bits. The import of a
-larger key is a `DataError`, and its generation is an `OperationError`.
-Thus the work of one operation has a limit. PBKDF2 takes at most
+The library has the limits of the browsers for an RSA key: a modulus of
+512 to 16384 bits and a public exponent of at most 64 bits. The import of a
+key outside these limits is a `DataError`, and its generation is an
+`OperationError`. Thus the work of one operation has a limit, and a key
+that is easy to factor is refused. PBKDF2 takes at most
 2147483647 (2^31 - 1) iterations, the limit of `:crypto`: a larger count is
 an `OperationError`. The largest count takes some minutes on a dirty CPU
 scheduler, and an exit signal does not stop it. An application that takes

@@ -99,6 +99,8 @@ defmodule Web.SubtleCrypto do
       of at most 64 bits, as in the browsers: the import of a larger key is
       a `DataError`, and its generation is an `OperationError`. Each part
       of an RSA private key is less than the modulus (RFC 8017);
+    * the import of an RSA key with a modulus of less than 512 bits is a
+      `DataError`, as in Chrome (BoringSSL);
     * PBKDF2 takes at most 2147483647 (2^31 - 1) iterations, the limit of
       `:crypto`: a larger count is an `OperationError`. A large count is a
       long operation: see "The work of PBKDF2" below;

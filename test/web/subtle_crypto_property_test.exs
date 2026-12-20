@@ -145,24 +145,40 @@ defmodule Web.SubtleCryptoPropertyTest do
 
     # The import of an RSA public key checks the size of the modulus and of
     # the public exponent first: the other checks of a public key do not
-    # find a random odd modulus.
-    property "an RSA public key has a modulus of at most 16384 bits and an exponent of at most 64 bits" do
+    # find a random odd modulus. The smallest modulus is 512 bits, as in
+    # BoringSSL (audit L-9).
+    property "an RSA public key has a modulus of 512 to 16384 bits and an exponent of at most 64 bits" do
       check all(
-              modulus_bits <- one_of([integer(1_024..1_100), integer(16_300..16_500)]),
+              modulus_bits <-
+                one_of([
+                  integer(2..64),
+                  integer(500..530),
+                  integer(1_024..1_100),
+                  integer(16_300..16_500)
+                ]),
               exponent_bits <- one_of([integer(2..70), constant(17)]),
               low <- integer(0..0xFFFF_FFFF),
               format <- member_of(["spki", "jwk"]),
-              max_runs: 60
+              max_runs: 100
             ) do
-        n = Bitwise.bsl(1, modulus_bits - 1) + Bitwise.bsl(low, 1) + 1
+        top = Bitwise.bsl(1, modulus_bits - 1)
+        n = Bitwise.bor(top + rem(Bitwise.bsl(low, 1), top), 1)
         e = Bitwise.bsl(1, exponent_bits - 1) + 1
         rsa = %{name: "RSASSA-PKCS1-v1_5", hash: "SHA-256"}
         promise = SubtleCrypto.import_key(format, rsa_public(format, n, e), rsa, true, ["verify"])
 
-        if modulus_bits <= 16_384 and exponent_bits <= 64 do
-          assert %Web.CryptoKey{algorithm: %{modulus_length: ^modulus_bits}} = await(promise)
-        else
-          assert %Web.Promise{state: {:rejected, %Web.DOMException{name: "DataError"}}} = promise
+        cond do
+          modulus_bits in 512..16_384 and exponent_bits <= 64 ->
+            assert %Web.CryptoKey{algorithm: %{modulus_length: ^modulus_bits}} = await(promise)
+
+          modulus_bits < 512 and exponent_bits <= 64 ->
+            assert %Web.Promise{state: {:rejected, %Web.DOMException{} = error}} = promise
+            assert error.name == "DataError"
+            assert error.message =~ "less than 512 bits"
+
+          true ->
+            assert %Web.Promise{state: {:rejected, %Web.DOMException{name: "DataError"}}} =
+                     promise
         end
       end
     end

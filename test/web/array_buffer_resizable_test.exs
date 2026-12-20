@@ -59,6 +59,11 @@ defmodule Web.ArrayBufferResizableTest do
 
       # The VM cannot allocate this length: the check comes first.
       assert_raise RangeError, ~r/larger than the maximum length/, fn ->
+        ArrayBuffer.new(@max_index, max_byte_length: 1)
+      end
+
+      # ToIndex(length) comes before the check of the maximum length.
+      assert_raise RangeError, ~r/byte length must be from 0 to 2\^53 - 1/, fn ->
         ArrayBuffer.new(2 ** 60, max_byte_length: 1)
       end
     end
@@ -297,10 +302,12 @@ defmodule Web.ArrayBufferResizableTest do
         ArrayBuffer.transfer_to_fixed_length(buffer)
       end
 
-      for length <- [-1, 1.5] do
-        assert_raise TypeError, ~r/Invalid ArrayBuffer length/, fn ->
-          ArrayBuffer.transfer_to_fixed_length(ArrayBuffer.new("a"), length)
-        end
+      assert_raise TypeError, ~r/new length must be an integer/, fn ->
+        ArrayBuffer.transfer_to_fixed_length(ArrayBuffer.new("a"), 1.5)
+      end
+
+      assert_raise RangeError, ~r/new length must be from 0 to 2\^53 - 1/, fn ->
+        ArrayBuffer.transfer_to_fixed_length(ArrayBuffer.new("a"), -1)
       end
     end
   end

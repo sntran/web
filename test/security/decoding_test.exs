@@ -25,7 +25,9 @@ defmodule Web.Security.DecodingTest do
   # stays open: the message `:close` closes it. Returns the URL and the pid
   # of the server.
   defp serve(response) do
-    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+    {:ok, listener} =
+      :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
     {:ok, port} = :inet.port(listener)
     server = spawn_link(fn -> accept(listener, response) end)
 

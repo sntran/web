@@ -13,7 +13,9 @@
 #
 # The default `SMTP_PORT` is 587. TLS verifies the certificate of the
 # server with the trust store of the operating system. For a test server
-# with a certificate that the system does not trust, set `SMTP_VERIFY=none`.
+# with a certificate that the system does not trust, set `SMTP_VERIFY=none`:
+# it stops the verification for each TLS connection of the node, not only
+# for this script.
 
 Code.require_file("line_transform_stream.ex", __DIR__)
 
@@ -25,8 +27,13 @@ defmodule SMTPClient do
     port = String.to_integer(System.get_env("SMTP_PORT", "587"))
 
     # The setting `:tls_options` gives the options of `:ssl` to each new
-    # TLS connection, also to `Socket.start_tls/1`. `verify: :verify_none`
-    # stops the verification of the certificate: use it only for a test.
+    # TLS connection, also to `Socket.start_tls/1`. The setting is for the
+    # node: it applies to each new TLS connection of each process
+    # (`Web.fetch/2`, `Web.WebSocket`, and `Web.connect/2`), not only to
+    # this socket. `Web.connect/2` has no option to stop the verification
+    # for one connection. `verify: :verify_none` stops the verification of
+    # the certificate: use it only for a test, on a node with no other TLS
+    # connection.
     if System.get_env("SMTP_VERIFY") == "none" do
       Application.put_env(:web, :tls_options, verify: :verify_none)
     end

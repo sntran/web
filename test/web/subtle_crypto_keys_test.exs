@@ -48,6 +48,49 @@ defmodule Web.SubtleCryptoKeysTest do
       assert_reject("DataError", import.(Map.delete(jwk, :k), false))
     end
 
+    # RFC 7515, section 2: base64url with no padding. Chrome and Firefox
+    # refuse the padding. RFC 4648, section 3.5, permits a decoder to accept
+    # unused bits that are not zero: Node.js accepts them, and the library
+    # also (audit L-21).
+    test "a base64url member with padding gives a DataError", %{pss: pss} do
+      hmac = %{name: "HMAC", hash: "SHA-256"}
+
+      # Keys of 16 and of 17 bytes: their padding is "==" and "=". The text
+      # with no padding gives the key.
+      for bytes <- ["0123456789abcdef", "0123456789abcdefg"] do
+        padded = %{kty: "oct", k: Base.url_encode64(bytes)}
+        assert padded.k =~ ~r/=$/
+        unpadded = %{padded | k: String.trim_trailing(padded.k, "=")}
+        key = await(SubtleCrypto.import_key("jwk", unpadded, hmac, true, ["sign"]))
+        assert bytes(SubtleCrypto.export_key("raw", key)) == bytes
+        assert_reject("DataError", SubtleCrypto.import_key("jwk", padded, hmac, true, ["sign"]))
+      end
+
+      jwk = %{kty: "oct", k: @k}
+      import = &SubtleCrypto.import_key("jwk", &1, "AES-CBC", true, ["encrypt"])
+      assert_reject("DataError", import.(%{jwk | k: @k <> "="}))
+      zeros = await(import.(%{jwk | k: "AAAAAAAAAAAAAAAAAAAAAA"}))
+
+      for unused <- ["AAAAAAAAAAAAAAAAAAAAAB", "AAAAAAAAAAAAAAAAAAAAAP"] do
+        key = await(import.(%{jwk | k: unused}))
+        assert bytes(SubtleCrypto.export_key("raw", key)) == :binary.copy(<<0>>, 16)
+        assert await(SubtleCrypto.export_key("jwk", key)).k == "AAAAAAAAAAAAAAAAAAAAAA"
+      end
+
+      assert bytes(SubtleCrypto.export_key("raw", zeros)) == :binary.copy(<<0>>, 16)
+
+      # Each member of each key type: the modulus of an RSA key.
+      public = await(SubtleCrypto.export_key("jwk", pss.public_key))
+      algorithm = pss.public_key.algorithm
+      padded = %{public | n: public.n <> "=="}
+      assert await(SubtleCrypto.import_key("jwk", public, algorithm, true, ["verify"]))
+
+      assert_reject(
+        "DataError",
+        SubtleCrypto.import_key("jwk", padded, algorithm, true, ["verify"])
+      )
+    end
+
     test "a JWK of another key type gives a DataError", %{pss: pss} do
       oct = %{kty: "oct", k: Base.url_encode64(:binary.copy(<<7>>, 32), padding: false)}
       ec = %{name: "ECDSA", named_curve: "P-256"}
@@ -788,6 +831,44 @@ defmodule Web.SubtleCryptoKeysTest do
       end
     end
 
+    # The limit of BoringSSL (Chrome) for the import: a modulus of 512 bits
+    # or more, as for the generation. The keys below the limit are valid
+    # RSA keys: only the size refuses them.
+    test "import_key takes a modulus of 512 bits or more (audit L-9)" do
+      rsa = %{name: "RSASSA-PKCS1-v1_5", hash: "SHA-256"}
+      smallest = (1 <<< 511) + 1
+
+      for format <- ["spki", "jwk"] do
+        import =
+          &SubtleCrypto.import_key(format, rsa_public(format, &1, 65_537), rsa, true, ["verify"])
+
+        assert await(import.(smallest)).algorithm.modulus_length == 512
+        # The 12-bit key of the audit: 61 * 53.
+        assert small_error(import.(3233))
+        assert small_error(import.(smallest - 2))
+      end
+
+      # A real private key of 512 bits, and a real private key with the
+      # prime 3 in the place of q: its modulus has about 258 bits.
+      generation = Map.merge(rsa, %{modulus_length: 512, public_exponent: <<1, 0, 1>>})
+      pair = generate(generation, ["sign", "verify"])
+      jwk = await(SubtleCrypto.export_key("jwk", pair.private_key))
+
+      [n, e, d, p, q, dp, dq, qi] =
+        Enum.map([:n, :e, :d, :p, :q, :dp, :dq, :qi], &jwk_part(jwk, &1))
+
+      assert bit_size(:binary.encode_unsigned(n)) == 512
+
+      for format <- ["pkcs8", "jwk"] do
+        data = rsa_private(format, [n, e, d, p, q, dp, dq, qi])
+        key = await(SubtleCrypto.import_key(format, data, rsa, true, ["sign"]))
+        assert key.algorithm.modulus_length == 512
+
+        data = rsa_private(format, private_parts(p, 3, e))
+        assert small_error(SubtleCrypto.import_key(format, data, rsa, true, ["sign"]))
+      end
+    end
+
     # A private exponent d + k * lcm(p - 1, q - 1) gives the same results,
     # and a coefficient qi + k * p also. RFC 8017 gives parts that are less
     # than the modulus: each larger part makes a DataError.
@@ -896,6 +977,22 @@ defmodule Web.SubtleCryptoKeysTest do
     @rsa_parts |> Enum.zip(Enum.map(parts, &base64url/1)) |> Map.new() |> Map.put(:kty, "RSA")
   end
 
+  # The parts n, e, d, p, q, dp, dq, and qi of the RSA key with the primes
+  # p and q (RFC 8017, section 3.2).
+  defp private_parts(p, q, e) do
+    lambda = div((p - 1) * (q - 1), Integer.gcd(p - 1, q - 1))
+    d = inverse(e, lambda)
+    [p * q, e, d, p, q, rem(d, p - 1), rem(d, q - 1), inverse(q, p)]
+  end
+
+  # The inverse of a modulo m, with the extended algorithm of Euclid.
+  defp inverse(a, m), do: inverse(rem(a, m), m, 1, 0, m)
+
+  defp inverse(1, 0, s, _next, m), do: rem(rem(s, m) + m, m)
+
+  defp inverse(r, next_r, s, next_s, m),
+    do: inverse(next_r, r - div(r, next_r) * next_r, next_s, s - div(r, next_r) * next_s, m)
+
   defp jwk_part(jwk, member),
     do: :binary.decode_unsigned(Base.url_decode64!(Map.fetch!(jwk, member), padding: false))
 
@@ -907,6 +1004,13 @@ defmodule Web.SubtleCryptoKeysTest do
     error = catch_exit(Web.await(promise))
     assert %Web.DOMException{name: "DataError"} = error
     assert error.message =~ "16384 bits"
+  end
+
+  # The rejection of a key with a modulus of less than 512 bits.
+  defp small_error(promise) do
+    error = catch_exit(Web.await(promise))
+    assert %Web.DOMException{name: "DataError"} = error
+    assert error.message =~ "less than 512 bits"
   end
 
   defp generate(algorithm, usages), do: await(SubtleCrypto.generate_key(algorithm, true, usages))

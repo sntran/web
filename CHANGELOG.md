@@ -3005,6 +3005,129 @@ All notable changes to this project are documented in this file.
   in the setting sends a loopback host through the proxy; `Web.connect/2`
   has no limit of ports or addresses, as the Sockets API of WinterTC.
   (audit L-15, Informational 2, 3, and 6, and second-pass Informational 4)
+- The import of an RSA key with a modulus of less than 512 bits is a
+  `DataError` in each format (`"spki"`, `"pkcs8"`, and `"jwk"`), as in
+  Chrome (BoringSSL). The generation had this limit already. Before, the
+  import took each size: a 12-bit key (n = 3233) was a valid key. This is
+  a hardening against weak keys, not a fix of an attack: the audit told
+  that a party that gives a JWK or an SPKI with a small modulus can forge
+  signatures, but such a party has the private key already, and can sign
+  with a strong key too. The limit stops an application that takes a key
+  from a different party from the use of a key that each party can
+  factor. (audit L-9)
+- `Web.SubtleCrypto.unwrap_key/7` with the format `"jwk"` reads the JSON
+  text as `JSON.parse` does, as the steps "parse a JWK" of the Standard
+  specify: when an object has a member two times, the last member wins,
+  as in Node.js. Before, the first member won: the text
+  `"ext":true,"ext":false` unwrapped as an extractable key, where a
+  browser refuses it, and a repeated `key_ops` or `k` gave other usages
+  or another key than a browser gives. `import_key/5` takes a map, thus
+  it has no repeated members. Text after the JSON value is a `DataError`,
+  as before. (audit L-20)
+- A base64url member of a JSON Web Key with the padding `=` is a
+  `DataError`, as in Chrome and Firefox (RFC 7515, section 2). Before,
+  the padding was optional: one key had two texts, and a check that
+  compares the texts of the members (a list of refused keys, or a cache
+  key) did not find the second text. The unused bits of the last
+  character can still be other than zero, as RFC 4648, section 3.5,
+  permits and as Node.js accepts: the export gives the text with zero
+  bits. (audit L-21)
+- The documentation of `Web.SubtleCrypto` and the README tell two more
+  costs that have no limit. The length of a result of PBKDF2 (at most
+  2^32 - 8 bits, approximately 512 MiB) multiplies the work of the
+  iterations: 1,000 iterations of SHA-256 for 512 MiB take approximately
+  one hour. `generate_key/3` of HMAC with a large `length`, and
+  `derive_key/5` with PBKDF2, make a key of up to approximately 512 MiB.
+  The behavior does not change: the Standard gives no limit. Before, the
+  documentation told only the cost of the count of iterations. An
+  application that takes the count or a length from data that it does not
+  trust must set its own limit. (audit L-10)
+- The documentation of `Web.CryptoKey` and the README tell that
+  `extractable` and `usages` are checks of the API only: each process of
+  the node that has a key can read its field `material`, and
+  `inspect(key, structs: false)` shows it. Before, the documentation told
+  only that the material does not go to `inspect`. The examples of
+  `Web.SubtleCrypto.encrypt/3` and `supports/3` use a random IV, and the
+  documentation of `encrypt/3` tells to use a new IV for each encryption.
+  Before, the examples had an IV of zero bytes, which a reader can copy.
+  (audit, informational 8 and 9)
+- A length argument of `Web.ArrayBuffer` that is larger than the new
+  setting `config :web, max_array_buffer_length: bytes` (4294967296, 4
+  GiB, by default) raises `Web.RangeError`, as the step
+  CreateByteDataBlock of ECMAScript specifies for an allocation that is
+  not possible: `new/1` and `new/2` with a length, `resize/2`, and
+  `transfer/2` and `transfer_to_fixed_length/2` with a new length. The
+  buffer does not change. Before, each length up to 2^53 - 1 went to
+  `:binary.copy/2`, and a failed allocation stopped the node with "Cannot
+  allocate N bytes of memory" (`erts_alloc_enomem`): one untrusted length
+  stopped all the processes of the node. A buffer from a binary and the
+  maximum length of a resizable buffer have no such limit. Also,
+  `transfer/2` and `transfer_to_fixed_length/2` do ToIndex of the new
+  length first, as ECMAScript specifies: a negative length or a length
+  above 2^53 - 1 raises `Web.RangeError`, also for a detached buffer.
+  Before, a negative length raised `Web.TypeError`, and a length of 2^64
+  raised `SystemLimitError`. `new/2` also does ToIndex of the length
+  before the check of the maximum length: `new(2 ** 60, max_byte_length:
+  1)` gives the RangeError of ToIndex. (audit L-14)
+- With `verify: :verify_peer` (the default) and
+  `server_name_indication: :disable` in `config :web, tls_options: [...]`,
+  a TLS connection (`Web.fetch/2`, `wss:` of `Web.WebSocket`, and
+  `Web.connect/2`) now checks the host name in the certificate of the
+  server. Before, `:ssl` did not check the
+  host name without a server name, and the connection accepted each
+  trusted certificate for each host: a man in the middle with a valid
+  certificate for a different name could read the traffic. Now the library
+  does the check of `:ssl` (`:public_key.pkix_verify_hostname/3`, with the
+  option `:customize_hostname_check`) in a function of the option
+  `:verify_fun`. A function `{fun, state}` of the setting gets the result
+  of the check, as `:ssl` gives it. The handshake still has no server
+  name. The library does not raise a `Web.TypeError` for the two options
+  together: the error would stop the process of the request. The docs of
+  `Web.Socket` and the README now tell this. (audit L-19)
+- The HTTP server of `examples/demo.exs` and the servers of three tests
+  (`test/tla/decoder_work_conformance_test.exs`,
+  `test/web/fetch_content_encoding_test.exs`, and
+  `test/security/decoding_test.exs`) now listen only on 127.0.0.1, as
+  the other servers of the repository. Before, they listened on all the
+  network interfaces: a host of the same network could connect while
+  the demo or the tests ran, and the path `/slow` of the demo sends
+  bytes with no end. (audit L-16)
+- The cache of `deps/` in CI has no `restore-keys`, and its key has the
+  job, and the versions of Erlang/OTP and Elixir (or the release of
+  BEAM.com). Before, a run without a cache of its `mix.lock` restored the
+  newest `deps/` of each `mix.lock`, from each job: a bad cache from one
+  run on a trusted branch went to the later runs of all the jobs. Now
+  only the same `mix.lock`, job and versions restore a cache. Also, each
+  step `actions/checkout` has `persist-credentials: false`: the token of
+  the job is not in `.git/config` for the later steps. No later step
+  needs it: `mix deps.get` gets a public repository, and
+  `mix coveralls.github` reads the variable `GITHUB_TOKEN`. (audit L-17,
+  and Informational 12)
+- The docs tell two limits of trust. The moduledoc of `Web.Performance`
+  says that the table of the resource timing entries is public: each
+  process of the node can read the entries, and an entry has the full URL
+  of the request, also its query (audit, Informational 4). The moduledoc
+  of `Web.BroadcastChannel`, the README, and
+  `examples/cluster_auth_sync.exs` say that a channel trusts each
+  connected node: a process of a connected node can send each message,
+  with each `origin`, and the queue of a channel has no limit (audit,
+  Informational 7). The behavior does not change.
+- `examples/streaming_upload_proxy.exs` encodes the field `destination`
+  of the client as one path segment, as `encodeURIComponent`, and refuses
+  `""`, `"."`, and `".."`. Before, the field went into the path of the
+  upstream request with no encoding: a value such as `"../admin?x=1"`
+  changed the path and the query (audit, Informational 11).
+  `examples/smtp_client.exs` now says that `SMTP_VERIFY=none` stops the
+  verification of the certificate for each new TLS connection of the
+  node, not only for its socket: the setting `:tls_options` is for the
+  node, and `Web.connect/2` has no option for one connection (audit,
+  Informational 10).
+- The test dependency `accord` has a fixed commit (`ref:`) in `mix.exs`,
+  in the place of the branch `feat/native-tla-checker`. Before,
+  `mix deps.update accord` got each new commit of the branch. Now only a
+  change of `:ref` in `mix.exs` changes the code. The commit is the same
+  as before: 8de06a28c098800ccb57e203b8e199c9dec106d6. (audit,
+  Informational 13)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

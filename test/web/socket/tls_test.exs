@@ -242,6 +242,184 @@ defmodule Web.Socket.TLSTest do
     end
   end
 
+  # `:ssl` does not check the host name with
+  # `server_name_indication: :disable`. The library checks it in a
+  # function of the option `:verify_fun` (audit L-19).
+  describe "options/2 with server_name_indication: :disable" do
+    test "checks the host name in verify_fun, with no customize_hostname_check" do
+      match = [match_fun: &TLS.match_fun/2]
+
+      for {host, reference} <- [
+            {"example.com", {:dns_id, ~c"example.com"}},
+            {"Example.COM.", {:dns_id, ~c"Example.COM"}},
+            {"127.0.0.1", {:ip, {127, 0, 0, 1}}},
+            {"[::1]", {:ip, {0, 0, 0, 0, 0, 0, 0, 1}}}
+          ] do
+        set_env(server_name_indication: :disable)
+        options = TLS.options(host)
+        assert options[:server_name_indication] == :disable
+        assert options[:verify_fun] == {&TLS.verify_host/4, {reference, match, nil}}
+        refute Keyword.has_key?(options, :customize_hostname_check)
+        assert Keyword.keys(options) == Enum.uniq(Keyword.keys(options))
+
+        # The same from the options of the caller.
+        set_env([])
+        options = TLS.options(host, tls_options: [server_name_indication: :disable])
+        assert options[:verify_fun] == {&TLS.verify_host/4, {reference, match, nil}}
+      end
+    end
+
+    test "keeps the check and the function of the options in the state" do
+      check = [match_fun: :public_key.pkix_verify_hostname_match_fun(:https)]
+      user = {fn _cert, _event, state -> {:valid, state} end, :user_state}
+      set_env(server_name_indication: :disable, customize_hostname_check: check, verify_fun: user)
+
+      options = TLS.options("example.com")
+
+      assert options[:verify_fun] ==
+               {&TLS.verify_host/4, {{:dns_id, ~c"example.com"}, check, user}}
+
+      refute Keyword.has_key?(options, :customize_hostname_check)
+    end
+
+    test "keeps a verify_fun of a different form, and the other cases of the options" do
+      # A value that is not `{fun, state}`: `:ssl` validates it.
+      set_env(server_name_indication: :disable, verify_fun: :other)
+      options = TLS.options("example.com")
+      assert options[:verify_fun] == :other
+      refute Keyword.has_key?(options, :customize_hostname_check)
+
+      # No check of the certificate: no check of the host name.
+      set_env(server_name_indication: :disable, verify: :verify_none)
+      options = TLS.options("example.com")
+      refute Keyword.has_key?(options, :verify_fun)
+      refute Keyword.has_key?(options, :customize_hostname_check)
+
+      # A server name of the caller comes before the setting: `:ssl` sends
+      # it and checks it.
+      set_env(server_name_indication: :disable)
+      options = TLS.options("example.com", server_name: "other.test")
+      assert options[:server_name_indication] == ~c"other.test"
+      refute Keyword.has_key?(options, :verify_fun)
+      assert options[:customize_hostname_check] == [match_fun: &TLS.match_fun/2]
+    end
+  end
+
+  describe "verify_host/4" do
+    setup do
+      root = TestCertificates.root("Verify Host Test CA")
+
+      server =
+        TestCertificates.server(root, names: ["*.example.com"], addresses: [{127, 0, 0, 2}])
+
+      %{root: root, der: server.cert, cert: :public_key.pkix_decode_cert(server.cert, :otp)}
+    end
+
+    defp disabled(host, options \\ []) do
+      tls_options = [server_name_indication: :disable] ++ options
+      {fun, state} = TLS.options(host, tls_options: tls_options)[:verify_fun]
+      assert fun == (&TLS.verify_host/4)
+      state
+    end
+
+    test "has the answers of the default function of :ssl, and checks the peer", context do
+      %{cert: cert, der: der} = context
+      state = disabled("a.example.com")
+
+      assert TLS.verify_host(cert, der, :valid_peer, state) == {:valid, state}
+      assert TLS.verify_host(cert, der, :valid, state) == {:valid, state}
+      assert TLS.verify_host(cert, der, {:extension, :any}, state) == {:unknown, state}
+
+      assert TLS.verify_host(cert, der, {:bad_cert, :cert_expired}, state) ==
+               {:fail, {:bad_cert, :cert_expired}}
+
+      for host <- ["a.b.example.com", "example.com", "attacker.example", "127.0.0.1"] do
+        assert TLS.verify_host(cert, der, :valid_peer, disabled(host)) ==
+                 {:fail, {:bad_cert, :hostname_check_failed}}
+      end
+
+      state = disabled("127.0.0.2")
+      assert TLS.verify_host(cert, der, :valid_peer, state) == {:valid, state}
+
+      # Only the certificate of the peer gets the check.
+      state = disabled("attacker.example")
+      assert TLS.verify_host(cert, der, :valid, state) == {:valid, state}
+    end
+
+    test "gives the result of the check to the function of the options", context do
+      %{cert: cert, der: der} = context
+      test = self()
+
+      three = fn _cert, event, count ->
+        send(test, {:three, event})
+        if event == :valid_peer, do: {:valid, count + 1}, else: {:fail, event}
+      end
+
+      four = fn ^cert, ^der, event, count ->
+        send(test, {:four, event})
+        {:valid, count + 1}
+      end
+
+      state = disabled("a.example.com", verify_fun: {three, 0})
+
+      assert {:valid, {_reference, _check, {^three, 1}}} =
+               TLS.verify_host(cert, der, :valid_peer, state)
+
+      assert_received {:three, :valid_peer}
+
+      state = disabled("attacker.example", verify_fun: {three, 0})
+
+      assert TLS.verify_host(cert, der, :valid_peer, state) ==
+               {:fail, {:bad_cert, :hostname_check_failed}}
+
+      assert_received {:three, {:bad_cert, :hostname_check_failed}}
+
+      # A function can accept a certificate for a different host, as with
+      # `:ssl` and its check.
+      state = disabled("attacker.example", verify_fun: {four, 0})
+
+      assert {:valid, {_reference, _check, {^four, 1}}} =
+               TLS.verify_host(cert, der, :valid_peer, state)
+
+      assert_received {:four, {:bad_cert, :hostname_check_failed}}
+
+      assert {:valid, {_reference, _check, {^four, 1}}} =
+               TLS.verify_host(cert, der, {:extension, :any}, state)
+
+      assert_received {:four, {:extension, :any}}
+    end
+
+    # The names of the certificate are near the host. The answer is the
+    # answer of `:ssl` when it sends the name and checks it itself: see
+    # `verify_hostname/4` of `ssl_certificate`.
+    property "gives the answer of the check of :ssl with a server name", context do
+      check all(
+              reference <- name(),
+              entries <- list_of(presented(reference), min_length: 1, max_length: 3),
+              max_runs: 60
+            ) do
+        server = TestCertificates.server(context.root, names: entries)
+        cert = :public_key.pkix_decode_cert(server.cert, :otp)
+        sni = TLS.options(reference)
+        name = sni[:server_name_indication]
+
+        id =
+          case :inet.parse_strict_address(name) do
+            {:ok, address} -> {:ip, address}
+            {:error, _reason} -> {:dns_id, name}
+          end
+
+        expected = :public_key.pkix_verify_hostname(cert, [id], sni[:customize_hostname_check])
+        state = disabled(reference)
+        result = TLS.verify_host(cert, server.cert, :valid_peer, state)
+
+        if expected,
+          do: assert(result == {:valid, state}),
+          else: assert(result == {:fail, {:bad_cert, :hostname_check_failed}})
+      end
+    end
+  end
+
   describe "partial_chain/2" do
     # The text of a certificate in a file of certificate authorities, with
     # the line end and the number of characters in a line.

@@ -49,6 +49,14 @@ defmodule Web.BroadcastChannel do
 
   Close a channel when the work is complete, or use `Web.using/2`.
 
+  ## Trust
+
+  A channel trusts each connected node. Erlang distribution gives each
+  node full access to the other nodes, and a channel does not check a
+  message from a node: a process of a connected node can send each
+  message, with each `origin`, and the queue of a channel has no limit.
+  Connect only the nodes that you trust.
+
   ## Settings
 
     * `config :web, broadcast_governor: governor` - a governor, for example

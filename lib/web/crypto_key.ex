@@ -19,6 +19,12 @@ defmodule Web.CryptoKey do
   shows only the four attributes, thus the key material does not go to a
   log or to the message of an error.
 
+  `extractable` and `usages` are checks of this API only, not a security
+  boundary. A key is a struct: each process of the node that has the key
+  can read the field `material`, and can make a copy with other values of
+  `extractable` and `usages`. Also `inspect/2` with `structs: false` shows
+  the key material. Do not give a key to code that you do not trust.
+
   `Web.SubtleCrypto` makes the keys: a key has no constructor, as in the
   Standard. A key is serializable: `Web.structured_clone/2` and a
   `Web.MessagePort` give a copy of the key.

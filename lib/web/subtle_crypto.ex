@@ -50,6 +50,9 @@ defmodule Web.SubtleCrypto do
       dictionary `JsonWebKey`: `:kty`, `:use`, `:key_ops`, `:alg`, `:ext`,
       `:crv`, `:x`, `:y`, `:d`, `:n`, `:e`, `:p`, `:q`, `:dp`, `:dq`, `:qi`,
       `:oth`, and `:k`, and `:pub` and `:priv` of the key type `"AKP"`.
+      A member with bytes is base64url text with no padding `=` (RFC 7515,
+      section 2), as in Chrome and Firefox: a member with padding is a
+      `DataError`.
 
   ## Algorithms
 
@@ -99,6 +102,8 @@ defmodule Web.SubtleCrypto do
       of at most 64 bits, as in the browsers: the import of a larger key is
       a `DataError`, and its generation is an `OperationError`. Each part
       of an RSA private key is less than the modulus (RFC 8017);
+    * the import of an RSA key with a modulus of less than 512 bits is a
+      `DataError`, as in Chrome (BoringSSL);
     * PBKDF2 takes at most 2147483647 (2^31 - 1) iterations, the limit of
       `:crypto`: a larger count is an `OperationError`. A large count is a
       long operation: see "The work of PBKDF2" below;
@@ -167,10 +172,28 @@ defmodule Web.SubtleCrypto do
   with a very large count at the same time can stop that work for some
   minutes.
 
+  The length of the result multiplies the work again: each block of the
+  hash in the result needs all the iterations. The length is an `unsigned
+  long` of bits, thus a result can have up to 2^32 - 8 bits,
+  approximately 512 MiB, in the memory of the calling process. On the
+  computer of the test, 1,000 iterations of SHA-256 for 128 KiB (4,096
+  blocks) took 0.8 seconds: the same count for 512 MiB takes
+  approximately one hour.
+
   The Standard gives no limit, and the library adds no limit below the
-  limit of `:crypto`. An application that takes the count from data that
-  it does not trust, for example the `p2c` of a JWE with PBES2, must set
-  its own limit before it calls `derive_bits/3` or `derive_key/5`.
+  limit of `:crypto`. An application that takes the count or the length
+  from data that it does not trust, for example the `p2c` of a JWE with
+  PBES2, must set its own limit before it calls `derive_bits/3` or
+  `derive_key/5`.
+
+  ### The length of an HMAC key
+
+  `generate_key/3` of HMAC takes a `length` of up to 2^32 - 1 bits, the
+  largest `unsigned long`: the key then has approximately 512 MiB of
+  random bytes, in the memory of the calling process. `derive_key/5` with
+  PBKDF2 can also give an HMAC key of approximately 512 MiB. The Standard gives no
+  limit, and the library adds no limit. An application that takes the
+  length from data that it does not trust must set its own limit.
   """
 
   alias Web.ArrayBuffer
@@ -211,10 +234,14 @@ defmodule Web.SubtleCrypto do
   Encrypts `data` with `key`, as `encrypt()`. The promise gives a
   `Web.ArrayBuffer`.
 
+  Use a new random IV for each encryption with a key: AES-GCM and
+  ChaCha20-Poly1305 are not secure when two messages have the same key and
+  the same IV.
+
   ## Examples
 
       iex> key = Web.await(Web.SubtleCrypto.generate_key(%{name: "AES-GCM", length: 256}, false, ["encrypt", "decrypt"]))
-      iex> algorithm = %{name: "AES-GCM", iv: :binary.copy(<<0>>, 12)}
+      iex> algorithm = %{name: "AES-GCM", iv: :crypto.strong_rand_bytes(12)}
       iex> ciphertext = Web.await(Web.SubtleCrypto.encrypt(algorithm, key, "hello"))
       iex> to_string(Web.await(Web.SubtleCrypto.decrypt(algorithm, key, ciphertext)))
       "hello"
@@ -645,6 +672,10 @@ defmodule Web.SubtleCrypto do
   Decrypts `wrapped_key` with `unwrapping_key` and imports the result in
   `format`, as `unwrapKey()`. The promise gives a `Web.CryptoKey`. See
   `wrap_key/4`.
+
+  For the format `"jwk"`, the result is the JSON text of the key. The
+  library reads it as `JSON.parse` of ECMAScript does: when an object has
+  a member two times, the last member wins.
   """
   @spec unwrap_key(
           key_format(),
@@ -690,15 +721,27 @@ defmodule Web.SubtleCrypto do
   end
 
   # The steps "parse a JWK": the JSON text of a `JsonWebKey`, with the
-  # member `kty`.
+  # member `kty`. The Standard parses the text with `JSON.parse`: when an
+  # object has a member name two times, the last member wins. `JSON.decode/1`
+  # keeps the first member, thus each object here keeps the last one.
   defp parse_jwk!(bytes) do
-    with {:ok, %{} = json} <- JSON.decode(bytes),
+    with {%{} = json, :ok, ""} <- JSON.decode(bytes, :ok, last_member_wins()),
          jwk = to_jwk(json),
          true <- Map.has_key?(jwk, :kty) do
       Crypto.jwk!(jwk)
     else
       _error -> Crypto.error!("DataError", "The unwrapped key is not a JSON Web Key.")
     end
+  end
+
+  # The decoders of `JSON.decode/3` for an object: a member replaces the
+  # member with the same name before it.
+  defp last_member_wins do
+    [
+      object_start: fn _parent -> %{} end,
+      object_push: fn name, value, object -> Map.put(object, name, value) end,
+      object_finish: fn object, parent -> {object, parent} end
+    ]
   end
 
   @jwk_members ~w(kty use key_ops alg ext crv x y d n e p q dp dq qi oth k pub priv)
@@ -760,7 +803,7 @@ defmodule Web.SubtleCrypto do
 
   ## Examples
 
-      iex> Web.SubtleCrypto.supports("encrypt", %{name: "AES-GCM", iv: :binary.copy(<<0>>, 12)})
+      iex> Web.SubtleCrypto.supports("encrypt", %{name: "AES-GCM", iv: :crypto.strong_rand_bytes(12)})
       true
       iex> Web.SubtleCrypto.supports("generateKey", %{name: "AES-GCM", length: 100})
       false

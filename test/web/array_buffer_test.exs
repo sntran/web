@@ -177,9 +177,30 @@ defmodule Web.ArrayBufferTest do
         ArrayBuffer.transfer(buffer)
       end
 
-      for length <- [-1, 1.5, :all] do
-        assert_raise Web.TypeError, ~r/Invalid ArrayBuffer length/, fn ->
+      for length <- [1.5, :all] do
+        assert_raise Web.TypeError, ~r/new length must be an integer/, fn ->
           ArrayBuffer.transfer(ArrayBuffer.new("hello"), length)
+        end
+      end
+    end
+
+    # The steps ArrayBufferCopyAndDetach do ToIndex(newLength) first: a
+    # RangeError for a length that is not from 0 to 2^53 - 1, also for a
+    # detached buffer. Before, 2^64 raised SystemLimitError (audit L-14).
+    test "does ToIndex of the new length before each other step" do
+      for transfer <- [&ArrayBuffer.transfer/2, &ArrayBuffer.transfer_to_fixed_length/2],
+          length <- [-1, 2 ** 53, 2 ** 64, -(2 ** 64)] do
+        buffer = ArrayBuffer.new("hello")
+
+        assert_raise Web.RangeError, ~r/new length must be from 0 to 2\^53 - 1/, fn ->
+          transfer.(buffer, length)
+        end
+
+        refute ArrayBuffer.detached?(buffer)
+        _moved = transfer.(buffer, nil)
+
+        assert_raise Web.RangeError, ~r/new length must be from 0 to 2\^53 - 1/, fn ->
+          transfer.(buffer, length)
         end
       end
     end

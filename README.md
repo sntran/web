@@ -964,7 +964,9 @@ config :web, tls_options: [cacertfile: "/etc/ssl/private-ca.pem"]
 ```
 
 The option `verify: :verify_none` of the setting stops the verification.
-Use it only for a test.
+Use it only for a test. The option `server_name_indication: :disable` stops
+only the server name of the handshake: the library still checks the host
+name in the certificate.
 
 `Socket.start_tls/1` starts TLS on a socket of
 `Web.connect(address, secure_transport: "starttls")`, as `startTls()`. It
@@ -1350,6 +1352,12 @@ in their sequence. The setting `config :web, broadcast_governor: governor`
 limits the rate of `post_message/2`: the sender waits for a token of the
 governor.
 
+A channel trusts each connected node. Erlang distribution gives each node
+full access to the other nodes, and a channel does not check a message
+from a node: a process of a connected node can send each message, with
+each `origin`, and the queue of a channel has no limit. Connect only the
+nodes that you trust.
+
 For a full cross-node example, run:
 
 ```shell
@@ -1687,6 +1695,18 @@ Uint8Array.length(view)
 # => 8
 ```
 
+A length argument makes zero bytes, and the VM allocates them at once:
+`ArrayBuffer.new/1` and `new/2` with a length, `resize/2`, and
+`transfer/2` and `transfer_to_fixed_length/2` with a new length. A failed
+allocation stops the node, thus the library has a largest length. A larger
+length raises `Web.RangeError`, as ECMAScript specifies for an allocation
+that is not possible, and the buffer does not change. A buffer from a
+binary, and the maximum length of a resizable buffer, have no such limit.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `config :web, max_array_buffer_length: bytes` | 4294967296 (4 GiB) | The largest length that a length argument of `Web.ArrayBuffer` can allocate. An integer from 0 to 2^53 - 1: 2^53 - 1 gives no limit but the limit of ToIndex. |
+
 ### ⏱ Timers, Error Reports, and Locks
 
 `set_timeout/3` and `set_interval/3` are the timers of the HTML Standard, as
@@ -1763,8 +1783,12 @@ Navigator.user_agent()
 OpenSSL. The functions of `Web.SubtleCrypto` are the operations of
 `crypto.subtle`. Each operation runs in the calling process, with `:crypto`
 and `:public_key` of Erlang/OTP, and returns a settled `Web.Promise`: the
-promise has no process. A `Web.CryptoKey` is a value. Its key material never
-goes to `inspect`, to a log, or to the message of an exception.
+promise has no process. A `Web.CryptoKey` is a value. Its key material does
+not go to `inspect`, to a log, or to the message of an exception. The
+attributes `extractable` and `usages` are checks of the API, not a security
+boundary: each process of the node that has the key can read its material
+(see `Web.CryptoKey`). Use a new random IV for each encryption with a key,
+as the example does.
 
 ```elixir
 use Web
@@ -1797,15 +1821,19 @@ SubtleCrypto.supports("generateKey", %{name: "AES-GCM", length: 100})
 library can do an operation with an algorithm and its parameters.
 `SubtleCrypto.get_public_key/2` gives the public key of a private key.
 
-The library has the limits of the browsers for an RSA key: a modulus of at
-most 16384 bits and a public exponent of at most 64 bits. The import of a
-larger key is a `DataError`, and its generation is an `OperationError`.
-Thus the work of one operation has a limit. PBKDF2 takes at most
+The library has the limits of the browsers for an RSA key: a modulus of
+512 to 16384 bits and a public exponent of at most 64 bits. The import of a
+key outside these limits is a `DataError`, and its generation is an
+`OperationError`. Thus the work of one operation has a limit, and a key
+that is easy to factor is refused. PBKDF2 takes at most
 2147483647 (2^31 - 1) iterations, the limit of `:crypto`: a larger count is
 an `OperationError`. The largest count takes some minutes on a dirty CPU
-scheduler, and an exit signal does not stop it. An application that takes
-the count from data that it does not trust must set its own limit: see
-"The work of PBKDF2" in `Web.SubtleCrypto`. An error of `:crypto` for an
+scheduler, and an exit signal does not stop it. The length of the result
+(at most 2^32 - 8 bits, approximately 512 MiB) multiplies that work. An
+HMAC key of `generate_key/3` can also have approximately 512 MiB. An
+application that takes the count or a length from data that it does not
+trust must set its own limit: see "The work of PBKDF2" and "The length of
+an HMAC key" in `Web.SubtleCrypto`. An error of `:crypto` for an
 input that OpenSSL refuses rejects the promise with an `OperationError`
 with a fixed message: the arguments of the call (a key, a password, or the
 data) do not go to a stacktrace or to a log.

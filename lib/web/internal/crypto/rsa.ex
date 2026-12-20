@@ -17,13 +17,22 @@ defmodule Web.Internal.Crypto.RSA do
   @private_fields [:d, :p, :q, :dp, :dq, :qi]
 
   # The limits of an RSA key, for the generation and for the import, as in
-  # the browsers. The modulus has at most 16384 bits: Chrome (BoringSSL)
-  # and Firefox (NSS) have the same limit. The public exponent has at most
-  # 64 bits: Firefox (NSS) and OpenSSL have this limit; Chrome refuses an
-  # exponent of more than 33 bits. The cost of an operation grows faster
-  # than the size of the key: with no limit, one public key of an attacker
-  # costs seconds of work for each verification. A generation of a larger
-  # key also takes minutes.
+  # the browsers:
+  #
+  #   * the modulus has 512 bits or more: BoringSSL (Chrome) refuses a
+  #     smaller modulus for the generation and for the import. A smaller
+  #     modulus is easy to factor;
+  #   * the modulus has at most 16384 bits: Chrome (BoringSSL) and Firefox
+  #     (NSS) have the same limit;
+  #   * the public exponent has at most 64 bits: Firefox (NSS) and OpenSSL
+  #     have this limit; Chrome refuses an exponent of more than 33 bits.
+  #
+  # The cost of an operation grows faster than the size of the key: with no
+  # limit, one public key of an attacker costs seconds of work for each
+  # verification. A generation of a larger key also takes minutes. The
+  # generation has more limits: see `check!/3`.
+  @min_modulus 512
+  @min_n 1 <<< (@min_modulus - 1)
   @max_modulus 16_384
   @max_n (1 <<< @max_modulus) - 1
   @max_exponent 0xFFFF_FFFF_FFFF_FFFF
@@ -58,7 +67,8 @@ defmodule Web.Internal.Crypto.RSA do
     e = :binary.decode_unsigned(exponent)
 
     # The check of the size comes first: `1 <<< bits` needs a small `bits`.
-    if bits < 512 or bits > @max_modulus or rem(bits, 8) != 0 or e < 3 or e > @max_exponent or
+    if bits < @min_modulus or bits > @max_modulus or rem(bits, 8) != 0 or e < 3 or
+         e > @max_exponent or
          (e &&& 1) == 0 or e >= (1 <<< bits) - 1 do
       Crypto.error!(
         "OperationError",
@@ -241,6 +251,14 @@ defmodule Web.Internal.Crypto.RSA do
         "DataError",
         "The library does not support an RSA key with a modulus of more than " <>
           "#{@max_modulus} bits or a public exponent of more than 64 bits."
+      )
+    end
+
+    if n < @min_n do
+      Crypto.error!(
+        "DataError",
+        "The library does not support an RSA key with a modulus of less than " <>
+          "#{@min_modulus} bits."
       )
     end
 

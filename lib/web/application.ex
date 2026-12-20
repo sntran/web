@@ -48,6 +48,7 @@ defmodule Web.Application do
   @default_headers_timeout 300_000
   @default_unread_body_timeout 300_000
   @default_max_content_codings 5
+  @default_max_array_buffer_length 4_294_967_296
   @default_http_protocols [:http1]
   @http_protocols_key {__MODULE__, :http_protocols}
 
@@ -171,6 +172,28 @@ defmodule Web.Application do
         raise ArgumentError,
               "The setting :max_content_codings of :web must be a positive integer, " <>
                 "got: #{inspect(limit)}"
+    end
+  end
+
+  @doc false
+  # The largest byte length of a `Web.ArrayBuffer` that the library
+  # allocates for a length argument, from the setting
+  # `:max_array_buffer_length`: 4 GiB (4294967296) by default. The step
+  # CreateByteDataBlock of ECMAScript throws a `RangeError` when it cannot
+  # allocate the bytes. The VM cannot tell that before the allocation, and
+  # a failed allocation stops the node: thus a larger length raises
+  # `Web.RangeError`. Raises `ArgumentError` for a value that is not an
+  # integer from 0 to 2^53 - 1.
+  @spec max_array_buffer_length() :: non_neg_integer()
+  def max_array_buffer_length do
+    case Application.get_env(:web, :max_array_buffer_length, @default_max_array_buffer_length) do
+      length when is_integer(length) and length in 0..9_007_199_254_740_991 ->
+        length
+
+      length ->
+        raise ArgumentError,
+              "The setting :max_array_buffer_length of :web must be an integer from 0 to " <>
+                "2^53 - 1, got: #{inspect(length)}"
     end
   end
 

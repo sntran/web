@@ -132,6 +132,12 @@ defmodule Web.Socket do
   that made it stops: the socket then closes as with `close/2`. A
   function on a socket that is closed has no effect. Close a socket when
   the work is complete, or use `Web.using/2`.
+
+  The promises `opened` and `closed` have the lifetime of each
+  `Web.Promise`: after the first `Web.await/1`, a promise keeps its
+  outcome for the linger time (`config :web, linger: ms`), and then
+  stops. Keep the awaited value, not the promise, when you need the value
+  later.
   """
 
   use GenServer, restart: :temporary
@@ -969,11 +975,11 @@ defmodule Web.Socket do
   end
 
   defp deferred_promise do
-    # The `opened` and `closed` promises are attributes of the socket. A
-    # caller can await them at any time, thus they do not expire. A caller
-    # that uses only the streams does not await them: their rejection has
-    # no report, as the promises of the streams of a reader.
-    {promise, resolve, reject} = Promise.__with_resolvers__(linger: :infinity, handled: true)
+    # The `opened` and `closed` promises are attributes of the socket. They
+    # have the linger time of each promise: see "Lifetime". A caller that
+    # uses only the streams does not await them: their rejection has no
+    # report, as the promises of the streams of a reader.
+    {promise, resolve, reject} = Promise.__with_resolvers__(handled: true)
     {promise, %{resolve: resolve, reject: reject}}
   end
 
@@ -1039,7 +1045,8 @@ defmodule Web.Socket do
   # connection fails: the close then rejects with that failure, which is
   # the rejection of the promise `closed`. An error of the stream during the
   # close does not change the result of the close, as the Streams Standard
-  # specifies.
+  # specifies. After the linger time of `closed`, the peek gives no outcome,
+  # and the close fulfils.
   defp sink_close(handle, closed) do
     case MessageTarget.call(handle, :sink_close) do
       {:error, {:failed, error}} -> Promise.reject(error)

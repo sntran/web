@@ -82,6 +82,12 @@ defmodule Web.WebSocketStream do
   As `Web.WebSocket`: the socket stays until the connection closed, or
   until its holder stops. The streams and the promises belong to the
   holder.
+
+  The promises `opened` and `closed` have the lifetime of each
+  `Web.Promise`: after the first `Web.await/1`, a promise keeps its
+  outcome for the linger time (`config :web, linger: ms`), and then
+  stops. Keep the awaited value, not the promise, when you need the value
+  later.
   """
 
   alias Web.Internal.WebSocket, as: Engine
@@ -154,12 +160,10 @@ defmodule Web.WebSocketStream do
 
   defp start(url, protocols, signal) do
     # The constructor marks the opened promise and the closed promise as
-    # handled: their rejection has no report.
-    {opened, resolve_opened, reject_opened} =
-      Promise.__with_resolvers__(linger: :infinity, handled: true)
-
-    {closed, resolve_closed, reject_closed} =
-      Promise.__with_resolvers__(linger: :infinity, handled: true)
+    # handled: their rejection has no report. They have the linger time of
+    # each promise: see "Lifetime".
+    {opened, resolve_opened, reject_opened} = Promise.__with_resolvers__(handled: true)
+    {closed, resolve_closed, reject_closed} = Promise.__with_resolvers__(handled: true)
 
     promises = %{
       resolve_opened: resolve_opened,

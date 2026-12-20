@@ -3316,6 +3316,13 @@ All notable changes to this project are documented in this file.
   Before, one such message stopped the scope: the channels of the node
   got no more messages. For the two processes, 4 such messages in 5
   seconds stopped `Web.Supervisor` (audit check, new problem 4).
+- The promises `opened` and `closed` of a `Web.WebSocketStream` and of a
+  socket of `Web.connect/2` stop after the linger time of each promise
+  (`config :web, linger: ms`), as the other promises. Before, they kept
+  their outcome until the holder stopped: after the linger time, each
+  closed socket left 2 processes, and 300 sockets left 600 processes.
+  Now no process stays. Keep the awaited value, not the promise, when
+  you need the value later (audit M-14).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

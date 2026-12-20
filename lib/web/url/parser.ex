@@ -426,7 +426,8 @@ defmodule Web.URL.Parser do
     normalized_source = normalize_for_scheme(source, scheme)
     base_uri = URIParser.parse(normalized_base)
 
-    merged = URI.merge(base_uri, URIParser.parse_reference(normalized_source))
+    reference = normalized_source |> literal_dot_segments() |> URIParser.parse_reference()
+    merged = URI.merge(base_uri, reference)
 
     authority_present? =
       authority_present_in_input?(normalized_base) or
@@ -434,6 +435,34 @@ defmodule Web.URL.Parser do
 
     merged
     |> build_fields(scheme, authority_present?, URI.to_string(merged))
+  end
+
+  # URI.merge removes only the dot segments "." and "..". In the URL
+  # Standard, "%2e" is also a dot in a path segment, thus each dot segment
+  # of the reference path changes to "." or ".." first. For example,
+  # "b/%2e/../c" with the base "http://h/a/" gives "http://h/a/c".
+  defp literal_dot_segments(reference) do
+    {path, tail} =
+      case :binary.match(reference, ["?", "#"]) do
+        :nomatch ->
+          {reference, ""}
+
+        {at, _length} ->
+          {binary_part(reference, 0, at), binary_part(reference, at, byte_size(reference) - at)}
+      end
+
+    path
+    |> String.split("/")
+    |> Enum.map_join("/", &literal_dot_segment/1)
+    |> Kernel.<>(tail)
+  end
+
+  defp literal_dot_segment(segment) do
+    case dot_segment_type(segment) do
+      :single -> "."
+      :double -> ".."
+      :none -> segment
+    end
   end
 
   defp build_file_drive_reference(source, base_host) do

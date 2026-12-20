@@ -3459,6 +3459,11 @@ All notable changes to this project are documented in this file.
   input is the path: `"file:..//b"` and `"file:%2e//b"` give `file:////b`.
   Before, the parser did not use the file base for `"file:.//b"`, and the
   empty segment after `".."` or `"%2e"` was lost.
+- A dot written as `%2e` or `%2E` in a path segment of a reference with a
+  base is a dot, as the "path state" of the URL Standard specifies:
+  `"/b/%2e/../c"` with the base `"http://h/x"` gives `http://h/c`. Before,
+  the merge with the base did not see `%2e`, `.%2e`, `%2e.` or `%2e%2e`
+  as a dot segment before a `".."`, and the result was `http://h/b/c`.
 
 ## [0.4.0] - 2026-04-17
 

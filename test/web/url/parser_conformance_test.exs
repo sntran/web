@@ -220,7 +220,7 @@ defmodule Web.URL.ParserConformanceTest do
             last <- member_of(["", "/", "/x", "/x/y/"]),
             separator <- member_of(["/", "\\"]),
             head <- member_of(["b", "..", ".", "%2e", "%2E%2e", "x y", "c"]),
-            tail <- list_of(member_of(["b", "..", ".", "", "c"]), max_length: 3),
+            tail <- list_of(member_of(["b", "..", ".", "%2e", "", "c"]), max_length: 3),
             suffix <- member_of(["", "?q", "#f", "?q#f"])
           ) do
       base = "file://" <> host <> "/" <> first <> last
@@ -356,6 +356,77 @@ defmodule Web.URL.ParserConformanceTest do
           ) do
       rest = head <> separators <> Enum.join(parts)
       assert href("file:" <> rest) == href("file:///" <> rest)
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # A dot written as "%2e" in a reference
+  # ---------------------------------------------------------------------------
+
+  # The path state of the URL Standard: "%2e" is a single-dot segment, and
+  # ".%2e", "%2e." and "%2e%2e" are double-dot segments, in any case of the
+  # letter. Before, these segments in a reference with a base did not count
+  # as dots before a "..": "/b/%2e/../c" gave "/b/c".
+  test "a dot written as %2e in a reference with a base is a dot" do
+    for {input, base, expected} <- [
+          {"/b/%2e/../c", "http://h/x", "http://h/c"},
+          {"b/%2e/../c", "http://h/x/", "http://h/x/c"},
+          {"/b/%2E/../c", "http://h/", "http://h/c"},
+          {"b/%2e/..", "http://h/a/", "http://h/a/"},
+          {"/b/%2e/%2e/../c", "http://h/", "http://h/c"},
+          {"/b/c/%2e%2e/%2e/../d", "http://h/", "http://h/d"},
+          {"b/c/%2e%2e/../d", "http://h/a/", "http://h/a/d"},
+          {"b/%2E%2e/../c?q", "https://h/a/b/", "https://h/a/c?q"},
+          {"/b/%2e\\..\\c", "http://h/", "http://h/c"},
+          {"/b/%2e/../c", "ws://h/", "ws://h/c"},
+          {"/b/%2e/../c", "foo://h/x", "foo://h/c"},
+          {"b/%2e/../c", "foo://h/a/", "foo://h/a/c"},
+          {"/b/%2e/../c", "foo:/a/", "foo:/c"},
+          {"/b/%2e/../c", "file:///x", "file:///c"},
+          {"/b/.%2e/c", "http://h/", "http://h/c"},
+          {"/b/%2e/c", "http://h/", "http://h/b/c"},
+          {"/b/%2e?%2e/..#%2e", "http://h/", "http://h/b/?%2e/..#%2e"},
+          {"/b?x/%2e/y#z/%2e/..", "http://h/", "http://h/b?x/%2e/y#z/%2e/.."},
+          {"b?x/%2e/y", "foo://h/a/", "foo://h/a/b?x/%2e/y"}
+        ] do
+      assert href(input, base) == expected, "input #{inspect(input)}, base #{inspect(base)}"
+    end
+  end
+
+  @literal_dots %{
+    "%2e" => ".",
+    "%2E" => ".",
+    ".%2e" => "..",
+    "%2e." => "..",
+    "%2e%2e" => "..",
+    "%2E%2e" => "..",
+    "%2E%2E" => ".."
+  }
+
+  property "a dot written as %2e in a reference is the same as a dot" do
+    dot_segments = Map.keys(@literal_dots)
+
+    check all(
+            base <-
+              member_of([
+                "http://h/a/b",
+                "https://h/a/b/c/d",
+                "ws://h/x",
+                "foo://h/a/b/",
+                "foo:/a/b",
+                "file:///x/y",
+                "file:///c:/x"
+              ]),
+            lead <- member_of(["", "/"]),
+            head <- member_of(["b", ".", ".." | dot_segments]),
+            tail <- list_of(member_of(["b", "", ".", ".." | dot_segments]), max_length: 4),
+            suffix <- member_of(["", "?q", "#f", "?%2e/..#%2e"])
+          ) do
+      segments = [head | tail]
+      encoded = lead <> Enum.join(segments, "/") <> suffix
+      literal = lead <> Enum.map_join(segments, "/", &Map.get(@literal_dots, &1, &1)) <> suffix
+
+      assert href(encoded, base) == href(literal, base)
     end
   end
 end

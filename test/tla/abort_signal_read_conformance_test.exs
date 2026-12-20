@@ -98,7 +98,7 @@ defmodule Web.TLA.AbortSignalReadConformanceTest do
   # removes the row only when the specification permits the step.
   defp run(:sweep, model, system) do
     case :ets.lookup(Reasons, {system.signal.ref, system.signal.pid}) do
-      [{_key, _reason, end_time}] -> pass_time(end_time)
+      [{_key, _reason, end_time, _order}] -> pass_time(end_time)
       [] -> :ok
     end
 

@@ -17,6 +17,7 @@ defmodule Web.Security.SignalsTest do
   alias Web.EventTarget
   alias Web.Internal.AbortTimeouts
   alias Web.Test.Cost
+  alias Web.Test.EchoServer
   alias Web.Test.Signals
 
   setup do
@@ -166,12 +167,11 @@ defmodule Web.Security.SignalsTest do
 
     test "cannot abort a signal of any/1 with the message of a source" do
       controller = AbortController.new()
-      dependent = AbortSignal.any([controller.signal])
+      dependent = AbortSignal.any([controller.signal, AbortController.new().signal])
+      EventTarget.add_event_listener(dependent, "abort", fn -> :ok end)
+      pid = AbortSignal.__listener_pid__(dependent)
 
-      assert GenServer.call(dependent.pid, {:abort_dependent, make_ref(), :forged, self()}) ==
-               :denied
-
-      assert GenServer.call(dependent.pid, {:set_sources, make_ref(), []}) == :denied
+      assert GenServer.call(pid, {:abort_dependent, make_ref(), :forged, self()}) == :denied
       refute AbortSignal.aborted?(dependent)
 
       # The sources of the signal did not change: a new signal of any/1
@@ -503,9 +503,11 @@ defmodule Web.Security.SignalsTest do
 
     test "are in the list of the source one time" do
       source = AbortController.new().signal
-      dependent = AbortSignal.any([source])
-      assert GenServer.call(source.pid, {:add_dependent, dependent, make_ref()}) == :ok
-      assert Signals.dependents(source.pid) == [dependent]
+      dependent = AbortSignal.any([source, AbortController.new().signal])
+      EventTarget.add_event_listener(dependent, "abort", fn -> :ok end)
+      [handle] = Signals.dependents(source.pid)
+      assert GenServer.call(source.pid, {:add_dependent, handle, make_ref()}) == :ok
+      assert Signals.dependents(source.pid) == [handle]
     end
 
     property "abort in the sequence in which they were made" do
@@ -536,6 +538,103 @@ defmodule Web.Security.SignalsTest do
         assert events() == Enum.map(signals, &elem(&1, 0))
       end
     end
+
+    # Before the fix, each signal of any/1 was a process that stayed while
+    # the process that called any/1 was alive, in the lists of its sources.
+    # In one process that stays, 2,000 requests left 2,000 processes, 2,001
+    # dependent signals of the shared source, and 146,952 bytes in that
+    # process (38,952 bytes after 500 requests).
+    @tag timeout: 120_000
+    test "leave no process and no memory in a process that stays, after each request" do
+      Application.put_env(:web, :linger, 20)
+      url = "http://127.0.0.1:#{EchoServer.start(self())}/echo"
+
+      {owner, sources} =
+        in_process(fn -> [AbortController.new().signal, AbortController.new().signal] end)
+
+      [shutdown, deadline] = sources
+
+      # A signal of any/1 with one source and a request signal, and a
+      # signal of any/1 with two sources.
+      for signal_of <- [
+            fn -> AbortSignal.any([shutdown, Web.Request.new(url).signal]) end,
+            fn -> AbortSignal.any([shutdown, deadline]) end
+          ] do
+        caller = spawn_link(fn -> request_loop(signal_of, url) end)
+        first = run_requests(caller, 1, sources)
+        small = run_requests(caller, 500, sources)
+        large = run_requests(caller, 1_500, sources)
+
+        message = "1, 501, 2,001 requests: #{inspect([first, small, large])}"
+        assert small.processes - first.processes < 50, message
+        assert large.processes - small.processes < 50, message
+        assert large.memory <= small.memory + 1_000, message
+        assert large.source_memory <= small.source_memory + 10_000, message
+
+        Process.unlink(caller)
+        Process.exit(caller, :kill)
+      end
+
+      Process.exit(owner, :kill)
+    end
+  end
+
+  # A process that stays, and does `count` requests for each message
+  # `{:run, count, from}`. Each request uses a new signal of any/1 in the
+  # usual ways.
+  defp request_loop(signal_of, url) do
+    receive do
+      {:run, count, from} ->
+        for _ <- 1..count do
+          # A guard: the check stops before it uses too much memory.
+          true = :erlang.memory(:total) < 1_000_000_000
+          request(signal_of.(), url)
+        end
+
+        send(from, {:ran, self()})
+        request_loop(signal_of, url)
+    end
+  end
+
+  defp request(signal, url) do
+    response = Web.await(Web.fetch(url, signal: signal))
+    _text = Web.await(Web.Response.text(response))
+    false = AbortSignal.aborted?(signal)
+    nil = AbortSignal.reason(signal)
+    :ok = AbortSignal.throw_if_aborted(signal)
+    listener = fn -> :ok end
+    EventTarget.add_event_listener(signal, "abort", listener)
+    EventTarget.remove_event_listener(signal, "abort", listener)
+    :ok = Web.await(Web.LockManager.request("audit M-11", [signal: signal], fn _lock -> :ok end))
+  end
+
+  # Runs `count` requests in `caller`. Then each process of a signal of
+  # any/1 stops after the linger time. Returns the number of processes, the
+  # memory of `caller`, and the memory of the sources.
+  defp run_requests(caller, count, sources) do
+    send(caller, {:run, count, self()})
+    assert_receive {:ran, ^caller}, 100_000
+
+    for source <- sources do
+      Enum.each(Signals.dependents(source.pid), &assert_down(&1.pid))
+      no_dependents(source.pid, 1_000)
+      true = :erlang.garbage_collect(source.pid)
+    end
+
+    true = :erlang.garbage_collect(caller)
+    {:memory, memory} = Process.info(caller, :memory)
+    source_memory = sources |> Enum.map(&elem(Process.info(&1.pid, :memory), 1)) |> Enum.sum()
+    %{processes: length(Process.list()), memory: memory, source_memory: source_memory}
+  end
+
+  # The source removes each dependent signal that stopped when it gets the
+  # message of the stop.
+  defp no_dependents(pid, attempts) do
+    cond do
+      Signals.dependents(pid) == [] -> :ok
+      attempts > 0 -> no_dependents(pid, attempts - 1)
+      true -> flunk("the source has dependent signals: #{inspect(Signals.dependents(pid))}")
+    end
   end
 
   defp events do
@@ -551,15 +650,19 @@ defmodule Web.Security.SignalsTest do
     source = AbortController.new().signal
     start = reductions(source.pid)
 
-    signals =
+    # The process of a signal of any/1 starts for a listener, and adds
+    # itself to the dependent signals of the source.
+    pids =
       for _ <- 1..count do
         # A guard: the check stops before it uses too much memory.
         true = :erlang.memory(:total) < 1_000_000_000
-        AbortSignal.any([source])
+        signal = AbortSignal.any([source])
+        EventTarget.add_event_listener(signal, "abort", fn -> :ok end)
+        AbortSignal.__listener_pid__(signal)
       end
 
     cost = reductions(source.pid) - start
-    Enum.each([source | signals], &Process.exit(&1.pid, :kill))
+    Enum.each([source.pid | pids], &Process.exit(&1, :kill))
     cost
   end
 
@@ -674,7 +777,7 @@ defmodule Web.Security.SignalsTest do
       Process.exit(writer, :kill)
       assert_down(writer)
 
-      [{_key, :gone, end_time}] = :ets.lookup(Reasons, {gone_ref, writer})
+      [{_key, :gone, end_time, _order}] = :ets.lookup(Reasons, {gone_ref, writer})
       pass_time(end_time)
       sweep_reasons()
 
@@ -694,9 +797,12 @@ defmodule Web.Security.SignalsTest do
         limit = if linger == :infinity, do: 5_000, else: linger
 
         case :ets.lookup(Reasons, {signal.ref, signal.pid}) do
-          [{_key, :real, end_time}] -> assert (end_time - start) in limit..(limit + elapsed)
+          [{_key, :real, end_time, _order}] ->
+            assert (end_time - start) in limit..(limit + elapsed)
+
           # A sweep removed the row of a short linger time.
-          [] -> assert limit <= elapsed + 1_000
+          [] ->
+            assert limit <= elapsed + 1_000
         end
       end
     end
@@ -737,7 +843,7 @@ defmodule Web.Security.SignalsTest do
       aborter = spawn(fn -> AbortController.abort(controller, :slow) end)
       assert_receive {:in_steps, ^aborter}
 
-      [{_key, :slow, end_time}] = :ets.lookup(Reasons, {signal.ref, signal.pid})
+      [{_key, :slow, end_time, _order}] = :ets.lookup(Reasons, {signal.ref, signal.pid})
       pass_time(end_time)
       sweep_reasons()
 

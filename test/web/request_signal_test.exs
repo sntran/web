@@ -2,7 +2,7 @@ defmodule Web.RequestSignalTest do
   # The signal of a `Web.Request`, as the `Request` constructor and
   # `clone()` of the Fetch Standard make it: a new signal that depends on a
   # source signal, with no process until an operation needs one. See
-  # "The signal of a request" in `Web.AbortSignal`, and
+  # "Lazy signals" in `Web.AbortSignal`, and
   # `tla/LazySignal.tla`.
   use ExUnit.Case, async: true
 
@@ -57,7 +57,7 @@ defmodule Web.RequestSignalTest do
       request = Request.new(@url)
       signal = request.signal
 
-      assert %AbortSignal{pid: nil, lazy: {_sequence, nil}} = signal
+      assert %AbortSignal{pid: nil, lazy: {_sequence, []}} = signal
       assert signal != Request.new(@url).signal
       refute AbortSignal.aborted?(signal)
       assert AbortSignal.reason(signal) == nil
@@ -78,7 +78,7 @@ defmodule Web.RequestSignalTest do
       signal = request.signal
 
       assert signal != controller.signal
-      assert %AbortSignal{pid: nil, lazy: {_sequence, source}} = signal
+      assert %AbortSignal{pid: nil, lazy: {_sequence, [source]}} = signal
       assert source == controller.signal
 
       refute AbortSignal.aborted?(signal)
@@ -467,7 +467,8 @@ defmodule Web.RequestSignalTest do
       signal = Request.new(@url, signal: controller.signal).signal
       any = AbortSignal.any([signal, Request.new(@url).signal, %AbortSignal{}])
 
-      assert :sys.get_state(any.pid).sources == [controller.signal]
+      assert %AbortSignal{pid: nil, lazy: {_sequence, [source]}} = any
+      assert source == controller.signal
       refute AbortSignal.aborted?(any)
       :ok = AbortController.abort(controller, :why)
       assert AbortSignal.reason(any) == :why

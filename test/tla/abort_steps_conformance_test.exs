@@ -138,10 +138,12 @@ defmodule Web.TLA.AbortStepsConformanceTest do
     end
   end
 
+  # The signal of `AbortSignal.any/1` is lazy: the listener starts its
+  # process. The test uses the struct with the pid of that process.
   defp make_dependent(signal, test) do
     dep = AbortSignal.any([signal])
     EventTarget.add_event_listener(dep, "abort", fn -> send(test, {:step, "dep_event"}) end)
-    send(test, {:dependent, dep})
+    send(test, {:dependent, %{dep | pid: AbortSignal.__listener_pid__(dep)}})
     Process.sleep(:infinity)
   end
 

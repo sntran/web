@@ -7,6 +7,7 @@ defmodule Web.FormDataTest do
 
   alias Web.AbortController
   alias Web.AsyncContext
+  alias Web.FormData.Encoder
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultReader
   alias Web.Test.Signals
@@ -2009,7 +2010,7 @@ defmodule Web.FormDataTest do
         assert inspect(form) ==
                  inspect_any(%Web.FormData{entries: list, boundary: form.boundary})
 
-        assert form |> Web.FormData.Encoder.encode() |> Enum.join() ==
+        assert form |> Encoder.encode() |> Enum.join() ==
                  model_encode(list, form.boundary)
       end
 

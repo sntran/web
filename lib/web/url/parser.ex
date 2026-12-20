@@ -80,7 +80,9 @@ defmodule Web.URL.Parser do
     with {:ok, base_scheme, _rest} <- split_scheme(base_href),
          true <- Ascii.downcase(base_scheme) == Ascii.downcase(scheme) do
       if scheme == "file" and file_windows_drive_reference?(rest) do
-        build_file_drive_reference(rest, base_file_host(base_href))
+        with {:ok, base_host} <- base_file_host(base_href) do
+          build_file_drive_reference(rest, base_host)
+        end
       else
         normalized_base = normalize_for_scheme(base_href, base_scheme)
         normalized_rest = Encoding.normalize_special_path_separators(rest, true)
@@ -411,7 +413,6 @@ defmodule Web.URL.Parser do
     end
   end
 
-  defp extract_explicit_port(_port, "file:", _normalize_default?), do: :error
   defp extract_explicit_port(port, _protocol, _normalize_default?) when port > 65_535, do: :error
 
   defp extract_explicit_port(port, protocol, normalize_default?) do
@@ -449,7 +450,7 @@ defmodule Web.URL.Parser do
       if String.starts_with?(normalized_source, "//") do
         ""
       else
-        IP.normalize_host(base_host || "", "file:")
+        base_host
       end
 
     {:ok,
@@ -488,10 +489,15 @@ defmodule Web.URL.Parser do
 
   defp starts_with_windows_drive_letter?(_value), do: false
 
+  # The host of a file base URL. A base that is not a valid URL, such as
+  # "file://h:1/", is a failure.
   defp base_file_host(base_href) do
-    base_href
-    |> URIParser.parse()
-    |> Map.get(:host, "")
+    host = authority_host(URIParser.parse(base_href).authority || "", "file:")
+
+    case IP.parse_host(host, "file:") do
+      {:ok, hostname} -> {:ok, hostname}
+      :error -> {:error, "Invalid base URL"}
+    end
   end
 
   defp search_from_uri(%URI{} = uri, source, protocol) do
@@ -604,7 +610,9 @@ defmodule Web.URL.Parser do
 
   defp build_file_relative(source, base_href) do
     if file_windows_drive_reference?(source) do
-      build_file_drive_reference(source, base_file_host(base_href))
+      with {:ok, base_host} <- base_file_host(base_href) do
+        build_file_drive_reference(source, base_host)
+      end
     else
       build_relative_with_base_scheme(source, base_href, "file")
     end
@@ -697,11 +705,34 @@ defmodule Web.URL.Parser do
       fragment: fragment_from_uri(uri, source),
       username: username,
       password: password,
-      host: uri.host || "",
       authority: uri.authority || "",
+      host: authority_host(uri.authority || "", protocol),
       authority_present?: authority_present?
     }
   end
+
+  # The host of an authority, as the URL Standard reads it. The file host
+  # state reads all the authority: a file URL has no credentials and no
+  # port, thus "@" and ":" go to the host parser, which gives a failure.
+  # For each other scheme, the host state reads the text after the last
+  # "@", up to the first ":" that is not in brackets. An IPv6 address keeps
+  # its brackets: only a host that starts with "[" is an IPv6 address.
+  defp authority_host(authority, "file:"), do: authority
+  defp authority_host(authority, _protocol), do: authority_host(authority)
+
+  defp authority_host(authority) do
+    host_port = authority |> String.split("@") |> List.last()
+    binary_part(host_port, 0, host_end(host_port, false, 0))
+  end
+
+  defp host_end(<<?:, _rest::binary>>, false, index), do: index
+  defp host_end(<<?[, rest::binary>>, _brackets?, index), do: host_end(rest, true, index + 1)
+  defp host_end(<<?], rest::binary>>, _brackets?, index), do: host_end(rest, false, index + 1)
+
+  defp host_end(<<_char, rest::binary>>, brackets?, index),
+    do: host_end(rest, brackets?, index + 1)
+
+  defp host_end(<<>>, _brackets?, index), do: index
 
   defp encode_userinfo(userinfo) do
     userinfo
@@ -735,26 +766,21 @@ defmodule Web.URL.Parser do
          host: host,
          protocol: protocol
        }) do
-    if valid_special_authority?(authority) and valid_bracketed_special_host?(authority, host) and
-         (protocol == "file:" or host != "") and IP.valid_host?(host, protocol) do
-      {:ok, IP.normalize_host(host, protocol), true}
+    with true <- valid_special_authority?(authority),
+         {:ok, hostname} <- IP.parse_host(host, protocol),
+         true <- protocol == "file:" or hostname != "" do
+      {:ok, hostname, true}
     else
-      :error
+      _failure -> :error
     end
   end
 
   defp resolve_non_special_field_hostname(%{authority: authority, host: host, protocol: protocol}) do
-    valid_authority? = valid_non_special_authority?(authority, host)
-
-    cond do
-      valid_authority? and ipv6_host?(host) ->
-        {:ok, IP.normalize_host(host, protocol), false}
-
-      valid_authority? and IP.valid_opaque_host?(host) ->
-        {:ok, IP.normalize_opaque_host(host), false}
-
-      true ->
-        :error
+    with true <- valid_non_special_authority?(authority),
+         {:ok, hostname} <- IP.parse_host(host, protocol) do
+      {:ok, hostname, false}
+    else
+      _failure -> :error
     end
   end
 
@@ -805,21 +831,7 @@ defmodule Web.URL.Parser do
 
   defp file_drive_root_mode(_merged_path, _base_path, _source), do: :unchanged
 
-  defp ipv6_host?(host) do
-    match?({:ok, _}, :inet.parse_ipv6strict_address(String.to_charlist(host)))
-  end
-
-  defp valid_bracketed_special_host?(authority, host) do
-    host_port = authority |> String.split("@") |> List.last()
-
-    if String.contains?(host_port, ["[", "]"]) do
-      match?({:ok, _}, :inet.parse_ipv6strict_address(String.to_charlist(host)))
-    else
-      true
-    end
-  end
-
-  defp valid_non_special_authority?(authority, host) do
+  defp valid_non_special_authority?(authority) do
     host_port = authority |> String.split("@") |> List.last()
 
     cond do
@@ -827,7 +839,7 @@ defmodule Web.URL.Parser do
         not String.contains?(authority, "@")
 
       String.contains?(host_port, ["[", "]"]) ->
-        bracketed_host_port?(host_port) and host != ""
+        bracketed_host_port?(host_port)
 
       String.contains?(host_port, ":") ->
         [host_part, port] = String.split(host_port, ":", parts: 2)

@@ -39,10 +39,9 @@ defmodule Web.URL.EncodingTest do
       failure = Map.get(test_case, "failure", false)
 
       actual =
-        if IP.valid_host?(input, "https:") do
-          IP.normalize_host(input, "https:")
-        else
-          nil
+        case IP.parse_host(input, "https:") do
+          {:ok, host} -> host
+          :error -> nil
         end
 
       cond do

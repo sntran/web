@@ -99,6 +99,12 @@ defmodule Web.URL.Encoding do
   @spec percent_encode_non_ascii(String.t()) :: String.t()
   def percent_encode_non_ascii(input), do: percent_encode_with_set(input, &non_ascii?/1)
 
+  # The UTF-8 percent-encode with the C0 control percent-encode set: the C0
+  # controls, and each code point after U+007E (~).
+  @spec percent_encode_c0_control(String.t()) :: String.t()
+  def percent_encode_c0_control(input),
+    do: percent_encode_with_set(input, &c0_control_percent_encode?/1)
+
   @spec percent_encode_utf8(String.t()) :: String.t()
   def percent_encode_utf8(input), do: percent_encode_with_set(input, &utf8_requires_encoding?/1)
 

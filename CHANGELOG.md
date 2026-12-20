@@ -2922,6 +2922,25 @@ All notable changes to this project are documented in this file.
   of a proxy to `CONNECT` (`{:proxy, :headers_timeout}`, also with
   `connect_timeout: :infinity`), and to each fetch of `Web.EventSource`.
   The specification `tla/HeadersTimeout.tla` has the design.
+- The host parser of `Web.URL` follows the URL Standard. Only a host that
+  starts with `[` is an IPv6 address. After the percent-decode, a host
+  with `:`, `[`, or `]` is a failure. Thus `http://%3A%3A1/`,
+  `http://%5B%3A%3A1%5D/`, and `https://%3A%3Affff%3A127.0.0.1/x` are
+  failures, and the setters `host` and `hostname` do not change the URL
+  for the value `%3A%3A1`, or for `::1`. The hostname of `Web.URLPattern`
+  has the same rules. Before, these hosts were `[::1]` and
+  `[::ffff:7f00:1]`: a filter that looked for `[` or `::1` in the text did
+  not find the loopback address, and a parser that follows the Standard
+  refused the URL. (audit H-3)
+- A host in brackets must be an IPv6 address: `foo://[evil.com]/` is a
+  failure. Before, it gave the host `evil.com`. The host of a `file:` URL
+  is all the authority, as the "file host state" specifies: thus
+  `file://https://evil/` is a failure, where before it gave
+  `file://https//evil/`. (audit L-27)
+- A host that ends in a number after the mapping of UTS #46 must be an
+  IPv4 address: `http://１.２.３.４.５/` is a failure. Before, it gave the
+  host `1.2.3.4.5`, because the check for a number was before the
+  mapping. (audit L-11)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

@@ -889,66 +889,73 @@ defmodule Web.URL do
     if hostname == "" and url.port != "", do: :error, else: :ok
   end
 
+  # The host parser gets the value as the setter has it: only a value that
+  # starts with "[" is an IPv6 address, and a ":" outside the brackets is a
+  # failure. A failure gives the URL with no change.
   defp update_special_host(url, hostname, normalized_port) do
-    if hostname == "" or IP.valid_host?(hostname, url.protocol) do
-      normalized_host = IP.normalize_host(hostname, url.protocol)
+    case IP.parse_host(hostname, url.protocol) do
+      {:ok, normalized_host} ->
+        normalized = %{
+          url
+          | hostname: normalized_host,
+            port: normalize_default_port_for_setter(url.protocol, normalized_port),
+            authority_present?: authority_present_after_update?(url, normalized_host)
+        }
 
-      normalized = %{
+        %{normalized | pathname: normalize_path(normalized, url.pathname)}
+
+      :error ->
         url
-        | hostname: normalized_host,
-          port: normalize_default_port_for_setter(url.protocol, normalized_port),
-          authority_present?: authority_present_after_update?(url, normalized_host)
-      }
-
-      %{normalized | pathname: normalize_path(normalized, url.pathname)}
-    else
-      url
     end
   end
 
   defp update_special_hostname(url, candidate) do
-    if candidate == "" or IP.valid_host?(candidate, url.protocol) do
-      normalized_host = IP.normalize_host(candidate, url.protocol)
+    case IP.parse_host(candidate, url.protocol) do
+      {:ok, normalized_host} ->
+        normalized = %{
+          url
+          | hostname: normalized_host,
+            authority_present?: authority_present_after_update?(url, normalized_host)
+        }
 
-      normalized = %{
+        %{normalized | pathname: normalize_path(normalized, url.pathname)}
+
+      :error ->
         url
-        | hostname: normalized_host,
-          authority_present?: authority_present_after_update?(url, normalized_host)
-      }
-
-      %{normalized | pathname: normalize_path(normalized, url.pathname)}
-    else
-      url
     end
   end
 
   defp update_opaque_host(url, hostname, normalized_port) do
-    if hostname == "" or IP.valid_opaque_host?(hostname) do
-      normalized = %{
-        url
-        | hostname: IP.normalize_opaque_host(hostname),
-          port: if(hostname == "", do: "", else: normalized_port),
-          authority_present?: true
-      }
+    case IP.parse_host(hostname, url.protocol) do
+      {:ok, normalized_host} ->
+        normalized = %{
+          url
+          | hostname: normalized_host,
+            port: if(hostname == "", do: "", else: normalized_port),
+            authority_present?: true
+        }
 
-      %{normalized | pathname: normalize_path(normalized, url.pathname)}
-    else
-      url
+        %{normalized | pathname: normalize_path(normalized, url.pathname)}
+
+      :error ->
+        url
     end
   end
 
   defp update_opaque_hostname(url, candidate) do
-    if candidate == "" or IP.valid_opaque_host?(candidate) do
-      normalized = %{
-        url
-        | hostname: IP.normalize_opaque_host(candidate),
-          port: if(candidate == "", do: "", else: url.port),
-          authority_present?: true
-      }
+    case IP.parse_host(candidate, url.protocol) do
+      {:ok, normalized_host} ->
+        normalized = %{
+          url
+          | hostname: normalized_host,
+            port: if(candidate == "", do: "", else: url.port),
+            authority_present?: true
+        }
 
-      %{normalized | pathname: normalize_path(normalized, url.pathname)}
-    else
-      url
+        %{normalized | pathname: normalize_path(normalized, url.pathname)}
+
+      :error ->
+        url
     end
   end
 

@@ -49,7 +49,20 @@ defmodule Web.TLSCertificatesTest do
      :leaf, :unknown_ca},
     {"a certificate that the key of a trusted end-entity certificate signed", :signed_by_leaf,
      "localhost", :leaf, :unknown_ca},
-    {"verify: :verify_none in the setting", :self_signed, "example.test", :none, :ok}
+    {"verify: :verify_none in the setting", :self_signed, "example.test", :none, :ok},
+    # With `server_name_indication: :disable`, `:ssl` sends no server name
+    # and does not check the host name: the library checks it (audit
+    # L-19).
+    {"no SNI: a valid certificate", :valid, "localhost", :no_sni, :ok},
+    {"no SNI: a certificate for a different host", :other_host, "localhost", :no_sni,
+     :bad_certificate},
+    {"no SNI: a wildcard for one label", :wildcard, "a.wild.test", :no_sni, :ok},
+    {"no SNI: a wildcard for two labels", :wildcard, "a.b.wild.test", :no_sni, :bad_certificate},
+    {"no SNI: an IP address in an entry iPAddress", :address, "127.0.0.1", :no_sni, :ok},
+    {"no SNI: an IP address only in an entry dNSName", :address_name, "127.0.0.1", :no_sni,
+     :bad_certificate},
+    {"no SNI: a certificate authority that is not known", :other_root, "localhost", :no_sni,
+     :unknown_ca}
   ]
 
   @clients [
@@ -114,7 +127,8 @@ defmodule Web.TLSCertificatesTest do
       # and the root. The client trusts only the intermediate authority.
       intermediate: [cacerts: [hd(chain.chain)]],
       leaf: [cacerts: [leaf.cert]],
-      none: [verify: :verify_none]
+      none: [verify: :verify_none],
+      no_sni: [cacerts: [root.cert], server_name_indication: :disable]
     }
 
     %{ports: ports, trust: trust}

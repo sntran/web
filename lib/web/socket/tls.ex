@@ -33,6 +33,24 @@ defmodule Web.Socket.TLS do
   #   * `partial_chain/2`;
   #   * `match_fun/2`, the check of the host name.
   #
+  # ## No Server Name Indication
+  #
+  # With `server_name_indication: :disable`, `:ssl` sends no Server Name
+  # Indication, and it also does not check the host name: the check of the
+  # host name uses the server name of the option. Thus, with `verify_peer`,
+  # the library checks the host name itself in the function of the option
+  # `:verify_fun`: see `verify_host/4`. The check is the check of `:ssl`:
+  # `:public_key.pkix_verify_hostname/3` with the reference identifier of
+  # the host, and the option `:customize_hostname_check` (`match_fun/2`
+  # when no option gives it). The options with `:disable` have no
+  # `:customize_hostname_check`: `:ssl` does not use it.
+  #
+  # A function `{fun, state}` of the option `:verify_fun` gets the result
+  # of the check, as `:ssl` gives it when it checks the host name: the
+  # event `{:bad_cert, :hostname_check_failed}` in the place of
+  # `:valid_peer`. A value of `:verify_fun` of a different form stays, and
+  # `:ssl` then does not check the host name.
+  #
   # ## The server name
   #
   # The server name is the option `:server_name`, or the host. It is the
@@ -127,7 +145,7 @@ defmodule Web.Socket.TLS do
     |> put_alpn(Keyword.get(options, :alpn, []))
     |> put_ciphers()
     |> Keyword.merge(@socket_options)
-    |> verify_options()
+    |> verify_options(host)
   end
 
   @doc """
@@ -232,15 +250,96 @@ defmodule Web.Socket.TLS do
   def http2_cipher?(%{key_exchange: exchange, mac: :aead}), do: exchange in @ephemeral
   def http2_cipher?(_suite), do: false
 
-  defp verify_options(options) do
+  defp verify_options(options, host) do
     if Keyword.get(options, :verify) == :verify_peer do
       options = put_cacerts(options)
 
       options
       |> Keyword.put_new_lazy(:partial_chain, fn -> partial_chain(trust(options)) end)
-      |> Keyword.put_new(:customize_hostname_check, match_fun: &__MODULE__.match_fun/2)
+      |> put_host_check(host)
     else
       options
+    end
+  end
+
+  # See "No Server Name Indication".
+  defp put_host_check(options, host) do
+    if Keyword.get(options, :server_name_indication) == :disable do
+      put_verify_host(options, host)
+    else
+      Keyword.put_new(options, :customize_hostname_check, match_fun: &__MODULE__.match_fun/2)
+    end
+  end
+
+  defp put_verify_host(options, host) do
+    case user_verify_fun(Keyword.get(options, :verify_fun)) do
+      {:ok, user} ->
+        {check, options} =
+          Keyword.pop(options, :customize_hostname_check, match_fun: &__MODULE__.match_fun/2)
+
+        state = {reference_id(server_name(host)), check, user}
+        Keyword.put(options, :verify_fun, {&__MODULE__.verify_host/4, state})
+
+      :error ->
+        options
+    end
+  end
+
+  defp user_verify_fun(nil), do: {:ok, nil}
+
+  defp user_verify_fun({fun, _state} = user) when is_function(fun, 3) or is_function(fun, 4),
+    do: {:ok, user}
+
+  defp user_verify_fun(_other), do: :error
+
+  # The reference identifier of `:ssl` for a server name: an IP address,
+  # else a DNS name.
+  defp reference_id(name) do
+    case :inet.parse_strict_address(name) do
+      {:ok, address} -> {:ip, address}
+      {:error, _reason} -> {:dns_id, name}
+    end
+  end
+
+  @doc false
+  # The function of the option `:verify_fun` with
+  # `server_name_indication: :disable`: see "No Server Name Indication".
+  # The state is the reference identifier, the options of
+  # `:public_key.pkix_verify_hostname/3`, and the function `{fun, state}`
+  # of the options, or `nil`. The certificate of the peer comes with the
+  # event `:valid_peer`, after the other checks of the chain.
+  @spec verify_host(tuple(), binary(), term(), {tuple(), keyword(), {function(), term()} | nil}) ::
+          {:valid | :valid_peer | :unknown, term()} | {:fail, term()}
+  def verify_host(cert, der, :valid_peer, {reference, check, _user} = state) do
+    event =
+      if :public_key.pkix_verify_hostname(cert, [reference], check),
+        do: :valid_peer,
+        else: {:bad_cert, :hostname_check_failed}
+
+    verify_event(cert, der, event, state)
+  end
+
+  def verify_host(cert, der, event, state), do: verify_event(cert, der, event, state)
+
+  # With no function of the options: the default function of `:ssl` for
+  # `verify_peer`.
+  defp verify_event(_cert, _der, {:bad_cert, _reason} = reason, {_reference, _check, nil}),
+    do: {:fail, reason}
+
+  defp verify_event(_cert, _der, {:extension, _extension}, {_reference, _check, nil} = state),
+    do: {:unknown, state}
+
+  defp verify_event(_cert, _der, _valid, {_reference, _check, nil} = state), do: {:valid, state}
+
+  defp verify_event(cert, der, event, {reference, check, {fun, user_state}}) do
+    result =
+      if is_function(fun, 4),
+        do: fun.(cert, der, event, user_state),
+        else: fun.(cert, event, user_state)
+
+    case result do
+      {:fail, _reason} = failure -> failure
+      {answer, user_state} -> {answer, {reference, check, {fun, user_state}}}
     end
   end
 

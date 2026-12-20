@@ -2986,6 +2986,21 @@ All notable changes to this project are documented in this file.
   raised `SystemLimitError`. `new/2` also does ToIndex of the length
   before the check of the maximum length: `new(2 ** 60, max_byte_length:
   1)` gives the RangeError of ToIndex. (audit L-14)
+- With `verify: :verify_peer` (the default) and
+  `server_name_indication: :disable` in `config :web, tls_options: [...]`,
+  a TLS connection (`Web.fetch/2`, `wss:` of `Web.WebSocket`, and
+  `Web.connect/2`) now checks the host name in the certificate of the
+  server. Before, `:ssl` did not check the
+  host name without a server name, and the connection accepted each
+  trusted certificate for each host: a man in the middle with a valid
+  certificate for a different name could read the traffic. Now the library
+  does the check of `:ssl` (`:public_key.pkix_verify_hostname/3`, with the
+  option `:customize_hostname_check`) in a function of the option
+  `:verify_fun`. A function `{fun, state}` of the setting gets the result
+  of the check, as `:ssl` gives it. The handshake still has no server
+  name. The library does not raise a `Web.TypeError` for the two options
+  together: the error would stop the process of the request. The docs of
+  `Web.Socket` and the README now tell this. (audit L-19)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

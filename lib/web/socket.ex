@@ -90,8 +90,9 @@ defmodule Web.Socket do
     * `config :web, tls_options: [...]` - options of the Erlang application
       `:ssl` for each TLS connection. The socket verifies the certificate of
       the server and its host name, unless the options have
-      `verify: :verify_none`. The options `:sni` and `:alpn` come before
-      the setting;
+      `verify: :verify_none`. With `server_name_indication: :disable`, the
+      handshake has no server name, and the socket still checks the host
+      name. The options `:sni` and `:alpn` come before the setting;
     * `config :web, connect_timeout: ms` - the time to open the connection:
       the look-up of the name, the connects, and the TLS handshake of
       `secure_transport: "on"`;

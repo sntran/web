@@ -928,7 +928,9 @@ config :web, tls_options: [cacertfile: "/etc/ssl/private-ca.pem"]
 ```
 
 The option `verify: :verify_none` of the setting stops the verification.
-Use it only for a test.
+Use it only for a test. The option `server_name_indication: :disable` stops
+only the server name of the handshake: the library still checks the host
+name in the certificate.
 
 `Socket.start_tls/1` starts TLS on a socket of
 `Web.connect(address, secure_transport: "starttls")`, as `startTls()`. It

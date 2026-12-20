@@ -27,6 +27,18 @@ defmodule Web.MessagePort do
   As in a browser, `add_event_listener/4` does not start the port. Call
   `start/1` after it.
 
+  The queue has no limit, and `post_message/3` does not wait for the
+  listeners, as in the HTML Standard. Thus a sender that is faster than
+  the listeners, or a port that does not start, keeps each message in the
+  memory of the process of the port. The library has no setting for a
+  limit: a limit that drops or refuses a message is not in the Standard,
+  and a sender that waits for the other port can wait with no end, for
+  example when the two listeners send to each other, or when the other
+  port does not start. For a flow with backpressure, transfer a
+  `Web.ReadableStream` in a message: the receiver reads each chunk when it
+  needs it. Or let the receiver send an answer for each message, and send
+  the next message after the answer.
+
   ## Events
 
     * `message` - a `Web.MessageEvent` with the message in `data` and the

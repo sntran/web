@@ -3349,6 +3349,15 @@ All notable changes to this project are documented in this file.
   Standard for the credentials do not examine the scheme. Put credentials
   only in a `wss:` URL. Node.js 22 (undici) never sends the credentials
   of the URL (audit first pass Informational 5).
+- The documentation of `Web.MessagePort` and the README tell that the
+  queue of a port has no limit, and that `post_message/3` does not wait,
+  as in the HTML Standard. The library adds no setting for a limit: a
+  limit that drops or refuses a message is not in the Standard, and a
+  sender that waits for the other port can wait with no end (two
+  listeners that send to each other, or a port that does not start). The
+  documentation gives two ways to get backpressure: a transferred
+  `Web.ReadableStream`, or an answer for each message (audit second pass
+  Informational 1).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

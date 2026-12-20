@@ -1322,6 +1322,11 @@ The rules are those of a browser:
 
 * A port keeps its messages until it starts. `onmessage/2` starts the port.
   After `add_event_listener/4`, call `MessagePort.start/1`.
+* The queue of a port has no limit, and `post_message/3` does not wait,
+  as in the HTML Standard: a fast sender, or a port that does not start,
+  fills the memory. For backpressure, transfer a `ReadableStream` in a
+  message (the receiver reads each chunk when it needs it), or send the
+  next message after an answer of the receiver.
 * A port gets no event when the other port closes. The other port
   delivers the messages that came before the close, and a later message
   to the closed port is lost. The ports close when the process that holds

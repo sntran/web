@@ -10,7 +10,11 @@ defmodule Web.Security.StreamsTest do
   use ExUnit.Case, async: false
   use ExUnitProperties
 
+  import ExUnit.CaptureLog
+
   alias Web.ArrayBuffer
+  alias Web.Promise
+  alias Web.PromiseRejectionEvent
   alias Web.ReadableStream
   alias Web.ReadableStreamAsyncIterator
   alias Web.ReadableStreamBYOBReader
@@ -32,14 +36,17 @@ defmodule Web.Security.StreamsTest do
   end
 
   # Sets the linger time of the promises for the test.
-  defp put_linger(linger) do
-    previous = Application.fetch_env(:web, :linger)
-    Application.put_env(:web, :linger, linger)
+  defp put_linger(linger), do: put_setting(:linger, linger)
+
+  # Sets the setting `key` of `:web` for the test.
+  defp put_setting(key, value) do
+    previous = Application.fetch_env(:web, key)
+    Application.put_env(:web, key, value)
 
     on_exit(fn ->
       case previous do
-        {:ok, value} -> Application.put_env(:web, :linger, value)
-        :error -> Application.delete_env(:web, :linger)
+        {:ok, value} -> Application.put_env(:web, key, value)
+        :error -> Application.delete_env(:web, key)
       end
     end)
   end
@@ -1044,5 +1051,116 @@ defmodule Web.Security.StreamsTest do
         end
       end
     end
+  end
+
+  # ---------------------------------------------------------------------------
+  # L-30: settled promises that no process awaits
+  # ---------------------------------------------------------------------------
+
+  describe "the setting :unawaited_promise_timeout (audit L-30)" do
+    setup do
+      Web.Test.ReportForwarder.attach(self())
+      on_exit(fn -> Web.Test.ReportForwarder.detach(self()) end)
+    end
+
+    test "the promises of fire-and-forget code in a long process stop after the time" do
+      put_setting(:unawaited_promise_timeout, 20)
+
+      # The audit: 20,000 calls of `then/3` that no process awaits stayed
+      # until their owner stopped.
+      pids =
+        for value <- 1..1_000 do
+          %Promise{pid: pid} = Promise.then(Promise.resolve(value), &(&1 + 1))
+          pid
+        end
+
+      for pid <- pids, do: assert_stops(pid)
+    end
+
+    test "a rejection that no code handled has its report at the stop" do
+      put_setting(:unawaited_promise_timeout, 20)
+      reason = make_ref()
+
+      capture_log(fn ->
+        %Promise{pid: pid} = Promise.new(fn _resolve, reject -> reject.(reason) end)
+        assert_stops(pid)
+        assert_receive {:report, %PromiseRejectionEvent{reason: ^reason}, _metadata}, 1_000
+      end)
+    end
+
+    test "an await after the time exits with Web.TypeError" do
+      put_setting(:unawaited_promise_timeout, 20)
+      promise = Promise.new(fn resolve, _reject -> resolve.(:value) end)
+      assert_stops(promise.pid)
+      assert {:rejected, %Web.TypeError{}} = Promise.wait(promise)
+    end
+
+    test "a promise that a process got keeps its linger time" do
+      put_setting(:unawaited_promise_timeout, 300)
+      put_linger(:infinity)
+      {promise, resolve, _reject} = Promise.with_resolvers()
+      pid = promise.pid
+      :erlang.trace(pid, true, [:receive])
+
+      try do
+        resolve.(:value)
+        assert Web.await(promise) == :value
+
+        # The timer of the setting started at the settlement. Its message
+        # comes, and has no effect after the delivery.
+        assert_receive {:trace, ^pid, :receive, {:unawaited, _token}}, 2_000
+        assert Promise.peek(promise) == {:fulfilled, :value}
+      after
+        :erlang.trace(pid, false, [:receive])
+      end
+    end
+
+    test "a value that is not a positive integer or :infinity raises ArgumentError" do
+      for value <- [0, -1, 2.5, :never] do
+        put_setting(:unawaited_promise_timeout, value)
+
+        assert_raise ArgumentError, ~r/:unawaited_promise_timeout/, fn ->
+          Promise.new(fn resolve, _reject -> resolve.(:value) end)
+        end
+      end
+    end
+
+    property "each settled promise that no process awaits stops, with a report only for a rejection that no code handled" do
+      check all(
+              time <- integer(1..20),
+              kinds <- list_of(member_of([:fulfilled, :rejected, :caught]), max_length: 6),
+              max_runs: 25
+            ) do
+        put_setting(:unawaited_promise_timeout, time)
+        put_linger(time)
+        run = make_ref()
+
+        capture_log(fn ->
+          pids = Enum.flat_map(kinds, &unawaited_promises(&1, run))
+          for pid <- pids, do: assert_stops(pid)
+
+          for kind <- kinds, kind == :rejected do
+            assert_receive {:report, %PromiseRejectionEvent{reason: {^run, :rejected}}, _}, 1_000
+          end
+
+          refute_received {:report, %PromiseRejectionEvent{reason: {^run, _}}, _}
+        end)
+      end
+    end
+  end
+
+  # The processes of the promises of one kind, that no process awaits.
+  defp unawaited_promises(:fulfilled, run) do
+    [Promise.new(fn resolve, _reject -> resolve.({run, :fulfilled}) end).pid]
+  end
+
+  defp unawaited_promises(:rejected, run) do
+    [Promise.new(fn _resolve, reject -> reject.({run, :rejected}) end).pid]
+  end
+
+  # The chained promise of `catch/2` handles the rejection.
+  defp unawaited_promises(:caught, run) do
+    rejected = Promise.new(fn _resolve, reject -> reject.({run, :caught}) end)
+    [rejected.pid, Promise.catch(rejected, & &1).pid]
   end
 end

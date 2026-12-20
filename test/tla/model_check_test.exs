@@ -75,6 +75,36 @@ defmodule Web.TLA.ModelCheckTest do
     end
   end
 
+  describe "Promise with the setting :unawaited_promise_timeout (audit L-30)" do
+    @unawaited {"Unawaited = FALSE", "Unawaited = TRUE"}
+
+    defp unawaited(replace \\ []), do: SpecModel.check("Promise", [@unawaited | replace])
+
+    test "the design has all its properties" do
+      assert_holds(unawaited())
+    end
+
+    test "a settled promise that does not stop when no client gets it is found" do
+      assert_violates(unawaited([bug("no_unawaited")]), "UnawaitedStops")
+    end
+
+    test "a time that starts before the settlement is found" do
+      assert_violates(unawaited([bug("unawaited_while_pending")]), "KeptWhilePending")
+    end
+
+    test "a time that stops a promise after its delivery is found" do
+      assert_violates(unawaited([bug("unawaited_after_delivery")]), "UnawaitedOnlyUndelivered")
+    end
+
+    test "a stop with no report of a rejection that no code handled is found" do
+      assert_violates(unawaited([bug("unawaited_no_report")]), "ReportsUnhandled")
+    end
+
+    test "an outcome that the linger time releases before a client gets it is found" do
+      assert_violates(unawaited([bug("expire_before_delivery")]), "KeptForOwner")
+    end
+  end
+
   describe "TextDecoderState" do
     test "the design has all its properties" do
       assert_holds(SpecModel.check("TextDecoderState"))

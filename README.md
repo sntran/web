@@ -250,6 +250,15 @@ you need the value later. The promise of a read of a stream reader keeps its
 result only until the first `await` or chained promise: a loop of reads
 keeps no chunk that it took.
 
+A settled promise that no process awaits has no time limit, as on the Web:
+it stays until its owner stops. In a long process, fire-and-forget code
+such as `Web.fetch(url) |> Promise.then(&log/1)` thus keeps one process for
+each call. The setting limits that time:
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `config :web, unawaited_promise_timeout: ms` | `:infinity` (no limit) | The time that a settled promise keeps an outcome that no `await` or chained promise took. After that time, the promise stops: a rejection that no code handled has its report, and a later `await` exits with `Web.TypeError`. Use a time that is longer than the longest wait between a settlement and its first `await`. |
+
 `Promise.with_resolvers/0` gives a promise, and the functions `resolve` and
 `reject` that settle it from any process.
 

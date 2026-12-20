@@ -3337,6 +3337,16 @@ All notable changes to this project are documented in this file.
   as a keyword list. Options that are not a keyword list or a map give
   `Web.TypeError` and lock no stream: `pipe_to/3` rejects, and
   `pipe_through/3` raises (audit L-36).
+- The new setting `config :web, unawaited_promise_timeout: ms` limits the
+  time that a settled `Web.Promise` keeps an outcome that no process took.
+  The default is `:infinity`, as before: ECMAScript gives a promise no time
+  limit. Before, fire-and-forget code in a long process kept each promise
+  until the process stopped: 20,000 calls of `Web.Promise.then/3` that no
+  process awaited kept 20,000 processes and 55 MiB, and a rejection that no
+  code handled had no report while the process lived. With a time, such a promise stops after that
+  time, and a rejection that no code handled has its report then. A
+  promise that a process got keeps its linger time. The specification
+  `tla/Promise.tla` has the step UnawaitedExpire (audit L-30).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

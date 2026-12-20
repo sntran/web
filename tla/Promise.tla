@@ -15,6 +15,12 @@
 (* has no report: the global object stopped. The process tells it with      *)
 (* Process.alive?/1 at the rejection.                                       *)
 (*                                                                          *)
+(* The setting :unawaited_promise_timeout of :web is :infinity by default: *)
+(* a settled promise that no client got stays until its owner stops, as     *)
+(* in ECMAScript, where a promise has no time limit. With a time            *)
+(* (Unawaited), a settled promise that no client got in that time stops,    *)
+(* and reports a rejection that no code handled.                            *)
+(*                                                                          *)
 (* The constant Bug is "none" for the design. Each other value removes one  *)
 (* rule of the design. The tests use those values to make sure that the     *)
 (* properties find a design that is not correct.                            *)
@@ -23,6 +29,7 @@ EXTENDS Naturals
 
 CONSTANTS
     Clients,    \* the processes that await the promise
+    Unawaited,  \* TRUE if the setting :unawaited_promise_timeout is a time
     Bug         \* "none", or the name of a rule to remove
 
 VARIABLES
@@ -35,9 +42,10 @@ VARIABLES
     handled,      \* TRUE after code handled the promise (the history)
     flag,         \* the field "handled" of the process
     late,         \* TRUE after a rejection that came after the stop of the owner
-    reports       \* the count of the reports of the promise
+    reports,      \* the count of the reports of the promise
+    cause         \* "none" while alive, else the cause of the stop
 
-vars == <<status, alive, owner_alive, waiting, seen, delivered, handled, flag, late, reports>>
+vars == <<status, alive, owner_alive, waiting, seen, delivered, handled, flag, late, reports, cause>>
 
 Outcomes == {"fulfilled", "rejected"}
 
@@ -52,6 +60,7 @@ Init ==
     /\ flag = FALSE
     /\ late = FALSE
     /\ reports = 0
+    /\ cause = "none"
 
 \* The executor, or a different process, settles the promise. Each client
 \* that waits gets the outcome. The design makes no report at this time. A
@@ -68,7 +77,7 @@ Settle(o) ==
     /\ reports' = IF Bug = "report_at_reject" /\ o = "rejected" /\ waiting = {}
                      THEN reports + 1
                      ELSE reports
-    /\ UNCHANGED <<alive, owner_alive, handled>>
+    /\ UNCHANGED <<alive, owner_alive, handled, cause>>
 
 \* A settlement after the first one has no effect. A settlement of a promise
 \* that stopped has no effect.
@@ -76,7 +85,7 @@ SettleAgain(o) ==
     /\ \/ status # "pending"
        \/ ~alive
     /\ IF Bug = "settle_two_times" /\ alive
-          THEN status' = o /\ UNCHANGED <<alive, owner_alive, waiting, seen, delivered, handled, flag, late, reports>>
+          THEN status' = o /\ UNCHANGED <<alive, owner_alive, waiting, seen, delivered, handled, flag, late, reports, cause>>
           ELSE UNCHANGED vars
 
 \* Client c awaits the promise. An await of a promise that is alive
@@ -85,20 +94,20 @@ Await(c) ==
     /\ c \notin waiting
     /\ \/ /\ ~alive
           /\ seen' = [seen EXCEPT ![c] = "released"]
-          /\ UNCHANGED <<status, alive, owner_alive, waiting, delivered, handled, flag, late, reports>>
+          /\ UNCHANGED <<status, alive, owner_alive, waiting, delivered, handled, flag, late, reports, cause>>
        \/ /\ alive
           /\ status = "pending"
           /\ waiting' = waiting \cup {c}
           /\ handled' = TRUE
           /\ flag' = TRUE
-          /\ UNCHANGED <<status, alive, owner_alive, seen, delivered, late, reports>>
+          /\ UNCHANGED <<status, alive, owner_alive, seen, delivered, late, reports, cause>>
        \/ /\ alive
           /\ status \in Outcomes
           /\ seen' = [seen EXCEPT ![c] = status]
           /\ delivered' = TRUE
           /\ handled' = TRUE
           /\ flag' = (flag \/ Bug # "await_not_handled")
-          /\ UNCHANGED <<status, alive, owner_alive, waiting, late, reports>>
+          /\ UNCHANGED <<status, alive, owner_alive, waiting, late, reports, cause>>
 
 \* A combinator with an outcome that it knows at once (Web.Promise.race/1
 \* with a settled input, for example) does not wait for the promise. It
@@ -107,7 +116,7 @@ MarkHandled ==
     /\ alive
     /\ handled' = TRUE
     /\ flag' = (flag \/ Bug # "no_mark")
-    /\ UNCHANGED <<status, alive, owner_alive, waiting, seen, delivered, late, reports>>
+    /\ UNCHANGED <<status, alive, owner_alive, waiting, seen, delivered, late, reports, cause>>
 
 \* The promise stops. A rejection that the field "handled" does not mark has
 \* one report.
@@ -120,7 +129,7 @@ Report ==
 OwnerStop ==
     /\ owner_alive
     /\ owner_alive' = FALSE
-    /\ UNCHANGED <<status, alive, waiting, seen, delivered, handled, flag, late, reports>>
+    /\ UNCHANGED <<status, alive, waiting, seen, delivered, handled, flag, late, reports, cause>>
 
 \* The promise gets the message DOWN of its owner, and stops. Each client
 \* that waits sees that the promise stopped.
@@ -128,6 +137,7 @@ OwnerDown ==
     /\ ~owner_alive
     /\ alive
     /\ alive' = FALSE
+    /\ cause' = "owner"
     /\ IF Bug = "owner_stop_keeps_waiters"
           THEN UNCHANGED <<waiting, seen>>
           ELSE /\ seen' = [c \in Clients |-> IF c \in waiting THEN "released" ELSE seen[c]]
@@ -145,6 +155,7 @@ StrayExit ==
     /\ alive
     /\ IF Bug = "stop_at_stray_exit"
           THEN /\ alive' = FALSE
+               /\ cause' = "stray"
                /\ seen' = [c \in Clients |-> IF c \in waiting THEN "released" ELSE seen[c]]
                /\ waiting' = {}
                /\ Report
@@ -157,8 +168,27 @@ Expire ==
     /\ status \in Outcomes
     /\ delivered \/ Bug = "expire_before_delivery"
     /\ alive' = FALSE
+    /\ cause' = "linger"
     /\ Report
     /\ UNCHANGED <<status, owner_alive, waiting, seen, delivered, handled, flag, late>>
+
+\* The time of the setting :unawaited_promise_timeout after the settlement is
+\* complete. A promise that no client got stops, and a rejection that no
+\* code handled has its report. The timer starts at the settlement, and a
+\* delivery before the timer message makes the promise ignore it: the
+\* linger time continues.
+UnawaitedExpire ==
+    /\ Unawaited
+    /\ Bug # "no_unawaited"
+    /\ alive
+    /\ status \in Outcomes \/ Bug = "unawaited_while_pending"
+    /\ ~delivered \/ Bug = "unawaited_after_delivery"
+    /\ alive' = FALSE
+    /\ cause' = "unawaited"
+    /\ seen' = [c \in Clients |-> IF c \in waiting THEN "released" ELSE seen[c]]
+    /\ waiting' = {}
+    /\ IF Bug = "unawaited_no_report" THEN UNCHANGED reports ELSE Report
+    /\ UNCHANGED <<status, owner_alive, delivered, handled, flag, late>>
 
 Next ==
     \/ \E o \in Outcomes : Settle(o) \/ SettleAgain(o)
@@ -168,8 +198,11 @@ Next ==
     \/ OwnerDown
     \/ StrayExit
     \/ Expire
+    \/ UnawaitedExpire
 
-Spec == Init /\ [][Next]_vars /\ WF_vars(Expire) /\ WF_vars(OwnerDown)
+Spec ==
+    /\ Init /\ [][Next]_vars
+    /\ WF_vars(Expire) /\ WF_vars(OwnerDown) /\ WF_vars(UnawaitedExpire)
 
 -----------------------------------------------------------------------------
 \* Properties
@@ -185,6 +218,7 @@ TypeOK ==
     /\ flag \in BOOLEAN
     /\ late \in BOOLEAN
     /\ reports \in Nat
+    /\ cause \in {"none", "owner", "stray", "linger", "unawaited"}
 
 \* A client waits only for a promise that is alive and pending. Thus no
 \* client waits with no end for a promise that stopped or settled.
@@ -194,8 +228,19 @@ NoLostWaiter == waiting # {} => alive /\ status = "pending"
 \* clients cannot get different outcomes.
 Agreement == \A c \in Clients : seen[c] \in Outcomes => seen[c] = status
 
-\* An outcome that no client got stays available while the owner is alive.
-KeptForOwner == (status \in Outcomes /\ ~delivered /\ owner_alive) => alive
+\* An outcome that no client got stays available while the owner is alive,
+\* or until the time of the setting :unawaited_promise_timeout is complete.
+KeptForOwner ==
+    (status \in Outcomes /\ ~delivered /\ owner_alive) => (alive \/ cause = "unawaited")
+
+\* The time of the setting :unawaited_promise_timeout stops only a promise
+\* that no client got. After a delivery, the linger time applies.
+UnawaitedOnlyUndelivered == cause = "unawaited" => ~delivered
+
+\* With the setting :unawaited_promise_timeout, a settled promise stops also
+\* when no client gets it and the owner stays alive. Thus fire-and-forget
+\* code in a long process does not keep one process for each promise.
+UnawaitedStops == (Unawaited /\ status \in Outcomes) ~> ~alive
 
 \* A pending promise stays available while the owner is alive. Thus a
 \* different process cannot stop it with an exit signal that it can trap.

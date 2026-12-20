@@ -13,13 +13,14 @@ defmodule Web.RequestSignalTest do
   alias Web.Event
   alias Web.EventTarget
   alias Web.Request
+  alias Web.Test.Signals
 
   @url "https://example.com/"
 
   # The live process of a lazy signal, with no start.
   defp process_of(signal), do: AbortSignal.__listener_pid__(signal)
 
-  defp dependents(signal), do: :sys.get_state(signal.pid).dependents
+  defp dependents(signal), do: Signals.dependents(signal.pid)
 
   defp assert_down(pid) do
     ref = Process.monitor(pid)

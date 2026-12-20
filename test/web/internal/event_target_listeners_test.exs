@@ -1,0 +1,195 @@
+defmodule Web.Internal.EventTargetListenersTest do
+  # The event listener list of `Web.Internal.EventTarget.Listeners`,
+  # compared with a model: a list in the sequence of the adds, with the
+  # steps of the DOM Standard on each item. The model is the simple form of
+  # the steps. The real list keeps maps and trees, so that each step costs
+  # the same time for each size of the list (audit M-10). A listener
+  # belongs to each process that added it (audit L-31).
+  use ExUnit.Case, async: true
+  use ExUnitProperties
+
+  alias Web.Internal.EventTarget.Listeners
+
+  def first(_event), do: :first
+  def second(_event), do: :second
+
+  @callbacks [&__MODULE__.first/1, &__MODULE__.second/1]
+
+  # ---------------------------------------------------------------------------
+  # The model
+  # ---------------------------------------------------------------------------
+
+  defp model_add(model, type, callback, options, owner) do
+    capture = Map.get(options, :capture, false) == true
+
+    if Enum.any?(model.entries, &same?(&1, type, callback, capture)) do
+      entries = Enum.map(model.entries, &add_owner(&1, type, callback, capture, owner))
+      {:exists, %{model | entries: entries}}
+    else
+      entry = %{
+        id: model.next_id,
+        type: type,
+        callback: callback,
+        capture: capture,
+        passive: Map.get(options, :passive, false) == true,
+        once: Map.get(options, :once, false) == true,
+        owners: MapSet.new([owner])
+      }
+
+      {{:added, entry.id},
+       %{model | entries: model.entries ++ [entry], next_id: model.next_id + 1}}
+    end
+  end
+
+  defp add_owner(entry, type, callback, capture, owner) do
+    if same?(entry, type, callback, capture),
+      do: %{entry | owners: MapSet.put(entry.owners, owner)},
+      else: entry
+  end
+
+  defp same?(entry, type, callback, capture),
+    do: entry.type == type and entry.callback === callback and entry.capture == capture
+
+  defp model_run(model, {:add, type, callback, options}, client),
+    do: model_add(model, type, callback, options, client)
+
+  defp model_run(model, {:remove, type, callback, capture}, _client),
+    do: {:ok, %{model | entries: Enum.reject(model.entries, &same?(&1, type, callback, capture))}}
+
+  defp model_run(model, {:remove_id, id}, _client),
+    do: {:ok, %{model | entries: Enum.reject(model.entries, &(&1.id == id))}}
+
+  defp model_run(model, {:clone, type}, _client) do
+    {for(%{type: ^type} = entry <- model.entries, do: Map.take(entry, [:id, :capture, :passive])),
+     model}
+  end
+
+  defp model_run(model, {:begin, id}, _client) do
+    case Enum.find(model.entries, &(&1.id == id)) do
+      nil ->
+        {:removed, model}
+
+      entry ->
+        model =
+          if entry.once,
+            do: %{model | entries: Enum.reject(model.entries, &(&1.id == id))},
+            else: model
+
+        callback =
+          if entry.callback == :handler,
+            do: Map.get(model.handlers, entry.type),
+            else: entry.callback
+
+        {{:ok, callback}, model}
+    end
+  end
+
+  defp model_run(model, {:set_handler, type, nil}, _client) do
+    entries = Enum.reject(model.entries, &(&1.type == type and &1.callback == :handler))
+    {:ok, %{model | entries: entries, handlers: Map.delete(model.handlers, type)}}
+  end
+
+  defp model_run(model, {:set_handler, type, callback}, client) do
+    model = %{model | handlers: Map.put(model.handlers, type, callback)}
+    {_reply, model} = model_add(model, type, :handler, %{}, client)
+    {:ok, model}
+  end
+
+  defp model_run(model, {:get_handler, type}, _client),
+    do: {Map.get(model.handlers, type), model}
+
+  defp model_remove_owner(model, owner) do
+    entries = Enum.map(model.entries, &%{&1 | owners: MapSet.delete(&1.owners, owner)})
+    {gone, kept} = Enum.split_with(entries, &(MapSet.size(&1.owners) == 0))
+    types = for %{callback: :handler, type: type} <- gone, do: type
+    %{model | entries: kept, handlers: Map.drop(model.handlers, types)}
+  end
+
+  # ---------------------------------------------------------------------------
+  # The operations
+  # ---------------------------------------------------------------------------
+
+  defp operation do
+    type = member_of(["a", "b"])
+    callback = member_of(@callbacks)
+    client = member_of([0, 1, 2])
+    id = integer(0..12)
+
+    options =
+      fixed_map(%{capture: boolean(), passive: boolean(), once: boolean()})
+
+    frequency([
+      {6, tuple({constant(:request), tuple({constant(:add), type, callback, options}), client})},
+      {2,
+       tuple({constant(:request), tuple({constant(:remove), type, callback, boolean()}), client})},
+      {1, tuple({constant(:request), tuple({constant(:remove_id), id}), client})},
+      {2, tuple({constant(:request), tuple({constant(:clone), type}), client})},
+      {3, tuple({constant(:request), tuple({constant(:begin), id}), client})},
+      {2,
+       tuple(
+         {constant(:request),
+          tuple({constant(:set_handler), type, one_of([constant(nil), callback])}), client}
+       )},
+      {1, tuple({constant(:request), tuple({constant(:get_handler), type}), client})},
+      {1, tuple({constant(:remove_owner), client})}
+    ])
+  end
+
+  property "each step gives the list, the answer, and the owners of the model" do
+    clients = for _ <- 1..3, do: spawn(fn -> Process.sleep(:infinity) end)
+    on_exit(fn -> Enum.each(clients, &Process.exit(&1, :kill)) end)
+
+    check all(operations <- list_of(operation(), max_length: 30), max_runs: 300) do
+      start = {Listeners.new(), %{entries: [], handlers: %{}, next_id: 0}, %{}}
+
+      {_list, _model, monitors} =
+        Enum.reduce(operations, start, fn operation, {list, model, monitors} ->
+          before = Listeners.owners(list)
+          {list, model} = run(operation, list, model, clients)
+
+          # The owners whose listeners changed are in `touched`: the
+          # monitors of the other processes do not change.
+          {touched, _list} = Listeners.take_touched(list)
+          after_step = Listeners.owners(list)
+          changed = MapSet.symmetric_difference(before, after_step)
+          assert MapSet.subset?(changed, MapSet.new(touched))
+
+          {list, monitors} = Listeners.monitor_owners(list, monitors)
+          assert list.touched == []
+          assert MapSet.new(Map.keys(monitors)) == after_step
+
+          assert Listeners.entries(list) == model.entries
+          assert list.handlers == model.handlers
+          assert Listeners.empty?(list) == (model.entries == [])
+
+          assert after_step ==
+                   model.entries
+                   |> Enum.map(& &1.owners)
+                   |> Enum.reduce(MapSet.new(), &MapSet.union/2)
+
+          for owner <- clients, do: assert(Listeners.owner?(list, owner) == owner in after_step)
+          {list, model, monitors}
+        end)
+
+      Enum.each(monitors, fn {_pid, ref} -> Process.demonitor(ref, [:flush]) end)
+    end
+  end
+
+  defp run({:request, request, client}, list, model, clients) do
+    client = Enum.at(clients, client)
+    {reply, list} = Listeners.handle(list, request, client)
+    {model_reply, model} = model_run(model, request, client)
+    assert reply == model_reply
+    {list, model}
+  end
+
+  defp run({:remove_owner, client}, list, model, clients) do
+    client = Enum.at(clients, client)
+    {Listeners.remove_owner(list, client), model_remove_owner(model, client)}
+  end
+
+  test "a request that the list does not know changes nothing" do
+    list = Listeners.new()
+    assert Listeners.handle(list, :unknown, self()) == {{:error, :unknown_request}, list}
+  end
+end

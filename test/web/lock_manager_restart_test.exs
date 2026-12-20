@@ -8,6 +8,7 @@ defmodule Web.LockManagerRestartTest do
 
   alias Web.DOMException
   alias Web.LockManager
+  alias Web.Test.ReportForwarder
   alias Web.Test.Signals
 
   @manager Web.Internal.LockManager
@@ -59,7 +60,9 @@ defmodule Web.LockManagerRestartTest do
     stopped = LockManager.request(stopped_name, trapping(:stopped))
     stopped_pid = started(:stopped)
 
-    # A callback that does not trap exits stops with the lock manager.
+    # A callback that does not trap exits stops with the lock manager. When
+    # the new lock manager sees its stop, its promise rejects: no code
+    # awaits that promise, thus the rejection has no report.
     test = self()
 
     _killed =
@@ -67,6 +70,7 @@ defmodule Web.LockManagerRestartTest do
         send(test, {:started, :killed, self()})
         receive(do: (:never -> :ok))
       end)
+      |> ReportForwarder.mark_handled()
 
     killed_pid = started(:killed)
     killed_monitor = Process.monitor(killed_pid)

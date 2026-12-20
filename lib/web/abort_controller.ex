@@ -9,7 +9,8 @@ defmodule Web.AbortController do
 
   The signal is a process. It stops after the abort, and when the process
   that made the controller stops and nothing uses the signal: see
-  `Web.AbortSignal`.
+  `Web.AbortSignal`. Only a process that has the controller can abort the
+  signal: a process that has only the signal cannot.
 
   ## Examples
 
@@ -25,11 +26,16 @@ defmodule Web.AbortController do
       false
   """
 
-  defstruct [:signal]
+  defstruct [:signal, :key]
 
-  @typedoc "A controller. The field `signal` is the signal of the controller."
+  @typedoc """
+  A controller. The field `signal` is the signal of the controller. The
+  field `key` is private: only a process with the controller can abort the
+  signal.
+  """
   @type t :: %__MODULE__{
-          signal: Web.AbortSignal.t()
+          signal: Web.AbortSignal.t(),
+          key: reference() | nil
         }
 
   @doc """
@@ -46,11 +52,8 @@ defmodule Web.AbortController do
       :ok
   """
   def new do
-    {:ok, pid} = Web.AbortSignal.start_link()
-
-    %__MODULE__{
-      signal: %Web.AbortSignal{aborted: false, reason: nil, pid: pid, ref: make_signal_ref(pid)}
-    }
+    {signal, key} = Web.AbortSignal.__new__()
+    %__MODULE__{signal: signal, key: key}
   end
 
   @doc """
@@ -68,13 +71,7 @@ defmodule Web.AbortController do
       iex> Web.AbortController.abort(controller, :manual_cancel)
       :ok
   """
-  def abort(%__MODULE__{signal: signal}, reason \\ Web.DOMException.abort_error()) do
-    Web.AbortSignal.__signal_abort__(signal, reason)
-  end
-
-  defp make_signal_ref(pid) do
-    pid
-    |> :sys.get_state()
-    |> Map.fetch!(:ref)
+  def abort(%__MODULE__{} = controller, reason \\ Web.DOMException.abort_error()) do
+    Web.AbortSignal.__signal_abort__(controller, reason)
   end
 end

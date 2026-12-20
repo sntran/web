@@ -428,8 +428,20 @@ defmodule Web.TLA.ModelCheckTest do
       assert_violates(SpecModel.check("AbortSignal", bug("dependent_not_kept")), "KeptForUse")
     end
 
+    test "a store that keeps the reason of an abort with no limit is found" do
+      assert_violates(SpecModel.check("AbortSignal", bug("reason_forever")), "ReasonIsRemoved")
+    end
+
     test "a signal that stays after the steps of the abort is found" do
       assert_violates(SpecModel.check("AbortSignal", bug("keeps_after_abort")), "AbortedStops")
+    end
+
+    test "a store that removes the reason while the steps of the abort run is found" do
+      assert_violates(SpecModel.check("AbortSignal", bug("sweep_running")), "ReadIsRight")
+    end
+
+    test "a read that does not look at the life of the process of the signal is found" do
+      assert_violates(SpecModel.check("AbortSignal", bug("read_no_alive_check")), "ReadIsRight")
     end
   end
 
@@ -533,16 +545,24 @@ defmodule Web.TLA.ModelCheckTest do
       assert_holds(SpecModel.check("AbortTimeouts"))
     end
 
-    test "a timeout that does not wait for the earlier timeouts is found" do
+    test "an abort that does not wait for the abort that runs is found" do
       assert_violates(SpecModel.check("AbortTimeouts", bug("no_wait")), "InSequence")
     end
 
-    test "a timeout that does not wait for an earlier timeout with the same time is found" do
-      assert_violates(SpecModel.check("AbortTimeouts", bug("strict_compare")), "InSequence")
+    test "a sequence with no rule for the same end time is found" do
+      assert_violates(SpecModel.check("AbortTimeouts", bug("unordered_ties")), "InSequence")
     end
 
-    test "a timeout that waits for a later timeout is found" do
-      assert_violates(SpecModel.check("AbortTimeouts", bug("wait_for_later")), "Aborts")
+    test "a maker that does not start a new server is found" do
+      assert_violates(SpecModel.check("AbortTimeouts", bug("no_restart")), "Aborts")
+    end
+
+    test "a server that does not look at the sequence after a signal stopped is found" do
+      assert_violates(SpecModel.check("AbortTimeouts", bug("no_check_after_drop")), "Aborts")
+    end
+
+    test "a server that stays with no timeout is found" do
+      assert_violates(SpecModel.check("AbortTimeouts", bug("stays_when_empty")), "Stops")
     end
   end
 
@@ -560,6 +580,10 @@ defmodule Web.TLA.ModelCheckTest do
         SpecModel.check("EventTarget", bug("keep_dead_listeners")),
         "ListenersOfLive"
       )
+    end
+
+    test "a listener that belongs only to the process that added it first is found" do
+      assert_violates(SpecModel.check("EventTarget", bug("first_owner")), "KeptForAdder")
     end
 
     test "a target that stops while it has a listener is found" do
@@ -3057,6 +3081,13 @@ defmodule Web.TLA.ModelCheckTest do
       assert_violates(web_locks([bug("forged_abort") | @locks_forge]), "AbortOnlyBySignal")
     end
 
+    # The cast that stops a subscription must have the token of the answer
+    # of the signal. A lock manager that drops the answer of a request that
+    # does not wait leaves its subscription at the process of the signal.
+    test "a lock manager that drops the answer of a stopped subscription is found" do
+      assert_violates(web_locks([bug("drop_answer")]), "SubscriptionEnds")
+    end
+
     # M-8 of the security audit: the lock manager called the process of the
     # signal, and each lock of the node waited for it.
     test "a lock manager that waits for the answer of a signal is found" do
@@ -3192,6 +3223,22 @@ defmodule Web.TLA.ModelCheckTest do
 
     test "an interval that starts its next timer after a clear is found" do
       assert_violates(SpecModel.check("Timers", bug("skip_rearms")), "Quiet")
+    end
+
+    test "a clear that does not cancel the Erlang timer is found" do
+      assert_violates(SpecModel.check("Timers", bug("no_cancel")), "Quiet")
+    end
+
+    test "a timer that stays after the stop of its holder is found" do
+      assert_violates(SpecModel.check("Timers", bug("no_monitor")), "Quiet")
+    end
+
+    test "a host that stays with no timer is found" do
+      assert_violates(SpecModel.check("Timers", bug("stays_idle")), "HostStops")
+    end
+
+    test "a host that stops while a process of an interval runs is found" do
+      assert_violates(SpecModel.check("Timers", bug("drop_running")), "InHost")
     end
   end
 

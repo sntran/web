@@ -837,15 +837,14 @@ All notable changes to this project are documented in this file.
   message and no new process. `tla/Promise.tla` specifies the reports.
 - `Web.set_timeout/3`, `Web.set_interval/3`, `Web.clear_timeout/1`, and
   `Web.clear_interval/1`: the timers of the HTML Standard, as thin
-  wrappers of the timers of Erlang. The handle is an opaque term, and the
-  library keeps no table of timers. The callback runs in a new short
-  process, in the `Web.AsyncContext` snapshot of the call, for the same
-  global object as the caller. Two callbacks of one interval never run at
-  the same time, and the timers of a caller that stopped do not fire. An
-  exception of a callback is reported as with `Web.report_error/1`. With
-  the event loop of a host, the callback is a task of the event loop. The
-  library has no clamp of nested timers to 4 ms. `tla/Timers.tla`
-  specifies the timers.
+  wrappers of the timers of Erlang. The handle is an opaque term. The
+  callback runs in a new short process, in the `Web.AsyncContext` snapshot
+  of the call, for the same global object as the caller. Two callbacks of
+  one interval never run at the same time, and the timers of a caller that
+  stopped do not fire. An exception of a callback is reported as with
+  `Web.report_error/1`. With the event loop of a host, the callback is a
+  task of the event loop. A timeout of less than 4 ms at a timer nesting
+  level of more than 5 is 4 ms. `tla/Timers.tla` specifies the timers.
 - The base64 and the hex of ECMAScript 2026 for `Web.Uint8Array`:
   `to_base64/2` (`:alphabet`, `:omit_padding`), `to_hex/1`,
   `from_base64/2` (`:alphabet`, `:last_chunk_handling`), `from_hex/1`,
@@ -3253,6 +3252,96 @@ All notable changes to this project are documented in this file.
   not UTF-8, which a parse of the body changed to U+FFFD. Now `append/4`
   and a parse give the same entries, as `Web.URLSearchParams` does (found
   in the check of the audit item about non-UTF-8 text).
+- Only the controller can abort a signal of `Web.AbortController.new/0`,
+  and only a source can abort a signal of `Web.AbortSignal.any/1`. Before,
+  each process with the signal could abort it with a message to its
+  process, with a reason that it selected. Now each message that changes
+  the state of a signal, or of the store of an event target, has a
+  reference that only the right process knows, or comes from a monitor of
+  that process: an abort, the end of an abort, an unsubscribe, the release
+  of a lazy signal, and a message `:DOWN`. Before, a wrong message `:DOWN`
+  removed the listeners of a live process, a wrong message `:abort_done`
+  stopped a signal before its listeners ran, and a stray message stopped
+  the store of an event target or a lazy signal. Now the signal and the
+  store ignore each message that they do not know, and a message
+  `:timeout` from a different process does not stop them before the end
+  of the linger time. The node has no trust boundary between its
+  processes: these rules make the processes robust against a wrong
+  message, not against a process that wants to do harm (audit second-pass
+  Informational 3).
+- `Web.AbortSignal.timeout/1` costs the same time and memory for each
+  signal. Before, each new signal kept the list of the earlier timeouts of
+  its process, and the process looked at each earlier timeout: 4,000
+  timeouts of one process took 570 ms and 174 MiB. Now one server for each
+  process keeps the timeouts that wait in a tree, in the sequence of their
+  end times, with one Erlang timer for each timeout: 4,000 timeouts take
+  46 ms and 17 MiB (the processes of the signals). The server aborts the
+  signals one at a time, as the tasks of one event loop: a signal aborts
+  after each signal that the process made before it with the same or a
+  shorter time, as "run steps after a timeout" of the HTML Standard
+  specifies.
+  A listener that does not return now also delays the later timeouts of
+  that process with a longer time. The server stops when no timeout waits.
+  Before, a message `{:abort_signal_timeout, reason}` from each process
+  aborted the signal of a timeout with that reason; now only the timer of
+  the server ends a timeout. `tla/AbortTimeouts.tla` specifies the server
+  (audit M-9).
+- An add, a remove, and the call of each listener in a dispatch cost the
+  same time for each number of listeners of an event target or a signal.
+  Before, the process of the target looked at each listener for each of
+  these steps, and at each owner for each request: 4,000 listeners of
+  `Web.EventTarget.new/0` took 528 ms to add and 721 ms to dispatch, and
+  4,000 listeners and abort algorithms of a signal had the same quadratic
+  cost. Now the list keeps its listeners in maps and in a tree for each
+  type, and the process changes only the monitors of the owners whose
+  listeners changed: 4,000 listeners take 20 ms to add and 9 ms to
+  dispatch. The sequence of the listeners and the rules of the DOM
+  Standard do not change: a listener that a dispatch adds does not run in
+  that dispatch, and a listener that it removes does not run (audit M-10).
+- `Web.AbortSignal.any/1` costs the same time for each number of signals
+  that depend on a source. Before, the source put each new signal in its
+  list in the sequence in which the signals were made: 8,000 calls on one
+  source took 3.2 s, 19.8 times the time of 2,000 calls. Now the source
+  keeps its dependent signals in a tree with that sequence: 8,000 calls
+  take 287 ms, 4.3 times the time of 2,000 calls. A source also ignores a
+  second add of the same signal. The signal of `any/1` still stays while
+  the process that made it is alive, as a signal of
+  `Web.AbortController.new/0` (audit M-11).
+- A listener of a target of `Web.EventTarget.new/0` or of a signal belongs
+  to each process that added it. Before, a process that added a listener
+  with the same type, callback, and capture as a listener of a different
+  process did not add it, and the listener went away when that different
+  process stopped. Now the listener also belongs to the second process,
+  and goes away only when each process that it belongs to stopped. An
+  event handler, such as `onabort`, has the same rule.
+  `tla/EventTarget.tla` has the owners of each listener, and the bug
+  value "first_owner" (audit L-31).
+- The store of the reasons of the aborted signals is a protected table:
+  only its process writes to it. The process of a signal keeps its reason
+  with a call, and the key of the row has the pid of that process: a
+  different process cannot change the reason of a signal. Before, the
+  table was public, and each process could change the reason that
+  `Web.AbortSignal.reason/1` gives for each signal. Each row now has an
+  end time: with the linger time `:infinity`, the reason stays for
+  5000 ms, as a signal with no use does. Before, each abort with that
+  linger time added a row that stayed: 10,000 aborts left 10,001 rows.
+  The store ignores each message that it does not know, and only its own
+  timer starts a sweep. Each process can still read the table: the BEAM
+  has no boundary for a read in one node (audit L-32).
+- The timers of `Web.set_timeout/3` and `Web.set_interval/3` have the
+  timer nesting level of the HTML Standard: a timeout of less than 4 ms at
+  a nesting level of more than 5 is 4 ms. Before, `set_interval(f, 0)` ran
+  344,465 callbacks in a second. Now it runs approximately 200. With no
+  event loop, one process for each caller, the host, keeps the Erlang
+  timers of the caller. The host stops when the caller stops, and when it
+  has no timer. Before, the timers of a process that stopped stayed in the
+  timer server of the node until their end: 20,000 timers grew its heap
+  from 3 KiB to 4,972 KiB, for up to 24.8 days. Now these timers go away
+  with the host, and the timer server does not grow. A clear also cancels
+  the next timer of an interval, and the host ignores each message that it
+  does not know. With an event loop, the timers stay in the event loop, as
+  before. `tla/Timers.tla` has the host, and the bug values "no_cancel",
+  "no_monitor", "stays_idle", and "drop_running" (audit L-33).
 - The host parser of `Web.URL` follows the URL Standard. Only a host that
   starts with `[` is an IPv6 address. After the percent-decode, a host
   with `:`, `[`, or `]` is a failure. Thus `http://%3A%3A1/`,
@@ -3589,6 +3678,49 @@ All notable changes to this project are documented in this file.
   bytes for each chunk in addition to the chunk. Each transfer of a stream
   adds one process to a chain, as the cross-realm streams of the Standard
   do. The behavior does not change (audit second-pass Informational 10).
+- The lock manager of the Web Locks API stops each subscription to the
+  process of a signal with the token that the answer of that process
+  gives. When a request stops to wait before the answer, the lock manager
+  sends the cast with the token when the answer comes: each subscription
+  of the lock manager ends at the process of the signal. An abort message
+  ends a request that waits only when the store of the reasons has the
+  reason that the process of the signal of that request wrote. Thus a
+  process that makes a signal with the reference of a different signal,
+  and with a process of its own, aborts only the requests with its own
+  process. When the process of a signal stops before its answer, the lock
+  manager removes the subscription from the subscriptions that wait for
+  an answer: before, each one stayed in the state of the lock manager.
+  `tla/WebLocks.tla` has the token, the property
+  SubscriptionEnds, and the bug value "drop_answer" (audit M-6, M-8, and
+  second-pass Informational 3).
+- `Web.AbortSignal.throw_if_aborted/1`, `Web.AbortSignal.aborted?/1`, and
+  `Web.AbortSignal.reason/1` do not wait for the process of the signal, as
+  the getters of the DOM Standard read a flag. Before, `throw_if_aborted/1`
+  made two calls to the process: a process that did not answer stopped
+  the caller for 10,001 ms, for example the caller of
+  `Web.LockManager.request/3`, and then the call raised an "AbortError",
+  but the signal did not abort. `aborted?/1` and `reason/1` waited
+  5,000 ms, and gave `true` and an "AbortError". Now each one reads the
+  store of the reasons and the life of the process, in less than 1 ms:
+  10,000 reads of a signal cost 1 ms, not 17 ms. The store keeps the
+  reason of a signal while its process is alive, thus also while the
+  steps of an abort run after the linger time, and it keeps only one
+  expired row of a process that is alive. A signal on a different node
+  gets one call. Also, an abort message of the signal in the mailbox of
+  the caller does not change the result, and stays there: before, the
+  read took it, and a signal that did not abort gave the reason of the
+  message. `tla/AbortSignal.tla` has the action Read, the invariant
+  ReadIsRight, and the bug values "sweep_running" and
+  "read_no_alive_check" (audit M-8).
+- The listener process of a `Web.MessagePort` and of a
+  `Web.BroadcastChannel`, and the callback process of the
+  `Web.PerformanceObserver` callbacks, run a task, and stop, only with the
+  key of their owner. Before, each process
+  that knew the pid could give it a task: the process ran the function of
+  the task, and fired its event as a trusted event. A cast `:stop` from
+  each process stopped the events of the port. Now a task and a stop
+  without the key have no effect. The key is the gate of the target, that
+  only the owner has (audit second-pass Informational 3).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

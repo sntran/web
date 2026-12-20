@@ -3,10 +3,6 @@ defmodule Web.AbortSignalTest do
 
   import Web.Test.Dynamic, only: [dynamic: 1]
 
-  test "child_spec exposes the signal starter" do
-    assert %{start: {Web.AbortSignal, :start_link, []}} = Web.AbortSignal.child_spec(nil)
-  end
-
   test "token subscriptions handle abort messages and idle checks" do
     assert :ok = Web.AbortSignal.receive_abort(%{type: :token, token: :token}, 0, true)
 
@@ -161,11 +157,16 @@ defmodule Web.AbortSignalTest do
     assert Web.AbortSignal.reason(pre_aborted) == :manual
   end
 
-  test "reason/1 can read a queued reason from a live signal subscription" do
+  # The read uses the state of the signal, not a message in the mailbox of
+  # the caller: the signal did not abort, and the message stays.
+  test "reason/1 does not read an abort message in the mailbox of the caller" do
     controller = Web.AbortController.new()
-    send(self(), {:abort, controller.signal.ref, :queued_reason})
+    ref = controller.signal.ref
+    send(self(), {:abort, ref, :queued_reason})
 
-    assert Web.AbortSignal.reason(controller.signal) == :queued_reason
+    assert Web.AbortSignal.reason(controller.signal) == nil
+    refute Web.AbortSignal.aborted?(controller.signal)
+    assert_received {:abort, ^ref, :queued_reason}
   end
 
   test "timeout/1 aborts the signal after the requested delay" do
@@ -246,19 +247,6 @@ defmodule Web.AbortSignalTest do
              Web.AbortSignal.handle_info({:DOWN, monitor_ref, :process, self(), :normal}, state)
   end
 
-  test "handle_info timeout makes a new process abort the signal" do
-    # The test process has the role of the process of the signal: the new
-    # process asks it to abort.
-    ref = make_ref()
-    state = %{ref: ref, subscribers: %{}}
-
-    assert {:noreply, ^state} =
-             Web.AbortSignal.handle_info({:abort_signal_timeout, :timeout}, state)
-
-    assert_receive {:"$gen_call", from, {:abort, :timeout}}
-    GenServer.reply(from, :already)
-  end
-
   test "receive_abort/3 gives the reason of a token abort" do
     token_subscription = %{type: :token, token: :token}
     send(self(), {:abort, :token, :boom})
@@ -290,11 +278,13 @@ defmodule Web.AbortSignalTest do
     assert catch_error(Web.AbortSignal.throw_if_aborted(controller.signal)) == :boom
   end
 
-  test "throw_if_aborted/1 can consume queued abort messages from a live signal" do
+  test "throw_if_aborted/1 does not take an abort message from the mailbox of the caller" do
     controller = Web.AbortController.new()
-    send(self(), {:abort, controller.signal.ref, :queued_abort})
+    ref = controller.signal.ref
+    send(self(), {:abort, ref, :queued_abort})
 
-    assert catch_error(Web.AbortSignal.throw_if_aborted(controller.signal)) == :queued_abort
+    assert Web.AbortSignal.throw_if_aborted(controller.signal) == :ok
+    assert_received {:abort, ^ref, :queued_abort}
   end
 
   test "receive_abort/3 can observe process down reasons directly" do
@@ -337,7 +327,7 @@ defmodule Web.AbortSignalTest do
     pid =
       spawn(fn ->
         receive do
-          {:"$gen_call", _from, {:abort, _reason}} ->
+          {:"$gen_call", _from, {:abort, _key, _reason}} ->
             exit(:not_a_genserver)
         end
       end)

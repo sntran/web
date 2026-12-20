@@ -7,6 +7,7 @@ defmodule Web.AbortSignalLifetimeTest do
 
   alias Web.AbortSignal.Reasons
   alias Web.EventTarget
+  alias Web.Test.Signals
 
   @linger 100
   @count 200
@@ -86,7 +87,7 @@ defmodule Web.AbortSignalLifetimeTest do
     :erlang.trace(store, true, [:receive])
 
     try do
-      assert_receive {:trace, ^store, :receive, :sweep}, 3_000
+      assert_receive {:trace, ^store, :receive, {:sweep, _timer}}, 3_000
     after
       :erlang.trace(store, false, [:receive])
     end
@@ -180,15 +181,19 @@ defmodule Web.AbortSignalLifetimeTest do
              end)
     end
 
-    test "stays when the linger time is :infinity" do
+    test "stays for 5000 ms when the linger time is :infinity" do
       Application.put_env(:web, :linger, :infinity)
 
       controller = AbortController.new()
+      signal = controller.signal
+      start = System.monotonic_time(:millisecond)
       assert AbortController.abort(controller, :kept_reason) == :ok
-      assert_down(controller.signal.pid)
+      assert_down(signal.pid)
 
       await_sweep()
-      assert AbortSignal.reason(controller.signal) == :kept_reason
+      assert AbortSignal.reason(signal) == :kept_reason
+      [{_key, :kept_reason, end_time}] = :ets.lookup(Reasons, {signal.ref, signal.pid})
+      assert (end_time - start) in 5_000..(System.monotonic_time(:millisecond) - start + 5_000)
     end
 
     test "a signal with no use stays for the handoff time when the linger time is :infinity" do
@@ -211,7 +216,9 @@ defmodule Web.AbortSignalLifetimeTest do
       try do
         ref = make_ref()
         assert Reasons.put(ref, :not_kept) == :ok
-        assert Reasons.get(ref) == nil
+        assert Reasons.get(ref, self()) == nil
+        refute Reasons.member?(ref, self())
+        refute AbortSignal.aborted?(AbortController.new().signal)
       after
         {:ok, _pid} = Supervisor.restart_child(Web.Supervisor, Reasons)
       end
@@ -310,7 +317,7 @@ defmodule Web.AbortSignalLifetimeTest do
       Process.exit(copy, :kill)
       assert_down(pid)
       assert AbortSignal.__listener_pid__(signal) == nil
-      assert eventually(fn -> :sys.get_state(controller.signal.pid).dependents == [] end)
+      assert eventually(fn -> Signals.dependents(controller.signal.pid) == [] end)
     end
 
     test "stops after the linger time when its owner stops and it has no listener" do

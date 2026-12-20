@@ -8,6 +8,7 @@ defmodule Web.EventTargetTest do
 
   alias Web.AsyncContext.Snapshot
   alias Web.Internal.EventTarget.Dispatch
+  alias Web.Internal.EventTarget.Listeners
   alias Web.Internal.EventTarget.Runner
   alias Web.Internal.EventTarget.Store
   alias Web.Test.ReportForwarder
@@ -49,7 +50,13 @@ defmodule Web.EventTargetTest do
         send(test, {event, self(), Web.Event.current_target(event)})
       end)
 
-      :ok = Runner.run_task(system.runner, task(system, {__MODULE__, :build_event, ["made", 7]}))
+      :ok =
+        Runner.run_task(
+          system.runner,
+          system.gate,
+          task(system, {__MODULE__, :build_event, ["made", 7]})
+        )
+
       runner = system.runner
       assert_receive {%Web.CustomEvent{type: "made", detail: 7} = event, ^runner, %Target{}}
       # The listener process fires the event: the event stays trusted.
@@ -59,6 +66,7 @@ defmodule Web.EventTargetTest do
       :ok =
         Runner.run_task(
           system.runner,
+          system.gate,
           task(system, {__MODULE__, :build_event, ["made", 8]}, {self(), :one})
         )
 
@@ -76,6 +84,7 @@ defmodule Web.EventTargetTest do
       :ok =
         Runner.run_task(
           system.runner,
+          system.gate,
           task(system, {__MODULE__, :build_nothing, []}, {self(), :none})
         )
 
@@ -86,6 +95,7 @@ defmodule Web.EventTargetTest do
           :ok =
             Runner.run_task(
               system.runner,
+              system.gate,
               task(system, {__MODULE__, :build_failure, []}, {self(), :failed})
             )
 
@@ -112,12 +122,19 @@ defmodule Web.EventTargetTest do
       :ok =
         Runner.run_task(
           system.runner,
+          system.gate,
           task(system, {__MODULE__, :build_event, ["made", 1]}, {self(), :one})
         )
 
       assert_receive {:event_returned, :one}
 
-      :ok = Runner.run_task(system.runner, task(system, {__MODULE__, :build_event, ["made", 2]}))
+      :ok =
+        Runner.run_task(
+          system.runner,
+          system.gate,
+          task(system, {__MODULE__, :build_event, ["made", 2]})
+        )
+
       _state = :sys.get_state(system.runner)
       refute_received %Web.CustomEvent{}
     end
@@ -133,7 +150,7 @@ defmodule Web.EventTargetTest do
       assert {:messages, []} = Process.info(runner, :messages)
 
       Process.unlink(runner)
-      :ok = Runner.stop(runner)
+      :ok = Runner.stop(runner, system.gate)
       assert_receive {:DOWN, ^monitor, :process, ^runner, :normal}
       # The store stops with the listener process.
       assert_receive {:DOWN, ^store_monitor, :process, _store, :normal}
@@ -179,7 +196,7 @@ defmodule Web.EventTargetTest do
              )
 
       refute_received :called
-      assert :sys.get_state(system.store).listeners.entries == []
+      assert Listeners.entries(:sys.get_state(system.store).listeners) == []
     end
 
     test "a signal that aborts after the check of the add removes the listener" do
@@ -187,7 +204,7 @@ defmodule Web.EventTargetTest do
       signal = %Web.AbortSignal{pid: spawn_link(&late_abort_signal/0), ref: make_ref()}
 
       add(system, "x", fn -> :ok end, %{signal: signal})
-      assert :sys.get_state(system.store).listeners.entries == []
+      assert Listeners.entries(:sys.get_state(system.store).listeners) == []
 
       # A second add of the same listener is not added again, and adds no
       # abort algorithm.
@@ -196,8 +213,8 @@ defmodule Web.EventTargetTest do
       callback = fn -> :ok end
       add(system, "x", callback, %{signal: controller.signal})
       add(system, "x", callback, %{signal: controller.signal})
-      assert [_listener] = :sys.get_state(system.store).listeners.entries
-      assert [_algorithm] = :sys.get_state(controller.signal.pid).algorithms
+      assert [_listener] = Listeners.entries(:sys.get_state(system.store).listeners)
+      assert [_algorithm] = :gb_trees.values(:sys.get_state(controller.signal.pid).algorithms)
     end
   end
 
@@ -246,11 +263,11 @@ defmodule Web.EventTargetTest do
   # when the store asks for its abort algorithm.
   defp late_abort_signal do
     receive do
-      {:"$gen_call", from, {:subscribe, _pid}} ->
-        GenServer.reply(from, :ok)
+      {:"$gen_call", from, :subscribe} ->
+        GenServer.reply(from, {:ok, make_ref()})
         late_abort_signal()
 
-      {:"$gen_cast", {:unsubscribe, _pid}} ->
+      {:"$gen_cast", {:unsubscribe, _pid, _token}} ->
         late_abort_signal()
 
       {:"$gen_call", from, {:add_algorithm, _algorithm}} ->

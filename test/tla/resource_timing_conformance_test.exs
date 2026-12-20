@@ -438,7 +438,7 @@ defmodule Web.TLA.ResourceTimingConformanceTest do
   defp tasks(runner) do
     {:messages, messages} = Process.info(runner, :messages)
 
-    for {:"$gen_cast", {:task, %{build: {_module, function, _args}}}} <- messages,
+    for {:"$gen_cast", {:task, _gate, %{build: {_module, function, _args}}}} <- messages,
         do: kind(function)
   end
 

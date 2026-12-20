@@ -112,7 +112,7 @@ defmodule Web.AbortSignalEventTest do
         AbortSignal.reason(signal),
         AbortSignal.__add_algorithm__(signal, {Kernel, :send, [me, :algorithm]}),
         GenServer.call(signal.pid, :sources),
-        GenServer.call(signal.pid, {:add_dependent, AbortController.new().signal})
+        GenServer.call(signal.pid, {:add_dependent, AbortController.new().signal, make_ref()})
       })
     end)
 
@@ -220,8 +220,10 @@ defmodule Web.AbortSignalEventTest do
     assert_receive {:locked, _locked}
     assert catch_exit(Web.Promise.await(pipe)) == :why
 
-    assert AbortSignal.__signal_abort_later__(AbortSignal.abort(), :x) == :ok
-    assert AbortSignal.__signal_abort__(AbortSignal.abort(), :x) == :ok
+    # A controller whose signal has no process changes nothing.
+    controller = %AbortController{signal: AbortSignal.abort()}
+    assert AbortSignal.__signal_abort_later__(controller, :x) == :ok
+    assert AbortSignal.__signal_abort__(controller, :x) == :ok
   end
 
   describe "AbortSignal.any/1" do
@@ -252,7 +254,7 @@ defmodule Web.AbortSignalEventTest do
       second = AbortSignal.any([first])
 
       assert :sys.get_state(second.pid).sources == [controller.signal]
-      assert :sys.get_state(controller.signal.pid).dependents == [first, second]
+      assert Signals.dependents(controller.signal.pid) == [first, second]
     end
 
     test "a reentrant abort of a second source does not abort the dependent signal again" do
@@ -316,42 +318,181 @@ defmodule Web.AbortSignalEventTest do
   end
 
   describe "AbortSignal.timeout/1" do
-    # The time of each timeout is long: the test sends the message of the
-    # timer itself. Thus no time limit is in the test.
-    test "a new process runs the listeners, after the earlier timeouts of the process" do
-      me = self()
+    # The times of these timeouts are long: the test sends the message of a
+    # timer to the server of the timeouts itself. Thus no time limit is in
+    # the test.
+    test "a new process runs the listeners, in the sequence of the end times" do
+      test = self()
       first = AbortSignal.timeout(1_000_000)
       second = AbortSignal.timeout(1_000_000)
       longer = AbortSignal.timeout(2_000_000)
-      shorter = AbortSignal.timeout(999_999)
+      shorter = AbortSignal.timeout(500_000)
 
-      # A timeout waits for the earlier timeouts with the same or a shorter
-      # time.
-      assert :sys.get_state(second.pid).timeout_after == [first.pid]
+      for {name, signal} <- [first: first, second: second, shorter: shorter] do
+        EventTarget.add_event_listener(signal, "abort", fn ->
+          send(test, {name, self()})
+        end)
+      end
 
-      assert Enum.sort(:sys.get_state(longer.pid).timeout_after) ==
-               Enum.sort([first.pid, second.pid])
+      # A timeout that started later, with an earlier end time, does not
+      # wait for the earlier timeouts.
+      end_timeout(shorter)
+      assert_receive {:shorter, _runner}
 
-      assert :sys.get_state(shorter.pid).timeout_after == []
-
-      EventTarget.add_event_listener(second, "abort", fn event ->
-        send(me, {:second, AbortSignal.reason(event.target)})
-      end)
-
-      # The time of the second signal is complete, but the first signal did
-      # not abort yet: the second one waits for it.
-      :erlang.trace(second.pid, true, [:procs])
-      send(second.pid, {:abort_signal_timeout, :timeout})
-      assert_receive {:trace, _signal, :spawn, waiter, _call}
-      await_function(waiter, {AbortSignal, :await_stop, 1})
+      # The time of the second timeout ended, but the first timeout with
+      # the same time did not abort yet: the second one waits for it.
+      end_timeout(second)
       refute AbortSignal.aborted?(second)
 
-      send(first.pid, {:abort_signal_timeout, :first})
-      assert_receive {:second, :timeout}
-      assert AbortSignal.reason(first) == :first
-
-      Enum.each([longer, shorter], &Process.exit(&1.pid, :kill))
+      end_timeout(first)
+      assert_receive {:first, first_runner}
+      assert_receive {:second, second_runner}
+      refute first_runner in [test, first.pid]
+      refute second_runner in [test, second.pid]
+      assert AbortSignal.reason(first).name == "TimeoutError"
+      refute AbortSignal.aborted?(longer)
+      Process.exit(longer.pid, :kill)
     end
+
+    test "a timeout waits until the listeners of the timeout before it returned" do
+      test = self()
+      first = AbortSignal.timeout(1_000_000)
+      second = AbortSignal.timeout(1_000_000)
+
+      EventTarget.add_event_listener(first, "abort", fn ->
+        send(test, {:first, self()})
+
+        receive do
+          :continue -> :ok
+        end
+      end)
+
+      EventTarget.add_event_listener(second, "abort", fn -> send(test, :second) end)
+
+      end_timeout(first)
+      assert_receive {:first, runner}
+      end_timeout(second)
+      refute_received :second
+      refute AbortSignal.aborted?(second)
+
+      send(runner, :continue)
+      assert_receive :second
+    end
+
+    test "a timeout does not wait for a signal that stopped with no abort" do
+      test = self()
+      first = AbortSignal.timeout(1_000_000)
+      second = AbortSignal.timeout(1_000_000)
+      EventTarget.add_event_listener(second, "abort", fn -> send(test, :second) end)
+
+      end_timeout(second)
+      refute_received :second
+      Process.exit(first.pid, :kill)
+      assert_receive :second
+    end
+
+    test "the timers end in the sequence of their end times" do
+      test = self()
+
+      for {name, ms} <- [later: 20, first: 0, second: 0] do
+        signal = AbortSignal.timeout(ms)
+        EventTarget.add_event_listener(signal, "abort", fn -> send(test, name) end)
+      end
+
+      assert_receive :first
+      assert_receive :second
+      refute_received :later
+      assert_receive :later
+    end
+
+    test "a timeout does not end before its time" do
+      test = self()
+
+      for ms <- [0, 1, 2, 3, 5, 8] do
+        start = System.monotonic_time()
+        signal = AbortSignal.timeout(ms)
+
+        EventTarget.add_event_listener(signal, "abort", fn ->
+          send(test, {:ended, ms, System.monotonic_time() - start})
+        end)
+      end
+
+      for ms <- [0, 1, 2, 3, 5, 8] do
+        assert_receive {:ended, ^ms, elapsed}
+        assert elapsed >= System.convert_time_unit(ms, :millisecond, :native)
+      end
+    end
+
+    test "the server stops with no timeout, and the next timeout starts a new one" do
+      signal = AbortSignal.timeout(0)
+      server = server()
+      assert_down(server)
+      assert AbortSignal.aborted?(signal)
+
+      signal = AbortSignal.timeout(0)
+      assert server() != server
+      assert_down(server())
+      assert AbortSignal.aborted?(signal)
+    end
+
+    test "the timeouts of a process do not wait for the timeouts of a different process" do
+      test = self()
+
+      {other, _signal} =
+        spawn_with_result(fn ->
+          signal = AbortSignal.timeout(0)
+
+          EventTarget.add_event_listener(signal, "abort", fn ->
+            send(test, {:other, self()})
+
+            receive do
+              :continue -> :ok
+            end
+          end)
+        end)
+
+      assert_receive {:other, runner}
+      signal = AbortSignal.timeout(0)
+      EventTarget.add_event_listener(signal, "abort", fn -> send(test, :mine) end)
+      assert_receive :mine
+      send(runner, :continue)
+      Process.exit(other, :kill)
+    end
+  end
+
+  defp server, do: Process.get({Web.Internal.AbortTimeouts, :server})
+
+  # The time of the timeout of the signal ended: the test sends the message
+  # of its timer to the server, and waits until the server handled it.
+  defp end_timeout(signal) do
+    server = server()
+
+    {_key, timeout} =
+      server
+      |> :sys.get_state()
+      |> Map.fetch!(:timeouts)
+      |> :gb_trees.to_list()
+      |> Enum.find(fn {_key, timeout} -> timeout.controller.signal.pid == signal.pid end)
+
+    send(server, {:timeout, timeout.timer, :end})
+    _state = :sys.get_state(server)
+    :ok
+  end
+
+  defp spawn_with_result(fun) do
+    test = self()
+
+    pid =
+      spawn(fn ->
+        send(test, {:result, fun.()})
+
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    assert_receive {:result, result}
+    {pid, result}
   end
 
   defp await_queue(pid, length, attempts \\ 200) do
@@ -362,22 +503,14 @@ defmodule Web.AbortSignalEventTest do
     end
   end
 
-  defp await_function(pid, function, attempts \\ 200) do
-    cond do
-      Process.info(pid, :current_function) == {:current_function, function} -> :ok
-      attempts == 0 -> flunk("the process does not wait in #{inspect(function)}")
-      true -> Process.sleep(5) && await_function(pid, function, attempts - 1)
-    end
-  end
-
   # A process with the role of the process of a source signal.
   defp fake_source(add_dependent_reply) do
     receive do
-      {:"$gen_call", from, {:subscribe, _pid}} ->
-        GenServer.reply(from, :ok)
+      {:"$gen_call", from, :subscribe} ->
+        GenServer.reply(from, {:ok, make_ref()})
         fake_source(add_dependent_reply)
 
-      {:"$gen_cast", {:unsubscribe, _pid}} ->
+      {:"$gen_cast", {:unsubscribe, _pid, _token}} ->
         fake_source(add_dependent_reply)
 
       {:"$gen_call", _from, :sources} when add_dependent_reply == :exit_at_sources ->
@@ -387,10 +520,10 @@ defmodule Web.AbortSignalEventTest do
         GenServer.reply(from, {:ok, nil})
         fake_source(add_dependent_reply)
 
-      {:"$gen_call", _from, {:add_dependent, _signal}} when add_dependent_reply == :stop ->
+      {:"$gen_call", _from, {:add_dependent, _signal, _key}} when add_dependent_reply == :stop ->
         exit(:normal)
 
-      {:"$gen_call", from, {:add_dependent, _signal}} ->
+      {:"$gen_call", from, {:add_dependent, _signal, _key}} ->
         GenServer.reply(from, add_dependent_reply)
         fake_source(add_dependent_reply)
     end

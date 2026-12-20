@@ -438,7 +438,9 @@ pipe, a lock request, the opening handshake of a `WebSocketStream`, and a
 listener. `AbortSignal.timeout/1` aborts with a `TimeoutError`, and
 `AbortSignal.any/1` aborts when one of its signals aborts. A signal is an
 `EventTarget`: the listeners of its event `abort` run in the process that
-aborts it, before `AbortController.abort/2` returns.
+aborts it, before `AbortController.abort/2` returns. `AbortSignal.aborted?/1`,
+`AbortSignal.reason/1`, and `AbortSignal.throw_if_aborted/1` do not wait for
+the process of the signal.
 
 ```elixir
 use Web
@@ -1781,11 +1783,13 @@ binary, and the maximum length of a resizable buffer, have no such limit.
 ### ⏱ Timers, Error Reports, and Locks
 
 `set_timeout/3` and `set_interval/3` are the timers of the HTML Standard, as
-thin wrappers of the timers of Erlang: the library keeps no table, and the
-handle is an opaque term. The callback runs in a new short process, with the
-`AsyncContext` and the group leader of the caller. Two callbacks of one
-interval never run at the same time, and the timers of a process that stops
-do not fire.
+thin wrappers of the timers of Erlang, and the handle is an opaque term. The
+callback runs in a new short process, with the `AsyncContext` and the group
+leader of the caller. Two callbacks of one interval never run at the same
+time. A timeout of less than 4 ms at a timer nesting level of more than 5 is
+4 ms, as the Standard specifies. With no event loop, one process for each
+caller keeps the Erlang timers of the caller, and stops when the caller
+stops: the timers of a process that stops go away, and do not fire.
 
 ```elixir
 use Web
@@ -2200,8 +2204,8 @@ easy to make and hard to find with an example test:
 | `LazyStream.tla`     | The copies of a body in memory share one state: the bytes go out one time, and a copy that stops does not take them. A look at the state changes nothing. |
 | `ByteTee.tla`        | The tee of a byte stream: each read of a branch ends, and no buffer is lost. |
 | `AbortSteps.tla`     | The steps "signal abort": the dependent signals, the algorithms, then the events. |
-| `AbortTimeouts.tla`  | The timeouts of one process abort in their sequence. |
-| `EventTarget.tla`    | The listener steps of each event target, a dispatch, and the lifetime of a target of `EventTarget.new()`. |
+| `AbortTimeouts.tla`  | The timeouts of one process abort one at a time, in their sequence. |
+| `EventTarget.tla`    | The listener steps of each event target, a dispatch, the owners of a listener, and the lifetime of a target of `EventTarget.new()`. |
 | `FormDataParser.tla` | The live parser of a multipart form: each call gets an answer and does not wait for the reader of a file, each file keeps its bytes, a file part ends, and a file stream starts only for a caller of the file and stops when the iteration goes past it. |
 | `AbortSignal.tla`    | Subscriptions, the abort message, and the stop of a signal. |
 | `LazySignal.tla`     | The signal of a request: no process until a listener needs one, one process for all the copies, and the listener of each copy runs at the abort. |
@@ -2222,7 +2226,7 @@ easy to make and hard to find with an example test:
 | `Http2Settings.tla`  | The SETTINGS rules of an HTTP/2 connection: the time limit for the acknowledgement with no timer, the first value of SETTINGS_NO_RFC7540_PRIORITIES, and PRIORITY_UPDATE as an error. |
 | `MessagePort.tla`    | The port message queue, the start, the transfer, the close, and the answers of other processes to the server of a port. |
 | `EventLoop.tla`      | The events of a `WebSocket` and an `EventSource` as tasks of the event loop of a host: one task at a time, in their sequence, each listener gets each event, and no event after the stop of the holder or of the event loop. |
-| `Timers.tla`         | The timers of `set_timeout/3` and `set_interval/3`: no callback after a clear or after the stop of the caller, one callback of an interval at a time, and the repeats of an interval. |
+| `Timers.tla`         | The timers of `set_timeout/3` and `set_interval/3`: no callback after a clear or after the stop of the caller, one callback of an interval at a time, the repeats of an interval, and the host of the timers of a caller, which cancels the timer of a clear and stops with the caller. |
 | `StreamTransfer.tla` | The transfer of a stream: the chunks in their sequence, the close, the cancel, the abort, and the error on the two sides, a chunk that cannot be cloned, and the stop of each process. |
 | `WebLocks.tla`       | The lock manager of the Web Locks API: one holder of an exclusive lock, no shared holder with an exclusive holder, the grant order, `steal`, `if_available`, the abort by a signal, the stops of a client and of a callback, an add to the queue in constant time, the count of the shared locks, the requests of each client, the messages of other processes, the subscription to a signal with no wait, and a stop of the lock manager. |
 | `BroadcastChannel.tla` | The channels of one name, with a channel that is slow.   |

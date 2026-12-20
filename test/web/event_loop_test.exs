@@ -472,11 +472,14 @@ defmodule Web.EventLoopTest do
       # abort when the process of the request subscribes.
       source =
         spawn_link(fn ->
-          receive do: ({:"$gen_call", from, {:subscribe, _pid}} -> GenServer.reply(from, :ok))
-          receive do: ({:"$gen_cast", {:unsubscribe, _pid}} -> :ok)
+          receive do
+            {:"$gen_call", from, :subscribe} -> GenServer.reply(from, {:ok, make_ref()})
+          end
+
+          receive do: ({:"$gen_cast", {:unsubscribe, _pid, _token}} -> :ok)
 
           receive do
-            {:"$gen_call", from, {:subscribe, _pid}} -> GenServer.reply(from, {:error, :aborted})
+            {:"$gen_call", from, :subscribe} -> GenServer.reply(from, {:error, :aborted})
           end
         end)
 

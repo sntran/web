@@ -3,41 +3,43 @@ defmodule Web.Internal.Timer do
 
   # The timers of the HTML Standard: `Web.set_timeout/3`,
   # `Web.set_interval/3`, `Web.clear_timeout/1`, and `Web.clear_interval/1`.
-  # A timer is a thin wrapper of an Erlang timer: the library keeps no
-  # table and starts no process while a timer waits. The specification is
+  # A timer is a thin wrapper of an Erlang timer. The specification is
   # `tla/Timers.tla`.
   #
   # ## The handle
   #
-  # The handle is `{tref, gate}`: the reference of the Erlang timer, and an
-  # `:atomics` array with one slot. The slot is 0 while the timer is
-  # active, and a clear sets it to 1. The clear also cancels the Erlang
-  # timer: the steps "clear" of the Standard remove the entry from the map
-  # of active timers, and the task that the timer queued earlier then does
-  # nothing. The gate is this map for one timer: the task reads it when it
-  # runs. Thus a clear needs no message to the timer, and the handle of a
-  # timeout and of an interval is the same kind of term.
-  #
-  # The handle has the reference of the first Erlang timer only. After a
-  # callback of an interval, a clear does not cancel the next Erlang timer:
-  # that timer ends at its time, and its process reads the gate and ends.
+  # The handle is `{server, gate}`. With no event loop, the server is the
+  # host of the holder: the process that keeps the Erlang timer. With an
+  # event loop, it is the reference of the Erlang timer. The gate is an
+  # `:atomics` array with one slot. The slot is 0 while the timer is active,
+  # and a clear sets it to 1. The clear also cancels the Erlang timer: the
+  # steps "clear" of the Standard remove the entry from the map of active
+  # timers, and the task that the timer queued earlier then does nothing.
+  # The gate is this map for one timer: the task reads it when it runs.
+  # Thus the handle of a timeout and of an interval is the same kind of
+  # term.
   #
   # ## Plain Elixir
   #
-  # With no event loop, `:timer.apply_after/4` starts a new short process
-  # at the time of the timer (`fire/1`). The process acts for the global
-  # object of the caller (see "The global object"), and runs the callback
-  # in the `Web.AsyncContext` snapshot of the call. An interval starts its
-  # next timer after the end of its callback: thus two callbacks of one
-  # interval never run at the same time, and the next timeout counts from
-  # the end of the callback, as the Standard repeats the timer
-  # initialization steps after the task. The callbacks of two timers run in
-  # different processes, at the same time.
+  # With no event loop, one process for each holder, the host
+  # (`Web.Internal.Timer.Host`), keeps the Erlang timers of the holder. At
+  # the time of a timer, the host starts a new short process (`fire/1`).
+  # The process acts for the global object of the caller (see "The global
+  # object"), and runs the callback in the `Web.AsyncContext` snapshot of
+  # the call. An interval starts its next timer in the same host after the
+  # end of its callback: thus two callbacks of one interval never run at
+  # the same time, and the next timeout counts from the end of the
+  # callback, as the Standard repeats the timer initialization steps after
+  # the task. The callbacks of two timers run in different processes, at
+  # the same time.
   #
-  # The Erlang timers of `:timer.apply_after/4` do not stop with the caller.
-  # Thus the process of the timer first reads the gate, and tells if the
-  # holder is alive (`Process.alive?/1`): a timer of a holder that stopped
-  # does not run its callback, and an interval stops.
+  # The host monitors the holder, and stops when the holder stops: the
+  # Erlang timers of the holder stop with it. A clear tells the host, and
+  # the host cancels the Erlang timer of the gate, also the next timer of
+  # an interval. The host reads the gate when it gets the next timer of an
+  # interval. Before the callback, the process of a timer also reads the
+  # gate, and tells if the holder is alive (`Process.alive?/1`): a timer of
+  # a holder that stopped does not run its callback.
   #
   # ## An event loop
   #
@@ -48,6 +50,7 @@ defmodule Web.Internal.Timer do
   # that runs now. The Erlang timers of one process send their messages in
   # the sequence of their ends, and two timers with the same end in the
   # sequence of their start: the sequence of "run steps after a timeout".
+  # The Erlang timers of the event loop stop with the event loop.
   #
   # ## The global object
   #
@@ -60,15 +63,21 @@ defmodule Web.Internal.Timer do
   #
   # ## The nesting level
   #
-  # The Standard sets a timeout of less than 4 ms to 4 ms when the timer
-  # nesting level is more than 5. The Standard also lets a timer wait more
-  # than its timeout, thus a program cannot see the clamp, other than in
-  # the time that it takes. The library does not clamp.
+  # The timer nesting level of a task is in the process dictionary of the
+  # process of the task: 0 in each other process. The timer initialization
+  # steps set a timeout of less than 4 ms to 4 ms when that level is more
+  # than 5, and give the task of the timer the level plus 1. An interval
+  # does these steps again in its task: thus after 5 callbacks, an interval
+  # of 0 ms waits 4 ms.
 
   alias Web.AsyncContext.Snapshot
   alias Web.Internal.EventLoop
   alias Web.Internal.PerformanceTimeline
   alias Web.Internal.Report
+  alias Web.Internal.Timer.Host
+
+  # The timer nesting level of the task that runs in this process.
+  @nesting {__MODULE__, :nesting}
 
   defstruct [
     :callback,
@@ -80,11 +89,15 @@ defmodule Web.Internal.Timer do
     :gate,
     :leader,
     :host,
-    :timeline
+    :timeline,
+    nesting: 0
   ]
 
-  @typedoc "The handle of a timer: the Erlang timer, and the gate."
-  @type handle :: {:timer.tref() | reference(), :atomics.atomics_ref()}
+  @typedoc """
+  The handle of a timer: the host with no event loop, or the reference of
+  the Erlang timer of the event loop, and the gate.
+  """
+  @type handle :: {pid() | reference(), :atomics.atomics_ref()}
 
   @type t :: %__MODULE__{}
 
@@ -129,13 +142,19 @@ defmodule Web.Internal.Timer do
   defp timeout!(timeout),
     do: raise(Web.TypeError, "The timeout must be a number, got: #{inspect(timeout)}")
 
-  defp arm(%__MODULE__{host: nil} = timer) do
-    {:ok, tref} = :timer.apply_after(timer.timeout, __MODULE__, :fire, [timer])
-    tref
+  # The timer initialization steps, from the step of the nesting level:
+  # the timeout of a timer at a nesting level of more than 5 is 4 ms at
+  # least, and the task of the timer has the next nesting level.
+  defp arm(timer) do
+    nesting = Process.get(@nesting, 0)
+    timeout = if nesting > 5 and timer.timeout < 4, do: 4, else: timer.timeout
+    schedule(%{timer | nesting: nesting + 1}, timeout)
   end
 
-  defp arm(%__MODULE__{host: {loop, _fire}} = timer),
-    do: EventLoop.task_after(loop, timer.timeout, {__MODULE__, :fire, [timer]})
+  defp schedule(%__MODULE__{host: nil} = timer, timeout), do: Host.arm(timer, timeout)
+
+  defp schedule(%__MODULE__{host: {loop, _fire}} = timer, timeout),
+    do: EventLoop.task_after(loop, timeout, {__MODULE__, :fire, [timer]})
 
   @doc """
   The steps "clear": the timer is no longer active. A handle that is not
@@ -144,21 +163,14 @@ defmodule Web.Internal.Timer do
   @spec clear(handle() | nil) :: :ok
   def clear(nil), do: :ok
 
-  def clear({tref, gate}) do
+  def clear({server, gate}) do
     :ok = :atomics.put(gate, 1, 1)
-    cancel(tref)
+    cancel(server, gate)
   end
 
-  # A timeout of 0 ms with no event loop starts its process at once: it has
-  # no Erlang timer, and its process reads the gate.
-  defp cancel({:instant, _ref}), do: :ok
+  defp cancel(host, gate) when is_pid(host), do: Host.clear(host, gate)
 
-  defp cancel({:once, _ref} = tref) do
-    {:ok, :cancel} = :timer.cancel(tref)
-    :ok
-  end
-
-  defp cancel(ref) when is_reference(ref) do
+  defp cancel(ref, _gate) when is_reference(ref) do
     :erlang.cancel_timer(ref, async: true, info: false)
   end
 
@@ -171,15 +183,22 @@ defmodule Web.Internal.Timer do
     if active?(timer) do
       enter(timer)
       run(timer)
-      if timer.repeat and active?(timer), do: arm(timer)
+      if timer.repeat, do: rearm(timer)
     end
 
     :ok
   end
 
+  # With no event loop, the host reads the gate when it gets the next
+  # timer: a clear that comes first, also from the callback, leaves no
+  # timer. With an event loop, the process reads the gate and the holder.
+  defp rearm(%__MODULE__{host: nil} = timer), do: arm(timer)
+  defp rearm(timer), do: if(active?(timer), do: arm(timer))
+
   defp active?(timer), do: :atomics.get(timer.gate, 1) == 0 and Process.alive?(timer.holder)
 
   defp enter(timer) do
+    _previous = Process.put(@nesting, timer.nesting)
     true = Process.group_leader(self(), timer.leader)
     :ok = Web.Promise.put_owner(timer.holder)
     if timer.host, do: :ok = EventLoop.enter(timer.host)

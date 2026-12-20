@@ -130,7 +130,7 @@ defmodule Web.TLA.AbortStepsConformanceTest do
       monitor = Process.monitor(dep.pid)
       Process.exit(Process.get({__MODULE__, :maker}), :kill)
       assert_receive {:DOWN, ^monitor, :process, _pid, _reason}, 2_000
-      eventually(fn -> :sys.get_state(system.signal.pid).dependents == [] end)
+      eventually(fn -> Signals.dependents(system.signal.pid) == [] end)
       Process.delete({__MODULE__, :dep})
       SpecModel.step!(model, "DepExpire")
     else
@@ -162,7 +162,7 @@ defmodule Web.TLA.AbortStepsConformanceTest do
   end
 
   defp abort(:later, model, system) do
-    :ok = AbortSignal.__signal_abort_later__(system.signal, :my_reason)
+    :ok = AbortSignal.__signal_abort_later__(system.controller, :my_reason)
 
     # The signal is aborted when the call returns. A new process does the
     # steps.

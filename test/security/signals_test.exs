@@ -1,0 +1,1019 @@
+defmodule Web.Security.SignalsTest do
+  # The security tests of the abort signals, the event targets, and the
+  # timers. Each test asserts the safe behavior.
+  #
+  # The node has no trust boundary between its processes. These tests make
+  # sure that a wrong message, from a process that is not the right party,
+  # does not change the state of a signal or of a target, and does not stop
+  # it. Some tests change the linger time of the application: thus the
+  # module is not async.
+  use ExUnit.Case, async: false
+  use ExUnitProperties
+
+  alias Web.AbortController
+  alias Web.AbortSignal
+  alias Web.AbortSignal.Reasons
+  alias Web.Event
+  alias Web.EventTarget
+  alias Web.Internal.AbortTimeouts
+  alias Web.Test.Cost
+  alias Web.Test.Signals
+
+  setup do
+    previous = Application.get_env(:web, :linger)
+
+    on_exit(fn ->
+      if previous == nil,
+        do: Application.delete_env(:web, :linger),
+        else: Application.put_env(:web, :linger, previous)
+    end)
+  end
+
+  # ---------------------------------------------------------------------------
+  # Helpers
+  # ---------------------------------------------------------------------------
+
+  # A process that stays until the test stops it.
+  defp stay, do: spawn(fn -> Process.sleep(:infinity) end)
+
+  # Runs `fun` in a new process that stays, and returns the result.
+  defp in_process(fun) do
+    test = self()
+
+    pid =
+      spawn(fn ->
+        send(test, {:result, fun.()})
+        Process.sleep(:infinity)
+      end)
+
+    assert_receive {:result, result}
+    {pid, result}
+  end
+
+  # Sends a message to the process, and waits until the process handled it.
+  defp deliver(pid, {:call, request}) do
+    GenServer.call(pid, request)
+  catch
+    :exit, reason -> {:exit, reason}
+  end
+
+  defp deliver(pid, {:cast, request}), do: deliver_and_sync(pid, {:"$gen_cast", request})
+  defp deliver(pid, {:info, message}), do: deliver_and_sync(pid, message)
+
+  defp deliver_and_sync(pid, message) do
+    send(pid, message)
+    _state = :sys.get_state(pid)
+    :ok
+  end
+
+  defp assert_down(pid) do
+    monitor = Process.monitor(pid)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}, 2_000
+  end
+
+  # Waits until the clock is after `end_time`: the test waits for the time,
+  # not for a process.
+  defp pass_time(end_time) do
+    if System.monotonic_time(:millisecond) > end_time, do: :ok, else: pass_time(end_time)
+  end
+
+  # The store of the reasons does a sweep now.
+  defp sweep_reasons do
+    store = Process.whereis(Reasons)
+    deliver(store, {:info, {:sweep, :sys.get_state(store)}})
+  end
+
+  # Runs `fun` while the process does not answer.
+  defp while_suspended(pid, fun) do
+    true = :erlang.suspend_process(pid)
+
+    try do
+      fun.()
+    after
+      true = :erlang.resume_process(pid)
+    end
+  end
+
+  # A controller whose signal has a listener of `abort` that waits for
+  # `:go`. The process that aborts sends `{:in_steps, pid}` to the test.
+  defp controller_with_slow_steps do
+    controller = AbortController.new()
+    test = self()
+
+    EventTarget.add_event_listener(controller.signal, "abort", fn _event ->
+      send(test, {:in_steps, self()})
+
+      receive do
+        :go -> :ok
+      end
+    end)
+
+    controller
+  end
+
+  # Wrong messages for the process of a signal. `others` are processes
+  # that the messages name.
+  defp signal_message(others) do
+    pid = member_of(others)
+    ref = constant(:wrong) |> map(fn _ -> make_ref() end)
+
+    one_of([
+      tuple({constant(:call), tuple({constant(:abort), constant(:forged)})}),
+      tuple({constant(:call), tuple({constant(:abort), ref, constant(:forged)})}),
+      tuple({constant(:call), tuple({constant(:abort), ref, constant(:forged), pid})}),
+      tuple({constant(:call), tuple({constant(:abort_dependent), ref, constant(:forged), pid})}),
+      tuple({constant(:call), tuple({constant(:set_sources), ref, constant([])})}),
+      tuple({constant(:call), tuple({constant(:timeout_after), ref, constant([])})}),
+      tuple({constant(:call), tuple({constant(:listeners), constant(:unknown)})}),
+      tuple({constant(:call), constant(:unknown)}),
+      tuple({constant(:cast), constant(:abort_done)}),
+      tuple({constant(:cast), tuple({constant(:abort_done), ref})}),
+      tuple({constant(:cast), tuple({constant(:unsubscribe), pid, ref})}),
+      tuple({constant(:cast), tuple({constant(:release), pid, ref})}),
+      tuple({constant(:cast), constant(:unknown)}),
+      tuple(
+        {constant(:info), tuple({constant(:DOWN), ref, constant(:process), pid, constant(:x)})}
+      ),
+      tuple({constant(:info), constant(:timeout)}),
+      tuple({constant(:info), tuple({constant(:abort_signal_timeout), constant(:forged)})}),
+      tuple({constant(:info), constant(:unknown)})
+    ])
+  end
+
+  # ---------------------------------------------------------------------------
+  # Wrong messages to a signal
+  # ---------------------------------------------------------------------------
+
+  describe "a process that has only the signal" do
+    test "cannot abort it with the abort message of the controller" do
+      controller = AbortController.new()
+      signal = controller.signal
+
+      assert GenServer.call(signal.pid, {:abort, :forged}) == :denied
+      assert GenServer.call(signal.pid, {:abort, make_ref(), :forged}) == :denied
+      assert GenServer.call(signal.pid, {:abort, make_ref(), :forged, self()}) == :denied
+      refute AbortSignal.aborted?(signal)
+
+      # A controller with a wrong key changes nothing.
+      forged = %AbortController{signal: signal, key: make_ref()}
+      assert AbortController.abort(forged, :forged) == :ok
+      assert AbortSignal.__signal_abort_later__(forged, :forged) == :ok
+      refute AbortSignal.aborted?(signal)
+
+      assert AbortController.abort(controller, :real) == :ok
+      assert AbortSignal.reason(signal) == :real
+    end
+
+    test "cannot abort a signal of any/1 with the message of a source" do
+      controller = AbortController.new()
+      dependent = AbortSignal.any([controller.signal])
+
+      assert GenServer.call(dependent.pid, {:abort_dependent, make_ref(), :forged, self()}) ==
+               :denied
+
+      assert GenServer.call(dependent.pid, {:set_sources, make_ref(), []}) == :denied
+      refute AbortSignal.aborted?(dependent)
+
+      # The sources of the signal did not change: a new signal of any/1
+      # still depends on the source.
+      second = AbortSignal.any([dependent])
+      assert AbortController.abort(controller, :real) == :ok
+      assert AbortSignal.reason(dependent) == :real
+      assert AbortSignal.reason(second) == :real
+    end
+
+    test "cannot stop the signal before the listeners of its abort run" do
+      controller = AbortController.new()
+      signal = controller.signal
+      test = self()
+
+      EventTarget.add_event_listener(signal, "abort", fn ->
+        # The process of the signal gets a wrong message `:abort_done`
+        # during the abort.
+        deliver(signal.pid, {:cast, :abort_done})
+        deliver(signal.pid, {:cast, {:abort_done, make_ref()}})
+        send(test, :first)
+      end)
+
+      EventTarget.add_event_listener(signal, "abort", fn -> send(test, :second) end)
+
+      assert AbortController.abort(controller, :real) == :ok
+      assert_received :first
+      assert_received :second
+    end
+
+    test "cannot remove the subscription of a different process" do
+      controller = AbortController.new()
+      signal = controller.signal
+      test = self()
+
+      subscriber =
+        spawn(fn ->
+          {:ok, subscription} = AbortSignal.subscribe(signal)
+          send(test, :subscribed)
+          send(test, AbortSignal.receive_abort(subscription, :infinity, true))
+        end)
+
+      assert_receive :subscribed
+      deliver(signal.pid, {:cast, {:unsubscribe, subscriber, make_ref()}})
+      deliver(signal.pid, {:cast, {:unsubscribe, subscriber}})
+      assert Map.has_key?(:sys.get_state(signal.pid).subscribers, subscriber)
+
+      assert AbortController.abort(controller, :real) == :ok
+      assert_receive {:error, :aborted, :real}
+    end
+
+    test "cannot release the keep of a lazy signal by a different process" do
+      controller = AbortController.new()
+      lazy = AbortSignal.__dependent__(controller.signal)
+      test = self()
+
+      AbortSignal.__with_process__(lazy, :aborted, fn pid ->
+        deliver(pid, {:cast, {:release, self(), make_ref()}})
+        deliver(pid, {:cast, {:release, stay(), make_ref()}})
+        send(test, {:keepers, :sys.get_state(pid).keepers})
+      end)
+
+      assert_received {:keepers, keepers}
+      assert Map.has_key?(keepers, self())
+      assert AbortController.abort(controller, :real) == :ok
+    end
+
+    test "cannot stop a signal with no use before the linger time" do
+      Application.put_env(:web, :linger, 100)
+      {owner, controller} = in_process(&AbortController.new/0)
+      signal = controller.signal
+      stop_owner(signal.pid, owner)
+
+      # The signal has no use when it got the stop of its owner. A message
+      # `:timeout` from a different process does not stop it.
+      assert :sys.get_state(signal.pid).owner_down?
+      deliver(signal.pid, {:info, :timeout})
+      assert Process.alive?(signal.pid)
+
+      # The signal stops after the linger time.
+      assert_down(signal.pid)
+    end
+
+    property "cannot change the state of the signal with a wrong message" do
+      check all(
+              messages <-
+                list_of(signal_message([:owner, :listener, :subscriber]), max_length: 12),
+              max_runs: 50
+            ) do
+        test = self()
+        controller = AbortController.new()
+        signal = controller.signal
+
+        {listener, _signal} =
+          in_process(fn ->
+            EventTarget.add_event_listener(signal, "abort", fn event ->
+              send(test, {:listener, AbortSignal.reason(event.target)})
+            end)
+          end)
+
+        {subscriber, {:ok, _subscription}} = in_process(fn -> AbortSignal.subscribe(signal) end)
+        names = %{owner: self(), listener: listener, subscriber: subscriber}
+
+        for message <- messages do
+          message = put_in_pid(message, names)
+          deliver(signal.pid, message)
+        end
+
+        assert Process.alive?(signal.pid)
+        refute AbortSignal.aborted?(signal)
+        state = :sys.get_state(signal.pid)
+        assert Map.has_key?(state.subscribers, subscriber)
+        assert Map.has_key?(state.monitors, listener)
+
+        assert AbortController.abort(controller, :real) == :ok
+        assert_received {:listener, :real}
+        refute_received {:listener, _reason}
+        Enum.each([listener, subscriber], &Process.exit(&1, :kill))
+      end
+    end
+  end
+
+  defp put_in_pid({kind, message}, names) when is_tuple(message) do
+    message = message |> Tuple.to_list() |> Enum.map(&Map.get(names, &1, &1)) |> List.to_tuple()
+    {kind, message}
+  end
+
+  defp put_in_pid(message, _names), do: message
+
+  # ---------------------------------------------------------------------------
+  # The timeouts of a process (audit M-9)
+  # ---------------------------------------------------------------------------
+
+  describe "the timeouts of a process" do
+    # Before the fix, each timeout kept the list of the earlier timeouts of
+    # its process, and the process looked at each earlier timeout: 4,000
+    # timeouts cost 570 ms and 174 MiB.
+    test "cost linear time, and the state of a signal does not grow" do
+      {small_cost, small_size} = timeouts_cost(1_000)
+      {large_cost, large_size} = timeouts_cost(2_000)
+
+      assert large_cost < 2.5 * small_cost,
+             "1,000 timeouts cost #{small_cost} reductions, 2,000 cost #{large_cost}"
+
+      assert large_size == small_size
+    end
+
+    test "only the maker adds a timeout to its server" do
+      signal = AbortSignal.timeout(1_000_000)
+      server = Process.get({AbortTimeouts, :server})
+      controller = AbortController.new()
+      request = {:add, controller, System.monotonic_time(:millisecond), :forged}
+
+      assert from_other_process(fn -> deliver(server, {:call, request}) end) == :denied
+      assert map_size(:sys.get_state(server).timers) == 1
+      refute AbortSignal.aborted?(controller.signal)
+      Process.exit(signal.pid, :kill)
+    end
+
+    property "the server ignores each message that it does not know" do
+      check all(
+              messages <-
+                list_of(
+                  one_of([
+                    tuple({constant(:info), term()}),
+                    tuple({constant(:cast), term()}),
+                    tuple({constant(:other_call), term()}),
+                    tuple({constant(:info), constant(:timer)}),
+                    tuple({constant(:info), constant(:down)})
+                  ]),
+                  max_length: 8
+                ),
+              max_runs: 50
+            ) do
+        test = self()
+        signal = AbortSignal.timeout(1_000_000)
+        EventTarget.add_event_listener(signal, "abort", fn -> send(test, :listener) end)
+        server = Process.get({AbortTimeouts, :server})
+
+        for message <- messages do
+          case message do
+            {:other_call, request} ->
+              from_other_process(fn -> deliver(server, {:call, request}) end)
+
+            {:info, :timer} ->
+              deliver(server, {:info, {:timeout, make_ref(), :end}})
+
+            {:info, :down} ->
+              deliver(server, {:info, {:DOWN, make_ref(), :process, signal.pid, :forged}})
+
+            message ->
+              deliver(server, message)
+          end
+        end
+
+        state = :sys.get_state(server)
+        assert [{_key, %{ended: false} = timeout}] = :gb_trees.to_list(state.timeouts)
+        refute_received :listener
+
+        send(server, {:timeout, timeout.timer, :end})
+        assert_receive :listener
+        assert_down(server)
+      end
+    end
+  end
+
+  # The reductions of the process that makes `count` timeouts and of its
+  # server, and the size of the state of the last signal.
+  defp timeouts_cost(count) do
+    test = self()
+
+    maker_cost =
+      Cost.reductions(fn ->
+        signals =
+          for _ <- 1..count do
+            # A guard: the check stops before it uses too much memory.
+            true = :erlang.memory(:total) < 1_000_000_000
+            AbortSignal.timeout(1_000_000)
+          end
+
+        server = Process.get({AbortTimeouts, :server})
+        {:reductions, server_cost} = Process.info(server, :reductions)
+        size = :erts_debug.size(:sys.get_state(List.last(signals).pid))
+        send(test, {:timeouts, server_cost, size, signals})
+      end)
+
+    assert_receive {:timeouts, server_cost, size, signals}
+    Enum.each(signals, &Process.exit(&1.pid, :kill))
+    {maker_cost + server_cost, size}
+  end
+
+  defp from_other_process(fun), do: fun |> Task.async() |> Task.await()
+
+  # ---------------------------------------------------------------------------
+  # The listeners of a target (audit M-10)
+  # ---------------------------------------------------------------------------
+
+  describe "the listeners of a target" do
+    # Before the fix, the process of a target looked at each listener for
+    # each add and for the call of each listener in a dispatch: 4,000
+    # listeners took 528 ms to add and 721 ms to dispatch.
+    test "of an event target cost linear time to add and to dispatch" do
+      {small_add, small_dispatch} = listeners_cost(:target, 1_000)
+      {large_add, large_dispatch} = listeners_cost(:target, 2_000)
+
+      assert large_add < 2.5 * small_add,
+             "1,000 adds cost #{small_add} reductions, 2,000 cost #{large_add}"
+
+      assert large_dispatch < 2.5 * small_dispatch,
+             "a dispatch to 1,000 listeners costs #{small_dispatch} reductions, " <>
+               "to 2,000 #{large_dispatch}"
+    end
+
+    test "of a signal cost linear time to add and to abort" do
+      {small_add, small_abort} = listeners_cost(:signal, 1_000)
+      {large_add, large_abort} = listeners_cost(:signal, 2_000)
+
+      assert large_add < 2.5 * small_add,
+             "1,000 adds cost #{small_add} reductions, 2,000 cost #{large_add}"
+
+      assert large_abort < 2.5 * small_abort,
+             "an abort with 1,000 listeners costs #{small_abort} reductions, " <>
+               "with 2,000 #{large_abort}"
+    end
+  end
+
+  # The reductions of the process of the target for `count` adds of a
+  # listener and of an abort algorithm, and for a dispatch, or the abort
+  # of a signal.
+  defp listeners_cost(kind, count) do
+    {target, fire} =
+      case kind do
+        :target ->
+          target = EventTarget.new()
+          {target, fn -> EventTarget.dispatch_event(target, Event.new("x")) end}
+
+        :signal ->
+          controller = AbortController.new()
+          {controller.signal, fn -> AbortController.abort(controller) end}
+      end
+
+    type = if kind == :signal, do: "abort", else: "x"
+    counter = :counters.new(1, [])
+    start = reductions(target.pid)
+
+    for i <- 1..count do
+      # A guard: the check stops before it uses too much memory.
+      true = :erlang.memory(:total) < 1_000_000_000
+      EventTarget.add_event_listener(target, type, fn -> :counters.add(counter, 1, i) end)
+
+      if kind == :signal,
+        do: :ok = AbortSignal.__add_algorithm__(target, {:counters, :add, [counter, 1, 0]})
+    end
+
+    added = reductions(target.pid)
+
+    # The last listener reads the reductions: the process of a signal
+    # stops after its abort.
+    test = self()
+    pid = target.pid
+    EventTarget.add_event_listener(target, type, fn -> send(test, {:fired, reductions(pid)}) end)
+    fire.()
+    assert_received {:fired, fired}
+    assert :counters.get(counter, 1) == div(count * (count + 1), 2)
+    Process.exit(target.pid, :kill)
+    {added - start, fired - added}
+  end
+
+  defp reductions(pid) do
+    {:reductions, count} = Process.info(pid, :reductions)
+    count
+  end
+
+  # ---------------------------------------------------------------------------
+  # The signals of any/1 (audit M-11)
+  # ---------------------------------------------------------------------------
+
+  describe "the signals of any/1" do
+    # Before the fix, the source put each new signal in its list in the
+    # sequence of the signals: 8,000 calls of any/1 on one source took
+    # 3.2 s, 19.8 times the time of 2,000 calls.
+    test "cost linear time for the source" do
+      small = dependents_cost(1_000)
+      large = dependents_cost(2_000)
+
+      assert large < 2.5 * small,
+             "1,000 signals cost #{small} reductions of the source, 2,000 cost #{large}"
+    end
+
+    test "are in the list of the source one time" do
+      source = AbortController.new().signal
+      dependent = AbortSignal.any([source])
+      assert GenServer.call(source.pid, {:add_dependent, dependent, make_ref()}) == :ok
+      assert Signals.dependents(source.pid) == [dependent]
+    end
+
+    property "abort in the sequence in which they were made" do
+      check all(kinds <- list_of(member_of([:any, :lazy]), min_length: 1, max_length: 8)) do
+        controller = AbortController.new()
+        source = controller.signal
+        test = self()
+
+        # A lazy signal starts its process only for a listener: the test
+        # adds the listeners in the reverse sequence.
+        signals =
+          for {kind, index} <- Enum.with_index(kinds) do
+            signal =
+              case kind do
+                :any -> AbortSignal.any([source])
+                :lazy -> AbortSignal.__dependent__(source)
+              end
+
+            {index, signal}
+          end
+
+        for {index, signal} <- Enum.reverse(signals) do
+          EventTarget.add_event_listener(signal, "abort", fn -> send(test, index) end)
+        end
+
+        # The listeners ran before the abort returned.
+        assert AbortController.abort(controller, :real) == :ok
+        assert events() == Enum.map(signals, &elem(&1, 0))
+      end
+    end
+  end
+
+  defp events do
+    receive do
+      index when is_integer(index) -> [index | events()]
+    after
+      0 -> []
+    end
+  end
+
+  # The reductions of the source for `count` signals of any/1.
+  defp dependents_cost(count) do
+    source = AbortController.new().signal
+    start = reductions(source.pid)
+
+    signals =
+      for _ <- 1..count do
+        # A guard: the check stops before it uses too much memory.
+        true = :erlang.memory(:total) < 1_000_000_000
+        AbortSignal.any([source])
+      end
+
+    cost = reductions(source.pid) - start
+    Enum.each([source | signals], &Process.exit(&1.pid, :kill))
+    cost
+  end
+
+  # ---------------------------------------------------------------------------
+  # The owners of a listener (audit L-31)
+  # ---------------------------------------------------------------------------
+
+  describe "a listener that two processes added" do
+    # Before the fix, the listener belonged only to the process that added
+    # it first: it went away when that process stopped.
+    test "stays on an event target when the first process stops" do
+      target = EventTarget.new()
+      test = self()
+      callback = fn -> send(test, :listener) end
+
+      {first, _target} =
+        in_process(fn -> EventTarget.add_event_listener(target, "x", callback) end)
+
+      EventTarget.add_event_listener(target, "x", callback)
+
+      stop_owner(target.pid, first)
+      {_target, true} = EventTarget.dispatch_event(target, Event.new("x"))
+      assert_received :listener
+      refute_received :listener
+    end
+
+    test "stays on a signal when the first process stops, also as an event handler" do
+      controller = AbortController.new()
+      signal = controller.signal
+      test = self()
+      callback = fn -> send(test, :listener) end
+      handler = fn -> send(test, :handler) end
+
+      {first, _signal} =
+        in_process(fn ->
+          EventTarget.add_event_listener(signal, "abort", callback)
+          AbortSignal.onabort(signal, handler)
+        end)
+
+      EventTarget.add_event_listener(signal, "abort", callback)
+      AbortSignal.onabort(signal, handler)
+
+      stop_owner(signal.pid, first)
+      assert AbortController.abort(controller, :real) == :ok
+      assert_received :listener
+      assert_received :handler
+    end
+
+    test "goes away when the two processes stopped" do
+      target = EventTarget.new()
+      test = self()
+      callback = fn -> send(test, :listener) end
+
+      {first, _target} =
+        in_process(fn -> EventTarget.add_event_listener(target, "x", callback) end)
+
+      {second, _target} =
+        in_process(fn -> EventTarget.add_event_listener(target, "x", callback) end)
+
+      stop_owner(target.pid, first)
+      stop_owner(target.pid, second)
+      {_target, true} = EventTarget.dispatch_event(target, Event.new("x"))
+      refute_received :listener
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # The store of the reasons (audit L-32)
+  # ---------------------------------------------------------------------------
+
+  describe "the store of the reasons" do
+    # Before the fix, the table was public: each process could change the
+    # reason of each signal. With the linger time :infinity, each abort
+    # added a row that stayed.
+    test "does not let a different process change the reason of a signal" do
+      controller = AbortController.new()
+      signal = controller.signal
+      assert Reasons.put(signal.ref, :forged) == :ok
+      assert AbortController.abort(controller, :real) == :ok
+      assert_down(signal.pid)
+      assert Reasons.put(signal.ref, :forged) == :ok
+
+      assert_raise ArgumentError, fn ->
+        :ets.insert(Reasons, {{signal.ref, signal.pid}, :forged, 0})
+      end
+
+      assert AbortSignal.reason(signal) == :real
+    end
+
+    test "ignores each message that it does not know" do
+      store = Process.whereis(Reasons)
+      timer = :sys.get_state(store)
+      assert GenServer.call(store, :unknown) == :denied
+      assert GenServer.call(store, {:put, :not_a_reference, :forged}) == :denied
+
+      for message <- [{:cast, :unknown}, {:info, :sweep}, {:info, {:sweep, make_ref()}}],
+          do: deliver(store, message)
+
+      # A wrong message does not start one more sweep.
+      assert :sys.get_state(store) == timer
+    end
+
+    # With the read of the state of a signal (audit M-8), a row stays while
+    # its process is alive. A process that writes many rows keeps only one
+    # of them after their end time.
+    test "keeps only one expired row of a process that is alive" do
+      Application.put_env(:web, :linger, 0)
+      refs = Enum.map(1..3, fn _index -> make_ref() end)
+      for ref <- refs, do: assert(Reasons.put(ref, :forged) == :ok)
+      gone_ref = make_ref()
+      {writer, :ok} = in_process(fn -> Reasons.put(gone_ref, :gone) end)
+      Process.exit(writer, :kill)
+      assert_down(writer)
+
+      [{_key, :gone, end_time}] = :ets.lookup(Reasons, {gone_ref, writer})
+      pass_time(end_time)
+      sweep_reasons()
+
+      assert Enum.count(refs, &Reasons.member?(&1, self())) == 1
+      refute Reasons.member?(gone_ref, writer)
+    end
+
+    property "keeps each reason for a limited time" do
+      check all(linger <- one_of([integer(0..60_000), constant(:infinity)]), max_runs: 20) do
+        Application.put_env(:web, :linger, linger)
+        controller = AbortController.new()
+        signal = controller.signal
+        start = System.monotonic_time(:millisecond)
+        assert AbortController.abort(controller, :real) == :ok
+        assert_down(signal.pid)
+        elapsed = System.monotonic_time(:millisecond) - start
+        limit = if linger == :infinity, do: 5_000, else: linger
+
+        case :ets.lookup(Reasons, {signal.ref, signal.pid}) do
+          [{_key, :real, end_time}] -> assert (end_time - start) in limit..(limit + elapsed)
+          # A sweep removed the row of a short linger time.
+          [] -> assert limit <= elapsed + 1_000
+        end
+      end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # A read of the state of a signal (audit M-8)
+  # ---------------------------------------------------------------------------
+
+  describe "a read of the state of a signal" do
+    # Before the fix, `throw_if_aborted/1` made two calls to the process of
+    # the signal. A process that did not answer stopped the caller for
+    # 10,001 ms, and then the call raised an "AbortError", but the signal did
+    # not abort. `aborted?/1` and `reason/1` waited 5,000 ms, and gave `true`
+    # and an "AbortError".
+    test "does not wait for the process of a signal that does not answer" do
+      signal = AbortController.new().signal
+
+      {elapsed, results} =
+        while_suspended(signal.pid, fn ->
+          :timer.tc(
+            fn ->
+              {AbortSignal.throw_if_aborted(signal), AbortSignal.aborted?(signal),
+               AbortSignal.reason(signal)}
+            end,
+            :millisecond
+          )
+        end)
+
+      assert results == {:ok, false, nil}
+      assert elapsed < 1_000
+    end
+
+    test "gives the reason while the steps of the abort run, also after the linger time" do
+      Application.put_env(:web, :linger, 0)
+      controller = controller_with_slow_steps()
+      signal = controller.signal
+      aborter = spawn(fn -> AbortController.abort(controller, :slow) end)
+      assert_receive {:in_steps, ^aborter}
+
+      [{_key, :slow, end_time}] = :ets.lookup(Reasons, {signal.ref, signal.pid})
+      pass_time(end_time)
+      sweep_reasons()
+
+      while_suspended(signal.pid, fn ->
+        assert AbortSignal.aborted?(signal)
+        assert AbortSignal.reason(signal) == :slow
+        assert catch_error(AbortSignal.throw_if_aborted(signal)) == :slow
+      end)
+
+      # The process of the signal stops after the steps. The store then
+      # removes the reason, and the reason is the default reason.
+      send(aborter, :go)
+      assert_down(signal.pid)
+      sweep_reasons()
+      refute Reasons.member?(signal.ref, signal.pid)
+      assert AbortSignal.aborted?(signal)
+      assert %Web.DOMException{name: "AbortError"} = AbortSignal.reason(signal)
+    end
+
+    # The store of the reasons is on the node of the signal: a read makes one
+    # call to the process of a signal on a different node.
+    @tag :cluster
+    test "reads a signal on a different node with a call to its process" do
+      {_peer, node} = Web.TestCluster.start_peer()
+      {:ok, owner} = :erpc.call(node, Agent, :start, [AbortController, :new, []])
+      controller = :erpc.call(node, Agent, :get, [owner, Function, :identity, []])
+      signal = controller.signal
+      assert node(signal.pid) == node
+
+      assert AbortSignal.throw_if_aborted(signal) == :ok
+      refute AbortSignal.aborted?(signal)
+      assert AbortSignal.reason(signal) == nil
+
+      assert :erpc.call(node, AbortController, :abort, [controller, :remote]) == :ok
+      assert AbortSignal.aborted?(signal)
+
+      assert %Web.DOMException{name: "AbortError"} =
+               catch_error(AbortSignal.throw_if_aborted(signal))
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # The timers (audit L-33)
+  # ---------------------------------------------------------------------------
+
+  describe "the timers" do
+    # Before the fix, `set_interval(f, 0)` ran 344,465 callbacks in a
+    # second. From the sixth callback, each callback waits 4 ms at least:
+    # thus no more than 5 + 1 + elapsed / 4 ms callbacks run.
+    test "an interval of 0 ms runs no more than one callback in 4 ms" do
+      counter = :counters.new(1, [])
+      start = System.monotonic_time()
+      interval = Web.set_interval(fn -> :counters.add(counter, 1, 1) end, 0)
+      test = self()
+      _timer = Web.set_timeout(fn -> send(test, :done) end, 100)
+      assert_receive :done
+      :ok = Web.clear_interval(interval)
+      elapsed = System.convert_time_unit(System.monotonic_time() - start, :native, :millisecond)
+      assert :counters.get(counter, 1) <= 6 + div(elapsed, 4)
+    end
+
+    # Before the fix, the timers of a process that stopped stayed in the
+    # timer server of the node until their end: 20,000 timers grew its
+    # heap from 3 KiB to 4,972 KiB, for up to 24.8 days.
+    test "the timers of the processes that stopped do not stay" do
+      true = :erlang.memory(:total) < 1_000_000_000
+      test = self()
+
+      hosts =
+        for _count <- 1..2_000 do
+          {pid, monitor} =
+            spawn_monitor(fn ->
+              timer = Web.set_timeout(fn -> :ok end, 3_600_000)
+              send(test, {:timer, self(), timer})
+            end)
+
+          assert_receive {:timer, ^pid, {host, _gate}}
+          assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}
+          host
+        end
+
+      for host <- hosts, do: assert_down(host)
+    end
+
+    test "a host ignores each message that it does not know" do
+      {_holder, timer} = in_process(fn -> Web.set_timeout(fn -> :ok end, 3_600_000) end)
+      {host, _gate} = timer
+      state = :sys.get_state(host)
+      [tref] = Map.keys(state.timers)
+
+      # A timer of a different holder does not go into the host.
+      {_other, {other_host, _other_gate}} =
+        in_process(fn -> Web.set_timeout(fn -> :ok end, 3_600_000) end)
+
+      [other_tref] = Map.keys(:sys.get_state(other_host).timers)
+      other_timer = :sys.get_state(other_host).timers[other_tref]
+      assert GenServer.call(host, {:arm, other_timer, 0}) == :denied
+      assert GenServer.call(host, :unknown) == :denied
+
+      for message <- [
+            {:cast, {:clear, :atomics.new(1, signed: false)}},
+            {:cast, :unknown},
+            {:info, {:timeout, make_ref(), :fire}},
+            {:info, {:timeout, tref, :other}},
+            {:info, {:DOWN, make_ref(), :process, self(), :normal}},
+            {:info, :unknown}
+          ],
+          do: deliver(host, message)
+
+      assert :sys.get_state(host) == state
+      assert is_integer(:erlang.read_timer(tref))
+    end
+
+    property "a host ignores a message that it does not know" do
+      {_holder, {host, _gate}} =
+        in_process(fn -> Web.set_timeout(fn -> :ok end, 3_600_000) end)
+
+      state = :sys.get_state(host)
+
+      check all(
+              message <- term(),
+              kind <- member_of([:call, :cast, :info]),
+              max_runs: 100
+            ) do
+        result = deliver(host, {kind, message})
+        if kind == :call, do: assert(result == :denied)
+        assert :sys.get_state(host) == state
+      end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Wrong messages to the store of an event target
+  # ---------------------------------------------------------------------------
+
+  describe "the store of an event target" do
+    test "keeps the listener of a live process after a wrong message :DOWN" do
+      target = EventTarget.new()
+      test = self()
+
+      {listener, _target} =
+        in_process(fn ->
+          EventTarget.add_event_listener(target, "x", fn -> send(test, :listener) end)
+        end)
+
+      deliver(target.pid, {:info, {:DOWN, make_ref(), :process, listener, :forged}})
+      {_target, true} = EventTarget.dispatch_event(target, Event.new("x"))
+      assert_received :listener
+      Process.exit(listener, :kill)
+    end
+
+    test "keeps a listener of a message port after a wrong message :DOWN" do
+      %{port1: port1, port2: port2} = Web.MessageChannel.new()
+      test = self()
+
+      {listener, _port} =
+        in_process(fn ->
+          Web.EventTarget.add_event_listener(port2, "message", fn event ->
+            send(test, {:message, event.data})
+          end)
+        end)
+
+      store = :sys.get_state(port2.address).target.store
+      deliver(store, {:info, {:DOWN, make_ref(), :process, listener, :forged}})
+      Web.MessagePort.start(port2)
+      Web.MessagePort.post_message(port1, :ping)
+      assert_receive {:message, :ping}
+      Process.exit(listener, :kill)
+    end
+
+    property "ignores each message that it does not know" do
+      check all(
+              messages <-
+                list_of(
+                  one_of([
+                    tuple({constant(:info), term()}),
+                    tuple({constant(:cast), term()}),
+                    tuple({constant(:call), term()}),
+                    tuple({constant(:call), tuple({constant(:listeners), term()})})
+                  ]),
+                  max_length: 8
+                ),
+              max_runs: 50
+            ) do
+        target = EventTarget.new()
+        test = self()
+        EventTarget.add_event_listener(target, "x", fn -> send(test, :listener) end)
+        for message <- messages, do: deliver(target.pid, message)
+
+        assert Process.alive?(target.pid)
+        {_target, true} = EventTarget.dispatch_event(target, Event.new("x"))
+        assert_received :listener
+      end
+    end
+
+    test "cannot stop a target with no use before the linger time" do
+      Application.put_env(:web, :linger, 100)
+      {owner, target} = in_process(&EventTarget.new/0)
+      stop_owner(target.pid, owner)
+      assert_down_when_owner_gone(target)
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # The listener process of a message port (audit second-pass Informational 3)
+  # ---------------------------------------------------------------------------
+
+  # The function of a forged task: it sends a message to the test, and
+  # makes no event.
+  def forged_build(test) do
+    send(test, :forged)
+    nil
+  end
+
+  describe "the listener process of a message port" do
+    # Before the fix, each process could give a task to the listener process
+    # of a port or a channel: the process ran the function of the task, and
+    # fired its event as a trusted event. A cast :stop from each process
+    # stopped the events of the port.
+    property "runs a task and stops only with the key of its owner" do
+      test = self()
+      %{port1: port1, port2: port2} = Web.MessageChannel.new()
+
+      Web.EventTarget.add_event_listener(port2, "message", fn event ->
+        send(test, {:message, event.data})
+      end)
+
+      Web.MessagePort.start(port2)
+      listener = :sys.get_state(port2.address).target.listener
+
+      task = %{
+        build: {__MODULE__, :forged_build, [test]},
+        snapshot: %Web.AsyncContext.Snapshot{},
+        target: nil,
+        store: nil
+      }
+
+      wrong_key = one_of([constant(:atomics.new(1, signed: false)), constant(make_ref()), term()])
+
+      check all(
+              messages <-
+                list_of(
+                  one_of([
+                    constant({:cast, {:task, task}}),
+                    map(wrong_key, &{:cast, {:task, &1, task}}),
+                    constant({:cast, :stop}),
+                    map(wrong_key, &{:cast, {:stop, &1}}),
+                    tuple({constant(:cast), term()}),
+                    tuple({constant(:info), term()})
+                  ]),
+                  max_length: 6
+                ),
+              max_runs: 50
+            ) do
+        for message <- messages, do: deliver(listener, message)
+
+        refute_received :forged
+        assert Process.alive?(listener)
+        Web.MessagePort.post_message(port1, :ping)
+        assert_receive {:message, :ping}
+      end
+    end
+  end
+
+  defp assert_down_when_owner_gone(target) do
+    # The store got the stop of its owner. A message `:timeout` from a
+    # different process does not stop it.
+    assert :sys.get_state(target.pid).owner_down?
+    deliver(target.pid, {:info, :timeout})
+    assert Process.alive?(target.pid)
+    assert_down(target.pid)
+  end
+
+  # Stops the owner, and returns when the process `pid` handled the stop.
+  defp stop_owner(pid, owner) do
+    down? = fn message -> match?({:DOWN, _ref, :process, ^owner, _reason}, message) end
+    Signals.after_message(pid, down?, fn -> Process.exit(owner, :kill) end)
+  end
+end

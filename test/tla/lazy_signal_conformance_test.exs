@@ -26,6 +26,7 @@ defmodule Web.TLA.LazySignalConformanceTest do
   alias Web.AbortSignal
   alias Web.EventTarget
   alias Web.Internal.EventTarget.Listeners
+  alias Web.Test.Signals
   alias Web.Test.SpecModel
 
   @copies ["c1", "c2", "c3"]
@@ -489,7 +490,7 @@ defmodule Web.TLA.LazySignalConformanceTest do
   defp real_deps(system, state) do
     e = maker(system)
 
-    for dependent <- :sys.get_state(system.controller.signal.pid).dependents do
+    for dependent <- Signals.dependents(system.controller.signal.pid) do
       if e && dependent.pid == elem(e, 1).pid,
         do: 0,
         else: Enum.find(started(state), &(real_pid(system, &1) == dependent.pid))

@@ -505,7 +505,7 @@ defmodule Web.BroadcastChannelTest do
 
       eventually(fn ->
         {:messages, messages} = Process.info(listener, :messages)
-        Enum.count(messages, &match?({:"$gen_cast", {:task, _task}}, &1)) == 19
+        Enum.count(messages, &match?({:"$gen_cast", {:task, _gate, _task}}, &1)) == 19
       end)
 
       send(listener, :continue)

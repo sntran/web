@@ -14,6 +14,7 @@ defmodule Web.TLA.AbortSignalConformanceTest do
   alias Web.AbortSignal
   alias Web.EventTarget
   alias Web.Internal.EventTarget.Listeners
+  alias Web.Test.Signals
   alias Web.Test.SpecModel
 
   @clients [:c1, :c2]
@@ -275,7 +276,7 @@ defmodule Web.TLA.AbortSignalConformanceTest do
 
       started = System.monotonic_time(:millisecond)
       assert AbortController.abort(system.controller, :my_reason) == :ok
-      reason = AbortSignal.Reasons.get(system.signal.ref)
+      reason = AbortSignal.Reasons.get(system.signal.ref, system.signal.pid)
       elapsed = System.monotonic_time(:millisecond) - started
 
       # The steps ran before the abort returned: each listener and each
@@ -407,7 +408,8 @@ defmodule Web.TLA.AbortSignalConformanceTest do
 
   defp follow(model, false, _action), do: model
 
-  defp stored?(system), do: AbortSignal.Reasons.get(system.signal.ref) != nil
+  defp stored?(system),
+    do: AbortSignal.Reasons.get(system.signal.ref, system.signal.pid) != nil
 
   # ---------------------------------------------------------------------------
   # The comparison of the two states
@@ -435,7 +437,7 @@ defmodule Web.TLA.AbortSignalConformanceTest do
       assert real_users(system) == state["users"]
       assert real.aborted != nil == state["aborted"]
 
-      assert Enum.map(real.dependents, & &1.pid) ==
+      assert Enum.map(Signals.dependents(pid), & &1.pid) ==
                if(state["dep"] == "running", do: [system.dep.pid], else: [])
     end
   end
@@ -458,7 +460,7 @@ defmodule Web.TLA.AbortSignalConformanceTest do
     real = :sys.get_state(system.signal.pid)
 
     owners =
-      MapSet.union(Listeners.owners(real.listeners), MapSet.new(real.algorithms, &elem(&1, 0)))
+      MapSet.union(Listeners.owners(real.listeners), MapSet.new(Map.keys(real.algorithm_owners)))
 
     for {name, pid} <- system.clients,
         MapSet.member?(owners, pid),

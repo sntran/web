@@ -552,7 +552,7 @@ defmodule Web.TLA.PerformanceObserverConformanceTest do
   # The tasks in the mailbox of the callback process.
   defp tasks(runner) do
     {:messages, messages} = Process.info(runner, :messages)
-    Enum.count(messages, &match?({:"$gen_cast", {:task, _task}}, &1))
+    Enum.count(messages, &match?({:"$gen_cast", {:task, _gate, _task}}, &1))
   end
 
   # The types of the options of the observer.

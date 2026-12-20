@@ -3009,6 +3009,17 @@ All notable changes to this project are documented in this file.
   network interfaces: a host of the same network could connect while
   the demo or the tests ran, and the path `/slow` of the demo sends
   bytes with no end. (audit L-16)
+- The cache of `deps/` in CI has no `restore-keys`, and its key has the
+  job, and the versions of Erlang/OTP and Elixir (or the release of
+  BEAM.com). Before, a run without a cache of its `mix.lock` restored the
+  newest `deps/` of each `mix.lock`, from each job: a bad cache from one
+  run on a trusted branch went to the later runs of all the jobs. Now
+  only the same `mix.lock`, job and versions restore a cache. Also, each
+  step `actions/checkout` has `persist-credentials: false`: the token of
+  the job is not in `.git/config` for the later steps. No later step
+  needs it: `mix deps.get` gets a public repository, and
+  `mix coveralls.github` reads the variable `GITHUB_TOKEN`. (audit L-17,
+  and Informational 12)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

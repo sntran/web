@@ -604,7 +604,8 @@ defmodule Web do
       network failure. An error of the socket has the reason of
       Erlang/OTP: for example `:econnrefused`, `:timeout`, `:closed`, or
       `{:tls_alert, {alert, text}}`. The end of the time limit of the
-      response head is `:headers_timeout` (see "Settings"). An error of
+      response head is `:headers_timeout`, and the end of the wait for a
+      connection of the pool is `:pool_timeout` (see "Settings"). An error of
       the HTTP protocol is `{:http1, reason}` or `{:http2, reason}`. A failure of the proxy
       of the setting `:proxy` before its tunnel is open is
       `{:proxy, reason}`: for example `{:proxy, :econnrefused}`, or
@@ -636,6 +637,11 @@ defmodule Web do
       time. The cause is `:headers_timeout`. The connection closes, or the
       stream of a shared HTTP/2 connection gets `RST_STREAM`. The body has
       no such limit.
+    - `config :web, pool_timeout: ms` - the time that a request waits for
+      a connection of the pool of its origin, when the 25 connections of
+      the origin are in use. The default is 300000 ms. The cause is
+      `:pool_timeout`. A request on a shared HTTP/2 connection does not
+      use the pool.
     - `config :web, receive_timeout: ms` - the time to wait for the next
       message of the network: a part of the response head or of the body.
       Each message starts the time again. The default is 300000 ms. The
@@ -802,6 +808,9 @@ defmodule Web do
 
   defp fetch_error_detail(:timeout), do: ": the server did not answer in time"
   defp fetch_error_detail(:headers_timeout), do: ": the response head did not come in time"
+
+  defp fetch_error_detail(:pool_timeout),
+    do: ": no connection of the pool of the origin was free in time"
 
   defp fetch_error_detail(:too_many_content_codings),
     do: ": the response has more content codings than the setting max_content_codings"

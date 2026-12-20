@@ -533,19 +533,21 @@ the metadata: `sha256`, `sha384`, or `sha512`. Else the fetch gives a
 network error. Metadata with no known algorithm gives no check.
 
 `fetch` has no time limit for a full request, as in the Fetch Standard. Use
-`AbortSignal.timeout/1` for that limit. Four settings limit the wait for
+`AbortSignal.timeout/1` for that limit. Five settings limit the wait for
 the network:
 
 | Setting                             | Default   | Time                                                              |
 | ----------------------------------- | --------- | ----------------------------------------------------------------- |
 | `config :web, connect_timeout: ms`  | 10000 ms  | To open a connection: the look-up, the connects, and TLS.         |
 | `config :web, headers_timeout: ms`  | 300000 ms | From the send of the request to the end of the final head.        |
+| `config :web, pool_timeout: ms`     | 300000 ms | To wait for a free connection of the pool of the origin.          |
 | `config :web, receive_timeout: ms`  | 300000 ms | To wait for the next message: a part of the head or of the body.  |
 | `config :web, send_timeout: ms`     | 30000 ms  | To send bytes that the server does not take.                      |
 
 A request that fails for one of these limits rejects with `Web.TypeError`.
-The field `cause` is `:headers_timeout` for the limit of the head, and
-`:timeout` for the other limits. The value `:infinity` removes a limit.
+The field `cause` is `:headers_timeout` for the limit of the head,
+`:pool_timeout` for the wait for a connection of the pool, and `:timeout`
+for the other limits. The value `:infinity` removes a limit.
 Each message of the network starts the receive timeout again. The limit
 of the head is `headersTimeout` of undici: it starts one time, when the
 request (with its body) is on the network. An interim response (1xx), a
@@ -587,8 +589,12 @@ not follow the grammar of RFC 9110. A TLS connection that offers HTTP/2
 suites that RFC 9113 prohibits for HTTP/2.
 
 Each origin (a scheme, a host, and a port) has a pool of 25 connections. A
-request waits for a free connection with no time limit, as in a browser,
-and its signal stops the wait. The process of the request owns the socket
+request waits for a free connection. Its signal stops the wait, and the
+setting `:pool_timeout` limits it: a browser has no such limit, but a
+server that keeps the 25 connections must not keep the other requests of
+the origin for all time. A pool that stops with a failure, for example at
+the stop of the application, rejects the requests that wait with
+`Web.TypeError`. The process of the request owns the socket
 while the response comes, thus no other process is between the network
 and the response. With `[:http2]`, one process of the origin owns the
 shared connection. With `[:http1, :http2]`, the first new connection of a
@@ -2060,7 +2066,7 @@ easy to make and hard to find with an example test:
 | `AbortSignal.tla`    | Subscriptions, the abort message, and the stop of a signal. |
 | `LazySignal.tla`     | The signal of a request: no process until a listener needs one, one process for all the copies, and the listener of each copy runs at the abort. |
 | `ResponseBody.tla`   | The body that a request holds: all its chunks, or an error, and no read of the body after the stop of the process of a read of all the bytes. |
-| `ConnectionPool.tla` | The connections of an origin, and the slots of a counting governor: the limit, the queue, the stops, the idle time, and a request that comes after the stop of its pool. |
+| `ConnectionPool.tla` | The connections of an origin, and the slots of a counting governor: the limit, the queue, the stops, the idle time, a request that comes after the stop of its pool, the time limit of a wait, and a pool that stops with a failure. |
 | `RequestFraming.tla` | A request body from a stream with a `Content-Length` of the caller: no byte after the length, a request that fails closes its connection, a connection in the pool is at the end of a request, `Connection: close` is not used again, and each request ends. |
 | `SocketFlow.tla`     | A request reads its socket one message at a time, at the limit. |
 | `DecoderWork.tla`    | The work of the content decoder of a request: one quantity of work for each message, one message `decode` at most in the mailbox, no read of the socket while the decoder has work, and an abort that waits for two messages at most. |

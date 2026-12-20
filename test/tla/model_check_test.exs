@@ -1070,6 +1070,16 @@ defmodule Web.TLA.ModelCheckTest do
     test "a pool that stops with connections in use is found" do
       assert_violates(SpecModel.check("ConnectionPool", bug("stop_in_use")), "SlotsMatch")
     end
+
+    # The fault of a version before: a request waited with no time limit,
+    # and a server that kept the connections of the origin kept it.
+    test "a wait with no time limit is found" do
+      assert_violates(SpecModel.check("ConnectionPool", bug("no_wait_limit")), "WaitersServed")
+    end
+
+    test "a process that waits for a pool that stopped with a failure is found" do
+      assert_violates(SpecModel.check("ConnectionPool", bug("crash_unwatched")), "QueueMatch")
+    end
   end
 
   describe "RequestFraming" do

@@ -48,8 +48,12 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # ## The time limits
   #
   # The process waits for the network in `receive ... after`: see
-  # `wait_time/0` and `expire/0`. It has two time limits:
+  # `wait_time/0` and `expire/0`. It has three time limits:
   #
+  #   * The wait for a connection of the pool (the setting
+  #     `:pool_timeout`) applies while the 25 connections of the origin are
+  #     in use. At its end, the request stops its wait, and fails with the
+  #     reason `:pool_timeout`. See `checkout/1`.
   #   * The receive timeout (the setting `:receive_timeout`) is the time of
   #     one wait: each message of the network starts it again.
   #   * The limit of the response head (the setting `:headers_timeout`) is
@@ -239,6 +243,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     # when they start.
     _limit = Web.Application.max_content_codings()
     _idle = Web.Application.pool_idle_timeout()
+    _wait = Web.Application.pool_timeout()
     head_limit = Web.Application.headers_timeout()
 
     Process.put(@events, :queue.new())
@@ -327,14 +332,22 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   @doc """
   A time limit is over: the request fails. The reason is
-  `:headers_timeout` at the end of the limit of the response head, and
+  `:headers_timeout` at the end of the limit of the response head,
+  `:pool_timeout` at the end of the wait for a connection of the pool, and
   `:timeout` at the end of the receive timeout.
   """
   @spec expire() :: :ok
   def expire do
-    reason = if head_time() == 0, do: :headers_timeout, else: :timeout
+    state = Process.get(@state)
 
-    Process.get(@state)
+    reason =
+      cond do
+        head_time() == 0 -> :headers_timeout
+        state.phase == :checkout -> :pool_timeout
+        true -> :timeout
+      end
+
+    state
     |> stop()
     |> fail(reason)
   end
@@ -537,7 +550,12 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   defp shared(_state), do: nil
 
   # The process asks the pool for a connection, and waits for it with the
-  # other messages: an abort stops the wait.
+  # other messages: an abort stops the wait. The wait has the time limit of
+  # the setting `:pool_timeout` (see `expire/0`): when the 25 connections of
+  # the origin are in use, the request does not wait with no limit. The
+  # receive timeout does not apply in the wait, and the limit of the
+  # response head applies only after a new attempt (see `retry/2`). See
+  # `WaitTimeout` in `tla/ConnectionPool.tla`.
   defp checkout(state) do
     pool = Pool.get(state.origin)
     slot = make_ref()
@@ -549,14 +567,17 @@ defmodule Web.Dispatcher.HTTP.Exchange do
         kind: :head,
         pool: pool,
         slot: slot,
-        monitor: Process.monitor(pool)
+        monitor: Process.monitor(pool),
+        deadline: deadline(Web.Application.pool_timeout())
     })
   end
 
-  # The pool gives an idle connection, or a slot for a new connection.
+  # The pool gives an idle connection, or a slot for a new connection. The
+  # time limit of the wait ends: a connect has its own limit, and the
+  # receive timeout starts when the request is on the network.
   defp handle({slot, grant}, %{phase: :checkout, slot: slot} = state) do
     Process.demonitor(state.monitor, [:flush])
-    state = %{state | monitor: nil}
+    state = %{state | monitor: nil, deadline: :infinity}
 
     case grant do
       {:conn, conn} -> send_request(conn, true, state)
@@ -595,13 +616,20 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # the server: it does not count for `@max_refusals`. A pool stops
   # normally only when it has no connection in use and no process that
   # waits: the request asked before the stop, and asks again, see
-  # `Web.Dispatcher.HTTP.Pool`.
+  # `Web.Dispatcher.HTTP.Pool`. A pool that stops with a different reason
+  # (a failure, or the stop of the application) while the request waits
+  # gave the request no connection and no slot: the pool sends a grant
+  # before its stop, thus the grant comes before the message of the
+  # monitor. The request fails, and has nothing to give back.
   defp handle({:DOWN, monitor, :process, _pid, reason}, %{monitor: monitor} = state) do
     state = %{state | monitor: nil}
 
     cond do
       state.phase == :checkout and reason in [:normal, :noproc] ->
         checkout(%{state | pool: nil, slot: nil})
+
+      state.phase == :checkout ->
+        fail(%{state | pool: nil, slot: nil}, {:connection_process_stopped, reason})
 
       is_pid(state.multiplex) and reason in [:normal, :noproc] and untaken?(state) ->
         attempt(%{state | multiplex: nil})
@@ -1608,6 +1636,9 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   defp remaining(:infinity), do: :infinity
   defp remaining(time), do: max(time - now(), 0)
+
+  defp deadline(:infinity), do: :infinity
+  defp deadline(time), do: now() + time
 
   defp now, do: System.monotonic_time(:millisecond)
 

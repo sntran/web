@@ -17,8 +17,10 @@ defmodule Web.Dispatcher.HTTP.Pool do
   #     last, which has the smallest chance to be closed.
   #   * With no idle connection, and less than 25 connections, the request
   #     gets a slot: it opens a new connection itself.
-  #   * Else the request waits with no time limit, as in a browser. The
-  #     signal of the request stops the wait: see `{:cancel, pid, slot}`.
+  #   * Else the request waits in a queue. The signal of the request stops
+  #     the wait, and the time limit of the setting `:pool_timeout` also:
+  #     see `{:cancel, pid, slot}`. The process of the request has the
+  #     timer: see `Web.Dispatcher.HTTP.Exchange`.
   #
   # The pool monitors each process that has a connection or a slot, and
   # each process that waits. A process that stops gives back its slot: its

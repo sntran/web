@@ -2933,6 +2933,22 @@ All notable changes to this project are documented in this file.
   its socket for as long as it wanted. Now the process of the request
   reads one message of its socket at most after that stop. The
   specification `tla/ResponseBody.tla` has the design (audit H-4).
+- A request of `fetch` that waits for a connection of the pool of its
+  origin has a time limit, the new setting `config :web, pool_timeout: ms`
+  (300000 ms by default, `:infinity` for no limit). At the limit, the
+  fetch rejects with `Web.TypeError` and the cause `:pool_timeout`. Before,
+  the wait had no limit: a server that kept the 25 connections of its
+  origin with slow bodies kept each other request of the origin, and the
+  26th fetch still waited after 8 s. Now, with `pool_timeout: 3000`, it
+  rejects after 3 s. The specification `tla/ConnectionPool.tla` has the
+  design (audit L-3).
+- A request of `fetch` that waits for a connection of a pool that stops
+  with a failure, for example at the stop of the application, rejects with
+  `Web.TypeError` and the cause `{:connection_process_stopped, reason}`.
+  Before, the process of the request failed with `ArgumentError` when it
+  stopped its wait, and the caller got an error that told that the promise
+  is not available. The specification `tla/ConnectionPool.tla` has the
+  design (found in the check of audit L-3).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

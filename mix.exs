@@ -180,8 +180,13 @@ defmodule Web.MixProject do
       {:req, "~> 0.5", only: :dev},
       # The TLA+ model checker, in Elixir. It checks the specifications in
       # `tla/`, and the property tests use it to compare the code with them.
+      # The commit is fixed: `mix deps.update` does not get a new commit of
+      # the branch `feat/native-tla-checker`. To update it, change `:ref`.
       {:accord,
-       github: "sntran/accord", branch: "feat/native-tla-checker", only: :test, runtime: false},
+       github: "sntran/accord",
+       ref: "8de06a28c098800ccb57e203b8e199c9dec106d6",
+       only: :test,
+       runtime: false},
       {:excoveralls, "~> 0.18", only: :test},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.40", only: :dev, runtime: false}

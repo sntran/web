@@ -3039,6 +3039,12 @@ All notable changes to this project are documented in this file.
   node, not only for its socket: the setting `:tls_options` is for the
   node, and `Web.connect/2` has no option for one connection (audit,
   Informational 10).
+- The test dependency `accord` has a fixed commit (`ref:`) in `mix.exs`,
+  in the place of the branch `feat/native-tla-checker`. Before,
+  `mix deps.update accord` got each new commit of the branch. Now only a
+  change of `:ref` in `mix.exs` changes the code. The commit is the same
+  as before: 8de06a28c098800ccb57e203b8e199c9dec106d6. (audit,
+  Informational 13)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

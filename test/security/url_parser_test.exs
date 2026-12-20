@@ -212,4 +212,191 @@ defmodule Web.Security.URLParserTest do
       assert set("http://b.example/", :hostname, URL.hostname(URL.new(input))) == expected
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # H-2: a reference with the scheme of its base
+  # ---------------------------------------------------------------------------
+
+  # H-2 (high). With a base of the same scheme, "http:https://evil.example/x"
+  # gave "https://evil.example/x". The URL Standard ("special relative or
+  # authority state", then "relative state") reads the rest as a path: a
+  # second scheme is never a scheme.
+  @base "http://good.example/dir/page"
+
+  test "H-2: a second scheme after the scheme of the base is a part of the path" do
+    for {input, base, expected} <- [
+          {"http:https://evil.example/x", @base,
+           "http://good.example/dir/https://evil.example/x"},
+          {"http:file:///etc/passwd", @base, "http://good.example/dir/file:///etc/passwd"},
+          {"http:ws://evil.example/", @base, "http://good.example/dir/ws://evil.example/"},
+          {"http:\thttps://evil.example/x", @base,
+           "http://good.example/dir/https://evil.example/x"},
+          {"http:\nhttps://evil.example/x", @base,
+           "http://good.example/dir/https://evil.example/x"},
+          {"HTTP:https://evil.example/x", @base,
+           "http://good.example/dir/https://evil.example/x"},
+          {"http:https:evil.example", @base, "http://good.example/dir/https:evil.example"},
+          {"http:javascript:alert(1)", @base, "http://good.example/dir/javascript:alert(1)"},
+          {"file:http://evil.example/", "file:///home/u/a",
+           "file:///home/u/http://evil.example/"},
+          {"https:http://evil.example/", "https://good.example/",
+           "https://good.example/http://evil.example/"},
+          {"ws:wss://evil.example/", "ws://good.example/a",
+           "ws://good.example/wss://evil.example/"},
+          {"ftp:http://evil.example/", "ftp://good.example/a/b",
+           "ftp://good.example/a/http://evil.example/"}
+        ] do
+      assert href(input, base) == expected, "input #{inspect(input)}"
+    end
+  end
+
+  test "H-2: the rest after the scheme of the base is a relative reference" do
+    for {input, expected} <- [
+          {"http:", "http://good.example/dir/page"},
+          {"http:?q", "http://good.example/dir/page?q"},
+          {"http:#f", "http://good.example/dir/page#f"},
+          {"http:x", "http://good.example/dir/x"},
+          {"http:/x", "http://good.example/x"},
+          {"http:%2e%2e/x", "http://good.example/x"},
+          {"http:@/x", "http://good.example/dir/@/x"}
+        ] do
+      assert href(input, @base) == expected, "input #{inspect(input)}"
+    end
+  end
+
+  test "H-2: two slashes after the scheme of the base start an authority" do
+    for input <- [
+          "http://evil.example/",
+          "http:\\\\evil.example/",
+          "http:/\\evil.example/",
+          "http:\t//evil.example/"
+        ] do
+      assert href(input, @base) == "http://evil.example/", "input #{inspect(input)}"
+    end
+
+    # "Special authority ignore slashes state": with no base, the slashes
+    # after the scheme of a special URL are optional.
+    assert href("http:///x") == "http://x/"
+    assert href("https:///test") == "https://test/"
+
+    # With no base, a special URL with no host is a failure.
+    for input <- ["http:", "http:?x", "https:#x"] do
+      assert href(input) == nil, "input #{inspect(input)}"
+    end
+  end
+
+  test "H-2: the setter of protocol does not change the scheme of a file URL with an empty host" do
+    # The setter of protocol ("scheme state" with a state override) returns
+    # when the scheme is "file" and the host is empty.
+    assert set("file:///test", :protocol, "https") == "file:///test"
+    assert set("file://h/test", :protocol, "https") == "https://h/test"
+  end
+
+  @special_bases [
+    "http://good.example/dir/page?q#f",
+    "https://good.example/a/",
+    "ws://good.example/x",
+    "wss://good.example",
+    "ftp://good.example/a/b"
+  ]
+
+  @schemes ["", "https:", "http:", "file:", "ws:", "HTTPS:", "javascript:"]
+
+  @parts [
+    "//",
+    "/",
+    "\\",
+    "evil.example",
+    "@",
+    ":",
+    "?",
+    "#",
+    ".",
+    "..",
+    "%2e",
+    "\t",
+    "\n",
+    " ",
+    "a",
+    "1",
+    "[::1]"
+  ]
+
+  # A base, the scheme of the base in lowercase or uppercase, and a rest
+  # that often starts with a different scheme.
+  defp same_scheme_reference do
+    gen all(
+          base <- member_of(@special_bases),
+          upcase? <- boolean(),
+          scheme <- member_of(@schemes),
+          parts <-
+            list_of(frequency([{1, constant("//")}, {4, member_of(@parts)}]), max_length: 6)
+        ) do
+      [base_scheme, _rest] = String.split(base, ":", parts: 2)
+      base_scheme = if upcase?, do: String.upcase(base_scheme), else: base_scheme
+      {base, base_scheme, scheme <> Enum.join(parts)}
+    end
+  end
+
+  # Two slashes ("/" or "\") at the start of the rest start an authority.
+  defp authority_start?(<<first, second, _rest::binary>>),
+    do: first in [?/, ?\\] and second in [?/, ?\\]
+
+  defp authority_start?(_rest), do: false
+
+  # The rest as a reference with no scheme. The "relative state" of the URL
+  # Standard reads the rest. A reference with no scheme gives the same
+  # state when it starts with "/", "\", "?", or "#", or when it is empty.
+  # Otherwise "./" at the start makes sure that the parser does not read a
+  # scheme in it, or remove spaces at its start, and does not change the
+  # path.
+  defp scheme_free(""), do: ""
+  defp scheme_free(<<char, _rest::binary>> = rest) when char in [?/, ?\\, ??, ?#], do: rest
+  defp scheme_free(rest), do: "./" <> rest
+
+  property "H-2: a reference with the scheme of its base and no two slashes keeps the host" do
+    check all({base, scheme, rest} <- same_scheme_reference(), max_runs: 500) do
+      base_url = URL.new(base)
+      url = URL.parse(scheme <> ":" <> rest, base)
+      # The URL Standard removes the spaces at the end, and each tab and
+      # newline, first.
+      stripped = rest |> String.replace(["\t", "\n"], "") |> String.trim_trailing(" ")
+
+      if authority_start?(stripped) do
+        # The host can change. The scheme stays the same.
+        assert url == nil or URL.protocol(url) == URL.protocol(base_url)
+      else
+        assert %URL{} = url
+        assert URL.protocol(url) == URL.protocol(base_url)
+        assert URL.host(url) == URL.host(base_url)
+        assert URL.href(url) == URL.href(URL.new(scheme_free(stripped), base))
+      end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # L-27: an authority with no host
+  # ---------------------------------------------------------------------------
+
+  # L-27 (low). "//@" with a special base gave the base. In the URL
+  # Standard, a reference that starts with "//" has an authority, and a
+  # special URL with an empty host is a failure.
+  test "L-27: an authority with no host is a failure, not the base" do
+    for input <- ["//@", "//:", "//::1", "//a@", "//a:b@", "//@/x", "\\\\@", "//:80"] do
+      assert href(input, @base) == nil, "input #{inspect(input)}"
+    end
+
+    # A file URL can have an empty host, but not userinfo.
+    assert href("//@/C|/x", "file:///a") == nil
+  end
+
+  property "L-27: an authority with no host is a failure" do
+    check all(
+            userinfo <- string(Enum.concat([?a..?z, [?:]]), max_length: 6),
+            port <- string(?0..?9, max_length: 4)
+          ) do
+      assert href("//" <> userinfo <> "@", @base) == nil
+      assert href("//:" <> port, @base) == nil
+    end
+  end
 end

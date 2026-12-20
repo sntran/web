@@ -74,34 +74,21 @@ defmodule Web.URL.Parser do
     end
   end
 
+  # An input with a special scheme, and a base. When the base has the same
+  # scheme, the URL Standard reads the rest of the input as a URL relative
+  # to the base: the file state for "file", and the special relative or
+  # authority state for each other special scheme. Thus the rest goes to
+  # the steps of an input with no scheme, which read it as a reference
+  # with no scheme: a second scheme in it is a part of the path. For
+  # example, "http:https://evil.example/" with the base
+  # "http://good.example/dir/" gives
+  # "http://good.example/dir/https://evil.example/".
   defp build_special_relative(rest, scheme, base) do
     base_href = href_from_base(base)
 
-    with {:ok, base_scheme, _rest} <- split_scheme(base_href),
-         true <- Ascii.downcase(base_scheme) == Ascii.downcase(scheme) do
-      if scheme == "file" and file_windows_drive_reference?(rest) do
-        with {:ok, base_host} <- base_file_host(base_href) do
-          build_file_drive_reference(rest, base_host)
-        end
-      else
-        normalized_base = normalize_for_scheme(base_href, base_scheme)
-        normalized_rest = Encoding.normalize_special_path_separators(rest, true)
-        merged = URI.merge(URIParser.parse(normalized_base), URIParser.parse(normalized_rest))
-
-        authority_present? =
-          Enum.any?([
-            not is_nil(merged.host),
-            not is_nil(merged.authority),
-            authority_present_in_input?(normalized_rest),
-            authority_present_in_input?(normalized_base)
-          ])
-
-        merged
-        |> build_fields(scheme, authority_present?, URI.to_string(merged))
-      end
-    else
-      _ ->
-        build_special_relative_fallback(rest, scheme)
+    case split_scheme(base_href) do
+      {:ok, ^scheme, _rest} -> build_relative(rest, base_href)
+      _other -> build_special_relative_fallback(rest, scheme)
     end
   end
 
@@ -370,11 +357,10 @@ defmodule Web.URL.Parser do
     )
   end
 
+  # `input` starts with a scheme.
   defp authority_present_in_input?(input) do
-    case split_scheme(input) do
-      {:ok, _scheme, rest} -> String.starts_with?(rest, "//")
-      :error -> String.starts_with?(input, "//")
-    end
+    {:ok, _scheme, rest} = split_scheme(input)
+    String.starts_with?(rest, "//")
   end
 
   defp search_present_in_input?(input) do
@@ -427,12 +413,11 @@ defmodule Web.URL.Parser do
 
     merged =
       base_uri
-      |> URI.merge(URIParser.parse(normalized_source))
+      |> URI.merge(URIParser.parse_reference(normalized_source))
       |> preserve_file_drive_root(base_uri, normalized_source, scheme)
 
     authority_present? =
-      authority_present_in_input?(normalized_source) or
-        authority_present_in_input?(normalized_base) or
+      authority_present_in_input?(normalized_base) or
         not is_nil(merged.host) or not is_nil(merged.authority)
 
     merged
@@ -553,7 +538,7 @@ defmodule Web.URL.Parser do
        ) do
     cond do
       file_windows_drive_reference?(rest) and
-          (is_nil(base) or String.starts_with?(rest, "//")) ->
+          (is_nil(base) or String.starts_with?(normalized_rest, "//")) ->
         build_file_drive_reference(rest, "")
 
       String.starts_with?(normalized_rest, ".//") ->
@@ -584,11 +569,11 @@ defmodule Web.URL.Parser do
 
   defp build_special_absolute(rest, scheme, base, normalized, normalized_rest, authority_present?) do
     cond do
-      is_nil(base) and special_authority_repair_needed?(normalized_rest) ->
-        build_repaired_special_source(scheme, normalized_rest)
-
       not is_nil(base) and not String.starts_with?(rest, "//") ->
         build_special_relative(rest, scheme, base)
+
+      special_authority_repair_needed?(normalized_rest) ->
+        build_repaired_special_source(scheme, normalized_rest)
 
       true ->
         parse_and_build_fields(normalized, scheme, authority_present?)
@@ -608,22 +593,31 @@ defmodule Web.URL.Parser do
     end
   end
 
+  # A reference that starts with two slashes has a host: the file slash
+  # state goes to the file host state, and the base gives nothing to it.
   defp build_file_relative(source, base_href) do
-    if file_windows_drive_reference?(source) do
-      with {:ok, base_host} <- base_file_host(base_href) do
-        build_file_drive_reference(source, base_host)
-      end
-    else
-      build_relative_with_base_scheme(source, base_href, "file")
+    normalized_source = normalize_for_scheme(source, "file")
+
+    cond do
+      String.starts_with?(normalized_source, "//") ->
+        parse("file:" <> normalized_source)
+
+      file_windows_drive_reference?(source) ->
+        with {:ok, base_host} <- base_file_host(base_href) do
+          build_file_drive_reference(source, base_host)
+        end
+
+      true ->
+        build_relative_with_base_scheme(source, base_href, "file")
     end
   end
 
   defp build_relative_for_scheme(source, base_href, scheme) do
     normalized_source = normalize_for_scheme(source, scheme)
 
-    case relative_resolution_mode(base_href, normalized_source, scheme) do
-      :repair_special ->
-        build_repaired_special_source(scheme, normalized_source)
+    case relative_resolution_mode(base_href, normalized_source) do
+      :authority ->
+        parse(scheme <> ":" <> normalized_source)
 
       :opaque_self ->
         parse(base_href)
@@ -639,16 +633,16 @@ defmodule Web.URL.Parser do
     end
   end
 
-  defp relative_resolution_mode(base_href, normalized_source, scheme) do
+  # A reference that starts with "//" has an authority: the relative slash
+  # state of the URL Standard goes to the authority state. Thus the
+  # reference gives the URL of the scheme and the reference, and a host
+  # that is not valid, such as the empty host after "@" in "//@", is a
+  # failure. The base gives nothing to it.
+  defp relative_resolution_mode(base_href, normalized_source) do
     cond do
-      special_scheme?(scheme) and String.starts_with?(normalized_source, "///") ->
-        :repair_special
-
-      opaque_base_reference?(base_href) ->
-        opaque_relative_mode(normalized_source)
-
-      true ->
-        :merge
+      opaque_base_reference?(base_href) -> opaque_relative_mode(normalized_source)
+      String.starts_with?(normalized_source, "//") -> :authority
+      true -> :merge
     end
   end
 
@@ -675,9 +669,12 @@ defmodule Web.URL.Parser do
     end
   end
 
+  # The special authority slashes state and the special authority ignore
+  # slashes state of the URL Standard skip each "/" and "\\" after the
+  # scheme. An input with no authority after them, such as "http:" or
+  # "http:?x", stays: the host parser gives a failure.
   defp special_authority_repair_needed?(normalized_rest) do
-    normalized_rest != "" and not String.starts_with?(normalized_rest, "//") and
-      not String.starts_with?(normalized_rest, "?") and
+    normalized_rest != "" and not String.starts_with?(normalized_rest, "?") and
       not String.starts_with?(normalized_rest, "#")
   end
 

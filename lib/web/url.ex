@@ -231,22 +231,22 @@ defmodule Web.URL do
       |> hd()
       |> String.downcase()
 
+    # A change that the Standard permits keeps a valid URL: the host of a
+    # special URL is valid for each special scheme, a file URL with an
+    # empty host keeps its scheme, and a non-special URL keeps its host
+    # and path.
     if scheme_name?(protocol) and protocol_transition_allowed?(url, protocol) do
-      try do
-        updated =
-          url
-          |> href()
-          |> String.replace_prefix(url.protocol, protocol <> ":")
-          |> new()
+      updated =
+        url
+        |> href()
+        |> String.replace_prefix(url.protocol, protocol <> ":")
+        |> new()
 
-        if updated.pathname == "/" and has_authority?(updated) and
-             not Parser.special_scheme?(updated.protocol) and updated.protocol != "file:" do
-          %{updated | pathname: ""}
-        else
-          updated
-        end
-      rescue
-        Web.TypeError -> url
+      if updated.pathname == "/" and has_authority?(updated) and
+           not Parser.special_scheme?(updated.protocol) and updated.protocol != "file:" do
+        %{updated | pathname: ""}
+      else
+        updated
       end
     else
       url
@@ -824,7 +824,8 @@ defmodule Web.URL do
 
     not ((current_special? and not next_special?) or
            (not current_special? and next_special?) or
-           (protocol == "file" and credentials_or_port?(url)))
+           (protocol == "file" and credentials_or_port?(url)) or
+           (url.protocol == "file:" and url.hostname == ""))
   end
 
   defp host_update_mode(url, hostname, port) do

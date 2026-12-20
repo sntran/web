@@ -2941,6 +2941,23 @@ All notable changes to this project are documented in this file.
   IPv4 address: `http://１.２.３.４.５/` is a failure. Before, it gave the
   host `1.2.3.4.5`, because the check for a number was before the
   mapping. (audit L-11)
+- A URL that starts with the scheme of its base, with no two slashes
+  after the scheme, is relative to the base, as the "special relative or
+  authority state" and the "relative state" of the URL Standard specify. A
+  second scheme in it is a part of the path. With the base
+  `http://good.example/dir/page`, `http:https://evil.example/x` gives
+  `http://good.example/dir/https://evil.example/x`. Before, it gave
+  `https://evil.example/x`, `http:file:///etc/passwd` gave a `file:` URL,
+  and `file:http://evil.example/` with a `file:` base gave an `http:` URL:
+  a part of a system that examined a link with a parser of the Standard,
+  and this library, went to different hosts and schemes. Also,
+  `http:///x` with no base gives `http://x/`, as the Standard specifies.
+  Before, it was a failure. (audit H-2)
+- A reference that starts with two slashes has an authority, also with a
+  base: `//@`, `//:`, `//::1`, and `//a@` with a special base are
+  failures, and `//@/C|/x` with a `file:` base is a failure. Before, the
+  first four gave the base URL, and the last gave `file:///C:/x`. (audit
+  L-27)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

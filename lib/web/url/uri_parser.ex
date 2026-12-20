@@ -21,6 +21,17 @@ defmodule Web.URL.URIParser do
   @spec parse(binary()) :: URI.t()
   def parse(string) when is_binary(string) do
     {scheme, rest} = split_scheme(string)
+    parse_parts(scheme, rest)
+  end
+
+  # `parse/1` for a relative reference: the text has no scheme, also when
+  # it starts with text such as "https:". The URL Standard reads the rest
+  # of a URL with the scheme of its base in this way: a second scheme is a
+  # part of the path.
+  @spec parse_reference(binary()) :: URI.t()
+  def parse_reference(string) when is_binary(string), do: parse_parts(nil, string)
+
+  defp parse_parts(scheme, rest) do
     {authority_with_slashes, rest} = split_authority_part(rest)
     {path, rest} = split_at(rest, path_end(rest, 0))
     {query, rest} = split_query(rest)

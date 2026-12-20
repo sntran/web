@@ -3432,6 +3432,13 @@ All notable changes to this project are documented in this file.
   stream that has its end now stays closed. `tla/FormDataParser.tla` has
   the property `ClosedStaysClosed` and the `Bug` values
   `"wait_for_reader"`, `"no_buffer"`, and `"late_pull_errors"`.
+- `Web.URL.new/2`, `parse/2`, and `can_parse/2` parse the text of the
+  base first, as the URL Standard specifies: a base that is not a valid
+  URL is a failure, and the base gets the serialization of its URL. Before,
+  the parser used the text of the base with no parse: `"x"` with the base
+  `"  http://a.example/\t"` or `"http:a.example/x"` was a failure, and
+  `"//b.example/"` with the base `"file://h:1/c"`, which is not a valid
+  URL, gave `file://b.example/`.
 
 ## [0.4.0] - 2026-04-17
 

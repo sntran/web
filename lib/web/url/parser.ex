@@ -14,8 +14,23 @@ defmodule Web.URL.Parser do
       |> Encoding.trim_c0_whitespace()
       |> Encoding.strip_tab_newline()
 
-    do_parse(source, base)
+    with {:ok, base} <- parse_base(base) do
+      do_parse(source, base)
+    end
   end
+
+  # The URL Standard parses the text of the base first: a base that is not
+  # a valid URL is a failure. Thus the steps below get the serialization
+  # of a valid URL, for example "http://a.example/" for the base
+  # " HTTP://A.example".
+  defp parse_base(base) when is_binary(base) do
+    case Web.URL.parse(base) do
+      nil -> {:error, "Invalid base URL"}
+      url -> {:ok, url}
+    end
+  end
+
+  defp parse_base(base), do: {:ok, base}
 
   @spec parse!(String.t(), String.t() | map() | nil) :: map()
   def parse!(input, base \\ nil) do
@@ -474,15 +489,12 @@ defmodule Web.URL.Parser do
 
   defp starts_with_windows_drive_letter?(_value), do: false
 
-  # The host of a file base URL. A base that is not a valid URL, such as
-  # "file://h:1/", is a failure.
+  # The host of a file base URL. The base is the serialization of a valid
+  # URL, thus its host is valid.
   defp base_file_host(base_href) do
     host = authority_host(URIParser.parse(base_href).authority || "", "file:")
-
-    case IP.parse_host(host, "file:") do
-      {:ok, hostname} -> {:ok, hostname}
-      :error -> {:error, "Invalid base URL"}
-    end
+    {:ok, hostname} = IP.parse_host(host, "file:")
+    hostname
   end
 
   defp search_from_uri(%URI{} = uri, source, protocol) do
@@ -603,9 +615,7 @@ defmodule Web.URL.Parser do
         parse("file:" <> normalized_source)
 
       file_windows_drive_reference?(source) ->
-        with {:ok, base_host} <- base_file_host(base_href) do
-          build_file_drive_reference(source, base_host)
-        end
+        build_file_drive_reference(source, base_file_host(base_href))
 
       true ->
         build_relative_with_base_scheme(source, base_href, "file")
@@ -1019,6 +1029,8 @@ defmodule Web.URL.Parser do
     end
   end
 
+  # The base is a `Web.URL`, or the serialization of a valid URL from the
+  # steps above.
   defp href_from_base(%{__struct__: Web.URL} = base), do: Web.URL.href(base)
   defp href_from_base(base) when is_binary(base), do: base
   defp href_from_base(_base), do: ""

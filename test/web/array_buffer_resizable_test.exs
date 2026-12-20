@@ -91,6 +91,14 @@ defmodule Web.ArrayBufferResizableTest do
       assert_raise Web.RangeError, ~r/byte length must be/, fn ->
         ArrayBuffer.new(-1, max_byte_length: -1)
       end
+
+      # A first argument that is not a binary or an integer raises as for
+      # new/1, before the options.
+      for input <- [:bytes, 1.5, nil] do
+        assert_raise TypeError, ~r/must be a binary or a byte length/, fn ->
+          ArrayBuffer.new(Process.get(:no_key, input), Process.get(:no_key, :options))
+        end
+      end
     end
   end
 

@@ -512,6 +512,38 @@ defmodule Web.MessagePortTest do
         assert_receive {:end, ^index}
       end
     end
+
+    test "an answer of a process with no handle does not give a message again" do
+      {port1, port2} = channel()
+      test = self()
+
+      MessagePort.onmessage(port2, fn event ->
+        send(test, {:got, event.data, self()})
+
+        receive do
+          :continue -> :ok
+        end
+      end)
+
+      MessagePort.post_message(port1, "once")
+      assert_receive {:got, "once", listener}
+
+      # The listener process has the item. A different process sends the
+      # answers of a listener process, with a counter and with references.
+      tags = Enum.to_list(0..40) ++ [make_ref()]
+
+      for kind <- [:event_returned, :event_done],
+          tag <- tags,
+          do: send(port2.address, {kind, tag})
+
+      assert {_tag, %{record: _record}} = :sys.get_state(port2.address).in_flight
+
+      send(listener, :continue)
+      MessagePort.post_message(port1, "next")
+      assert_receive {:got, "next", ^listener}
+      send(listener, :continue)
+      refute_received {:got, _data, _listener}
+    end
   end
 
   # ---------------------------------------------------------------------------

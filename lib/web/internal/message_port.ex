@@ -28,6 +28,16 @@ defmodule Web.Internal.MessagePort do
   # A server never calls a different server. Only a process that has a
   # handle calls a server. Thus two servers cannot wait for each other.
   #
+  # ## The tag of an item
+  #
+  # Each item that the server gives to the listener process has a new
+  # reference: its tag. The listener process answers with the tag, and the
+  # server takes an answer only with the tag of the item that the listener
+  # process has. Each process of the node can send a message to the server,
+  # but it cannot know the tag. Thus only the listener process can make the
+  # server give the next item, or give an item again, and each listener gets
+  # each message one time. See `tla/MessagePort.tla`.
+  #
   # ## The holder
   #
   # The VM cannot tell when a port has no more references. A port thus
@@ -186,9 +196,8 @@ defmodule Web.Internal.MessagePort do
       peer: nil,
       started?: false,
       queue: :queue.new(),
-      # The item that the listener process has now, with its number.
+      # The item that the listener process has now, with its tag.
       in_flight: nil,
-      next_number: 0,
       target: nil
     }
 
@@ -216,13 +225,13 @@ defmodule Web.Internal.MessagePort do
   end
 
   # The listener process completed the event of the item.
-  def handle_info({:event_done, number}, %{in_flight: {number, _item}} = state) do
+  def handle_info({:event_done, tag}, %{in_flight: {tag, _item}} = state) do
     {:noreply, pump(%{state | in_flight: nil})}
   end
 
   # The listener process stopped before it started the item: a transfer
   # moved the port. The item goes back to the head of the queue.
-  def handle_info({:event_returned, number}, %{in_flight: {number, item}} = state) do
+  def handle_info({:event_returned, tag}, %{in_flight: {tag, item}} = state) do
     {:noreply, pump(%{state | in_flight: nil, queue: :queue.in_r(item, state.queue)})}
   end
 
@@ -305,9 +314,9 @@ defmodule Web.Internal.MessagePort do
   defp pump(%{started?: true, in_flight: nil} = state) do
     case :queue.out(state.queue) do
       {{:value, item}, queue} ->
-        number = state.next_number
-        deliver(item, number, state)
-        %{state | queue: queue, in_flight: {number, item}, next_number: number + 1}
+        tag = make_ref()
+        deliver(item, tag, state)
+        %{state | queue: queue, in_flight: {tag, item}}
 
       {:empty, _queue} ->
         state
@@ -316,7 +325,7 @@ defmodule Web.Internal.MessagePort do
 
   defp pump(state), do: state
 
-  defp deliver(%{record: record, snapshot: snapshot}, number, state) do
+  defp deliver(%{record: record, snapshot: snapshot}, tag, state) do
     # The holder of this port becomes the holder of each port and of each
     # stream in the message.
     Enum.each(record.ports, fn %{address: pid, token: token} ->
@@ -326,7 +335,7 @@ defmodule Web.Internal.MessagePort do
     StructuredData.hold(record, state.holder)
 
     build = {__MODULE__, :message_event, [record, handle(state)]}
-    MessageTarget.run(state.target, build, snapshot, {self(), number})
+    MessageTarget.run(state.target, build, snapshot, {self(), tag})
   end
 
   defp detached_error do

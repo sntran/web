@@ -562,6 +562,17 @@ defmodule Web.TLA.ModelCheckTest do
     test "a close that drops the messages on their way to the other port is found" do
       assert_violates(SpecModel.check("MessagePort", bug("close_drops_sent")), "SentNotLost")
     end
+
+    test "the design has all its properties when a different process sends answers" do
+      assert_holds(SpecModel.check("MessagePort", {"Forge = FALSE", "Forge = TRUE"}))
+    end
+
+    test "an answer of a different process with the tag of a counter is found" do
+      assert_violates(
+        SpecModel.check("MessagePort", [bug("counter_tag"), {"Forge = FALSE", "Forge = TRUE"}]),
+        "NothingLost"
+      )
+    end
   end
 
   describe "BroadcastChannel" do

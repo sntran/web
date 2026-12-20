@@ -3323,6 +3323,14 @@ All notable changes to this project are documented in this file.
   closed socket left 2 processes, and 300 sockets left 600 processes.
   Now no process stays. Keep the awaited value, not the promise, when
   you need the value later (audit M-14).
+- A `Web.MessagePort` gives each message to its listeners one time, also
+  when a different process sends messages to the process of the port.
+  Before, the answer of the listener process had the number of the item,
+  from a counter: a process with no handle sent each number, and one
+  posted message came 42 times. Now each item has a new reference as its
+  tag, and the port takes an answer only with the tag of the item that
+  the listener process has. The specification `tla/MessagePort.tla` has
+  the answers of other processes (audit M-13).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

@@ -277,6 +277,7 @@ defmodule Web.ReadableByteStreamTest do
       assert_raise TypeError, fn -> Request.respond(request, -1) end
       :ok = Request.respond(request, 1)
       assert_raise TypeError, fn -> Request.respond(request, 1) end
+      assert_raise TypeError, fn -> Request.respond(request, "a") end
       assert_raise TypeError, fn -> Request.respond_with_new_view(request, view(1)) end
     end
 
@@ -288,6 +289,7 @@ defmodule Web.ReadableByteStreamTest do
 
       ArrayBuffer.transfer(request.view.buffer)
       assert_raise TypeError, fn -> Request.respond(request, 1) end
+      assert_raise TypeError, fn -> Request.respond(request, "a") end
       assert_raise TypeError, fn -> Controller.enqueue(controller, "a") end
       assert_raise TypeError, fn -> Request.respond_with_new_view(request, request.view) end
     end

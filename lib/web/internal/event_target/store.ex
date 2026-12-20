@@ -24,6 +24,11 @@ defmodule Web.Internal.EventTarget.Store do
   #     itself, thus the algorithm stays also when the process that added
   #     the listener stops.
   #
+  # The store changes its state only for a request of a client, or for the
+  # stop of a process that it monitors: a message `:DOWN` with a different
+  # reference changes nothing. The store ignores each message that it does
+  # not know.
+  #
   # A process that fires its events itself, and runs their listeners, keeps
   # its listeners in its process dictionary with the lifetime
   # `:with_owner`: a `Web.EventSource`. It is the store of its target: see
@@ -107,7 +112,8 @@ defmodule Web.Internal.EventTarget.Store do
        listeners: Listeners.new(),
        monitors: %{},
        owner_ref: Process.monitor(owner),
-       owner_down?: false
+       owner_down?: false,
+       idle_at: nil
      }}
   end
 
@@ -125,6 +131,11 @@ defmodule Web.Internal.EventTarget.Store do
     reply(reply, state)
   end
 
+  def handle_call(_request, _from, state), do: reply({:error, :unknown_request}, state)
+
+  @impl true
+  def handle_cast(_request, state), do: noreply(state)
+
   @impl true
   def handle_info({:DOWN, ref, :process, _owner, _reason}, %{owner_ref: ref, mode: :with_owner}) do
     {:stop, :normal, nil}
@@ -134,15 +145,20 @@ defmodule Web.Internal.EventTarget.Store do
     noreply(%{state | owner_down?: true})
   end
 
-  def handle_info({:DOWN, _ref, :process, pid, _reason}, state) do
+  def handle_info({:DOWN, ref, :process, pid, _reason}, %{monitors: monitors} = state)
+      when :erlang.map_get(pid, monitors) == ref do
     listeners = Listeners.remove_owner(state.listeners, pid)
-    noreply(%{state | listeners: listeners, monitors: Map.delete(state.monitors, pid)})
+    noreply(%{state | listeners: listeners, monitors: Map.delete(monitors, pid)})
   end
 
-  # The linger time is complete, and no request came in that time.
+  # The linger time is complete, and no request came in that time. A
+  # message `:timeout` from a different process before that time changes
+  # nothing.
   def handle_info(:timeout, state) do
-    if unused?(state), do: {:stop, :normal, state}, else: {:noreply, state}
+    if unused?(state) and idle?(state), do: {:stop, :normal, state}, else: noreply(state)
   end
+
+  def handle_info(_message, state), do: noreply(state)
 
   # The steps "add an event listener", step 6, in the store: the abort of
   # the signal removes the listener. A signal that aborted after the check
@@ -164,15 +180,25 @@ defmodule Web.Internal.EventTarget.Store do
 
   defp watch_signal(_request, reply, list), do: {reply, list}
 
+  # A store with no use keeps the time of its last message.
   defp reply(reply, state) do
     if unused?(state),
-      do: {:reply, reply, state, linger()},
+      do: {:reply, reply, idle(state), linger()},
       else: {:reply, reply, state}
   end
 
   defp noreply(state) do
-    if unused?(state), do: {:noreply, state, linger()}, else: {:noreply, state}
+    if unused?(state), do: {:noreply, idle(state), linger()}, else: {:noreply, state}
   end
+
+  defp idle(state), do: %{state | idle_at: System.monotonic_time()}
+
+  defp idle?(%{idle_at: nil}), do: false
+
+  defp idle?(%{idle_at: idle_at}),
+    do:
+      System.monotonic_time() - idle_at >=
+        System.convert_time_unit(linger(), :millisecond, :native)
 
   defp unused?(state), do: state.owner_down? and Listeners.empty?(state.listeners)
 

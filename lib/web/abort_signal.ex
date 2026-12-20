@@ -245,7 +245,7 @@ defmodule Web.AbortSignal do
 
         # The signal keeps the earlier timeouts before its timer starts. See
         # `tla/AbortTimeouts.tla`.
-        :ok = GenServer.call(controller.signal.pid, {:timeout_after, earlier})
+        :ok = GenServer.call(controller.signal.pid, {:timeout_after, controller.key, earlier})
 
         if ms <= @max_timer,
           do:
@@ -255,7 +255,7 @@ defmodule Web.AbortSignal do
         # The global object has an event loop: the abort is a task of the
         # event loop, in the sequence of the steps "run steps after a
         # timeout". See `Web.Internal.EventLoop.task_after/3`.
-        arguments = [controller.signal, timeout_reason, host, Process.group_leader()]
+        arguments = [controller, timeout_reason, host, Process.group_leader()]
 
         if ms <= @max_timer,
           do: EventLoop.task_after(loop, ms, {__MODULE__, :__timeout_task__, arguments})
@@ -278,11 +278,12 @@ defmodule Web.AbortSignal do
 
   @doc false
   # The task of `timeout/1` on an event loop, in the process of the task.
-  @spec __timeout_task__(t(), DOMException.t(), EventLoop.host(), pid()) :: :ok
-  def __timeout_task__(signal, reason, host, leader) do
+  @spec __timeout_task__(Web.AbortController.t(), DOMException.t(), EventLoop.host(), pid()) ::
+          :ok
+  def __timeout_task__(controller, reason, host, leader) do
     true = Process.group_leader(self(), leader)
     :ok = EventLoop.enter(host)
-    __signal_abort__(signal, reason)
+    __signal_abort__(controller, reason)
   end
 
   # The steps "run steps after a timeout" wait for the timeouts of the same
@@ -367,12 +368,14 @@ defmodule Web.AbortSignal do
       |> Enum.flat_map(&sources_of/1)
       |> Enum.uniq_by(& &1.pid)
 
-    :ok = GenServer.call(result.pid, {:set_sources, sources}, :infinity)
+    :ok = GenServer.call(result.pid, {:set_sources, controller.key, sources}, :infinity)
 
+    # A source keeps the key of the new signal: only the abort of a source
+    # aborts it.
     Enum.each(sources, fn source ->
-      case add_dependent(source, {:add_dependent, result}) do
+      case add_dependent(source, {:add_dependent, result, controller.key}) do
         :ok -> :ok
-        {:aborted, reason} -> __signal_abort__(result, reason)
+        {:aborted, reason} -> __signal_abort__(controller, reason)
       end
     end)
 
@@ -431,15 +434,22 @@ defmodule Web.AbortSignal do
   def __source__(signal), do: signal
 
   @doc false
-  # Starts the process of a signal of `Web.AbortController.new/0`. The
-  # process has no link: it monitors the process that made it.
-  def start_link do
-    GenServer.start(__MODULE__, %{ref: make_ref(), subscribers: %{}, owner: Web.Promise.owner()})
-  end
-
-  @doc false
-  def child_spec(_init) do
-    %{id: __MODULE__, start: {__MODULE__, :start_link, []}}
+  # Starts the process of a signal of `Web.AbortController.new/0`, and
+  # returns the signal and its key. The process has no link: it monitors the
+  # process that made it.
+  #
+  # Only a process with the key can abort the signal: the controller, and
+  # the steps of `timeout/1` and `any/1`. A process that has only the signal
+  # cannot abort it. The other messages that change the state of the signal
+  # also have a reference that only the right process knows. See "The
+  # messages" below.
+  @spec __new__() :: {t(), reference()}
+  def __new__ do
+    ref = make_ref()
+    key = make_ref()
+    init = %{ref: ref, key: key, subscribers: %{}, owner: Web.Promise.owner()}
+    {:ok, pid} = GenServer.start(__MODULE__, init)
+    {%__MODULE__{pid: pid, ref: ref}, key}
   end
 
   @doc false
@@ -447,12 +457,14 @@ defmodule Web.AbortSignal do
   # process registers itself with the key of the signal before this
   # function runs. It adds itself to the dependent signals of its sources,
   # and only then answers a request. A process that finds a source aborted
-  # stops at once: it has no listener yet, and its event has no effect.
+  # stops at once: it has no listener yet, and its event has no effect. Only
+  # the sources get the key of the process: no copy can abort it.
   def init({:lazy, %__MODULE__{lazy: {sequence, source}} = signal, owner}) do
-    {:ok, state} = init(%{ref: signal.ref, subscribers: %{}, owner: owner})
+    key = make_ref()
+    {:ok, state} = init(%{ref: signal.ref, key: key, subscribers: %{}, owner: owner})
     handle = %{signal | pid: self()}
 
-    case follow(source, {:add_dependent, handle, sequence}) do
+    case follow(source, {:add_dependent, handle, key, sequence}) do
       {:ok, sources} -> {:ok, %{state | sources: sources}}
       {:aborted, reason} -> {:stop, {:shutdown, {:aborted, reason}}}
     end
@@ -482,9 +494,13 @@ defmodule Web.AbortSignal do
         # operation, with a monitor and a count: see `keep_process/2`.
         keepers: %{},
         # `{:aborted, reason}` after the abort. The process stops when the
-        # process that aborts it ran the listeners.
+        # process that aborts it ran the listeners. The monitor of that
+        # process is also the reference of its message `:abort_done`.
         aborted: nil,
-        aborter_ref: nil
+        aborter_ref: nil,
+        # The time of the last message, while the signal has no use: see
+        # `handle_info(:timeout, state)`.
+        idle_at: nil
       })
 
     {:ok, state}
@@ -539,11 +555,11 @@ defmodule Web.AbortSignal do
   @spec __with_process__(t(), term(), (pid() -> term())) :: term()
   def __with_process__(%__MODULE__{lazy: {_sequence, _source}} = signal, default, fun) do
     case keep_process(signal, Web.Promise.owner()) do
-      {:ok, pid} ->
+      {:ok, pid, token} ->
         try do
           fun.(pid)
         after
-          GenServer.cast(pid, {:release, self()})
+          GenServer.cast(pid, {:release, self(), token})
         end
 
       :aborted ->
@@ -568,7 +584,8 @@ defmodule Web.AbortSignal do
   @doc false
   # The steps 1 and 2 on the node of the signal, for the process `keeper`. A
   # start that stops found a source aborted: the operation has no effect.
-  @spec __keep__(t(), pid(), pid()) :: {:ok, pid()} | :aborted
+  # The keep gives a token: the release of the keep must have it.
+  @spec __keep__(t(), pid(), pid()) :: {:ok, pid(), reference()} | :aborted
   def __keep__(signal, owner, keeper) do
     case start_process(signal, owner) do
       {:ok, pid} -> keep_or_again(signal, owner, keeper, pid)
@@ -582,7 +599,7 @@ defmodule Web.AbortSignal do
   # A process that stopped before the keep did not get the operation.
   defp keep_or_again(signal, owner, keeper, pid) do
     case keep(pid, keeper) do
-      :ok -> {:ok, pid}
+      {:ok, token} -> {:ok, pid, token}
       :gone -> if aborted?(signal), do: :aborted, else: __keep__(signal, owner, keeper)
     end
   end
@@ -709,46 +726,58 @@ defmodule Web.AbortSignal do
   @doc false
   # The steps "signal abort", in the calling process: the signal and the
   # signals that depend on it are aborted, then the abort algorithms and the
-  # listeners of each one run, before this function returns.
-  @spec __signal_abort__(t(), term()) :: :ok
-  def __signal_abort__(%__MODULE__{pid: pid} = signal, reason) when is_pid(pid) do
-    case mark_aborted(pid, {:abort, reason}) do
-      {:ok, algorithms, dependents} -> run_abort_steps(signal, algorithms, dependents)
-      :already -> :ok
+  # listeners of each one run, before this function returns. The controller
+  # has the key of the signal: see `__new__/0`.
+  @spec __signal_abort__(Web.AbortController.t(), term()) :: :ok
+  def __signal_abort__(
+        %Web.AbortController{signal: %__MODULE__{pid: pid} = signal} = controller,
+        reason
+      )
+      when is_pid(pid) do
+    case mark_aborted(pid, {:abort, controller.key, reason}) do
+      {:ok, algorithms, dependents, done} -> run_abort_steps(signal, algorithms, dependents, done)
+      _already_or_denied -> :ok
     end
   end
 
-  def __signal_abort__(%__MODULE__{}, _reason), do: :ok
+  def __signal_abort__(%Web.AbortController{}, _reason), do: :ok
 
   @doc false
   # The steps "signal abort" for a process that must answer other processes
   # while the listeners run, such as the process of a stream: the signals
   # are aborted before this function returns, and a new process runs the
   # abort algorithms and the listeners.
-  @spec __signal_abort_later__(t(), term()) :: :ok
-  def __signal_abort_later__(%__MODULE__{pid: pid} = signal, reason) when is_pid(pid) do
+  @spec __signal_abort_later__(Web.AbortController.t(), term()) :: :ok
+  def __signal_abort_later__(
+        %Web.AbortController{signal: %__MODULE__{pid: pid} = signal} = controller,
+        reason
+      )
+      when is_pid(pid) do
     # The new process is the process that aborts the signal: the signal
     # stops when it stops.
     runner =
       spawn(fn ->
         receive do
-          {:abort_steps, algorithms, dependents} ->
-            run_abort_steps(signal, algorithms, dependents)
+          {:abort_steps, algorithms, dependents, done} ->
+            run_abort_steps(signal, algorithms, dependents, done)
 
           :already ->
             :ok
         end
       end)
 
-    case mark_aborted(pid, {:abort, reason, runner}) do
-      {:ok, algorithms, dependents} -> send(runner, {:abort_steps, algorithms, dependents})
-      :already -> send(runner, :already)
+    case mark_aborted(pid, {:abort, controller.key, reason, runner}) do
+      {:ok, algorithms, dependents, done} ->
+        send(runner, {:abort_steps, algorithms, dependents, done})
+
+      _already_or_denied ->
+        send(runner, :already)
     end
 
     :ok
   end
 
-  def __signal_abort_later__(%__MODULE__{}, _reason), do: :ok
+  def __signal_abort_later__(%Web.AbortController{}, _reason), do: :ok
 
   defp mark_aborted(pid, request) do
     GenServer.call(pid, request, :infinity)
@@ -758,18 +787,20 @@ defmodule Web.AbortSignal do
   end
 
   # The steps "run the abort steps" for the signal, then for each signal
-  # that depends on it. Each process stops after its steps.
-  defp run_abort_steps(signal, algorithms, dependents) do
+  # that depends on it. Each process stops after its steps: the message
+  # `:abort_done` has the reference that the process gave with its
+  # algorithms.
+  defp run_abort_steps(signal, algorithms, dependents, done) do
     run_abort_steps(signal, algorithms)
 
-    Enum.each(dependents, fn {dependent, dependent_algorithms} ->
+    Enum.each(dependents, fn {dependent, dependent_algorithms, _done} ->
       run_abort_steps(dependent, dependent_algorithms)
     end)
   after
-    GenServer.cast(signal.pid, :abort_done)
+    GenServer.cast(signal.pid, {:abort_done, done})
 
-    Enum.each(dependents, fn {dependent, _algorithms} ->
-      GenServer.cast(dependent.pid, :abort_done)
+    Enum.each(dependents, fn {dependent, _algorithms, dependent_done} ->
+      GenServer.cast(dependent.pid, {:abort_done, dependent_done})
     end)
   end
 
@@ -792,10 +823,15 @@ defmodule Web.AbortSignal do
 
   def subscribe(%__MODULE__{lazy: {_sequence, source}}), do: subscribe(source)
 
+  # The signal gives a token: the unsubscribe must have it.
   def subscribe(%__MODULE__{pid: pid, ref: ref}) when is_pid(pid) and is_reference(ref) do
-    case GenServer.call(pid, {:subscribe, self()}) do
-      :ok -> {:ok, %{type: :abort_signal, pid: pid, ref: ref, monitor_ref: Process.monitor(pid)}}
-      {:error, :aborted} -> {:error, :aborted}
+    case GenServer.call(pid, :subscribe) do
+      {:ok, token} ->
+        monitor_ref = Process.monitor(pid)
+        {:ok, %{type: :abort_signal, pid: pid, ref: ref, monitor_ref: monitor_ref, token: token}}
+
+      {:error, :aborted} ->
+        {:error, :aborted}
     end
   catch
     # The process of the signal stopped: the signal aborted, or it had no
@@ -818,9 +854,9 @@ defmodule Web.AbortSignal do
   @doc false
   def unsubscribe(nil), do: :ok
 
-  def unsubscribe(%{type: :abort_signal, pid: pid, monitor_ref: monitor_ref}) do
+  def unsubscribe(%{type: :abort_signal, pid: pid, monitor_ref: monitor_ref, token: token}) do
     Process.demonitor(monitor_ref, [:flush])
-    GenServer.cast(pid, {:unsubscribe, self()})
+    GenServer.cast(pid, {:unsubscribe, self(), token})
   end
 
   def unsubscribe(%{monitor_ref: monitor_ref}) do
@@ -1027,55 +1063,86 @@ defmodule Web.AbortSignal do
     end
   end
 
+  # ---------------------------------------------------------------------------
+  # The messages
+  #
+  # Only the right process can change the state of a signal. Each message
+  # that changes it has a reference that only that process knows, or comes
+  # from a monitor of the signal:
+  #
+  #   * an abort has the key of the signal (see `__new__/0`), and the abort
+  #     of a dependent signal has the key that the signal gave to its
+  #     source;
+  #   * `{:abort_done, ref}` has the monitor of the process that aborted the
+  #     signal;
+  #   * an unsubscribe and a release have the token of their subscribe and
+  #     keep;
+  #   * a message `:DOWN` changes the state only with the reference of a
+  #     monitor of the signal.
+  #
+  # The signal ignores each other message. The node has no trust boundary
+  # between its processes: these rules make the signal robust against a
+  # wrong message, not against a process that wants to do harm.
+  # ---------------------------------------------------------------------------
+
   @doc false
-  def handle_call({:subscribe, _subscriber}, _from, %{aborted: {:aborted, _reason}} = state) do
+  def handle_call(:subscribe, _from, %{aborted: {:aborted, _reason}} = state) do
     {:reply, {:error, :aborted}, state}
   end
 
-  def handle_call({:subscribe, subscriber}, _from, %{subscribers: subscribers} = state) do
+  def handle_call(:subscribe, {subscriber, _tag}, %{subscribers: subscribers} = state) do
     # A process can subscribe more than one time. The count shows how many
-    # subscriptions it has.
-    entry =
+    # subscriptions it has. The monitor is the token of the subscriptions.
+    {monitor_ref, _count} =
+      entry =
       case subscribers do
         %{^subscriber => {monitor_ref, count}} -> {monitor_ref, count + 1}
         _ -> {Process.monitor(subscriber), 1}
       end
 
-    {:reply, :ok, %{state | subscribers: Map.put(subscribers, subscriber, entry)}}
+    reply({:ok, monitor_ref}, %{state | subscribers: Map.put(subscribers, subscriber, entry)})
   end
 
   # The steps "signal abort", steps 1 to 4: the process that aborts the
   # signal gets the abort algorithms of the signal, and the signals that
   # depend on it, with their algorithms. It runs them, and then the
   # process stops.
-  def handle_call({:abort, reason}, {aborter, _tag}, state),
-    do: handle_call({:abort, reason, aborter}, nil, state)
+  def handle_call({:abort, key, reason}, {aborter, _tag}, state),
+    do: handle_call({:abort, key, reason, aborter}, nil, state)
 
-  def handle_call({:abort, _reason, _aborter}, _from, %{aborted: {:aborted, _}} = state) do
+  def handle_call(
+        {:abort, key, _reason, _aborter},
+        _from,
+        %{key: key, aborted: {:aborted, _}} = state
+      ) do
     {:reply, :already, state}
   end
 
-  def handle_call({:abort, reason, aborter}, _from, state) do
+  def handle_call({:abort, key, reason, aborter}, _from, %{key: key} = state) do
     {algorithms, state} = mark(state, reason, aborter)
 
     dependents =
-      Enum.flat_map(state.dependents, fn dependent ->
-        case mark_dependent(dependent, reason, aborter) do
-          {:ok, dependent_algorithms} -> [{dependent, dependent_algorithms}]
+      Enum.flat_map(state.dependents, fn {dependent, dependent_key} ->
+        case mark_dependent(dependent, dependent_key, reason, aborter) do
+          {:ok, dependent_algorithms, done} -> [{dependent, dependent_algorithms, done}]
           :already -> []
         end
       end)
 
-    {:reply, {:ok, algorithms, dependents}, state}
+    {:reply, {:ok, algorithms, dependents, state.aborter_ref}, state}
   end
 
-  def handle_call({:abort_dependent, _reason, _aborter}, _from, %{aborted: {:aborted, _}} = state) do
+  def handle_call(
+        {:abort_dependent, key, _reason, _aborter},
+        _from,
+        %{key: key, aborted: {:aborted, _}} = state
+      ) do
     {:reply, :already, state}
   end
 
-  def handle_call({:abort_dependent, reason, aborter}, _from, state) do
+  def handle_call({:abort_dependent, key, reason, aborter}, _from, %{key: key} = state) do
     {algorithms, state} = mark(state, reason, aborter)
-    {:reply, {:ok, algorithms}, state}
+    {:reply, {:ok, algorithms, state.aborter_ref}, state}
   end
 
   # The listeners: see `Web.Internal.EventTarget.Listeners`.
@@ -1095,12 +1162,16 @@ defmodule Web.AbortSignal do
 
   # `any/1` adds each new signal one time: the list of its sources has no
   # duplicate. Its signal is made at this time.
-  def handle_call({:add_dependent, dependent}, from, state),
+  def handle_call({:add_dependent, dependent, key}, from, state),
     do:
-      handle_call({:add_dependent, dependent, :erlang.unique_integer([:monotonic])}, from, state)
+      handle_call(
+        {:add_dependent, dependent, key, :erlang.unique_integer([:monotonic])},
+        from,
+        state
+      )
 
   def handle_call(
-        {:add_dependent, _dependent, _sequence},
+        {:add_dependent, _dependent, _key, _sequence},
         _from,
         %{aborted: {:aborted, reason}} = state
       ) do
@@ -1110,28 +1181,37 @@ defmodule Web.AbortSignal do
   # The process of a lazy signal adds itself in its start, with the
   # sequence of the time when the lazy signal was made. The list keeps the
   # sequence in which the signals were made, as the Standard specifies.
-  def handle_call({:add_dependent, %__MODULE__{pid: pid} = dependent, sequence}, _from, state) do
+  def handle_call(
+        {:add_dependent, %__MODULE__{pid: pid} = dependent, key, sequence},
+        _from,
+        state
+      )
+      when is_pid(pid) and is_reference(key) do
     sequences = Map.put(state.dependent_sequences, pid, sequence)
-    {earlier, later} = Enum.split_while(state.dependents, &(sequences[&1.pid] < sequence))
+
+    {earlier, later} =
+      Enum.split_while(state.dependents, fn {signal, _key} -> sequences[signal.pid] < sequence end)
 
     reply(:ok, %{
       state
-      | dependents: earlier ++ [dependent | later],
+      | dependents: earlier ++ [{dependent, key} | later],
         dependent_monitors: Map.put(state.dependent_monitors, pid, Process.monitor(pid)),
         dependent_sequences: sequences
     })
   end
 
   # A copy of a lazy signal keeps its process for an operation. A process can
-  # keep it more than one time: the count shows how many keeps it has.
-  def handle_call({:keep, keeper}, _from, state) do
-    entry =
+  # keep it more than one time: the count shows how many keeps it has. The
+  # monitor is the token of the keeps.
+  def handle_call({:keep, keeper}, _from, state) when is_pid(keeper) do
+    {monitor_ref, _count} =
+      entry =
       case state.keepers do
         %{^keeper => {monitor_ref, count}} -> {monitor_ref, count + 1}
         _ -> {Process.monitor(keeper), 1}
       end
 
-    reply(:ok, %{state | keepers: Map.put(state.keepers, keeper, entry)})
+    reply({:ok, monitor_ref}, %{state | keepers: Map.put(state.keepers, keeper, entry)})
   end
 
   def handle_call(:sources, _from, %{aborted: {:aborted, _}} = state),
@@ -1139,11 +1219,15 @@ defmodule Web.AbortSignal do
 
   def handle_call(:sources, _from, state), do: reply({:ok, state.sources}, state)
 
-  def handle_call({:timeout_after, earlier}, _from, state),
+  def handle_call({:timeout_after, key, earlier}, _from, %{key: key} = state),
     do: reply(:ok, Map.put(state, :timeout_after, earlier))
 
-  def handle_call({:set_sources, sources}, _from, state),
+  def handle_call({:set_sources, key, sources}, _from, %{key: key} = state),
     do: reply(:ok, %{state | sources: sources})
+
+  # A request with a wrong key, or a request that the signal does not
+  # know, changes nothing.
+  def handle_call(_request, _from, state), do: reply(:denied, state)
 
   # The steps "signal abort", step 2: the reason. The subscribers get the
   # abort now. The process that aborts the signal stops it after the
@@ -1167,22 +1251,25 @@ defmodule Web.AbortSignal do
     {algorithms, monitor_owners(state)}
   end
 
-  defp mark_dependent(dependent, reason, aborter) do
-    GenServer.call(dependent.pid, {:abort_dependent, reason, aborter}, :infinity)
+  defp mark_dependent(dependent, key, reason, aborter) do
+    case GenServer.call(dependent.pid, {:abort_dependent, key, reason, aborter}, :infinity) do
+      {:ok, algorithms, done} -> {:ok, algorithms, done}
+      _already -> :already
+    end
   catch
     :exit, _reason -> :already
   end
 
   @doc false
-  def handle_cast({:unsubscribe, subscriber}, %{subscribers: subscribers} = state) do
+  def handle_cast({:unsubscribe, subscriber, token}, %{subscribers: subscribers} = state) do
     subscribers =
       case subscribers do
-        %{^subscriber => {monitor_ref, 1}} ->
-          Process.demonitor(monitor_ref, [:flush])
+        %{^subscriber => {^token, 1}} ->
+          Process.demonitor(token, [:flush])
           Map.delete(subscribers, subscriber)
 
-        %{^subscriber => {monitor_ref, count}} ->
-          Map.put(subscribers, subscriber, {monitor_ref, count - 1})
+        %{^subscriber => {^token, count}} ->
+          Map.put(subscribers, subscriber, {token, count - 1})
 
         _ ->
           subscribers
@@ -1192,49 +1279,59 @@ defmodule Web.AbortSignal do
   end
 
   # The operation of a copy of a lazy signal is complete.
-  def handle_cast({:release, keeper}, state) do
+  def handle_cast({:release, keeper, token}, state) do
     keepers =
       case state.keepers do
-        %{^keeper => {monitor_ref, 1}} ->
-          Process.demonitor(monitor_ref, [:flush])
+        %{^keeper => {^token, 1}} ->
+          Process.demonitor(token, [:flush])
           Map.delete(state.keepers, keeper)
 
-        %{^keeper => {monitor_ref, count}} ->
-          Map.put(state.keepers, keeper, {monitor_ref, count - 1})
+        %{^keeper => {^token, count}} ->
+          Map.put(state.keepers, keeper, {token, count - 1})
+
+        _ ->
+          state.keepers
       end
 
     noreply(%{state | keepers: keepers})
   end
 
   # The process that aborted the signal ran its listeners.
-  def handle_cast(:abort_done, %{aborted: {:aborted, reason}} = state) do
+  def handle_cast({:abort_done, ref}, %{aborted: {:aborted, reason}, aborter_ref: ref} = state)
+      when is_reference(ref) do
     {:stop, {:shutdown, {:aborted, reason}}, state}
   end
+
+  def handle_cast(_request, state), do: noreply(state)
 
   # The time of `timeout/1` is complete. The process of the signal answers
   # the listeners: a new process aborts the signal, after the earlier
   # timeouts of the same process.
   @doc false
   def handle_info({:abort_signal_timeout, reason}, state) do
-    signal = %__MODULE__{pid: self(), ref: state.ref}
+    controller = %Web.AbortController{
+      signal: %__MODULE__{pid: self(), ref: state.ref},
+      key: state.key
+    }
+
     earlier = Map.get(state, :timeout_after, [])
 
     _pid =
       spawn(fn ->
         Enum.each(earlier, &await_stop/1)
-        __signal_abort__(signal, reason)
+        __signal_abort__(controller, reason)
       end)
 
     {:noreply, state}
   end
 
-  # The linger time is complete, and no message came in that time.
-  @doc false
+  # The linger time is complete, and no message came in that time. A
+  # message `:timeout` from a different process before that time changes
+  # nothing.
   def handle_info(:timeout, state) do
-    if unused?(state), do: {:stop, :normal, state}, else: {:noreply, state}
+    if unused?(state) and idle?(state), do: {:stop, :normal, state}, else: noreply(state)
   end
 
-  @doc false
   def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
     cond do
       ref == Map.get(state, :owner_ref) ->
@@ -1258,7 +1355,7 @@ defmodule Web.AbortSignal do
       Map.get(Map.get(state, :dependent_monitors, %{}), pid) == ref ->
         noreply(%{
           state
-          | dependents: Enum.reject(state.dependents, &(&1.pid == pid)),
+          | dependents: Enum.reject(state.dependents, fn {signal, _key} -> signal.pid == pid end),
             dependent_monitors: Map.delete(state.dependent_monitors, pid),
             dependent_sequences: Map.delete(state.dependent_sequences, pid)
         })
@@ -1267,6 +1364,8 @@ defmodule Web.AbortSignal do
         noreply(state)
     end
   end
+
+  def handle_info(_message, state), do: noreply(state)
 
   defp await_stop(pid) do
     ref = Process.monitor(pid)
@@ -1294,13 +1393,30 @@ defmodule Web.AbortSignal do
   # A signal with no owner, no subscriber, no listener, and no signal that
   # depends on it has no use. It waits for the linger time, because a
   # different process can have the signal from a message, and then it
-  # stops.
+  # stops. The signal keeps the time of the last message: a message
+  # `:timeout` that comes before the end of the linger time is not the
+  # timeout of the process.
   defp reply(reply, state) do
-    if unused?(state), do: {:reply, reply, state, unused_linger()}, else: {:reply, reply, state}
+    if unused?(state),
+      do: {:reply, reply, idle(state), unused_linger()},
+      else: {:reply, reply, state}
   end
 
   defp noreply(state) do
-    if unused?(state), do: {:noreply, state, unused_linger()}, else: {:noreply, state}
+    if unused?(state), do: {:noreply, idle(state), unused_linger()}, else: {:noreply, state}
+  end
+
+  defp idle(state), do: Map.put(state, :idle_at, System.monotonic_time())
+
+  defp idle?(state) do
+    case Map.get(state, :idle_at) do
+      nil ->
+        false
+
+      idle_at ->
+        linger = System.convert_time_unit(unused_linger(), :millisecond, :native)
+        System.monotonic_time() - idle_at >= linger
+    end
   end
 
   defp unused?(state) do

@@ -35,4 +35,11 @@ defmodule Web.Test.Signals do
   """
   @spec kill_self() :: no_return()
   def kill_self, do: :erlang.exit(self(), :kill)
+
+  @doc """
+  The signals that depend on the signal of the process `pid`, in their
+  sequence, from the state of the process.
+  """
+  @spec dependents(pid()) :: [Web.AbortSignal.t()]
+  def dependents(pid), do: for({signal, _key} <- :sys.get_state(pid).dependents, do: signal)
 end

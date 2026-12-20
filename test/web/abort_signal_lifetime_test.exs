@@ -7,6 +7,7 @@ defmodule Web.AbortSignalLifetimeTest do
 
   alias Web.AbortSignal.Reasons
   alias Web.EventTarget
+  alias Web.Test.Signals
 
   @linger 100
   @count 200
@@ -310,7 +311,7 @@ defmodule Web.AbortSignalLifetimeTest do
       Process.exit(copy, :kill)
       assert_down(pid)
       assert AbortSignal.__listener_pid__(signal) == nil
-      assert eventually(fn -> :sys.get_state(controller.signal.pid).dependents == [] end)
+      assert eventually(fn -> Signals.dependents(controller.signal.pid) == [] end)
     end
 
     test "stops after the linger time when its owner stops and it has no listener" do

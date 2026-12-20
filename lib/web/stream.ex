@@ -737,8 +737,8 @@ defmodule Web.Stream do
   # step 2 with no caller.
   #
   # A stream with no signal needs only step 3, because no process can have
-  # a listener. The stream keeps its signal in its process dictionary, and
-  # the caller reads it there with no message.
+  # a listener. The stream keeps the controller of its signal in its process
+  # dictionary, and the caller reads it there with no message.
   #
   # WritableStreamAbort gives the promise of [[pendingAbortRequest]] to each
   # later abort, also to an abort of a listener in step 2. The abort of step
@@ -765,14 +765,14 @@ defmodule Web.Stream do
   # reason}`, and `abort` is the request of the abort, each in the form of
   # the caller. `gone` and `mapper` are the arguments of `promise_call/4`.
   def __abort__(pid, {first_steps, abort}, reason, gone, mapper) when is_pid(pid) do
-    case abort_signal_of(pid) do
+    case abort_controller_of(pid) do
       nil ->
         abort_rest(pid, nil, abort, gone, mapper)
 
-      signal ->
+      controller ->
         case first_abort_steps(pid, first_steps, gone) do
           {:continue, window} ->
-            :ok = AbortSignal.__signal_abort__(signal, reason)
+            :ok = Web.AbortController.abort(controller, reason)
             abort_rest(pid, window, abort, gone, mapper)
 
           reply ->
@@ -781,9 +781,9 @@ defmodule Web.Stream do
     end
   end
 
-  defp abort_signal_of(pid) do
+  defp abort_controller_of(pid) do
     case :erlang.process_info(pid, {:dictionary, @abort_signal_key}) do
-      {_item, %AbortSignal{} = signal} -> signal
+      {_item, %Web.AbortController{} = controller} -> controller
       _other -> nil
     end
   rescue
@@ -1726,13 +1726,13 @@ defmodule Web.Stream do
   # The signal of the controller of a writable stream, as the attribute
   # `signal` of the Streams Standard. The stream makes it for the first
   # request, thus a stream that does not use it has no process for it. A
-  # public abort reads the signal in the process dictionary: see "The abort
-  # of a writable stream by a public function".
+  # public abort reads its controller in the process dictionary: see "The
+  # abort of a writable stream by a public function".
   defp handle_common({:call, from}, :abort_signal, _state, data) do
     case data.abort_controller do
       nil ->
         controller = Web.AbortController.new()
-        Process.put(@abort_signal_key, controller.signal)
+        Process.put(@abort_signal_key, controller)
         {:keep_state, %{data | abort_controller: controller}, [{:reply, from, controller.signal}]}
 
       {:aborted, reason} ->
@@ -3724,7 +3724,7 @@ defmodule Web.Stream do
   # the abort, thus this step has no effect then. A later public abort does
   # not ask for the state of the stream.
   defp abort_signal(%{abort_controller: %Web.AbortController{} = controller} = data, reason) do
-    :ok = Web.AbortSignal.__signal_abort_later__(controller.signal, reason)
+    :ok = Web.AbortSignal.__signal_abort_later__(controller, reason)
     Process.delete(@abort_signal_key)
     data
   end

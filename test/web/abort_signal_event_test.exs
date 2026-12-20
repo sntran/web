@@ -112,7 +112,7 @@ defmodule Web.AbortSignalEventTest do
         AbortSignal.reason(signal),
         AbortSignal.__add_algorithm__(signal, {Kernel, :send, [me, :algorithm]}),
         GenServer.call(signal.pid, :sources),
-        GenServer.call(signal.pid, {:add_dependent, AbortController.new().signal})
+        GenServer.call(signal.pid, {:add_dependent, AbortController.new().signal, make_ref()})
       })
     end)
 
@@ -220,8 +220,10 @@ defmodule Web.AbortSignalEventTest do
     assert_receive {:locked, _locked}
     assert catch_exit(Web.Promise.await(pipe)) == :why
 
-    assert AbortSignal.__signal_abort_later__(AbortSignal.abort(), :x) == :ok
-    assert AbortSignal.__signal_abort__(AbortSignal.abort(), :x) == :ok
+    # A controller whose signal has no process changes nothing.
+    controller = %AbortController{signal: AbortSignal.abort()}
+    assert AbortSignal.__signal_abort_later__(controller, :x) == :ok
+    assert AbortSignal.__signal_abort__(controller, :x) == :ok
   end
 
   describe "AbortSignal.any/1" do
@@ -252,7 +254,7 @@ defmodule Web.AbortSignalEventTest do
       second = AbortSignal.any([first])
 
       assert :sys.get_state(second.pid).sources == [controller.signal]
-      assert :sys.get_state(controller.signal.pid).dependents == [first, second]
+      assert Signals.dependents(controller.signal.pid) == [first, second]
     end
 
     test "a reentrant abort of a second source does not abort the dependent signal again" do
@@ -373,11 +375,11 @@ defmodule Web.AbortSignalEventTest do
   # A process with the role of the process of a source signal.
   defp fake_source(add_dependent_reply) do
     receive do
-      {:"$gen_call", from, {:subscribe, _pid}} ->
-        GenServer.reply(from, :ok)
+      {:"$gen_call", from, :subscribe} ->
+        GenServer.reply(from, {:ok, make_ref()})
         fake_source(add_dependent_reply)
 
-      {:"$gen_cast", {:unsubscribe, _pid}} ->
+      {:"$gen_cast", {:unsubscribe, _pid, _token}} ->
         fake_source(add_dependent_reply)
 
       {:"$gen_call", _from, :sources} when add_dependent_reply == :exit_at_sources ->
@@ -387,10 +389,10 @@ defmodule Web.AbortSignalEventTest do
         GenServer.reply(from, {:ok, nil})
         fake_source(add_dependent_reply)
 
-      {:"$gen_call", _from, {:add_dependent, _signal}} when add_dependent_reply == :stop ->
+      {:"$gen_call", _from, {:add_dependent, _signal, _key}} when add_dependent_reply == :stop ->
         exit(:normal)
 
-      {:"$gen_call", from, {:add_dependent, _signal}} ->
+      {:"$gen_call", from, {:add_dependent, _signal, _key}} ->
         GenServer.reply(from, add_dependent_reply)
         fake_source(add_dependent_reply)
     end

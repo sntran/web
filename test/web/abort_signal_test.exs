@@ -3,10 +3,6 @@ defmodule Web.AbortSignalTest do
 
   import Web.Test.Dynamic, only: [dynamic: 1]
 
-  test "child_spec exposes the signal starter" do
-    assert %{start: {Web.AbortSignal, :start_link, []}} = Web.AbortSignal.child_spec(nil)
-  end
-
   test "token subscriptions handle abort messages and idle checks" do
     assert :ok = Web.AbortSignal.receive_abort(%{type: :token, token: :token}, 0, true)
 
@@ -250,12 +246,13 @@ defmodule Web.AbortSignalTest do
     # The test process has the role of the process of the signal: the new
     # process asks it to abort.
     ref = make_ref()
-    state = %{ref: ref, subscribers: %{}}
+    key = make_ref()
+    state = %{ref: ref, key: key, subscribers: %{}}
 
     assert {:noreply, ^state} =
              Web.AbortSignal.handle_info({:abort_signal_timeout, :timeout}, state)
 
-    assert_receive {:"$gen_call", from, {:abort, :timeout}}
+    assert_receive {:"$gen_call", from, {:abort, ^key, :timeout}}
     GenServer.reply(from, :already)
   end
 
@@ -337,7 +334,7 @@ defmodule Web.AbortSignalTest do
     pid =
       spawn(fn ->
         receive do
-          {:"$gen_call", _from, {:abort, _reason}} ->
+          {:"$gen_call", _from, {:abort, _key, _reason}} ->
             exit(:not_a_genserver)
         end
       end)

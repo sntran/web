@@ -14,6 +14,7 @@ defmodule Web.TLA.AbortSignalConformanceTest do
   alias Web.AbortSignal
   alias Web.EventTarget
   alias Web.Internal.EventTarget.Listeners
+  alias Web.Test.Signals
   alias Web.Test.SpecModel
 
   @clients [:c1, :c2]
@@ -435,7 +436,7 @@ defmodule Web.TLA.AbortSignalConformanceTest do
       assert real_users(system) == state["users"]
       assert real.aborted != nil == state["aborted"]
 
-      assert Enum.map(real.dependents, & &1.pid) ==
+      assert Enum.map(Signals.dependents(pid), & &1.pid) ==
                if(state["dep"] == "running", do: [system.dep.pid], else: [])
     end
   end

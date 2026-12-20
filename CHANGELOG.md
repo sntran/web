@@ -3255,6 +3255,24 @@ All notable changes to this project are documented in this file.
   and a parse give the same entries, as `Web.URLSearchParams` does (found
   in the check of the audit item about non-UTF-8 text).
 
+- Only the controller can abort a signal of `Web.AbortController.new/0`,
+  and only a source can abort a signal of `Web.AbortSignal.any/1`. Before,
+  each process with the signal could abort it with a message to its
+  process, with a reason that it selected. Now each message that changes
+  the state of a signal, or of the store of an event target, has a
+  reference that only the right process knows, or comes from a monitor of
+  that process: an abort, the end of an abort, an unsubscribe, the release
+  of a lazy signal, and a message `:DOWN`. Before, a wrong message `:DOWN`
+  removed the listeners of a live process, a wrong message `:abort_done`
+  stopped a signal before its listeners ran, and a stray message stopped
+  the store of an event target or a lazy signal. Now the signal and the
+  store ignore each message that they do not know, and a message
+  `:timeout` from a different process does not stop them before the end
+  of the linger time. The node has no trust boundary between its
+  processes: these rules make the processes robust against a wrong
+  message, not against a process that wants to do harm (audit second-pass
+  Informational 3).
+
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a
   task of that event loop, as the steps "processResponse" of the Fetch

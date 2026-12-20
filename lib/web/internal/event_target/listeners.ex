@@ -175,6 +175,9 @@ defmodule Web.Internal.EventTarget.Listeners do
 
   def handle(list, {:get_handler, type}, _client), do: {get_handler(list, type), list}
 
+  # A request that the list does not know changes nothing.
+  def handle(list, _request, _client), do: {{:error, :unknown_request}, list}
+
   @doc """
   Monitors each owner of a listener, and stops the monitors of the
   processes that own no listener. `monitors` maps a pid to its monitor.

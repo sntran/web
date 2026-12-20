@@ -9,6 +9,7 @@ defmodule Web.EventTargetLifetimeTest do
   alias Web.AbortSignal
   alias Web.Event
   alias Web.EventTarget
+  alias Web.Test.Signals
 
   @linger 50
 
@@ -116,7 +117,7 @@ defmodule Web.EventTargetLifetimeTest do
     # the source removes it.
     other = in_short_process(fn -> AbortSignal.any([source]) end)
     assert_down(other.pid)
-    eventually(fn -> :sys.get_state(source.pid).dependents == [dependent] end)
+    eventually(fn -> Signals.dependents(source.pid) == [dependent] end)
   end
 
   test "a blob URL is revoked when the process that made it stops" do

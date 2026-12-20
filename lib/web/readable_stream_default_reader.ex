@@ -50,6 +50,12 @@ defmodule Web.ReadableStreamDefaultReader do
   The promise rejects with the error of an errored stream, and with
   `Web.TypeError` when the reader released its lock.
 
+  The promise keeps its result only until its first delivery, to an await
+  or to a chained promise: then the promise stops. Thus a loop of reads
+  keeps no chunk that it took. A second await of the same promise exits
+  with `Web.TypeError`: keep the result, not the promise. See "Lifetime" in
+  `Web.Promise`.
+
   ## Examples
 
       iex> stream = Web.ReadableStream.new(%{
@@ -65,7 +71,7 @@ defmodule Web.ReadableStreamDefaultReader do
       %{value: nil, done: true}
   """
   def read(%__MODULE__{controller_pid: pid} = reader) do
-    Web.Stream.promise_call(
+    Web.Stream.read_call(
       pid,
       as_reader(reader, {:read, owner(reader)}),
       {:error, :not_locked_by_reader},

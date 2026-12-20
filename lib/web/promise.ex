@@ -40,6 +40,11 @@ defmodule Web.Promise do
   to change it. The value `:infinity` keeps each outcome until the owner
   stops.
 
+  The promise of a read of a stream reader, for example
+  `Web.ReadableStreamDefaultReader.read/1`, has no linger time: it stops at
+  its first delivery. A reader often reads many small chunks, and the
+  linger time would keep each chunk and its process.
+
   Keep the awaited value, not the promise, when you need the value later.
 
   ## A rejection that no code handled

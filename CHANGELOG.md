@@ -3255,6 +3255,17 @@ All notable changes to this project are documented in this file.
   and a parse give the same entries, as `Web.URLSearchParams` does (found
   in the check of the audit item about non-UTF-8 text).
 
+- A read of a stream reader keeps no chunk after the reader took it. The
+  promise of `Web.ReadableStreamDefaultReader.read/1`,
+  `Web.ReadableStreamBYOBReader.read/3`, and
+  `Web.ReadableStreamAsyncIterator.next/1` stops at its first delivery.
+  Before, it kept the chunk and its process for the linger time (5000 ms):
+  a loop of reads used the read rate × 5 s × (3.5 KB + the chunk size) of
+  memory, and a fast source of 100-byte chunks filled 530 MiB in 3 s. Now
+  the loop keeps no process and no chunk that it took. A second await of
+  the same read promise exits with `Web.TypeError` (found in the check of
+  the audit, new item 1).
+
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a
   task of that event loop, as the steps "processResponse" of the Fetch

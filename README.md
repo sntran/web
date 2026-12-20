@@ -246,7 +246,9 @@ owner, which is the process that made it. The promise stops when its owner
 stops. After a promise settles, it keeps its outcome until the first
 `await` or chained promise, and then for a linger time (5000 ms by default,
 `config :web, linger: ms`). Keep the awaited value, not the promise, when
-you need the value later.
+you need the value later. The promise of a read of a stream reader keeps its
+result only until the first `await` or chained promise: a loop of reads
+keeps no chunk that it took.
 
 `Promise.with_resolvers/0` gives a promise, and the functions `resolve` and
 `reject` that settle it from any process.

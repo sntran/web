@@ -292,37 +292,53 @@ defmodule Web.Stream do
   # gets the calls of one process in the sequence of the calls. The Streams
   # Standard specifies this for operations that are not awaited: a `write`
   # before a `close` is written before the close.
-  def promise_call(pid, message, gone, mapper) when is_pid(pid) and is_function(mapper, 1) do
-    {promise, from} = call_promise(pid, gone, mapper)
+  def promise_call(pid, message, gone, mapper) when is_pid(pid) and is_function(mapper, 1),
+    do: send_promise_call(pid, message, gone, mapper, linger: 0)
+
+  @doc false
+  # `promise_call/4` for a read of a reader. The promise stops at its first
+  # delivery: an await or a chained promise takes the chunk, and no process
+  # keeps the chunk after that. A loop of reads thus keeps no chunk that the
+  # reader took. With the linger time of the other promises, a source that
+  # gives many small chunks makes one process for each chunk, for 5000 ms.
+  def read_call(pid, message, gone, mapper) when is_pid(pid) and is_function(mapper, 1),
+    do: send_promise_call(pid, message, gone, mapper, linger: 0)
+
+  defp send_promise_call(pid, message, gone, mapper, opts) do
+    {promise, from} = call_promise(pid, gone, mapper, opts)
     deliver(pid, {:"$gen_call", from, message}, message)
     promise
   end
 
   # The promise of `promise_call/4`, and the `from` of its call: the
-  # process of the promise gets the reply.
-  defp call_promise(pid, gone, mapper) do
+  # process of the promise gets the reply. `opts` are the options of
+  # `Web.Promise.__new__/2`.
+  defp call_promise(pid, gone, mapper, opts) do
     caller = self()
     # The tag tells the sender of the call: see "Priority messages".
     tag = {@sent, caller, make_ref()}
 
     promise =
-      Web.Promise.detached(fn resolve, reject ->
-        monitor = Process.monitor(pid)
-        send(caller, {tag, self()})
+      Web.Promise.__new__(
+        fn resolve, reject ->
+          monitor = Process.monitor(pid)
+          send(caller, {tag, self()})
 
-        reply =
-          receive do
-            {^tag, reply} -> reply
-            {:DOWN, ^monitor, :process, _pid, _reason} -> gone
+          reply =
+            receive do
+              {^tag, reply} -> reply
+              {:DOWN, ^monitor, :process, _pid, _reason} -> gone
+            end
+
+          Process.demonitor(monitor, [:flush])
+
+          case mapper.(reply) do
+            {:ok, value} -> resolve.(value)
+            {:error, reason} -> reject.(reason)
           end
-
-        Process.demonitor(monitor, [:flush])
-
-        case mapper.(reply) do
-          {:ok, value} -> resolve.(value)
-          {:error, reason} -> reject.(reason)
-        end
-      end)
+        end,
+        [{:detached, true} | opts]
+      )
 
     # The process of the promise is ready for the reply. The stream sends the
     # reply to that process.
@@ -801,7 +817,7 @@ defmodule Web.Stream do
   # Step 3. The stream answers with the promise of the abort. A stream that
   # stops gives no answer: the promise of the caller gets `gone`.
   defp abort_rest(pid, window, abort, gone, mapper) do
-    {promise, {_replier, tag} = from} = call_promise(pid, gone, mapper)
+    {promise, {_replier, tag} = from} = call_promise(pid, gone, mapper, [])
     monitor = Process.monitor(pid)
     message = {:abort_rest, {window, promise}, abort}
     deliver(pid, {:"$gen_call", from, message}, message)

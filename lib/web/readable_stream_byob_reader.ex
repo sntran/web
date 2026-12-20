@@ -65,6 +65,8 @@ defmodule Web.ReadableStreamBYOBReader do
   has bytes, and with `%{value: view, done: true}` when the stream is
   closed. The view of the result is in a new buffer. After a cancel, the
   value is `nil`. The promise rejects with the error of an errored stream.
+  As for `Web.ReadableStreamDefaultReader.read/1`, the promise keeps its
+  result only until its first delivery.
 
   ## Options
 
@@ -88,7 +90,7 @@ defmodule Web.ReadableStreamBYOBReader do
     case view_refusal(view, min) do
       nil ->
         message = as_reader(reader, {:byob_read, reader.owner_pid, view, min})
-        Web.Stream.promise_call(pid, message, {:error, :not_locked_by_reader}, &read_result/1)
+        Web.Stream.read_call(pid, message, {:error, :not_locked_by_reader}, &read_result/1)
 
       error ->
         Promise.reject(error)

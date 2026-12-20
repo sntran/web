@@ -33,11 +33,21 @@ defmodule Web.Internal.Integrity do
   the strongest algorithm of the metadata, or when the metadata has no
   known algorithm.
   """
+  # The items of the strongest metadata have one algorithm: the digest of
+  # the bytes is made one time, and each item compares its value with it.
+  # Thus the cost is one digest and a linear scan of the metadata, also for
+  # many items.
   @spec bytes_match?(binary(), String.t()) :: boolean()
   def bytes_match?(bytes, metadata) when is_binary(bytes) and is_binary(metadata) do
     case parse(metadata) do
-      [] -> true
-      items -> items |> strongest() |> Enum.any?(&digest_match?(&1, bytes))
+      [] ->
+        true
+
+      items ->
+        [{algorithm, _value} | _items] = strongest = strongest(items)
+        {hash, _rank} = Map.fetch!(@algorithms, algorithm)
+        actual = hash |> :crypto.hash(bytes) |> Base.encode64(padding: false)
+        Enum.any?(strongest, &digest_match?(&1, actual))
     end
   end
 
@@ -68,10 +78,9 @@ defmodule Web.Internal.Integrity do
   defp rank({algorithm, _value}), do: @algorithms |> Map.fetch!(algorithm) |> elem(1)
 
   # The comparison is case-sensitive. A digest in base64url has `-` and `_`
-  # in the place of `+` and `/`.
-  defp digest_match?({algorithm, value}, bytes) do
-    {hash, _rank} = Map.fetch!(@algorithms, algorithm)
-    actual = hash |> :crypto.hash(bytes) |> Base.encode64(padding: false)
+  # in the place of `+` and `/`. `actual` is the base64 digest of the
+  # bytes, with no padding.
+  defp digest_match?({_algorithm, value}, actual) do
     expected = value |> String.trim_trailing("=") |> String.replace(["-", "_"], &base64_char/1)
     actual == expected
   end

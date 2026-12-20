@@ -2968,6 +2968,10 @@ All notable changes to this project are documented in this file.
   out of `Web.fetch/2`. A suffix length larger than the blob, and
   `bytes=-0`, keep the result of the steps of the Standard (`bytes=-15` of
   10 bytes gives `bytes -5-9/10` and the last 5 bytes). (audit L-23)
+- The integrity metadata of `fetch` makes one digest of the body for the
+  items of the strongest algorithm, and compares each item with it. Before,
+  each item made the digest again: 400 items against a body of 1 MB took
+  523 ms, and now 2 ms. (audit L-25)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

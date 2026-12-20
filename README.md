@@ -702,7 +702,9 @@ format `"brotli"` of `DecompressionStream`:
 | `config :web, brotli: :not_requested` | A request does not accept `br`: the header is `gzip, deflate, zstd`. A server that sends `br` all the same gets the decoder in Elixir. |
 
 One call of the C decoder gives the output of its window at most (16 MiB),
-and the library gives this output in pieces of 64 KiB. A setting that is
+and the library gives this output in pieces of 64 KiB. The pull that
+makes the call counts all its output in its work: thus the process
+answers its other messages after a call with much output. A setting that is
 not valid, and `:native` when the application does not have the package
 `brotli`, raise `ArgumentError`: `fetch` then rejects with a
 `Web.TypeError`, and the field `cause` has the error.

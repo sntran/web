@@ -71,6 +71,21 @@ defmodule Web.Internal.ContentDecoderBrotliTest do
     end
   end
 
+  # Pulls with `budget` units until the end. Returns the pieces, and the
+  # units that the pulls with a piece used.
+  defp budget_pulls(stages, budget, pieces, used) do
+    case Decoder.pull(stages, budget) do
+      {:piece, piece, stages, left} ->
+        budget_pulls(stages, budget, [pieces | piece], used + budget - left)
+
+      {:yield, stages} ->
+        budget_pulls(stages, budget, pieces, used)
+
+      {:done, _stages} ->
+        {pieces, used}
+    end
+  end
+
   defp split(binary, sizes) do
     {chunks, rest} =
       Enum.reduce(sizes, {[], binary}, fn size, {chunks, rest} ->
@@ -185,6 +200,42 @@ defmodule Web.Internal.ContentDecoderBrotliTest do
 
       {yields, {:piece, "hello", _stages}} = count_yields(Decoder.push(br(), stream))
       assert yields >= 3
+    end
+
+    # One call of the C library can give the output of its window: 16 MiB
+    # with a window of 16 MiB. The fake library gives 100,000 bytes. The
+    # first piece after the call costs the units of the piece and of the
+    # output of the call: thus the pull ends after that piece.
+    test "a pull counts the output of a call of the C library" do
+      stages = Decoder.push(br(), brotli(:binary.copy("x", 300_000)))
+      budget = 1_000_000
+
+      assert {:piece, piece, stages, left} = Decoder.pull(stages, budget)
+      assert byte_size(piece) == 65_536
+      assert left == budget - (16_384 + 65_536) - 100_000
+
+      # The rest of the output of the first call costs its bytes only. Then
+      # a second call gives 100,000 bytes.
+      assert {:piece, piece, _stages, left} = Decoder.pull(stages, budget)
+      assert byte_size(piece) == 100_000 - 65_536 + 65_536
+      assert left == budget - (16_384 + 100_000 - 65_536) - (16_384 + 65_536) - 100_000
+    end
+
+    # Each byte of the output costs one unit in its call, and one unit in
+    # its piece.
+    property "the pulls with each budget give the data, and count the output of each call" do
+      check all(
+              unit <- binary(min_length: 1, max_length: 40),
+              size <- integer(50_000..400_000),
+              budget <- integer(1..400_000),
+              max_runs: 15
+            ) do
+        data = unit |> :binary.copy(div(size, byte_size(unit)) + 1) |> binary_part(0, size)
+        stages = Decoder.finish(Decoder.push(br(), brotli(data)))
+        {pieces, used} = budget_pulls(stages, budget, [], 0)
+        assert IO.iodata_to_binary(pieces) == data
+        assert used >= 2 * size
+      end
     end
 
     test "drops the data after the end of an HTTP body" do

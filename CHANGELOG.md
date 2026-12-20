@@ -2943,6 +2943,15 @@ All notable changes to this project are documented in this file.
   `tla/DecoderWork.tla` counts the steps of the decoder, and the pulls of
   one message. (audit H-1)
 
+- With the setting `brotli: :native`, the first piece after a call of
+  the C decoder counts all the output of the call in the work of the pull.
+  Before, a call that gave the output of its window (16 MiB at most)
+  counted as one piece of 64 KiB, and the pull continued after it. Now a
+  call with more output than the rest of the budget ends the pull after
+  its first piece, and the process answers its other messages, for
+  example an abort. One call stays one unit of work of 16 MiB at most:
+  the C library cannot stop in a call. (audit Informational 16)
+
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a
   task of that event loop, as the steps "processResponse" of the Fetch

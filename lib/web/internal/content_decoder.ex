@@ -253,7 +253,10 @@ defmodule Web.Internal.ContentDecoder do
       fed?: false,
       input: :queue.new(),
       ended?: false,
-      done?: false
+      done?: false,
+      # The work that the next piece counts: see `owe/2`, and
+      # `pull_native/1`.
+      debt: 0
     }
 
     case brotli_setting() do
@@ -268,7 +271,7 @@ defmodule Web.Internal.ContentDecoder do
         })
 
       _elixir ->
-        Map.merge(stage, %{decoder: Brotli.new(), debt: 0})
+        %{stage | decoder: Brotli.new()}
     end
   end
 
@@ -375,7 +378,9 @@ defmodule Web.Internal.ContentDecoder do
   # budget of `@steps` steps of the decoder, and costs the steps that it
   # did: the work of a header of a meta-block does not depend on the size
   # of its input. See "The budget of steps" in
-  # `Web.Internal.Brotli.Decoder`. When the budget is spent, the pull
+  # `Web.Internal.Brotli.Decoder`. A step of the C decoder of brotli also
+  # costs the output of its call, which can be much larger than its piece:
+  # see `pull_native/1`. When the budget is spent, the pull
   # returns the output that it has, or `{:yield, stages}`. The work and the
   # memory of one pull thus have a limit, whatever the number of stages and
   # whatever the data. The stages are in the reverse sequence here: the
@@ -610,9 +615,11 @@ defmodule Web.Internal.ContentDecoder do
   # bytes of the input that it did not use. `decoder_take_output/1` gives
   # the output of the ring buffer. Thus one call gives the size of the
   # window (16 MiB) at most, and the stage gives it in pieces of
-  # `@piece_size` bytes. The function `brotli_decoder:stream/2` of the
-  # package gives all the output of a chunk in one binary, with no limit:
-  # the stage does not use it.
+  # `@piece_size` bytes. A call cannot stop before the ring buffer is full:
+  # thus the first piece after a call also costs the output of the call,
+  # and the pull ends after the piece. The function `brotli_decoder:stream/2`
+  # of the package gives all the output of a chunk in one binary, with no
+  # limit: the stage does not use it.
   #
   # `:ok` does not tell the bytes after the end of the stream. Thus the
   # stage holds back the last byte of its input, and gives it alone. When
@@ -626,7 +633,7 @@ defmodule Web.Internal.ContentDecoder do
     # `collect/3` copies the piece: the piece does not keep the output.
     size = min(byte_size(output), @piece_size)
     rest = binary_part(output, size, byte_size(output) - size)
-    {:piece, binary_part(output, 0, size), %{stage | output: rest}}
+    {:piece, binary_part(output, 0, size), stage.debt, %{stage | output: rest, debt: 0}}
   end
 
   # The end of the stream, as `brotli_end/1`. A pull after the end gives
@@ -652,7 +659,8 @@ defmodule Web.Internal.ContentDecoder do
         else: {rest, <<>>}
 
     result = :brotli_nif.decoder_decompress_stream(stage.decoder, part)
-    stage = %{stage | output: take_output(stage.decoder, []), resume?: false}
+    output = take_output(stage.decoder, [])
+    stage = %{stage | output: output, resume?: false, debt: stage.debt + byte_size(output)}
 
     case result do
       :ok ->

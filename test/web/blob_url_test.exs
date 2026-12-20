@@ -24,6 +24,12 @@ defmodule Web.BlobURLTest do
     assert URL.origin(URL.new(hd(urls))) == "null"
 
     assert_raise Web.TypeError, fn -> URL.create_object_url(dynamic("text")) end
+
+    # Audit L-26: the message showed the object, with its secrets.
+    error =
+      assert_raise Web.TypeError, fn -> URL.create_object_url(dynamic(%{token: "s3cr3t"})) end
+
+    assert error.message == "The object of a blob URL must be a Blob, got: a map"
   end
 
   test "a fetch of a blob URL gives the bytes, the size, and the type of the blob" do

@@ -2,13 +2,17 @@ defmodule Web.Internal.Secret do
   @moduledoc false
 
   # The secrets of the library in the reports of its processes and in the
-  # text of its errors: the password of a URL, and the values of the header
+  # text of its errors: the password of a URL, the values of the header
   # fields with credentials (`Authorization`, `Proxy-Authorization`,
-  # `Cookie`, and `Set-Cookie`). The fixed text `"[REDACTED]"` takes their
-  # place, as in the `Inspect` of `Web.Headers`. The user name of a URL
-  # stays: it helps to find a defect. The values of the header fields
-  # `Location`, `Content-Location`, and `Referer` are URLs: the fixed text
-  # takes the place of their passwords.
+  # `Cookie`, and `Set-Cookie`, and the usual fields of an API key:
+  # `X-API-Key`, `API-Key`, and `X-Auth-Token`), and the body of a request
+  # or of a response. The fixed text `"[REDACTED]"` takes their place, as
+  # in the `Inspect` of `Web.Headers`. The user name of a URL stays: it
+  # helps to find a defect. The values of the header fields `Location`,
+  # `Content-Location`, and `Referer` are URLs: the fixed text takes the
+  # place of their passwords. A body can have a password or a key, for
+  # example a form to log in: the fixed text takes the place of its source
+  # and of the bytes of its stream.
   #
   # The credentials of a proxy are in a function (see
   # `Web.Socket.Proxy.credentials/1`): a report shows the name of the
@@ -46,9 +50,18 @@ defmodule Web.Internal.Secret do
   # for an input of a wrong type.
 
   alias Web.Internal.Ascii
+  alias Web.Internal.LazyStream
 
   @hidden "[REDACTED]"
-  @fields ["authorization", "cookie", "proxy-authorization", "set-cookie"]
+  @fields [
+    "api-key",
+    "authorization",
+    "cookie",
+    "proxy-authorization",
+    "set-cookie",
+    "x-api-key",
+    "x-auth-token"
+  ]
   @url_fields ["content-location", "location", "referer"]
   @special_schemes ["file", "ftp", "http", "https", "ws", "wss"]
 
@@ -168,12 +181,19 @@ defmodule Web.Internal.Secret do
 
   @doc """
   A request with the fixed text in the place of the password of its
-  referrer: the field `referrer` and the option `:referrer`. The URL and
-  the headers of the request have their own `Inspect`.
+  referrer (the field `referrer` and the option `:referrer`), of the source
+  of its body, and of the bytes of its body. The URL and the headers of
+  the request have their own `Inspect`.
   """
   @spec request(Web.Request.t()) :: Web.Request.t()
   def request(%Web.Request{referrer: referrer, options: options} = request) do
-    %{request | referrer: url_text(referrer), options: referrer_option(options)}
+    %{
+      request
+      | referrer: url_text(referrer),
+        options: referrer_option(options),
+        body: body(request.body),
+        body_source: body_source(request.body_source)
+    }
   end
 
   defp referrer_option(options) when is_list(options) do
@@ -186,11 +206,24 @@ defmodule Web.Internal.Secret do
   defp referrer_option(options), do: options
 
   @doc """
-  A response with the fixed text in the place of the password of its URL.
-  The headers of the response have their own `Inspect`.
+  A response with the fixed text in the place of the password of its URL,
+  and of the bytes of its body. The headers of the response have their
+  own `Inspect`.
   """
   @spec response(Web.Response.t()) :: Web.Response.t()
-  def response(%Web.Response{url: url} = response), do: %{response | url: url_text(url)}
+  def response(%Web.Response{url: url} = response),
+    do: %{response | url: url_text(url), body: body(response.body)}
+
+  # A stream with no process can have all the bytes of a body in its
+  # struct. A stream with a process has them in the process.
+  defp body(%Web.ReadableStream{lazy: %LazyStream{source: {kind, _bytes}} = lazy} = stream)
+       when kind in [:bytes, :chunk, :view],
+       do: %{stream | lazy: %{lazy | source: {kind, @hidden}}}
+
+  defp body(body), do: body
+
+  defp body_source(nil), do: nil
+  defp body_source(_source), do: @hidden
 
   defp url_text(text) when is_binary(text), do: href(text)
   defp url_text(other), do: other

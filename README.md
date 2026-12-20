@@ -1046,16 +1046,20 @@ No cause and no log line has the password of the proxy. The crash report
 and `:sys.get_status/1` of a process of the library (the engine of a
 WebSocket or of an event source, a shared HTTP/2 connection, a connection
 pool) show `"[REDACTED]"` in the place of the password of a URL and of the
-value of `Authorization`, `Proxy-Authorization`, `Cookie`, and
-`Set-Cookie`. The `inspect` output of a `Web.URL`, `Web.WebSocket`,
+value of `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`,
+and of the usual fields of an API key: `X-API-Key`, `API-Key`, and
+`X-Auth-Token`. The `inspect` output of a `Web.URL`, `Web.WebSocket`,
 `Web.WebSocketStream`, and `Web.EventSource` also shows `"[REDACTED]"` in
 the place of the password: `Web.URL.href/1` and `url/1` keep it, as the
 Standards specify. The `inspect` output of a `Web.Request` (its
 `referrer`), a `Web.Response` (its `url`), and a `Web.Headers` (each URL
 in `Location`, `Content-Location`, and `Referer`, for example the
 `Location` of `Web.Response.redirect/2`) also shows `"[REDACTED]"` in the
-place of the password, and their fields and getters keep it. The message
-of an error shows no value of these fields
+place of the password, and their fields and getters keep it. The
+`inspect` output of a `Web.Request` and a `Web.Response`, and a report of
+a process that keeps one, show `"[REDACTED]"` in the place of the bytes
+and of the source of the body: a body can have a password or a key. The
+message of an error shows no value of these fields
 and no password of a URL. For an input of a wrong type, such as a charlist,
 a `URI`, or a map, the message gives the type of the input.
 

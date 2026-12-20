@@ -2972,6 +2972,16 @@ All notable changes to this project are documented in this file.
   items of the strongest algorithm, and compares each item with it. Before,
   each item made the digest again: 400 items against a body of 1 MB took
   523 ms, and now 2 ms. (audit L-25)
+- The `inspect` output of a `Web.Request` and a `Web.Response`, and the
+  report of a process that keeps one, show `"[REDACTED]"` in the place of
+  the source of the body and of the bytes of a body in memory. Before, a
+  body such as `password=...` showed in full, two times for a request.
+  The values of the header fields `X-API-Key`, `API-Key`, and
+  `X-Auth-Token` get the fixed text too, as the values of `Authorization`
+  and `Cookie`, in the `inspect` output of `Web.Headers`, in the reports,
+  and in the messages of errors. The error of
+  `Web.URL.create_object_url/1` for an object that is not a blob gives the
+  type of the object, not its value. (audit L-26)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

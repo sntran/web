@@ -1067,7 +1067,8 @@ defmodule Web.URL do
   end
 
   def create_object_url(object) do
-    raise Web.TypeError, "The object of a blob URL must be a Blob, got: #{inspect(object)}"
+    raise Web.TypeError,
+          "The object of a blob URL must be a Blob, got: #{Web.Internal.Secret.shown(object)}"
   end
 
   # A blob of the File API has bytes that do not change. A file of a live

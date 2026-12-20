@@ -48,6 +48,49 @@ defmodule Web.SubtleCryptoKeysTest do
       assert_reject("DataError", import.(Map.delete(jwk, :k), false))
     end
 
+    # RFC 7515, section 2: base64url with no padding. Chrome and Firefox
+    # refuse the padding. RFC 4648, section 3.5, permits a decoder to accept
+    # unused bits that are not zero: Node.js accepts them, and the library
+    # also (audit L-21).
+    test "a base64url member with padding gives a DataError", %{pss: pss} do
+      hmac = %{name: "HMAC", hash: "SHA-256"}
+
+      # Keys of 16 and of 17 bytes: their padding is "==" and "=". The text
+      # with no padding gives the key.
+      for bytes <- ["0123456789abcdef", "0123456789abcdefg"] do
+        padded = %{kty: "oct", k: Base.url_encode64(bytes)}
+        assert padded.k =~ ~r/=$/
+        unpadded = %{padded | k: String.trim_trailing(padded.k, "=")}
+        key = await(SubtleCrypto.import_key("jwk", unpadded, hmac, true, ["sign"]))
+        assert bytes(SubtleCrypto.export_key("raw", key)) == bytes
+        assert_reject("DataError", SubtleCrypto.import_key("jwk", padded, hmac, true, ["sign"]))
+      end
+
+      jwk = %{kty: "oct", k: @k}
+      import = &SubtleCrypto.import_key("jwk", &1, "AES-CBC", true, ["encrypt"])
+      assert_reject("DataError", import.(%{jwk | k: @k <> "="}))
+      zeros = await(import.(%{jwk | k: "AAAAAAAAAAAAAAAAAAAAAA"}))
+
+      for unused <- ["AAAAAAAAAAAAAAAAAAAAAB", "AAAAAAAAAAAAAAAAAAAAAP"] do
+        key = await(import.(%{jwk | k: unused}))
+        assert bytes(SubtleCrypto.export_key("raw", key)) == :binary.copy(<<0>>, 16)
+        assert await(SubtleCrypto.export_key("jwk", key)).k == "AAAAAAAAAAAAAAAAAAAAAA"
+      end
+
+      assert bytes(SubtleCrypto.export_key("raw", zeros)) == :binary.copy(<<0>>, 16)
+
+      # Each member of each key type: the modulus of an RSA key.
+      public = await(SubtleCrypto.export_key("jwk", pss.public_key))
+      algorithm = pss.public_key.algorithm
+      padded = %{public | n: public.n <> "=="}
+      assert await(SubtleCrypto.import_key("jwk", public, algorithm, true, ["verify"]))
+
+      assert_reject(
+        "DataError",
+        SubtleCrypto.import_key("jwk", padded, algorithm, true, ["verify"])
+      )
+    end
+
     test "a JWK of another key type gives a DataError", %{pss: pss} do
       oct = %{kty: "oct", k: Base.url_encode64(:binary.copy(<<7>>, 32), padding: false)}
       ec = %{name: "ECDSA", named_curve: "P-256"}

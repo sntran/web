@@ -228,14 +228,23 @@ defmodule Web.Internal.Crypto do
     %{key_ops: usages, ext: extractable}
   end
 
-  @doc "The bytes of a base64url member of a JSON Web Key. Raises `DataError`."
+  @doc """
+  The bytes of a base64url member of a JSON Web Key. Raises `DataError`.
+
+  The text has no padding `=`: RFC 7515, section 2, omits it, and Chrome
+  and Firefox refuse it. The unused bits of the last character can be
+  other than zero: RFC 4648, section 3.5, permits a decoder to accept
+  them, and Node.js accepts them.
+  """
   @spec decode64!(map(), atom()) :: binary()
   def decode64!(jwk, member) do
     case Map.fetch(jwk, member) do
       {:ok, text} ->
-        case Base.url_decode64(text, padding: false) do
-          {:ok, bytes} -> bytes
-          :error -> error!("DataError", "The member #{member} of the JWK is not base64url.")
+        with false <- String.contains?(text, "="),
+             {:ok, bytes} <- Base.url_decode64(text, padding: false) do
+          bytes
+        else
+          _error -> error!("DataError", "The member #{member} of the JWK is not base64url.")
         end
 
       :error ->

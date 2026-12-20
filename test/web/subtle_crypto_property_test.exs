@@ -114,6 +114,90 @@ defmodule Web.SubtleCryptoPropertyTest do
   end
 
   # ---------------------------------------------------------------------------
+  # JSON Web Keys
+  # ---------------------------------------------------------------------------
+
+  describe "JSON Web Keys" do
+    # A model of `JSON.parse`: the last copy of a member wins (audit L-20).
+    property "unwrap_key gives the last copy of each repeated member of the JSON text" do
+      wrapping =
+        await(
+          SubtleCrypto.import_key("raw", :binary.copy(<<7>>, 16), "AES-GCM", false, [
+            "encrypt",
+            "unwrapKey"
+          ])
+        )
+
+      params = %{name: "AES-GCM", iv: :binary.copy(<<1>>, 12)}
+
+      check all(
+              keys <- list_of(binary(length: 16), min_length: 1, max_length: 4),
+              exts <- list_of(boolean(), max_length: 3),
+              order <- list_of(integer(), length: length(keys) + length(exts))
+            ) do
+        members =
+          Enum.map(keys, &{"k", ~s|"#{Base.url_encode64(&1, padding: false)}"|}) ++
+            Enum.map(exts, &{"ext", to_string(&1)})
+
+        # A random sequence of the members. The model keeps the last copy.
+        members =
+          order |> Enum.zip(members) |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1))
+
+        model = Map.new(members)
+
+        text =
+          Enum.map_join([{"kty", ~s|"oct"|} | members], ",", fn {name, value} ->
+            ~s|"#{name}":#{value}|
+          end)
+
+        wrapped =
+          await(
+            SubtleCrypto.encrypt(params, %{wrapping | usages: ["encrypt"]}, "{" <> text <> "}")
+          )
+
+        promise =
+          SubtleCrypto.unwrap_key("jwk", wrapped, wrapping, params, "AES-GCM", true, ["encrypt"])
+
+        if model["ext"] == "false" do
+          assert %Web.Promise{state: {:rejected, %Web.DOMException{name: "DataError"}}} = promise
+        else
+          raw = to_string(await(SubtleCrypto.export_key("raw", await(promise))))
+          assert ~s|"#{Base.url_encode64(raw, padding: false)}"| == model["k"]
+        end
+      end
+    end
+
+    # RFC 7515, section 2: no padding. RFC 4648, section 3.5: the unused
+    # bits of the last character can be other than zero (audit L-21).
+    property "a base64url member with padding is a DataError, and the unused bits do not count" do
+      hmac = %{name: "HMAC", hash: "SHA-256"}
+      import = &SubtleCrypto.import_key("jwk", %{kty: "oct", k: &1}, hmac, true, ["sign"])
+      alphabet = ~c"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+      check all(bytes <- binary(min_length: 1, max_length: 40), unused <- integer(0..15)) do
+        padded = Base.url_encode64(bytes)
+        text = Base.url_encode64(bytes, padding: false)
+        key = await(import.(text))
+        assert to_string(await(SubtleCrypto.export_key("raw", key))) == bytes
+
+        if padded != text do
+          assert %Web.Promise{state: {:rejected, %Web.DOMException{name: "DataError"}}} =
+                   import.(padded)
+
+          # The last character has 2 or 4 unused bits. Each value of them
+          # gives the same bytes.
+          bits = if rem(byte_size(bytes), 3) == 1, do: 4, else: 2
+          last = Enum.find_index(alphabet, &(&1 == :binary.last(text)))
+          changed = Enum.at(alphabet, Bitwise.bor(last, rem(unused, Bitwise.bsl(1, bits))))
+          other = binary_part(text, 0, byte_size(text) - 1) <> <<changed>>
+          key = await(import.(other))
+          assert to_string(await(SubtleCrypto.export_key("raw", key))) == bytes
+        end
+      end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
   # The limits of the library
   # ---------------------------------------------------------------------------
 

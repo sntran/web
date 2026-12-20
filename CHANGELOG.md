@@ -2932,6 +2932,23 @@ All notable changes to this project are documented in this file.
   with a strong key too. The limit stops an application that takes a key
   from a different party from the use of a key that each party can
   factor. (audit L-9)
+- `Web.SubtleCrypto.unwrap_key/7` with the format `"jwk"` reads the JSON
+  text as `JSON.parse` does, as the steps "parse a JWK" of the Standard
+  specify: when an object has a member two times, the last member wins,
+  as in Node.js. Before, the first member won: the text
+  `"ext":true,"ext":false` unwrapped as an extractable key, where a
+  browser refuses it, and a repeated `key_ops` or `k` gave other usages
+  or another key than a browser gives. `import_key/5` takes a map, thus
+  it has no repeated members. Text after the JSON value is a `DataError`,
+  as before. (audit L-20)
+- A base64url member of a JSON Web Key with the padding `=` is a
+  `DataError`, as in Chrome and Firefox (RFC 7515, section 2). Before,
+  the padding was optional: one key had two texts, and a check that
+  compares the texts of the members (a list of refused keys, or a cache
+  key) did not find the second text. The unused bits of the last
+  character can still be other than zero, as RFC 4648, section 3.5,
+  permits and as Node.js accepts: the export gives the text with zero
+  bits. (audit L-21)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

@@ -50,6 +50,9 @@ defmodule Web.SubtleCrypto do
       dictionary `JsonWebKey`: `:kty`, `:use`, `:key_ops`, `:alg`, `:ext`,
       `:crv`, `:x`, `:y`, `:d`, `:n`, `:e`, `:p`, `:q`, `:dp`, `:dq`, `:qi`,
       `:oth`, and `:k`, and `:pub` and `:priv` of the key type `"AKP"`.
+      A member with bytes is base64url text with no padding `=` (RFC 7515,
+      section 2), as in Chrome and Firefox: a member with padding is a
+      `DataError`.
 
   ## Algorithms
 
@@ -647,6 +650,10 @@ defmodule Web.SubtleCrypto do
   Decrypts `wrapped_key` with `unwrapping_key` and imports the result in
   `format`, as `unwrapKey()`. The promise gives a `Web.CryptoKey`. See
   `wrap_key/4`.
+
+  For the format `"jwk"`, the result is the JSON text of the key. The
+  library reads it as `JSON.parse` of ECMAScript does: when an object has
+  a member two times, the last member wins.
   """
   @spec unwrap_key(
           key_format(),
@@ -692,15 +699,27 @@ defmodule Web.SubtleCrypto do
   end
 
   # The steps "parse a JWK": the JSON text of a `JsonWebKey`, with the
-  # member `kty`.
+  # member `kty`. The Standard parses the text with `JSON.parse`: when an
+  # object has a member name two times, the last member wins. `JSON.decode/1`
+  # keeps the first member, thus each object here keeps the last one.
   defp parse_jwk!(bytes) do
-    with {:ok, %{} = json} <- JSON.decode(bytes),
+    with {%{} = json, :ok, ""} <- JSON.decode(bytes, :ok, last_member_wins()),
          jwk = to_jwk(json),
          true <- Map.has_key?(jwk, :kty) do
       Crypto.jwk!(jwk)
     else
       _error -> Crypto.error!("DataError", "The unwrapped key is not a JSON Web Key.")
     end
+  end
+
+  # The decoders of `JSON.decode/3` for an object: a member replaces the
+  # member with the same name before it.
+  defp last_member_wins do
+    [
+      object_start: fn _parent -> %{} end,
+      object_push: fn name, value, object -> Map.put(object, name, value) end,
+      object_finish: fn object, parent -> {object, parent} end
+    ]
   end
 
   @jwk_members ~w(kty use key_ops alg ext crv x y d n e p q dp dq qi oth k pub priv)

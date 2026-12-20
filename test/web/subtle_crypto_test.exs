@@ -614,6 +614,44 @@ defmodule Web.SubtleCryptoTest do
       )
     end
 
+    # The steps "parse a JWK" use `JSON.parse`: for a repeated member, the
+    # last member wins. Node.js 22 gives the same results.
+    test "the last copy of a repeated JSON member wins (audit L-20)", %{gcm: gcm} do
+      params = %{name: "AES-GCM", iv: :binary.copy(<<0>>, 12)}
+      encrypt = %{gcm | usages: ["encrypt"]}
+      hmac = %{name: "HMAC", hash: "SHA-256"}
+      first = Base.url_encode64(:binary.copy("A", 32), padding: false)
+      last = Base.url_encode64(:binary.copy("B", 32), padding: false)
+      unwrap = &SubtleCrypto.unwrap_key("jwk", &1, gcm, params, hmac, &2, &3)
+      wrap = &await(SubtleCrypto.encrypt(params, encrypt, &1))
+
+      json =
+        ~s|{"kty":"oct","alg":"HS256","k":"#{first}","k":"#{last}","ext":true,"ext":false,| <>
+          ~s|"key_ops":["sign","verify"],"key_ops":["verify"]}|
+
+      # The last `ext` is false, and the last `key_ops` has only "verify".
+      assert_reject("DataError", unwrap.(wrap.(json), true, ["verify"]))
+      assert_reject("DataError", unwrap.(wrap.(json), false, ["sign"]))
+      key = await(unwrap.(wrap.(json), false, ["verify"]))
+      assert %CryptoKey{extractable: false, usages: ["verify"]} = key
+
+      # The last `k` is the key.
+      json = ~s|{"kty":"oct","k":"#{first}","ext":false,"k":"#{last}","ext":true}|
+      key = await(unwrap.(wrap.(json), true, ["sign"]))
+      assert bytes(SubtleCrypto.export_key("raw", key)) == :binary.copy("B", 32)
+
+      # Each object of the text: the last `r` of an entry of `oth` is not a
+      # string.
+      json = ~s|{"kty":"oct","k":"#{last}","oth":[{"r":"AQ","r":5}]}|
+      assert_reject(TypeError, unwrap.(wrap.(json), true, ["sign"]))
+
+      # Text after the object is not JSON.
+      assert_reject(
+        "DataError",
+        unwrap.(wrap.(~s|{"kty":"oct","k":"#{last}"} x|), true, ["sign"])
+      )
+    end
+
     test "the JSON text keeps only the members of JsonWebKey", %{gcm: gcm} do
       params = %{name: "AES-GCM", iv: :binary.copy(<<0>>, 12)}
       encrypt = %{gcm | usages: ["encrypt"]}

@@ -69,8 +69,8 @@ defmodule Web.LockManager do
   and gets the answer later. Thus a signal process that does not answer
   stops only its own request. The lock manager ignores a message that it
   does not expect: a `:DOWN` message of a monitor that it did not make, an
-  abort message that the signal did not send, and a message with a wrong
-  form.
+  abort message that the signal did not send, a call or a cast that it
+  does not know, and a message with a wrong form.
 
   The supervisor of the library starts the lock manager again when it
   stops. Each callback process has a link to the lock manager: when the

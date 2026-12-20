@@ -254,6 +254,8 @@ defmodule Web.TLA.WebLocksConformanceTest do
           ],
           do: send(Web.Internal.LockManager, message)
 
+      GenServer.cast(Web.Internal.LockManager, :hello)
+      catch_exit(GenServer.call(Web.Internal.LockManager, :hello, 0))
       {SpecModel.step!(model, "MStray"), system}
     else
       {model, system}

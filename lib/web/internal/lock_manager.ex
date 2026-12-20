@@ -376,6 +376,14 @@ defmodule Web.Internal.LockManager do
     {:reply, %{held: held, pending: pending}, state}
   end
 
+  # A call that the lock manager does not know: the lock manager ignores it,
+  # and the caller gets no answer.
+  def handle_call(_request, _from, state), do: {:noreply, state}
+
+  # The lock manager has no cast: it ignores each cast.
+  @impl true
+  def handle_cast(_request, state), do: {:noreply, state}
+
   @impl true
   def handle_info({:request, request}, state) when is_map(request) do
     if valid_request?(request) and not is_map_key(state.index, request.ref) do

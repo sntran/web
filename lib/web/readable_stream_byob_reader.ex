@@ -164,6 +164,10 @@ defmodule Web.ReadableStreamBYOBReader do
   Each call gives the same promise, as in the Streams Standard. A release of
   the lock of a stream that is closed or errored replaces the promise with
   a promise that is rejected with `Web.TypeError`.
+  The promise that the release rejects stays the same until it stops: the
+  release starts its linger time, also when no process awaits it. After
+  that time, each call gives a new promise that is rejected with
+  `Web.TypeError`. Thus the stream keeps no promise of a released lock.
   """
   @spec closed(t()) :: Promise.t()
   def closed(%__MODULE__{controller_pid: pid, lock: lock}) do

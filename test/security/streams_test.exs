@@ -17,6 +17,8 @@ defmodule Web.Security.StreamsTest do
   alias Web.ReadableStreamDefaultController
   alias Web.ReadableStreamDefaultReader
   alias Web.Uint8Array
+  alias Web.WritableStream
+  alias Web.WritableStreamDefaultWriter
 
   # ---------------------------------------------------------------------------
   # Helpers
@@ -27,6 +29,32 @@ defmodule Web.Security.StreamsTest do
   defp assert_stops(pid) do
     ref = Process.monitor(pid)
     assert_receive {:DOWN, ^ref, :process, ^pid, _reason}, 1_000
+  end
+
+  # Sets the linger time of the promises for the test.
+  defp put_linger(linger) do
+    previous = Application.fetch_env(:web, :linger)
+    Application.put_env(:web, :linger, linger)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:web, :linger, value)
+        :error -> Application.delete_env(:web, :linger)
+      end
+    end)
+  end
+
+  # The entries of the released locks that the stream `pid` keeps, after it
+  # handled the DOWN of each promise that stopped. Each call of
+  # `:sys.get_state/1` waits for the stream to handle the messages before it.
+  defp released_entries(pid, attempts \\ 1_000) do
+    {_state, data} = :sys.get_state(pid)
+
+    entries =
+      map_size(data.closed_promises) + map_size(data.released_writer_promises) +
+        map_size(data.released_monitors)
+
+    if entries == 0 or attempts == 0, do: entries, else: released_entries(pid, attempts - 1)
   end
 
   # A stream that gives the chunks of `chunks`, and then closes.
@@ -141,5 +169,103 @@ defmodule Web.Security.StreamsTest do
         end
       end
     })
+  end
+
+  # ---------------------------------------------------------------------------
+  # M-17: released readers and writers keep their promises in the stream
+  # ---------------------------------------------------------------------------
+
+  describe "the promises of a released lock (audit M-17)" do
+    test "a released reader gets the same promise closed while the promise lives" do
+      reader = ReadableStream.get_reader(ReadableStream.new(%{}))
+      closed = ReadableStreamDefaultReader.closed(reader)
+      :ok = ReadableStreamDefaultReader.release_lock(reader)
+
+      assert ReadableStreamDefaultReader.closed(reader) == closed
+      assert %Web.TypeError{} = catch_exit(Web.await(closed))
+    end
+
+    test "a released promise that no process awaits stops after its linger time" do
+      put_linger(0)
+      stream = ReadableStream.new(%{})
+      reader = ReadableStream.get_reader(stream)
+      closed = ReadableStreamDefaultReader.closed(reader)
+      :ok = ReadableStreamDefaultReader.release_lock(reader)
+
+      assert_stops(closed.pid)
+      assert released_entries(stream.controller_pid) == 0
+
+      # A later request gets a new rejected promise, not a promise that
+      # stopped.
+      later = ReadableStreamDefaultReader.closed(reader)
+      assert later.pid == nil
+
+      assert %Web.TypeError{message: "This reader is no longer locked."} =
+               catch_exit(Web.await(later))
+    end
+
+    test "10,000 lock cycles leave no entry in the stream" do
+      put_linger(0)
+      readable = ReadableStream.new(%{})
+      writable = WritableStream.new(%{})
+
+      pids =
+        for _ <- 1..10_000, reduce: [] do
+          pids ->
+            reader = ReadableStream.get_reader(readable)
+            closed = ReadableStreamDefaultReader.closed(reader)
+            :ok = ReadableStreamDefaultReader.release_lock(reader)
+            writer = WritableStream.get_writer(writable)
+            writer_closed = WritableStreamDefaultWriter.closed(writer)
+            :ok = WritableStreamDefaultWriter.release_lock(writer)
+            [closed.pid, writer_closed.pid | pids]
+        end
+
+      Enum.each(pids, &assert_stops/1)
+      assert released_entries(readable.controller_pid) == 0
+      assert released_entries(writable.controller_pid) == 0
+    end
+
+    # A write that does not end keeps the backpressure: then the promise
+    # `ready` is pending at the release. Without a write, `ready` is
+    # fulfilled: the release replaces it, as the Standard specifies, and the
+    # stream keeps no entry for it.
+    property "the release rejects the pending promises, and they stop with no await" do
+      check all(
+              cycles <- list_of(tuple({boolean(), boolean(), boolean()}), max_length: 12),
+              max_runs: 50
+            ) do
+        put_linger(0)
+
+        sink = %{
+          write: fn _chunk, _controller -> Web.Promise.new(fn _resolve, _reject -> :ok end) end
+        }
+
+        writable = WritableStream.new(sink)
+
+        pids =
+          Enum.flat_map(cycles, fn {ready?, closed?, write?} ->
+            writer = WritableStream.get_writer(writable)
+            if write?, do: WritableStreamDefaultWriter.write(writer, "x")
+            ready = if ready? and write?, do: WritableStreamDefaultWriter.ready(writer)
+            closed = if closed?, do: WritableStreamDefaultWriter.closed(writer)
+            :ok = WritableStreamDefaultWriter.release_lock(writer)
+
+            # No process awaits the promise: its linger time of 0 ms can be
+            # complete at the look.
+            for %Web.Promise{pid: pid} = promise <- [ready, closed] do
+              assert Web.Promise.peek(promise) in [
+                       {:rejected, %Web.TypeError{message: "This writer is no longer locked."}},
+                       :released
+                     ]
+
+              pid
+            end
+          end)
+
+        Enum.each(pids, &assert_stops/1)
+        assert released_entries(writable.controller_pid) == 0
+      end
+    end
   end
 end

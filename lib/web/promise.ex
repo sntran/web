@@ -527,6 +527,21 @@ defmodule Web.Promise do
   def default_linger, do: Application.get_env(:web, :linger, @default_linger)
 
   @doc false
+  # Tells a promise that its holder does not need the outcome. A settled
+  # promise starts its linger time, as at a delivery, and it is handled. The
+  # promise sends the outcome to a reference that is no alias, thus the
+  # outcome goes nowhere. A stream uses this function for the promises of a
+  # lock that it released: see "The promises of a released lock" in
+  # `Web.Stream`. A promise with no process has no linger time.
+  @spec __forget__(t()) :: :ok
+  def __forget__(%__MODULE__{pid: pid}) when is_pid(pid) do
+    send(pid, {:subscribe, make_ref()})
+    :ok
+  end
+
+  def __forget__(%__MODULE__{}), do: :ok
+
+  @doc false
   # Returns the outcome if the promise is settled, or `:pending`.
   @spec peek(t()) :: outcome() | :pending | :released
   def peek(%__MODULE__{state: {status, _} = outcome}) when status in [:fulfilled, :rejected] do

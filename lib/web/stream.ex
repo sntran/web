@@ -171,6 +171,9 @@ defmodule Web.Stream do
     writer_ready: nil,
     writer_closed: nil,
     released_writer_promises: %{},
+    # The monitors of the promises of the released locks: see "The promises
+    # of a released lock".
+    released_monitors: %{},
     # The lock of a writer that the stream released at an error or a
     # terminal event, not the writer: that writer still has the stream.
     cleared_writer_ref: nil,
@@ -2127,6 +2130,12 @@ defmodule Web.Stream do
     {data, held} = end_sizing(%{data | held_reads: {Map.delete(monitors, ref), reads}}, pid, :all)
     then_handle({:keep_state, data}, held, state, data)
   end
+
+  # A promise of a released lock stopped: see "The promises of a released
+  # lock".
+  defp handle_common(:info, {:DOWN, ref, :process, _pid, _reason}, _state, data)
+       when is_map_key(data.released_monitors, ref),
+       do: {:keep_state, drop_released(data, ref)}
 
   defp handle_common(:info, {:DOWN, ref, :process, _pid, reason}, state, data) do
     cond do
@@ -4214,13 +4223,14 @@ defmodule Web.Stream do
   #
   # `closed_promises` has the promise of the reader that holds the lock,
   # and the promises of the readers that released their lock of a readable
-  # stream: `{:pending, promise, resolve, reject}` or `{:settled, promise}`.
+  # stream. An entry has the form of an entry of a writer: see "The
+  # promises of a writer". See also "The promises of a released lock".
   # ---------------------------------------------------------------------------
 
   defp reader_closed(lock, state, data) do
     case Map.fetch(data.closed_promises, lock) do
       {:ok, entry} ->
-        {elem(entry, 1), data}
+        {entry_promise(entry), data}
 
       :error when lock == data.reader_ref and not is_nil(lock) ->
         new_reader_closed(lock, state, data)
@@ -4242,7 +4252,7 @@ defmodule Web.Stream do
             Web.Promise.__with_resolvers__(handled: true)
           end)
 
-        entry = {:pending, promise, resolve, reject}
+        entry = {:pending, promise, resolve, reject, data.reader_pid}
         {promise, %{data | closed_promises: Map.put(data.closed_promises, lock, entry)}}
 
       true ->
@@ -4255,10 +4265,12 @@ defmodule Web.Stream do
   # Returns the data, and `true` when the promise settled.
   defp settle_closed_promise(state, %{reader_ref: lock, closed_promises: promises} = data)
        when is_map_key(promises, lock) do
-    with {:pending, promise, resolve, reject} <- Map.fetch!(promises, lock),
+    with {:pending, _promise, _resolve, _reject, _owner} = entry <- Map.fetch!(promises, lock),
          false <- readable_side_open?(state, data) do
-      if state == :errored, do: reject.(data.error_reason), else: resolve.(:ok)
-      {%{data | closed_promises: Map.put(promises, lock, {:settled, promise})}, true}
+      status = if state == :errored, do: {:rejected, data.error_reason}, else: {:fulfilled, :ok}
+
+      {%{data | closed_promises: Map.put(promises, lock, settle_writer_entry(entry, status))},
+       true}
     else
       _pending_or_settled -> {data, false}
     end
@@ -4267,20 +4279,67 @@ defmodule Web.Stream do
   defp settle_closed_promise(_state, data), do: {data, false}
 
   # ReadableStreamReaderGenericRelease. A promise that is pending belongs to
-  # a readable stream: it rejects, and keeps its identity. A promise that
-  # settled belongs to a stream that is closed or errored: a request after
-  # the release gets a new promise.
+  # a readable stream: it rejects, and keeps its identity while its process
+  # is alive. A promise that settled belongs to a stream that is closed or
+  # errored: a request after the release gets a new promise.
   defp release_closed_promise(%{reader_ref: lock, closed_promises: promises} = data) do
     case Map.fetch(promises, lock) do
-      {:ok, {:pending, promise, _resolve, reject}} ->
-        reject.(released_reader_error())
-        %{data | closed_promises: Map.put(promises, lock, {:settled, promise})}
+      {:ok, {:pending, _promise, _resolve, _reject, _owner} = entry} ->
+        entry = settle_writer_entry(entry, {:rejected, released_reader_error()})
+        data = %{data | closed_promises: Map.put(promises, lock, entry)}
+        watch_released(data, entry, {:reader, lock})
 
-      {:ok, {:settled, _promise}} ->
+      {:ok, {:settled, _promise, _outcome, _owner}} ->
         %{data | closed_promises: Map.delete(promises, lock)}
 
       :error ->
         data
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # The promises of a released lock
+  #
+  # A reader or a writer that released its lock keeps its promises `closed`
+  # and `ready` that the release rejected: the Streams Standard keeps their
+  # identity. In JavaScript, the promise goes away with the object of the
+  # reader. Here, the stream keeps the entry only while the process of the
+  # promise is alive:
+  #
+  #   * At the release, the stream tells the promise that it needs no
+  #     outcome (`Web.Promise.__forget__/1`). Thus the promise stops after
+  #     its linger time, also when no process awaits it.
+  #   * The stream monitors the promise. At its stop, the entry goes away,
+  #     and a later request gets a new promise that is rejected with a
+  #     `TypeError`, the same outcome.
+  #
+  # Thus a stream that has many locks one after the other keeps no entry
+  # for each lock. The field `released_monitors` maps each monitor to
+  # `{:reader, lock}` or `{:writer, lock, field}`. See
+  # `tla/ReleasedLock.tla`.
+  # ---------------------------------------------------------------------------
+
+  defp watch_released(data, {:settled, promise, _outcome, _owner}, key) do
+    :ok = Web.Promise.__forget__(promise)
+    monitor = Process.monitor(promise.pid)
+    %{data | released_monitors: Map.put(data.released_monitors, monitor, key)}
+  end
+
+  defp drop_released(data, monitor) do
+    {key, monitors} = Map.pop!(data.released_monitors, monitor)
+    data = %{data | released_monitors: monitors}
+
+    case key do
+      {:reader, lock} ->
+        %{data | closed_promises: Map.delete(data.closed_promises, lock)}
+
+      {:writer, lock, field} ->
+        promises = data.released_writer_promises
+        entries = Map.put(Map.fetch!(promises, lock), field, nil)
+
+        if entries.ready == nil and entries.closed == nil,
+          do: %{data | released_writer_promises: Map.delete(promises, lock)},
+          else: %{data | released_writer_promises: Map.put(promises, lock, entries)}
     end
   end
 
@@ -4441,13 +4500,18 @@ defmodule Web.Stream do
         do: data.released_writer_promises,
         else: Map.put(data.released_writer_promises, lock, %{ready: ready, closed: closed})
 
-    %{
+    data = %{
       data
       | writer_ready: nil,
         writer_closed: nil,
         cleared_writer_ref: nil,
         released_writer_promises: released
     }
+
+    Enum.reduce([ready: ready, closed: closed], data, fn
+      {_field, nil}, data -> data
+      {field, entry}, data -> watch_released(data, entry, {:writer, lock, field})
+    end)
   end
 
   # A promise that settled before the release is replaced: the writer gets a

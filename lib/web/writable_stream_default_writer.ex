@@ -64,6 +64,11 @@ defmodule Web.WritableStreamDefaultWriter do
   Each call gives the same promise until the Streams Standard replaces it:
   the backpressure of the stream starts again, the stream gets an error, or
   the writer releases its lock.
+
+  The promise that the release rejects stays the same until it stops: the
+  release starts its linger time, also when no process awaits it. After
+  that time, each call gives a new promise that is rejected with
+  `Web.TypeError`. Thus the stream keeps no promise of a released lock.
   """
   def ready(%__MODULE__{} = writer), do: stream_promise(writer, :writer_ready)
 
@@ -167,6 +172,11 @@ defmodule Web.WritableStreamDefaultWriter do
   errored, and with `Web.TypeError` when the lock of the writer is released.
 
   Each call gives the same promise, as in the Streams Standard.
+
+  The promise that the release rejects stays the same until it stops: the
+  release starts its linger time, also when no process awaits it. After
+  that time, each call gives a new promise that is rejected with
+  `Web.TypeError`. Thus the stream keeps no promise of a released lock.
   """
   def closed(%__MODULE__{} = writer), do: stream_promise(writer, :writer_closed)
 

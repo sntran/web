@@ -71,6 +71,32 @@ defmodule Web.TLA.ModelCheckTest do
     end
   end
 
+  describe "ReleasedLock" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("ReleasedLock"))
+    end
+
+    test "a request that gives a promise that stopped is found" do
+      assert_violates(SpecModel.check("ReleasedLock", bug("no_alive_check")), "NoDeadPromise")
+    end
+
+    test "a release that drops the promise of the reader is found" do
+      assert_violates(SpecModel.check("ReleasedLock", bug("drop_entry")), "IdentityKept")
+    end
+
+    test "a released promise that does not start its linger time is found" do
+      assert_violates(SpecModel.check("ReleasedLock", bug("no_forget")), "EntryGoes")
+    end
+
+    test "a stream that does not monitor a released promise is found" do
+      assert_violates(SpecModel.check("ReleasedLock", bug("no_monitor")), "NoStaleEntry")
+    end
+
+    test "a stream that keeps the entry after the stop of the promise is found" do
+      assert_violates(SpecModel.check("ReleasedLock", bug("keep_entry")), "NoStaleEntry")
+    end
+  end
+
   describe "ByteTee" do
     test "the design has all its properties" do
       assert_holds(SpecModel.check("ByteTee"))

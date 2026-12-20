@@ -3266,6 +3266,19 @@ All notable changes to this project are documented in this file.
   the same read promise exits with `Web.TypeError` (found in the check of
   the audit, new item 1).
 
+- A stream keeps no promise of a released reader or writer. Before, the
+  promise `closed` of each released reader, and the promises `ready` and
+  `closed` of each released writer, stayed in the stream for its lifetime:
+  10,000 cycles of a lock, a request of `closed`, and a release left
+  10,000 entries and 10,000 processes. After the linger time, a later
+  request gave a promise that had stopped. Now the release starts the
+  linger time of each promise that it rejects, and the stream drops the
+  entry when the promise stops: the same cycles leave no entry, and a
+  later request gets a new promise that is rejected with `Web.TypeError`.
+  The promise keeps its identity while it lives, as the Streams Standard
+  specifies. The specification `tla/ReleasedLock.tla` has the design
+  (audit M-17).
+
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a
   task of that event loop, as the steps "processResponse" of the Fetch

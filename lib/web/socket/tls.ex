@@ -48,8 +48,9 @@ defmodule Web.Socket.TLS do
   # A function `{fun, state}` of the option `:verify_fun` gets the result
   # of the check, as `:ssl` gives it when it checks the host name: the
   # event `{:bad_cert, :hostname_check_failed}` in the place of
-  # `:valid_peer`. A value of `:verify_fun` of a different form stays, and
-  # `:ssl` then does not check the host name.
+  # `:valid_peer`. `options/2` refuses a value of `:verify_fun` of a
+  # different form: for example, a function of arity 1, which `:ssl` takes
+  # with no documentation. The check of the host name could not cover it.
   #
   # ## The server name
   #
@@ -131,6 +132,9 @@ defmodule Web.Socket.TLS do
       Negotiation;
     * `:tls_options` - options of `:ssl`. They come before the setting
       `:tls_options`.
+
+  Raises an `ArgumentError` when the option `:verify_fun` is not
+  `{fun, state}` with a function of arity 3 or 4.
   """
   @spec options(String.t(), keyword()) :: keyword()
   def options(host, options \\ []) do
@@ -141,6 +145,8 @@ defmodule Web.Socket.TLS do
     ]
     |> Keyword.merge(Web.Application.tls_options())
     |> Keyword.merge(Keyword.get(options, :tls_options, []))
+    |> last_values()
+    |> check_verify_fun()
     |> put_server_name(Keyword.get(options, :server_name))
     |> put_alpn(Keyword.get(options, :alpn, []))
     |> put_ciphers()
@@ -271,26 +277,50 @@ defmodule Web.Socket.TLS do
     end
   end
 
+  # `check_verify_fun/1` permits only `{fun, state}`: the check of the host
+  # name covers each function of the caller.
   defp put_verify_host(options, host) do
-    case user_verify_fun(Keyword.get(options, :verify_fun)) do
-      {:ok, user} ->
-        {check, options} =
-          Keyword.pop(options, :customize_hostname_check, match_fun: &__MODULE__.match_fun/2)
+    {user, options} = Keyword.pop(options, :verify_fun)
 
-        state = {reference_id(server_name(host)), check, user}
-        Keyword.put(options, :verify_fun, {&__MODULE__.verify_host/4, state})
+    {check, options} =
+      Keyword.pop(options, :customize_hostname_check, match_fun: &__MODULE__.match_fun/2)
 
-      :error ->
-        options
-    end
+    state = {reference_id(server_name(host)), check, user}
+    Keyword.put(options, :verify_fun, {&__MODULE__.verify_host/4, state})
   end
 
-  defp user_verify_fun(nil), do: {:ok, nil}
+  # `:ssl` reads the last value of a key: `proplists:to_map/1` of the list
+  # in the reverse order. The checks of this module read the first value.
+  # Thus the options keep only the last value of each key, and the checks
+  # see the options that `:ssl` uses. For example, with two values of
+  # `:verify_fun`, the check of the first value does not let the second
+  # value go to `:ssl`. `Keyword.merge/2` refuses a list that is not a
+  # keyword list, thus each entry is `{key, value}`.
+  defp last_values(options) do
+    options |> Enum.reverse() |> Enum.uniq_by(&elem(&1, 0)) |> Enum.reverse()
+  end
 
-  defp user_verify_fun({fun, _state} = user) when is_function(fun, 3) or is_function(fun, 4),
-    do: {:ok, user}
+  # The option `:verify_fun` must be `{fun, state}`, with a function of
+  # arity 3 or 4: the form of the documentation of `:ssl`. `:ssl` also
+  # takes a function of arity 1, the form of old releases, with no
+  # documentation. The library refuses that form and each other form:
+  # `put_verify_host/2` can add the check of the host name only to the
+  # form `{fun, state}`. `Web.Socket.Transport` gives the error to the
+  # caller of the connect. The message does not show the value: the
+  # state of a function can have secrets.
+  defp check_verify_fun(options) do
+    case Keyword.get(options, :verify_fun) do
+      nil ->
+        options
 
-  defp user_verify_fun(_other), do: :error
+      {fun, _state} when is_function(fun, 3) or is_function(fun, 4) ->
+        options
+
+      _other ->
+        raise ArgumentError,
+              "The TLS option :verify_fun must be {fun, state}, with a function of arity 3 or 4"
+    end
+  end
 
   # The reference identifier of `:ssl` for a server name: an IP address,
   # else a DNS name.

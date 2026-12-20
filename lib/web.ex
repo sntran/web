@@ -396,9 +396,8 @@ defmodule Web do
   The handle of a timer of `set_timeout/3` or `set_interval/3`.
 
   The HTML Standard gives a positive integer. The handle of the library is
-  an opaque term with the reference of the Erlang timer: the library keeps
-  no table of the timers. `clear_timeout/1` and `clear_interval/1` accept
-  the handle of each of the two functions.
+  an opaque term. `clear_timeout/1` and `clear_interval/1` accept the
+  handle of each of the two functions.
   """
   @opaque timer :: Timer.handle()
 
@@ -419,16 +418,20 @@ defmodule Web do
       global object of the caller: for example, its promises and its
       streams have the owner of the promises of the caller, and a timer
       that it sets is a timer of the caller.
-    * When the caller stops, its timers do not run their callbacks.
+    * With no event loop, one process for each caller, the host, keeps the
+      Erlang timers of the caller. The host stops when the caller stops,
+      and when it has no timer: the timers of a caller that stopped go
+      away, and do not run their callbacks.
     * An exception of the callback is reported with the steps of
       `report_error/1`, with no crash report of the process.
     * The callbacks of two timers can run at the same time, in different
       processes. A host that runs a script language on the library runs
       each callback as a task of its event loop instead, one at a time,
       in the sequence of the HTML Standard.
-    * The Standard sets a short timeout of a timer in a deep chain of
-      timers to 4 ms. The library does not: the Standard also lets a timer
-      wait longer than its timeout, thus no program can depend on it.
+    * A timer that a callback of a timer sets has the timer nesting level
+      of that callback plus 1, as the Standard specifies. A timeout of less
+      than 4 ms at a nesting level of more than 5 is 4 ms: thus an interval
+      of 0 ms waits 4 ms from its sixth callback.
 
   ## Examples
 

@@ -838,15 +838,14 @@ All notable changes to this project are documented in this file.
   message and no new process. `tla/Promise.tla` specifies the reports.
 - `Web.set_timeout/3`, `Web.set_interval/3`, `Web.clear_timeout/1`, and
   `Web.clear_interval/1`: the timers of the HTML Standard, as thin
-  wrappers of the timers of Erlang. The handle is an opaque term, and the
-  library keeps no table of timers. The callback runs in a new short
-  process, in the `Web.AsyncContext` snapshot of the call, for the same
-  global object as the caller. Two callbacks of one interval never run at
-  the same time, and the timers of a caller that stopped do not fire. An
-  exception of a callback is reported as with `Web.report_error/1`. With
-  the event loop of a host, the callback is a task of the event loop. The
-  library has no clamp of nested timers to 4 ms. `tla/Timers.tla`
-  specifies the timers.
+  wrappers of the timers of Erlang. The handle is an opaque term. The
+  callback runs in a new short process, in the `Web.AsyncContext` snapshot
+  of the call, for the same global object as the caller. Two callbacks of
+  one interval never run at the same time, and the timers of a caller that
+  stopped do not fire. An exception of a callback is reported as with
+  `Web.report_error/1`. With the event loop of a host, the callback is a
+  task of the event loop. A timeout of less than 4 ms at a timer nesting
+  level of more than 5 is 4 ms. `tla/Timers.tla` specifies the timers.
 - The base64 and the hex of ECMAScript 2026 for `Web.Uint8Array`:
   `to_base64/2` (`:alphabet`, `:omit_padding`), `to_hex/1`,
   `from_base64/2` (`:alphabet`, `:last_chunk_handling`), `from_hex/1`,
@@ -3330,6 +3329,20 @@ All notable changes to this project are documented in this file.
   The store ignores each message that it does not know, and only its own
   timer starts a sweep. Each process can still read the table: the BEAM
   has no boundary for a read in one node (audit L-32).
+- The timers of `Web.set_timeout/3` and `Web.set_interval/3` have the
+  timer nesting level of the HTML Standard: a timeout of less than 4 ms at
+  a nesting level of more than 5 is 4 ms. Before, `set_interval(f, 0)` ran
+  344,465 callbacks in a second. Now it runs approximately 200. With no
+  event loop, one process for each caller, the host, keeps the Erlang
+  timers of the caller. The host stops when the caller stops, and when it
+  has no timer. Before, the timers of a process that stopped stayed in the
+  timer server of the node until their end: 20,000 timers grew its heap
+  from 3 KiB to 4,972 KiB, for up to 24.8 days. Now these timers go away
+  with the host, and the timer server does not grow. A clear also cancels
+  the next timer of an interval, and the host ignores each message that it
+  does not know. With an event loop, the timers stay in the event loop, as
+  before. `tla/Timers.tla` has the host, and the bug values "no_cancel",
+  "no_monitor", "stays_idle", and "drop_running" (audit L-33).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

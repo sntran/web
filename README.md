@@ -1732,11 +1732,13 @@ binary, and the maximum length of a resizable buffer, have no such limit.
 ### ⏱ Timers, Error Reports, and Locks
 
 `set_timeout/3` and `set_interval/3` are the timers of the HTML Standard, as
-thin wrappers of the timers of Erlang: the library keeps no table, and the
-handle is an opaque term. The callback runs in a new short process, with the
-`AsyncContext` and the group leader of the caller. Two callbacks of one
-interval never run at the same time, and the timers of a process that stops
-do not fire.
+thin wrappers of the timers of Erlang, and the handle is an opaque term. The
+callback runs in a new short process, with the `AsyncContext` and the group
+leader of the caller. Two callbacks of one interval never run at the same
+time. A timeout of less than 4 ms at a timer nesting level of more than 5 is
+4 ms, as the Standard specifies. With no event loop, one process for each
+caller keeps the Erlang timers of the caller, and stops when the caller
+stops: the timers of a process that stops go away, and do not fire.
 
 ```elixir
 use Web
@@ -2170,7 +2172,7 @@ easy to make and hard to find with an example test:
 | `Http2Settings.tla`  | The SETTINGS rules of an HTTP/2 connection: the time limit for the acknowledgement with no timer, the first value of SETTINGS_NO_RFC7540_PRIORITIES, and PRIORITY_UPDATE as an error. |
 | `MessagePort.tla`    | The port message queue, the start, the transfer, and the close. |
 | `EventLoop.tla`      | The events of a `WebSocket` and an `EventSource` as tasks of the event loop of a host: one task at a time, in their sequence, each listener gets each event, and no event after the stop of the holder or of the event loop. |
-| `Timers.tla`         | The timers of `set_timeout/3` and `set_interval/3`: no callback after a clear or after the stop of the caller, one callback of an interval at a time, and the repeats of an interval. |
+| `Timers.tla`         | The timers of `set_timeout/3` and `set_interval/3`: no callback after a clear or after the stop of the caller, one callback of an interval at a time, the repeats of an interval, and the host of the timers of a caller, which cancels the timer of a clear and stops with the caller. |
 | `StreamTransfer.tla` | The transfer of a stream: the chunks in their sequence, the close, the cancel, the abort, and the error on the two sides, a chunk that cannot be cloned, and the stop of each process. |
 | `WebLocks.tla`       | The lock manager of the Web Locks API: one holder of an exclusive lock, no shared holder with an exclusive holder, the grant order, `steal`, `if_available`, the abort by a signal, the stops of a client and of a callback, an add to the queue in constant time, the count of the shared locks, and the requests of each client. |
 | `BroadcastChannel.tla` | The channels of one name, with a channel that is slow.   |

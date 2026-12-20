@@ -3008,6 +3008,22 @@ defmodule Web.TLA.ModelCheckTest do
     test "an interval that starts its next timer after a clear is found" do
       assert_violates(SpecModel.check("Timers", bug("skip_rearms")), "Quiet")
     end
+
+    test "a clear that does not cancel the Erlang timer is found" do
+      assert_violates(SpecModel.check("Timers", bug("no_cancel")), "Quiet")
+    end
+
+    test "a timer that stays after the stop of its holder is found" do
+      assert_violates(SpecModel.check("Timers", bug("no_monitor")), "Quiet")
+    end
+
+    test "a host that stays with no timer is found" do
+      assert_violates(SpecModel.check("Timers", bug("stays_idle")), "HostStops")
+    end
+
+    test "a host that stops while a process of an interval runs is found" do
+      assert_violates(SpecModel.check("Timers", bug("drop_running")), "InHost")
+    end
   end
 
   describe "HeadersTimeout" do

@@ -2,15 +2,19 @@ defmodule Web.TLA.TimersConformanceTest do
   # Compares the real timers of `Web.set_timeout/3` and `Web.set_interval/3`
   # with the specification `tla/Timers.tla`.
   #
-  # The test process is the event loop of the holder: the Erlang timer of a
-  # timer queues a task on the test process, and the test runs the task
-  # when the specification permits it. The time of each timer is 0 ms: the
-  # task comes at once, and the test keeps it until the step Fire. The
-  # callback tells the test that it runs, and waits for the test. Thus each
-  # step of the test is a step of the specification, with no time limit.
+  # This test is for a holder with an event loop. The test process is the
+  # event loop of the holder: the Erlang timer of a timer queues a task on
+  # the test process, and the test runs the task when the specification
+  # permits it. The time of each timer is 0 ms: the task comes at once (the
+  # step Expire), and the test keeps it until the step Fire. The callback
+  # tells the test that it runs, and waits for the test. Thus each step of
+  # the test is a step of the specification, with no time limit.
   #
-  # The Erlang timer of each timer of the test ends before a clear: thus
-  # the cancel of the clear stops no Erlang timer (`Clear(FALSE)`).
+  # The time of each timer of the test ends before a clear: thus the cancel
+  # of the clear stops no Erlang timer. The event loop is the host of the
+  # specification, and it does not stop in the test: the test does not do
+  # the steps HostStop and HostIdle. `Web.TLA.TimerHostConformanceTest` is
+  # for a holder with no event loop.
   use ExUnit.Case, async: true
   use ExUnitProperties
 
@@ -45,7 +49,7 @@ defmodule Web.TLA.TimersConformanceTest do
       {model, system} =
         Enum.reduce(commands, {SpecModel.start("Timers"), system}, fn command, {model, system} ->
           {model, system} = run(command, model, system)
-          {model, assert_same_state(model, system, command)}
+          assert_same_state(model, system, command)
         end)
 
       _ = model
@@ -114,10 +118,10 @@ defmodule Web.TLA.TimersConformanceTest do
   end
 
   defp run(:clear, model, system) do
-    if SpecModel.get(model, "alive") and SpecModel.enabled?(model, "Clear", [false]) do
+    if SpecModel.get(model, "alive") and SpecModel.enabled?(model, "Clear") do
       send(system.holder, :clear)
       assert_receive :cleared
-      {SpecModel.step!(model, "Clear", [false]), system}
+      {SpecModel.step!(model, "Clear"), system}
     else
       {model, system}
     end
@@ -125,10 +129,10 @@ defmodule Web.TLA.TimersConformanceTest do
 
   # A callback that runs clears its own timer.
   defp run({:clear_from, p}, model, system) do
-    if proc(model, p) == "run" and SpecModel.enabled?(model, "Clear", [false]) do
+    if proc(model, p) == "run" and SpecModel.enabled?(model, "Clear") do
       send(system.procs[p].pid, {:clear, system.handle})
       assert_receive :cleared
-      {SpecModel.step!(model, "Clear", [false]), system}
+      {SpecModel.step!(model, "Clear"), system}
     else
       {model, system}
     end
@@ -198,21 +202,21 @@ defmodule Web.TLA.TimersConformanceTest do
   defp proc(model, p), do: SpecModel.get(model, "proc")[to_string(p)]
 
   # Each Erlang timer of the specification has its task in the queue of
-  # the test: the time of each timer is 0 ms, thus the task comes at once.
-  # No other task comes. Each callback that runs in the specification
-  # waits for the test. Returns the system with the task that came.
+  # the test: the time of each timer is 0 ms, thus the task comes at once
+  # (the step Expire). No other task comes. Each callback that runs in the
+  # specification waits for the test. Returns the model and the system
+  # with the task that came.
   defp assert_same_state(model, system, command) do
-    message = "after #{inspect(command)}: #{inspect(SpecModel.to_map(model))}"
-
-    system =
-      if SpecModel.get(model, "armed") and system.task == nil do
-        assert_receive {:web_task, task}, 1_000, message
-        %{system | task: task}
+    {model, system} =
+      if SpecModel.get(model, "armed") == "wait" do
+        assert_receive {:web_task, task}, 1_000, "after #{inspect(command)}"
+        {SpecModel.step!(model, "Expire"), %{system | task: task}}
       else
-        system
+        {model, system}
       end
 
-    assert SpecModel.get(model, "armed") == (system.task != nil), message
+    message = "after #{inspect(command)}: #{inspect(SpecModel.to_map(model))}"
+    assert SpecModel.get(model, "armed") == "due" == (system.task != nil), message
     refute_received {:web_task, _task}, message
     refute_received {:running, _pid}, message
 
@@ -225,7 +229,7 @@ defmodule Web.TLA.TimersConformanceTest do
     end
 
     assert SpecModel.get(model, "alive") == Process.alive?(system.holder), message
-    system
+    {model, system}
   end
 
   # The processes of the run stop.

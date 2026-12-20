@@ -643,6 +643,96 @@ defmodule Web.Security.SignalsTest do
   end
 
   # ---------------------------------------------------------------------------
+  # The timers (audit L-33)
+  # ---------------------------------------------------------------------------
+
+  describe "the timers" do
+    # Before the fix, `set_interval(f, 0)` ran 344,465 callbacks in a
+    # second. From the sixth callback, each callback waits 4 ms at least:
+    # thus no more than 5 + 1 + elapsed / 4 ms callbacks run.
+    test "an interval of 0 ms runs no more than one callback in 4 ms" do
+      counter = :counters.new(1, [])
+      start = System.monotonic_time()
+      interval = Web.set_interval(fn -> :counters.add(counter, 1, 1) end, 0)
+      test = self()
+      _timer = Web.set_timeout(fn -> send(test, :done) end, 100)
+      assert_receive :done
+      :ok = Web.clear_interval(interval)
+      elapsed = System.convert_time_unit(System.monotonic_time() - start, :native, :millisecond)
+      assert :counters.get(counter, 1) <= 6 + div(elapsed, 4)
+    end
+
+    # Before the fix, the timers of a process that stopped stayed in the
+    # timer server of the node until their end: 20,000 timers grew its
+    # heap from 3 KiB to 4,972 KiB, for up to 24.8 days.
+    test "the timers of the processes that stopped do not stay" do
+      true = :erlang.memory(:total) < 1_000_000_000
+      test = self()
+
+      hosts =
+        for _count <- 1..2_000 do
+          {pid, monitor} =
+            spawn_monitor(fn ->
+              timer = Web.set_timeout(fn -> :ok end, 3_600_000)
+              send(test, {:timer, self(), timer})
+            end)
+
+          assert_receive {:timer, ^pid, {host, _gate}}
+          assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}
+          host
+        end
+
+      for host <- hosts, do: assert_down(host)
+    end
+
+    test "a host ignores each message that it does not know" do
+      {_holder, timer} = in_process(fn -> Web.set_timeout(fn -> :ok end, 3_600_000) end)
+      {host, _gate} = timer
+      state = :sys.get_state(host)
+      [tref] = Map.keys(state.timers)
+
+      # A timer of a different holder does not go into the host.
+      {_other, {other_host, _other_gate}} =
+        in_process(fn -> Web.set_timeout(fn -> :ok end, 3_600_000) end)
+
+      [other_tref] = Map.keys(:sys.get_state(other_host).timers)
+      other_timer = :sys.get_state(other_host).timers[other_tref]
+      assert GenServer.call(host, {:arm, other_timer, 0}) == :denied
+      assert GenServer.call(host, :unknown) == :denied
+
+      for message <- [
+            {:cast, {:clear, :atomics.new(1, signed: false)}},
+            {:cast, :unknown},
+            {:info, {:timeout, make_ref(), :fire}},
+            {:info, {:timeout, tref, :other}},
+            {:info, {:DOWN, make_ref(), :process, self(), :normal}},
+            {:info, :unknown}
+          ],
+          do: deliver(host, message)
+
+      assert :sys.get_state(host) == state
+      assert is_integer(:erlang.read_timer(tref))
+    end
+
+    property "a host ignores a message that it does not know" do
+      {_holder, {host, _gate}} =
+        in_process(fn -> Web.set_timeout(fn -> :ok end, 3_600_000) end)
+
+      state = :sys.get_state(host)
+
+      check all(
+              message <- term(),
+              kind <- member_of([:call, :cast, :info]),
+              max_runs: 100
+            ) do
+        result = deliver(host, {kind, message})
+        if kind == :call, do: assert(result == :denied)
+        assert :sys.get_state(host) == state
+      end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
   # Wrong messages to the store of an event target
   # ---------------------------------------------------------------------------
 

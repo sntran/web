@@ -13,7 +13,34 @@ defmodule Web.TimersTest do
   alias Web.Test.ReportForwarder
   alias Web.Test.Signals
 
+  @hour 3_600_000
+
   defp sender(test, message), do: fn -> send(test, message) end
+
+  defp ms(native), do: System.convert_time_unit(native, :native, :millisecond)
+
+  # The host of a timer with no event loop.
+  defp host({host, _gate}), do: host
+
+  # The Erlang timers in the host.
+  defp trefs(host), do: host |> :sys.get_state() |> Map.fetch!(:timers) |> Map.keys()
+
+  # The processes that the traced process `pid` started.
+  defp spawned(pid) do
+    ref = :erlang.trace_delivered(pid)
+    assert_receive {:trace_delivered, ^pid, ^ref}
+    collect_spawned(pid, [])
+  end
+
+  defp collect_spawned(pid, spawned) do
+    receive do
+      {:trace, ^pid, :spawn, child, _mfa} -> collect_spawned(pid, [child | spawned])
+      {:trace, ^pid, _event, _data} -> collect_spawned(pid, spawned)
+      {:trace, ^pid, _event, _data, _more} -> collect_spawned(pid, spawned)
+    after
+      0 -> spawned
+    end
+  end
 
   # Receives message 1 of a task with no engine, and runs the task. Returns
   # when the task ended.
@@ -37,8 +64,7 @@ defmodule Web.TimersTest do
       assert_receive :default_timeout
     end
 
-    # With a timeout of 0 ms, the caller starts the process of the callback.
-    # With a longer timeout, the timer server of Erlang starts it.
+    # The host of the caller starts the process of the callback.
     test "the callback acts for the global object of the caller" do
       test = self()
       variable = Variable.new()
@@ -204,8 +230,9 @@ defmodule Web.TimersTest do
       refute_received :tick
     end
 
-    # The process of each callback starts the process of the next callback:
-    # the trace shows that it does so only after the end of its callback.
+    # The host of the holder starts the process of each callback: the trace
+    # shows that it starts the next process only after the end of the
+    # callback.
     test "two callbacks of one interval never run at the same time" do
       test = self()
 
@@ -231,17 +258,18 @@ defmodule Web.TimersTest do
       1 = :erlang.trace(holder, true, [:procs, :set_on_spawn])
       send(holder, :set)
       assert_receive {:interval, interval}
+      assert_receive {:trace, ^holder, :spawn, host, _mfa}
 
       last =
-        Enum.reduce(1..5, holder, fn round, parent ->
+        Enum.reduce(1..5, nil, fn round, _last ->
           assert_receive {:running, pid}
-          assert_receive {:trace, ^parent, :spawn, ^pid, _mfa}
+          assert_receive {:trace, ^host, :spawn, ^pid, _mfa}
 
-          # Each trace message of the callback is in the mailbox: the
-          # process of the callback started no process.
-          delivered = :erlang.trace_delivered(pid)
-          assert_receive {:trace_delivered, ^pid, ^delivered}
-          refute_received {:trace, ^pid, :spawn, _child, _mfa}
+          # Each trace message of the host is in the mailbox: the host
+          # started no other process while the callback runs.
+          delivered = :erlang.trace_delivered(host)
+          assert_receive {:trace_delivered, ^host, ^delivered}
+          refute_received {:trace, ^host, :spawn, _child, _mfa}
 
           if round < 5, do: send(pid, :go)
           pid
@@ -293,6 +321,166 @@ defmodule Web.TimersTest do
       assert_receive :last
       refute_received :timeout
       refute_received {:tick, _pid}
+    end
+
+    # The callback of the level n sets the timer of the level n + 1. The
+    # timer of a callback of the level 6 or more waits 4 ms at least.
+    test "a timer of a nesting level of more than 5 waits 4 ms at least" do
+      test = self()
+
+      chain = fn chain, level ->
+        send(test, {:run, level, System.monotonic_time()})
+
+        if level < 9 do
+          send(test, {:set, level, System.monotonic_time()})
+          _timer = Web.set_timeout(chain, 0, [chain, level + 1])
+        end
+      end
+
+      _timer = Web.set_timeout(chain, 0, [chain, 1])
+
+      for level <- 1..8 do
+        assert_receive {:set, ^level, set}
+        next = level + 1
+        assert_receive {:run, ^next, run}
+        if level > 5, do: assert(ms(run - set) >= 4, "level #{level}")
+      end
+    end
+
+    # The interval does the timer initialization steps again in each task:
+    # from its sixth callback, it waits 4 ms.
+    test "an interval of 0 ms waits 4 ms after its sixth callback" do
+      test = self()
+      interval = Web.set_interval(fn -> send(test, {:tick, System.monotonic_time()}) end, 0)
+
+      ticks =
+        for _count <- 1..9 do
+          assert_receive {:tick, time}
+          time
+        end
+
+      :ok = Web.clear_interval(interval)
+
+      for {start, next} <- ticks |> Enum.drop(5) |> Enum.zip(Enum.drop(ticks, 6)),
+          do: assert(ms(next - start) >= 4)
+    end
+
+    test "the timers of a caller go away with the host when the caller stops" do
+      test = self()
+
+      caller =
+        spawn(fn ->
+          timeout = Web.set_timeout(fn -> :ok end, @hour)
+          interval = Web.set_interval(fn -> :ok end, @hour)
+          send(test, {:set, timeout, interval})
+
+          receive do
+            :never -> :ok
+          end
+        end)
+
+      assert_receive {:set, timeout, interval}
+      host = host(timeout)
+      assert host(interval) == host
+      trefs = trefs(host)
+      assert length(trefs) == 2
+      assert Enum.all?(trefs, &is_integer(:erlang.read_timer(&1)))
+
+      monitor = Process.monitor(host)
+      Process.exit(caller, :kill)
+      assert_receive {:DOWN, ^monitor, :process, ^host, :normal}
+      for tref <- trefs, do: assert(:erlang.read_timer(tref) == false)
+    end
+
+    test "a host with no timer stops, and the next timer starts a new host" do
+      test = self()
+
+      first = Web.set_timeout(sender(test, :first), 1)
+      monitor = Process.monitor(host(first))
+      assert_receive :first
+      assert_receive {:DOWN, ^monitor, :process, _host, :normal}
+
+      second = Web.set_timeout(sender(test, :second), 1)
+      assert host(second) != host(first)
+      assert_receive :second
+
+      # The clear of the last timer cancels the Erlang timer, and the host
+      # stops.
+      third = Web.set_timeout(sender(test, :third), @hour)
+      [tref] = trefs(host(third))
+      monitor = Process.monitor(host(third))
+      :ok = Web.clear_timeout(third)
+      assert_receive {:DOWN, ^monitor, :process, _host, :normal}
+      assert :erlang.read_timer(tref) == false
+    end
+
+    # The callback clears its interval: the clear and the next timer go to
+    # the host in this sequence, and the host reads the gate. A host that
+    # stopped at the clear had no timer: the next timer starts a new host,
+    # which stops at once.
+    test "a clear from the callback of an interval leaves no timer" do
+      test = self()
+
+      for with_other <- [false, true] do
+        other = if with_other, do: Web.set_timeout(fn -> :ok end, @hour)
+
+        interval =
+          Web.set_interval(
+            fn ->
+              send(test, {:running, self()})
+
+              receive do
+                {:clear, interval} -> :ok = Web.clear_interval(interval)
+              end
+            end,
+            1
+          )
+
+        host = host(interval)
+        host_monitor = Process.monitor(host)
+        assert_receive {:running, pid}
+        1 = :erlang.trace(pid, true, [:procs])
+        monitor = Process.monitor(pid)
+        send(pid, {:clear, interval})
+        assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}
+
+        # With the other timer, the host stays and has only that timer.
+        # With no other timer, the process started a new host.
+        if other do
+          assert [_tref] = trefs(host)
+          assert trefs(host) == trefs(host(other))
+          assert spawned(pid) == []
+          :ok = Web.clear_timeout(other)
+        else
+          assert [new_host] = spawned(pid)
+          monitor = Process.monitor(new_host)
+          assert_receive {:DOWN, ^monitor, :process, ^new_host, _reason}
+        end
+
+        assert_receive {:DOWN, ^host_monitor, :process, ^host, :normal}
+      end
+    end
+
+    test "a host stops when the process of its interval stops before the next timer" do
+      test = self()
+
+      interval =
+        Web.set_interval(
+          fn ->
+            send(test, {:running, self()})
+
+            receive do
+              :never -> :ok
+            end
+          end,
+          1
+        )
+
+      host = host(interval)
+      monitor = Process.monitor(host)
+      assert_receive {:running, pid}
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^monitor, :process, ^host, :normal}
     end
 
     test "an exception of a callback is reported, with no crash of the process" do

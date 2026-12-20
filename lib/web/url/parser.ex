@@ -933,7 +933,6 @@ defmodule Web.URL.Parser do
     |> String.replace("\\", "/")
     |> remove_dot_segments(true)
     |> Encoding.encode_path_component()
-    |> normalize_file_drive_path()
     |> ensure_leading_slash()
   end
 
@@ -948,31 +947,12 @@ defmodule Web.URL.Parser do
     end
   end
 
-  defp normalize_file_drive_path(path) do
-    case path do
-      <<drive::utf8, separator::utf8, rest::binary>>
-      when ((drive >= ?A and drive <= ?Z) or (drive >= ?a and drive <= ?z)) and
-             separator in [?:, ?|] ->
-        if rest == "" or String.starts_with?(rest, ["/", "\\", "?", "#"]) do
-          "/" <> <<drive::utf8, ?:>> <> rest
-        else
-          path
-        end
-
-      _ ->
-        path
-    end
-  end
-
-  defp ensure_leading_slash(""), do: "/"
-
-  defp ensure_leading_slash(path) do
-    if String.starts_with?(path, "/") do
-      path
-    else
-      "/" <> path
-    end
-  end
+  # A path that is not opaque starts with a slash. A file path that starts
+  # with a Windows drive letter has no slash here: "C:/x" gives "/C:/x".
+  # The dot segment step already changed "C|" to "C:". The empty path
+  # gives "/".
+  defp ensure_leading_slash("/" <> _rest = path), do: path
+  defp ensure_leading_slash(path), do: "/" <> path
 
   @doc false
   # Removes the dot segments of a path, as the path state of the URL

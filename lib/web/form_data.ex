@@ -92,6 +92,11 @@ defmodule Web.FormData do
   of a file stay as they are.
   The entries do not change with the chunks of the body.
 
+  The form gets a new random boundary, as a form of `new/0`. Only the
+  parser uses the boundary of the body. Thus, when a server sends the form
+  to a different server, a value that has a line with the boundary of the
+  body stays one value.
+
   The parse of a body that is not valid fails with `Web.TypeError`. These
   limits also make the parse fail:
 
@@ -410,6 +415,13 @@ defmodule Web.FormData do
   # Raises `Web.TypeError` for a boundary that is empty or longer than 70
   # bytes: RFC 2046, section 5.1.1, gives a boundary of 1 to 70
   # characters, and each character is ASCII.
+  #
+  # Only the parser uses the boundary of the body. The new form gets a new
+  # random boundary for its encoding, as `new/0`: the Fetch Standard
+  # encodes each form with a new boundary. The sender chose the boundary
+  # of the body. With that boundary, a field value with a line that starts
+  # with "--" and the boundary becomes a new part when a server sends the
+  # form again.
   @spec parse(Web.ReadableStream.t() | binary() | iodata(), String.t(), keyword()) :: t()
   def parse(stream_or_binary, boundary, opts \\ []) do
     normalized_boundary = normalize_boundary(boundary)
@@ -419,7 +431,7 @@ defmodule Web.FormData do
     case Parser.start_link(source, normalized_boundary, opts) do
       {:ok, pid} ->
         :ok = Parser.await_ready(pid)
-        %__MODULE__{boundary: normalized_boundary, coordinator: pid}
+        %__MODULE__{boundary: default_boundary(), coordinator: pid}
 
       {:error, %Web.TypeError{} = reason} ->
         raise(reason)

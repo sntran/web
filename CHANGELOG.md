@@ -2922,6 +2922,15 @@ All notable changes to this project are documented in this file.
   of a proxy to `CONNECT` (`{:proxy, :headers_timeout}`, also with
   `connect_timeout: :infinity`), and to each fetch of `Web.EventSource`.
   The specification `tla/HeadersTimeout.tla` has the design.
+- A form from `Web.Request.form_data/1` or `Web.Response.form_data/1` of a
+  `multipart/form-data` body gets a new random boundary, as a form from
+  `Web.FormData.new/0`. Only the parser uses the boundary of the body.
+  Before, the form kept the boundary of the sender, and the encoder used
+  it again when a server sent the form on (`fetch`, `Web.Request.new/2`,
+  or `Web.Response.new/2`). The encoder writes each line end of a value as
+  CR LF: thus a value with the line `--` and the boundary became a
+  delimiter, and the next server got a field that the sender added, for
+  example `role=admin`. Now the value stays one value. (audit M-1)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

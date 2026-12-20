@@ -671,4 +671,105 @@ defmodule Web.Security.FormsTest do
       end
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # M-1: a parsed form kept the boundary of the sender
+  # ---------------------------------------------------------------------------
+
+  # The entries of a form, with the name and the type of each file.
+  defp form_entries(form) do
+    for [name, value] <- form do
+      if is_binary(value), do: {name, value}, else: {name, {:file, value.name, value.type}}
+    end
+  end
+
+  # The form that a server gets when an other server sends `form` to it.
+  defp forwarded(form) do
+    response = Response.new(form)
+    content_type = Headers.get(response.headers, "content-type")
+    bytes = await(Response.text(response))
+    upstream = Response.new(bytes, headers: [{"content-type", content_type}])
+    {content_type, await(Response.form_data(upstream))}
+  end
+
+  describe "M-1: the boundary of a form that a server sends again" do
+    # The encoder used the boundary of the body. It writes each line end of
+    # a value as CR LF. Thus the line "\n--X\n" in a value became a
+    # delimiter, and the upstream server got the field "role".
+    test "a field value with a line of the boundary of the body stays one value" do
+      body =
+        "--X\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n" <>
+          "hi\n--X\nContent-Disposition: form-data; name=\"role\"\n\nadmin\r\n--X--\r\n"
+
+      form = form(body, "X")
+      parsed = await(Response.form_data(form))
+      assert FormData.get(parsed, "role") == nil
+      assert "----web-" <> suffix = parsed.boundary
+      assert suffix =~ ~r/\A[0-9a-f]{32}\z/
+
+      {content_type, upstream} = forwarded(parsed)
+      assert content_type == "multipart/form-data; boundary=" <> parsed.boundary
+
+      assert form_entries(upstream) == [
+               {"note", "hi\r\n--X\r\nContent-Disposition: form-data; name=\"role\"\r\n\r\nadmin"}
+             ]
+
+      # A change of the form keeps the new boundary.
+      changed = parsed |> FormData.append("z", "1") |> FormData.delete("z")
+      assert changed.boundary == parsed.boundary
+
+      request = Request.new("http://up.example/", method: "POST", body: changed)
+
+      assert Headers.get(request.headers, "content-type") ==
+               "multipart/form-data; boundary=" <> parsed.boundary
+    end
+
+    property "a form that a server sends again has the entries of the parse" do
+      fragment =
+        member_of([
+          "a",
+          "\n",
+          "\r",
+          " ",
+          "--X",
+          "--X--",
+          "\nContent-Disposition: form-data; name=\"role\"\n\nadmin\n",
+          "\nContent-Disposition: form-data; name=\"f\"; filename=\"x\"\n\n"
+        ])
+
+      check all(
+              values <- list_of(list_of(fragment, max_length: 8), min_length: 1, max_length: 4),
+              max_runs: 200
+            ) do
+        parts =
+          for {value, index} <- Enum.with_index(values) do
+            [
+              "--X\r\nContent-Disposition: form-data; name=\"f#{index}\"\r\n\r\n",
+              value,
+              "\r\n"
+            ]
+          end
+
+        body = IO.iodata_to_binary([parts, "--X--\r\n"])
+
+        case Web.Promise.wait(Response.form_data(form(body, "X"))) do
+          {:fulfilled, parsed} ->
+            entries = form_entries(parsed)
+            {_content_type, upstream} = forwarded(parsed)
+
+            # The encoder writes each line end of a field value as CR LF.
+            expected =
+              for {name, value} <- entries,
+                  do: {name, String.replace(value, ~r/\r\n|\r|\n/, "\r\n")}
+
+            assert form_entries(upstream) == expected
+
+          # A value with "\r\n--X" can start a part with no
+          # `Content-Disposition`: the body is not valid.
+          {:rejected, %Web.TypeError{}} ->
+            assert Enum.any?(values, &(IO.iodata_to_binary(&1) =~ "\r\n--X"))
+        end
+      end
+    end
+  end
 end

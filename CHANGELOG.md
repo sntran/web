@@ -3242,6 +3242,11 @@ All notable changes to this project are documented in this file.
   they take 14 ms and 0.3 million reductions. The client still checks
   each value in its sequence (RFC 9113, sections 6.5.3 and 6.9.2), and
   changes the windows one time (audit L-13).
+- `fetch` with `redirect: "error"` rejects for each response with a
+  redirect status (301, 302, 303, 307, or 308), also when the response has
+  no `Location`, as "HTTP fetch" of the Fetch Standard and undici do.
+  Before, such a response with no `Location` fulfilled the promise (found
+  in the check of audit Informational 1).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

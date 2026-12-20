@@ -378,14 +378,13 @@ defmodule Web.FetchRulesTest do
     end
 
     # The expected result comes from "HTTP fetch" and "HTTP-redirect fetch",
-    # not from the code. A response with no `Location` in the mode "error"
-    # is not in this property.
+    # not from the code. In the mode "error", each redirect status is a
+    # network error, also with no `Location`.
     property "gives a network error for two fields or more", %{port: port} do
       check all(
               status <- member_of([301, 302, 303, 307, 308]),
               count <- integer(0..3),
               mode <- member_of(~w(follow error manual)),
-              not (count == 0 and mode == "error"),
               max_runs: 40
             ) do
         query = URI.encode_query(List.duplicate({"to", "/echo"}, count))

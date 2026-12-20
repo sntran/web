@@ -1627,8 +1627,12 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   defp emit(event), do: Process.put(@events, :queue.in(event, Process.get(@events)))
 
-  defp response_kind(%{status: status, redirect: "error"}, location)
-       when status in @redirect_statuses and location != nil,
+  # "HTTP fetch" of the Fetch Standard: in the redirect mode "error", a
+  # redirect status is a network error, also with no `Location`. Only
+  # "HTTP-redirect fetch" (the mode "follow") gives the response when it has
+  # no `Location`.
+  defp response_kind(%{status: status, redirect: "error"}, _location)
+       when status in @redirect_statuses,
        do: :redirect_error
 
   defp response_kind(%{status: status, redirect: "follow"}, location)

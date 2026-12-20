@@ -317,4 +317,14 @@ defmodule Web.FetchRedirectTest do
     assert resp.status == 301
     assert Web.TestBytes.binaries(resp.body) == []
   end
+
+  # "HTTP fetch": the redirect mode "error" makes each redirect status a
+  # network error. The step does not read `Location`.
+  test "redirect with no location in the mode error is a network error", %{port: port} do
+    promise = Web.fetch("http://localhost:#{port}/redir-no-location", redirect: "error")
+    assert %Web.TypeError{cause: :redirect_error} = catch_exit(await(promise))
+
+    resp = await(Web.fetch("http://localhost:#{port}/redir-no-location", redirect: "manual"))
+    assert resp.status == 301
+  end
 end

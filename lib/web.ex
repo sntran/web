@@ -626,8 +626,9 @@ defmodule Web do
   header fields (for example `Set-Cookie`), and its body. The Fetch
   Standard gives an opaque-redirect response with no such data. undici
   gives the response as it comes, as the library does. With
-  `redirect: "error"`, a redirect is a network error with the cause
-  `:redirect_error`.
+  `redirect: "error"`, a response with a redirect status (301, 302, 303,
+  307, or 308) is a network error with the cause `:redirect_error`, also
+  when it has no `Location`, as the Standard specifies.
 
   ## Untrusted URLs
 

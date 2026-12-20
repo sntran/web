@@ -3128,6 +3128,74 @@ All notable changes to this project are documented in this file.
   change of `:ref` in `mix.exs` changes the code. The commit is the same
   as before: 8de06a28c098800ccb57e203b8e199c9dec106d6. (audit,
   Informational 13)
+- A form from `Web.Request.form_data/1` or `Web.Response.form_data/1` of a
+  `multipart/form-data` body gets a new random boundary, as a form from
+  `Web.FormData.new/0`. Only the parser uses the boundary of the body.
+  Before, the form kept the boundary of the sender, and the encoder used
+  it again when a server sent the form on (`fetch`, `Web.Request.new/2`,
+  or `Web.Response.new/2`). The encoder writes each line end of a value as
+  CR LF: thus a value with the line `--` and the boundary became a
+  delimiter, and the next server got a field that the sender added, for
+  example `role=admin`. Now the value stays one value. (audit M-1)
+- `Web.Request` and `Web.Response`: a byte above 0x7F that is not UTF-8
+  in the header `Content-Type` does not raise. RFC 9110 permits these
+  bytes (obs-text), and the MIME Sniffing Standard parses each byte as one
+  code point. Before, `Web.MIME` raised `ArgumentError`, and `blob/1`,
+  `form_data/1`, and the other body methods raised it in the caller for a
+  body of 64 KiB or less: one byte from a server or a client stopped the
+  process. Now the parser takes each binary, and the serialization gives
+  the same bytes. A parameter with such a byte stays, and the type of
+  `blob/1` is then `""`, as the constructor of `Web.Blob` gives. An
+  exception of the conversion of a body in the caller now rejects the
+  promise, as in the process of a promise. (audit M-18, L-5)
+- `form_data/1` of a `multipart/form-data` body takes the boundary from
+  the parameters of the MIME type: the first parameter `boundary`, as the
+  Fetch Standard specifies. Before, a regular expression on the
+  serialized type found `boundary=` also in the quoted value of an other
+  parameter: `x="a;boundary=EVIL"; boundary=REAL` gave the boundary
+  `EVIL"`, but Node.js and the Standard use `REAL`. The boundary is also
+  the value of the parameter with no change: a space at the start of a
+  quoted value stays (before, the parser removed it), and a boundary that
+  ends with a space rejects with `Web.TypeError`, as RFC 2046 specifies.
+  (audit L-1)
+- The MIME type parser treats a backslash as an escape only in a value in
+  quotation marks, as MIME Sniffing, section 4.4, specifies. Before,
+  `multipart/form-data; x=a\;boundary=EVIL` had no boundary here, but
+  Node.js reads `boundary=EVIL`: a filter in front of the server and this
+  library read two different boundaries. (audit L-28)
+- `form_data/1` compares the essence of the MIME type, as the steps
+  "package data" of the Fetch Standard specify. Before, each type that
+  started with `multipart/form-data` or
+  `application/x-www-form-urlencoded` was a form, for example
+  `multipart/form-dataX` and `application/x-www-form-urlencodedjunk`. Now
+  these reject with `Web.TypeError`. (audit L-29)
+- The parser of `multipart/form-data` ignores the parameter `filename*`
+  (RFC 8187), as RFC 7578, section 4.2, and the Fetch Standard specify. A
+  part with only `filename*` is a field. Before, `filename*` won over
+  `filename`, and its percent-decoded bytes became the name of the file
+  with no check: a filter that examined `filename="cat.jpg"` passed, and
+  the application got `../../app/shell.php`, a NUL, or bytes that are not
+  UTF-8. The documentation of `Web.FormData` now says that a file name
+  comes from the sender, and that the parser does not examine it. It also
+  gives three rules of the parser that are different from some other
+  parsers: the last copy of a part header wins, transport padding after a
+  boundary in the middle of the body is data, and a name decodes only
+  `%0A`, `%0D`, and `%22`. (audit L-2, first pass Informational 18)
+- `Headers.append/3`, `URLSearchParams.append/3`, and `FormData.append/4`
+  have a constant time. Before, each call copied the list of the values,
+  the pairs, or the entries: a loop of 40,000 calls with one name took
+  about 4 s, and four times the calls took about twelve times the work.
+  Now a loop of 40,000 calls takes less than 40 ms, and its work is linear
+  in the number of calls. The sequence of the entries, the results of the
+  other functions, and the output of `inspect/2` do not change. (audit
+  L-24)
+- `Web.URLSearchParams` converts each name, value, and query string to a
+  `USVString`, as Web IDL specifies: bytes that are not UTF-8 become
+  U+FFFD. Before, `append(params, "a", <<0xFF>>)` kept the byte, and
+  `to_string/1` gave `a=%FF`, but `new(<<"a=", 0xFF>>)` gave U+FFFD: two
+  parts of an application read different values from the same input. Now
+  the two give `a=%EF%BF%BD`. The conversion of a query string occurs
+  before the parse, as in the constructor of the URL Standard.
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

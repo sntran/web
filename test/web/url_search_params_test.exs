@@ -161,7 +161,77 @@ defmodule Web.URLSearchParamsTest do
     params = URLSearchParams.new([{<<0xFF>>, "1"}, {"\u{1F308}", "2"}, {"b", "3"}])
 
     assert URLSearchParams.to_list(URLSearchParams.sort(params)) ==
-             [{"b", "3"}, {"\u{1F308}", "2"}, {<<0xFF>>, "1"}]
+             [{"b", "3"}, {"\u{1F308}", "2"}, {"\uFFFD", "1"}]
+  end
+
+  # Web IDL converts each argument to a `USVString`, and a string of
+  # JavaScript has no bytes that are not UTF-8: these bytes become U+FFFD,
+  # as the UTF-8 decode of the Encoding Standard gives.
+  test "a byte that is not UTF-8 becomes U+FFFD in each function and in the parser" do
+    from_append = URLSearchParams.append(URLSearchParams.new(), "a", <<0xFF>>)
+    from_parser = URLSearchParams.new(<<"a=", 0xFF>>)
+
+    assert URLSearchParams.to_list(from_append) == [{"a", "\uFFFD"}]
+    assert URLSearchParams.to_list(from_parser) == [{"a", "\uFFFD"}]
+    assert URLSearchParams.to_string(from_append) == "a=%EF%BF%BD"
+    assert URLSearchParams.to_string(from_parser) == "a=%EF%BF%BD"
+
+    for init <- [%{<<0xFF>> => <<0xC3>>}, [{<<0xFF>>, <<0xC3>>}], [[<<0xFF>>, <<0xC3>>]]] do
+      assert URLSearchParams.to_list(URLSearchParams.new(init)) == [{"\uFFFD", "\uFFFD"}]
+    end
+
+    params = URLSearchParams.set(URLSearchParams.new("x=1"), <<0xFE>>, <<0xED, 0xA0, 0x80>>)
+    assert URLSearchParams.to_list(params) == [{"x", "1"}, {"\uFFFD", "\uFFFD\uFFFD\uFFFD"}]
+    assert URLSearchParams.get(params, <<0xFF>>) == "\uFFFD\uFFFD\uFFFD"
+    assert URLSearchParams.get_all(params, <<0xC0>>) == ["\uFFFD\uFFFD\uFFFD"]
+    assert URLSearchParams.has(params, <<0x80>>, <<0xED, 0xA0, 0x80>>)
+    assert URLSearchParams.delete(params, <<0xFF>>) |> URLSearchParams.to_list() == [{"x", "1"}]
+  end
+
+  test "the conversion of a query string to a USVString comes before the parse" do
+    # The byte 0xC3 and the escape "%A9" are the UTF-8 of U+00E9 only after
+    # the percent-decode. The conversion first makes the byte U+FFFD.
+    assert URLSearchParams.to_list(URLSearchParams.new(<<"a=", 0xC3, "%A9">>)) ==
+             [{"a", "\uFFFD\uFFFD"}]
+
+    assert URLSearchParams.to_list(URLSearchParams.new(<<"?", 0xFF, "=1">>)) ==
+             [{"\uFFFD", "1"}]
+
+    assert URLSearchParams.to_list(URLSearchParams.new(<<0xFF, "?a=1">>)) ==
+             [{"\uFFFD?a", "1"}]
+  end
+
+  property "append/3 and the parser of its serialization give the same pairs" do
+    check all(
+            pairs <- list_of({binary(max_length: 6), binary(max_length: 6)}, max_length: 5),
+            max_runs: 300
+          ) do
+      params =
+        Enum.reduce(pairs, URLSearchParams.new(), fn {name, value}, params ->
+          URLSearchParams.append(params, name, value)
+        end)
+
+      list = URLSearchParams.to_list(params)
+      reparsed = URLSearchParams.new(URLSearchParams.to_string(params))
+
+      assert URLSearchParams.to_list(reparsed) == list
+      assert URLSearchParams.to_list(URLSearchParams.new(pairs)) == list
+
+      assert list ==
+               Enum.map(pairs, fn {name, value} ->
+                 {String.replace_invalid(name), String.replace_invalid(value)}
+               end)
+    end
+  end
+
+  property "a query string gives the pairs of its USVString" do
+    check all(
+            input <- binary(max_length: 24),
+            max_runs: 300
+          ) do
+      assert URLSearchParams.to_list(URLSearchParams.new(input)) ==
+               URLSearchParams.to_list(URLSearchParams.new(String.replace_invalid(input)))
+    end
   end
 
   test "new/1 takes lists of two items, and refuses an item that is not a pair" do
@@ -274,6 +344,106 @@ defmodule Web.URLSearchParamsTest do
         if serialization == "",
           do: assert(URL.href(url) == "http://example.com/"),
           else: assert(URL.href(url) == "http://example.com/?" <> serialization)
+      end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # A model of the list: a plain list of {name, value} in sequence
+  # ---------------------------------------------------------------------------
+
+  # The struct keeps the pairs in the reverse sequence, thus `append/3`
+  # costs constant time. Each result must be the result of the plain list
+  # of the URL Standard.
+  describe "the list as a plain list" do
+    # The `Inspect` of a struct with no implementation of its own. Elixir
+    # 1.19 and later give the document with the options.
+    defp inspect_any(struct) do
+      doc =
+        case Inspect.Any.inspect(struct, Inspect.Opts.new([])) do
+          {doc, %Inspect.Opts{}} -> doc
+          doc -> doc
+        end
+
+      doc |> Inspect.Algebra.format(:infinity) |> IO.iodata_to_binary()
+    end
+
+    defp params_operation do
+      name = member_of(["a", "b", "c", "é"])
+      value = member_of(["", "1", "2", "x y"])
+
+      one_of([
+        tuple({constant(:append), name, value}),
+        tuple({constant(:set), name, value}),
+        tuple({constant(:delete), name}),
+        tuple({constant(:delete), name, value}),
+        constant(:sort)
+      ])
+    end
+
+    defp model_apply({:append, name, value}, list), do: list ++ [{name, value}]
+
+    defp model_apply({:set, name, value}, list) do
+      case Enum.split_while(list, &(elem(&1, 0) != name)) do
+        {before, []} ->
+          before ++ [{name, value}]
+
+        {before, [_first | rest]} ->
+          before ++ [{name, value} | Enum.reject(rest, &(elem(&1, 0) == name))]
+      end
+    end
+
+    defp model_apply({:delete, name}, list), do: Enum.reject(list, &(elem(&1, 0) == name))
+    defp model_apply({:delete, name, value}, list), do: Enum.reject(list, &(&1 == {name, value}))
+    defp model_apply(:sort, list), do: Enum.sort_by(list, &elem(&1, 0))
+
+    defp params_apply({:append, name, value}, params),
+      do: URLSearchParams.append(params, name, value)
+
+    defp params_apply({:set, name, value}, params), do: URLSearchParams.set(params, name, value)
+    defp params_apply({:delete, name}, params), do: URLSearchParams.delete(params, name)
+
+    defp params_apply({:delete, name, value}, params),
+      do: URLSearchParams.delete(params, name, value)
+
+    defp params_apply(:sort, params), do: URLSearchParams.sort(params)
+
+    property "each operation gives the results of the plain list" do
+      check all(
+              initial <-
+                list_of(tuple({member_of(["a", "b"]), member_of(["0", "9"])}), max_length: 4),
+              operations <- list_of(params_operation(), max_length: 30),
+              max_runs: 300
+            ) do
+        {params, list} =
+          Enum.reduce(operations, {URLSearchParams.new(initial), initial}, fn operation,
+                                                                              {params, list} ->
+            {params_apply(operation, params), model_apply(operation, list)}
+          end)
+
+        for name <- ["a", "b", "c", "é", "x"] do
+          values = for {^name, value} <- list, do: value
+          assert URLSearchParams.get(params, name) == List.first(values)
+          assert URLSearchParams.get_all(params, name) == values
+          assert URLSearchParams.has(params, name) == (values != [])
+          assert URLSearchParams.has(params, name, "1") == {name, "1"} in list
+        end
+
+        assert Enum.to_list(params) == list
+        assert URLSearchParams.size(params) == length(list)
+        assert Enum.count(params) == length(list)
+        assert Enum.member?(params, {"a", "1"}) == {"a", "1"} in list
+        assert params |> URLSearchParams.keys() |> Enum.to_list() == Enum.map(list, &elem(&1, 0))
+
+        assert params |> URLSearchParams.values() |> Enum.to_list() ==
+                 Enum.map(list, &elem(&1, 1))
+
+        assert params |> URLSearchParams.entries() |> Enum.to_list() == list
+        assert URLSearchParams.to_string(params) == URI.encode_query(list, :www_form)
+        assert params == %{URLSearchParams.new(list) | url_query: params.url_query}
+
+        # The `Inspect` of a struct with the pairs in their sequence.
+        assert inspect(params) == inspect_any(%{params | pairs: list})
       end
     end
   end

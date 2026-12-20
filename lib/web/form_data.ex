@@ -10,9 +10,9 @@ defmodule Web.FormData do
   The form is an `Enumerable` of `[name, value]` lists, as the iterable of
   the Standard. The form is also a `Collectable`: `Enum.into/2` appends
   each `{name, value}` tuple or `[name, value]` list with the steps of
-  `append/4`. `Enum.into/2` adds all the entries in one step at the end:
-  its time is linear in the number of entries. A loop of `append/4` calls
-  copies the list of the entries for each call.
+  `append/4`. The time of `append/4` does not grow with the number of
+  entries: a loop of n calls, and `Enum.into/2` of n entries, cost time
+  that is linear in n.
 
       iex> form = Enum.into([{"a", "1"}, ["b", "2"]], Web.FormData.new())
       iex> Enum.to_list(form)
@@ -92,10 +92,17 @@ defmodule Web.FormData do
   of a file stay as they are.
   The entries do not change with the chunks of the body.
 
+  The form gets a new random boundary, as a form of `new/0`. Only the
+  parser uses the boundary of the body. Thus, when a server sends the form
+  to a different server, a value that has a line with the boundary of the
+  body stays one value.
+
   The parse of a body that is not valid fails with `Web.TypeError`. These
   limits also make the parse fail:
 
-    * the boundary has 1 to 70 bytes, as RFC 2046 and RFC 7578 specify;
+    * the boundary has 1 to 70 bytes, and its last byte is not a space,
+      as RFC 2046 and RFC 7578 specify. The boundary is the value of the
+      parameter with no change;
     * the header section of a part has 256 KiB (262144 bytes) at most,
       without the empty line at its end: the limit of the header section
       of an HTTP/1.1 response. The setting `form_data_max_header_size`
@@ -106,6 +113,26 @@ defmodule Web.FormData do
       The value is a positive number of bytes, or `:infinity`. A
       different value raises `ArgumentError`;
     * each header of a part is UTF-8.
+
+  The name of an entry and the field `name` of a `Web.File` come from the
+  sender, and the parser does not examine them: a file name can have "/",
+  "..", or a control character. Do not use a file name as a path. The
+  parser ignores the parameter `filename*` of RFC 8187: RFC 7578, section
+  4.2, says that a form does not use it, and the Fetch Standard does not
+  read it. A part with only `filename*` is a field.
+
+  These rules of the parser are different from some other parsers:
+
+    * when a part has the same header more than one time, the last header
+      wins;
+    * a delimiter in the middle of the body has CR LF or "--" immediately
+      after the boundary. RFC 2046 permits spaces and tabs there
+      ("transport padding"): the parser reads such a line as data of the
+      part. At the start of the body, such a line makes the parse fail;
+    * in the name of an entry and of a file, the parser decodes only
+      `%0A`, `%0D`, and `%22`, to a line feed, a carriage return, and a
+      quotation mark, as the HTML Standard encodes them. Each other "%"
+      stays.
 
   The process of a live form, and the streams of its files, stop when the
   process that called `form_data/1` stops. A body of the type
@@ -129,6 +156,10 @@ defmodule Web.FormData do
           coordinator: pid() | nil
         }
 
+  # The field `entries` has the entries in the reverse sequence: the last
+  # entry is the head of the list. Thus `append/4` adds an entry in
+  # constant time. A function that needs the sequence reverses the list
+  # one time.
   defstruct entries: [], boundary: nil, coordinator: nil
 
   @doc """
@@ -157,10 +188,7 @@ defmodule Web.FormData do
   converts a value to a `USVString`: `nil` is the JavaScript `null`, thus
   the text `"null"`.
 
-  The form is a value: each call makes a copy of the list of the entries.
-  Thus the time of a call grows with the number of entries, and a loop of
-  n calls costs time that grows as the square of n. To add many entries,
-  use `Enum.into/2`: it adds them in time that is linear in their number.
+  The time of a call does not grow with the number of entries.
 
   ## Examples
 
@@ -180,7 +208,7 @@ defmodule Web.FormData do
   end
 
   def append(%__MODULE__{entries: entries} = form, name, value, filename) do
-    %{form | entries: entries ++ [new_entry(name, value, filename)]}
+    %{form | entries: [new_entry(name, value, filename) | entries]}
   end
 
   @doc """
@@ -211,18 +239,20 @@ defmodule Web.FormData do
   end
 
   # The steps of `set` in the Standard: "replace the first such entry with
-  # entry and remove the others. Otherwise, append entry".
+  # entry and remove the others. Otherwise, append entry". The first entry
+  # with the name is the last one in the reverse list.
   def set(%__MODULE__{entries: entries} = form, name, value, filename) do
     normalized_name = usv_string(name)
     entry = {normalized_name, normalize_value(value, filename)}
     not_name? = fn {entry_name, _value} -> entry_name != normalized_name end
 
-    case Enum.split_while(entries, not_name?) do
-      {before, []} ->
-        %{form | entries: before ++ [entry]}
+    case entries |> :lists.reverse() |> Enum.split_while(not_name?) do
+      {_before, []} ->
+        %{form | entries: [entry | entries]}
 
       {before, [_first | rest]} ->
-        %{form | entries: before ++ [entry | Enum.filter(rest, not_name?)]}
+        after_first = rest |> Enum.filter(not_name?) |> :lists.reverse()
+        %{form | entries: after_first ++ [entry | :lists.reverse(before)]}
     end
   end
 
@@ -263,15 +293,14 @@ defmodule Web.FormData do
     Parser.get(pid, normalized_name)
   end
 
+  # The first entry with the name is the last one in the reverse list.
   def get(%__MODULE__{entries: entries}, name) do
     normalized_name = usv_string(name)
 
-    entries
-    |> Enum.find(fn {entry_name, _value} -> entry_name == normalized_name end)
-    |> case do
-      nil -> nil
-      {_name, value} -> value
-    end
+    Enum.reduce(entries, nil, fn
+      {^normalized_name, value}, _found -> value
+      _entry, found -> found
+    end)
   end
 
   @doc """
@@ -287,12 +316,14 @@ defmodule Web.FormData do
     Parser.get_all(pid, normalized_name)
   end
 
+  # A reduce of the reverse list gives the values in their sequence.
   def get_all(%__MODULE__{entries: entries}, name) do
     normalized_name = usv_string(name)
 
-    entries
-    |> Enum.filter(fn {entry_name, _value} -> entry_name == normalized_name end)
-    |> Enum.map(&elem(&1, 1))
+    Enum.reduce(entries, [], fn
+      {^normalized_name, value}, values -> [value | values]
+      _entry, values -> values
+    end)
   end
 
   @doc """
@@ -308,8 +339,9 @@ defmodule Web.FormData do
     Parser.has?(pid, normalized_name)
   end
 
-  def has(%__MODULE__{} = form, name) do
-    not is_nil(get(form, name))
+  def has(%__MODULE__{entries: entries}, name) do
+    normalized_name = usv_string(name)
+    Enum.any?(entries, fn {entry_name, _value} -> entry_name == normalized_name end)
   end
 
   @doc """
@@ -374,18 +406,15 @@ defmodule Web.FormData do
   @doc false
   # A form with the entries of a parse, in their sequence: the parser of
   # `application/x-www-form-urlencoded` gives each name and each value as a
-  # string. The function makes the form in one step: an `append/4` for
-  # each entry copies the list of the entries each time.
+  # string.
   @spec __new__([{String.t(), String.t()}]) :: t()
-  def __new__(entries) when is_list(entries), do: %{new() | entries: entries}
+  def __new__(entries) when is_list(entries), do: %{new() | entries: :lists.reverse(entries)}
 
   @doc false
-  # The steps of `append/4` for one entry of `Enum.into/2`, with no copy
-  # of the list of the entries. The accumulator has the form and the new
-  # entries in the reverse sequence. `__collected__/1` adds the new entries
-  # to the form in one step at the end. Thus `Enum.into/2` costs time that
-  # is linear in the number of entries. A live form first reads the rest
-  # of its body, as `append/4` does.
+  # The steps of `append/4` for one entry of `Enum.into/2`. The accumulator
+  # has the form and the new entries in the reverse sequence.
+  # `__collected__/1` adds the new entries to the form in one step at the
+  # end. A live form first reads the rest of its body, as `append/4` does.
   @spec __collect__({t(), [entry()]}, term(), term()) :: {t(), [entry()]}
   def __collect__({form, reversed}, name, value) do
     static = drain_live(form)
@@ -394,12 +423,13 @@ defmodule Web.FormData do
 
   @doc false
   # The end of `Enum.into/2`: the form with the new entries after its
-  # entries. A live form with no new entries reads the rest of its body,
-  # and gives a form with no process.
+  # entries. The two lists are in the reverse sequence. A live form with
+  # no new entries reads the rest of its body, and gives a form with no
+  # process.
   @spec __collected__({t(), [entry()]}) :: t()
   def __collected__({form, reversed}) do
     %__MODULE__{entries: entries} = static = drain_live(form)
-    %{static | entries: entries ++ :lists.reverse(reversed)}
+    %{static | entries: reversed ++ entries}
   end
 
   @doc false
@@ -410,6 +440,13 @@ defmodule Web.FormData do
   # Raises `Web.TypeError` for a boundary that is empty or longer than 70
   # bytes: RFC 2046, section 5.1.1, gives a boundary of 1 to 70
   # characters, and each character is ASCII.
+  #
+  # Only the parser uses the boundary of the body. The new form gets a new
+  # random boundary for its encoding, as `new/0`: the Fetch Standard
+  # encodes each form with a new boundary. The sender chose the boundary
+  # of the body. With that boundary, a field value with a line that starts
+  # with "--" and the boundary becomes a new part when a server sends the
+  # form again.
   @spec parse(Web.ReadableStream.t() | binary() | iodata(), String.t(), keyword()) :: t()
   def parse(stream_or_binary, boundary, opts \\ []) do
     normalized_boundary = normalize_boundary(boundary)
@@ -419,7 +456,7 @@ defmodule Web.FormData do
     case Parser.start_link(source, normalized_boundary, opts) do
       {:ok, pid} ->
         :ok = Parser.await_ready(pid)
-        %__MODULE__{boundary: normalized_boundary, coordinator: pid}
+        %__MODULE__{boundary: default_boundary(), coordinator: pid}
 
       {:error, %Web.TypeError{} = reason} ->
         raise(reason)
@@ -492,7 +529,7 @@ defmodule Web.FormData do
   # form with no process stays as it is.
   defp drain_live(%__MODULE__{coordinator: pid} = form) when is_pid(pid) do
     entries = Parser.materialize(pid)
-    %{form | entries: entries, coordinator: nil}
+    %{form | entries: :lists.reverse(entries), coordinator: nil}
   end
 
   defp drain_live(%__MODULE__{} = form), do: form
@@ -500,20 +537,27 @@ defmodule Web.FormData do
   # The parser keeps the bytes of one delimiter from each chunk, and scans
   # them again with the next chunk. The limit of RFC 2046 thus also limits
   # this work.
+  #
+  # The boundary is the value of the parameter, with no change, as the
+  # Fetch Standard specifies: a space in a quoted value stays. RFC 2046
+  # does not permit a space as the last character.
   @max_boundary_size 70
 
   defp normalize_boundary(boundary) do
-    normalized =
-      boundary
-      |> to_string()
-      |> String.trim()
+    normalized = to_string(boundary)
 
-    if byte_size(normalized) in 1..@max_boundary_size do
-      normalized
-    else
-      raise Web.TypeError,
-            "The boundary of a multipart/form-data body must have 1 to " <>
-              "#{@max_boundary_size} bytes, not #{byte_size(normalized)}."
+    cond do
+      byte_size(normalized) not in 1..@max_boundary_size ->
+        raise Web.TypeError,
+              "The boundary of a multipart/form-data body must have 1 to " <>
+                "#{@max_boundary_size} bytes, not #{byte_size(normalized)}."
+
+      :binary.last(normalized) == ?\s ->
+        raise Web.TypeError,
+              "The boundary of a multipart/form-data body must not end with a space."
+
+      true ->
+        normalized
     end
   end
 
@@ -1407,22 +1451,21 @@ defmodule Web.FormData do
     # as `C:\dir\file.txt` is not changed. Some other clients escape a
     # quotation mark with a backslash. Thus a quotation mark after a
     # backslash is part of the text, unless the parameter ends there.
+    #
+    # A name with "*" at its end, for example `filename*` of RFC 8187, is a
+    # different name: the parser does not decode its value, and the form
+    # uses only `name` and `filename`. RFC 7578, section 4.2, says that
+    # `filename*` must not be used in multipart/form-data, and the
+    # multipart/form-data parser of the Fetch Standard does not read it.
     defp parse_disposition_params(value) do
-      ~r/;\s*([!#$%&'*+\-.^_`|~0-9A-Za-z]+\*?)\s*=\s*("(?:[^"]|(?<=\\)"(?!\s*(?:;|\z)))*"|[^;]*)/u
+      ~r/;\s*([!#$%&'*+\-.^_`|~0-9A-Za-z]+)\s*=\s*("(?:[^"]|(?<=\\)"(?!\s*(?:;|\z)))*"|[^;]*)/u
       |> Regex.scan(value, capture: :all_but_first)
       |> Enum.reduce(%{}, fn [name, raw_value], acc ->
-        decoded_value =
-          if String.ends_with?(name, "*") do
-            decode_extended_param(raw_value)
-          else
-            decode_regular_param(raw_value)
-          end
-
-        Map.put(acc, String.downcase(name), decoded_value)
+        Map.put(acc, String.downcase(name), decode_param(raw_value))
       end)
     end
 
-    defp decode_regular_param(raw_value) do
+    defp decode_param(raw_value) do
       value = String.trim(raw_value)
 
       if String.starts_with?(value, "\"") and String.ends_with?(value, "\"") and
@@ -1434,45 +1477,6 @@ defmodule Web.FormData do
         value
       end
     end
-
-    defp decode_extended_param(raw_value) do
-      value = String.trim(raw_value)
-
-      case Regex.run(~r/\A([^']*)'([^']*)'(.*)\z/u, value, capture: :all_but_first) do
-        [charset, _language, encoded] ->
-          decode_rfc5987_value(charset, encoded)
-
-        _ ->
-          decode_regular_param(value)
-      end
-    end
-
-    defp decode_rfc5987_value(charset, encoded) do
-      decoded = percent_decode(encoded)
-
-      case String.downcase(String.trim(charset)) do
-        current when current in ["utf-8", "utf8", ""] -> decoded
-        "iso-8859-1" -> :unicode.characters_to_binary(decoded, :latin1, :utf8)
-        _ -> decoded
-      end
-    end
-
-    defp percent_decode(binary) do
-      percent_decode(binary, [])
-      |> Enum.reverse()
-      |> IO.iodata_to_binary()
-    end
-
-    defp percent_decode(<<>>, acc), do: acc
-
-    defp percent_decode(<<"%", hi, lo, rest::binary>>, acc) do
-      case Integer.parse(<<hi, lo>>, 16) do
-        {value, ""} -> percent_decode(rest, [<<value>> | acc])
-        _ -> percent_decode(rest, [<<"%", hi, lo>> | acc])
-      end
-    end
-
-    defp percent_decode(<<char, rest::binary>>, acc), do: percent_decode(rest, [<<char>> | acc])
 
     # A read of the source. The parser waits for the source, and it takes a
     # cancel of the form, an abort of its signal, and the stop of its owner
@@ -1914,11 +1918,12 @@ defmodule Web.FormData do
 
     # A name in quotation marks has escapes for a line feed, a carriage
     # return, and a quotation mark, as the HTML Standard specifies for the
-    # encoding of a form. The parameter `filename*` has its own encoding.
+    # encoding of a form. The form ignores the parameter `filename*`: a part
+    # with only that parameter is a field.
     defp parse_form_data_disposition(value) do
       params = parse_disposition_params(value)
       name = unescape(Map.get(params, "name"))
-      filename = Map.get(params, "filename*") || unescape(Map.get(params, "filename"))
+      filename = unescape(Map.get(params, "filename"))
 
       case name do
         nil ->
@@ -1970,11 +1975,13 @@ defimpl Enumerable, for: Web.FormData do
   def member?(_, _), do: {:error, __MODULE__}
   def slice(_), do: {:error, __MODULE__}
 
-  # Static mode: iterate the in-memory entries list.
+  # Static mode: iterate the in-memory entries list. The list is in the
+  # reverse sequence: the map makes the lists of the entries in their
+  # sequence.
   def reduce(%Web.FormData{coordinator: nil, entries: entries}, acc, fun) do
     entries
-    |> Enum.map(fn {name, value} -> [name, value] end)
-    |> Enumerable.reduce(acc, fun)
+    |> Enum.reduce([], fn {name, value}, pairs -> [[name, value] | pairs] end)
+    |> Enumerable.List.reduce(acc, fun)
   end
 
   # Live mode: stream entries one-by-one via RPC to the coordinator.
@@ -2031,4 +2038,11 @@ defimpl Collectable, for: Web.FormData do
 
     {{original, []}, collector}
   end
+end
+
+defimpl Inspect, for: Web.FormData do
+  # The struct with its entries in their sequence: the private list is in
+  # the reverse sequence.
+  def inspect(%Web.FormData{entries: entries} = form, opts),
+    do: Inspect.Any.inspect(%{form | entries: :lists.reverse(entries)}, opts)
 end

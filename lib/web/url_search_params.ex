@@ -11,7 +11,11 @@ defmodule Web.URLSearchParams do
   A name or a value becomes a string, as Web IDL converts a value to a
   `USVString`: `nil` is the JavaScript `null`, thus the text `"null"`. The
   optional value of `delete/3` and `has/3` is the exception: `nil` there is
-  a value that is not given.
+  a value that is not given. Bytes that are not UTF-8 become U+FFFD, as the
+  UTF-8 decode of the Encoding Standard gives. This conversion also occurs
+  for the query string of `new/1`, before the parser reads it. Thus
+  `append/3` and the parser give the same pairs: a byte `0xFF` becomes
+  `%EF%BF%BD` in `to_string/1`, not `%FF`.
 
   The struct also has the `Access` behaviour: `params["name"]` gives the
   first value of the name, as `get/2`.
@@ -30,6 +34,10 @@ defmodule Web.URLSearchParams do
   # or `nil`. Each change of the list sets it to `nil`. Thus `Web.URL`
   # knows that the list changed, also when the new list is equal to the old
   # list, and runs the "update steps" of the URL Standard.
+  #
+  # `pairs` has the pairs in the reverse sequence: the last pair is the head
+  # of the list. Thus `append/3` adds a pair in constant time. A function
+  # that needs the sequence reverses the list one time.
   defstruct pairs: [], url_query: nil
 
   @typedoc "A pair of a name and a value."
@@ -71,7 +79,7 @@ defmodule Web.URLSearchParams do
   def new(nil), do: new("")
 
   def new(init) do
-    %__MODULE__{pairs: normalize_init(init)}
+    %__MODULE__{pairs: init |> normalize_init() |> :lists.reverse()}
   end
 
   @doc false
@@ -80,15 +88,12 @@ defmodule Web.URLSearchParams do
   # Only the constructor removes it.
   @spec __parse__(String.t()) :: t()
   def __parse__(query) when is_binary(query),
-    do: %__MODULE__{pairs: form_parse(query), url_query: query}
+    do: %__MODULE__{pairs: query |> form_parse() |> :lists.reverse(), url_query: query}
 
   @doc """
   Adds a pair at the end, as `append(name, value)`.
 
-  The struct is a value: each call makes a copy of the list of the pairs.
-  Thus the time of a call grows with the number of pairs, and a loop of n
-  calls costs time that grows as the square of n. To make many pairs, give
-  them to `new/1`: it makes them in time that is linear in their number.
+  The time of a call does not grow with the number of pairs.
 
   ## Examples
 
@@ -100,7 +105,7 @@ defmodule Web.URLSearchParams do
   """
   @spec append(t(), String.t(), String.t()) :: t()
   def append(%__MODULE__{} = params, name, value) do
-    update(params, params.pairs ++ [{usv_string(name), usv_string(value)}])
+    update(params, [{usv_string(name), usv_string(value)} | params.pairs])
   end
 
   @doc """
@@ -138,9 +143,10 @@ defmodule Web.URLSearchParams do
   def get(%__MODULE__{} = params, name) do
     name = usv_string(name)
 
-    Enum.find_value(params.pairs, fn
-      {^name, value} -> value
-      _pair -> nil
+    # The first pair with the name is the last pair in the reverse list.
+    Enum.reduce(params.pairs, nil, fn
+      {^name, value}, _found -> value
+      _pair, found -> found
     end)
   end
 
@@ -157,9 +163,10 @@ defmodule Web.URLSearchParams do
   def get_all(%__MODULE__{} = params, name) do
     name = usv_string(name)
 
-    Enum.flat_map(params.pairs, fn
-      {^name, value} -> [value]
-      _pair -> []
+    # A reduce of the reverse list gives the values in their sequence.
+    Enum.reduce(params.pairs, [], fn
+      {^name, value}, values -> [value | values]
+      _pair, values -> values
     end)
   end
 
@@ -214,15 +221,16 @@ defmodule Web.URLSearchParams do
     name = usv_string(name)
     value = usv_string(value)
 
+    # The reduce reads the pairs in their sequence, and gives the new list
+    # in the reverse sequence.
     {pairs, seen?} =
-      Enum.reduce(params.pairs, {[], false}, fn
+      Enum.reduce(to_list(params), {[], false}, fn
         {^name, _existing}, {acc, false} -> {[{name, value} | acc], true}
         {^name, _existing}, {acc, true} -> {acc, true}
         pair, {acc, seen?} -> {[pair | acc], seen?}
       end)
 
-    pairs = Enum.reverse(pairs)
-    update(params, if(seen?, do: pairs, else: pairs ++ [{name, value}]))
+    update(params, if(seen?, do: pairs, else: [{name, value} | pairs]))
   end
 
   @doc """
@@ -242,8 +250,10 @@ defmodule Web.URLSearchParams do
   """
   @spec sort(t()) :: t()
   def sort(%__MODULE__{} = params) do
-    # The sort of Enum.sort_by/2 is stable.
-    update(params, Enum.sort_by(params.pairs, fn {name, _value} -> code_units(name) end))
+    # The sort of Enum.sort_by/2 is stable: it sorts the pairs in their
+    # sequence.
+    sorted = params |> to_list() |> Enum.sort_by(fn {name, _value} -> code_units(name) end)
+    update(params, :lists.reverse(sorted))
   end
 
   @doc """
@@ -264,7 +274,7 @@ defmodule Web.URLSearchParams do
   """
   @spec to_string(t()) :: String.t()
   def to_string(%__MODULE__{} = params) do
-    Enum.map_join(params.pairs, "&", fn {name, value} ->
+    Enum.map_join(to_list(params), "&", fn {name, value} ->
       form_encode(name) <> "=" <> form_encode(value)
     end)
   end
@@ -281,7 +291,7 @@ defmodule Web.URLSearchParams do
       [{"a", "1"}, {"b", "2"}]
   """
   @spec entries(t()) :: Enumerable.t()
-  def entries(%__MODULE__{} = params), do: Stream.map(params.pairs, & &1)
+  def entries(%__MODULE__{} = params), do: Stream.map(to_list(params), & &1)
 
   @doc """
   Returns the names of the pairs, as `keys()` of the iterable of the URL
@@ -294,7 +304,7 @@ defmodule Web.URLSearchParams do
       ["a", "b", "a"]
   """
   @spec keys(t()) :: Enumerable.t()
-  def keys(%__MODULE__{} = params), do: Stream.map(params.pairs, &elem(&1, 0))
+  def keys(%__MODULE__{} = params), do: Stream.map(to_list(params), &elem(&1, 0))
 
   @doc """
   Returns the values of the pairs, as `values()` of the iterable of the URL
@@ -307,7 +317,7 @@ defmodule Web.URLSearchParams do
       ["1", "2", "3"]
   """
   @spec values(t()) :: Enumerable.t()
-  def values(%__MODULE__{} = params), do: Stream.map(params.pairs, &elem(&1, 1))
+  def values(%__MODULE__{} = params), do: Stream.map(to_list(params), &elem(&1, 1))
 
   @doc """
   Calls `callback` for each pair, as `forEach()` of the iterable of the URL
@@ -329,13 +339,13 @@ defmodule Web.URLSearchParams do
   """
   @spec for_each(t(), function()) :: :ok
   def for_each(%__MODULE__{} = params, callback),
-    do: Iterable.for_each(params.pairs, params, callback)
+    do: Iterable.for_each(to_list(params), params, callback)
 
   @doc false
   # The list of the pairs. Use `Enum.to_list/1`: the struct is an
   # `Enumerable` of its pairs, as the iterable of the Standard.
   @spec to_list(t()) :: [pair()]
-  def to_list(%__MODULE__{} = params), do: params.pairs
+  def to_list(%__MODULE__{} = params), do: :lists.reverse(params.pairs)
 
   @doc false
   def fetch(%__MODULE__{} = params, key) do
@@ -368,15 +378,27 @@ defmodule Web.URLSearchParams do
   end
 
   # The conversion of Web IDL to a `USVString`: `nil` is the JavaScript
-  # `null`, which becomes the text "null".
+  # `null`, which becomes the text "null". A string of JavaScript has no
+  # bytes that are not UTF-8: each sequence of such bytes becomes U+FFFD,
+  # as the UTF-8 decode of the Encoding Standard gives.
   defp usv_string(nil), do: "null"
-  defp usv_string(value), do: Kernel.to_string(value)
+  defp usv_string(value), do: value |> Kernel.to_string() |> replace_invalid()
+
+  defp replace_invalid(text),
+    do: if(String.valid?(text), do: text, else: String.replace_invalid(text, "\uFFFD"))
 
   # A change of the list: the list is not the query of its URL now.
   defp update(params, pairs), do: %{params | pairs: pairs, url_query: nil}
 
-  defp normalize_init("?" <> query), do: form_parse(query)
-  defp normalize_init(init) when is_binary(init), do: form_parse(init)
+  # A query string is a `USVString`: the conversion occurs before the
+  # parse, as in the constructor of the Standard.
+  defp normalize_init(init) when is_binary(init) do
+    case replace_invalid(init) do
+      "?" <> query -> form_parse(query)
+      query -> form_parse(query)
+    end
+  end
+
   defp normalize_init(init), do: Enum.map(init, &pair!/1)
 
   # A map gives tuples. A sequence of sequences gives lists.
@@ -414,9 +436,7 @@ defmodule Web.URLSearchParams do
   # without BOM: each sequence of bytes that is not valid UTF-8 becomes
   # U+FFFD. A byte order mark stays.
   defp form_decode(bytes) do
-    decoded = bytes |> :binary.replace("+", " ", [:global]) |> percent_decode()
-
-    if String.valid?(decoded), do: decoded, else: String.replace_invalid(decoded, "\uFFFD")
+    bytes |> :binary.replace("+", " ", [:global]) |> percent_decode() |> replace_invalid()
   end
 
   # A "%" that has no two hexadecimal digits after it stays.
@@ -443,20 +463,17 @@ defmodule Web.URLSearchParams do
   defp form_encode_byte(byte), do: "%" <> Base.encode16(<<byte>>)
 
   # The UTF-16 code units of a name, in big-endian byte order: the bytes
-  # sort in the sequence of the code units. Text that is not valid UTF-8
-  # gets U+FFFD for each sequence that is not valid.
-  defp code_units(name) do
-    case :unicode.characters_to_binary(name, :utf8, :utf16) do
-      units when is_binary(units) -> units
-      _invalid -> name |> String.replace_invalid("\uFFFD") |> code_units()
-    end
-  end
+  # sort in the sequence of the code units. Each name is valid UTF-8: see
+  # `usv_string/1` and `form_decode/1`.
+  defp code_units(name), do: :unicode.characters_to_binary(name, :utf8, :utf16)
 end
 
 defimpl Enumerable, for: Web.URLSearchParams do
-  def count(params), do: {:ok, length(Web.URLSearchParams.to_list(params))}
+  # The private list of the pairs is in the reverse sequence: the count and
+  # a member do not depend on the sequence.
+  def count(params), do: {:ok, length(params.pairs)}
 
-  def member?(params, value), do: {:ok, value in Web.URLSearchParams.to_list(params)}
+  def member?(params, value), do: {:ok, value in params.pairs}
 
   def reduce(params, acc, fun) do
     Enumerable.List.reduce(Web.URLSearchParams.to_list(params), acc, fun)
@@ -467,4 +484,11 @@ end
 
 defimpl String.Chars, for: Web.URLSearchParams do
   def to_string(params), do: Web.URLSearchParams.to_string(params)
+end
+
+defimpl Inspect, for: Web.URLSearchParams do
+  # The struct with its pairs in their sequence: the private list is in the
+  # reverse sequence.
+  def inspect(params, opts),
+    do: Inspect.Any.inspect(%{params | pairs: Web.URLSearchParams.to_list(params)}, opts)
 end

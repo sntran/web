@@ -526,6 +526,31 @@ fields, or a value such as `a.com/x`, reject with `Web.TypeError`. A
 different origin removes it. A redirect to a URL with a user name or a
 password is a network error.
 
+`fetch` follows a redirect 20 times at most, as the Fetch Standard
+specifies. A redirect to a different origin removes `Authorization`,
+`Cookie`, `Host`, and `Proxy-Authorization`. It keeps the other header
+fields of the caller (for example a key in `X-API-Key`) and the body of a
+307 or a 308, also to an `http:` URL, as the Standard and undici do. A
+body from a stream cannot go a second time: a redirect that is not 303 is
+then a network error, also a 301 or a 302 for `POST`. A response with two
+`Location` fields is a network error, as the Standard specifies. With
+`redirect: "manual"`, the promise fulfils with the redirect response as it
+comes from the network: its status, `Location`, `Set-Cookie`, and body.
+The Standard gives an opaque-redirect response with no such data, but
+undici gives the response as it comes, as the library does.
+
+`fetch` and `Web.connect/2` have no guard against server-side request
+forgery (SSRF). They connect to a loopback address, to a private address,
+to a link-local address such as `169.254.169.254`, and to each port (`fetch`
+refuses only the bad ports of the Fetch Standard, and `Web.connect/2`
+refuses no port, as the Sockets API of WinterTC). They look up a name when
+they connect, also for each redirect: a check of the addresses of a name
+before the call does not stop DNS rebinding. An application that uses a
+URL or an address from an untrusted source must do its own check, for
+example with a proxy that refuses the private addresses, and with
+`redirect: "manual"` for each redirect. The proxy is not such a check
+with `proxy: :system`: see [Proxy](#proxy).
+
 The option `:integrity` is the integrity metadata of the Fetch Standard
 (W3C Subresource Integrity). The fetch reads the full body, and the promise
 fulfils only when the body matches a digest of the strongest algorithm of
@@ -895,7 +920,11 @@ An IPv6 address has brackets, as in a URL: `Web.connect("[::1]:8080")`, or
 Standard parses the host of each form of the address, and the socket
 connects to the host that it gives (`"Example.COM"` is `"example.com"`). A
 host that the parser refuses, for example a host with a space, CR, LF,
-`/`, or `@`, raises a `SocketError`. For a name, the socket
+`/`, or `@`, raises a `SocketError`. As the Sockets API of WinterTC, the
+socket has no limit of ports or addresses: it connects to a loopback
+address, to a private address, and to each port. An application that
+connects to an address from an untrusted source must do its own check.
+For a name, the socket
 connects to each IPv4 address in sequence, and then to each IPv6 address,
 as `fetch` does. The socket sends each write at once (the option `nodelay`
 of TCP). The socket reads its connection only when the readable side wants
@@ -976,7 +1005,12 @@ puts the request header `Proxy` in it ("httpoxy"). A variable with an empty
 value is not set. With `:system`, a connection to `localhost`, to a name
 that ends in `.localhost`, to 127.0.0.0/8, or to `::1` never uses a proxy.
 A name with a dot at its end is the same host as the name with no dot:
-`localhost.` also never uses a proxy.
+`localhost.` also never uses a proxy. Thus with `:system`, the proxy is not
+a guard against server-side request forgery (SSRF): a URL such as
+`http://127.0.0.1:6379/` or `http://app.localhost/` goes direct, as in
+Chrome and Go. A proxy URL or a keyword list in the setting sends each
+connection through the proxy, also to a loopback host, except the hosts of
+`no_proxy`.
 
 A proxy URL with no scheme has the scheme `http:`. A URL with no port has
 the port 80. The library has only the HTTP proxy. A proxy with a different

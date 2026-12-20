@@ -510,6 +510,13 @@ defmodule Web do
   that is not valid, for example a host that the URL parser refuses, such
   as a host with a space, CR, or LF. The socket connects after the call:
   see the promise `opened`.
+
+  The Sockets API of WinterTC has no limit of ports or addresses, and this
+  function has none: it connects to a loopback address, to a private
+  address, and to each port. The socket looks up a name when it connects,
+  thus a check of the addresses of the name before the call does not stop
+  DNS rebinding. An application that connects to an address from an
+  untrusted source must do its own check.
   """
   @spec connect(String.t() | map() | keyword(), map() | keyword()) :: Web.Socket.t()
   def connect(address, options \\ %{}) do
@@ -589,6 +596,57 @@ defmodule Web do
       rule. The field stays for the origin of the URL. A redirect to a
       different origin removes it, with `Authorization`, `Cookie`, and
       `Proxy-Authorization`.
+
+  ## Redirects
+
+  With `redirect: "follow"`, `fetch` follows a redirect (the status 301,
+  302, 303, 307, or 308 with a `Location`) 20 times at most, as the steps
+  "HTTP-redirect fetch" of the Fetch Standard specify:
+
+    - 303 changes each method but `GET` and `HEAD` to `GET`, and 301 and
+      302 change `POST` to `GET`. The next request then has no body. 307
+      and 308 keep the method and the body.
+    - A body from a stream cannot go a second time. Thus a redirect that
+      is not 303 is a network error with the cause
+      `:redirect_stream_body` for such a body, also a 301 or a 302 for
+      `POST`: the Standard checks the body before it changes the method.
+    - The field `Location` has one value. A response with two `Location`
+      fields or more is a network error with the cause
+      `:redirect_invalid_location`, also when the fields have the same
+      value.
+    - A redirect to a different origin removes `Authorization`, `Cookie`,
+      `Host`, and `Proxy-Authorization`. It keeps the other header fields
+      of the caller, for example a key in `X-API-Key`, and the body of a
+      307 or a 308, also to an `http:` URL, as the Standard and undici do.
+      To send such a field or a body to one origin only, use
+      `redirect: "manual"` and check each redirect.
+
+  With `redirect: "manual"`, the promise fulfils with the redirect response
+  as it comes from the network: its status, its `Location`, its other
+  header fields (for example `Set-Cookie`), and its body. The Fetch
+  Standard gives an opaque-redirect response with no such data. undici
+  gives the response as it comes, as the library does. With
+  `redirect: "error"`, a redirect is a network error with the cause
+  `:redirect_error`.
+
+  ## Untrusted URLs
+
+  `fetch` has no guard against server-side request forgery (SSRF). It
+  connects to each address of a URL: a loopback address, a private
+  address, a link-local address such as `169.254.169.254`, and each port
+  that is not a bad port of the Fetch Standard. It looks up a name when it
+  connects, also for each redirect. Thus a check of the addresses of a
+  name before the fetch does not stop DNS rebinding: the name can give a
+  different address for the connection. An application that fetches a URL
+  from an untrusted source must do its own check, for example with a proxy
+  that refuses the private addresses, and with `redirect: "manual"` for
+  each redirect.
+
+  The proxy of the setting `:proxy` is not such a check with the value
+  `:system`: a connection to a loopback host (`localhost`, a name that
+  ends in `.localhost`, 127.0.0.0/8, or `::1`) never uses the proxy. A
+  proxy URL or a keyword list in the setting sends each connection through
+  the proxy, also to a loopback host, except the hosts of `:no_proxy`.
 
   ## Integrity
 

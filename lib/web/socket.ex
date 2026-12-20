@@ -116,6 +116,14 @@ defmodule Web.Socket do
   The socket connects to each IPv4 address of a name in sequence, and then
   to each IPv6 address, until one address accepts the connection.
 
+  The Sockets API of WinterTC has no limit of ports or addresses, and the
+  socket has none: it connects to a loopback address, to a private
+  address, and to each port. It looks up a name when it connects, thus a
+  check of the addresses of the name before `Web.connect/2` does not stop
+  DNS rebinding. An application that connects to an address from an
+  untrusted source must do its own check. In the setting `proxy: :system`,
+  a connection to a loopback host never uses the proxy.
+
   ## Lifetime
 
   A socket stays until `close/2`, until the peer closes (with no option

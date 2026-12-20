@@ -2994,6 +2994,17 @@ All notable changes to this project are documented in this file.
   Fetch Standard gives failure for two values of a field that has one
   value ("extract header list values"). The mode `"manual"` gives the
   response, as before. (audit Informational 1)
+- The documentation of `Web.fetch/2`, `Web.connect/2`, `Web.Socket`, and
+  the README tells the limits for an untrusted URL or address: a redirect
+  to a different origin keeps the header fields of the caller (but
+  `Authorization`, `Cookie`, `Host`, and `Proxy-Authorization`) and the
+  body of a 307 or a 308; `redirect: "manual"` gives the redirect response
+  as it comes, not an opaque-redirect response; there is no guard against
+  SSRF, and a look-up at the connect permits DNS rebinding; with
+  `proxy: :system`, a loopback host does not use the proxy, but a proxy URL
+  in the setting sends a loopback host through the proxy; `Web.connect/2`
+  has no limit of ports or addresses, as the Sockets API of WinterTC.
+  (audit L-15, Informational 2, 3, and 6, and second-pass Informational 4)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

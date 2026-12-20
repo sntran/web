@@ -568,6 +568,28 @@ defmodule Web.BroadcastChannelTest do
   # The handle
   # ---------------------------------------------------------------------------
 
+  # A message that the scope of `:pg` did not know stopped it: the new
+  # scope had no member, and each channel of the node got no message.
+  describe "the scope of :pg" do
+    test "ignores a message, a call, or a cast that it does not know", %{name: name} do
+      scope = Process.whereis(Web.BroadcastChannel)
+      sender = open(name)
+      _receiver = listen(name, :receiver)
+
+      send(scope, :hello)
+      send(scope, {:DOWN, make_ref(), :process, sender.address, :killed})
+      GenServer.cast(scope, :hello)
+      GenServer.cast(scope, {:nodedown, :"other@127.0.0.1"})
+      assert {:timeout, _call} = catch_exit(GenServer.call(scope, :hello, 0))
+      _state = :sys.get_state(scope)
+
+      assert Process.whereis(Web.BroadcastChannel) == scope
+      assert length(members(name)) == 2
+      :ok = BroadcastChannel.post_message(sender, "after")
+      assert_receive {:receiver, "after"}
+    end
+  end
+
   describe "a handle" do
     test "with a token that is not correct has no effect", %{name: name} do
       sender = open(name)

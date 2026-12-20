@@ -393,6 +393,42 @@ defmodule Web.BlobURLTest do
     end
   end
 
+  # A `:DOWN` message of a process that is not the store revoked the URLs
+  # of the process of the message, and a message with no clause stopped the
+  # store: each blob URL of the node went away.
+  describe "the messages of other processes" do
+    test "a :DOWN message of a monitor that the store did not make has no effect" do
+      store = Process.whereis(BlobURLStore)
+      url = "blob:null/" <> Base.encode16(:crypto.strong_rand_bytes(8))
+      blob = Blob.new(["kept"])
+      owner = owner()
+      command(owner, {:add, url, blob})
+
+      send(store, {:DOWN, make_ref(), :process, owner, :killed})
+      send(store, :hello)
+      GenServer.cast(store, :hello)
+      assert {:timeout, _call} = catch_exit(GenServer.call(store, :hello, 0))
+
+      for {wrong, object, process} <- [
+            {"blob:null/not-a-blob", :not_a_blob, self()},
+            {"blob:null/not-a-pid", Blob.new(["x"]), :not_a_pid},
+            {:not_a_string, Blob.new(["x"]), self()}
+          ] do
+        add = {:add, wrong, object, process}
+        assert {:timeout, _call} = catch_exit(GenServer.call(store, add, 0))
+      end
+
+      _state = :sys.get_state(store)
+      assert Process.whereis(BlobURLStore) == store
+      assert BlobURLStore.resolve(url) == blob
+      assert BlobURLStore.resolve("blob:null/not-a-blob") == nil
+      assert BlobURLStore.resolve("blob:null/not-a-pid") == nil
+
+      stop_owner(owner)
+      assert BlobURLStore.resolve(url) == nil
+    end
+  end
+
   # A process that adds and removes URLs for the test.
   defp owner do
     test = self()

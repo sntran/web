@@ -3305,6 +3305,17 @@ All notable changes to this project are documented in this file.
   specification `tla/WebSocket.tla` has the forged send. The listeners of
   each event target of the library are still open to each process that
   has the pid of the target (audit L-18).
+- The store of the URLs of `URL.create_object_url/1` removes the URLs of
+  a process only for the `:DOWN` message of its own monitor of that
+  process, and ignores each other message, call, or cast that it does not
+  know. Before, a forged `:DOWN` message revoked all the URLs of a
+  process that was alive, and an unknown message or call stopped the
+  store: all the URLs of the node went away. The scope of `:pg` of
+  `Web.BroadcastChannel` ignores a message, a call, or a cast that it
+  does not know, and a `:DOWN` message of a monitor that it did not make.
+  Before, one such message stopped the scope: the channels of the node
+  got no more messages. For the two processes, 4 such messages in 5
+  seconds stopped `Web.Supervisor` (audit check, new problem 4).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

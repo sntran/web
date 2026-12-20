@@ -18,7 +18,8 @@ defmodule Web.File do
   A file from a live form of `Web.FormData` is different from the File
   API. Its bytes are not in memory: the field `stream` holds a stream of
   the bytes of the body. You can read that stream only one time. The field
-  `size` is `nil` while the size is not known.
+  `size` is `nil` while the size is not known. `Web.URL.create_object_url/1`
+  reads the stream: the URL has the bytes of the file.
   """
 
   @enforce_keys [:id, :parts, :size, :type, :name]

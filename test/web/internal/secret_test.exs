@@ -62,6 +62,9 @@ defmodule Web.Internal.SecretTest do
         {"cookie", ["a=secret", "b=secret"]},
         {"Proxy-Authorization", "Basic c2VjcmV0"},
         {"SET-COOKIE", "id=secret"},
+        {"X-API-Key", "secret"},
+        {"api-key", ["secret"]},
+        {"x-auth-token", "secret"},
         {"accept", "text/plain"}
       ]
 
@@ -70,6 +73,9 @@ defmodule Web.Internal.SecretTest do
                {"cookie", [@hidden, @hidden]},
                {"Proxy-Authorization", @hidden},
                {"SET-COOKIE", @hidden},
+               {"X-API-Key", @hidden},
+               {"api-key", [@hidden]},
+               {"x-auth-token", @hidden},
                {"accept", "text/plain"}
              ]
 
@@ -150,6 +156,58 @@ defmodule Web.Internal.SecretTest do
       refute inspect(hidden, structs: false) =~ "secret"
     end
 
+    # Audit L-26: the inspect output of a request showed its body.
+    test "replaces the body of a request and of a response, and keeps a body that is nil" do
+      for body <- [
+            "password=#{@marker}",
+            Web.Blob.new(["password=#{@marker}"]),
+            Web.FormData.append(Web.FormData.new(), "password", @marker),
+            Web.Uint8Array.from("password=#{@marker}"),
+            Web.ReadableStream.from(["password=#{@marker}"])
+          ] do
+        request =
+          Web.Request.new("https://example.com/", method: "POST", body: body, duplex: "half")
+
+        response = Web.Response.new(body)
+
+        for struct <- [request, response] do
+          refute inspect(struct, limit: :infinity, printable_limit: :infinity) =~ @marker
+          refute inspect(Secret.term(struct), structs: false, limit: :infinity) =~ @marker
+        end
+
+        assert Secret.request(request).body_source in [nil, @hidden]
+      end
+
+      request = Web.Request.new("https://example.com/")
+      assert Secret.request(request) == request
+      assert Secret.response(%Web.Response{url: ""}) == %Web.Response{url: ""}
+      assert Web.await(Web.Response.text(Web.Response.new(@marker))) == @marker
+    end
+
+    property "an inspect of a request and a response has no byte of the body" do
+      check all(
+              body <- string(:alphanumeric, min_length: 1),
+              kind <- member_of([:binary, :blob, :view, :chunk])
+            ) do
+        marker = "<" <> body <> ">"
+
+        value =
+          case kind do
+            :binary -> marker
+            :blob -> Web.Blob.new([marker])
+            :view -> Web.Uint8Array.from(marker)
+            :chunk -> Web.ReadableStream.from([marker])
+          end
+
+        for struct <- [
+              Web.Request.new("https://example.com/", method: "PUT", body: value, duplex: "half"),
+              Web.Response.new(value)
+            ] do
+          refute inspect(struct, limit: :infinity, printable_limit: :infinity) =~ marker
+        end
+      end
+    end
+
     test "replaces the set-cookie field of the dynamic table of HPACK" do
       # A literal with incremental indexing and a new name (RFC 7541,
       # section 6.2.1): the decoder keeps the field in its table.
@@ -183,7 +241,15 @@ defmodule Web.Internal.SecretTest do
 
   describe "field_value/2 and shown/1" do
     test "field_value/2 gives the fixed text for each field with credentials" do
-      for name <- ["authorization", "cookie", "proxy-authorization", "set-cookie"],
+      for name <- [
+            "api-key",
+            "authorization",
+            "cookie",
+            "proxy-authorization",
+            "set-cookie",
+            "x-api-key",
+            "x-auth-token"
+          ],
           value <- ["secret\n", %{token: "secret"}] do
         assert Secret.field_value(name, value) == inspect(@hidden)
       end

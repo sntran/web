@@ -2922,6 +2922,89 @@ All notable changes to this project are documented in this file.
   of a proxy to `CONNECT` (`{:proxy, :headers_timeout}`, also with
   `connect_timeout: :infinity`), and to each fetch of `Web.EventSource`.
   The specification `tla/HeadersTimeout.tla` has the design.
+- `Web.connect/2` parses the host of the address with the host parser of
+  the URL Standard, in each form of the address: the text `"host:port"`,
+  the map, and the keyword list. A host that the parser refuses raises a
+  `SocketError`, and the socket connects to the host that the parser gives
+  (`"Example.COM"` is `"example.com"`). Before, the map and the keyword
+  list accepted each binary, and the text accepted each byte before the
+  first `:`: with a proxy for `:tcp`, a host with CR and LF put header
+  lines and a second request in the request `CONNECT`, before the header
+  `Proxy-Authorization` with the credentials of the proxy. The request
+  `CONNECT` of the proxy also refuses a host with CR, LF, NUL, or a space
+  (`{:proxy, :invalid_host}`), as a second guard. (audit M-4)
+- The setting `config :web, event_source_max_event_size: bytes` has the
+  default 67108864 (64 MiB), the same as the default of
+  `web_socket_max_message_size`. A line of the stream, or the data of one
+  event, that is longer fails the connection, and the event source keeps
+  none of its bytes. Before, the default was `:infinity`: a server that
+  sent a line with no end grew the memory of the node with each byte (a
+  line of 128 MiB took 138.6 MiB). `:infinity` stays a valid value. (audit
+  M-2)
+- `fetch` of an `http:` or `https:` URL refuses more than one field
+  `Host`, and a value that is not a host with an optional port (RFC 9112,
+  section 3.2, and RFC 9110, section 7.2): the fetch rejects with
+  `Web.TypeError` and the cause `{:invalid_request_header, "host"}`, and
+  makes no connection. Before, the server got each field as the caller
+  gave it, for example `host: a.example` and `host: b.example`, or
+  `host: a.com/x`: a proxy in front of the server and the server could
+  route the request to different hosts. (audit L-4)
+- `Web.URL.create_object_url/1` of a file of a live form reads the stream
+  of the file one time, under the setting `max_body_size`, and the URL
+  gets a file with these bytes, as a blob of the File API has bytes that
+  do not change. Each fetch of the URL gives the same bytes, and
+  `Content-Length` is their size. A stream that a reader read before, a
+  stream that fails, and a larger file raise `Web.TypeError`. Before, the
+  URL kept the stream: the first fetch gave `content-length: 0` with all
+  the bytes of the file (300,000 bytes in the test), the second fetch gave
+  no bytes, and the fetch read all the file into the memory of its caller,
+  with no limit. (audit L-22)
+- A value of a `Range` header of a `blob:` URL with more than 19 digits
+  after its leading zeros counts as 10^19, which is larger than the size
+  of each blob, as the limit of a `Content-Length` of HTTP/1.1. The
+  response is the response of the Fetch Standard: only the text of
+  `Content-Range` for such a suffix length has 10^19 in the place of the
+  length. Before, a value of 2.1 million digits raised `SystemLimitError`
+  out of `Web.fetch/2`. A suffix length larger than the blob, and
+  `bytes=-0`, keep the result of the steps of the Standard (`bytes=-15` of
+  10 bytes gives `bytes -5-9/10` and the last 5 bytes). (audit L-23)
+- The integrity metadata of `fetch` makes one digest of the body for the
+  items of the strongest algorithm, and compares each item with it. Before,
+  each item made the digest again: 400 items against a body of 1 MB took
+  523 ms, and now 2 ms. (audit L-25)
+- The `inspect` output of a `Web.Request` and a `Web.Response`, and the
+  report of a process that keeps one, show `"[REDACTED]"` in the place of
+  the source of the body and of the bytes of a body in memory. Before, a
+  body such as `password=...` showed in full, two times for a request.
+  The values of the header fields `X-API-Key`, `API-Key`, and
+  `X-Auth-Token` get the fixed text too, as the values of `Authorization`
+  and `Cookie`, in the `inspect` output of `Web.Headers`, in the reports,
+  and in the messages of errors. The error of
+  `Web.URL.create_object_url/1` for an object that is not a blob gives the
+  type of the object, not its value. (audit L-26)
+- A redirect that is not 303, for a request with a body from a stream, is
+  a network error with the cause `:redirect_stream_body`, as step 11 of
+  "HTTP-redirect fetch" of the Fetch Standard specifies. Before, a 301 or
+  a 302 for `POST` changed the method to `GET` first, and the redirect
+  continued with no body. undici also checks the body first. (audit L-37)
+- A redirect response with two `Location` fields or more is a network
+  error with the cause `:redirect_invalid_location` in the mode
+  `"follow"`, and `:redirect_error` in the mode `"error"`, as before.
+  Before, `fetch` followed the first field. The Fetch Standard gives
+  failure for two values of a field that has one value ("extract header
+  list values"). The mode `"manual"` gives the response, as before.
+  (audit Informational 1)
+- The documentation of `Web.fetch/2`, `Web.connect/2`, `Web.Socket`, and
+  the README tells the limits for an untrusted URL or address: a redirect
+  to a different origin keeps the header fields of the caller (but
+  `Authorization`, `Cookie`, `Host`, and `Proxy-Authorization`) and the
+  body of a 307 or a 308; `redirect: "manual"` gives the redirect response
+  as it comes, not an opaque-redirect response; there is no guard against
+  SSRF, and a look-up at the connect permits DNS rebinding; with
+  `proxy: :system`, a loopback host does not use the proxy, but a proxy URL
+  in the setting sends a loopback host through the proxy; `Web.connect/2`
+  has no limit of ports or addresses, as the Sockets API of WinterTC.
+  (audit L-15, Informational 2, 3, and 6, and second-pass Informational 4)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

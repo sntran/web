@@ -225,6 +225,50 @@ defmodule Web.FetchRulesTest do
 
       assert %{method: "GET", body: ""} = echo(response)
     end
+
+    # Step 11 of "HTTP-redirect fetch" comes before step 12, which changes
+    # POST to GET for 301 and 302: the stream body gives a network error
+    # first, and the redirect sends no second request.
+    test "rejects a stream body for 301 and 302 also", %{port: port} do
+      for status <- [301, 302] do
+        body = ReadableStream.from(Stream.map(["a", "b"], & &1))
+
+        promise =
+          fetch(redirect(port, status, "/echo"), method: "POST", body: body, duplex: "half")
+
+        assert %TypeError{cause: :redirect_stream_body} = catch_exit(await(promise))
+      end
+    end
+
+    # The expected result comes from steps 11 and 12 of "HTTP-redirect
+    # fetch", not from the code.
+    property "rejects a stream body for each redirect status but 303", %{port: port} do
+      check all(
+              status <- member_of([301, 302, 303, 307, 308]),
+              method <- member_of(~w(POST PUT PATCH DELETE)),
+              stream? <- boolean(),
+              text <- string(:alphanumeric, min_length: 1, max_length: 8),
+              max_runs: 40
+            ) do
+        options =
+          if stream?,
+            do: [body: ReadableStream.from(Stream.map([text], & &1)), duplex: "half"],
+            else: [body: text]
+
+        promise = fetch(redirect(port, status, "/echo"), [method: method] ++ options)
+
+        cond do
+          stream? and status != 303 ->
+            assert %TypeError{cause: :redirect_stream_body} = catch_exit(await(promise))
+
+          status == 303 or (status in [301, 302] and method == "POST") ->
+            assert %{method: "GET", body: ""} = echo(await(promise))
+
+          true ->
+            assert %{method: ^method, body: ^text} = echo(await(promise))
+        end
+      end
+    end
   end
 
   describe "a redirect and credentials" do
@@ -313,6 +357,54 @@ defmodule Web.FetchRulesTest do
     test "must be a valid URL", %{port: port} do
       promise = fetch(redirect(port, 302, "http://[not-valid"))
       assert %TypeError{cause: :redirect_invalid_location} = catch_exit(await(promise))
+    end
+
+    # "Extract header list values": the field `Location` has one value only.
+    # Two fields give failure, also with the same value.
+    test "must be in one field", %{port: port} do
+      for locations <- [["/echo", "/echo"], ["/echo", "/target"]] do
+        query = URI.encode_query(Enum.map(locations, &{"to", &1}))
+        target = url(port, "/redirect/302?" <> query)
+
+        assert %TypeError{cause: :redirect_invalid_location} = catch_exit(await(fetch(target)))
+
+        promise = fetch(target, redirect: "error")
+        assert %TypeError{cause: :redirect_error} = catch_exit(await(promise))
+
+        response = await(fetch(target, redirect: "manual"))
+        assert response.status == 302
+        assert Headers.get(response.headers, "location") == Enum.join(locations, ", ")
+      end
+    end
+
+    # The expected result comes from "HTTP fetch" and "HTTP-redirect fetch",
+    # not from the code. A response with no `Location` in the mode "error"
+    # is not in this property.
+    property "gives a network error for two fields or more", %{port: port} do
+      check all(
+              status <- member_of([301, 302, 303, 307, 308]),
+              count <- integer(0..3),
+              mode <- member_of(~w(follow error manual)),
+              not (count == 0 and mode == "error"),
+              max_runs: 40
+            ) do
+        query = URI.encode_query(List.duplicate({"to", "/echo"}, count))
+        promise = fetch(url(port, "/redirect/#{status}?" <> query), redirect: mode)
+
+        case {mode, count} do
+          {"follow", 1} ->
+            assert %{method: "GET"} = echo(await(promise))
+
+          {"error", _count} ->
+            assert %TypeError{cause: :redirect_error} = catch_exit(await(promise))
+
+          {"follow", count} when count > 1 ->
+            assert %TypeError{cause: :redirect_invalid_location} = catch_exit(await(promise))
+
+          {_mode, _count} ->
+            assert %Response{status: ^status, redirected: false} = await(promise)
+        end
+      end
     end
   end
 

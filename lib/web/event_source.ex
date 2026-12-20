@@ -48,8 +48,8 @@ defmodule Web.EventSource do
       for a URL with a bad port, fails the connection: each new connection
       would give the same error;
     * a line or the data of one event that is larger than the setting
-      `event_source_max_event_size` fails the connection. There is no
-      limit by default.
+      `event_source_max_event_size` fails the connection. The default
+      limit is 64 MiB.
 
   ## The wait before a new connection
 
@@ -143,9 +143,10 @@ defmodule Web.EventSource do
       of a line of the stream and of the data of one event, in bytes,
       before "UTF-8 decode". A larger one fails the connection: the ready
       state becomes `closed/0`, the event `error` fires, the connection
-      closes, and the event source keeps none of its bytes. `:infinity`
-      (the default) gives no limit: a server can then send a line that
-      fills the memory.
+      closes, and the event source keeps none of its bytes. The default
+      is 67108864 (64 MiB), as the default of the largest message of a
+      `Web.WebSocket`. `:infinity` gives no limit: a server can then send
+      a line that fills the memory.
 
   The event source reads the settings when `new/2` makes it. A value that
   is not valid raises `ArgumentError` in `new/2`.

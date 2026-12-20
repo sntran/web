@@ -24,6 +24,12 @@ defmodule Web.BlobURLTest do
     assert URL.origin(URL.new(hd(urls))) == "null"
 
     assert_raise Web.TypeError, fn -> URL.create_object_url(dynamic("text")) end
+
+    # Audit L-26: the message showed the object, with its secrets.
+    error =
+      assert_raise Web.TypeError, fn -> URL.create_object_url(dynamic(%{token: "s3cr3t"})) end
+
+    assert error.message == "The object of a blob URL must be a Blob, got: a map"
   end
 
   test "a fetch of a blob URL gives the bytes, the size, and the type of the blob" do
@@ -511,6 +517,161 @@ defmodule Web.BlobURLTest do
         expected = binary_part("0123456789", first, min(length, 10 - first))
 
         assert {206, _, _, _, _, ^expected} = range(url, "bytes=#{first}-#{last}")
+      end
+    end
+
+    # The steps of the Fetch Standard: a suffix length larger than the size
+    # gives a negative start, and "slice blob" counts a negative start from
+    # the end. WPT (`fetch/range/blob.any.js`) has no test of these ranges.
+    test "a suffix longer than the blob, and a suffix of 0, give the result of the Standard",
+         %{url: url} do
+      assert range(url, "bytes=-15") ==
+               {206, "Partial Content", "bytes -5-9/10", "5", "text/plain", "56789"}
+
+      assert range(url, "bytes=-0") ==
+               {206, "Partial Content", "bytes 10-9/10", "0", "text/plain", ""}
+
+      assert range(url, "bytes=-10") ==
+               {206, "Partial Content", "bytes 0-9/10", "10", "text/plain", "0123456789"}
+    end
+
+    # Audit L-23: 2.1 million digits raised `SystemLimitError` out of
+    # `Web.fetch/2`.
+    test "a value with many digits is larger than the blob, and raises nothing", %{url: url} do
+      many = String.duplicate("9", 2_100_000)
+
+      assert range(url, "bytes=#{many}-") == :network_error
+      assert range(url, "bytes=#{many}-#{many}") == :network_error
+      assert {206, _, "bytes 3-9/10", "7", _, "3456789"} = range(url, "bytes=3-#{many}")
+
+      # The leading zeros do not count.
+      zeros = String.duplicate("0", 100_000)
+      assert {206, _, "bytes 3-4/10", "2", _, "34"} = range(url, "bytes=#{zeros}3-#{zeros}4")
+
+      # A suffix length of more than 19 digits counts as 10^19.
+      assert range(url, "bytes=-#{many}") ==
+               {206, "Partial Content", "bytes -9999999999999999990-9/10", "10", "text/plain",
+                "0123456789"}
+    end
+
+    property "each range gives the result of the steps of the Standard with exact numbers" do
+      value =
+        one_of([
+          constant(""),
+          map(integer(0..15), &Integer.to_string/1),
+          map(integer(19..40), &String.duplicate("9", &1))
+        ])
+
+      check all(
+              first <- value,
+              last <- value,
+              zeros <- list_of(member_of(["", "0", "0000000000000000000000"]), length: 2)
+            ) do
+        url = URL.create_object_url(Blob.new(["0123456789"]))
+
+        [first_text, last_text] =
+          for {zeros, value} <- Enum.zip(zeros, [first, last]),
+              do: if(value == "", do: "", else: zeros <> value)
+
+        header = "bytes=#{first_text}-#{last_text}"
+
+        assert range(url, header) |> without_suffix_text(first, last) ==
+                 standard(first, last, 10) |> without_suffix_text(first, last),
+               header
+      end
+    end
+  end
+
+  # The steps "scheme fetch" for a blob of `size` bytes `0123456789`, with
+  # the numbers of Elixir, which have no limit.
+  defp standard(first, last, size), do: standard_range(position(first), position(last), size)
+
+  defp position(""), do: nil
+  defp position(text), do: String.to_integer(text)
+
+  defp standard_range(nil, nil, _size), do: :network_error
+  defp standard_range(nil, stop, size), do: partial(size - stop, size - 1, size)
+  defp standard_range(start, stop, _size) when stop != nil and start > stop, do: :network_error
+  defp standard_range(start, _stop, size) when start >= size, do: :network_error
+
+  defp standard_range(start, stop, size) when stop == nil or stop >= size,
+    do: partial(start, size - 1, size)
+
+  defp standard_range(start, stop, size), do: partial(start, stop, size)
+
+  # "Slice blob": a negative start counts from the end.
+  defp partial(start, stop, size) do
+    from = if start < 0, do: max(size + start, 0), else: start
+    bytes = binary_part("0123456789", from, max(stop + 1 - from, 0))
+
+    {206, "Partial Content", "bytes #{start}-#{stop}/#{size}",
+     Integer.to_string(byte_size(bytes)), "", bytes}
+  end
+
+  # The text of `Content-Range` for a suffix length of more than 19
+  # digits has 10^19 in the place of the length: see
+  # `Web.Dispatcher.Blob`.
+  defp without_suffix_text({206, text, _range, length, _type, bytes}, "", last)
+       when byte_size(last) > 19,
+       do: {206, text, length, bytes}
+
+  defp without_suffix_text({206, text, range, length, _type, bytes}, _first, _last),
+    do: {206, text, range, length, bytes}
+
+  defp without_suffix_text(other, _first, _last), do: other
+
+  describe "a file of a live form" do
+    # A multipart body with one file of `bytes`.
+    defp live_file(bytes) do
+      body =
+        ~s(--B\r\ncontent-disposition: form-data; name="f"; filename="a.bin"\r\n\r\n) <>
+          bytes <> "\r\n--B--\r\n"
+
+      headers = [{"content-type", "multipart/form-data; boundary=B"}]
+      response = Web.Response.new(body, headers: headers)
+      file = Web.FormData.get(Web.await(Web.Response.form_data(response)), "f")
+      assert %Web.File{stream: %Web.ReadableStream{}, size: nil} = file
+      file
+    end
+
+    defp head(response) do
+      bytes = response |> Web.Response.bytes() |> Web.await() |> to_string()
+
+      {response.status, Web.Headers.get(response.headers, "content-length"),
+       Web.Headers.get(response.headers, "content-range"), bytes}
+    end
+
+    # Audit L-22: the first fetch gave `content-length: 0` with 300,000
+    # bytes, and the second fetch gave no bytes.
+    test "gives the same bytes to each fetch, with their size in Content-Length" do
+      bytes = :binary.copy("A", 300_000)
+      url = URL.create_object_url(live_file(bytes))
+
+      for _fetch <- 1..2 do
+        assert {:fulfilled, response} = fetch(url)
+        assert head(response) == {200, "300000", nil, bytes}
+      end
+
+      assert {:fulfilled, response} = fetch(url, headers: [{"range", "bytes=0-9"}])
+      assert head(response) == {206, "10", "bytes 0-9/300000", "AAAAAAAAAA"}
+    end
+
+    test "raises Web.TypeError for a file whose stream was read" do
+      file = live_file("abc")
+      assert URL.create_object_url(file) =~ @uuid
+
+      assert_raise Web.TypeError, ~r/live form/, fn -> URL.create_object_url(file) end
+    end
+
+    property "the size of the bytes is the Content-Length of each fetch" do
+      check all(bytes <- binary(max_length: 200)) do
+        url = URL.create_object_url(live_file(bytes))
+
+        for _fetch <- 1..2 do
+          assert {:fulfilled, response} = fetch(url)
+          size = Integer.to_string(byte_size(bytes))
+          assert head(response) == {200, size, nil, bytes}
+        end
       end
     end
   end

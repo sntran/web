@@ -24,6 +24,12 @@ defmodule Web.Dispatcher.HTTP.Fields do
   #     100 (Continue) response.
   #   * `Connection`: only `close` and `keep-alive`. With `close`, the
   #     connection closes at the end of the response.
+  #   * `Host`: one value at most, and the value is a host with an
+  #     optional port (RFC 9112, section 3.2, and RFC 9110, section 7.2).
+  #     A server and a proxy in front of it can take different values of
+  #     two fields, or read a value such as `a.com/x` in different ways:
+  #     the two then route the request to different hosts. undici does
+  #     not have this rule.
   #
   # An error is the cause of the `Web.TypeError` of the fetch:
   # `{:invalid_request_header, name}`, or `:content_length_mismatch` for a
@@ -63,6 +69,7 @@ defmodule Web.Dispatcher.HTTP.Fields do
           {:ok, [{String.t(), String.t()}], framing()} | {:error, term()}
   def check(fields, body) do
     with :ok <- refuse(fields),
+         :ok <- host(fields),
          {:ok, close?} <- connection(fields),
          {:ok, fields, length} <- content_length(fields, body) do
       {:ok, fields, %{length: length, close?: close?}}
@@ -75,6 +82,71 @@ defmodule Web.Dispatcher.HTTP.Fields do
       {name, _value} -> {:error, {:invalid_request_header, name}}
     end
   end
+
+  defp host(fields) do
+    case for({"host", value} <- fields, do: value) do
+      [] -> :ok
+      [value] -> if host_value?(value), do: :ok, else: {:error, {:invalid_request_header, "host"}}
+      _values -> {:error, {:invalid_request_header, "host"}}
+    end
+  end
+
+  # `uri-host [ ":" port ]`: the host of RFC 3986, section 3.2.2, is an
+  # IP literal in brackets, an IPv4 address, or a registered name. The
+  # characters of a registered name include the digits and the dots of an
+  # IPv4 address. The port is zero or more digits.
+  defp host_value?("[" <> rest) do
+    case :binary.split(rest, "]") do
+      [literal, port] -> ip_literal?(literal) and port?(port)
+      [_no_end] -> false
+    end
+  end
+
+  defp host_value?(value) do
+    case :binary.split(value, ":") do
+      [name] -> reg_name?(name)
+      [name, port] -> reg_name?(name) and port?(":" <> port)
+    end
+  end
+
+  defp port?(""), do: true
+  defp port?(":" <> digits), do: digits == "" or Ascii.digits?(digits)
+  defp port?(_other), do: false
+
+  # `IPv6address` or `IPvFuture`. An IPv6 address of RFC 3986 has no zone
+  # (`%`).
+  defp ip_literal?("v" <> future) do
+    case :binary.split(future, ".") do
+      [version, text] when version != "" and text != "" ->
+        Ascii.hex_digits?(version) and
+          all?(text, &(unreserved?(&1) or sub_delim?(&1) or &1 == ?:))
+
+      _other ->
+        false
+    end
+  end
+
+  defp ip_literal?(address) do
+    not String.contains?(address, "%") and
+      match?({:ok, _address}, :inet.parse_ipv6strict_address(:binary.bin_to_list(address)))
+  end
+
+  # `*( unreserved / pct-encoded / sub-delims )`.
+  defp reg_name?(<<?%, high, low, rest::binary>>),
+    do: Ascii.hex_digits?(<<high, low>>) and reg_name?(rest)
+
+  defp reg_name?(<<char, rest::binary>>) when char != ?%,
+    do: (unreserved?(char) or sub_delim?(char)) and reg_name?(rest)
+
+  defp reg_name?(<<>>), do: true
+  defp reg_name?(_rest), do: false
+
+  defp all?(text, fun), do: text |> :binary.bin_to_list() |> Enum.all?(fun)
+
+  defp unreserved?(char),
+    do: char in ?a..?z or char in ?A..?Z or char in ?0..?9 or char in ~c"-._~"
+
+  defp sub_delim?(char), do: char in ~c"!$&'()*+,;="
 
   # The values of `Connection`, with no change of the case of a letter.
   defp connection(fields) do

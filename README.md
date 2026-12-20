@@ -519,9 +519,37 @@ of Node.js, to these fields of the caller. A request with
 only `Content-Length: 0`. A body from a stream with a `Content-Length` goes
 with no chunked coding: when the stream gives more or fewer bytes, the
 request fails, and its connection closes. With `Connection: close`, the
-connection closes at the end of the response. A `Host` of the caller stays
-for the origin of the URL, and a redirect to a different origin removes
-it. A redirect to a URL with a user name or a password is a network error.
+connection closes at the end of the response. A request can have one
+`Host`, with a host and an optional port (RFC 9112 and RFC 9110): two
+fields, or a value such as `a.com/x`, reject with `Web.TypeError`. A
+`Host` of the caller stays for the origin of the URL, and a redirect to a
+different origin removes it. A redirect to a URL with a user name or a
+password is a network error.
+
+`fetch` follows a redirect 20 times at most, as the Fetch Standard
+specifies. A redirect to a different origin removes `Authorization`,
+`Cookie`, `Host`, and `Proxy-Authorization`. It keeps the other header
+fields of the caller (for example a key in `X-API-Key`) and the body of a
+307 or a 308, also to an `http:` URL, as the Standard and undici do. A
+body from a stream cannot go a second time: a redirect that is not 303 is
+then a network error, also a 301 or a 302 for `POST`. A response with two
+`Location` fields is a network error, as the Standard specifies. With
+`redirect: "manual"`, the promise fulfils with the redirect response as it
+comes from the network: its status, `Location`, `Set-Cookie`, and body.
+The Standard gives an opaque-redirect response with no such data, but
+undici gives the response as it comes, as the library does.
+
+`fetch` and `Web.connect/2` have no guard against server-side request
+forgery (SSRF). They connect to a loopback address, to a private address,
+to a link-local address such as `169.254.169.254`, and to each port (`fetch`
+refuses only the bad ports of the Fetch Standard, and `Web.connect/2`
+refuses no port, as the Sockets API of WinterTC). They look up a name when
+they connect, also for each redirect: a check of the addresses of a name
+before the call does not stop DNS rebinding. An application that uses a
+URL or an address from an untrusted source must do its own check, for
+example with a proxy that refuses the private addresses, and with
+`redirect: "manual"` for each redirect. The proxy is not such a check
+with `proxy: :system`: see [Proxy](#proxy).
 
 The option `:integrity` is the integrity metadata of the Fetch Standard
 (W3C Subresource Integrity). The fetch reads the full body, and the promise
@@ -888,7 +916,15 @@ Socket.close(socket)
 ```
 
 An IPv6 address has brackets, as in a URL: `Web.connect("[::1]:8080")`, or
-`Web.connect(%{hostname: "::1", port: 8080})`. For a name, the socket
+`Web.connect(%{hostname: "::1", port: 8080})`. The host parser of the URL
+Standard parses the host of each form of the address, and the socket
+connects to the host that it gives (`"Example.COM"` is `"example.com"`). A
+host that the parser refuses, for example a host with a space, CR, LF,
+`/`, or `@`, raises a `SocketError`. As the Sockets API of WinterTC, the
+socket has no limit of ports or addresses: it connects to a loopback
+address, to a private address, and to each port. An application that
+connects to an address from an untrusted source must do its own check.
+For a name, the socket
 connects to each IPv4 address in sequence, and then to each IPv6 address,
 as `fetch` does. The socket sends each write at once (the option `nodelay`
 of TCP). The socket reads its connection only when the readable side wants
@@ -969,7 +1005,12 @@ puts the request header `Proxy` in it ("httpoxy"). A variable with an empty
 value is not set. With `:system`, a connection to `localhost`, to a name
 that ends in `.localhost`, to 127.0.0.0/8, or to `::1` never uses a proxy.
 A name with a dot at its end is the same host as the name with no dot:
-`localhost.` also never uses a proxy.
+`localhost.` also never uses a proxy. Thus with `:system`, the proxy is not
+a guard against server-side request forgery (SSRF): a URL such as
+`http://127.0.0.1:6379/` or `http://app.localhost/` goes direct, as in
+Chrome and Go. A proxy URL or a keyword list in the setting sends each
+connection through the proxy, also to a loopback host, except the hosts of
+`no_proxy`.
 
 A proxy URL with no scheme has the scheme `http:`. A URL with no port has
 the port 80. The library has only the HTTP proxy. A proxy with a different
@@ -1039,16 +1080,20 @@ No cause and no log line has the password of the proxy. The crash report
 and `:sys.get_status/1` of a process of the library (the engine of a
 WebSocket or of an event source, a shared HTTP/2 connection, a connection
 pool) show `"[REDACTED]"` in the place of the password of a URL and of the
-value of `Authorization`, `Proxy-Authorization`, `Cookie`, and
-`Set-Cookie`. The `inspect` output of a `Web.URL`, `Web.WebSocket`,
+value of `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`,
+and of the usual fields of an API key: `X-API-Key`, `API-Key`, and
+`X-Auth-Token`. The `inspect` output of a `Web.URL`, `Web.WebSocket`,
 `Web.WebSocketStream`, and `Web.EventSource` also shows `"[REDACTED]"` in
 the place of the password: `Web.URL.href/1` and `url/1` keep it, as the
 Standards specify. The `inspect` output of a `Web.Request` (its
 `referrer`), a `Web.Response` (its `url`), and a `Web.Headers` (each URL
 in `Location`, `Content-Location`, and `Referer`, for example the
 `Location` of `Web.Response.redirect/2`) also shows `"[REDACTED]"` in the
-place of the password, and their fields and getters keep it. The message
-of an error shows no value of these fields
+place of the password, and their fields and getters keep it. The
+`inspect` output of a `Web.Request` and a `Web.Response`, and a report of
+a process that keeps one, show `"[REDACTED]"` in the place of the bytes
+and of the source of the body: a body can have a password or a key. The
+message of an error shows no value of these fields
 and no password of a URL. For an input of a wrong type, such as a charlist,
 a `URI`, or a map, the message gives the type of the input.
 
@@ -1364,7 +1409,7 @@ an event: a setting gives one.
 | --- | --- | --- |
 | `config :web, event_source_min_reconnection_time: ms` | 500 ms | The shortest wait before a new connection. A smaller reconnection time (the field `retry`) gives this wait. `0` gives no minimum. |
 | `config :web, event_source_max_backoff: ms` | 60000 ms | The longest wait of the backoff. The first failed attempt waits the reconnection time, and each next one in a row doubles it, but a wait is never shorter than the reconnection time. A response that opens the connection starts the count again. `0` gives no backoff. |
-| `config :web, event_source_max_event_size: bytes` | `:infinity` | The largest line of the stream and the largest data of one event, in bytes. A larger one fails the connection (the ready state becomes `closed/0` and the event `error` fires), and the event source keeps none of its bytes. `:infinity` gives no limit. |
+| `config :web, event_source_max_event_size: bytes` | 67108864 (64 MiB) | The largest line of the stream and the largest data of one event, in bytes, as the default of the largest message of a WebSocket. A larger one fails the connection (the ready state becomes `closed/0` and the event `error` fires), and the event source keeps none of its bytes. `:infinity` gives no limit: a server can then send a line that fills the memory. |
 
 `Web.Console` has the functions of `console` for the `Logger` of Elixir:
 the levels, the format of the Console Standard, tables, groups, timers,
@@ -1555,7 +1600,9 @@ at the limit. A match never gives a wrong result.
 
 `Web.Blob`, `Web.File`, and `Web.FormData` are the containers of the File
 API and of the XMLHttpRequest Standard. `URL.create_object_url/1` gives a
-`blob:` URL that `fetch` can read.
+`blob:` URL that `fetch` can read. For a file of a live form, the function
+reads the stream of the file one time, under the setting `max_body_size`:
+each fetch of the URL then gives the same bytes.
 
 ```elixir
 use Web

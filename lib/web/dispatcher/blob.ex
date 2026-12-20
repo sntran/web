@@ -18,8 +18,25 @@ defmodule Web.Dispatcher.Blob do
   # parser of the URL Standard does, and the request keeps the blob. Thus a
   # revoke of the URL after `Web.Request.new/2`, or after the call of
   # `Web.fetch/2`, does not change the response.
+  #
+  # The blob of an entry has its bytes in memory: `Web.URL.create_object_url/1`
+  # reads the stream of a file of a live form one time. Thus each fetch
+  # gives the same bytes, and `Content-Length` is their size.
 
   @behaviour Web.Dispatcher
+
+  alias Web.Internal.Ascii
+
+  # The largest number of digits of a value of a range, as for a
+  # `Content-Length` of HTTP/1.1. A blob has fewer than 10^19 bytes. Thus a
+  # value with more digits after its leading zeros is larger than the size
+  # of each blob: it counts as 10^19, and the result is the result of the
+  # Standard. Only the text of `Content-Range` for such a suffix length
+  # has 10^19 in the place of the value. A conversion of all the digits
+  # costs more than linear time, and 2.1 million digits raised
+  # `SystemLimitError`.
+  @max_digits 19
+  @too_large 10_000_000_000_000_000_000
 
   @impl true
   @spec fetch(Web.Request.t()) :: {:ok, Web.Response.t()} | {:error, any()}
@@ -53,7 +70,7 @@ defmodule Web.Dispatcher.Blob do
   defp blob_url_entry(%Web.Request{url: url}), do: Web.URL.__blob_url_entry__(url)
 
   defp blob_response(request, blob) do
-    size = Map.get(blob, :size) || 0
+    size = blob.size
     url = url_without_fragment(request.url)
 
     case Web.Headers.get(request.headers, "range") do
@@ -108,6 +125,11 @@ defmodule Web.Dispatcher.Blob do
 
   defp parse_range(_value), do: {:error, :blob_url_range_not_valid}
 
+  # A suffix length larger than the size gives a negative start, and the
+  # slice of the blob gives the bytes from the end, as the Fetch Standard
+  # specifies: `bytes=-15` of 10 bytes gives the last 5 bytes, and
+  # `Content-Range: bytes -5-9/10`. `bytes=-0` gives no bytes, and
+  # `bytes 10-9/10`. WPT has no test of these ranges.
   defp resolve_range(nil, suffix, size) do
     range_start = size - suffix
     {:ok, range_start, range_start + suffix - 1}
@@ -125,9 +147,16 @@ defmodule Web.Dispatcher.Blob do
   defp skip_space(rest), do: rest
 
   defp digits(text) do
-    case Integer.parse(text) do
-      {value, rest} when value >= 0 and binary_part(text, 0, 1) not in ["+", "-"] -> {value, rest}
-      _none -> {nil, text}
+    case Ascii.split_digits(text) do
+      {"", _rest} -> {nil, text}
+      {digits, rest} -> {number(digits), rest}
+    end
+  end
+
+  defp number(digits) do
+    case Ascii.bounded_integer(digits, 10, @max_digits) do
+      :overflow -> @too_large
+      value -> value
     end
   end
 

@@ -7,6 +7,7 @@ defmodule Web.Test.EchoServer do
   #     the body, each on its own line.
   #   * `/target` gives the request target and the header `host`.
   #   * `/redirect/<status>?to=<location>` gives a redirect to the location.
+  #     Each `to` gives one `Location` field.
   #   * `/truncated` gives a body that is shorter than its content length.
   #   * `/hold` gives the start of a body and keeps the connection open. It
   #     sends `:server_connection_closed` to the test process when the client
@@ -131,8 +132,8 @@ defmodule Web.Test.EchoServer do
 
   defp respond(socket, _method, "/redirect/" <> rest, _headers, _body) do
     [status, query] = String.split(rest, "?", parts: 2)
-    %{"to" => location} = URI.decode_query(query)
-    send_response(socket, String.to_integer(status), [{"location", location}], "")
+    locations = for {"to", location} <- URI.query_decoder(query), do: {"location", location}
+    send_response(socket, String.to_integer(status), locations, "")
   end
 
   defp respond(socket, _method, "/truncated", _headers, _body) do

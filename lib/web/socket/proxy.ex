@@ -516,6 +516,10 @@ defmodule Web.Socket.Proxy do
   # with brackets for an IPv6 address (RFC 9112, section 3.2.3). The body
   # of a 2xx answer is the tunnel: the fields `Content-Length` and
   # `Transfer-Encoding` of the answer have no effect.
+  #
+  # A host with CR, LF, NUL, or a space would put lines in the request.
+  # The callers give a host of the URL parser, or an IP address: this
+  # check is a second guard. The request then does not go.
   defp open_tunnel(socket, {proxy, host, port}, deadline, options) do
     authority = Address.format(host, port)
 
@@ -525,11 +529,21 @@ defmodule Web.Socket.Proxy do
       "\r\n"
     ]
 
-    case exchange(socket, request, answer_limit(deadline, options)) do
-      :ok -> :ok
+    with :ok <- check_host(host),
+         :ok <- exchange(socket, request, answer_limit(deadline, options)) do
+      :ok
+    else
       {:error, reason} -> {:error, {:proxy, reason}}
     end
   end
+
+  defp check_host(host) when is_binary(host) do
+    if :binary.match(host, ["\r", "\n", <<0>>, " "]) == :nomatch,
+      do: :ok,
+      else: {:error, :invalid_host}
+  end
+
+  defp check_host(_address), do: :ok
 
   defp exchange(socket, request, limit) do
     with :ok <- Transport.send(socket, request),

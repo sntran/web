@@ -3247,6 +3247,13 @@ All notable changes to this project are documented in this file.
   no `Location`, as "HTTP fetch" of the Fetch Standard and undici do.
   Before, such a response with no `Location` fulfilled the promise (found
   in the check of audit Informational 1).
+- `Web.FormData.append/4` and `Web.FormData.set/4` convert the name, a
+  value that is not a blob, and the file name to a USVString, as Web IDL
+  specifies: a sequence of bytes that is not valid UTF-8 becomes U+FFFD.
+  Before, the form kept the bytes, and its encoding sent bytes that are
+  not UTF-8, which a parse of the body changed to U+FFFD. Now `append/4`
+  and a parse give the same entries, as `Web.URLSearchParams` does (found
+  in the check of the audit item about non-UTF-8 text).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

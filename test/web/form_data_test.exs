@@ -237,6 +237,56 @@ defmodule Web.FormDataTest do
     end
   end
 
+  # Web IDL converts the name, the value, and the file name to a
+  # USVString: a sequence of bytes that is not valid UTF-8 becomes U+FFFD,
+  # as in the parse of a body.
+  test "append and set convert bytes that are not UTF-8 to U+FFFD" do
+    blob = Web.Blob.new(["x"], type: "text/plain")
+
+    form =
+      Web.FormData.new()
+      |> Web.FormData.append(<<"a", 0xFF>>, <<"1", 0xC3>>)
+      |> Web.FormData.append("f", blob, <<0xE2, 0x82, ".txt">>)
+      |> Web.FormData.set(<<"b", 0x80>>, <<0xF0, 0x9F>>)
+
+    assert [["a\uFFFD", "1\uFFFD"], ["f", %Web.File{name: "\uFFFD.txt"}], ["b\uFFFD", "\uFFFD"]] =
+             Enum.to_list(form)
+
+    assert Web.FormData.get(form, <<"a", 0xFF>>) == "1\uFFFD"
+    assert Web.FormData.has(form, "b\uFFFD")
+
+    file = Web.File.new(["x"], "old.txt")
+    form = Web.FormData.append(Web.FormData.new(), "g", file, <<0xFF>>)
+    assert %Web.File{name: "\uFFFD"} = Web.FormData.get(form, "g")
+
+    bytes = form |> Encoder.encode() |> Enum.to_list() |> IO.iodata_to_binary()
+    assert String.valid?(bytes)
+  end
+
+  property "append gives the entries that a parse of the encoded form gives" do
+    check all(pairs <- list_of(tuple({form_name(), form_bytes()}), max_length: 4)) do
+      form =
+        Enum.reduce(pairs, Web.FormData.new(), fn {n, v}, f -> Web.FormData.append(f, n, v) end)
+
+      expected = for {n, v} <- pairs, do: [String.replace_invalid(n), String.replace_invalid(v)]
+      assert Enum.to_list(form) == expected
+
+      parsed =
+        await(Web.Response.form_data(Web.Response.new(form)))
+
+      assert Enum.to_list(parsed) == expected
+    end
+  end
+
+  # Random bytes with no CR, LF, or "%": the encoding changes each line
+  # end to CR LF, and the parse decodes "%22" in a name. A name of the
+  # property is not empty: the parser refuses an empty name.
+  defp form_bytes do
+    map(binary(max_length: 4), &String.replace(&1, ["\r", "\n", "%"], "x"))
+  end
+
+  defp form_name, do: map(form_bytes(), &("n" <> &1))
+
   test "set on a live form replaces the first entry with the name at its position" do
     boundary = "live-set-boundary"
 

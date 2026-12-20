@@ -184,9 +184,10 @@ defmodule Web.FormData do
   that is not a blob raises `Web.TypeError`, as no overload of the method
   has these arguments.
 
-  A name and a value that is not a blob become strings, as Web IDL
-  converts a value to a `USVString`: `nil` is the JavaScript `null`, thus
-  the text `"null"`.
+  A name, a value that is not a blob, and a `filename` become strings, as
+  Web IDL converts a value to a `USVString`: `nil` is the JavaScript
+  `null`, thus the text `"null"`, and a sequence of bytes that is not
+  valid UTF-8 becomes U+FFFD.
 
   The time of a call does not grow with the number of entries.
 
@@ -506,10 +507,10 @@ defmodule Web.FormData do
   defp normalize_value(%File{} = file, nil), do: file
 
   defp normalize_value(%File{} = file, filename),
-    do: %{file | id: make_ref(), name: to_string(filename)}
+    do: %{file | id: make_ref(), name: usv_string(filename)}
 
   defp normalize_value(%Web.Blob{} = blob, filename),
-    do: File.new(blob.parts, to_string(filename || "blob"), type: blob.type)
+    do: File.new(blob.parts, usv_string(filename || "blob"), type: blob.type)
 
   defp normalize_value(value, nil), do: usv_string(value)
 
@@ -519,9 +520,15 @@ defmodule Web.FormData do
   end
 
   # The conversion of Web IDL to a `USVString`: `nil` is the JavaScript
-  # `null`, which becomes the text "null".
+  # `null`, which becomes the text "null". A sequence of bytes that is not
+  # valid UTF-8 becomes U+FFFD, as the parser of a body does (see
+  # `utf8_decode_without_bom/1`): thus `append/4` and a parse give the same
+  # entries, and the encoding of the form sends valid UTF-8.
   defp usv_string(nil), do: "null"
-  defp usv_string(value), do: to_string(value)
+  defp usv_string(value), do: value |> to_string() |> replace_invalid()
+
+  defp replace_invalid(text),
+    do: if(String.valid?(text), do: text, else: String.replace_invalid(text, "\uFFFD"))
 
   # A live form reads the rest of its body, and its parser stops: the form
   # has its entries in memory, and no process. A change of the form

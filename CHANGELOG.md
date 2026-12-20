@@ -2968,6 +2968,24 @@ All notable changes to this project are documented in this file.
   documentation of `encrypt/3` tells to use a new IV for each encryption.
   Before, the examples had an IV of zero bytes, which a reader can copy.
   (audit, informational 8 and 9)
+- A length argument of `Web.ArrayBuffer` that is larger than the new
+  setting `config :web, max_array_buffer_length: bytes` (4294967296, 4
+  GiB, by default) raises `Web.RangeError`, as the step
+  CreateByteDataBlock of ECMAScript specifies for an allocation that is
+  not possible: `new/1` and `new/2` with a length, `resize/2`, and
+  `transfer/2` and `transfer_to_fixed_length/2` with a new length. The
+  buffer does not change. Before, each length up to 2^53 - 1 went to
+  `:binary.copy/2`, and a failed allocation stopped the node with "Cannot
+  allocate N bytes of memory" (`erts_alloc_enomem`): one untrusted length
+  stopped all the processes of the node. A buffer from a binary and the
+  maximum length of a resizable buffer have no such limit. Also,
+  `transfer/2` and `transfer_to_fixed_length/2` do ToIndex of the new
+  length first, as ECMAScript specifies: a negative length or a length
+  above 2^53 - 1 raises `Web.RangeError`, also for a detached buffer.
+  Before, a negative length raised `Web.TypeError`, and a length of 2^64
+  raised `SystemLimitError`. `new/2` also does ToIndex of the length
+  before the check of the maximum length: `new(2 ** 60, max_byte_length:
+  1)` gives the RangeError of ToIndex. (audit L-14)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

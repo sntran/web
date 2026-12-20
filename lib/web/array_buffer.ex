@@ -58,6 +58,21 @@ defmodule Web.ArrayBuffer do
   resizable struct that came from a different node has the length of its
   own bytes.
 
+  ## The largest length
+
+  A buffer with a length argument has zero bytes, and the VM allocates
+  them at once: `new/1` and `new/2` with a length, `resize/2`, and
+  `transfer/2` and `transfer_to_fixed_length/2` with a new length. The
+  step CreateByteDataBlock of ECMAScript throws a `RangeError` when it
+  cannot allocate the bytes. The VM cannot tell that before the
+  allocation, and a failed allocation stops the node. Thus a length that
+  is larger than the setting `config :web, max_array_buffer_length:
+  bytes` raises `Web.RangeError`, and the buffer does not change. The
+  default is 4294967296 (4 GiB). The setting is an integer from 0 to
+  2^53 - 1. A buffer from a binary has no limit: the binary is in memory
+  already. The maximum length of a resizable buffer is not allocated, and
+  it has no limit but 2^53 - 1.
+
   ## Examples
 
       iex> buffer = Web.ArrayBuffer.new("hello")
@@ -103,6 +118,8 @@ defmodule Web.ArrayBuffer do
 
   Raises `Web.RangeError` for an integer that is not from 0 to 2^53 - 1,
   as ECMAScript specifies, and `Web.TypeError` for each other value.
+  Raises `Web.RangeError` for a length that is larger than the setting
+  `:max_array_buffer_length`: see "The largest length".
 
   ## Examples
 
@@ -120,7 +137,7 @@ defmodule Web.ArrayBuffer do
   end
 
   def new(byte_length) when is_integer(byte_length) do
-    new(:binary.copy(<<0>>, index!(byte_length, "byte length")))
+    new(zeros!(index!(byte_length, "byte length")))
   end
 
   def new(other) do
@@ -138,7 +155,9 @@ defmodule Web.ArrayBuffer do
   fixed length, as with `new/1`.
 
   Raises `Web.RangeError` when the length is larger than the maximum
-  length, and when the maximum length is negative or above 2^53 - 1.
+  length, and when the maximum length is negative or above 2^53 - 1. A
+  length that is larger than the setting `:max_array_buffer_length` also
+  raises `Web.RangeError`: see "The largest length".
   Raises `Web.TypeError` for a maximum length that is not an integer, and
   for options that are not a keyword list or a map. A first argument that
   is not valid raises as for `new/1`.
@@ -150,8 +169,9 @@ defmodule Web.ArrayBuffer do
       {true, 16}
   """
   @spec new(binary() | non_neg_integer(), keyword() | map()) :: t()
-  def new(data, options) when is_binary(data) or (is_integer(data) and data >= 0) do
-    length = if is_binary(data), do: byte_size(data), else: data
+  def new(data, options) when is_binary(data) or is_integer(data) do
+    # ToIndex(length) comes before the options, as in ECMAScript.
+    length = if is_binary(data), do: byte_size(data), else: index!(data, "byte length")
 
     case max_byte_length_option!(options) do
       nil ->
@@ -165,7 +185,7 @@ defmodule Web.ArrayBuffer do
         resizable(data, max)
 
       max ->
-        resizable(:binary.copy(<<0>>, data), max)
+        resizable(zeros!(data), max)
     end
   end
 
@@ -190,6 +210,22 @@ defmodule Web.ArrayBuffer do
     flag = :atomics.new(1, signed: false)
     :ok = :atomics.put(flag, 1, byte_size(data) + 1)
     %__MODULE__{id: {flag, max}, data: data, byte_length: byte_size(data)}
+  end
+
+  # The steps CreateByteDataBlock of ECMAScript: `length` zero bytes. See
+  # "The largest length".
+  defp zeros!(length) do
+    if too_large?(length), do: raise(too_large_error(length))
+    :binary.copy(<<0>>, length)
+  end
+
+  defp too_large?(length), do: length > Web.Application.max_array_buffer_length()
+
+  defp too_large_error(length) do
+    RangeError.exception(
+      "The length #{length} is larger than the largest length of an ArrayBuffer, " <>
+        "#{Web.Application.max_array_buffer_length()} (the setting :max_array_buffer_length)."
+    )
   end
 
   # The steps ToIndex of ECMAScript, for an Elixir integer.
@@ -228,7 +264,8 @@ defmodule Web.ArrayBuffer do
 
   Raises `Web.TypeError` for a buffer with a fixed length and for a
   detached buffer. Raises `Web.RangeError` when `new_length` is negative,
-  or larger than the maximum length.
+  or larger than the maximum length, or larger than the setting
+  `:max_array_buffer_length` (see "The largest length").
 
   ## Examples
 
@@ -240,12 +277,21 @@ defmodule Web.ArrayBuffer do
   def resize(%__MODULE__{id: {flag, max}} = buffer, new_length) do
     new_length = index!(new_length, "length")
 
-    if new_length > max do
-      if detached?(buffer), do: raise(TypeError.exception("Cannot resize a detached ArrayBuffer"))
-      raise RangeError, "The length #{new_length} is larger than the maximum length #{max}."
-    end
+    # The sequence of the checks of ECMAScript: the detached state, the
+    # maximum length, then the allocation (CreateByteDataBlock).
+    cond do
+      new_length <= max and not too_large?(new_length) ->
+        swap_length(buffer, flag, buffer.byte_length, new_length)
 
-    swap_length(buffer, flag, buffer.byte_length, new_length)
+      detached?(buffer) ->
+        raise TypeError.exception("Cannot resize a detached ArrayBuffer")
+
+      new_length > max ->
+        raise RangeError, "The length #{new_length} is larger than the maximum length #{max}."
+
+      true ->
+        raise too_large_error(new_length)
+    end
   end
 
   def resize(%__MODULE__{}, _new_length) do
@@ -373,11 +419,16 @@ defmodule Web.ArrayBuffer do
   zero bytes are added. A resizable buffer gives a resizable buffer with
   the same maximum length.
 
-  Raises `Web.TypeError` when the buffer is detached, and `Web.RangeError`
-  when `new_length` is larger than the maximum length of a resizable
-  buffer. Raises `Web.TypeError` for a `new_length` that is not `nil` or
-  an integer that is not negative. ECMAScript throws a `RangeError` for a
-  negative length.
+  The checks come in the sequence of ECMAScript, and the buffer stays
+  attached when a check fails:
+
+    1. ToIndex: `Web.RangeError` for an integer `new_length` that is not
+       from 0 to 2^53 - 1, and `Web.TypeError` for a `new_length` that is
+       not `nil` or an integer;
+    2. `Web.TypeError` when the buffer is detached;
+    3. `Web.RangeError` when `new_length` is larger than the maximum length
+       of a resizable buffer, or larger than the setting
+       `:max_array_buffer_length` (see "The largest length").
 
   ## Examples
 
@@ -392,18 +443,12 @@ defmodule Web.ArrayBuffer do
   @spec transfer(t(), non_neg_integer() | nil) :: t()
   def transfer(buffer, new_length \\ nil)
 
-  def transfer(%__MODULE__{id: {_flag, max}} = buffer, new_length)
-      when is_nil(new_length) or (is_integer(new_length) and new_length >= 0) do
+  def transfer(%__MODULE__{id: {_flag, max}} = buffer, new_length) do
     buffer |> copy_and_detach(new_length, max) |> resizable(max)
   end
 
-  def transfer(%__MODULE__{} = buffer, new_length)
-      when is_nil(new_length) or (is_integer(new_length) and new_length >= 0) do
+  def transfer(%__MODULE__{} = buffer, new_length) do
     buffer |> copy_and_detach(new_length, nil) |> new()
-  end
-
-  def transfer(%__MODULE__{}, new_length) do
-    raise TypeError, "Invalid ArrayBuffer length: #{inspect(new_length)}"
   end
 
   @doc """
@@ -412,8 +457,8 @@ defmodule Web.ArrayBuffer do
   ECMAScript 2024.
 
   With `new_length`, the new buffer has that length, as with `transfer/2`.
-  Raises `Web.TypeError` when the buffer is detached, and for a
-  `new_length` that is not `nil` or an integer that is not negative.
+  The checks and the errors are those of `transfer/2`, with no maximum
+  length.
 
   ## Examples
 
@@ -425,25 +470,26 @@ defmodule Web.ArrayBuffer do
   @spec transfer_to_fixed_length(t(), non_neg_integer() | nil) :: t()
   def transfer_to_fixed_length(buffer, new_length \\ nil)
 
-  def transfer_to_fixed_length(%__MODULE__{} = buffer, new_length)
-      when is_nil(new_length) or (is_integer(new_length) and new_length >= 0) do
+  def transfer_to_fixed_length(%__MODULE__{} = buffer, new_length) do
     buffer |> copy_and_detach(new_length, nil) |> new()
   end
 
-  def transfer_to_fixed_length(%__MODULE__{}, new_length) do
-    raise TypeError, "Invalid ArrayBuffer length: #{inspect(new_length)}"
-  end
-
-  # The steps ArrayBufferCopyAndDetach, after the checks of the length. The
-  # buffer stays attached when the new length is larger than the maximum
-  # length `max` of the new buffer.
+  # The steps ArrayBufferCopyAndDetach: ToIndex of the new length, the
+  # checks, then the copy. The buffer stays attached when the new length is
+  # larger than the maximum length `max` of the new buffer, or than the
+  # setting `:max_array_buffer_length`.
   defp copy_and_detach(buffer, new_length, max) do
+    new_length = if new_length == nil, do: nil, else: index!(new_length, "new length")
+
     cond do
       detached?(buffer) ->
         raise TypeError.exception("Cannot transfer a detached ArrayBuffer")
 
       is_integer(max) and is_integer(new_length) and new_length > max ->
         raise RangeError, "The length #{new_length} is larger than the maximum length #{max}."
+
+      is_integer(new_length) and too_large?(new_length) ->
+        raise too_large_error(new_length)
 
       true ->
         bytes = fit(data(buffer), new_length)

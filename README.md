@@ -1640,6 +1640,18 @@ Uint8Array.length(view)
 # => 8
 ```
 
+A length argument makes zero bytes, and the VM allocates them at once:
+`ArrayBuffer.new/1` and `new/2` with a length, `resize/2`, and
+`transfer/2` and `transfer_to_fixed_length/2` with a new length. A failed
+allocation stops the node, thus the library has a largest length. A larger
+length raises `Web.RangeError`, as ECMAScript specifies for an allocation
+that is not possible, and the buffer does not change. A buffer from a
+binary, and the maximum length of a resizable buffer, have no such limit.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `config :web, max_array_buffer_length: bytes` | 4294967296 (4 GiB) | The largest length that a length argument of `Web.ArrayBuffer` can allocate. An integer from 0 to 2^53 - 1: 2^53 - 1 gives no limit but the limit of ToIndex. |
+
 ### ⏱ Timers, Error Reports, and Locks
 
 `set_timeout/3` and `set_interval/3` are the timers of the HTML Standard, as

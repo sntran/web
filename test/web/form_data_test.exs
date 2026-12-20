@@ -1772,8 +1772,12 @@ defmodule Web.FormDataTest do
           end
         end)
 
+      # The tests of other modules run at the same time, and the log can
+      # have their reports. Thus the checks find only a crash, or a report
+      # of the error of this test.
       refute log =~ "terminating"
-      refute log =~ "[error]"
+      refute log =~ "raised an exception"
+      refute log =~ "not UTF-8"
     end
 
     # The steps of `formData()` of the Fetch Standard: the value of a field

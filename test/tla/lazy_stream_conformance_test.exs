@@ -920,7 +920,7 @@ defmodule Web.TLA.LazyStreamConformanceTest do
         |> SpecModel.step!("CopyStop", ["a"])
 
       assert_spec_state(model, lazy)
-      GenServer.reply(from, :ok)
+      GenServer.reply(from, {:ok, make_ref()})
 
       # The test does the steps of the starter of copy a, and the start of
       # copy b comes between them. First, the starter stops its stream
@@ -1036,7 +1036,7 @@ defmodule Web.TLA.LazyStreamConformanceTest do
       assert_spec_state(model, lazy)
 
       # The start ends: copy c reads a closed stream.
-      GenServer.reply(from, :ok)
+      GenServer.reply(from, {:ok, make_ref()})
       assert receive_result(copy_c) == []
       model = SpecModel.settle(model, internal("c", true))
       assert SpecModel.get(model, "result")["c"] == "closed"
@@ -1088,7 +1088,7 @@ defmodule Web.TLA.LazyStreamConformanceTest do
     starter = if step == :starting, do: caller, else: parent(caller)
 
     reader = stop_in_start(victim, first, starter, lazy)
-    GenServer.reply(from, :ok)
+    GenServer.reply(from, {:ok, make_ref()})
     assert receive_result(reader) == ["hello"]
 
     # The starter of the copy that stopped stopped the stream process that
@@ -1242,8 +1242,8 @@ defmodule Web.TLA.LazyStreamConformanceTest do
     continued =
       Web.ReadableStream.__new__(%{type: "bytes"}, [high_water_mark: 0], registry_key: lazy.ref)
 
-    GenServer.reply(from_b, :ok)
-    GenServer.reply(from_a, :ok)
+    GenServer.reply(from_b, {:ok, make_ref()})
+    GenServer.reply(from_a, {:ok, make_ref()})
     assert receive_result(copy_a) == {:ok, continued.controller_pid}
 
     model =
@@ -1357,17 +1357,17 @@ defmodule Web.TLA.LazyStreamConformanceTest do
 
   defp signal_loop(test, pauses, number) do
     receive do
-      {:"$gen_call", from, {:subscribe, caller}} ->
+      {:"$gen_call", {caller, _tag} = from, :subscribe} ->
         if number in pauses do
           send(test, {:held, caller, from})
         else
           send(test, {:subscribed, number, caller})
-          GenServer.reply(from, :ok)
+          GenServer.reply(from, {:ok, make_ref()})
         end
 
         signal_loop(test, pauses, number + 1)
 
-      {:"$gen_cast", {:unsubscribe, _pid}} ->
+      {:"$gen_cast", {:unsubscribe, _pid, _token}} ->
         signal_loop(test, pauses, number)
     end
   end

@@ -247,11 +247,11 @@ defmodule Web.EventTargetTest do
   # when the store asks for its abort algorithm.
   defp late_abort_signal do
     receive do
-      {:"$gen_call", from, {:subscribe, _pid}} ->
-        GenServer.reply(from, :ok)
+      {:"$gen_call", from, :subscribe} ->
+        GenServer.reply(from, {:ok, make_ref()})
         late_abort_signal()
 
-      {:"$gen_cast", {:unsubscribe, _pid}} ->
+      {:"$gen_cast", {:unsubscribe, _pid, _token}} ->
         late_abort_signal()
 
       {:"$gen_call", from, {:add_algorithm, _algorithm}} ->

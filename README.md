@@ -600,10 +600,17 @@ and the response. With `[:http2]`, one process of the origin owns the
 shared connection. With `[:http1, :http2]`, the first new connection of a
 TLS origin that selects HTTP/2 becomes the shared connection, and the next
 requests of the origin use it. A request on an idle connection that the
-server closed, and a request that an HTTP/2 server did not process, go
-again on a new connection. A request with a body from a stream does not go
-again, except when the shared connection stopped before it took the
-request: the body starts only when the shared connection took the request.
+server closed goes again one time at most, on a different connection. RFC
+9110 (section 9.2.2) tells that the server can have done a request that it
+read before its close. Thus a request with a method that is not idempotent
+(not GET, HEAD, OPTIONS, PUT, or DELETE), for example POST, goes again only
+when no byte of it went on the network: the socket of the connection was
+closed before the write. Else the fetch rejects with `Web.TypeError`. A
+request that an HTTP/2 server did not process goes again on a new
+connection, with each method (see below). A request with a body from a
+stream does not go again, except when the shared connection stopped before
+it took the request: the body starts only when the shared connection took
+the request.
 
 An idle connection of a pool closes after the idle time, as RFC 9112
 (section 9.6) permits. A pool with no connection in use and no request that
@@ -2067,6 +2074,7 @@ easy to make and hard to find with an example test:
 | `LazySignal.tla`     | The signal of a request: no process until a listener needs one, one process for all the copies, and the listener of each copy runs at the abort. |
 | `ResponseBody.tla`   | The body that a request holds: all its chunks, or an error, and no read of the body after the stop of the process of a read of all the bytes. |
 | `ConnectionPool.tla` | The connections of an origin, and the slots of a counting governor: the limit, the queue, the stops, the idle time, a request that comes after the stop of its pool, the time limit of a wait, and a pool that stops with a failure. |
+| `RequestRetry.tla`  | The new attempts of a request after the failure of an idle connection: a request with a method that is not idempotent goes to the server one time at most, one new attempt at most, and a failure only when a new attempt is not safe or is over the limit. |
 | `RequestFraming.tla` | A request body from a stream with a `Content-Length` of the caller: no byte after the length, a request that fails closes its connection, a connection in the pool is at the end of a request, `Connection: close` is not used again, and each request ends. |
 | `SocketFlow.tla`     | A request reads its socket one message at a time, at the limit. |
 | `DecoderWork.tla`    | The work of the content decoder of a request: one quantity of work for each message, one message `decode` at most in the mailbox, no read of the socket while the decoder has work, and an abort that waits for two messages at most. |

@@ -2949,6 +2949,17 @@ All notable changes to this project are documented in this file.
   stopped its wait, and the caller got an error that told that the promise
   is not available. The specification `tla/ConnectionPool.tla` has the
   design (found in the check of audit L-3).
+- A request of `fetch` on an idle connection of the pool that the server
+  closed goes again one time at most, and a request with a method that is
+  not idempotent (RFC 9110, section 9.2.2: not GET, HEAD, OPTIONS, PUT, or
+  DELETE) goes again only when no byte of it went on the network. Before,
+  each method went again after each such failure, also after the server
+  read the request: with 25 idle connections that the server closed after
+  it read the request, one POST came to the server 26 times. Now it comes
+  one time, and the fetch rejects with `Web.TypeError`. A GET comes 2
+  times at most. A request that an HTTP/2 server did not process (RFC
+  9113, section 8.7) goes again as before. The specification
+  `tla/RequestRetry.tla` has the design (audit M-3).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

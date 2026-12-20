@@ -61,7 +61,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   #     starts when the request is on the network, at the same time as the
   #     first receive timeout, and it ends when the final head is complete.
   #     An interim response (1xx), a part of the head, a CONTINUATION frame
-  #     of HTTP/2, and a new attempt of the request (see `retry/2`) do not
+  #     of HTTP/2, and a new attempt of the request (see `retry/3`) do not
   #     start it again. Thus a server cannot keep the request with no head
   #     for a long time. At the end of the limit, the request fails with
   #     the reason `:headers_timeout`: the connection closes, or the stream
@@ -124,9 +124,12 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # other argument, thus the count is not in the state.
   @inflight {__MODULE__, :inflight}
   # The refusals and the GOAWAY frames of the server that the request
-  # counted: see `retry/2`. The count is not in the state, which has 32
+  # counted: see `retry/3`. The count is not in the state, which has 32
   # keys.
   @refusals {__MODULE__, :refusals}
+  # The new attempts of the request after the failure of a connection that
+  # was idle: see `reconnect/1`. The count is not in the state.
+  @reconnects {__MODULE__, :reconnects}
   # The bytes of DATA of the response whose window went back to the server,
   # on a shared connection: see `flow/1`.
   @credited {__MODULE__, :credited}
@@ -164,7 +167,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   @default_receive_timeout 300_000
 
   # The errors of a request that an HTTP/2 server did not process: see
-  # `retry/2`, and `Web.Dispatcher.HTTP.HTTP2.unprocessed/1`.
+  # `retry/3`, and `Web.Dispatcher.HTTP.HTTP2.unprocessed/1`.
   @unprocessed Conn.error(:http2, :unprocessed)
   @refused Conn.error(:http2, :refused)
   @refused_stream Conn.error(:http2, {:server_closed_request, :refused_stream})
@@ -174,6 +177,17 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # the second one: see `refusal_wait/1`.
   @max_refusals 2
   @default_refused_retry_delay 1_000
+
+  # The new attempts of a request after the failure of a connection that
+  # was idle: see `reconnect/1`.
+  @max_reconnects 1
+
+  # The idempotent methods of RFC 9110, section 9.2.2: the safe methods
+  # GET, HEAD, and OPTIONS, and PUT and DELETE. TRACE is safe also, but
+  # `fetch` refuses it. A method name is case-sensitive: `fetch` changes
+  # only the names of the Fetch Standard to uppercase, for example "get",
+  # thus "patch" stays a different method.
+  @idempotent_methods ~w(GET HEAD OPTIONS PUT DELETE)
 
   @doc """
   Starts the request on the network. The response comes as events: see
@@ -252,6 +266,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     Process.put(@decoding, false)
     Process.put(@decoded, 0)
     Process.put(@refusals, 0)
+    Process.put(@reconnects, 0)
     Process.put(@unsent, framing.length)
     Process.put(@close, framing.close?)
 
@@ -554,7 +569,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # the setting `:pool_timeout` (see `expire/0`): when the 25 connections of
   # the origin are in use, the request does not wait with no limit. The
   # receive timeout does not apply in the wait, and the limit of the
-  # response head applies only after a new attempt (see `retry/2`). See
+  # response head applies only after a new attempt (see `retry/3`). See
   # `WaitTimeout` in `tla/ConnectionPool.tla`.
   defp checkout(state) do
     pool = Pool.get(state.origin)
@@ -800,19 +815,23 @@ defmodule Web.Dispatcher.HTTP.Exchange do
         |> watch_time()
         |> put()
 
+      # The write failed: the socket took no byte of the request. A write
+      # that takes a part of the bytes gives `:ok`, and the time limit of a
+      # send gives `:timeout`, which is not a close: see `closed?/1`.
       {:error, conn, reason} ->
-        network_failure(%{state | conn: conn}, reason)
+        network_failure(%{state | conn: conn}, reason, false)
     end
   end
 
   # The connection failed: it closes. A request on a connection that was
-  # idle goes again on a different connection, see `retry/2`. A connection
-  # of the pool is a connection of HTTP/1.1, which does not refuse a
-  # request: its new attempt has no wait.
-  defp network_failure(state, reason) do
+  # idle can go again on a different connection, see `retry/3`. `sent?` is
+  # `false` only when no byte of the request went on the network. A
+  # connection of the pool is a connection of HTTP/1.1, which does not
+  # refuse a request: its new attempt has no wait.
+  defp network_failure(state, reason, sent? \\ true) do
     state = state |> close_conn() |> release(:closed) |> kill_pump()
 
-    case retry(state, reason) do
+    case retry(state, reason, sent?) do
       nil -> fail(state, reason)
       {0, state} -> checkout(state)
     end
@@ -824,7 +843,12 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # attempt.
   #
   #   * A connection that was idle can be closed by the server before the
-  #     request: the request goes on a different connection.
+  #     request: the request goes on a different connection, one time at
+  #     most (see `reconnect/1`). RFC 9110, section 9.2.2: the server can
+  #     have done a request that it read before its close. Thus a request
+  #     with a method that is not idempotent goes again only when no byte
+  #     of it went on the network (`sent?` is `false`). Else the fetch
+  #     rejects with a network error. See `tla/RequestRetry.tla`.
   #   * An HTTP/2 server refuses the request: it stops the stream with
   #     REFUSED_STREAM (RFC 9113, section 8.7), or it accepted no stream
   #     of the connection (`:refused`).
@@ -841,12 +865,31 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # after REFUSED_STREAM or GOAWAY. A server can refuse for a short time,
   # for example while it opens a new connection: the second new attempt
   # comes after a wait, see `refusal_wait/1`.
-  defp retry(state, reason) do
+  defp retry(state, reason, sent?) do
     cond do
       not repeatable?(state) -> nil
       refused?(reason) -> refused(state)
-      state.reused? and closed?(reason) -> {0, state}
+      state.reused? and closed?(reason) and safe_again?(state, sent?) -> reconnect(state)
       true -> nil
+    end
+  end
+
+  defp safe_again?(_state, false), do: true
+  defp safe_again?(state, true), do: state.method in @idempotent_methods
+
+  # A server can close each idle connection of the pool: the request goes
+  # again `@max_reconnects` times at most, for each method, and then it
+  # fails with the error of the last attempt. The new attempt can get a
+  # different idle connection. The new attempts after a refusal of HTTP/2
+  # have their own count: see `refused/1`.
+  defp reconnect(state) do
+    case Process.get(@reconnects) do
+      reconnects when reconnects < @max_reconnects ->
+        Process.put(@reconnects, reconnects + 1)
+        {0, state}
+
+      _limit ->
+        nil
     end
   end
 
@@ -917,7 +960,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     Process.demonitor(state.monitor, [:flush])
     state = stop(%{state | failure: nil, multiplex: nil, monitor: nil})
 
-    case retry(state, reason) do
+    case retry(state, reason, true) do
       nil -> fail(state, reason)
       {0, state} -> attempt(%{state | kind: :head})
       {time, state} -> wait(state, time)

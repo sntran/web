@@ -318,6 +318,27 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       finish(tl(tl(busy)), tl(rest))
     end
 
+    # The server did not get the request: no byte of it went on the
+    # network. Thus a request with a method that is not idempotent goes
+    # again also (RFC 9110, section 9.2.2).
+    test "sends a POST request again when the socket of an idle connection closed before it",
+         context do
+      {busy, [first | rest]} = fill(context)
+      pool = pool(context)
+      waiting = fetch(context.base <> "/size", method: "POST", body: "data")
+      eventually(fn -> waiting(pool) == 1 end)
+
+      :erlang.suspend_process(waiting.pid)
+      send(first, :release)
+      eventually(fn -> port_of(waiting.pid) != nil end)
+      :erlang.port_close(port_of(waiting.pid))
+      :erlang.resume_process(waiting.pid)
+
+      send(hd(rest), :release)
+      assert await(Response.text(await(waiting))) == "4"
+      finish(tl(tl(busy)), tl(rest))
+    end
+
     test "gives back a connection that came after the abort of the request that waited",
          context do
       {busy, [first | rest]} = fill(context)
@@ -823,6 +844,17 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       fetch_first(url)
       assert await(Response.text(await(fetch(url)))) == "second"
       assert_received :answered
+    end
+
+    # RFC 9110, section 9.2.2: the server can have done the request that it
+    # read before its close. POST is not idempotent: the request does not
+    # go again, and the fetch rejects with a network error.
+    test "does not send a request with a method that is not idempotent again" do
+      url = closing_server()
+      fetch_first(url)
+
+      assert %TypeError{cause: :closed} =
+               catch_exit(await(fetch(url, method: "POST", body: "data")))
     end
 
     # The server answers the first request on a connection, and answers

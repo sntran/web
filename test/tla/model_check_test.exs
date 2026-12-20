@@ -1082,6 +1082,30 @@ defmodule Web.TLA.ModelCheckTest do
     end
   end
 
+  describe "RequestRetry" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("RequestRetry"))
+    end
+
+    # RFC 9110, section 9.2.2: the server can have done the first attempt.
+    test "a request that is not idempotent and goes again after its write is found" do
+      assert_violates(SpecModel.check("RequestRetry", bug("retry_after_write")), "AtMostOnce")
+    end
+
+    # A server that closes each idle connection of the pool gets the
+    # request one time for each connection.
+    test "new attempts with no limit are found" do
+      assert_violates(SpecModel.check("RequestRetry", bug("no_retry_limit")), "RetryLimit")
+    end
+
+    test "a request that the server did not get and that does not go again is found" do
+      assert_violates(
+        SpecModel.check("RequestRetry", bug("idempotent_only")),
+        "FailsOnlyWhenUnsafe"
+      )
+    end
+  end
+
   describe "RequestFraming" do
     test "the design has all its properties" do
       assert_holds(SpecModel.check("RequestFraming"))

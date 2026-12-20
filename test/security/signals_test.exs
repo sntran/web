@@ -758,7 +758,8 @@ defmodule Web.Security.SignalsTest do
     end
 
     # The store of the reasons is on the node of the signal: a read makes one
-    # call to the process of a signal on a different node.
+    # call to the process of a signal on a different node. After the stop of
+    # that process, the read makes one call to the store of that node.
     @tag :cluster
     test "reads a signal on a different node with a call to its process" do
       {_peer, node} = Web.TestCluster.start_peer()
@@ -773,9 +774,8 @@ defmodule Web.Security.SignalsTest do
 
       assert :erpc.call(node, AbortController, :abort, [controller, :remote]) == :ok
       assert AbortSignal.aborted?(signal)
-
-      assert %Web.DOMException{name: "AbortError"} =
-               catch_error(AbortSignal.throw_if_aborted(signal))
+      assert catch_error(AbortSignal.throw_if_aborted(signal)) == :remote
+      assert AbortSignal.reason(signal) == :remote
     end
   end
 

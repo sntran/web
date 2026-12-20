@@ -1050,7 +1050,18 @@ defmodule Web.AbortSignal do
   # linger time. After that time, or for a signal that stopped with no
   # abort, the reason is the default reason.
   defp receive_signal_reason(%__MODULE__{ref: ref, pid: pid, reason: fallback}) do
-    Reasons.get(ref, pid) || fallback || default_reason()
+    stored_reason(ref, pid) || fallback || default_reason()
+  end
+
+  # The store of the reasons is on the node of the process of the signal:
+  # a signal on a different node gets one more call, only after its
+  # process stopped. A node that is not available has no reason.
+  defp stored_reason(ref, pid) when node(pid) == node(), do: Reasons.get(ref, pid)
+
+  defp stored_reason(ref, pid) do
+    :erpc.call(node(pid), Reasons, :get, [ref, pid])
+  catch
+    :error, {:erpc, _reason} -> nil
   end
 
   @doc false

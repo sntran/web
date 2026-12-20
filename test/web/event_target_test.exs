@@ -50,7 +50,13 @@ defmodule Web.EventTargetTest do
         send(test, {event, self(), Web.Event.current_target(event)})
       end)
 
-      :ok = Runner.run_task(system.runner, task(system, {__MODULE__, :build_event, ["made", 7]}))
+      :ok =
+        Runner.run_task(
+          system.runner,
+          system.gate,
+          task(system, {__MODULE__, :build_event, ["made", 7]})
+        )
+
       runner = system.runner
       assert_receive {%Web.CustomEvent{type: "made", detail: 7} = event, ^runner, %Target{}}
       # The listener process fires the event: the event stays trusted.
@@ -60,6 +66,7 @@ defmodule Web.EventTargetTest do
       :ok =
         Runner.run_task(
           system.runner,
+          system.gate,
           task(system, {__MODULE__, :build_event, ["made", 8]}, {self(), :one})
         )
 
@@ -77,6 +84,7 @@ defmodule Web.EventTargetTest do
       :ok =
         Runner.run_task(
           system.runner,
+          system.gate,
           task(system, {__MODULE__, :build_nothing, []}, {self(), :none})
         )
 
@@ -87,6 +95,7 @@ defmodule Web.EventTargetTest do
           :ok =
             Runner.run_task(
               system.runner,
+              system.gate,
               task(system, {__MODULE__, :build_failure, []}, {self(), :failed})
             )
 
@@ -113,12 +122,19 @@ defmodule Web.EventTargetTest do
       :ok =
         Runner.run_task(
           system.runner,
+          system.gate,
           task(system, {__MODULE__, :build_event, ["made", 1]}, {self(), :one})
         )
 
       assert_receive {:event_returned, :one}
 
-      :ok = Runner.run_task(system.runner, task(system, {__MODULE__, :build_event, ["made", 2]}))
+      :ok =
+        Runner.run_task(
+          system.runner,
+          system.gate,
+          task(system, {__MODULE__, :build_event, ["made", 2]})
+        )
+
       _state = :sys.get_state(system.runner)
       refute_received %Web.CustomEvent{}
     end
@@ -134,7 +150,7 @@ defmodule Web.EventTargetTest do
       assert {:messages, []} = Process.info(runner, :messages)
 
       Process.unlink(runner)
-      :ok = Runner.stop(runner)
+      :ok = Runner.stop(runner, system.gate)
       assert_receive {:DOWN, ^monitor, :process, ^runner, :normal}
       # The store stops with the listener process.
       assert_receive {:DOWN, ^store_monitor, :process, _store, :normal}

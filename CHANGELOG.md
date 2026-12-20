@@ -3706,6 +3706,15 @@ All notable changes to this project are documented in this file.
   message. `tla/AbortSignal.tla` has the action Read, the invariant
   ReadIsRight, and the bug values "sweep_running" and
   "read_no_alive_check" (audit M-8).
+- The listener process of a `Web.MessagePort` and of a
+  `Web.BroadcastChannel`, and the callback process of the
+  `Web.PerformanceObserver` callbacks, run a task, and stop, only with the
+  key of their owner. Before, each process
+  that knew the pid could give it a task: the process ran the function of
+  the task, and fired its event as a trusted event. A cast `:stop` from
+  each process stopped the events of the port. Now a task and a stop
+  without the key have no effect. The key is the gate of the target, that
+  only the owner has (audit second-pass Informational 3).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

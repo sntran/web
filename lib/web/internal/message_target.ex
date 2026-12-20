@@ -88,7 +88,7 @@ defmodule Web.Internal.MessageTarget do
   @spec close(t()) :: :ok
   def close(%__MODULE__{listener: listener, gate: gate}) do
     :atomics.put(gate, 1, 1)
-    Runner.stop(listener)
+    Runner.stop(listener, gate)
   end
 
   @doc """
@@ -120,7 +120,7 @@ defmodule Web.Internal.MessageTarget do
   def run(%__MODULE__{} = target, build, snapshot, reply_to \\ nil) do
     task = %{build: build, snapshot: snapshot, target: target.handle, store: target.store}
     task = if reply_to, do: Map.put(task, :reply_to, reply_to), else: task
-    Runner.run_task(target.listener, task)
+    Runner.run_task(target.listener, target.gate, task)
   end
 
   # ---------------------------------------------------------------------------

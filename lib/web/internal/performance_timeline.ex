@@ -681,7 +681,7 @@ defmodule Web.Internal.PerformanceTimeline do
   @impl true
   def terminate(_reason, state) do
     :atomics.put(state.gate, 1, 1)
-    if state.runner, do: Runner.stop(state.runner)
+    if state.runner, do: Runner.stop(state.runner, state.gate)
   end
 
   # ---------------------------------------------------------------------------
@@ -743,7 +743,7 @@ defmodule Web.Internal.PerformanceTimeline do
 
         state = start_runner(state)
 
-        Runner.run_task(state.runner, %{
+        Runner.run_task(state.runner, state.gate, %{
           build: {__MODULE__, function, [timeline(state)]},
           snapshot: %Snapshot{},
           target: nil,

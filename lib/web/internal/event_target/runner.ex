@@ -17,6 +17,11 @@ defmodule Web.Internal.EventTarget.Runner do
   # is not 0, the process drops each event that it did not start. The owner
   # of a target closes the gate to stop the events immediately, also when
   # the mailbox of this process has events.
+  #
+  # The gate is also the key of the process: a task and a stop must have
+  # it. Only the owner of the target has the gate, thus a different process
+  # cannot fire a trusted event, or stop the events of the target. The
+  # process ignores each other message.
 
   use GenServer
 
@@ -43,15 +48,18 @@ defmodule Web.Internal.EventTarget.Runner do
   @spec start_link(:atomics.atomics_ref()) :: GenServer.on_start()
   def start_link(gate), do: GenServer.start_link(__MODULE__, gate)
 
-  @doc "Adds a task to the events of the target. Does not wait."
-  @spec run_task(pid(), task()) :: :ok
-  def run_task(pid, %{build: {_module, _function, _args}} = task) when is_pid(pid) do
-    GenServer.cast(pid, {:task, task})
+  @doc "Adds a task to the events of the target. `gate` is the key. Does not wait."
+  @spec run_task(pid(), :atomics.atomics_ref(), task()) :: :ok
+  def run_task(pid, gate, %{build: {_module, _function, _args}} = task) when is_pid(pid) do
+    GenServer.cast(pid, {:task, gate, task})
   end
 
-  @doc "Stops the process after the event that it does now. Does not wait."
-  @spec stop(pid()) :: :ok
-  def stop(pid) when is_pid(pid), do: GenServer.cast(pid, :stop)
+  @doc """
+  Stops the process after the event that it does now. `gate` is the key.
+  Does not wait.
+  """
+  @spec stop(pid(), :atomics.atomics_ref()) :: :ok
+  def stop(pid, gate) when is_pid(pid), do: GenServer.cast(pid, {:stop, gate})
 
   @impl true
   def init(gate) do
@@ -60,7 +68,7 @@ defmodule Web.Internal.EventTarget.Runner do
   end
 
   @impl true
-  def handle_cast({:task, task}, gate) do
+  def handle_cast({:task, gate, task}, gate) do
     if :atomics.get(gate, 1) == 0 do
       Snapshot.run(task.snapshot, fn -> fire(task) end)
       reply(task, :event_done)
@@ -71,7 +79,10 @@ defmodule Web.Internal.EventTarget.Runner do
     {:noreply, gate}
   end
 
-  def handle_cast(:stop, gate), do: {:stop, :normal, gate}
+  def handle_cast({:stop, gate}, gate), do: {:stop, :normal, gate}
+
+  # A task or a stop with no key.
+  def handle_cast(_request, gate), do: {:noreply, gate}
 
   # A listener can send a message to this process. No code takes it.
   @impl true

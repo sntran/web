@@ -941,6 +941,67 @@ defmodule Web.Security.SignalsTest do
     end
   end
 
+  # ---------------------------------------------------------------------------
+  # The listener process of a message port (audit second-pass Informational 3)
+  # ---------------------------------------------------------------------------
+
+  # The function of a forged task: it sends a message to the test, and
+  # makes no event.
+  def forged_build(test) do
+    send(test, :forged)
+    nil
+  end
+
+  describe "the listener process of a message port" do
+    # Before the fix, each process could give a task to the listener process
+    # of a port or a channel: the process ran the function of the task, and
+    # fired its event as a trusted event. A cast :stop from each process
+    # stopped the events of the port.
+    property "runs a task and stops only with the key of its owner" do
+      test = self()
+      %{port1: port1, port2: port2} = Web.MessageChannel.new()
+
+      Web.EventTarget.add_event_listener(port2, "message", fn event ->
+        send(test, {:message, event.data})
+      end)
+
+      Web.MessagePort.start(port2)
+      listener = :sys.get_state(port2.address).target.listener
+
+      task = %{
+        build: {__MODULE__, :forged_build, [test]},
+        snapshot: %Web.AsyncContext.Snapshot{},
+        target: nil,
+        store: nil
+      }
+
+      wrong_key = one_of([constant(:atomics.new(1, signed: false)), constant(make_ref()), term()])
+
+      check all(
+              messages <-
+                list_of(
+                  one_of([
+                    constant({:cast, {:task, task}}),
+                    map(wrong_key, &{:cast, {:task, &1, task}}),
+                    constant({:cast, :stop}),
+                    map(wrong_key, &{:cast, {:stop, &1}}),
+                    tuple({constant(:cast), term()}),
+                    tuple({constant(:info), term()})
+                  ]),
+                  max_length: 6
+                ),
+              max_runs: 50
+            ) do
+        for message <- messages, do: deliver(listener, message)
+
+        refute_received :forged
+        assert Process.alive?(listener)
+        Web.MessagePort.post_message(port1, :ping)
+        assert_receive {:message, :ping}
+      end
+    end
+  end
+
   defp assert_down_when_owner_gone(target) do
     # The store got the stop of its owner. A message `:timeout` from a
     # different process does not stop it.

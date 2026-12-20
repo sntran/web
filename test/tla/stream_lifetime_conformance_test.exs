@@ -106,6 +106,11 @@ defmodule Web.TLA.StreamLifetimeConformanceTest do
     end
   end
 
+  # The reader lock of the stream: `:ok`, or the error.
+  defp lock(pid) do
+    with {:ok, _lock} <- ReadableStream.__get_reader__(pid), do: :ok
+  end
+
   # ---------------------------------------------------------------------------
   # One operation, on the real stream and on the specification
   # ---------------------------------------------------------------------------
@@ -148,11 +153,6 @@ defmodule Web.TLA.StreamLifetimeConformanceTest do
     else
       {model, queue}
     end
-  end
-
-  # The reader lock of the stream: `:ok`, or the error.
-  defp lock(pid) do
-    with {:ok, _lock} <- ReadableStream.__get_reader__(pid), do: :ok
   end
 
   defp run({:unlock, proc}, model, queue, system) do

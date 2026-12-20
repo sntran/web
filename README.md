@@ -506,6 +506,7 @@ backpressure.
 | --- | --- | --- |
 | `config :web, max_body_size: bytes` | `:infinity` (no limit) | The largest body, after the content decoding, that a read of all the bytes takes: `array_buffer/1`, `blob/1`, `bytes/1`, `form_data/1`, `json/1`, and `text/1`. For `multipart/form-data`, the limit applies to all the bytes that the parser of the form takes, also the entries that it keeps in memory for a later call. A larger body rejects the read with `Web.TypeError`, and the read cancels the body: the connection closes, and the decoder stops. With no setting, the parser of a live form can keep in memory up to the size of the body for entries that a caller did not ask for yet, for example the entries before the last entry when the caller asks for the last entry first. |
 | `config :web, max_content_codings: count` | 5 | The largest number of content codings in the headers `Content-Encoding` of a response, also codings that the library does not know. A response with more codings is a network error: `fetch` rejects with `Web.TypeError`, and the field `cause` is `:too_many_content_codings`. curl has the same limit. |
+| `config :web, max_brotli_windows: bytes` | 33554432 (32 MiB) | The largest sum of the windows of the `br` codings of a response. The first byte of each brotli stream gives the size of its window: 16 MiB at most. Thus the default accepts two `br` codings with the largest window. A larger sum is a network error: a read of the body rejects with `Web.TypeError`. The brotli decoder in Elixir keeps 1.25 times each window at most, thus approximately 40 MiB for the codings of a response by default. `:infinity` gives no limit. A `DecompressionStream` has no such limit: its stages are the choice of the caller. |
 
 A connection of HTTP/2 that the requests share does not stop for one
 request. There, the window of a stream goes back to the server only for
@@ -688,7 +689,11 @@ do not change. A request with no header `accept-encoding` sends the codings
 that the library can decode. A body with a coding that the library does
 not know is not changed. The window of `zstd` is 8 MiB at most, as RFC 9659
 specifies for HTTP: a frame with a larger window is not valid, and a read
-of the body rejects with `Web.TypeError`.
+of the body rejects with `Web.TypeError`. The window of `br` is 16 MiB at
+most (RFC 7932), and the first byte of each brotli stream gives its size.
+The setting `:max_brotli_windows` limits the sum of the windows of the `br`
+codings of a response: see the table of settings in "Zero-Buffer
+Streaming".
 
 The default decoder of brotli is in Elixir. It is approximately 5 to 7
 times slower than the C decoder of brotli: on one core it gives 30 to 45 MB

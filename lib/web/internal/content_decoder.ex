@@ -31,6 +31,11 @@ defmodule Web.Internal.ContentDecoder do
   #   * The window of `zstd` is 8 MiB at most, as RFC 9659 (section 3)
   #     specifies for HTTP. A frame with a larger window is not valid. The
   #     default of the module `:zstd` is 128 MiB.
+  #   * The sum of the windows of the `br` codings of a response is
+  #     `Web.Application.max_brotli_windows/0` at most (32 MiB by default).
+  #     The window of one brotli stream is 16 MiB at most (RFC 7932), thus
+  #     each stacked coding can add 16 MiB to the memory of the decoder.
+  #     See `add_input/3`.
   #   * One pull does a limited quantity of work, whatever the number of
   #     stages: see "The work of a pull". Thus the caller can answer its
   #     other messages, for example an abort, between two pulls.
@@ -45,8 +50,10 @@ defmodule Web.Internal.ContentDecoder do
 
   defmodule Error do
     @moduledoc false
-    # The reason is `:invalid` for data that is not valid, and `:incomplete`
-    # for data that ends before the end of its compressed form.
+    # The reason is `:invalid` for data that is not valid, `:incomplete`
+    # for data that ends before the end of its compressed form, and
+    # `{:max_brotli_windows, limit}` for brotli windows larger than the
+    # setting.
     defexception [:message, :coding, :reason]
   end
 
@@ -198,7 +205,16 @@ defmodule Web.Internal.ContentDecoder do
 
   # The codings are in the sequence in which the server applied them. The
   # decoder removes the last one first.
-  defp stages(codings), do: codings |> Enum.reverse() |> Enum.map(&stage/1)
+  defp stages(codings) do
+    limit = Web.Application.max_brotli_windows()
+
+    codings
+    |> Enum.reverse()
+    |> Enum.map(fn
+      "br" -> brotli_stage("br", false, limit)
+      coding -> stage(coding)
+    end)
+  end
 
   @doc """
   Makes the decoder of a format of the Compression Standard, for
@@ -208,7 +224,7 @@ defmodule Web.Internal.ContentDecoder do
   raise.
   """
   @spec format(String.t()) :: [map()]
-  def format("brotli"), do: [brotli_stage("brotli", true)]
+  def format("brotli"), do: [brotli_stage("brotli", true, :infinity)]
   def format("gzip"), do: [zlib_stage("gzip", 31, true)]
   def format("deflate"), do: [zlib_stage("deflate", 15, true)]
   def format("deflate-raw"), do: [zlib_stage("deflate-raw", -15, true)]
@@ -221,8 +237,6 @@ defmodule Web.Internal.ContentDecoder do
   defp stage("deflate") do
     %{coding: "deflate", kind: :deflate, buffer: <<>>, input: :queue.new(), ended?: false}
   end
-
-  defp stage("br"), do: brotli_stage("br", false)
 
   # The context refuses a frame with a window larger than 8 MiB: the
   # stream raises, and the stage gives "not valid". The parameter
@@ -243,8 +257,10 @@ defmodule Web.Internal.ContentDecoder do
   end
 
   # A strict stage refuses data after the end of the compressed data, and an
-  # empty input. An HTTP body has no such rule.
-  defp brotli_stage(coding, strict?) do
+  # empty input. An HTTP body has no such rule. The window of the stage
+  # comes from its first byte, and `limit` is the largest sum of the windows
+  # of the stage and the brotli stages before it: see `add_input/3`.
+  defp brotli_stage(coding, strict?, limit) do
     stage = %{
       coding: coding,
       kind: :brotli,
@@ -254,6 +270,8 @@ defmodule Web.Internal.ContentDecoder do
       input: :queue.new(),
       ended?: false,
       done?: false,
+      window: nil,
+      limit: limit,
       # The work that the next piece counts: see `owe/2`, and
       # `pull_native/1`.
       debt: 0
@@ -292,10 +310,18 @@ defmodule Web.Internal.ContentDecoder do
     }
   end
 
-  @doc "Gives a chunk of the body to the decoder."
+  @doc """
+  Gives a chunk of the body to the decoder. A chunk that the decoder
+  refuses at once gives a decoder whose next pull raises.
+  """
   @spec push([map()], binary()) :: [map()]
   def push([%{kind: :failed}] = failed, _data), do: failed
-  def push([first | rest], data), do: [add_input(first, data) | rest]
+
+  def push([first | rest] = stages, data) do
+    [add_input(first, data, 0) | rest]
+  rescue
+    error in Error -> [%{kind: :failed, error: error, stages: stages}]
+  end
 
   @doc """
   Closes the zlib handles of a decoder that stops before its end. A handle
@@ -425,8 +451,50 @@ defmodule Web.Internal.ContentDecoder do
       end
   end
 
-  defp add_input(stage, <<>>), do: stage
-  defp add_input(stage, data), do: %{stage | input: :queue.in(data, stage.input)}
+  # A stage takes its input in a queue. `windows` is the sum of the windows
+  # of the brotli stages before it.
+  #
+  # The first byte of a brotli stream gives the size of its window (RFC
+  # 7932, section 9.1), and the decoder keeps up to that size of its
+  # output. Thus stacked `br` codings can make a small body keep 16 MiB for
+  # each coding. A brotli stage checks the sum of the windows when it takes
+  # its first byte, before it decodes. The stages before it took their
+  # first bytes earlier: they gave the data of this stage.
+  defp add_input(stage, <<>>, _windows), do: stage
+
+  defp add_input(%{window: nil} = stage, <<first, _rest::binary>> = data, windows) do
+    window = window_size(<<first>>)
+
+    if windows + window > stage.limit do
+      raise Error,
+        message:
+          "The windows of the br codings are larger than the setting " <>
+            "max_brotli_windows (#{stage.limit} bytes).",
+        coding: stage.coding,
+        reason: {:max_brotli_windows, stage.limit}
+    end
+
+    add_input(%{stage | window: window}, data, windows)
+  end
+
+  defp add_input(stage, data, _windows), do: %{stage | input: :queue.in(data, stage.input)}
+
+  defp windows(stages) do
+    Enum.reduce(stages, 0, fn
+      %{window: window}, sum -> sum + window
+      _stage, sum -> sum
+    end)
+  end
+
+  # The bits of the first byte, from the low bit up: see RFC 7932, section
+  # 9.1. The size is the window bits (WBITS) of the stream. The large window
+  # of RFC 9841 (the bits 0010001) is not RFC 7932: the decoder refuses it,
+  # and its size is 0 here.
+  defp window_size(<<_rest::7, 0::1>>), do: (1 <<< 16) - 16
+  defp window_size(<<_rest::4, n::3, 1::1>>) when n > 0, do: (1 <<< (17 + n)) - 16
+  defp window_size(<<_rest::1, 0::3, 0::3, 1::1>>), do: (1 <<< 17) - 16
+  defp window_size(<<_rest::1, 1::3, 0::3, 1::1>>), do: 0
+  defp window_size(<<_rest::1, m::3, 0::3, 1::1>>), do: (1 <<< (8 + m)) - 16
 
   # One step of the chain: one step of the last stage. A last stage that
   # needs input gets one piece of the stage before it, from one step of
@@ -456,7 +524,7 @@ defmodule Web.Internal.ContentDecoder do
   end
 
   defp feed(last, {:piece, piece, cost, before}),
-    do: {:work, cost, [add_input(last, piece) | before]}
+    do: {:work, cost, [add_input(last, piece, windows(before)) | before]}
 
   defp feed(last, {:work, cost, before}), do: {:work, cost, [last | before]}
   defp feed(last, {:more, before}), do: {:more, [last | before]}

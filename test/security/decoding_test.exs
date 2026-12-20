@@ -1,6 +1,7 @@
 defmodule Web.Security.DecodingTest do
   # The reproductions of the audit of the content codings of a response
-  # body (FB-1, FB-2, FB-3, FB-4) and of the brotli decoder (FB-9).
+  # body (FB-1, FB-2, FB-3, FB-4) and of the brotli decoder (FB-9, and the
+  # stacked windows of L-12 with FB-3).
   #
   # Each test asserts the safe behavior. A malicious server is a `:gen_tcp`
   # listener of the test.
@@ -14,6 +15,7 @@ defmodule Web.Security.DecodingTest do
   import ExUnit.CaptureLog
 
   alias Web.Test.ScriptedIterator
+  alias Web.TestBrotliBomb, as: Bomb
   alias Web.TestBrotliWriter, as: B
 
   @mib 1_048_576
@@ -356,6 +358,42 @@ defmodule Web.Security.DecodingTest do
           assert grown < 64 * @mib,
                  "A body of #{byte_size(body)} bytes makes the client keep #{grown} bytes"
       end
+    end
+  end
+
+  # The audit finding L-12: each brotli stream has a window of 16 MiB, and
+  # each stream but the last gives 24 MiB, thus each decoder but the last
+  # fills its window. The last stream gives "hello", and no stream ends: a
+  # later coding that ends drops the earlier codings.
+  describe "FB-3: the windows of stacked br codings" do
+    test "5 br codings with a body of 184 bytes do not make the client keep 4 windows" do
+      body = Bomb.stack(List.duplicate(24, 5), "hello", fill: true, end: false)
+      codings = Enum.join(List.duplicate("br", 5), ", ")
+      {url, server} = serve(open_response([{"content-encoding", codings}], body))
+
+      :erlang.garbage_collect()
+      before = :erlang.memory(:total)
+      promise = fetch(url)
+      {:fulfilled, response} = Web.Promise.wait(promise)
+      reader = ReadableStream.get_reader(response.body)
+      outcome = Web.Promise.wait(ReadableStreamDefaultReader.read(reader))
+
+      # A decoder copies its window to a new binary, and gives copies of
+      # its output: the old binaries stay until the next garbage collection
+      # of the process. The test measures the binaries that the process
+      # keeps.
+      :erlang.garbage_collect(promise.pid)
+      grown = :erlang.memory(:total) - before
+      send(server, :close)
+      stop_request(promise)
+
+      # The setting `:max_brotli_windows` (32 MiB by default) limits the
+      # sum of the windows: the decoder keeps 1.25 times that sum at most.
+      assert match?({:rejected, %Web.TypeError{}}, outcome) or
+               match?({:fulfilled, %{value: _chunk}}, outcome)
+
+      assert grown < 48 * @mib,
+             "A body of #{byte_size(body)} bytes makes the client keep #{grown} bytes"
     end
   end
 

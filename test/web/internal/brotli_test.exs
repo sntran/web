@@ -122,6 +122,33 @@ defmodule Web.Internal.BrotliTest do
     end
   end
 
+  # Runs the decoder to the end. Returns the size of the output, and the
+  # largest history after a piece. Each piece has only zeros.
+  defp history_runs(decoder, limit, output, largest) do
+    case run(decoder, limit) do
+      {:output, piece, decoder} ->
+        assert piece == :binary.copy(<<0>>, byte_size(piece))
+        largest = max(largest, byte_size(decoder.hist))
+        history_runs(decoder, limit, output + byte_size(piece), largest)
+
+      {:end, _decoder} ->
+        {output, largest}
+    end
+  end
+
+  # A stream with one meta-block of `size` zeros (2,119 at least): one
+  # literal 0, and a copy of `size - 1` bytes at the distance 1.
+  defp zeros_stream(wbits, size) do
+    {literal, _literals} = B.simple([0], 256)
+    {command, commands} = B.simple([399], 704)
+    {distance, distances} = B.simple([16], 64)
+
+    B.bytes([
+      [B.window(wbits), B.header(true, size), B.one_of_each(literal, command, distance)],
+      [B.symbol(commands, 399), {size - 1 - 2118, 24}, B.symbol(distances, 16), {0, 1}]
+    ])
+  end
+
   defp split(binary, sizes) do
     {chunks, rest} =
       Enum.reduce(sizes, {[], binary}, fn size, {chunks, rest} ->
@@ -384,6 +411,26 @@ defmodule Web.Internal.BrotliTest do
       expected = start <> binary_part(start, byte_size(start) - 1000, 5)
       assert decode([B.bytes(fields)]) == {{:end, 0}, expected}
       assert decode([B.bytes(fields)], 5000) == {{:end, 0}, expected}
+    end
+
+    # The decoder keeps the window, and a quarter of the window (64 KiB at
+    # least) before it copies the window to a new binary. Each piece can add
+    # its size to that.
+    property "keeps a window and a quarter at most, after each piece" do
+      check all(
+              wbits <- integer(16..22),
+              factor <- float(min: 1.3, max: 3.0),
+              limit <- member_of([4_096, 65_536]),
+              max_runs: 20
+            ) do
+        window = (1 <<< wbits) - 16
+        size = round(factor * (window + 65_536))
+        decoder = Decoder.append(Decoder.new(), zeros_stream(wbits, size))
+        {output, largest} = history_runs(decoder, limit, 0, 0)
+
+        assert output == size
+        assert largest <= window + max(div(window, 4), 65_536)
+      end
     end
 
     test "copies the words of the static dictionary" do

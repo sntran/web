@@ -259,6 +259,7 @@ defmodule Web.Dispatcher.HTTP.Exchange do
     # The pool and the shared connection of the origin read the idle time
     # when they start.
     _limit = Web.Application.max_content_codings()
+    _windows = Web.Application.max_brotli_windows()
     _idle = Web.Application.pool_idle_timeout()
     head_limit = Web.Application.headers_timeout()
 

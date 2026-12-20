@@ -2965,6 +2965,23 @@ All notable changes to this project are documented in this file.
   dropped data. The specification `tla/DecoderWork.tla` has the new rule:
   the decode ends, or it waits for a read. (audit Informational 15)
 
+- The new setting `:max_brotli_windows` limits the sum of the windows of
+  the `br` codings of a response: 32 MiB by default, thus two codings with
+  the largest window of RFC 7932 (16 MiB). The first byte of each brotli
+  stream gives the size of its window, and the decoder checks the sum
+  before it decodes the stream. A larger sum is a network error: a read of
+  the body rejects with `Web.TypeError`. A value that is not a positive
+  integer or `:infinity` rejects the request with `ArgumentError` as the
+  cause. A `DecompressionStream` has no such limit. The brotli decoder in
+  Elixir also copies its window to a new binary after a quarter of the
+  window, not after a half: it keeps 1.25 windows at most, not 1.5. Before,
+  a body of 184 bytes with five `br` codings made the decoders keep 72 MiB
+  for the first read, which gave 5 bytes. Now the third coding is a
+  network error, and the client keeps 16 MiB. The client keeps
+  approximately 40 MiB at most for the `br` codings of a response. Text
+  with long copies decodes up to 25% slower (450 to 340 MB/s); usual text
+  (55 MB/s) decodes at the same speed. (audit L-12)
+
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a
   task of that event loop, as the steps "processResponse" of the Fetch

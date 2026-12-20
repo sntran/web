@@ -370,12 +370,15 @@ defmodule Web.Internal.Brotli.Decoder do
     {:output, piece, trim(%{state | out: out + size})}
   end
 
-  # The window becomes a new binary only after the history grew by half of
-  # the window, thus the decoder copies each byte a small number of times.
+  # The window becomes a new binary only after the history grew by a
+  # quarter of the window (64 KiB at least). Thus the decoder keeps 1.25
+  # windows and one piece at most, and copies each byte of the output
+  # approximately 4 times. A smaller part makes more copies: with 64 KiB, a
+  # window of 16 MiB makes the decoder approximately 15 times slower.
   defp trim(%{hist: hist, window: window, base: base} = state) do
     size = byte_size(hist)
 
-    if size > window + max(div(window, 2), 65_536) do
+    if size > window + max(div(window, 4), 65_536) do
       kept = :binary.copy(binary_part(hist, size - window, window))
       %{state | hist: kept, base: base + size - window}
     else

@@ -415,6 +415,59 @@ defmodule Web.FetchContentEncodingTest do
     end
   end
 
+  # The first byte of each brotli stream gives the size of its window: 16
+  # MiB at most (WBITS 24).
+  describe "the setting max_brotli_windows" do
+    test "is 32 MiB by default: two br codings with the largest window, not three",
+         %{base: base} do
+      assert Web.Application.max_brotli_windows() == 33_554_432
+      two = Bomb.stack([24, 24], "two")
+      url = serve(base, %{headers: [{"content-encoding", "br, br"}], chunks: {:full, two}})
+      assert text(url) == "two"
+
+      three = Bomb.stack([24, 24, 10], "three")
+      url = serve(base, %{headers: [{"content-encoding", "br, br, br"}], chunks: {:full, three}})
+      error = catch_exit(text(url))
+
+      assert %TypeError{
+               message: "The response body cannot be decoded.",
+               cause: %ContentDecoder.Error{reason: {:max_brotli_windows, 33_554_432}} = cause
+             } = error
+
+      assert cause.message ==
+               "The windows of the br codings are larger than the setting " <>
+                 "max_brotli_windows (33554432 bytes)."
+    end
+
+    test "changes the limit, and a value that is not valid rejects the request", %{base: base} do
+      five = Bomb.stack(List.duplicate(24, 5), "five")
+      header = Enum.join(List.duplicate("br", 5), ", ")
+      url = serve(base, %{headers: [{"content-encoding", header}], chunks: {:full, five}})
+      set_env(:max_brotli_windows, :infinity)
+      assert text(url) == "five"
+
+      Application.put_env(:web, :max_brotli_windows, 1_008)
+
+      small =
+        serve(base, %{
+          headers: [{"content-encoding", "br"}],
+          chunks: {:full, Bomb.stack([10], "a")}
+        })
+
+      assert text(small) == "a"
+      assert %TypeError{cause: %ContentDecoder.Error{}} = catch_exit(text(url))
+
+      for value <- [0, -1, 1.5, "1"] do
+        Application.put_env(:web, :max_brotli_windows, value)
+        error = catch_exit(await(fetch(small)))
+        assert %TypeError{cause: %ArgumentError{message: message}} = error
+
+        assert message =~
+                 "The setting :max_brotli_windows of :web must be a positive integer or :infinity"
+      end
+    end
+  end
+
   describe "a zstd response" do
     test "with a window larger than 8 MiB gives a TypeError to the reader", %{base: base} do
       # RFC 9659: the window of zstd in HTTP is 8 MB at most. The frame has

@@ -238,9 +238,9 @@ defmodule Web.BroadcastChannelTest do
          %{name: name} do
       test = self()
       request_id = Variable.new(name: "request_id")
-      Logger.metadata(receiver: "test")
+      :logger.update_process_metadata(%{receiver: "test"})
       receiver = open(name)
-      Logger.metadata(receiver: "later")
+      :logger.update_process_metadata(%{receiver: "later"})
 
       BroadcastChannel.onmessage(receiver, fn _event ->
         request = Web.Request.new("http://127.0.0.1:1/")
@@ -254,7 +254,7 @@ defmodule Web.BroadcastChannelTest do
 
       # The sender is a different process with a different context.
       spawn_link(fn ->
-        Logger.metadata(session: "secret-session-id")
+        :logger.update_process_metadata(%{session: "secret-session-id"})
         Process.put(:"$callers", [test])
         signal = Web.AbortSignal.abort(:sender_gone)
         sender = BroadcastChannel.new(name)

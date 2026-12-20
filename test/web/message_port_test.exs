@@ -233,7 +233,7 @@ defmodule Web.MessagePortTest do
   # Runs `fun` in a process with a different context: a value of the
   # variable, Logger metadata, a list `$callers`, and an aborted signal.
   defp in_sender_context(variable, fun) do
-    Logger.metadata(session: "secret-session-id")
+    :logger.update_process_metadata(%{session: "secret-session-id"})
     Process.put(:"$callers", [self()])
     signal = Web.AbortSignal.abort(:sender_gone)
 
@@ -410,9 +410,9 @@ defmodule Web.MessagePortTest do
     end
 
     test "the listener runs in the empty async context, with the Logger metadata of the receiver" do
-      Logger.metadata(receiver: "test")
+      :logger.update_process_metadata(%{receiver: "test"})
       {port1, port2} = channel()
-      Logger.metadata(receiver: "later")
+      :logger.update_process_metadata(%{receiver: "later"})
       test = self()
       request_id = Variable.new(name: "request_id")
       MessagePort.onmessage(port2, fn _event -> send(test, listener_context(request_id)) end)
@@ -427,7 +427,7 @@ defmodule Web.MessagePortTest do
     end
 
     test "a transferred port runs its listeners with the Logger metadata of the port that got it" do
-      Logger.metadata(receiver: "test")
+      :logger.update_process_metadata(%{receiver: "test"})
       {port1, port2} = channel()
       test = self()
       request_id = Variable.new(name: "request_id")
@@ -436,7 +436,7 @@ defmodule Web.MessagePortTest do
       # A different process makes a channel, and sends one port of it.
       maker =
         spawn_link(fn ->
-          Logger.metadata(receiver: "maker")
+          :logger.update_process_metadata(%{receiver: "maker"})
           %{port1: other1, port2: other2} = MessageChannel.new()
           MessagePort.post_message(port1, other2, [other2])
           send(test, {:other1, other1})

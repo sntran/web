@@ -41,15 +41,16 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # content decoder: the pulls of one drain share the budget of one pull,
   # and the budget counts the steps of the brotli decoder also. A drain
   # that spent its budget sends the message `@decode` to the process, and
-  # the next pull comes when the process handles that message. Thus the process answers the messages that came first, for
-  # example an abort, between two pulls. While the decoder has this work,
-  # the process does not read its socket: the decoder keeps one message of
-  # the network at most. While no reader waits for the body, the process
-  # counts the drains that did work and gave no piece. After `@max_idle`
-  # such drains, the decoder waits for a reader: no message `@decode` comes
-  # until `read/0`. Thus a body whose decode gives no output, for example
-  # data that a later coding drops, does not use the processor while no
-  # reader waits. See `tla/DecoderWork.tla`.
+  # the next pull comes when the process handles that message. Thus the
+  # process answers the messages that came first, for example an abort,
+  # between two pulls. While the decoder has this work, the process does
+  # not read its socket: the decoder keeps one message of the network at
+  # most. While no reader waits for the body, the process counts the
+  # drains that did work and gave no piece. After `@max_idle` such drains,
+  # the decoder waits for a reader: no message `@decode` comes until
+  # `read/0`. Thus a body whose decode gives no output, for example data
+  # that a later coding drops, does not use the processor while no reader
+  # waits. See `tla/DecoderWork.tla`.
   #
   # ## The time limits
   #

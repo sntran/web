@@ -3001,6 +3001,14 @@ All notable changes to this project are documented in this file.
   name. The library does not raise a `Web.TypeError` for the two options
   together: the error would stop the process of the request. The docs of
   `Web.Socket` and the README now tell this. (audit L-19)
+- The HTTP server of `examples/demo.exs` and the servers of three tests
+  (`test/tla/decoder_work_conformance_test.exs`,
+  `test/web/fetch_content_encoding_test.exs`, and
+  `test/security/decoding_test.exs`) now listen only on 127.0.0.1, as
+  the other servers of the repository. Before, they listened on all the
+  network interfaces: a host of the same network could connect while
+  the demo or the tests ran, and the path `/slow` of the demo sends
+  bytes with no end. (audit L-16)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

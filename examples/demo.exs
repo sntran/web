@@ -11,7 +11,9 @@ defmodule Demo.Server do
   # An HTTP server with two paths. "/slow" sends one line each 100 ms, with
   # no end. Each other path sends three lines.
   def start do
-    {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+    {:ok, listen} =
+      :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
     {:ok, port} = :inet.port(listen)
     spawn(fn -> accept(listen) end)
     "http://127.0.0.1:#{port}"

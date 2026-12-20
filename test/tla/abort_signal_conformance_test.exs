@@ -276,7 +276,7 @@ defmodule Web.TLA.AbortSignalConformanceTest do
 
       started = System.monotonic_time(:millisecond)
       assert AbortController.abort(system.controller, :my_reason) == :ok
-      reason = AbortSignal.Reasons.get(system.signal.ref)
+      reason = AbortSignal.Reasons.get(system.signal.ref, system.signal.pid)
       elapsed = System.monotonic_time(:millisecond) - started
 
       # The steps ran before the abort returned: each listener and each
@@ -408,7 +408,8 @@ defmodule Web.TLA.AbortSignalConformanceTest do
 
   defp follow(model, false, _action), do: model
 
-  defp stored?(system), do: AbortSignal.Reasons.get(system.signal.ref) != nil
+  defp stored?(system),
+    do: AbortSignal.Reasons.get(system.signal.ref, system.signal.pid) != nil
 
   # ---------------------------------------------------------------------------
   # The comparison of the two states

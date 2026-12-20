@@ -3318,6 +3318,18 @@ All notable changes to this project are documented in this file.
   event handler, such as `onabort`, has the same rule.
   `tla/EventTarget.tla` has the owners of each listener, and the bug
   value "first_owner" (audit L-31).
+- The store of the reasons of the aborted signals is a protected table:
+  only its process writes to it. The process of a signal keeps its reason
+  with a call, and the key of the row has the pid of that process: a
+  different process cannot change the reason of a signal. Before, the
+  table was public, and each process could change the reason that
+  `Web.AbortSignal.reason/1` gives for each signal. Each row now has an
+  end time: with the linger time `:infinity`, the reason stays for
+  5000 ms, as a signal with no use does. Before, each abort with that
+  linger time added a row that stayed: 10,000 aborts left 10,001 rows.
+  The store ignores each message that it does not know, and only its own
+  timer starts a sweep. Each process can still read the table: the BEAM
+  has no boundary for a read in one node (audit L-32).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

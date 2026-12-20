@@ -5,51 +5,84 @@ defmodule Web.AbortSignal.Reasons do
   # Keeps the reason of each aborted signal for the linger time. The process
   # of a signal stops when the signal aborts, thus a later call to
   # `Web.AbortSignal.reason/1` reads the reason here.
+  #
+  # Only this process writes to the table, and each process can read it.
+  # The process of a signal writes its reason with a call: the key of the
+  # row is the reference of the signal and the pid of that process. Thus a
+  # different process cannot change the reason of a signal: a row that it
+  # writes has its own pid. Each row has an end time: with the linger time
+  # `:infinity`, the row stays for 5000 ms, as a signal with no use does.
+  # The process ignores each message that it does not know.
 
   use GenServer
 
   @table __MODULE__
   @sweep_interval 1_000
+  @handoff_linger 5_000
 
   def start_link(_init), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
+  @doc "Keeps the reason of the signal of the calling process."
   @spec put(reference(), term()) :: :ok
-  def put(ref, reason) do
-    true = :ets.insert(@table, {ref, reason, expiry(Web.Promise.default_linger())})
-    :ok
-  rescue
+  def put(ref, reason) when is_reference(ref) do
+    GenServer.call(__MODULE__, {:put, ref, reason}, :infinity)
+  catch
     # The application is not started.
-    ArgumentError -> :ok
+    :exit, _reason -> :ok
   end
 
-  @spec get(reference()) :: term() | nil
-  def get(ref) do
-    case :ets.lookup(@table, ref) do
-      [{^ref, reason, _expiry}] -> reason
+  @doc "The reason of the signal `ref` of the process `pid`, or `nil`."
+  @spec get(reference(), pid() | nil) :: term() | nil
+  def get(ref, pid) do
+    case :ets.lookup(@table, {ref, pid}) do
+      [{_key, reason, _end_time}] -> reason
       [] -> nil
     end
   rescue
     ArgumentError -> nil
   end
 
-  defp expiry(linger) when is_integer(linger), do: now() + linger
-  defp expiry(_infinity), do: :infinity
-
   defp now, do: System.monotonic_time(:millisecond)
 
-  @impl true
-  def init(nil) do
-    :ets.new(@table, [:named_table, :public, :set, read_concurrency: true])
-    Process.send_after(self(), :sweep, @sweep_interval)
-    {:ok, nil}
+  defp linger do
+    case Web.Promise.default_linger() do
+      :infinity -> @handoff_linger
+      linger -> linger
+    end
   end
 
   @impl true
-  def handle_info(:sweep, state) do
-    expired = [{{:_, :_, :"$1"}, [{:is_integer, :"$1"}, {:<, :"$1", now()}], [true]}]
+  def init(nil) do
+    :ets.new(@table, [:named_table, :protected, :set, read_concurrency: true])
+    {:ok, sweep_later()}
+  end
+
+  @impl true
+  def handle_call({:put, ref, reason}, {writer, _tag}, timer) when is_reference(ref) do
+    true = :ets.insert(@table, {{ref, writer}, reason, now() + linger()})
+    {:reply, :ok, timer}
+  end
+
+  def handle_call(_request, _from, timer), do: {:reply, :denied, timer}
+
+  @impl true
+  def handle_cast(_request, timer), do: {:noreply, timer}
+
+  # Only the timer of the process starts a sweep: a different message
+  # does not start more sweeps.
+  @impl true
+  def handle_info({:sweep, timer}, timer) do
+    expired = [{{:_, :_, :"$1"}, [{:<, :"$1", now()}], [true]}]
     :ets.select_delete(@table, expired)
-    Process.send_after(self(), :sweep, @sweep_interval)
-    {:noreply, state}
+    {:noreply, sweep_later()}
+  end
+
+  def handle_info(_message, timer), do: {:noreply, timer}
+
+  defp sweep_later do
+    timer = make_ref()
+    Process.send_after(self(), {:sweep, timer}, @sweep_interval)
+    timer
   end
 end
 
@@ -72,9 +105,10 @@ defmodule Web.AbortSignal do
   that made it stops and no process is subscribed to it, has a listener on
   it, or depends on it. It also stops after its abort. The reason of an
   aborted signal stays available for the linger time
-  (`config :web, linger: ms`, 5000 ms by default). After that time,
-  `reason/1` gives the default reason, a `Web.DOMException` with the name
-  `AbortError`.
+  (`config :web, linger: ms`, 5000 ms by default), and for 5000 ms with the
+  linger time `:infinity`. After that time, `reason/1` gives the default
+  reason, a `Web.DOMException` with the name `AbortError`. Only the process
+  of a signal can keep its reason: a different process cannot change it.
 
   ## Events
 
@@ -1001,13 +1035,9 @@ defmodule Web.AbortSignal do
   # The process of the signal stopped. The reason is in the store for the
   # linger time. After that time, or for a signal that stopped with no
   # abort, the reason is the default reason.
-  defp receive_signal_reason(%__MODULE__{ref: ref, reason: fallback}) do
-    remembered_reason(ref) || fallback || default_reason()
+  defp receive_signal_reason(%__MODULE__{ref: ref, pid: pid, reason: fallback}) do
+    Reasons.get(ref, pid) || fallback || default_reason()
   end
-
-  defp remember_reason(ref, reason) when is_reference(ref), do: Reasons.put(ref, reason)
-
-  defp remembered_reason(ref) when is_reference(ref), do: Reasons.get(ref)
 
   @doc false
   # Waits `timeout` milliseconds for the abort of a subscription of
@@ -1239,7 +1269,7 @@ defmodule Web.AbortSignal do
   # abort now. The process that aborts the signal stops it after the
   # listeners.
   defp mark(state, reason, aborter) do
-    remember_reason(state.ref, reason)
+    :ok = Reasons.put(state.ref, reason)
 
     Enum.each(Map.keys(state.subscribers), fn subscriber ->
       send(subscriber, {:abort, state.ref, reason})

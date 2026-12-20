@@ -12,6 +12,7 @@ defmodule Web.Security.SignalsTest do
 
   alias Web.AbortController
   alias Web.AbortSignal
+  alias Web.AbortSignal.Reasons
   alias Web.Event
   alias Web.EventTarget
   alias Web.Internal.AbortTimeouts
@@ -582,6 +583,62 @@ defmodule Web.Security.SignalsTest do
       stop_owner(target.pid, second)
       {_target, true} = EventTarget.dispatch_event(target, Event.new("x"))
       refute_received :listener
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # The store of the reasons (audit L-32)
+  # ---------------------------------------------------------------------------
+
+  describe "the store of the reasons" do
+    # Before the fix, the table was public: each process could change the
+    # reason of each signal. With the linger time :infinity, each abort
+    # added a row that stayed.
+    test "does not let a different process change the reason of a signal" do
+      controller = AbortController.new()
+      signal = controller.signal
+      assert Reasons.put(signal.ref, :forged) == :ok
+      assert AbortController.abort(controller, :real) == :ok
+      assert_down(signal.pid)
+      assert Reasons.put(signal.ref, :forged) == :ok
+
+      assert_raise ArgumentError, fn ->
+        :ets.insert(Reasons, {{signal.ref, signal.pid}, :forged, 0})
+      end
+
+      assert AbortSignal.reason(signal) == :real
+    end
+
+    test "ignores each message that it does not know" do
+      store = Process.whereis(Reasons)
+      timer = :sys.get_state(store)
+      assert GenServer.call(store, :unknown) == :denied
+      assert GenServer.call(store, {:put, :not_a_reference, :forged}) == :denied
+
+      for message <- [{:cast, :unknown}, {:info, :sweep}, {:info, {:sweep, make_ref()}}],
+          do: deliver(store, message)
+
+      # A wrong message does not start one more sweep.
+      assert :sys.get_state(store) == timer
+    end
+
+    property "keeps each reason for a limited time" do
+      check all(linger <- one_of([integer(0..60_000), constant(:infinity)]), max_runs: 20) do
+        Application.put_env(:web, :linger, linger)
+        controller = AbortController.new()
+        signal = controller.signal
+        start = System.monotonic_time(:millisecond)
+        assert AbortController.abort(controller, :real) == :ok
+        assert_down(signal.pid)
+        elapsed = System.monotonic_time(:millisecond) - start
+        limit = if linger == :infinity, do: 5_000, else: linger
+
+        case :ets.lookup(Reasons, {signal.ref, signal.pid}) do
+          [{_key, :real, end_time}] -> assert (end_time - start) in limit..(limit + elapsed)
+          # A sweep removed the row of a short linger time.
+          [] -> assert limit <= elapsed + 1_000
+        end
+      end
     end
   end
 

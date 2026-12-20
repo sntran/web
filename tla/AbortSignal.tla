@@ -190,9 +190,11 @@ Expire ==
     /\ UNCHANGED <<aborted, owner_alive, live, notified, stored, users, dep, maker_alive,
                    steps>>
 
-\* The store removes the reason after the linger time.
+\* The store removes the reason after the linger time. With the linger
+\* time :infinity, it removes the reason after 5000 ms. With the bug
+\* "reason_forever", it keeps the reason with no limit.
 Sweep ==
-    /\ stored
+    /\ stored /\ Bug # "reason_forever"
     /\ stored' = FALSE
     /\ UNCHANGED <<aborted, running, owner_alive, live, subs, wants, notified,
                    dropped, users, dep, maker_alive, steps>>

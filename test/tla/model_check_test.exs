@@ -339,6 +339,10 @@ defmodule Web.TLA.ModelCheckTest do
       assert_violates(SpecModel.check("AbortSignal", bug("dependent_not_kept")), "KeptForUse")
     end
 
+    test "a store that keeps the reason of an abort with no limit is found" do
+      assert_violates(SpecModel.check("AbortSignal", bug("reason_forever")), "ReasonIsRemoved")
+    end
+
     test "a signal that stays after the steps of the abort is found" do
       assert_violates(SpecModel.check("AbortSignal", bug("keeps_after_abort")), "AbortedStops")
     end

@@ -441,4 +441,27 @@ defmodule Web.Security.URLParserTest do
       refute URL.pathname(empty_host) =~ ~r{(^|/)\.\.?(/|$)}
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # Informational item 8: the setter of search
+  # ---------------------------------------------------------------------------
+
+  # Item 8. The setter of search removed the "?" at the start with a slice
+  # of graphemes: a combining mark after the "?" also went away.
+  test "item 8: the setter of search removes only the \"?\" at the start" do
+    assert set("http://a/", :search, "?\u0301x") == "http://a/?%CC%81x"
+    assert set("http://a/", :search, "\u0301x") == "http://a/?%CC%81x"
+    assert set("http://a/", :search, "??x") == "http://a/??x"
+  end
+
+  property "item 8: the setter of search gives the same query with and without the \"?\"" do
+    check all(
+            text <-
+              string([0x300..0x36F, ?a, ?é, ??], min_length: 1, max_length: 6)
+              |> filter(&(not String.starts_with?(&1, "?")))
+          ) do
+      url = URL.new("http://a.example/")
+      assert URL.href(URL.search(url, "?" <> text)) == URL.href(URL.search(url, text))
+    end
+  end
 end

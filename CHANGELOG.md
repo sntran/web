@@ -2965,6 +2965,10 @@ All notable changes to this project are documented in this file.
   not change: the `Web.URLPattern` with the protocol `app` and the
   pathname `/public/*` matched `app:///public/../admin/secret`. (audit
   M-5)
+- The setter `search` of `Web.URL` removes only the byte `?` at the start
+  of the value. Before, it removed the first grapheme: thus `"?\u0301x"`
+  gave the query `x`, with no combining mark. Now it gives `%CC%81x`, as
+  the URL Standard specifies. (audit second pass, item 8)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

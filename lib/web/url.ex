@@ -521,8 +521,13 @@ defmodule Web.URL do
         put_search(url, "")
 
       search ->
+        # The setter removes one "?" byte at the start. A slice of
+        # graphemes removes also a combining mark after the "?".
         stripped =
-          if String.starts_with?(search, "?"), do: String.slice(search, 1..-1//1), else: search
+          case search do
+            "?" <> query -> query
+            query -> query
+          end
 
         encoded = Encoding.encode_query_component(stripped, Parser.special_scheme?(url.protocol))
         put_search(url, encoded)

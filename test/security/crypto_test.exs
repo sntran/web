@@ -291,7 +291,7 @@ defmodule Web.Security.CryptoTest do
           if_available: false,
           steal: false,
           signal: nil,
-          subscription: nil,
+          subscriptions: [],
           callback: fn _lock ->
             send(test, {:holder, self()})
 

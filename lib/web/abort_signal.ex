@@ -12,6 +12,10 @@ defmodule Web.AbortSignal.Reasons do
   # `Web.AbortSignal`). Of the rows of one process that is alive, only the
   # last one stays after its end time.
   #
+  # Each row also has an order: the store gives each row a larger number
+  # than each row before it. Thus the order tells which of two signals
+  # aborted first: see `Web.AbortSignal.any/1`.
+  #
   # Only this process writes to the table, and each process can read it.
   # The process of a signal writes its reason with a call: the key of the
   # row is the reference of the signal and the pid of that process. Thus a
@@ -48,8 +52,20 @@ defmodule Web.AbortSignal.Reasons do
   @doc "The reason of the signal `ref` of the process `pid`, or `nil`."
   @spec get(reference(), pid() | nil) :: term() | nil
   def get(ref, pid) do
+    case entry(ref, pid) do
+      {_order, reason} -> reason
+      nil -> nil
+    end
+  end
+
+  @doc """
+  The order and the reason of the signal `ref` of the process `pid`, or
+  `nil`. A row that the store got first has a smaller order.
+  """
+  @spec entry(reference(), pid() | nil) :: {integer(), term()} | nil
+  def entry(ref, pid) do
     case :ets.lookup(@table, {ref, pid}) do
-      [{_key, reason, _end_time}] -> reason
+      [{_key, reason, _end_time, order}] -> {order, reason}
       [] -> nil
     end
   rescue
@@ -73,7 +89,8 @@ defmodule Web.AbortSignal.Reasons do
 
   @impl true
   def handle_call({:put, ref, reason}, {writer, _tag}, timer) when is_reference(ref) do
-    true = :ets.insert(@table, {{ref, writer}, reason, now() + linger()})
+    order = :erlang.unique_integer([:monotonic])
+    true = :ets.insert(@table, {{ref, writer}, reason, now() + linger(), order})
     {:reply, :ok, timer}
   end
 
@@ -86,7 +103,7 @@ defmodule Web.AbortSignal.Reasons do
   # does not start more sweeps.
   @impl true
   def handle_info({:sweep, timer}, timer) do
-    expired = [{{{:_, :"$1"}, :_, :"$2"}, [{:<, :"$2", now()}], [{{:"$1", :"$2", :"$_"}}]}]
+    expired = [{{{:_, :"$1"}, :_, :"$2", :_}, [{:<, :"$2", now()}], [{{:"$1", :"$2", :"$_"}}]}]
 
     @table
     |> :ets.select(expired)
@@ -133,15 +150,17 @@ defmodule Web.AbortSignal do
   of the process. For a signal on a different node, they make one call to
   its process.
 
-  A signal that is not aborted is a small process. It stops when the process
-  that made it stops and no process is subscribed to it, has a listener on
-  it, or depends on it. It also stops after its abort. The reason of an
-  aborted signal stays available while the steps of the abort run, and for
-  the linger time (`config :web, linger: ms`, 5000 ms by default), and for
-  5000 ms with the linger time `:infinity`. After that time, `reason/1`
-  gives the default reason, a `Web.DOMException` with the name
-  `AbortError`. Only the process of a signal can keep its reason: a
-  different process cannot change it.
+  A signal of `Web.AbortController.new/0` that is not aborted is a small
+  process. It stops when the process that made it stops and no process is
+  subscribed to it, has a listener on it, or depends on it. It also stops
+  after its abort. A signal whose process stopped with no abort reads as
+  aborted, with the default reason, a `Web.DOMException` with the name
+  `AbortError`. The reason of an aborted signal stays available while the
+  steps of the abort run, and for the linger time (`config :web, linger:
+  ms`, 5000 ms by default), and for 5000 ms with the linger time
+  `:infinity`. After that time, `reason/1` gives the default reason. Only
+  the process of a signal can keep its reason: a different process cannot
+  change it. The signals of a request and of `any/1` are lazy: see below.
 
   ## Events
 
@@ -163,29 +182,45 @@ defmodule Web.AbortSignal do
   `tla/AbortSteps.tla` (the steps of an abort), and `tla/AbortTimeouts.tla`
   (the sequence of the timeouts).
 
-  ## The signal of a request
+  ## Lazy signals: the signals of a request and of `any/1`
 
   `Web.Request.new/2` and `Web.Request.clone/1` give each request a new
   signal that depends on the signal of the option `:signal`, or on the
   signal of the input request, as the steps "create a dependent abort
-  signal" of the DOM Standard specify. That signal is lazy: it has no
-  process until an operation needs one. Thus `Web.Request.new/2` and
+  signal" of the DOM Standard specify. `any/1` also gives a signal of these
+  steps. These signals are lazy: a lazy signal has no process until an
+  operation needs one. Thus `Web.Request.new/2`, `any/1`, and
   `Web.fetch/2` start no process for it.
 
-    * `aborted?/1`, `reason/1`, and `throw_if_aborted/1` read the signal
-      that it depends on, the source. `Web.fetch/2` and the other
-      operations that wait for an abort use the process of the source.
-      `onabort/1` starts no process: a signal with no process has no
-      event handler.
+  A lazy signal depends on its sources: the signals with a process that
+  the signals of the steps depend on. A lazy signal in the list of
+  `any/1` gives its own sources, thus a source is never a lazy signal.
+
+    * `aborted?/1`, `reason/1`, and `throw_if_aborted/1` read the sources.
+      The signal is aborted when a source is aborted, with the reason of
+      the source that aborted first. `Web.fetch/2` and the other
+      operations that wait for an abort use the process of the source. For
+      a signal with more than one source, they use the process of the
+      signal. `onabort/1` starts no process: a signal with no process has
+      no event handler.
     * A listener, an event handler, and the option `:signal` of a listener
       need a process. The first of these operations starts it. Each copy
       of the struct is the same signal: all the copies use one process, and
-      a listener of one copy runs when the source aborts.
-    * The process stops as the other signals do: when its owner (the
-      process that started it) stopped and it has no use, or after its
-      abort.
+      a listener of one copy runs when a source aborts.
+    * The process has no owner. It stops when it has no use: no listener,
+      no event handler, no abort algorithm, no subscriber, and no
+      operation that runs. It also stops after its abort. The next
+      operation starts a new process, with the same effect. Thus a process
+      that lives for a long time can make a lazy signal for each request:
+      after the request, no process and no memory stay for the signal.
 
-  The specification is `tla/LazySignal.tla`.
+  The option `:signal` of a listener adds an abort algorithm. The
+  algorithm stays until the abort, or until its process stops: the
+  process of the target, or the process that added the listener. Thus it
+  keeps the process of a lazy signal also after
+  `Web.EventTarget.remove_event_listener/4`.
+
+  The specifications are `tla/LazySignal.tla` and `tla/LazyAny.tla`.
 
       iex> controller = Web.AbortController.new()
       iex> request = Web.Request.new("https://example.com", signal: controller.signal)
@@ -367,15 +402,25 @@ defmodule Web.AbortSignal do
 
   The new signal depends on each signal of the list, as the steps "create
   a dependent abort signal" specify: the abort of a signal of the list
-  aborts the new signal before the listeners of the abort run. A source
-  keeps its dependent signals in a tree: each call costs the same time for
-  each number of signals that depend on a source.
+  aborts the new signal before the listeners of the abort run. A signal of
+  `any/1` or of a request in the list gives its own sources: the new
+  signal depends on each source one time. A source keeps its dependent
+  signals in a tree: each call costs the same time for each number of
+  signals that depend on a source.
 
-  The new signal is a process, as a signal of `Web.AbortController.new/0`:
-  it stays while the process that called `any/1` is alive (see the
-  lifetime above). Thus a process that lives for a long time, and calls
-  `any/1` for each request, keeps each new signal: call `any/1` in a
-  process that stops with the request.
+  The new signal has the reason of the first abort, as the steps "signal
+  abort" specify: a later abort of a different source does not change it.
+  The store of the reasons gives the order of the aborts. A source whose
+  process stopped with no abort reads as aborted, with the default reason
+  (see the lifetime above): thus the new signal is aborted too. The stop
+  of that process is an abort in the order. After the linger time of the
+  reason of a source whose process stopped, the reason of the new signal
+  is the default reason.
+
+  The new signal is lazy (see "Lazy signals" above): `any/1` starts no
+  process. Thus a process that lives for a long time can call `any/1` for
+  each request: after the request, no process and no memory stay for the
+  new signal.
 
   ## Examples
 
@@ -395,7 +440,7 @@ defmodule Web.AbortSignal do
 
     case Enum.find_value(signals, &any_abort_result/1) do
       {:aborted, reason} -> abort(reason)
-      nil -> new_dependent(signals)
+      nil -> signals |> Enum.flat_map(&sources_of/1) |> lazy()
     end
   end
 
@@ -423,44 +468,21 @@ defmodule Web.AbortSignal do
     raise Web.TypeError, "The value is not an AbortSignal: #{inspect(value)}"
   end
 
-  defp new_dependent(signals) do
-    controller = Web.AbortController.new()
-    result = controller.signal
+  # A new lazy signal that depends on the sources: see "Lazy signals". Each
+  # source is a signal with a process, and is in the list one time. The
+  # sequence tells the time when the signal was made.
+  defp lazy([]), do: %__MODULE__{ref: make_ref(), lazy: {0, []}}
 
-    sources =
-      signals
-      |> Enum.flat_map(&sources_of/1)
-      |> Enum.uniq_by(& &1.pid)
-
-    :ok = GenServer.call(result.pid, {:set_sources, controller.key, sources}, :infinity)
-
-    # A source keeps the key of the new signal: only the abort of a source
-    # aborts it.
-    Enum.each(sources, fn source ->
-      case add_dependent(source, {:add_dependent, result, controller.key}) do
-        :ok -> :ok
-        {:aborted, reason} -> __signal_abort__(controller, reason)
-      end
-    end)
-
-    result
+  defp lazy(sources) do
+    sources = Enum.uniq_by(sources, & &1.pid)
+    %__MODULE__{ref: make_ref(), lazy: {:erlang.unique_integer([:monotonic]), sources}}
   end
 
-  # A signal that depends on other signals gives its sources: the new
-  # signal depends on them, not on it. A lazy signal gives the sources of
-  # its source. A signal with no process that did not abort has no source.
-  defp sources_of(%__MODULE__{lazy: {_sequence, nil}}), do: []
-  defp sources_of(%__MODULE__{lazy: {_sequence, source}}), do: sources_of(source)
-
-  defp sources_of(%__MODULE__{pid: pid} = signal) when is_pid(pid) do
-    case GenServer.call(pid, :sources, :infinity) do
-      {:ok, nil} -> [signal]
-      {:ok, sources} -> sources
-    end
-  catch
-    :exit, _reason -> [signal]
-  end
-
+  # A new signal depends on the sources of a lazy signal, not on the lazy
+  # signal, as the steps "create a dependent abort signal" specify. A
+  # signal with no process that did not abort has no source.
+  defp sources_of(%__MODULE__{lazy: {_sequence, sources}}), do: sources
+  defp sources_of(%__MODULE__{pid: pid} = signal) when is_pid(pid), do: [signal]
   defp sources_of(%__MODULE__{}), do: []
 
   # Returns `:ok`, or `{:aborted, reason}` for a source that aborted.
@@ -475,26 +497,23 @@ defmodule Web.AbortSignal do
   @doc false
   # The steps "create a dependent abort signal" for one signal, with no
   # process: the signal of a `Web.Request`. The new signal is lazy: see
-  # "The signal of a request". `nil` gives a signal that no abort can
-  # reach. An aborted signal gives a new aborted signal with the same
-  # reason, as step 2 of the steps specifies. The source of a lazy signal is
-  # never a lazy signal: a lazy signal depends on the source of the lazy
-  # signal that it gets.
+  # "Lazy signals". `nil` gives a signal that no abort can reach. An aborted
+  # signal gives a new aborted signal with the same reason, as step 2 of the
+  # steps specifies. A lazy signal gives a new lazy signal with the same
+  # sources.
   @spec __dependent__(t() | nil) :: t()
   def __dependent__(%__MODULE__{aborted: true, reason: reason}), do: abort(reason)
-  def __dependent__(%__MODULE__{lazy: {_sequence, source}}), do: __dependent__(source)
-
-  def __dependent__(%__MODULE__{pid: pid} = source) when is_pid(pid) do
-    %__MODULE__{ref: make_ref(), lazy: {:erlang.unique_integer([:monotonic]), source}}
-  end
-
-  def __dependent__(_no_source), do: %__MODULE__{ref: make_ref(), lazy: {0, nil}}
+  def __dependent__(%__MODULE__{} = signal), do: signal |> sources_of() |> lazy()
+  def __dependent__(_no_source), do: lazy([])
 
   @doc false
-  # The signal whose abort aborts this signal: the source of a lazy signal,
-  # or the signal itself. `nil` when no abort can reach the signal.
+  # The signal whose abort aborts this signal: the source of a lazy signal
+  # with one source, or the signal itself. `nil` when no abort can reach
+  # the signal. A lazy signal with more than one source gives itself: a
+  # subscription to it uses its process.
   @spec __source__(t() | nil) :: t() | nil
-  def __source__(%__MODULE__{lazy: {_sequence, source}}), do: source
+  def __source__(%__MODULE__{lazy: {_sequence, []}}), do: nil
+  def __source__(%__MODULE__{lazy: {_sequence, [source]}}), do: source
   def __source__(signal), do: signal
 
   @doc false
@@ -517,19 +536,24 @@ defmodule Web.AbortSignal do
   end
 
   @doc false
-  # The start of the process of a lazy signal: see `keep_process/2`. The
+  # The start of the process of a lazy signal: see `keep_process/1`. The
   # process registers itself with the key of the signal before this
   # function runs. It adds itself to the dependent signals of its sources,
   # and only then answers a request. A process that finds a source aborted
   # stops at once: it has no listener yet, and its event has no effect. Only
-  # the sources get the key of the process: no copy can abort it.
-  def init({:lazy, %__MODULE__{lazy: {sequence, source}} = signal, owner}) do
+  # the sources get the key of the process: no copy can abort it. The
+  # process has no owner: see "The process of a lazy signal". It keeps
+  # itself for the copy `keeper` that starts it, with a count of 0: the keep
+  # of that copy completes this keep. Thus the process does not stop before
+  # that keep.
+  def init({:lazy, %__MODULE__{lazy: {sequence, sources}} = signal, keeper}) do
     key = make_ref()
-    {:ok, state} = init(%{ref: signal.ref, key: key, subscribers: %{}, owner: owner})
+    {:ok, state} = init(%{ref: signal.ref, key: key, subscribers: %{}, owner: nil})
+    state = %{state | keepers: %{keeper => {Process.monitor(keeper), 0}}}
     handle = %{signal | pid: self()}
 
-    case follow(source, {:add_dependent, handle, key, sequence}) do
-      {:ok, sources} -> {:ok, %{state | sources: sources}}
+    case follow(sources, {:add_dependent, handle, key, sequence}) do
+      :ok -> {:ok, %{state | sources: sources}}
       {:aborted, reason} -> {:stop, {:shutdown, {:aborted, reason}}}
     end
   end
@@ -539,8 +563,8 @@ defmodule Web.AbortSignal do
       state
       |> Map.delete(:owner)
       |> Map.merge(%{
-        owner_ref: Process.monitor(owner),
-        owner_down?: false,
+        owner_ref: owner && Process.monitor(owner),
+        owner_down?: owner == nil,
         # The listeners of the event `abort`, and the abort algorithms of
         # the listeners of other targets. Each one belongs to a process:
         # `monitors` has a monitor for each of these processes. The
@@ -554,12 +578,13 @@ defmodule Web.AbortSignal do
         # The signals that depend on this signal, in a tree, in the sequence
         # in which they were made: the key of each one is its sequence and
         # its pid. `dependent_keys` has the key and the monitor of each pid.
-        # `sources` has the signals that this signal depends on.
+        # `sources` has the sources of the process of a lazy signal, and is
+        # `nil` for each other signal.
         dependents: :gb_trees.empty(),
         dependent_keys: %{},
         sources: nil,
         # The processes that keep the process of a lazy signal for an
-        # operation, with a monitor and a count: see `keep_process/2`.
+        # operation, with a monitor and a count: see `keep_process/1`.
         keepers: %{},
         # `{:aborted, reason}` after the abort. The process stops when the
         # process that aborts it ran the listeners. The monitor of that
@@ -574,20 +599,18 @@ defmodule Web.AbortSignal do
     {:ok, state}
   end
 
-  # The process of a lazy signal depends on the sources of its source. A
-  # source that is a signal of `any/1` also keeps the process of the lazy
-  # signal in its list: thus that source stays while the lazy signal has a
-  # process, and a read of the lazy signal finds it. The steps of an abort
-  # of the source do not use that list.
-  defp follow(nil, _request), do: {:ok, []}
-
-  defp follow(source, request) do
-    sources = sources_of(source)
-    kept = if Enum.any?(sources, &(&1.pid == source.pid)), do: [], else: [source]
-
-    Enum.reduce_while(sources ++ kept, {:ok, sources}, fn signal, ok ->
-      case add_dependent(signal, request) do
-        :ok -> {:cont, ok}
+  # The process of a lazy signal adds itself to its sources in the sequence
+  # of their pids. A source that aborts waits, in its call, for the answer
+  # of each dependent signal, also of a process that did not end its start.
+  # With the same sequence for each process, a process waits only for a
+  # source after each source that waits for it: thus no two processes wait
+  # for each other. See the bug "unsorted_adds" of `tla/LazyAny.tla`.
+  defp follow(sources, request) do
+    sources
+    |> Enum.sort_by(& &1.pid)
+    |> Enum.reduce_while(:ok, fn source, :ok ->
+      case add_dependent(source, request) do
+        :ok -> {:cont, :ok}
         {:aborted, reason} -> {:halt, {:aborted, reason}}
       end
     end)
@@ -614,6 +637,14 @@ defmodule Web.AbortSignal do
   # The registry removes the key when the process stops, also when it is
   # killed. A copy on a different node does these steps on the node of the
   # reference of the signal. See `tla/LazySignal.tla`.
+  #
+  # The process has no owner. It stops after its abort, and when it has no
+  # use: no copy keeps it, and it has no listener, no abort algorithm, and
+  # no subscriber. A process with no use has the state of a new process,
+  # and the reads of the signal do not use it: thus the next operation of a
+  # copy starts a new process, with the same effect. The new process has the
+  # sequence of the signal: its sources keep it in the sequence in which
+  # the signals were made. See `tla/LazyAny.tla`.
   # ---------------------------------------------------------------------------
 
   @doc false
@@ -621,8 +652,8 @@ defmodule Web.AbortSignal do
   # process if necessary. The process stays while `fun` runs. Returns
   # `default` when the signal aborted before the process got the operation.
   @spec __with_process__(t(), term(), (pid() -> term())) :: term()
-  def __with_process__(%__MODULE__{lazy: {_sequence, _source}} = signal, default, fun) do
-    case keep_process(signal, Web.Promise.owner()) do
+  def __with_process__(%__MODULE__{lazy: {_sequence, _sources}} = signal, default, fun) do
+    case keep_process(signal) do
       {:ok, pid, token} ->
         try do
           fun.(pid)
@@ -635,13 +666,12 @@ defmodule Web.AbortSignal do
     end
   end
 
-  # The steps 1 and 2 for the process `self()`, with `owner` as the owner of
-  # a new process.
-  defp keep_process(%__MODULE__{ref: ref} = signal, owner) do
+  # The steps 1 and 2 for the process `self()`.
+  defp keep_process(%__MODULE__{ref: ref} = signal) do
     if node(ref) == node() do
-      __keep__(signal, owner, self())
+      __keep__(signal, self())
     else
-      :erpc.call(node(ref), __MODULE__, :__keep__, [signal, owner, self()])
+      :erpc.call(node(ref), __MODULE__, :__keep__, [signal, self()])
     end
   catch
     # The node of the signal is not available: no process can keep the
@@ -653,22 +683,22 @@ defmodule Web.AbortSignal do
   # The steps 1 and 2 on the node of the signal, for the process `keeper`. A
   # start that stops found a source aborted: the operation has no effect.
   # The keep gives a token: the release of the keep must have it.
-  @spec __keep__(t(), pid(), pid()) :: {:ok, pid(), reference()} | :aborted
-  def __keep__(signal, owner, keeper) do
-    case start_process(signal, owner) do
-      {:ok, pid} -> keep_or_again(signal, owner, keeper, pid)
+  @spec __keep__(t(), pid()) :: {:ok, pid(), reference()} | :aborted
+  def __keep__(signal, keeper) do
+    case start_process(signal, keeper) do
+      {:ok, pid} -> keep_or_again(signal, keeper, pid)
       # Only the race of `start_process/2` gives `:again`: see there.
       # coveralls-ignore-next-line
-      :again -> __keep__(signal, owner, keeper)
+      :again -> __keep__(signal, keeper)
       :aborted -> :aborted
     end
   end
 
   # A process that stopped before the keep did not get the operation.
-  defp keep_or_again(signal, owner, keeper, pid) do
+  defp keep_or_again(signal, keeper, pid) do
     case keep(pid, keeper) do
       {:ok, token} -> {:ok, pid, token}
-      :gone -> if aborted?(signal), do: :aborted, else: __keep__(signal, owner, keeper)
+      :gone -> if aborted?(signal), do: :aborted, else: __keep__(signal, keeper)
     end
   end
 
@@ -683,10 +713,10 @@ defmodule Web.AbortSignal do
   # process can take the key between the look and the start: the start then
   # gives that process. Returns `:aborted` for a start that stopped because
   # it found a source aborted.
-  defp start_process(%__MODULE__{ref: ref} = signal, owner) do
+  defp start_process(%__MODULE__{ref: ref} = signal, keeper) do
     name = {:via, Registry, {@registry, {__MODULE__, ref}}}
 
-    case GenServer.start(__MODULE__, {:lazy, signal, owner}, name: name) do
+    case GenServer.start(__MODULE__, {:lazy, signal, keeper}, name: name) do
       {:ok, pid} ->
         {:ok, pid}
 
@@ -710,7 +740,7 @@ defmodule Web.AbortSignal do
   # The live process of a lazy signal, or `nil`, with no start. For each
   # other signal, its pid.
   @spec __listener_pid__(t()) :: pid() | nil
-  def __listener_pid__(%__MODULE__{lazy: {_sequence, _source}, ref: ref} = signal) do
+  def __listener_pid__(%__MODULE__{lazy: {_sequence, _sources}, ref: ref} = signal) do
     if node(ref) == node(),
       do: live_process(signal),
       else: :erpc.call(node(ref), __MODULE__, :__listener_pid__, [signal])
@@ -729,7 +759,7 @@ defmodule Web.AbortSignal do
 
   # The struct of a signal in an event: the process of a lazy signal has a
   # struct with its pid, and the event has the struct of the copies.
-  defp event_target(%__MODULE__{lazy: {_sequence, _source}} = signal), do: %{signal | pid: nil}
+  defp event_target(%__MODULE__{lazy: {_sequence, _sources}} = signal), do: %{signal | pid: nil}
   defp event_target(signal), do: signal
 
   @doc """
@@ -750,7 +780,7 @@ defmodule Web.AbortSignal do
   fires no event again.
   """
   @spec onabort(t(), Web.EventTarget.callback() | nil) :: t()
-  def onabort(%__MODULE__{lazy: {_sequence, _source}} = signal, callback)
+  def onabort(%__MODULE__{lazy: {_sequence, _sources}} = signal, callback)
       when is_function(callback, 0) or is_function(callback, 1) do
     _ok = __with_process__(signal, :ok, &set_handler(&1, callback))
     signal
@@ -775,7 +805,7 @@ defmodule Web.AbortSignal do
   # starts its process: the algorithm runs after the listeners of the
   # source, as the Standard specifies.
   @spec __add_algorithm__(t(), {module(), atom(), list()}) :: :ok | :aborted
-  def __add_algorithm__(%__MODULE__{lazy: {_sequence, _source}} = signal, algorithm) do
+  def __add_algorithm__(%__MODULE__{lazy: {_sequence, _sources}} = signal, algorithm) do
     __with_process__(signal, :aborted, &add_algorithm(&1, algorithm))
   end
 
@@ -884,12 +914,19 @@ defmodule Web.AbortSignal do
 
   def subscribe(%__MODULE__{aborted: true}), do: {:error, :aborted}
 
-  # A lazy signal gets its abort from its source. A signal that no abort can
-  # reach gives a subscription that never gets an abort.
-  def subscribe(%__MODULE__{lazy: {_sequence, nil}, ref: ref}),
+  # A lazy signal with one source gets its abort from its source. A signal
+  # that no abort can reach gives a subscription that never gets an abort.
+  # A lazy signal with more sources gets its abort from its process: the
+  # subscription keeps the process. Its messages are the messages of each
+  # other signal, thus each subscriber can use them.
+  def subscribe(%__MODULE__{lazy: {_sequence, []}, ref: ref}),
     do: {:ok, %{type: :token, token: ref}}
 
-  def subscribe(%__MODULE__{lazy: {_sequence, source}}), do: subscribe(source)
+  def subscribe(%__MODULE__{lazy: {_sequence, [source]}}), do: subscribe(source)
+
+  def subscribe(%__MODULE__{lazy: {_sequence, _sources}} = signal) do
+    __with_process__(signal, {:error, :aborted}, &subscribe(%{signal | pid: &1, lazy: nil}))
+  end
 
   # The signal gives a token: the unsubscribe must have it.
   def subscribe(%__MODULE__{pid: pid, ref: ref}) when is_pid(pid) and is_reference(ref) do
@@ -936,7 +973,17 @@ defmodule Web.AbortSignal do
 
   @doc false
   def check!(nil), do: :ok
-  def check!(%__MODULE__{lazy: {_sequence, source}}), do: check!(source)
+  def check!(%__MODULE__{lazy: {_sequence, []}}), do: :ok
+  def check!(%__MODULE__{lazy: {_sequence, [source]}}), do: check!(source)
+
+  # A lazy signal with more sources: the read of its sources, with no
+  # process.
+  def check!(%__MODULE__{lazy: {_sequence, _sources}} = signal) do
+    case any_abort_result(signal) do
+      {:aborted, reason} -> throw({:abort, reason})
+      nil -> :ok
+    end
+  end
 
   def check!(signal) do
     case subscribe(signal) do
@@ -971,7 +1018,7 @@ defmodule Web.AbortSignal do
   """
   def aborted?(nil), do: false
   def aborted?(%__MODULE__{aborted: true}), do: true
-  def aborted?(%__MODULE__{lazy: {_sequence, source}}), do: aborted?(source)
+  def aborted?(%__MODULE__{lazy: {_sequence, sources}}), do: first_abort(sources) != nil
 
   def aborted?(%__MODULE__{pid: pid} = signal) when is_pid(pid), do: read_state(signal) != nil
 
@@ -990,10 +1037,9 @@ defmodule Web.AbortSignal do
   """
   def reason(nil), do: nil
   def reason(%__MODULE__{aborted: true, reason: reason}), do: reason
-  def reason(%__MODULE__{lazy: {_sequence, source}}), do: reason(source)
 
-  def reason(%__MODULE__{pid: pid} = signal) when is_pid(pid) do
-    case read_state(signal) do
+  def reason(%__MODULE__{} = signal) do
+    case any_abort_result(signal) do
       {:aborted, reason} -> reason
       nil -> nil
     end
@@ -1050,7 +1096,18 @@ defmodule Web.AbortSignal do
   # linger time. After that time, or for a signal that stopped with no
   # abort, the reason is the default reason.
   defp receive_signal_reason(%__MODULE__{ref: ref, pid: pid, reason: fallback}) do
-    Reasons.get(ref, pid) || fallback || default_reason()
+    stored_reason(ref, pid) || fallback || default_reason()
+  end
+
+  # The store of the reasons is on the node of the process of the signal:
+  # a signal on a different node gets one more call, only after its
+  # process stopped. A node that is not available has no reason.
+  defp stored_reason(ref, pid) when node(pid) == node(), do: Reasons.get(ref, pid)
+
+  defp stored_reason(ref, pid) do
+    :erpc.call(node(pid), Reasons, :get, [ref, pid])
+  catch
+    :error, {:erpc, _reason} -> nil
   end
 
   @doc false
@@ -1184,8 +1241,10 @@ defmodule Web.AbortSignal do
     {:reply, :already, state}
   end
 
+  # The process of a lazy signal with more sources gets the reason of the
+  # source that aborted first: see "The reason of a lazy signal".
   def handle_call({:abort_dependent, key, reason, aborter}, _from, %{key: key} = state) do
-    {algorithms, state} = mark(state, reason, aborter)
+    {algorithms, state} = mark(state, abort_reason(state.sources || [], reason), aborter)
     {:reply, {:ok, algorithms, state.aborter_ref}, state}
   end
 
@@ -1266,14 +1325,6 @@ defmodule Web.AbortSignal do
 
     reply({:ok, monitor_ref}, %{state | keepers: Map.put(state.keepers, keeper, entry)})
   end
-
-  def handle_call(:sources, _from, %{aborted: {:aborted, _}} = state),
-    do: {:reply, {:ok, nil}, state}
-
-  def handle_call(:sources, _from, state), do: reply({:ok, state.sources}, state)
-
-  def handle_call({:set_sources, key, sources}, _from, %{key: key} = state),
-    do: reply(:ok, %{state | sources: sources})
 
   # A request with a wrong key, or a request that the signal does not
   # know, changes nothing.
@@ -1361,7 +1412,7 @@ defmodule Web.AbortSignal do
   # nothing.
   @doc false
   def handle_info(:timeout, state) do
-    if unused?(state) and idle?(state), do: {:stop, :normal, state}, else: noreply(state)
+    if unused?(state) and idle?(state), do: stop_unused(state), else: noreply(state)
   end
 
   def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
@@ -1457,6 +1508,18 @@ defmodule Web.AbortSignal do
       Map.get(state, :keepers, %{}) == %{}
   end
 
+  # A read finds a signal aborted when its process stopped (see
+  # `read_state/1`). Thus the store gets the default reason before the stop,
+  # as at an abort: the order of the row tells when the signal aborted, for
+  # the signals of `any/1` that depend on it. The process of a lazy signal
+  # puts no reason: the reads of the signal do not use it.
+  defp stop_unused(%{aborted: nil, sources: nil} = state) do
+    :ok = Reasons.put(state.ref, default_reason())
+    {:stop, :normal, state}
+  end
+
+  defp stop_unused(state), do: {:stop, :normal, state}
+
   defp unused_linger do
     case Web.Promise.default_linger() do
       linger when is_integer(linger) -> linger
@@ -1465,11 +1528,100 @@ defmodule Web.AbortSignal do
   end
 
   defp any_abort_result(%__MODULE__{aborted: true, reason: reason}), do: {:aborted, reason}
-  defp any_abort_result(%__MODULE__{lazy: {_sequence, nil}}), do: nil
-  defp any_abort_result(%__MODULE__{lazy: {_sequence, source}}), do: any_abort_result(source)
+  defp any_abort_result(%__MODULE__{lazy: {_sequence, sources}}), do: first_abort(sources)
 
   defp any_abort_result(%__MODULE__{pid: pid} = signal) when is_pid(pid), do: read_state(signal)
   defp any_abort_result(_signal), do: nil
+
+  # ---------------------------------------------------------------------------
+  # The reason of a lazy signal
+  #
+  # A lazy signal is aborted when one of its sources is aborted. Its reason
+  # is the reason of the source that aborted first, as the steps "signal
+  # abort" and "create a dependent abort signal" specify: the store of the
+  # reasons gives each reason an order (see `Web.AbortSignal.Reasons`). A
+  # source whose process stopped with no reason in the store aborted before
+  # each source with a reason in the store: its reason went away after the
+  # linger time, or it never had one (a process that was killed). Its
+  # reason is the default reason. Thus each later read gives the same
+  # reason, until the linger time of the first abort ends, as for each
+  # other signal.
+  #
+  # A read looks at the sources one at a time. A source can abort while the
+  # read looks at the others: thus a read that finds a source aborted looks
+  # at all the sources again. The second look finds each abort that came
+  # before the end of the first look, and the abort that came first is one
+  # of these. The specification is `tla/LazyAny.tla`.
+  # ---------------------------------------------------------------------------
+
+  defp first_abort([]), do: nil
+  defp first_abort([source]), do: any_abort_result(source)
+
+  defp first_abort(sources) do
+    case earliest(sources, :read) do
+      nil -> nil
+      _first_look -> earliest(sources, :read)
+    end
+  end
+
+  @doc false
+  # The reason of a lazy signal after an abort of one of its sources, with
+  # no call to a different process: the process of the signal and the lock
+  # manager use it while a source waits for them. The store of this node has
+  # the reason of the source that aborted: thus one look finds each abort
+  # before it. A source on a different node has no reason in this store:
+  # with no reason of the store, the reason is `given`.
+  @spec __abort_reason__(t() | nil, term()) :: term()
+  def __abort_reason__(%__MODULE__{lazy: {_sequence, sources}}, given),
+    do: abort_reason(sources, given)
+
+  def __abort_reason__(_signal, given), do: given
+
+  defp abort_reason([_first, _second | _] = sources, given) do
+    case earliest(sources, :local) do
+      {:aborted, reason} -> reason
+      nil -> given
+    end
+  end
+
+  defp abort_reason(_sources, given), do: given
+
+  # `{:aborted, reason}` for the source that aborted first, or `nil`.
+  defp earliest(sources, look) do
+    sources
+    |> Enum.map(&abort_order(&1, look))
+    |> Enum.reject(&is_nil/1)
+    |> Enum.min_by(&elem(&1, 0), fn -> nil end)
+    |> case do
+      {_order, reason} -> {:aborted, reason}
+      nil -> nil
+    end
+  end
+
+  # The order and the reason of the abort of a source, or `nil` when it did
+  # not abort. A source with no reason in the store has the order `{0, 0}`,
+  # and a source with a reason has `{1, order}`: thus it comes first. The
+  # look at the process comes before the look in the store: a process puts
+  # its reason in the store before it stops.
+  defp abort_order(%__MODULE__{ref: ref, pid: pid}, _look) when node(pid) == node() do
+    alive? = Process.alive?(pid)
+
+    case Reasons.entry(ref, pid) do
+      {order, reason} -> {{1, order}, reason}
+      nil -> if alive?, do: nil, else: {{0, 0}, default_reason()}
+    end
+  end
+
+  # A source on a different node: a read makes a call to its process, and
+  # the store of this node has no reason of it.
+  defp abort_order(source, :read) do
+    case read_state(source) do
+      {:aborted, reason} -> {{0, 0}, reason}
+      nil -> nil
+    end
+  end
+
+  defp abort_order(_source, :local), do: nil
 
   # The state of a signal with a process: `nil`, or `{:aborted, reason}`.
   # The steps "throw if aborted", and the getters `aborted` and `reason`,
@@ -1501,11 +1653,11 @@ defmodule Web.AbortSignal do
 end
 
 defimpl Web.EventTarget.Protocol, for: Web.AbortSignal do
-  # A listener of a lazy signal starts its process: see "The signal of a
-  # request" in `Web.AbortSignal`. A remove and a dispatch use the process
+  # A listener of a lazy signal starts its process: see "Lazy signals" in
+  # `Web.AbortSignal`. A remove and a dispatch use the process
   # only when it exists: with no process, the signal has no listener.
   def add_event_listener(
-        %Web.AbortSignal{lazy: {_sequence, _source}} = signal,
+        %Web.AbortSignal{lazy: {_sequence, _sources}} = signal,
         type,
         callback,
         options

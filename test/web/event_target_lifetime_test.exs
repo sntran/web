@@ -108,17 +108,30 @@ defmodule Web.EventTargetLifetimeTest do
     EventTarget.remove_event_listener(signal, "abort", listener)
     assert_down(signal.pid)
 
-    # A signal of `AbortSignal.any/1` depends on the source: the source
-    # stays while the dependent signal stays.
+    # A signal of `AbortSignal.any/1` with a listener depends on the source:
+    # the source stays while the dependent signal stays.
     source = in_short_process(fn -> AbortController.new().signal end)
     dependent = AbortSignal.any([source])
+    EventTarget.add_event_listener(dependent, "abort", listener)
+    dependent_pid = AbortSignal.__listener_pid__(dependent)
     refute_down(source.pid, 3 * @linger)
 
-    # The owner of a second dependent signal stops: that signal stops, and
-    # the source removes it.
-    other = in_short_process(fn -> AbortSignal.any([source]) end)
-    assert_down(other.pid)
-    eventually(fn -> Signals.dependents(source.pid) == [dependent] end)
+    # The process with the listener of a second dependent signal stops: that
+    # signal has no use and stops, and the source removes it.
+    other =
+      in_short_process(fn ->
+        other = AbortSignal.any([source])
+        EventTarget.add_event_listener(other, "abort", listener)
+        AbortSignal.__listener_pid__(other)
+      end)
+
+    assert_down(other)
+    eventually(fn -> Enum.map(Signals.dependents(source.pid), & &1.pid) == [dependent_pid] end)
+
+    # The dependent signal with no listener stops, and then the source.
+    EventTarget.remove_event_listener(dependent, "abort", listener)
+    assert_down(dependent_pid)
+    assert_down(source.pid)
   end
 
   test "a blob URL is revoked when the process that made it stops" do

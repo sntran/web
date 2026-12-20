@@ -192,7 +192,7 @@ defmodule Web.AbortSignalLifetimeTest do
 
       await_sweep()
       assert AbortSignal.reason(signal) == :kept_reason
-      [{_key, :kept_reason, end_time}] = :ets.lookup(Reasons, {signal.ref, signal.pid})
+      [{_key, :kept_reason, end_time, _order}] = :ets.lookup(Reasons, {signal.ref, signal.pid})
       assert (end_time - start) in 5_000..(System.monotonic_time(:millisecond) - start + 5_000)
     end
 
@@ -367,15 +367,15 @@ defmodule Web.AbortSignalLifetimeTest do
     end
 
     test "keeps a source of any/1 that has no other use" do
-      controller = AbortController.new()
-      any = in_short_process(fn -> AbortSignal.any([controller.signal]) end)
+      controller = in_short_process(fn -> AbortController.new() end)
+      any = AbortSignal.any([controller.signal, AbortController.new().signal])
       signal = request_signal(any)
       test = self()
       copy = start_copy(signal, fn -> send(test, {:fired, AbortSignal.reason(signal)}) end)
 
-      # The owner of the signal of any/1 stopped: the process of the signal of
-      # the request keeps it.
-      refute_down(any.pid, 4 * @linger)
+      # The owner of the source stopped: the process of the signal of the
+      # request keeps it.
+      refute_down(controller.signal.pid, 4 * @linger)
 
       :ok = AbortController.abort(controller, :why)
       assert_receive {:fired, :why}
@@ -383,15 +383,15 @@ defmodule Web.AbortSignalLifetimeTest do
     end
 
     test "stops with the source of any/1 when the copies stop" do
-      controller = AbortController.new()
-      any = in_short_process(fn -> AbortSignal.any([controller.signal]) end)
+      controller = in_short_process(fn -> AbortController.new() end)
+      any = AbortSignal.any([controller.signal])
       signal = request_signal(any)
       copy = start_copy(signal, fn -> :ok end)
       pid = AbortSignal.__listener_pid__(signal)
 
       Process.exit(copy, :kill)
       assert_down(pid)
-      assert_down(any.pid)
+      assert_down(controller.signal.pid)
 
       # A signal whose process stopped is aborted.
       assert AbortSignal.aborted?(signal)

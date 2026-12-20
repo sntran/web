@@ -3304,9 +3304,8 @@ All notable changes to this project are documented in this file.
   source took 3.2 s, 19.8 times the time of 2,000 calls. Now the source
   keeps its dependent signals in a tree with that sequence: 8,000 calls
   take 287 ms, 4.3 times the time of 2,000 calls. A source also ignores a
-  second add of the same signal. The signal of `any/1` still stays while
-  the process that made it is alive, as a signal of
-  `Web.AbortController.new/0` (audit M-11).
+  second add of the same signal. See also the lifetime of the signal of
+  `any/1` below (audit M-11).
 - A listener of a target of `Web.EventTarget.new/0` or of a signal belongs
   to each process that added it. Before, a process that added a listener
   with the same type, callback, and capture as a listener of a different
@@ -3760,6 +3759,40 @@ All notable changes to this project are documented in this file.
   connect. Before, the error stopped the process of the request of
   `Web.fetch/2` with a crash report, and the promise rejected with "The
   promise is not available" (audit L-19).
+- The signal of `Web.AbortSignal.any/1` is lazy, as the signal of a
+  request: it has no process until an operation needs one, and that
+  process stops when it has no use, also while the process that called
+  `any/1` is alive. Before, each signal of `any/1` was a process that
+  stayed while the process that called `any/1` was alive, in the list of
+  each source. In one process that stays, 2,000 requests (each with
+  `Web.fetch/2`, a lock request, a listener that it added and removed, and
+  the reads) left 2,000 processes, 2,001 dependent signals of the shared
+  source, and 146,952 bytes in that process (38,952 bytes after 500
+  requests). Now they leave no process and no dependent signal, and that
+  process has 2,880 bytes after 1, 501, and 2,001 requests. The signal
+  depends on the sources of the signals of the list, each one time: a
+  signal of `any/1` or of a request in the list gives its own sources. The
+  signal has the reason of the first abort, as the steps "signal abort"
+  specify. Before, with two aborts at the same time, it could get the
+  reason of the later abort. Now each row of the store of the reasons has
+  an order, and a signal process that stops with no use and no abort puts
+  the default reason first: a source that stopped with no abort still
+  reads as aborted, with the default reason, at the time of its stop. A
+  signal with more than one source starts its process for a subscription;
+  the lock manager watches each source of such a signal, and does not wait
+  for its process. A read of a signal on a different node whose process
+  stopped now reads the store of the reasons of that node with one more
+  call. Before, it gave the default reason. The lazy signal of `any/1`
+  reads its sources: thus it needs that call to keep the reason of a
+  source on a different node. The option `:signal` of a listener still
+  keeps the process of the signal until the abort, or until the process of
+  the abort algorithm stops. `tla/LazyAny.tla` has the design, with the
+  bug values "last_reason", "no_row_last", "no_stop_row",
+  "mark_given_reason", "init_ignores_aborted", "order_by_start",
+  "unsorted_adds", "keep_with_owner", and "no_remove".
+  `tla/LazySignal.tla` has no owner now, and the bug value
+  "no_start_keep". In `tla/AbortSignal.tla`, the stop of a signal with no
+  use puts the default reason (audit M-11).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

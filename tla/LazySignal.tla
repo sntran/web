@@ -37,9 +37,10 @@
 (* that aborts fires the event "abort" at each one, in the sequence of the *)
 (* list. A marked process stops after its event.                           *)
 (*                                                                          *)
-(* The process stops as each signal does: when its owner (the copy that    *)
-(* started it) stopped, and it has no listener, and no copy keeps it; or   *)
-(* after its abort.                                                        *)
+(* The process has no owner. It stops when it has no listener and no copy  *)
+(* keeps it, also while the copy that started it is alive; or after its    *)
+(* abort. A process with no use has the state of a new process: the next   *)
+(* operation starts a new one. See also LazyAny.tla.                       *)
 (*                                                                          *)
 (* The constant Bug is "none" for the design. Each other value removes one *)
 (* rule of the design. The value "eager" is the simple design that the     *)
@@ -56,7 +57,6 @@ VARIABLES
     pstate,     \* pstate[g] is the state of process g: "none", "init",
                 \* "run", "aborted", or "stopped"
     key,        \* the process that has the key in the registry, or 0
-    owner,      \* owner[g] is the copy that started process g
     deps,       \* the dependent signals of the source, in their sequence:
                 \* 0 is the signal E, and g > 0 is process g
     e,          \* the signal E: "none", "run", "aborted", or "stopped"
@@ -70,7 +70,7 @@ VARIABLES
     fired,      \* the copies whose listener ran
     log         \* the events "abort" at L and at E, in their sequence
 
-vars == <<src, pstate, key, owner, deps, e, live, pc, found, listeners, keepers,
+vars == <<src, pstate, key, deps, e, live, pc, found, listeners, keepers,
           steps, fired, log>>
 
 Gens == 1..MaxGen
@@ -85,7 +85,6 @@ Init ==
     /\ src = "open"
     /\ pstate = [g \in Gens |-> IF Bug = "eager" /\ g = 1 THEN "run" ELSE "none"]
     /\ key = IF Bug = "eager" THEN 1 ELSE 0
-    /\ owner = [g \in Gens |-> CHOOSE c \in Copies : TRUE]
     /\ deps = IF Bug = "eager" THEN <<1>> ELSE <<>>
     /\ e = "none"
     /\ live = Copies
@@ -103,7 +102,7 @@ Init ==
 Begin(c) ==
     /\ c \in live /\ pc[c] = "idle"
     /\ pc' = [pc EXCEPT ![c] = "look"]
-    /\ UNCHANGED <<src, pstate, key, owner, deps, e, live, found, listeners,
+    /\ UNCHANGED <<src, pstate, key, deps, e, live, found, listeners,
                    keepers, steps, fired, log>>
 
 UsesRegistry == Bug # "no_registry"
@@ -116,25 +115,29 @@ Look(c) ==
                /\ pc' = [pc EXCEPT ![c] = "keep"]
           ELSE /\ pc' = [pc EXCEPT ![c] = "start"]
                /\ UNCHANGED found
-    /\ UNCHANGED <<src, pstate, key, owner, deps, e, live, listeners, keepers,
+    /\ UNCHANGED <<src, pstate, key, deps, e, live, listeners, keepers,
                    steps, fired, log>>
 
 \* The start of a process. The new process registers the key before its
 \* start continues. When a live process has the key, the start gives that
-\* process.
+\* process. A new process is kept for the copy that started it: the keep
+\* of that copy completes this keep. Thus the process does not stop before
+\* the keep of its copy. With the bug "no_start_keep", it can stop then,
+\* and the copy starts a new process.
 Start(c) ==
     /\ c \in live /\ pc[c] = "start"
     /\ IF UsesRegistry /\ Alive(key)
           THEN /\ found' = [found EXCEPT ![c] = key]
-               /\ UNCHANGED <<pstate, key, owner>>
+               /\ UNCHANGED <<pstate, key, keepers>>
           ELSE LET g == Cardinality(Started) + 1 IN
                /\ g <= MaxGen
                /\ pstate' = [pstate EXCEPT ![g] = "init"]
                /\ key' = g
-               /\ owner' = [owner EXCEPT ![g] = c]
                /\ found' = [found EXCEPT ![c] = g]
+               /\ keepers' = IF Bug = "no_start_keep" THEN keepers
+                              ELSE [keepers EXCEPT ![g] = {c}]
     /\ pc' = [pc EXCEPT ![c] = "keep"]
-    /\ UNCHANGED <<src, deps, e, live, listeners, keepers, steps, fired, log>>
+    /\ UNCHANGED <<src, deps, e, live, listeners, steps, fired, log>>
 
 \* The keep. The call waits for the end of the start of the process. A
 \* process that stopped did not get the keep: the copy looks again, while
@@ -154,7 +157,7 @@ Keep(c) ==
                        THEN "done"
                        ELSE "look"]
                /\ UNCHANGED keepers
-    /\ UNCHANGED <<src, pstate, key, owner, deps, e, live, found, listeners, steps,
+    /\ UNCHANGED <<src, pstate, key, deps, e, live, found, listeners, steps,
                    fired, log>>
 
 \* The add of the listener. A process that stopped does not get it.
@@ -166,14 +169,14 @@ Add(c) ==
                           THEN [listeners EXCEPT ![g] = @ \cup {c}]
                           ELSE listeners
     /\ pc' = [pc EXCEPT ![c] = "release"]
-    /\ UNCHANGED <<src, pstate, key, owner, deps, e, live, found, keepers, steps,
+    /\ UNCHANGED <<src, pstate, key, deps, e, live, found, keepers, steps,
                    fired, log>>
 
 Release(c) ==
     /\ c \in live /\ pc[c] = "release"
     /\ keepers' = [keepers EXCEPT ![found[c]] = @ \ {c}]
     /\ pc' = [pc EXCEPT ![c] = "done"]
-    /\ UNCHANGED <<src, pstate, key, owner, deps, e, live, found, listeners, steps,
+    /\ UNCHANGED <<src, pstate, key, deps, e, live, found, listeners, steps,
                    fired, log>>
 
 \* Copy c stops. Its listeners go away, and it keeps no process.
@@ -182,7 +185,7 @@ CopyStop(c) ==
     /\ live' = live \ {c}
     /\ listeners' = [g \in Gens |-> listeners[g] \ {c}]
     /\ keepers' = [g \in Gens |-> keepers[g] \ {c}]
-    /\ UNCHANGED <<src, pstate, key, owner, deps, e, pc, found, steps, fired, log>>
+    /\ UNCHANGED <<src, pstate, key, deps, e, pc, found, steps, fired, log>>
 
 -----------------------------------------------------------------------------
 \* The process of the signal
@@ -202,13 +205,12 @@ Ready(g) ==
           ELSE /\ pstate' = [pstate EXCEPT ![g] =
                     IF Bug = "init_ignores_aborted" THEN "run" ELSE "stopped"]
                /\ UNCHANGED deps
-    /\ UNCHANGED <<src, key, owner, e, live, pc, found, listeners, keepers, steps,
+    /\ UNCHANGED <<src, key, e, live, pc, found, listeners, keepers, steps,
                    fired, log>>
 
 \* The process has no use. Its key stays in the registry until a new
 \* process takes it: a look gives only a live process.
 Unused(g) ==
-    /\ owner[g] \notin live
     /\ listeners[g] = {}
     /\ (keepers[g] = {} \/ Bug = "stop_with_keeper")
 
@@ -216,14 +218,14 @@ Expire(g) ==
     /\ pstate[g] = "run" /\ Unused(g) /\ Bug # "no_expire"
     /\ pstate' = [pstate EXCEPT ![g] = "stopped"]
     /\ deps' = SelectSeq(deps, LAMBDA d : d # g)
-    /\ UNCHANGED <<src, key, owner, e, live, pc, found, listeners, keepers, steps,
+    /\ UNCHANGED <<src, key, e, live, pc, found, listeners, keepers, steps,
                    fired, log>>
 
 \* With "stop_at_mark", a marked process stops before its event.
 EarlyStop(g) ==
     /\ Bug = "stop_at_mark" /\ pstate[g] = "aborted"
     /\ pstate' = [pstate EXCEPT ![g] = "stopped"]
-    /\ UNCHANGED <<src, key, owner, deps, e, live, pc, found, listeners, keepers,
+    /\ UNCHANGED <<src, key, deps, e, live, pc, found, listeners, keepers,
                    steps, fired, log>>
 
 -----------------------------------------------------------------------------
@@ -234,7 +236,7 @@ MakeE ==
     /\ src = "open" /\ e = "none"
     /\ e' = "run"
     /\ deps' = Append(deps, 0)
-    /\ UNCHANGED <<src, pstate, key, owner, live, pc, found, listeners, keepers,
+    /\ UNCHANGED <<src, pstate, key, live, pc, found, listeners, keepers,
                    steps, fired, log>>
 
 Running(d) == IF d = 0 THEN e = "run" ELSE pstate[d] = "run"
@@ -251,7 +253,7 @@ Abort ==
                                        ELSE pstate[g]]
     /\ e' = IF e = "run" THEN "aborted" ELSE e
     /\ deps' = <<>>
-    /\ UNCHANGED <<key, owner, live, pc, found, listeners, keepers, fired, log>>
+    /\ UNCHANGED <<key, live, pc, found, listeners, keepers, fired, log>>
 
 \* The process that aborts fires the event "abort" at the next marked
 \* signal. The listeners of a process run, and then the process stops.
@@ -269,7 +271,7 @@ Fire ==
                /\ log' = Append(log, "L")
                /\ UNCHANGED e
     /\ steps' = Tail(steps)
-    /\ UNCHANGED <<src, key, owner, deps, live, pc, found, listeners, keepers>>
+    /\ UNCHANGED <<src, key, deps, live, pc, found, listeners, keepers>>
 
 -----------------------------------------------------------------------------
 
@@ -294,7 +296,6 @@ TypeOK ==
     /\ src \in {"open", "aborted"}
     /\ pstate \in [Gens -> {"none", "init", "run", "aborted", "stopped"}]
     /\ key \in 0..MaxGen
-    /\ owner \in [Gens -> Copies]
     /\ deps \in Seq(0..MaxGen)
     /\ e \in {"none", "run", "aborted", "stopped"}
     /\ live \subseteq Copies

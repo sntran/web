@@ -384,6 +384,8 @@ defmodule Web.TLA.LazySignalConformanceTest do
   end
 
   # The maker of the signal E keeps it, with a listener that tells the test.
+  # The signal of `AbortSignal.any/1` is lazy: the listener starts its
+  # process. The test uses the pid of that process.
   defp start_maker(source) do
     test = self()
 
@@ -391,7 +393,7 @@ defmodule Web.TLA.LazySignalConformanceTest do
       spawn(fn ->
         e = AbortSignal.any([source])
         EventTarget.add_event_listener(e, "abort", fn -> send(test, {:event, "E"}) end)
-        send(test, {:e, e})
+        send(test, {:e, %{e | pid: AbortSignal.__listener_pid__(e)}})
         Process.sleep(:infinity)
       end)
 

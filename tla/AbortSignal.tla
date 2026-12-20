@@ -5,7 +5,9 @@
 (* each one can subscribe to the signal, and can use it: add a listener of *)
 (* the event "abort", or an abort algorithm. One signal of                 *)
 (* AbortSignal.any/1 can depend on the signal: the dependent signal. A     *)
-(* different process, its maker, made it.                                  *)
+(* different process, its maker, added a listener to it: thus the          *)
+(* dependent signal has a process while its maker is alive (see           *)
+(* LazyAny.tla).                                                           *)
 (*                                                                          *)
 (* The abort marks the signal and the dependent signal, and the            *)
 (* subscribers get it. The process that aborts then runs the steps of the  *)
@@ -186,7 +188,10 @@ DepExpire ==
                    dropped, stored, users, maker_alive, steps>>
 
 \* The linger time of a signal that has no use is complete. The signal
-\* stops with no abort. A subscriber at that time sees the stop.
+\* stops with no abort. A subscriber at that time sees the stop. A read
+\* finds a signal that stopped aborted, with the default reason: the store
+\* gets that reason before the stop, as at an abort. Thus the order of the
+\* rows of the store tells when each signal aborted (see LazyAny.tla).
 Expire ==
     /\ Open
     /\ IF Bug = "stop_with_subscribers"
@@ -196,7 +201,8 @@ Expire ==
     /\ dropped' = dropped \cup Subscribed
     /\ subs' = NoSubs
     /\ wants' = NoSubs
-    /\ UNCHANGED <<seen, aborted, owner_alive, live, notified, stored, users, dep, maker_alive,
+    /\ stored' = TRUE
+    /\ UNCHANGED <<seen, aborted, owner_alive, live, notified, users, dep, maker_alive,
                    steps>>
 
 \* The store removes the reason after the linger time, and only after the

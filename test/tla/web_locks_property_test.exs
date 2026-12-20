@@ -302,10 +302,8 @@ defmodule Web.TLA.WebLocksPropertyTest do
     for ref <- queued do
       {:queued, request, _previous, _next} = state.index[ref]
 
-      case request.subscription do
-        %{type: :abort_signal, ref: signal} -> assert is_map_key(state.signals[signal], ref)
-        _none -> :ok
-      end
+      for %{type: :abort_signal, ref: signal} <- request.subscriptions,
+          do: assert(is_map_key(state.signals[signal], ref))
     end
   end
 

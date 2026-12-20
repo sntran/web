@@ -24,7 +24,7 @@ defmodule Web.Test.LockRequest do
         if_available: false,
         steal: false,
         signal: nil,
-        subscription: nil,
+        subscriptions: [],
         callback: fn _lock ->
           monitor = Process.monitor(owner)
 

@@ -497,6 +497,54 @@ defmodule Web.TLA.ModelCheckTest do
     test "dependent signals in the sequence of the starts of their processes are found" do
       assert_violates(lazy_signal_bug("order_by_start"), "EventOrder")
     end
+
+    test "a process that can stop before the keep of the copy that started it is found" do
+      assert_violates(lazy_signal_bug("no_start_keep"), "AddEnds")
+    end
+  end
+
+  describe "LazyAny (audit M-11)" do
+    defp lazy_any_bug(name), do: SpecModel.check("LazyAny", bug(name))
+
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("LazyAny"))
+    end
+
+    test "a read that gives the reason of the last abort is found" do
+      assert_violates(lazy_any_bug("last_reason"), "FirstReason")
+    end
+
+    test "a read that puts a stopped source with no row after the rows is found" do
+      assert_violates(lazy_any_bug("no_row_last"), "FirstReason")
+    end
+
+    test "a source that stops with no row in the store is found" do
+      assert_violates(lazy_any_bug("no_stop_row"), "ReasonStable")
+    end
+
+    test "a process that takes the reason of the source that marks it is found" do
+      assert_violates(lazy_any_bug("mark_given_reason"), "MarkReasonIsFirst")
+    end
+
+    test "a process that does not stop when it finds a source aborted is found" do
+      assert_violates(lazy_any_bug("init_ignores_aborted"), "RunningIsDependent")
+    end
+
+    test "dependent signals in the sequence of the starts of their processes are found" do
+      assert_violates(lazy_any_bug("order_by_start"), "EventOrder")
+    end
+
+    test "processes that add themselves to the sources in different sequences are found" do
+      assert_violates(lazy_any_bug("unsorted_adds"), "AbortEnds")
+    end
+
+    test "a process that stays while the process that made the signal is alive is found" do
+      assert_violates(lazy_any_bug("keep_with_owner"), "UnusedStops")
+    end
+
+    test "a source that keeps a stopped process in its list is found" do
+      assert_violates(lazy_any_bug("no_remove"), "NoStaleDependent")
+    end
   end
 
   describe "AbortSteps" do

@@ -61,7 +61,7 @@ defmodule Web.Request do
   option `:signal` that is not given keeps that signal.
 
   The signal of a request has no process until an operation needs one,
-  such as a listener: see "The signal of a request" in `Web.AbortSignal`.
+  such as a listener: see "Lazy signals" in `Web.AbortSignal`.
   Thus a request and `Web.fetch/2` start no process for it.
 
       iex> controller = Web.AbortController.new()

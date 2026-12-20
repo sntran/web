@@ -576,6 +576,26 @@ defmodule Web.LockManagerTest do
       assert Web.await(other) == :other
     end
 
+    # A signal of `Web.AbortSignal.any/1` with two sources has no process:
+    # the lock manager watches each source, and does not wait for a process
+    # of the signal (audit M-11).
+    test "an abort of a source of a signal of any/1 ends a request that waits" do
+      name = unique()
+      _held = LockManager.request(name, holding(:held))
+      {pid, _lock} = started(:held)
+      [first, second] = [AbortController.new(), AbortController.new()]
+      signal = Web.AbortSignal.any([first.signal, second.signal])
+      waiting = LockManager.request(name, [signal: signal], fn -> :never end)
+      assert state(name) == %{held: ["exclusive"], pending: ["exclusive"]}
+      assert Web.AbortSignal.__listener_pid__(signal) == nil
+
+      AbortController.abort(second, :second)
+      assert Web.Promise.wait(waiting) == {:rejected, :second}
+      assert state(name) == %{held: ["exclusive"], pending: []}
+      AbortController.abort(first, :first)
+      release(pid, :held)
+    end
+
     test "the abort algorithm of the request runs before the event abort" do
       name = unique()
       _held = LockManager.request(name, holding(:held))

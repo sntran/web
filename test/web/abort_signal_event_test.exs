@@ -111,13 +111,12 @@ defmodule Web.AbortSignalEventTest do
         AbortSignal.aborted?(signal),
         AbortSignal.reason(signal),
         AbortSignal.__add_algorithm__(signal, {Kernel, :send, [me, :algorithm]}),
-        GenServer.call(signal.pid, :sources),
         GenServer.call(signal.pid, {:add_dependent, AbortController.new().signal, make_ref()})
       })
     end)
 
     :ok = AbortController.abort(controller, :why)
-    assert_received {{:error, :aborted}, true, :why, :aborted, {:ok, nil}, {:aborted, :why}}
+    assert_received {{:error, :aborted}, true, :why, :aborted, {:aborted, :why}}
     refute_received :algorithm
   end
 
@@ -252,9 +251,16 @@ defmodule Web.AbortSignalEventTest do
       controller = AbortController.new()
       first = AbortSignal.any([controller.signal, controller.signal])
       second = AbortSignal.any([first])
+      assert {_sequence, [source]} = second.lazy
+      assert source == controller.signal
 
-      assert :sys.get_state(second.pid).sources == [controller.signal]
-      assert Signals.dependents(controller.signal.pid) == [first, second]
+      # The processes start in the reverse sequence: the source keeps them
+      # in the sequence in which the signals were made.
+      listen(second, :second)
+      listen(first, :first)
+
+      assert Signals.dependents(controller.signal.pid) |> Enum.map(& &1.ref) ==
+               [first.ref, second.ref]
     end
 
     test "a reentrant abort of a second source does not abort the dependent signal again" do
@@ -273,18 +279,26 @@ defmodule Web.AbortSignalEventTest do
       assert AbortSignal.reason(signal) == :first
     end
 
-    test "a source that aborted when the signal is added aborts the signal" do
+    # The process of a lazy signal starts for a listener. A source that
+    # aborted gives its answer to the start: the process stops, and the
+    # listener is not added.
+    test "a process of the signal that finds a source aborted at its start stops" do
       source = %AbortSignal{pid: spawn_link(fn -> fake_source({:aborted, :late}) end)}
-      signal = AbortSignal.any([source])
+      signal = AbortSignal.any([source, AbortController.new().signal])
 
-      assert AbortSignal.aborted?(signal)
-      assert AbortSignal.reason(signal) == :late
+      listen(signal, :signal)
+      assert AbortSignal.__listener_pid__(signal) == nil
+      assert AbortSignal.subscribe(signal) == {:error, :aborted}
     end
 
-    test "a source that stops when the signal is added aborts the signal if it aborted" do
+    test "a source that stops at the start of the process of the signal aborts the signal" do
       source = %AbortSignal{pid: spawn(fn -> fake_source(:stop) end), ref: make_ref()}
-      signal = AbortSignal.any([source])
+      signal = AbortSignal.any([source, AbortController.new().signal])
+      monitor = Process.monitor(source.pid)
 
+      listen(signal, :signal)
+      assert_receive {:DOWN, ^monitor, :process, _pid, :normal}
+      assert AbortSignal.__listener_pid__(signal) == nil
       assert AbortSignal.aborted?(signal)
       assert %Web.DOMException{name: "AbortError"} = AbortSignal.reason(signal)
     end
@@ -293,6 +307,7 @@ defmodule Web.AbortSignalEventTest do
       controller = AbortController.new()
       source = controller.signal
       dependent = AbortSignal.any([source])
+      listen(dependent, :dependent)
       listen(source, :source)
 
       # The source gets the abort before the stop of the dependent signal:
@@ -300,7 +315,7 @@ defmodule Web.AbortSignalEventTest do
       :erlang.suspend_process(source.pid)
       aborter = spawn(fn -> AbortController.abort(controller) end)
       await_queue(source.pid, 1)
-      Process.exit(dependent.pid, :kill)
+      Process.exit(AbortSignal.__listener_pid__(dependent), :kill)
       await_queue(source.pid, 2)
       monitor = Signals.monitor(aborter)
       :erlang.resume_process(source.pid)
@@ -309,11 +324,14 @@ defmodule Web.AbortSignalEventTest do
       assert AbortSignal.aborted?(source)
     end
 
-    test "a source that stops before the signal is added" do
-      source = %AbortSignal{pid: spawn(fn -> fake_source(:exit_at_sources) end), ref: make_ref()}
-      signal = AbortSignal.any([source])
+    test "a source whose process stopped gives an aborted signal" do
+      source = %AbortSignal{pid: spawn(fn -> :ok end), ref: make_ref()}
+      monitor = Process.monitor(source.pid)
+      assert_receive {:DOWN, ^monitor, :process, _pid, _reason}
+      signal = AbortSignal.any([AbortController.new().signal, source])
 
-      assert AbortSignal.aborted?(signal)
+      assert signal.aborted
+      assert %Web.DOMException{name: "AbortError"} = signal.reason
     end
   end
 
@@ -513,17 +531,11 @@ defmodule Web.AbortSignalEventTest do
       {:"$gen_cast", {:unsubscribe, _pid, _token}} ->
         fake_source(add_dependent_reply)
 
-      {:"$gen_call", _from, :sources} when add_dependent_reply == :exit_at_sources ->
+      {:"$gen_call", _from, {:add_dependent, _signal, _key, _sequence}}
+      when add_dependent_reply == :stop ->
         exit(:normal)
 
-      {:"$gen_call", from, :sources} ->
-        GenServer.reply(from, {:ok, nil})
-        fake_source(add_dependent_reply)
-
-      {:"$gen_call", _from, {:add_dependent, _signal, _key}} when add_dependent_reply == :stop ->
-        exit(:normal)
-
-      {:"$gen_call", from, {:add_dependent, _signal, _key}} ->
+      {:"$gen_call", from, {:add_dependent, _signal, _key, _sequence}} ->
         GenServer.reply(from, add_dependent_reply)
         fake_source(add_dependent_reply)
     end

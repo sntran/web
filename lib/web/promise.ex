@@ -29,6 +29,10 @@ defmodule Web.Promise do
       data. It has no process and no lifetime limit.
     * A pending promise is a small process. It stops when its owner stops.
       The work of its executor stops at the same time.
+    * A different process cannot stop a promise with an exit signal that
+      the promise can trap: the promise ignores it, also when that process
+      linked to the promise. Only the stop of the executor has an effect.
+      Each process can stop each other process with the reason `:kill`.
     * After a pending promise settles, it keeps its outcome until its first
       delivery to a `Web.await/1` or to a chained promise. Then it keeps the
       outcome for the linger time, and stops.
@@ -632,20 +636,28 @@ defmodule Web.Promise do
     |> decide.()
   end
 
+  # The loop takes only the answers to its subscriptions. A different
+  # process can send a message to the executor, but it does not know the
+  # references: the loop ignores the message.
   defp combine_loop({waiting, results}, decide) do
-    {ref, outcome} = receive_outcome()
+    receive do
+      {:web_promise, ref, outcome} when is_map_key(waiting, ref) ->
+        combine_step({waiting, results}, decide, ref, outcome)
+
+      {:DOWN, ref, :process, _pid, _reason} when is_map_key(waiting, ref) ->
+        combine_step({waiting, results}, decide, ref, {:rejected, released_error()})
+
+      _other ->
+        combine_loop({waiting, results}, decide)
+    end
+  end
+
+  defp combine_step({waiting, results}, decide, ref, outcome) do
     {index, waiting} = Map.pop!(waiting, ref)
 
     case decide.([outcome, :pending]) do
       :pending -> combine_loop({waiting, Map.put(results, index, outcome)}, decide)
       early_end -> early_end
-    end
-  end
-
-  defp receive_outcome do
-    receive do
-      {:web_promise, ref, outcome} when is_reference(ref) -> {ref, outcome}
-      {:DOWN, ref, :process, _pid, _reason} -> {ref, {:rejected, released_error()}}
     end
   end
 
@@ -743,10 +755,10 @@ defmodule Web.Promise do
       {:settle, token, outcome} when token == cell.token ->
         cell |> handle_settle(outcome) |> cell_loop()
 
-      {:subscribe, ref} ->
+      {:subscribe, ref} when is_reference(ref) ->
         cell |> handle_subscribe(ref) |> cell_loop()
 
-      {:peek, ref} ->
+      {:peek, ref} when is_reference(ref) ->
         send(ref, {:web_promise, ref, public_status(cell.status)})
         cell_loop(cell)
 
@@ -769,12 +781,13 @@ defmodule Web.Promise do
       {:EXIT, pid, reason} when pid == cell.executor ->
         cell |> handle_executor_exit(reason) |> cell_loop()
 
-      {:EXIT, _pid, _reason} ->
-        stop_cell(cell)
-
       {:expire, token} when token == cell.token ->
         stop_cell(cell)
 
+      # The cell traps exits only to know the stop of its executor. An exit
+      # signal from a different process (a process that linked to the cell,
+      # or a call of `Process.exit/2`) and each other message have no
+      # effect. See the step StrayExit of `tla/Promise.tla`.
       _other ->
         cell_loop(cell)
     end

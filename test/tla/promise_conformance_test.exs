@@ -24,6 +24,7 @@ defmodule Web.TLA.PromiseConformanceTest do
       {6, tuple({constant(:await), member_of(@clients)})},
       {1, constant(:mark_handled)},
       {1, constant(:owner_stop)},
+      {1, tuple({constant(:stray_exit), member_of([:normal, :stray])})},
       {1, constant(:pause)}
     ])
   end
@@ -174,6 +175,19 @@ defmodule Web.TLA.PromiseConformanceTest do
     else
       model
     end
+  end
+
+  # A process that is not the executor sends an exit signal that the promise
+  # can trap. The signal comes before the request of `Promise.peek/1`, because
+  # the two come from the same process. Thus the promise read the signal when
+  # the peek returns.
+  defp run({:stray_exit, reason}, model, system) do
+    Process.exit(system.promise.pid, reason)
+    _status = Promise.peek(system.promise)
+
+    if SpecModel.enabled?(model, "StrayExit"),
+      do: SpecModel.step!(model, "StrayExit"),
+      else: model
   end
 
   # The test waits for more than the linger time. After that time, the

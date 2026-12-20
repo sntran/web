@@ -69,6 +69,10 @@ defmodule Web.TLA.ModelCheckTest do
     test "a report of a rejection after the stop of the owner is found" do
       assert_violates(SpecModel.check("Promise", bug("report_late")), "NoFalseReport")
     end
+
+    test "a promise that stops at an exit signal of a different process is found" do
+      assert_violates(SpecModel.check("Promise", bug("stop_at_stray_exit")), "KeptWhilePending")
+    end
   end
 
   describe "ReleasedLock" do

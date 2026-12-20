@@ -135,6 +135,22 @@ OwnerDown ==
     /\ Report
     /\ UNCHANGED <<status, owner_alive, delivered, handled, flag, late>>
 
+\* A process that is not the executor sends an exit signal that the
+\* promise can trap: a process that linked to the promise stops, or a
+\* process calls Process.exit/2. The promise traps exits to know the stop
+\* of its executor. It does not stop for a signal that it did not cause:
+\* the design ignores the message. (A signal with the reason :kill cannot be
+\* trapped. Each process can stop each other process with it.)
+StrayExit ==
+    /\ alive
+    /\ IF Bug = "stop_at_stray_exit"
+          THEN /\ alive' = FALSE
+               /\ seen' = [c \in Clients |-> IF c \in waiting THEN "released" ELSE seen[c]]
+               /\ waiting' = {}
+               /\ Report
+               /\ UNCHANGED <<status, owner_alive, delivered, handled, flag, late>>
+          ELSE UNCHANGED vars
+
 \* The linger time is complete. It starts at the first delivery.
 Expire ==
     /\ alive
@@ -150,6 +166,7 @@ Next ==
     \/ MarkHandled
     \/ OwnerStop
     \/ OwnerDown
+    \/ StrayExit
     \/ Expire
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Expire) /\ WF_vars(OwnerDown)
@@ -179,6 +196,10 @@ Agreement == \A c \in Clients : seen[c] \in Outcomes => seen[c] = status
 
 \* An outcome that no client got stays available while the owner is alive.
 KeptForOwner == (status \in Outcomes /\ ~delivered /\ owner_alive) => alive
+
+\* A pending promise stays available while the owner is alive. Thus a
+\* different process cannot stop it with an exit signal that it can trap.
+KeptWhilePending == (status = "pending" /\ owner_alive) => alive
 
 \* A promise does not continue after its owner.
 StopsWithOwner == ~owner_alive ~> ~alive

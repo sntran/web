@@ -340,4 +340,113 @@ defmodule Web.Security.StreamsTest do
       end
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # Promises: an exit signal or a message of a different process
+  # ---------------------------------------------------------------------------
+
+  # A new cell traps exits, and starts its executor, before it reads its
+  # first message. A peek returns when the cell read it.
+  defp started(promise) do
+    _status = Web.Promise.peek(promise)
+    promise
+  end
+
+  # The executor of a promise. The cell has one link: its executor.
+  defp executor_of(%Web.Promise{pid: pid} = promise) do
+    started(promise)
+    {:links, [executor]} = Process.info(pid, :links)
+    executor
+  end
+
+  # Waits until the process `pid` has no link to `other`. The process removes
+  # the link when it gets the exit signal of `other`.
+  defp await_unlinked(pid, other) do
+    {:links, links} = Process.info(pid, :links)
+    if other in links, do: await_unlinked(pid, other), else: :ok
+  end
+
+  # The stray messages and exit signals that a different process can send.
+  defp stray(:exit_normal, promise), do: Process.exit(promise.pid, :normal)
+  defp stray(:exit_reason, promise), do: Process.exit(promise.pid, :stray)
+  defp stray(:subscribe, promise), do: send(promise.pid, {:subscribe, :not_a_reference})
+  defp stray(:peek, promise), do: send(promise.pid, {:peek, "not a reference"})
+
+  defp stray(:outcome, promise),
+    do: send(executor_of(promise), {:web_promise, make_ref(), {:fulfilled, :forged}})
+
+  defp stray(:down, promise),
+    do: send(executor_of(promise), {:DOWN, make_ref(), :process, self(), :forged})
+
+  @strays [:exit_normal, :exit_reason, :subscribe, :peek, :outcome, :down]
+
+  describe "an exit signal or a message of a different process (new item 4)" do
+    test "a pending promise does not stop at an exit signal that it can trap" do
+      {promise, resolve, _reject} = Web.Promise.with_resolvers()
+      started(promise)
+      for reason <- [:normal, :stray, {:shutdown, :stray}], do: Process.exit(promise.pid, reason)
+
+      resolve.(:value)
+      assert Web.await(promise) == :value
+    end
+
+    test "a pending promise does not stop when a process that linked to it stops" do
+      {promise, resolve, _reject} = Web.Promise.with_resolvers()
+
+      {linker, ref} =
+        spawn_monitor(fn ->
+          Process.link(promise.pid)
+          exit(:crash)
+        end)
+
+      assert_receive {:DOWN, ^ref, :process, ^linker, :crash}
+      await_unlinked(promise.pid, linker)
+
+      resolve.(:value)
+      assert Web.await(promise) == :value
+    end
+
+    test "a promise does not stop at a subscription or a peek with no reference" do
+      {promise, resolve, _reject} = Web.Promise.with_resolvers()
+      send(promise.pid, {:subscribe, :not_a_reference})
+      send(promise.pid, {:peek, "not a reference"})
+
+      resolve.(:value)
+      assert Web.await(promise) == :value
+    end
+
+    test "a combinator does not take a message that a different process sends to it" do
+      {input, resolve, _reject} = Web.Promise.with_resolvers()
+      all = Web.Promise.all([input])
+      executor = executor_of(all)
+
+      send(executor, {:web_promise, make_ref(), {:fulfilled, :forged}})
+      send(executor, {:DOWN, make_ref(), :process, self(), :forged})
+      send(executor, :other)
+
+      resolve.(:value)
+      assert Web.await(all) == [:value]
+    end
+
+    property "a combinator gives the values of its inputs after stray messages and signals" do
+      check all(
+              values <- list_of(integer(), min_length: 1, max_length: 5),
+              strays <- list_of(member_of(@strays), max_length: 12),
+              max_runs: 100
+            ) do
+        inputs = Enum.map(values, fn _value -> Web.Promise.with_resolvers() end)
+        Enum.each(inputs, &started(elem(&1, 0)))
+        all = started(Web.Promise.all(Enum.map(inputs, &elem(&1, 0))))
+
+        for kind <- strays do
+          stray(kind, all)
+          {input, _resolve, _reject} = Enum.random(inputs)
+          if kind not in [:outcome, :down], do: stray(kind, input)
+        end
+
+        for {{_input, resolve, _reject}, value} <- Enum.zip(inputs, values), do: resolve.(value)
+        assert Web.await(all) == values
+      end
+    end
+  end
 end

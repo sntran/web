@@ -3285,6 +3285,18 @@ All notable changes to this project are documented in this file.
   reference of the lock, which only the reader struct has: a request with
   a different value gets `{:error, :not_locked_by_reader}` and takes no
   chunk (audit second-pass Informational 2).
+- A promise ignores an exit signal and a message that it did not cause.
+  Before, a pending promise stopped at each exit signal that it could trap,
+  from each process: a call of `Process.exit(pid, :normal)`, or the stop of
+  a process that linked to the promise, rejected each `Web.await/1` with
+  `Web.TypeError`. A message `{:subscribe, value}` or `{:peek, value}` with
+  a value that is not a reference stopped the promise with an exception,
+  and a message with an unknown reference to the executor of
+  `Web.Promise.all/1`, `any/1`, `race/1` or `all_settled/1` rejected the
+  combined promise. Now the promise stops only at the stop of its executor
+  or of its owner, and the combinator takes only the answers to its own
+  subscriptions. The step StrayExit of `tla/Promise.tla` has the design
+  (found in the check of the audit, new item 4).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

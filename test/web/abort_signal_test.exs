@@ -242,20 +242,6 @@ defmodule Web.AbortSignalTest do
              Web.AbortSignal.handle_info({:DOWN, monitor_ref, :process, self(), :normal}, state)
   end
 
-  test "handle_info timeout makes a new process abort the signal" do
-    # The test process has the role of the process of the signal: the new
-    # process asks it to abort.
-    ref = make_ref()
-    key = make_ref()
-    state = %{ref: ref, key: key, subscribers: %{}}
-
-    assert {:noreply, ^state} =
-             Web.AbortSignal.handle_info({:abort_signal_timeout, :timeout}, state)
-
-    assert_receive {:"$gen_call", from, {:abort, ^key, :timeout}}
-    GenServer.reply(from, :already)
-  end
-
   test "receive_abort/3 gives the reason of a token abort" do
     token_subscription = %{type: :token, token: :token}
     send(self(), {:abort, :token, :boom})

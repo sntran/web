@@ -2148,7 +2148,7 @@ easy to make and hard to find with an example test:
 | `LazyStream.tla`     | The copies of a body in memory share one state: the bytes go out one time, and a copy that stops does not take them. A look at the state changes nothing. |
 | `ByteTee.tla`        | The tee of a byte stream: each read of a branch ends, and no buffer is lost. |
 | `AbortSteps.tla`     | The steps "signal abort": the dependent signals, the algorithms, then the events. |
-| `AbortTimeouts.tla`  | The timeouts of one process abort in their sequence. |
+| `AbortTimeouts.tla`  | The timeouts of one process abort one at a time, in their sequence. |
 | `EventTarget.tla`    | The listener steps of each event target, a dispatch, and the lifetime of a target of `EventTarget.new()`. |
 | `FormDataParser.tla` | The live parser of a multipart form: each call gets an answer and does not wait for the reader of a file, each file keeps its bytes, a file part ends, and a file stream starts only for a caller of the file and stops when the iteration goes past it. |
 | `AbortSignal.tla`    | Subscriptions, the abort message, and the stop of a signal. |

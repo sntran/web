@@ -14,6 +14,9 @@ defmodule Web.Security.SignalsTest do
   alias Web.AbortSignal
   alias Web.Event
   alias Web.EventTarget
+  alias Web.Internal.AbortTimeouts
+  alias Web.Test.Cost
+  alias Web.Test.Signals
 
   setup do
     previous = Application.get_env(:web, :linger)
@@ -79,6 +82,7 @@ defmodule Web.Security.SignalsTest do
       tuple({constant(:call), tuple({constant(:abort), ref, constant(:forged), pid})}),
       tuple({constant(:call), tuple({constant(:abort_dependent), ref, constant(:forged), pid})}),
       tuple({constant(:call), tuple({constant(:set_sources), ref, constant([])})}),
+      tuple({constant(:call), tuple({constant(:timeout_after), ref, constant([])})}),
       tuple({constant(:call), tuple({constant(:listeners), constant(:unknown)})}),
       tuple({constant(:call), constant(:unknown)}),
       tuple({constant(:cast), constant(:abort_done)}),
@@ -90,6 +94,7 @@ defmodule Web.Security.SignalsTest do
         {constant(:info), tuple({constant(:DOWN), ref, constant(:process), pid, constant(:x)})}
       ),
       tuple({constant(:info), constant(:timeout)}),
+      tuple({constant(:info), tuple({constant(:abort_signal_timeout), constant(:forged)})}),
       tuple({constant(:info), constant(:unknown)})
     ])
   end
@@ -197,11 +202,11 @@ defmodule Web.Security.SignalsTest do
       Application.put_env(:web, :linger, 100)
       {owner, controller} = in_process(&AbortController.new/0)
       signal = controller.signal
-      Process.exit(owner, :kill)
+      stop_owner(signal.pid, owner)
 
       # The signal has no use when it got the stop of its owner. A message
       # `:timeout` from a different process does not stop it.
-      eventually(fn -> :sys.get_state(signal.pid).owner_down? end)
+      assert :sys.get_state(signal.pid).owner_down?
       deliver(signal.pid, {:info, :timeout})
       assert Process.alive?(signal.pid)
 
@@ -254,6 +259,110 @@ defmodule Web.Security.SignalsTest do
   end
 
   defp put_in_pid(message, _names), do: message
+
+  # ---------------------------------------------------------------------------
+  # The timeouts of a process (audit M-9)
+  # ---------------------------------------------------------------------------
+
+  describe "the timeouts of a process" do
+    # Before the fix, each timeout kept the list of the earlier timeouts of
+    # its process, and the process looked at each earlier timeout: 4,000
+    # timeouts cost 570 ms and 174 MiB.
+    test "cost linear time, and the state of a signal does not grow" do
+      {small_cost, small_size} = timeouts_cost(1_000)
+      {large_cost, large_size} = timeouts_cost(2_000)
+
+      assert large_cost < 2.5 * small_cost,
+             "1,000 timeouts cost #{small_cost} reductions, 2,000 cost #{large_cost}"
+
+      assert large_size == small_size
+    end
+
+    test "only the maker adds a timeout to its server" do
+      signal = AbortSignal.timeout(1_000_000)
+      server = Process.get({AbortTimeouts, :server})
+      controller = AbortController.new()
+      request = {:add, controller, System.monotonic_time(:millisecond), :forged}
+
+      assert from_other_process(fn -> deliver(server, {:call, request}) end) == :denied
+      assert map_size(:sys.get_state(server).timers) == 1
+      refute AbortSignal.aborted?(controller.signal)
+      Process.exit(signal.pid, :kill)
+    end
+
+    property "the server ignores each message that it does not know" do
+      check all(
+              messages <-
+                list_of(
+                  one_of([
+                    tuple({constant(:info), term()}),
+                    tuple({constant(:cast), term()}),
+                    tuple({constant(:other_call), term()}),
+                    tuple({constant(:info), constant(:timer)}),
+                    tuple({constant(:info), constant(:down)})
+                  ]),
+                  max_length: 8
+                ),
+              max_runs: 50
+            ) do
+        test = self()
+        signal = AbortSignal.timeout(1_000_000)
+        EventTarget.add_event_listener(signal, "abort", fn -> send(test, :listener) end)
+        server = Process.get({AbortTimeouts, :server})
+
+        for message <- messages do
+          case message do
+            {:other_call, request} ->
+              from_other_process(fn -> deliver(server, {:call, request}) end)
+
+            {:info, :timer} ->
+              deliver(server, {:info, {:timeout, make_ref(), :end}})
+
+            {:info, :down} ->
+              deliver(server, {:info, {:DOWN, make_ref(), :process, signal.pid, :forged}})
+
+            message ->
+              deliver(server, message)
+          end
+        end
+
+        state = :sys.get_state(server)
+        assert [{_key, %{ended: false} = timeout}] = :gb_trees.to_list(state.timeouts)
+        refute_received :listener
+
+        send(server, {:timeout, timeout.timer, :end})
+        assert_receive :listener
+        assert_down(server)
+      end
+    end
+  end
+
+  # The reductions of the process that makes `count` timeouts and of its
+  # server, and the size of the state of the last signal.
+  defp timeouts_cost(count) do
+    test = self()
+
+    maker_cost =
+      Cost.reductions(fn ->
+        signals =
+          for _ <- 1..count do
+            # A guard: the check stops before it uses too much memory.
+            true = :erlang.memory(:total) < 1_000_000_000
+            AbortSignal.timeout(1_000_000)
+          end
+
+        server = Process.get({AbortTimeouts, :server})
+        {:reductions, server_cost} = Process.info(server, :reductions)
+        size = :erts_debug.size(:sys.get_state(List.last(signals).pid))
+        send(test, {:timeouts, server_cost, size, signals})
+      end)
+
+    assert_receive {:timeouts, server_cost, size, signals}
+    Enum.each(signals, &Process.exit(&1.pid, :kill))
+    {maker_cost + server_cost, size}
+  end
+
+  defp from_other_process(fun), do: fun |> Task.async() |> Task.await()
 
   # ---------------------------------------------------------------------------
   # Wrong messages to the store of an event target
@@ -322,25 +431,23 @@ defmodule Web.Security.SignalsTest do
     test "cannot stop a target with no use before the linger time" do
       Application.put_env(:web, :linger, 100)
       {owner, target} = in_process(&EventTarget.new/0)
-      Process.exit(owner, :kill)
+      stop_owner(target.pid, owner)
       assert_down_when_owner_gone(target)
     end
   end
 
   defp assert_down_when_owner_gone(target) do
-    # The store gets the stop of its owner. A message `:timeout` from a
+    # The store got the stop of its owner. A message `:timeout` from a
     # different process does not stop it.
-    eventually(fn -> :sys.get_state(target.pid).owner_down? end)
+    assert :sys.get_state(target.pid).owner_down?
     deliver(target.pid, {:info, :timeout})
     assert Process.alive?(target.pid)
     assert_down(target.pid)
   end
 
-  defp eventually(fun, attempts \\ 200) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && eventually(fun, attempts - 1)
-    end
+  # Stops the owner, and returns when the process `pid` handled the stop.
+  defp stop_owner(pid, owner) do
+    down? = fn message -> match?({:DOWN, _ref, :process, ^owner, _reason}, message) end
+    Signals.after_message(pid, down?, fn -> Process.exit(owner, :kill) end)
   end
 end

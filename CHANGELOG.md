@@ -3254,7 +3254,6 @@ All notable changes to this project are documented in this file.
   not UTF-8, which a parse of the body changed to U+FFFD. Now `append/4`
   and a parse give the same entries, as `Web.URLSearchParams` does (found
   in the check of the audit item about non-UTF-8 text).
-
 - Only the controller can abort a signal of `Web.AbortController.new/0`,
   and only a source can abort a signal of `Web.AbortSignal.any/1`. Before,
   each process with the signal could abort it with a message to its
@@ -3272,6 +3271,23 @@ All notable changes to this project are documented in this file.
   processes: these rules make the processes robust against a wrong
   message, not against a process that wants to do harm (audit second-pass
   Informational 3).
+- `Web.AbortSignal.timeout/1` costs the same time and memory for each
+  signal. Before, each new signal kept the list of the earlier timeouts of
+  its process, and the process looked at each earlier timeout: 4,000
+  timeouts of one process took 570 ms and 174 MiB. Now one server for each
+  process keeps the timeouts that wait in a tree, in the sequence of their
+  end times, with one Erlang timer for each timeout: 4,000 timeouts take
+  46 ms and 17 MiB (the processes of the signals). The server aborts the
+  signals one at a time, as the tasks of one event loop: a signal aborts
+  after each signal that the process made before it with the same or a
+  shorter time, as "run steps after a timeout" of the HTML Standard
+  specifies.
+  A listener that does not return now also delays the later timeouts of
+  that process with a longer time. The server stops when no timeout waits.
+  Before, a message `{:abort_signal_timeout, reason}` from each process
+  aborted the signal of a timeout with that reason; now only the timer of
+  the server ends a timeout. `tla/AbortTimeouts.tla` specifies the server
+  (audit M-9).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

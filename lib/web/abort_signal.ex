@@ -151,13 +151,13 @@ defmodule Web.AbortSignal do
 
   alias Web.AbortSignal.Reasons
   alias Web.DOMException
+  alias Web.Internal.AbortTimeouts
   alias Web.Internal.EventLoop
   alias Web.Internal.EventTarget.Dispatch
   alias Web.Internal.EventTarget.Listeners
   alias Web.Internal.EventTarget.Store
 
   @handoff_linger 5_000
-  @timeouts_key {__MODULE__, :timeouts}
   # The largest safe integer of ECMAScript, and the largest time of a
   # timer here: the timers of Erlang/OTP refuse a time near 2^43 ms.
   @max_safe_integer 9_007_199_254_740_991
@@ -219,8 +219,13 @@ defmodule Web.AbortSignal do
   `Web.DOMException` with the name `"TimeoutError"`.
 
   A new process runs the listeners of the event `abort`. The signals of
-  `timeout/1` that one process made, with the same or a shorter time,
-  abort in the sequence in which the process made them.
+  `timeout/1` that one process made abort one at a time, in the sequence of
+  their end times, as the tasks of one event loop. Thus a signal aborts
+  after each signal that the process made before it with the same or a
+  shorter time, as the HTML Standard specifies. A listener that does not
+  return delays the later timeouts of that process. Each timeout costs the
+  same time and memory: the cost does not grow with the number of
+  timeouts that wait.
 
   `ms` is converted as an `unsigned long long` with `[EnforceRange]` of
   Web IDL: a float is truncated, and a value that is not a number, or that
@@ -241,15 +246,10 @@ defmodule Web.AbortSignal do
 
     case EventLoop.host() do
       nil ->
-        earlier = earlier_timeouts(controller.signal.pid, ms)
-
-        # The signal keeps the earlier timeouts before its timer starts. See
-        # `tla/AbortTimeouts.tla`.
-        :ok = GenServer.call(controller.signal.pid, {:timeout_after, controller.key, earlier})
-
-        if ms <= @max_timer,
-          do:
-            Process.send_after(controller.signal.pid, {:abort_signal_timeout, timeout_reason}, ms)
+        # The server of the timeouts of this process aborts the signal, in
+        # the sequence of the steps "run steps after a timeout". See
+        # `Web.Internal.AbortTimeouts`.
+        if ms <= @max_timer, do: AbortTimeouts.add(controller, ms, timeout_reason)
 
       {loop, _fire} = host ->
         # The global object has an event loop: the abort is a task of the
@@ -284,20 +284,6 @@ defmodule Web.AbortSignal do
     true = Process.group_leader(self(), leader)
     :ok = EventLoop.enter(host)
     __signal_abort__(controller, reason)
-  end
-
-  # The steps "run steps after a timeout" wait for the timeouts of the same
-  # global that started before, with the same or a shorter time. The
-  # global of a process is the process: its dictionary has the timeouts
-  # that it made, while they run.
-  defp earlier_timeouts(pid, ms) do
-    pending =
-      for {other, time} <- Process.get(@timeouts_key, []),
-          Process.alive?(other),
-          do: {other, time}
-
-    Process.put(@timeouts_key, [{pid, ms} | pending])
-    for {other, time} <- pending, time <= ms, do: other
   end
 
   @doc """
@@ -1219,9 +1205,6 @@ defmodule Web.AbortSignal do
 
   def handle_call(:sources, _from, state), do: reply({:ok, state.sources}, state)
 
-  def handle_call({:timeout_after, key, earlier}, _from, %{key: key} = state),
-    do: reply(:ok, Map.put(state, :timeout_after, earlier))
-
   def handle_call({:set_sources, key, sources}, _from, %{key: key} = state),
     do: reply(:ok, %{state | sources: sources})
 
@@ -1304,30 +1287,10 @@ defmodule Web.AbortSignal do
 
   def handle_cast(_request, state), do: noreply(state)
 
-  # The time of `timeout/1` is complete. The process of the signal answers
-  # the listeners: a new process aborts the signal, after the earlier
-  # timeouts of the same process.
-  @doc false
-  def handle_info({:abort_signal_timeout, reason}, state) do
-    controller = %Web.AbortController{
-      signal: %__MODULE__{pid: self(), ref: state.ref},
-      key: state.key
-    }
-
-    earlier = Map.get(state, :timeout_after, [])
-
-    _pid =
-      spawn(fn ->
-        Enum.each(earlier, &await_stop/1)
-        __signal_abort__(controller, reason)
-      end)
-
-    {:noreply, state}
-  end
-
   # The linger time is complete, and no message came in that time. A
   # message `:timeout` from a different process before that time changes
   # nothing.
+  @doc false
   def handle_info(:timeout, state) do
     if unused?(state) and idle?(state), do: {:stop, :normal, state}, else: noreply(state)
   end
@@ -1366,14 +1329,6 @@ defmodule Web.AbortSignal do
   end
 
   def handle_info(_message, state), do: noreply(state)
-
-  defp await_stop(pid) do
-    ref = Process.monitor(pid)
-
-    receive do
-      {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
-    end
-  end
 
   # The processes that own a listener or an abort algorithm.
   defp monitor_owners(state) do

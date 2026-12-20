@@ -444,16 +444,24 @@ defmodule Web.TLA.ModelCheckTest do
       assert_holds(SpecModel.check("AbortTimeouts"))
     end
 
-    test "a timeout that does not wait for the earlier timeouts is found" do
+    test "an abort that does not wait for the abort that runs is found" do
       assert_violates(SpecModel.check("AbortTimeouts", bug("no_wait")), "InSequence")
     end
 
-    test "a timeout that does not wait for an earlier timeout with the same time is found" do
-      assert_violates(SpecModel.check("AbortTimeouts", bug("strict_compare")), "InSequence")
+    test "a sequence with no rule for the same end time is found" do
+      assert_violates(SpecModel.check("AbortTimeouts", bug("unordered_ties")), "InSequence")
     end
 
-    test "a timeout that waits for a later timeout is found" do
-      assert_violates(SpecModel.check("AbortTimeouts", bug("wait_for_later")), "Aborts")
+    test "a maker that does not start a new server is found" do
+      assert_violates(SpecModel.check("AbortTimeouts", bug("no_restart")), "Aborts")
+    end
+
+    test "a server that does not look at the sequence after a signal stopped is found" do
+      assert_violates(SpecModel.check("AbortTimeouts", bug("no_check_after_drop")), "Aborts")
+    end
+
+    test "a server that stays with no timeout is found" do
+      assert_violates(SpecModel.check("AbortTimeouts", bug("stays_when_empty")), "Stops")
     end
   end
 

@@ -449,8 +449,9 @@ defmodule Web.Internal.LockManager do
       do: {:noreply, abort_signal(state, signal_ref)}
 
   # A monitor message of a monitor that the lock manager did not make, or
-  # that it stopped, has no effect.
-  def handle_info({:DOWN, monitor, :process, _pid, reason}, state) do
+  # that it stopped, has no effect. The monitor of a subscription that
+  # waits for its answer gives the answer: see below.
+  def handle_info({:DOWN, monitor, :process, _pid, reason} = message, state) do
     case Map.fetch(state.watch, monitor) do
       {:ok, {:holder, ref}} ->
         {:noreply, holder_down(state, Map.fetch!(state.index, ref), ref, reason)}
@@ -465,13 +466,17 @@ defmodule Web.Internal.LockManager do
         {:noreply, client_down(state, client, monitor)}
 
       :error ->
-        {:noreply, state}
+        answer(message, state)
     end
   end
 
+  def handle_info(message, state), do: answer(message, state)
+
   # The answer of a signal to the subscription of a request, or a message
-  # that the lock manager does not know.
-  def handle_info(message, state) do
+  # that the lock manager does not know. A process of a signal that stops
+  # before its answer gives an error: the lock manager then removes the
+  # subscription from the subscriptions that wait for an answer.
+  defp answer(message, state) do
     case :gen_server.check_response(message, state.subscribing, true) do
       {response, ref, subscribing} ->
         {:noreply, subscribed(%{state | subscribing: subscribing}, ref, response)}

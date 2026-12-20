@@ -3681,10 +3681,12 @@ All notable changes to this project are documented in this file.
   reason that the process of the signal of that request wrote. Thus a
   process that makes a signal with the reference of a different signal,
   and with a process of its own, aborts only the requests with its own
-  process. `tla/WebLocks.tla` has the token, the property
+  process. When the process of a signal stops before its answer, the lock
+  manager removes the subscription from the subscriptions that wait for
+  an answer: before, each one stayed in the state of the lock manager.
+  `tla/WebLocks.tla` has the token, the property
   SubscriptionEnds, and the bug value "drop_answer" (audit M-6, M-8, and
   second-pass Informational 3).
-
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a
   task of that event loop, as the steps "processResponse" of the Fetch

@@ -1048,6 +1048,11 @@ defmodule Web.LockManagerTest do
 
       assert {:rejected, %DOMException{name: "AbortError"}} = Web.Promise.wait(waiting)
       assert state(name) == %{held: ["exclusive"], pending: []}
+
+      # The subscription does not wait for an answer any more.
+      manager = Process.whereis(Web.Internal.LockManager)
+      labels = :gen_server.reqids_to_list(:sys.get_state(manager).subscribing)
+      refute Enum.any?(labels, fn {_id, {_ref, pid}} -> pid == signal.pid end)
       release(pid, :held)
     end
 

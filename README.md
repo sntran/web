@@ -788,7 +788,9 @@ before the read.
 Encoding Standard gives to `TextDecoder`: UTF-8, UTF-16LE and UTF-16BE, the
 single-byte encodings (for example windows-1252, with the label `latin1`),
 GBK, gb18030, Big5, EUC-JP, ISO-2022-JP, Shift_JIS, EUC-KR, and
-x-user-defined. A character that two chunks divide is joined.
+x-user-defined. A character that two chunks divide is joined. A
+`TextDecoder` is data: it has a small process only while a call with
+`stream: true` keeps its state, until a call with no `stream` option.
 
 ```elixir
 use Web

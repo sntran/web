@@ -449,4 +449,141 @@ defmodule Web.Security.StreamsTest do
       end
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # M-15: each decoder is a process
+  # ---------------------------------------------------------------------------
+
+  # The state process of a decoder, or nil.
+  defp decoder_pid(decoder), do: GenServer.whereis(Web.TextDecoder.State.name(decoder.ref))
+
+  # The input of one call of a concurrent caller: ASCII text with
+  # `stream: true`, or the end of the data. The text of ASCII bytes is the
+  # same bytes in each state of a UTF-8 decoder.
+  defp decoder_call do
+    one_of([
+      tuple({constant(:stream), string(:ascii, max_length: 4)}),
+      constant(:final)
+    ])
+  end
+
+  defp decode_call(decoder, {:stream, text}),
+    do: {text, Web.TextDecoder.decode(decoder, text, %{stream: true})}
+
+  defp decode_call(decoder, :final), do: {"", Web.TextDecoder.decode(decoder)}
+
+  describe "the process of a text decoder (audit M-15)" do
+    test "a decoder with no stream option starts no process" do
+      before = :erlang.system_info(:process_count)
+
+      for _round <- 1..20_000 do
+        decoder = Web.TextDecoder.new()
+        assert Web.TextDecoder.decode(decoder, "message") == "message"
+        assert Web.TextDecoder.decode(decoder, <<0xE2, 0x82>>, %{stream: true}) == ""
+        assert Web.TextDecoder.decode(decoder, <<0xAC>>) == "€"
+      end
+
+      assert :erlang.system_info(:process_count) - before < 50
+    end
+
+    test "a stream keeps one process until the call with no stream option" do
+      decoder = Web.TextDecoder.new()
+      assert decoder_pid(decoder) == nil
+
+      assert Web.TextDecoder.decode(decoder, <<0xE2, 0x82>>, %{stream: true}) == ""
+      pid = decoder_pid(decoder)
+      assert is_pid(pid)
+
+      # A copy of the decoder in a different process uses the same state.
+      assert Task.await(Task.async(fn -> Web.TextDecoder.decode(decoder, <<0xAC>>) end)) == "€"
+      assert_stops(pid)
+      assert decoder_pid(decoder) == nil
+    end
+
+    test "a call gives Web.TypeError when a process stops the state process during the call" do
+      decoder = Web.TextDecoder.new()
+      assert Web.TextDecoder.decode(decoder, <<0xE2>>, %{stream: true}) == ""
+      pid = decoder_pid(decoder)
+
+      :ok = :sys.suspend(pid)
+      test = self()
+
+      spawn(fn ->
+        result =
+          try do
+            {:ok, Web.TextDecoder.decode(decoder, <<0x82, 0xAC>>)}
+          rescue
+            error in Web.TypeError -> {:raise, error}
+          end
+
+        send(test, {:decoded, result})
+      end)
+
+      await_message(pid)
+      Process.exit(pid, :kill)
+
+      assert_receive {:decoded, {:raise, %Web.TypeError{message: message}}}, 1_000
+      assert message =~ "The TextDecoder is not available."
+    end
+
+    test "the state process ignores a message that it does not know" do
+      decoder = Web.TextDecoder.new()
+      assert Web.TextDecoder.decode(decoder, <<0xE2, 0x82>>, %{stream: true}) == ""
+      send(decoder_pid(decoder), :unknown_message)
+      assert Web.TextDecoder.decode(decoder, <<0xAC>>) == "€"
+    end
+
+    test "a decoder gives Web.TypeError after the stop of its owner" do
+      test = self()
+      owner = spawn(fn -> send(test, {:decoder, Web.TextDecoder.new()}) end)
+      assert_receive {:decoder, decoder}
+      assert_stops(owner)
+
+      for options <- [%{stream: true}, %{}] do
+        assert_raise Web.TypeError, ~r/not available/, fn ->
+          Web.TextDecoder.decode(decoder, <<0xE2>>, options)
+        end
+      end
+
+      assert decoder_pid(decoder) == nil
+    end
+
+    property "callers that use one decoder at the same time get the text of their bytes" do
+      check all(
+              lists <-
+                list_of(list_of(decoder_call(), max_length: 8), min_length: 2, max_length: 4),
+              max_runs: 100
+            ) do
+        decoder = Web.TextDecoder.new()
+
+        tasks =
+          Enum.map(lists, fn calls ->
+            Task.async(fn ->
+              receive do
+                :go -> :ok
+              end
+
+              Enum.map(calls, &decode_call(decoder, &1))
+            end)
+          end)
+
+        Enum.each(tasks, &send(&1.pid, :go))
+
+        for results <- Task.await_many(tasks), {expected, text} <- results do
+          assert text == expected
+        end
+
+        assert Web.TextDecoder.decode(decoder) == ""
+        assert decoder_pid(decoder) == nil
+      end
+    end
+  end
+
+  # Waits until the process `pid` has a message.
+  defp await_message(pid) do
+    case Process.info(pid, :message_queue_len) do
+      {:message_queue_len, 0} -> await_message(pid)
+      {:message_queue_len, _count} -> :ok
+    end
+  end
 end

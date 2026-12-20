@@ -1,16 +1,31 @@
 defmodule Web.TextDecoder.State do
   @moduledoc false
 
-  # Holds the bytes that a decoder keeps between two calls with
-  # `stream: true`. The process stops when its owner stops.
+  # Holds the state of a decoder between two calls with `stream: true`. A
+  # decoder has this process only while its state is not the initial state:
+  # see `tla/TextDecoderState.tla`. The registry of the library finds the
+  # process by the reference of the decoder. The process stops when a call
+  # gives the initial state, and when the owner of the decoder stops.
 
   use GenServer
 
-  @spec start(pid(), map()) :: {:ok, pid()}
-  def start(owner, state), do: GenServer.start(__MODULE__, {owner, state})
+  alias Web.Internal.LazyStream
 
-  @spec update(pid(), (map() -> {term(), map()})) :: term()
-  def update(pid, fun), do: GenServer.call(pid, {:update, fun}, :infinity)
+  @doc false
+  # The name of the process of the decoder with the reference `ref`.
+  @spec name(reference()) :: GenServer.name()
+  def name(ref), do: {:via, Registry, {LazyStream.registry(), key(ref)}}
+
+  defp key(ref), do: {Web.TextDecoder, ref}
+
+  # Returns `{:ok, pid}`, `{:error, {:already_started, pid}}`, or `:ignore`
+  # when the owner stopped.
+  @spec start(pid(), reference(), map()) :: GenServer.on_start()
+  def start(owner, ref, state),
+    do: GenServer.start(__MODULE__, {owner, ref, state}, name: name(ref))
+
+  @spec update(pid(), (map() -> {term(), map()}), map()) :: term()
+  def update(pid, fun, initial), do: GenServer.call(pid, {:update, fun, initial}, :infinity)
 
   @spec stop(pid()) :: :ok
   def stop(pid) do
@@ -19,20 +34,38 @@ defmodule Web.TextDecoder.State do
     :exit, _reason -> :ok
   end
 
+  # The state of the process is `{ref, state}`: the reference of the
+  # decoder, and the state of the decoder.
   @impl true
-  def init({owner, state}) do
-    Process.monitor(owner)
-    {:ok, state}
+  def init({owner, ref, state}) do
+    # A process with no owner cannot stop: the decoder gives
+    # `Web.TypeError`, as after the stop of the owner.
+    if Process.alive?(owner) do
+      Process.monitor(owner)
+      {:ok, {ref, state}}
+    else
+      :ignore
+    end
   end
 
+  # A call that gives the initial state removes the name before the reply.
+  # Thus a call after the reply starts a new process, and does not find
+  # this process while it stops.
   @impl true
-  def handle_call({:update, fun}, _from, state) do
-    {reply, new_state} = fun.(state)
-    {:reply, reply, new_state}
+  def handle_call({:update, fun, initial}, _from, {ref, state}) do
+    case fun.(state) do
+      {reply, ^initial} ->
+        Registry.unregister(LazyStream.registry(), key(ref))
+        {:stop, :normal, reply, {ref, initial}}
+
+      {reply, new_state} ->
+        {:reply, reply, {ref, new_state}}
+    end
   end
 
   @impl true
   def handle_info({:DOWN, _ref, :process, _pid, _reason}, state), do: {:stop, :normal, state}
+  def handle_info(_message, state), do: {:noreply, state}
 end
 
 defmodule Web.TextDecoder do
@@ -72,8 +105,14 @@ defmodule Web.TextDecoder do
       iex> Web.TextDecoder.decode(decoder, <<0xFF, 0xFE, 0x68, 0x00, 0x69, 0x00>>)
       "hi"
 
-  A decoder keeps its state in a small process. The process stops when the
-  process that made the decoder stops.
+  A decoder is data. A decoder in its initial state has no process: a call
+  with no `stream` option starts no process. A call with `stream: true`
+  that keeps bytes, or that decoded the first bytes, keeps the state in a
+  small process, until a call gives the initial state again (a call with
+  no `stream` option, for example). Each copy of the decoder uses that
+  state. The process stops also when the process that made the decoder
+  stops. After that stop, a call with no process raises `Web.TypeError`,
+  because the decoder cannot know if it lost the bytes of a stream.
   """
 
   alias Web.Encoding
@@ -89,17 +128,18 @@ defmodule Web.TextDecoder do
   @bom <<0xEF, 0xBB, 0xBF>>
   @replacement_char <<0xEF, 0xBF, 0xBD>>
   @bom_kinds [:utf8, :utf16le, :utf16be]
-  defstruct [:encoding, :state_pid, :fatal, :ignore_bom]
+  defstruct [:encoding, :fatal, :ignore_bom, :ref, :owner]
 
   @typedoc """
   A decoder. The fields `encoding`, `fatal`, and `ignore_bom` are the
-  attributes of the Standard. The field `state_pid` is private.
+  attributes of the Standard. The fields `ref` and `owner` are private.
   """
   @type t :: %__MODULE__{
           encoding: String.t(),
-          state_pid: pid(),
           fatal: boolean(),
-          ignore_bom: boolean()
+          ignore_bom: boolean(),
+          ref: reference(),
+          owner: pid()
         }
 
   @typedoc "The options of `new/2`: the dictionary `TextDecoderOptions`."
@@ -132,8 +172,13 @@ defmodule Web.TextDecoder do
     fatal = Map.get(options, :fatal, false) == true
     ignore_bom = Map.get(options, :ignore_bom, false) == true
 
-    {:ok, state_pid} = State.start(Web.Promise.owner(), initial_state())
-    %__MODULE__{encoding: encoding, state_pid: state_pid, fatal: fatal, ignore_bom: ignore_bom}
+    %__MODULE__{
+      encoding: encoding,
+      fatal: fatal,
+      ignore_bom: ignore_bom,
+      ref: make_ref(),
+      owner: Web.Promise.owner()
+    }
   end
 
   defp encoding!(label) when is_binary(label) do
@@ -192,17 +237,61 @@ defmodule Web.TextDecoder do
     end
   end
 
+  # The paths of a call: see `tla/TextDecoderState.tla`. With no process,
+  # the call decodes from the initial state in the caller. A result that is
+  # not the initial state starts the process. A call to a process that
+  # stopped, and a start after a different caller started the process,
+  # start the call again: the call then comes after the other call.
   defp update_state(decoder, fun) do
-    State.update(decoder.state_pid, fun)
+    case GenServer.whereis(State.name(decoder.ref)) do
+      pid when is_pid(pid) -> update_process(decoder, pid, fun)
+      nil -> update_here(decoder, fun)
+    end
+  end
+
+  defp update_process(decoder, pid, fun) do
+    State.update(pid, fun, initial_state())
   catch
+    :exit, {reason, {GenServer, :call, _args}} when reason in [:normal, :noproc] ->
+      update_state(decoder, fun)
+
     :exit, _reason ->
-      {:error, TypeError.exception("The TextDecoder is not available. Its owner stopped.")}
+      not_available()
+  end
+
+  # With no process and no owner, the decoder cannot know if the stop of
+  # the owner stopped a process with bytes. The process does not start with
+  # no owner: see `State.init/1`.
+  defp update_here(decoder, fun) do
+    initial = initial_state()
+
+    case fun.(initial) do
+      {reply, ^initial} -> if Process.alive?(decoder.owner), do: reply, else: not_available()
+      {reply, state} -> start_process(decoder, fun, reply, state)
+    end
+  end
+
+  defp start_process(decoder, fun, reply, state) do
+    case State.start(decoder.owner, decoder.ref, state) do
+      {:ok, _pid} -> reply
+      {:error, {:already_started, _pid}} -> update_state(decoder, fun)
+      :ignore -> not_available()
+    end
+  end
+
+  defp not_available do
+    {:error, TypeError.exception("The TextDecoder is not available. Its owner stopped.")}
   end
 
   @doc false
   # Stops the state process of a decoder that has no more use.
   @spec dispose(t()) :: :ok
-  def dispose(%__MODULE__{state_pid: state_pid}), do: State.stop(state_pid)
+  def dispose(%__MODULE__{ref: ref}) do
+    case GenServer.whereis(State.name(ref)) do
+      pid when is_pid(pid) -> State.stop(pid)
+      nil -> :ok
+    end
+  end
 
   @doc false
   # The state of a decoder as data.

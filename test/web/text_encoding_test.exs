@@ -15,6 +15,18 @@ defmodule Web.TextEncodingTest do
   alias Web.WritableStreamDefaultWriter
 
   @bom <<0xEF, 0xBB, 0xBF>>
+
+  # The state process of a decoder, or nil for a decoder in its initial
+  # state: such a decoder has no process.
+  defp state_pid(decoder), do: GenServer.whereis(TextDecoder.State.name(decoder.ref))
+
+  defp decoder_state(decoder) do
+    case state_pid(decoder) do
+      nil -> TextDecoder.initial_state()
+      pid -> elem(:sys.get_state(pid), 1)
+    end
+  end
+
   @utf8_labels ["UTF8", "utf8", "utf-8", "UTF-8", "unicode-1-1-utf-8", " Unicode-1-1-UTF-8 "]
 
   test "TextEncoder encodes strings into Uint8Array" do
@@ -60,7 +72,7 @@ defmodule Web.TextEncodingTest do
 
     assert TextDecoder.decode(decoder, "hello") == "hello"
     assert TextDecoder.decode(decoder, "", %{stream: true}) == ""
-    assert %{bom_seen: false, carry: ""} = :sys.get_state(decoder.state_pid)
+    assert %{bom_seen: false, carry: ""} = decoder_state(decoder)
   end
 
   test "TextDecoder has the option ignore_bom, the snake_case name of ignoreBOM" do
@@ -76,15 +88,17 @@ defmodule Web.TextEncodingTest do
   test "TextDecoder empty decodes exercise fresh BOM state branches" do
     ignore_bom_decoder = TextDecoder.new("utf-8", %{ignore_bom: true})
     assert TextDecoder.decode(ignore_bom_decoder, "", %{stream: true}) == ""
-    assert %{bom_seen: false, carry: ""} = :sys.get_state(ignore_bom_decoder.state_pid)
+    assert %{bom_seen: false, carry: ""} = decoder_state(ignore_bom_decoder)
 
     decoder = TextDecoder.new()
     assert TextDecoder.decode(decoder, "", %{stream: true}) == ""
-    assert %{bom_seen: false, carry: ""} = :sys.get_state(decoder.state_pid)
+    assert %{bom_seen: false, carry: ""} = decoder_state(decoder)
     # A call with no `stream` option is the end of the data: the decoder
     # starts again.
     assert TextDecoder.decode(decoder, "", %{stream: false}) == ""
-    assert %{bom_seen: false, carry: ""} = :sys.get_state(decoder.state_pid)
+    assert %{bom_seen: false, carry: ""} = decoder_state(decoder)
+    # A decoder in its initial state has no process.
+    assert state_pid(decoder) == nil
   end
 
   test "TextDecoder preserves split three-byte and four-byte prefixes across streamed chunks" do
@@ -109,7 +123,7 @@ defmodule Web.TextEncodingTest do
   test "TextDecoder only holds two-byte partial suffixes when the second byte is a valid continuation" do
     decoder = TextDecoder.new()
     assert TextDecoder.decode(decoder, <<0xE2, 0x82>>, %{stream: true}) == ""
-    assert %{carry: <<0xE2, 0x82>>} = :sys.get_state(decoder.state_pid)
+    assert %{carry: <<0xE2, 0x82>>} = decoder_state(decoder)
 
     decoder = TextDecoder.new()
 
@@ -120,7 +134,7 @@ defmodule Web.TextEncodingTest do
   test "TextDecoder treats 0xE0 prefixes as partial only for valid second bytes" do
     decoder = TextDecoder.new()
     assert TextDecoder.decode(decoder, <<0xE0, 0xA0>>, %{stream: true}) == ""
-    assert %{carry: <<0xE0, 0xA0>>} = :sys.get_state(decoder.state_pid)
+    assert %{carry: <<0xE0, 0xA0>>} = decoder_state(decoder)
 
     decoder = TextDecoder.new()
 
@@ -131,7 +145,7 @@ defmodule Web.TextEncodingTest do
   test "TextDecoder treats 0xED prefixes as partial only for valid surrogate-range second bytes" do
     decoder = TextDecoder.new()
     assert TextDecoder.decode(decoder, <<0xED, 0x9F>>, %{stream: true}) == ""
-    assert %{carry: <<0xED, 0x9F>>} = :sys.get_state(decoder.state_pid)
+    assert %{carry: <<0xED, 0x9F>>} = decoder_state(decoder)
 
     decoder = TextDecoder.new()
 
@@ -142,7 +156,7 @@ defmodule Web.TextEncodingTest do
   test "TextDecoder only holds three-byte partial suffixes for valid four-byte prefixes" do
     decoder = TextDecoder.new()
     assert TextDecoder.decode(decoder, <<0xF0, 0x9F, 0x8C>>, %{stream: true}) == ""
-    assert %{carry: <<0xF0, 0x9F, 0x8C>>} = :sys.get_state(decoder.state_pid)
+    assert %{carry: <<0xF0, 0x9F, 0x8C>>} = decoder_state(decoder)
 
     decoder = TextDecoder.new()
 
@@ -157,10 +171,10 @@ defmodule Web.TextEncodingTest do
     assert TextDecoder.decode(decoder, large_chunk, %{stream: true}) ==
              :binary.copy("a", 1_000_000)
 
-    assert %{carry: <<0xF0>>, bom_seen: true} = :sys.get_state(decoder.state_pid)
+    assert %{carry: <<0xF0>>, bom_seen: true} = decoder_state(decoder)
 
-    :erlang.garbage_collect(decoder.state_pid)
-    {:binary, binaries} = :erlang.process_info(decoder.state_pid, :binary)
+    :erlang.garbage_collect(state_pid(decoder))
+    {:binary, binaries} = :erlang.process_info(state_pid(decoder), :binary)
     refute Enum.any?(binaries, fn {_refc, size, _used} -> size > 1024 end)
   end
 

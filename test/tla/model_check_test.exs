@@ -75,6 +75,35 @@ defmodule Web.TLA.ModelCheckTest do
     end
   end
 
+  describe "TextDecoderState" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("TextDecoderState"))
+    end
+
+    test "a call with no process that does not check the owner is found" do
+      assert_violates(SpecModel.check("TextDecoderState", bug("no_owner_check")), "OneState")
+    end
+
+    test "a call that keeps bytes and starts no process is found" do
+      assert_violates(SpecModel.check("TextDecoderState", bug("no_start")), "OneState")
+    end
+
+    test "a start that replaces the state of a process that a different caller started is found" do
+      assert_violates(SpecModel.check("TextDecoderState", bug("overwrite")), "OneState")
+    end
+
+    test "a process that stays with the initial state is found" do
+      assert_violates(SpecModel.check("TextDecoderState", bug("keep_initial")), "NoIdleProcess")
+    end
+
+    test "a call that does not start again after the stop of the process is found" do
+      assert_violates(
+        SpecModel.check("TextDecoderState", bug("no_retry")),
+        "ErrorOnlyAfterOwner"
+      )
+    end
+  end
+
   describe "ReleasedLock" do
     test "the design has all its properties" do
       assert_holds(SpecModel.check("ReleasedLock"))

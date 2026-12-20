@@ -3297,6 +3297,17 @@ All notable changes to this project are documented in this file.
   or of its owner, and the combinator takes only the answers to its own
   subscriptions. The step StrayExit of `tla/Promise.tla` has the design
   (found in the check of the audit, new item 4).
+- A `Web.TextDecoder` starts no process for a call with no stream state.
+  Before, `Web.TextDecoder.new/2` started a process that stayed until the
+  owner stopped: 20,000 decoders in one process added 20,000 processes and
+  67 MiB. Now a decoder is data. A call with `stream: true` that keeps a
+  state starts one process, and the call that gives the initial state
+  again (a call with no `stream` option, for example) stops it. The same
+  20,000 decoders add no process. The decoder keeps the behavior of the
+  Encoding Standard, also when copies of the decoder in two processes
+  decode at the same time. After the stop of the owner, a call raises
+  `Web.TypeError`, as before. The specification
+  `tla/TextDecoderState.tla` has the design (audit M-15).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

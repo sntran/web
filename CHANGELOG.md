@@ -3737,6 +3737,29 @@ All notable changes to this project are documented in this file.
   each call. The results do not change. `tla/AsyncFlatMap.tla` has the
   window, the constant First, the invariant FewEnds, and the bug values
   "no_slow_start" and "no_growth" (audit L-34).
+- The TLS option `:verify_fun` (of the setting `:tls_options` or of the
+  options of the caller) must now be `{fun, state}`, with a function of
+  arity 3 or 4. Before, the library kept a value of a different form: for
+  example, a function of arity 1, the form of old releases of `:ssl`,
+  which `:ssl` still takes with no documentation. With
+  `server_name_indication: :disable`, the library could not add the check
+  of the host name to that form, and the connection accepted each trusted
+  certificate for each host. Now the connect fails with an
+  `ArgumentError`: the promise of `Web.fetch/2` rejects with a
+  `Web.TypeError` that has the `ArgumentError` as its cause, and
+  `Web.connect/2` fails with a `SocketError`. The message does not show
+  the value: the state of a function can have secrets. The TLS options
+  now also keep only the last value of each key, as `:ssl` does. Before,
+  the checks of the library read the first value of `:verify_fun`,
+  `:server_name_indication`, `:verify`, and `:cacerts`, and `:ssl` used
+  the last value: for example, the check of a first `:verify_fun` let a
+  second value of a different form go to `:ssl`, and the partial chain
+  used a different trust store. An error of the TLS options (a refused
+  option, options of the caller that are not a keyword list, or a setting
+  `:tls_options` that is not a keyword list) is now the error of the
+  connect. Before, the error stopped the process of the request of
+  `Web.fetch/2` with a crash report, and the promise rejected with "The
+  promise is not available" (audit L-19).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

@@ -92,7 +92,10 @@ defmodule Web.Socket do
       the server and its host name, unless the options have
       `verify: :verify_none`. With `server_name_indication: :disable`, the
       handshake has no server name, and the socket still checks the host
-      name. The options `:sni` and `:alpn` come before the setting;
+      name. The option `:verify_fun` must be `{fun, state}`, with a
+      function of arity 3 or 4: else the connection fails with an
+      `ArgumentError` as the cause of its error. The options `:sni` and
+      `:alpn` come before the setting;
     * `config :web, connect_timeout: ms` - the time to open the connection:
       the look-up of the name, the connects, and the TLS handshake of
       `secure_transport: "on"`;

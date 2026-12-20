@@ -1015,6 +1015,13 @@ Use it only for a test. The option `server_name_indication: :disable` stops
 only the server name of the handshake: the library still checks the host
 name in the certificate.
 
+The option `:verify_fun` must be `{fun, state}`, with a function of arity
+3 or 4. The library refuses the function of arity 1 of old releases of
+`:ssl`: the check of the host name cannot cover it. A refused option is the
+error of the connection: for example, the promise of `Web.fetch/2` rejects
+with a `Web.TypeError` that has an `ArgumentError` as its cause. When the
+options have two values for a key, the last value applies, as in `:ssl`.
+
 `Socket.start_tls/1` starts TLS on a socket of
 `Web.connect(address, secure_transport: "starttls")`, as `startTls()`. It
 returns the new TLS socket at once, and its promise `opened` fulfils after

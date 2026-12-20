@@ -163,6 +163,59 @@ defmodule Web.Security.StreamsTest do
         Enum.each(pids, &assert_stops/1)
       end
     end
+
+    # Only a read stops at its first delivery. The promise of a write keeps
+    # its outcome for the linger time, as each other promise. The time of a
+    # stop after the delivery is not known, thus the test examines the
+    # options of the promises.
+    test "only the promise of a read has no linger time" do
+      writer = WritableStream.get_writer(WritableStream.new(%{}))
+      reader = ReadableStream.get_reader(stream_of(["a"]))
+
+      [write_options, read_options] =
+        promise_options(fn ->
+          assert Web.await(WritableStreamDefaultWriter.write(writer, "a")) == :ok
+          assert Web.await(ReadableStreamDefaultReader.read(reader)).value == "a"
+        end)
+
+      refute Keyword.has_key?(write_options, :linger)
+      assert read_options[:linger] == 0
+    end
+  end
+
+  # The options of each `Web.Promise.__new__/2` call of `fun`, in sequence.
+  # The tracer cannot trace its own calls: `fun` runs in a task.
+  defp promise_options(fun) do
+    mfa = {Promise, :__new__, 2}
+    :erlang.trace_pattern(mfa, true, [:global])
+    :erlang.trace(:all, true, [:call, {:tracer, self()}])
+
+    task =
+      try do
+        task = Task.async(fun)
+        Task.await(task)
+        task
+      after
+        :erlang.trace(:all, false, [:call])
+        :erlang.trace_pattern(mfa, false, [:global])
+      end
+
+    ref = :erlang.trace_delivered(:all)
+    assert_receive {:trace_delivered, :all, ^ref}
+    traced_options(task.pid, [])
+  end
+
+  # The calls of the process `pid`.
+  defp traced_options(pid, options) do
+    receive do
+      {:trace, ^pid, :call, {Promise, :__new__, [_executor, opts]}} ->
+        traced_options(pid, [opts | options])
+
+      {:trace, _other, :call, {Promise, :__new__, _args}} ->
+        traced_options(pid, options)
+    after
+      0 -> Enum.reverse(options)
+    end
   end
 
   # A byte stream with the chunks of `stream`.

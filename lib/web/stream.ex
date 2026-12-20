@@ -303,7 +303,7 @@ defmodule Web.Stream do
   # Standard specifies this for operations that are not awaited: a `write`
   # before a `close` is written before the close.
   def promise_call(pid, message, gone, mapper) when is_pid(pid) and is_function(mapper, 1),
-    do: send_promise_call(pid, message, gone, mapper, linger: 0)
+    do: send_promise_call(pid, message, gone, mapper, [])
 
   @doc false
   # `promise_call/4` for a read of a reader. The promise stops at its first

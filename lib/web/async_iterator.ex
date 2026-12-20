@@ -54,8 +54,9 @@ defmodule Web.AsyncIterator do
   Each call of `next/1` on a helper starts its own step. Thus the mapper of
   `map/2` can run for many values at the same time. The calls get their
   results in their sequence, with the values that they get one after the
-  other. `flat_map/2` reads its inner iterator once for each call, at the
-  same time, and reads its source again only after the end of its inner
+  other. `flat_map/2` reads its inner iterator one time for each call, at
+  the same time, up to a window that grows with the values of the inner
+  iterator. It reads its source again only after the end of its inner
   iterator. `buffered/3` makes the calls for you: it reads ahead. A call of
   `return/1` comes after the calls of `next/1` before it.
 
@@ -332,6 +333,13 @@ defmodule Web.AsyncIterator do
   starts at once. Each call gets the result of a sequential run, also
   when an inner iterator gives `done: true` and then a value: the reads
   after its first end give no result.
+
+  The reads of one inner iterator that run at the same time are at most
+  max(1, the values that it gave). Thus a new inner iterator gets one
+  read, and the reads of a long inner iterator double in each round, up
+  to one read for each call. The reads that give `done: true` are at most
+  max(1, the values) for each inner iterator, also with many calls that
+  wait.
 
   Raises `Web.TypeError` when `iterator` is not an async iterator, or
   `mapper` is not a function of arity 0 to 2.

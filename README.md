@@ -335,8 +335,9 @@ gets the value and its counter. An error of a callback rejects, and closes
 the source with `return/1`.
 
 Concurrent calls of `next/1` on a helper run at the same time, and get
-their results in their sequence. `flat_map` reads its inner iterator once
-for each call, at the same time, and reads its source again only after the
+their results in their sequence. `flat_map` reads its inner iterator one
+time for each call, at the same time, up to a window of max(1, the values
+that the inner iterator gave), and reads its source again only after the
 end of the inner iterator, as the champion of the proposal specifies. The
 concurrency argument of the TC39 proposal "concurrency control" (a
 governor, or an integer for a `CountingGovernor` of that capacity) lets
@@ -2240,7 +2241,7 @@ easy to make and hard to find with an example test:
 | `ResourceTimingBuffer.tla` | The ETS table of the resource timing buffer: a place that two processes of requests cannot both take, the generation of a row and a clear, an entry that is in the buffer before the read of the body ends, the entries that the server queues for the observers one time each, and the rows that go away with the global object. |
 | `AsyncIteratorHelper.tla` | A helper such as `map` of an async iterator: the results of concurrent calls of `next` in their sequence, the end and the errors, the close of the source, and the permits of `limit`. |
 | `AsyncIteratorConsumer.tla` | A method that consumes an async iterator, such as `find`, with a concurrency argument: the first result, the reads in their sequence, and one close before the promise settles. |
-| `AsyncFlatMap.tla`   | Concurrent calls of `next` on `flat_map`: the reads of the inner iterator at the same time, the results of a sequential run, and the read of the source only after the end of the inner iterator. |
+| `AsyncFlatMap.tla`   | Concurrent calls of `next` on `flat_map`: the reads of the inner iterator at the same time up to its window, the reads that give the end, the results of a sequential run, and the read of the source only after the end of the inner iterator. |
 | `AsyncBuffered.tla`  | `buffered`: the reads ahead, the promises of the calls in the buffer, the reads for the calls with no read, and each permit back. |
 | `SyncIterator.tla`   | The calls of a `Web.Iterator`: one step at a time, and a call of an iterator that runs in its own chain fails and does not wait for itself. |
 

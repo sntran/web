@@ -2436,11 +2436,21 @@ defmodule Web.TLA.ModelCheckTest do
   end
 
   describe "AsyncFlatMap" do
-    # The bugs that need a third call of next() during a deferred error use
-    # three calls and one inner iterator: a model with three calls and two
-    # inner iterators takes minutes.
+    # The code has First = 1: two reads of one inner iterator run at the same
+    # time only after two values of that iterator, thus with four calls. A
+    # model with First = 2 has two such reads with two calls: the bugs of an
+    # end and an error of such reads use it. The bugs that need a third call
+    # of next() during a deferred error use three calls and one inner
+    # iterator: a model with three calls and two inner iterators takes
+    # minutes.
+    @two_reads {"First = 1", "First = 2"}
     @three_calls [
       {~s(Calls = {"c1", "c2"}), ~s(Calls = {"c1", "c2", "c3"})},
+      {"Inners = 2", "Inners = 1"},
+      {"MaxJobs = 7", "MaxJobs = 6"}
+    ]
+    @four_calls [
+      {~s(Calls = {"c1", "c2"}), ~s(Calls = {"c1", "c2", "c3", "c4"})},
       {"Inners = 2", "Inners = 1"},
       {"MaxJobs = 7", "MaxJobs = 6"}
     ]
@@ -2449,26 +2459,48 @@ defmodule Web.TLA.ModelCheckTest do
       assert_holds(SpecModel.check("AsyncFlatMap"))
     end
 
-    # The behavior before this design: one read at a time.
+    test "the design with two reads of a new inner iterator has all its properties" do
+      assert_holds(SpecModel.check("AsyncFlatMap", @two_reads))
+      assert_holds(SpecModel.check("AsyncFlatMap", [@two_reads | @three_calls]))
+    end
+
+    # The behavior before the concurrent reads: one read at a time.
     test "a helper that reads its inner iterator one call at a time is found" do
       assert_violates(SpecModel.check("AsyncFlatMap", bug("one_at_a_time")), "Eager")
     end
 
+    # The behavior before the window (audit L-34): W calls give each inner
+    # iterator W reads.
+    test "a helper that gives each call with no job a read at once is found" do
+      assert_violates(SpecModel.check("AsyncFlatMap", bug("no_slow_start")), "FewEnds")
+    end
+
+    test "a window that does not grow with the values is found" do
+      result = SpecModel.check("AsyncFlatMap", [bug("no_growth") | @four_calls])
+      assert_violates(result, "Eager")
+    end
+
     test "an end that keeps the later reads of its inner iterator is found" do
-      assert_violates(SpecModel.check("AsyncFlatMap", bug("no_discard")), "RaceFree")
+      result = SpecModel.check("AsyncFlatMap", [bug("no_discard"), @two_reads])
+      assert_violates(result, "RaceFree")
     end
 
     test "an error that ends the calls before an earlier read can give the end is found" do
-      assert_violates(SpecModel.check("AsyncFlatMap", bug("error_at_once")), "RaceFree")
+      result = SpecModel.check("AsyncFlatMap", [bug("error_at_once"), @two_reads])
+      assert_violates(result, "RaceFree")
     end
 
     test "a read of the source after an error of the inner iterator is found" do
-      result = SpecModel.check("AsyncFlatMap", [bug("read_on_error") | @three_calls])
+      result =
+        SpecModel.check("AsyncFlatMap", [bug("read_on_error"), @two_reads | @three_calls])
+
       assert_violates(result, "SourceLazy")
     end
 
     test "a read of an inner iterator after its deferred error is found" do
-      result = SpecModel.check("AsyncFlatMap", [bug("pull_after_error") | @three_calls])
+      result =
+        SpecModel.check("AsyncFlatMap", [bug("pull_after_error"), @two_reads | @three_calls])
+
       assert_violates(result, "NoReadAfterError")
     end
 

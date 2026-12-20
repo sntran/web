@@ -808,94 +808,258 @@ defmodule Web.AsyncIteratorTest do
       end
     end
 
-    test "reads its inner iterator once for each call, and its source after the end" do
+    # The length of an inner iterator: 0, 1, a small count, or a large count.
+    defp inner_length do
+      frequency([
+        {3, constant(0)},
+        {5, constant(1)},
+        {3, integer(2..5)},
+        {1, integer(20..100)}
+      ])
+    end
+
+    # An inner iterator that gives `values` and then the end, and counts its
+    # reads at `index` of `counter`.
+    defp counting(values, counter, index) do
+      %AsyncIterator{pid: spawn(fn -> count_reads(values, counter, index) end)}
+    end
+
+    defp count_reads(values, counter, index) do
+      receive do
+        {:"$web_async_iterator", :next, target} ->
+          :counters.add(counter, index, 1)
+
+          case values do
+            [value | rest] ->
+              Script.give(target, value)
+              count_reads(rest, counter, index)
+
+            [] ->
+              Script.finish(target)
+              count_reads([], counter, index)
+          end
+      end
+    end
+
+    # Makes `width` calls at the same time, and again, until a call gets the
+    # end. Returns the results.
+    defp batches(iterator, width, results) do
+      batch = for(_call <- 1..width, do: AsyncIterator.next(iterator)) |> Enum.map(&await/1)
+      results = results ++ batch
+      if List.last(batch).done, do: results, else: batches(iterator, width, results)
+    end
+
+    # Audit L-34: with W calls, each inner iterator got W reads.
+    property "reads each inner iterator at most 2 * its values + 1 times, for each count of calls" do
+      check all(
+              lengths <- list_of(inner_length(), max_length: 12),
+              width <- integer(1..64),
+              capacity <- one_of([constant(nil), integer(1..8)]),
+              max_runs: 60
+            ) do
+        counter = :counters.new(max(length(lengths), 1), [])
+
+        values =
+          Enum.map(Enum.with_index(lengths, 1), fn {n, i} -> Enum.map(1..n//1, &{i, &1}) end)
+
+        inners = Enum.map(Enum.with_index(values, 1), fn {v, i} -> counting(v, counter, i) end)
+        helper = inners |> AsyncIterator.from() |> AsyncIterator.flat_map(& &1)
+        monitor = Signals.monitor(helper.pid)
+
+        # Under `limit`, the governor limits the calls that read the helper.
+        iterator = if capacity, do: AsyncIterator.limit(helper, capacity), else: helper
+        results = batches(iterator, width, [])
+
+        # The results of a sequential run.
+        expected = Enum.map(Enum.concat(values), &value/1)
+        assert Enum.take(results, length(expected)) == expected
+        assert Enum.drop(results, length(expected)) |> Enum.uniq() == [done()]
+
+        # The helper stops when each read has its answer: then the counts
+        # are complete.
+        assert_receive {:DOWN, ^monitor, :process, _pid, :normal}
+
+        for {n, index} <- Enum.with_index(lengths, 1) do
+          reads = :counters.get(counter, index)
+          assert reads in (n + 1)..(n + max(n, 1)), "#{reads} reads of #{n} values"
+        end
+
+        Enum.each(inners, &Process.exit(&1.pid, :kill))
+      end
+    end
+
+    # Gives a value to each read of the inner iterator that runs, and makes
+    # a new call for each value: thus `width` calls wait. Returns the count
+    # of the reads that run in each round, until it is `width`.
+    defp rounds(iterator, width, counts) do
+      Script.settle([iterator.pid])
+      reads = take_reads(:inner, [])
+      counts = [length(reads) | counts]
+
+      cond do
+        length(reads) == width ->
+          {Enum.reverse(counts), reads}
+
+        length(counts) > 20 ->
+          flunk("the reads do not grow: #{inspect(Enum.reverse(counts))}")
+
+        true ->
+          Enum.each(reads, &Script.give(&1, :value))
+          Enum.each(reads, fn _read -> AsyncIterator.next(iterator) end)
+          rounds(iterator, width, counts)
+      end
+    end
+
+    defp take_reads(tag, reads) do
+      receive do
+        {:scripted, ^tag, :next, target} -> take_reads(tag, [target | reads])
+      after
+        0 -> reads
+      end
+    end
+
+    test "a long inner iterator doubles its reads in each round, up to one read for each call" do
+      [source, inner] = Enum.map([:source, :inner], &Script.new/1)
+      iterator = AsyncIterator.flat_map(source, fn :a -> inner end)
+      calls = for _call <- 1..100, do: AsyncIterator.next(iterator)
+      Script.give(Script.assert_read(:source), :a)
+
+      # The window is max(1, the values): 1, 1, 2, 4, and so on.
+      {counts, reads} = rounds(iterator, 100, [])
+      assert counts == [1, 1, 2, 4, 8, 16, 32, 64, 100]
+
+      Enum.each(reads, &Script.finish/1)
+      Script.finish(Script.assert_read(:source))
+      assert Enum.map(calls, &await/1) == List.duplicate(value(:value), 100)
+      Enum.each([source, inner], &Script.stop/1)
+    end
+
+    # Gives the values 1 and 2 to the first two reads of the inner iterator
+    # `tag`, one read at a time. Then its window (max(1, its values)) is 2:
+    # returns the two reads that run.
+    defp two_reads(tag) do
+      Script.give(Script.assert_read(tag), 1)
+      Script.give(Script.assert_read(tag), 2)
+      for _read <- 1..2, do: Script.assert_read(tag)
+    end
+
+    # As `two_reads/1`, and then the value 3: returns the three reads that run.
+    defp three_reads(tag) do
+      [third, fourth] = two_reads(tag)
+      Script.give(third, 3)
+      [fourth | for(_read <- 1..2, do: Script.assert_read(tag))]
+    end
+
+    # Tells that no read and no close start when the processes are at rest.
+    defp refute_steps(pids) do
+      Script.settle(pids)
+      refute_received {:scripted, _tag, _step, _target}
+    end
+
+    test "reads its inner iterator up to its window, and its source after the end" do
       [source, inner, second] = Enum.map([:source, :inner, :second], &Script.new/1)
       iterator = AsyncIterator.flat_map(source, &%{a: inner, b: second}[&1])
-      calls = for _call <- 1..3, do: AsyncIterator.next(iterator)
+      calls = for _call <- 1..6, do: AsyncIterator.next(iterator)
+      pids = [iterator.pid, source.pid, inner.pid, second.pid]
 
-      # One read of the source for the three calls, and then three reads of
-      # the inner iterator at the same time.
+      # One read of the source for the six calls. Then one read of the inner
+      # iterator, and each value lets more reads start: the window is
+      # max(1, the values).
       Script.give(Script.assert_read(:source), :a)
-      [first, middle, last] = for _read <- 1..3, do: Script.assert_read(:inner)
-      Script.settle([iterator.pid, source.pid, inner.pid])
-      refute_received {:scripted, _tag, _step, _target}
+      first = Script.assert_read(:inner)
+      refute_steps(pids)
+      Script.give(first, 1)
+      second_read = Script.assert_read(:inner)
+      refute_steps(pids)
+      Script.give(second_read, 2)
+      [first, last] = for _read <- 1..2, do: Script.assert_read(:inner)
+      refute_steps(pids)
 
-      # An end before the values of the reads before it starts the read of
-      # the source at once.
+      # An end before the value of the read before it starts the read of the
+      # source at once. A new inner iterator starts with one read.
       Script.finish(last)
       Script.give(Script.assert_read(:source), :b)
-      Script.give(Script.assert_read(:second), :c)
-      Script.give(middle, :y)
+      for_fourth = Script.assert_read(:second)
+      refute_steps(pids)
+      Script.give(for_fourth, :c)
+      for_fifth = Script.assert_read(:second)
+      refute_steps(pids)
       Script.settle([iterator.pid | Enum.map(calls, & &1.pid)])
-      assert Enum.map(calls, &peek/1) == [:pending, :pending, :pending]
+      assert calls |> Enum.drop(2) |> Enum.map(&peek/1) == List.duplicate(:pending, 4)
 
+      # A value of the earlier inner iterator goes to its call. It does not
+      # make the window of the current inner iterator larger.
       Script.give(first, :x)
-      assert Enum.map(calls, &await/1) == [value(:x), value(:y), value(:c)]
+      refute_steps(pids)
+      Script.give(for_fifth, :d)
+      Script.give(Script.assert_read(:second), :e)
+      assert Enum.map(calls, &await/1) == Enum.map([1, 2, :x, :c, :d, :e], &value/1)
       Enum.each([source, inner, second], &Script.stop/1)
     end
 
     test "an end removes the later reads of its inner iterator: their calls get later values" do
       [source, inner, second] = Enum.map([:source, :inner, :second], &Script.new/1)
       iterator = AsyncIterator.flat_map(source, &%{a: inner, b: second}[&1])
-      calls = for _call <- 1..2, do: AsyncIterator.next(iterator)
+      calls = for _call <- 1..4, do: AsyncIterator.next(iterator)
       Script.give(Script.assert_read(:source), :a)
-      [first, late] = for _read <- 1..2, do: Script.assert_read(:inner)
+      [first, late] = two_reads(:inner)
 
       Script.finish(first)
       Script.give(Script.assert_read(:source), :b)
       Script.give(late, :late)
       for value <- [:x, :y], do: Script.give(Script.assert_read(:second), value)
-      assert Enum.map(calls, &await/1) == [value(:x), value(:y)]
+      assert Enum.map(calls, &await/1) == Enum.map([1, 2, :x, :y], &value/1)
       Enum.each([source, inner, second], &Script.stop/1)
     end
 
     test "an end of an earlier inner iterator gives its calls reads of the current one" do
       [source, inner, second] = Enum.map([:source, :inner, :second], &Script.new/1)
       iterator = AsyncIterator.flat_map(source, &%{a: inner, b: second}[&1])
-      calls = for _call <- 1..2, do: AsyncIterator.next(iterator)
+      calls = for _call <- 1..4, do: AsyncIterator.next(iterator)
       Script.give(Script.assert_read(:source), :a)
-      [first, last] = for _read <- 1..2, do: Script.assert_read(:inner)
+      [first, last] = two_reads(:inner)
       Script.finish(last)
       Script.give(Script.assert_read(:source), :b)
-      for_second = Script.assert_read(:second)
+      for_last = Script.assert_read(:second)
 
+      # The read of the current inner iterator goes to the call of the end.
+      # The other call gets a read when the window permits it.
       Script.finish(first)
-      for_first = Script.assert_read(:second)
-      Script.give(for_first, :y)
-      Script.give(for_second, :x)
-      assert Enum.map(calls, &await/1) == [value(:x), value(:y)]
+      refute_steps([iterator.pid, source.pid, inner.pid, second.pid])
+      Script.give(for_last, :x)
+      Script.give(Script.assert_read(:second), :y)
+      assert Enum.map(calls, &await/1) == Enum.map([1, 2, :x, :y], &value/1)
       Enum.each([source, inner, second], &Script.stop/1)
     end
 
     test "an error waits for a read before it that can give the end, and no read starts" do
       [source, inner, second] = Enum.map([:source, :inner, :second], &Script.new/1)
       iterator = AsyncIterator.flat_map(source, &%{a: inner, b: second}[&1])
-      calls = for _call <- 1..2, do: AsyncIterator.next(iterator)
+      calls = for _call <- 1..4, do: AsyncIterator.next(iterator)
       Script.give(Script.assert_read(:source), :a)
-      [first, failing] = for _read <- 1..2, do: Script.assert_read(:inner)
+      [first, failing] = two_reads(:inner)
 
       Script.fail(failing, :inner_error)
       Script.settle([iterator.pid])
       calls = calls ++ [AsyncIterator.next(iterator)]
-      Script.settle([iterator.pid, source.pid, inner.pid | Enum.map(calls, & &1.pid)])
-      refute_received {:scripted, _tag, _step, _target}
-      assert Enum.map(calls, &peek/1) == [:pending, :pending, :pending]
+      refute_steps([iterator.pid, source.pid, inner.pid | Enum.map(calls, & &1.pid)])
+      assert Enum.map(calls, &peek/1) |> Enum.drop(2) == [:pending, :pending, :pending]
 
       # The end removes the error: the calls get the values of the next inner
       # iterator.
       Script.finish(first)
       Script.give(Script.assert_read(:source), :b)
       for value <- [:x, :y, :z], do: Script.give(Script.assert_read(:second), value)
-      assert Enum.map(calls, &await/1) == [value(:x), value(:y), value(:z)]
+      assert Enum.map(calls, &await/1) == Enum.map([1, 2, :x, :y, :z], &value/1)
       Enum.each([source, inner, second], &Script.stop/1)
     end
 
     test "an error stays when the reads before it give values, and closes the source" do
       [source, inner] = Enum.map([:source, :inner], &Script.new/1)
       iterator = AsyncIterator.flat_map(source, fn :a -> inner end)
-      calls = for _call <- 1..3, do: AsyncIterator.next(iterator)
+      calls = for _call <- 1..6, do: AsyncIterator.next(iterator)
       Script.give(Script.assert_read(:source), :a)
-      [first, failing, _last] = for _read <- 1..3, do: Script.assert_read(:inner)
+      [first, failing, _last] = three_reads(:inner)
 
       # The error comes before the value of the read before it: thus it waits
       # for that read. (Each read has its own job process.)
@@ -903,10 +1067,13 @@ defmodule Web.AsyncIteratorTest do
       Script.settle([iterator.pid])
       Script.give(first, :x)
       Script.finish(Script.assert_close(:source))
-      [first, second, third] = calls
-      assert await(first) == value(:x)
-      assert catch_exit(await(second)) == :inner_error
-      assert await(third) == done()
+      [first, second, third, fourth, fifth, sixth] = calls
+
+      assert Enum.map([first, second, third, fourth], &await/1) ==
+               Enum.map([1, 2, 3, :x], &value/1)
+
+      assert catch_exit(await(fifth)) == :inner_error
+      assert await(sixth) == done()
       Script.settle([iterator.pid, inner.pid])
       refute_received {:scripted, :inner, {:return, _value}, _target}
       Enum.each([source, inner], &Script.stop/1)
@@ -915,9 +1082,9 @@ defmodule Web.AsyncIteratorTest do
     test "an error of an earlier inner iterator waits, and the current one stays open" do
       [source, inner, second] = Enum.map([:source, :inner, :second], &Script.new/1)
       iterator = AsyncIterator.flat_map(source, &%{a: inner, b: second}[&1])
-      calls = for _call <- 1..3, do: AsyncIterator.next(iterator)
+      calls = for _call <- 1..6, do: AsyncIterator.next(iterator)
       Script.give(Script.assert_read(:source), :a)
-      [first, failing, last] = for _read <- 1..3, do: Script.assert_read(:inner)
+      [first, failing, last] = three_reads(:inner)
       Script.finish(last)
       Script.give(Script.assert_read(:source), :b)
       _for_last = Script.assert_read(:second)
@@ -929,11 +1096,8 @@ defmodule Web.AsyncIteratorTest do
       Script.give(first, :x)
       Script.finish(Script.assert_close(:source))
 
-      assert Enum.map(calls, &(&1 |> Promise.wait() |> elem(0))) == [
-               :fulfilled,
-               :rejected,
-               :fulfilled
-             ]
+      assert Enum.map(calls, &(&1 |> Promise.wait() |> elem(0))) ==
+               List.duplicate(:fulfilled, 4) ++ [:rejected, :fulfilled]
 
       assert await(List.last(calls)) == done()
       Enum.each([source, inner, second], &Script.stop/1)

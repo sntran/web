@@ -3721,6 +3721,22 @@ All notable changes to this project are documented in this file.
   each process stopped the events of the port. Now a task and a stop
   without the key have no effect. The key is the gate of the target, that
   only the owner has (audit second-pass Informational 3).
+- Concurrent calls of `next/1` on `Web.AsyncIterator.flat_map/2` read the
+  inner iterator up to a window: max(1, the values that the inner iterator
+  gave). Before, each call with no read got a read of the inner iterator at
+  once: each inner iterator got one read for each call that waited, and the
+  reads after its last value gave `done: true`. The count of the reads was
+  (the calls) * (the inner iterators). With W calls at the same time and
+  inner iterators of one value each, 100 calls made 5,050 reads in 46 ms,
+  1,000 calls made approximately 499,700 reads in 6.4 s, and 4,000 calls
+  made approximately 7,995,500 reads in 110 to 127 s. Now each such inner
+  iterator gets two reads: 199 reads in 6 ms, 1,999 reads in 61 ms, and
+  7,999 reads in 0.23 s (the medians of 9 runs in turns). The reads of an
+  inner iterator that give the end are at most max(1, its values), and the
+  reads of a long inner iterator double in each round, up to one read for
+  each call. The results do not change. `tla/AsyncFlatMap.tla` has the
+  window, the constant First, the invariant FewEnds, and the bug values
+  "no_slow_start" and "no_growth" (audit L-34).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

@@ -35,7 +35,8 @@ defmodule Web.Internal.AsyncIteratorHelper do
   #   * `flatMap` reads its source only when its inner iterator is at its
   #     end, and one time only for each inner iterator: the next inner
   #     iterator comes from the result of the mapper. The calls of `next()`
-  #     read the inner iterator at the same time, one read for each call.
+  #     read the inner iterator at the same time, one read for each call,
+  #     up to a window that grows with the values of the inner iterator.
   #     See "flatMap" below.
   #   * `drop` reads the values that it drops in the first job. The other
   #     jobs start after that job.
@@ -69,8 +70,18 @@ defmodule Web.Internal.AsyncIteratorHelper do
   #
   #   * One job reads the source, calls the mapper, and gets the inner
   #     iterator (GetIteratorFlattenable). The calls that come during that
-  #     job wait. Then each call that has no job gets a read of the inner
-  #     iterator, at once.
+  #     job wait. Then a call that has no job gets a read of the inner
+  #     iterator when the reads of that iterator that run are fewer than
+  #     its window: max(1, the values that it gave). Thus a new inner
+  #     iterator gets one read, and each value after the first lets two
+  #     reads start: the reads of a long inner iterator double in each
+  #     round, up to one read for each call.
+  #   * No read of an inner iterator starts after its first end or error,
+  #     and at that time the reads that run are at most its window. Thus
+  #     the reads that give `done: true` are at most max(1, its values),
+  #     whatever the count of the calls. With W calls and inner iterators of
+  #     one value each, each inner iterator gets two reads, not W (audit
+  #     L-34).
   #   * Each inner iterator is a generation, `gen`. A read of an inner
   #     iterator that gives `done: true` tells that the iterator has no
   #     value at that position: the job of that read, and each later job of
@@ -162,7 +173,8 @@ defmodule Web.Internal.AsyncIteratorHelper do
       # FALSE until the first `next()` of `buffered` without `prepopulate`.
       started: started,
       # The inner iterator of `flatMap`: `%{gen: gen, iterator: iterator,
-      # failed: failed}`, or nil when the helper must read the source.
+      # failed: failed, values: values}`, or nil when the helper must read
+      # the source. `values` is the count of the values that it gave.
       inner: nil,
       # FALSE after `return()`, the limit of `take`, and the end.
       accepting: true,
@@ -319,7 +331,9 @@ defmodule Web.Internal.AsyncIteratorHelper do
   defp clear_dropping(%{dropping: ref} = state, ref), do: %{state | dropping: nil}
   defp clear_dropping(state, _ref), do: state
 
-  defp record(state, seq, {:value, value}), do: put_status(state, seq, {:value, value})
+  defp record(state, seq, {:value, value}) do
+    state |> count_value(seq) |> put_status(seq, {:value, value})
+  end
 
   # `filter` does not select the value: the next job reads the next value.
   defp record(state, seq, :skip), do: state |> take_job(seq) |> elem(1)
@@ -333,7 +347,7 @@ defmodule Web.Internal.AsyncIteratorHelper do
     case flattenable(mapped) do
       {:ok, iterator} ->
         {_job, state} = take_job(state, seq)
-        %{state | inner: %{gen: gen, iterator: iterator, failed: false}}
+        %{state | inner: %{gen: gen, iterator: iterator, failed: false, values: 0}}
 
       {:error, error} ->
         end_with_error(state, seq, error, true)
@@ -367,6 +381,17 @@ defmodule Web.Internal.AsyncIteratorHelper do
       end_with_error(state, seq, reason, close)
     end
   end
+
+  # `flatMap`: a value of the open inner iterator makes its window larger.
+  # A value of an earlier inner iterator does not.
+  defp count_value(%{inner: %{gen: gen} = inner} = state, seq) do
+    case :gb_trees.get(seq, state.jobs) do
+      %{gen: ^gen} -> %{state | inner: %{inner | values: inner.values + 1}}
+      _earlier -> state
+    end
+  end
+
+  defp count_value(state, _seq), do: state
 
   defp later_seqs(iterator, seqs) do
     case :gb_sets.next(iterator) do
@@ -616,12 +641,14 @@ defmodule Web.Internal.AsyncIteratorHelper do
   end
 
   # `flatMap`: one read of the source at a time, and only when no inner
-  # iterator is open. Each call with no job reads the open inner iterator.
+  # iterator is open. A call with no job reads the open inner iterator when
+  # its reads that run are fewer than its window.
   defp start_next(%{kind: :flat_map} = state) do
     cond do
       Map.has_key?(state.gens, :outer) -> state
       is_nil(state.inner) -> start_outer(state)
       state.inner.failed -> state
+      inner_reads(state) >= max(state.inner.values, 1) -> state
       true -> state |> start_inner_read() |> start_jobs()
     end
   end
@@ -634,6 +661,14 @@ defmodule Web.Internal.AsyncIteratorHelper do
   end
 
   defp start_next(state), do: state |> start_read(nil) |> start_jobs()
+
+  # The reads of the open inner iterator that run.
+  defp inner_reads(%{inner: %{gen: gen}, running_gens: running_gens}) do
+    case running_gens do
+      %{^gen => seqs} -> :gb_sets.size(seqs)
+      _none -> 0
+    end
+  end
 
   defp fill(%{started: true, accepting: true} = state) do
     case AsyncPermit.take(state) do

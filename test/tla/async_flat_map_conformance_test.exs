@@ -1,6 +1,8 @@
 defmodule Web.TLA.AsyncFlatMapConformanceTest do
   # Compares the real helper `Web.AsyncIterator.flat_map/2` with the
-  # specification `tla/AsyncFlatMap.tla`, with three calls.
+  # specification `tla/AsyncFlatMap.tla`, with five calls and First = 1, as
+  # in the code: two reads of one inner iterator run at the same time only
+  # after two values of that iterator (the window).
   #
   # The test serves the source and the two inner iterators (see
   # `Web.Test.ScriptedIterator.new/1`): it gets each read and each close,
@@ -12,8 +14,10 @@ defmodule Web.TLA.AsyncFlatMapConformanceTest do
   # answers of the source and of the inner iterators, and the end of a
   # close. It does each operation on the real helper and on the
   # specification, and it compares the results of the calls, the reads of
-  # each iterator, the reads that run, the closes, and the life of the
-  # process.
+  # each iterator, the reads that run (thus the window), the closes, and the
+  # life of the process. A second walk starts with two values of the first
+  # inner iterator and four calls: thus two of its reads run at the same
+  # time, and the walk examines their ends and errors.
   use ExUnit.Case, async: true
   use ExUnitProperties
 
@@ -23,10 +27,10 @@ defmodule Web.TLA.AsyncFlatMapConformanceTest do
   alias Web.Test.ScriptedIterator, as: Script
   alias Web.Test.SpecModel
 
-  @calls ["c1", "c2", "c3"]
+  @calls ["c1", "c2", "c3", "c4", "c5"]
   @config [
-    {~s(Calls = {"c1", "c2"}), ~s(Calls = {"c1", "c2", "c3"})},
-    {"MaxJobs = 7", "MaxJobs = 9"}
+    {~s(Calls = {"c1", "c2"}), ~s(Calls = {"c1", "c2", "c3", "c4", "c5"})},
+    {"MaxJobs = 7", "MaxJobs = 13"}
   ]
   @steps [
     {"StartOuter", []},
@@ -88,25 +92,62 @@ defmodule Web.TLA.AsyncFlatMapConformanceTest do
     if point < weight, do: option, else: weighted(rest, point - weight)
   end
 
+  # The first operations of the second walk: four calls, the first inner
+  # iterator, and two values of it. Then its window has two reads.
+  @two_reads [
+    {:call, "c1", "CallNext"},
+    {:call, "c2", "CallNext"},
+    {:call, "c3", "CallNext"},
+    {:call, "c4", "CallNext"},
+    {:outer, "inner"},
+    {:inner, "value"},
+    {:inner, "value"}
+  ]
+
   property "the helper does each step as the specification permits" do
     check all(commands <- commands(), max_runs: 200) do
-      system = start_system()
-
-      try do
-        model = "AsyncFlatMap" |> SpecModel.start(@config) |> SpecModel.settle(@steps)
-
-        Enum.reduce(commands, {model, system}, fn numbers, {model, system} ->
-          {model, system} = run(choose(model, numbers), model, system)
-          system = observe(system)
-          model = SpecModel.settle(model, @steps)
-          assert_same_state(model, system)
-          {model, system}
-        end)
-      after
-        stop_system(system)
-      end
+      walk([], commands)
     end
   end
+
+  property "the helper does each step as the specification permits, with two reads at a time" do
+    check all(commands <- commands(), max_runs: 100) do
+      walk(@two_reads, commands)
+    end
+  end
+
+  defp walk(start, commands) do
+    system = start_system()
+
+    try do
+      model = "AsyncFlatMap" |> SpecModel.start(@config) |> SpecModel.settle(@steps)
+      operations = Enum.map(start, &{:start, &1}) ++ commands
+
+      Enum.reduce(operations, {model, system}, fn operation, {model, system} ->
+        {model, system} = run(operation(model, operation), model, system)
+        system = observe(system)
+        model = SpecModel.settle(model, @steps)
+        assert_same_state(model, system)
+        {model, system}
+      end)
+    after
+      stop_system(system)
+    end
+  end
+
+  # An operation of the start of a walk, on the first job of its kind that
+  # runs, or a random operation.
+  defp operation(model, {:start, {kind, outcome}}) when kind in [:outer, :inner] do
+    kind_name = Atom.to_string(kind)
+
+    [job | _later] =
+      for {job, ^kind_name} <- model |> SpecModel.to_map() |> running_jobs(), do: job
+
+    {kind, job, outcome}
+  end
+
+  defp operation(_model, {:start, call}), do: call
+  defp operation(model, numbers), do: choose(model, numbers)
 
   # ---------------------------------------------------------------------------
   # The real system: an owner that makes the helper, with the test as the

@@ -193,11 +193,10 @@ defmodule Web.Security.DecodingTest do
       codings = Enum.join(List.duplicate("zstd", 2_000), ", ")
       {url, server} = serve(open_response([{"content-encoding", codings}], ""))
 
-      :erlang.garbage_collect()
-      before = :erlang.memory(:total)
+      before = live_memory()
       promise = fetch(url)
       outcome = Web.Promise.wait(promise)
-      grown = :erlang.memory(:total) - before
+      grown = live_memory() - before
       send(server, :close)
       stop_request(promise)
 
@@ -317,13 +316,12 @@ defmodule Web.Security.DecodingTest do
       frame = zstd_frame(27, 16)
       {url, server} = serve(open_response([{"content-encoding", "zstd"}], frame))
 
-      :erlang.garbage_collect()
-      before = :erlang.memory(:total)
+      before = live_memory()
       promise = fetch(url)
       {:fulfilled, response} = Web.Promise.wait(promise)
       reader = ReadableStream.get_reader(response.body)
       outcome = Web.Promise.wait(ReadableStreamDefaultReader.read(reader))
-      grown = :erlang.memory(:total) - before
+      grown = live_memory() - before
       send(server, :close)
       stop_request(promise)
 
@@ -344,11 +342,10 @@ defmodule Web.Security.DecodingTest do
       codings = Enum.join(List.duplicate("zstd", 8), ", ")
       {url, server} = serve(open_response([{"content-encoding", codings}], body))
 
-      :erlang.garbage_collect()
-      before = :erlang.memory(:total)
+      before = live_memory()
       promise = fetch(url)
       outcome = Web.Promise.wait(promise)
-      grown = :erlang.memory(:total) - before
+      grown = live_memory() - before
       send(server, :close)
       stop_request(promise)
 
@@ -373,8 +370,7 @@ defmodule Web.Security.DecodingTest do
       codings = Enum.join(List.duplicate("br", 5), ", ")
       {url, server} = serve(open_response([{"content-encoding", codings}], body))
 
-      :erlang.garbage_collect()
-      before = :erlang.memory(:total)
+      before = live_memory()
       promise = fetch(url)
       {:fulfilled, response} = Web.Promise.wait(promise)
       reader = ReadableStream.get_reader(response.body)
@@ -382,10 +378,10 @@ defmodule Web.Security.DecodingTest do
 
       # A decoder copies its window to a new binary, and gives copies of
       # its output: the old binaries stay until the next garbage collection
-      # of the process. The test measures the binaries that the process
-      # keeps.
-      :erlang.garbage_collect(promise.pid)
-      grown = :erlang.memory(:total) - before
+      # of the process. The test measures the binaries that the processes
+      # keep, thus a garbage collection of each process comes first. The
+      # garbage of other processes then does not count.
+      grown = live_memory() - before
       send(server, :close)
       stop_request(promise)
 
@@ -397,6 +393,12 @@ defmodule Web.Security.DecodingTest do
       assert grown < 48 * @mib,
              "A body of #{byte_size(body)} bytes makes the client keep #{grown} bytes"
     end
+  end
+
+  # The memory of the node after a garbage collection of each process.
+  defp live_memory do
+    Enum.each(Process.list(), &:erlang.garbage_collect/1)
+    :erlang.memory(:total)
   end
 
   # ---------------------------------------------------------------------------

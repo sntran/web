@@ -401,8 +401,9 @@ defmodule Web.URLTest do
   test "parser handles opaque bases, invalid bases, and url struct bases" do
     assert Parser.parse("child", 123) == {:error, "Invalid base URL"}
 
-    assert {:ok, fields} = Parser.parse("", "foo:bar")
-    assert fields.pathname == "bar"
+    # The no scheme state: with a base that has an opaque path, only a
+    # fragment is valid.
+    assert Parser.parse("", "foo:bar") == {:error, "Invalid URL"}
 
     assert {:ok, trimmed} = Parser.parse("foo:bar ")
     assert trimmed.pathname == "bar"

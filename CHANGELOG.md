@@ -3829,6 +3829,38 @@ All notable changes to this project are documented in this file.
   parse rejected the body with `Web.TypeError`, thus `Web.FormData.append/4`
   with the name `""` gave a form that `Web.Response.form_data/1` could not
   read again.
+- `Web.URL.new/2`, `parse/2`, and `can_parse/2` parse the text of the
+  base first, as the URL Standard specifies: a base that is not a valid
+  URL is a failure, and the base gets the serialization of its URL. Before,
+  the parser used the text of the base with no parse: `"x"` with the base
+  `"  http://a.example/\t"` or `"http:a.example/x"` was a failure, and
+  `"//b.example/"` with the base `"file://h:1/c"`, which is not a valid
+  URL, gave `file://b.example/`.
+- The empty input with a base that has an opaque path, such as `""` with
+  the base `"about:blank"`, is a failure, as the "no scheme state" of the
+  URL Standard specifies. Before, it gave the base.
+- A ":" with no digits after the host, as in `"foo://h:/"`,
+  `"http://[::1]:/"`, or `"//h:/x"` with the base `"foo://a/b"`, is valid,
+  and the port stays null, as the "port state" of the URL Standard
+  specifies. Before, the parser refused an empty port in a URL that is not
+  special, and after a host in brackets.
+- A reference with a file base whose first path segment is a Windows
+  drive letter keeps that drive letter, as the "file slash state" and the
+  "shorten" step of the URL Standard specify. `"/b"` or `"file:/b"` with
+  the base `"file://h/c:/x"` gives `file://h/c:/b`, and `".."` with the
+  base `"file:///c:/x"` gives `file:///c:/`. Before, the result had no
+  drive letter.
+- A `file:` input uses the base only when the base is a file URL, as the
+  "file state" of the URL Standard specifies. `"file:.//b"` with the base
+  `"file:///x/y"` gives `file:///x//b`. With no file base, the rest of the
+  input is the path: `"file:..//b"` and `"file:%2e//b"` give `file:////b`.
+  Before, the parser did not use the file base for `"file:.//b"`, and the
+  empty segment after `".."` or `"%2e"` was lost.
+- A dot written as `%2e` or `%2E` in a path segment of a reference with a
+  base is a dot, as the "path state" of the URL Standard specifies:
+  `"/b/%2e/../c"` with the base `"http://h/x"` gives `http://h/c`. Before,
+  the merge with the base did not see `%2e`, `.%2e`, `%2e.` or `%2e%2e`
+  as a dot segment before a `".."`, and the result was `http://h/b/c`.
 
 ## [0.4.0] - 2026-04-17
 

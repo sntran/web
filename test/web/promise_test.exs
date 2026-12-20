@@ -745,7 +745,7 @@ defmodule Web.PromiseTest do
       assert await(promise) == :correct
     end
 
-    test "a promise and its executor stop when the supervisor stops the promise" do
+    test "a promise and its executor stop when a process kills the promise" do
       parent = self()
 
       promise =
@@ -757,9 +757,13 @@ defmodule Web.PromiseTest do
       assert_receive {:executor, executor}
       monitors = Enum.map([promise.pid, executor], &Process.monitor/1)
 
-      # The supervisor of the application stops its processes with this
-      # signal.
+      # A promise has no supervisor. It ignores an exit signal that it can
+      # trap, from a process that is not its executor.
       Process.exit(promise.pid, :shutdown)
+      assert Promise.peek(promise) == :pending
+
+      # The promise cannot trap this signal. The link stops the executor.
+      Process.exit(promise.pid, :kill)
 
       for monitor <- monitors do
         assert_receive {:DOWN, ^monitor, :process, _pid, _reason}

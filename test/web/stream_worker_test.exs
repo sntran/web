@@ -207,7 +207,7 @@ defmodule Web.StreamWorkerTest do
 
       assert {:error, %Web.TypeError{}} =
                other.controller_pid
-               |> ReadableStream.read_batch(self(), 4)
+               |> ReadableStream.read_batch(make_ref(), 4)
                |> ReadableStreamDefaultReader.batch_result()
     end
 

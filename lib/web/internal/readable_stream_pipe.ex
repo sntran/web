@@ -24,10 +24,13 @@ defmodule Web.Internal.ReadableStreamPipe do
   # result of the pipe.
 
   alias Web.AbortSignal
+  alias Web.ReadableStreamDefaultReader
   alias Web.TypeError
 
   defstruct [
     :source,
+    # The reference of the reader lock: the reads name it.
+    :source_lock,
     :dest,
     :source_monitor,
     :dest_monitor,
@@ -53,12 +56,14 @@ defmodule Web.Internal.ReadableStreamPipe do
   @released_message "The stream is not available. It ended, or its owner stopped."
 
   @doc false
-  # Pipes `source` to `dest`. The calling process holds the reader lock of
-  # `source` and the writer lock of `dest`. Returns `:ok` or
+  # Pipes the stream of `reader` to `dest`. The calling process holds the
+  # lock of `reader` and the writer lock of `dest`. Returns `:ok` or
   # `{:error, reason}` after the release of the two locks.
-  def run(source, dest, options) when is_pid(source) and is_pid(dest) do
+  def run(%ReadableStreamDefaultReader{controller_pid: source, lock: lock}, dest, options)
+      when is_pid(source) and is_pid(dest) do
     state = %__MODULE__{
       source: source,
+      source_lock: lock,
       dest: dest,
       source_monitor: Process.monitor(source),
       dest_monitor: Process.monitor(dest),
@@ -201,7 +206,7 @@ defmodule Web.Internal.ReadableStreamPipe do
 
   defp handle_ready(state, :ok) do
     if state.shutdown == false do
-      %{state | read: request(state.source, {:read, self()})}
+      %{state | read: request(state.source, {:read, state.source_lock})}
     else
       state
     end
@@ -472,7 +477,7 @@ defmodule Web.Internal.ReadableStreamPipe do
   # Releases the two locks, and gives the result of the pipe.
   defp finalize(state, result) do
     release(state.dest, {:release_lock, :writer, self()})
-    release(state.source, {:release_lock, :reader, self()})
+    release(state.source, {:release_lock, :reader, state.source_lock})
     AbortSignal.unsubscribe(state.subscription)
     Process.demonitor(state.source_monitor, [:flush])
     Process.demonitor(state.dest_monitor, [:flush])

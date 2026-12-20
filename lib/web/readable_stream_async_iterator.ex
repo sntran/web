@@ -48,15 +48,17 @@ defmodule Web.ReadableStreamAsyncIterator do
   The promise fulfils with `%{value: chunk, done: false}`, or with
   `%{value: nil, done: true}` at the end of the stream. It rejects with the
   error of an errored stream. At the end and at an error, the iterator
-  releases the lock of the stream.
+  releases the lock of the stream. As for
+  `Web.ReadableStreamDefaultReader.read/1`, the promise keeps its result
+  only until its first delivery.
   """
   @spec next(t()) :: Promise.t()
   def next(%__MODULE__{reader: %ReadableStreamDefaultReader{} = reader}) do
     # The read is a request of the process that calls this function: the
     # stream gets the reads of one process in their sequence.
-    Web.Stream.promise_call(
+    Web.Stream.read_call(
       reader.controller_pid,
-      {:read, reader.owner_pid},
+      {:read, reader.lock},
       :finished,
       &next_result(&1, reader)
     )

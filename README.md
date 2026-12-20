@@ -248,7 +248,18 @@ owner, which is the process that made it. The promise stops when its owner
 stops. After a promise settles, it keeps its outcome until the first
 `await` or chained promise, and then for a linger time (5000 ms by default,
 `config :web, linger: ms`). Keep the awaited value, not the promise, when
-you need the value later.
+you need the value later. The promise of a read of a stream reader keeps its
+result only until the first `await` or chained promise: a loop of reads
+keeps no chunk that it took.
+
+A settled promise that no process awaits has no time limit, as on the Web:
+it stays until its owner stops. In a long process, fire-and-forget code
+such as `Web.fetch(url) |> Promise.then(&log/1)` thus keeps one process for
+each call. The setting limits that time:
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `config :web, unawaited_promise_timeout: ms` | `:infinity` (no limit) | The time that a settled promise keeps an outcome that no `await` or chained promise took. After that time, the promise stops: a rejection that no code handled has its report, and a later `await` exits with `Web.TypeError`. Use a time that is longer than the longest wait between a settlement and its first `await`. |
 
 `Promise.with_resolvers/0` gives a promise, and the functions `resolve` and
 `reject` that settle it from any process.
@@ -801,7 +812,9 @@ before the read.
 Encoding Standard gives to `TextDecoder`: UTF-8, UTF-16LE and UTF-16BE, the
 single-byte encodings (for example windows-1252, with the label `latin1`),
 GBK, gb18030, Big5, EUC-JP, ISO-2022-JP, Shift_JIS, EUC-KR, and
-x-user-defined. A character that two chunks divide is joined.
+x-user-defined. A character that two chunks divide is joined. A
+`TextDecoder` is data: it has a small process only while a call with
+`stream: true` keeps its state, until a call with no `stream` option.
 
 ```elixir
 use Web

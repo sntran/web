@@ -242,6 +242,29 @@ defmodule Web.Application do
   end
 
   @doc false
+  # The time in milliseconds that a settled `Web.Promise` keeps its outcome
+  # when no process gets it, from the setting `:unawaited_promise_timeout`:
+  # `:infinity` by default, as in ECMAScript, where a promise has no time
+  # limit. With a time, a settled promise that no `Web.await/1` or chained
+  # promise took in that time stops. A rejection that no code handled then
+  # has its report, and a later await exits with `Web.TypeError`. See
+  # "Lifetime" in `Web.Promise`, and `tla/Promise.tla`. Raises
+  # `ArgumentError` for a value that is not a positive integer or
+  # `:infinity`.
+  @spec unawaited_promise_timeout() :: pos_integer() | :infinity
+  def unawaited_promise_timeout do
+    case Application.get_env(:web, :unawaited_promise_timeout, :infinity) do
+      time when (is_integer(time) and time > 0) or time == :infinity ->
+        time
+
+      time ->
+        raise ArgumentError,
+              "The setting :unawaited_promise_timeout of :web must be a positive integer " <>
+                "or :infinity, got: #{inspect(time)}"
+    end
+  end
+
+  @doc false
   # The time that `Web.fetch/2` and `Web.connect/2` wait for a connection.
   @spec connect_timeout() :: non_neg_integer() | :infinity
   def connect_timeout do

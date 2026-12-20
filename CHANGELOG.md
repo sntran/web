@@ -3478,6 +3478,112 @@ All notable changes to this project are documented in this file.
   `Web.ReadableStream`, or an answer for each message (audit second pass
   Informational 1).
 
+- A read of a stream reader keeps no chunk after the reader took it. The
+  promise of `Web.ReadableStreamDefaultReader.read/1`,
+  `Web.ReadableStreamBYOBReader.read/3`, and
+  `Web.ReadableStreamAsyncIterator.next/1` stops at its first delivery.
+  Before, it kept the chunk and its process for the linger time (5000 ms):
+  a loop of reads used the read rate × 5 s × (3.5 KB + the chunk size) of
+  memory, and a fast source of 100-byte chunks filled 530 MiB in 3 s. Now
+  the loop keeps no process and no chunk that it took. A second await of
+  the same read promise exits with `Web.TypeError` (found in the check of
+  the audit, new item 1).
+
+- A stream keeps no promise of a released reader or writer. Before, the
+  promise `closed` of each released reader, and the promises `ready` and
+  `closed` of each released writer, stayed in the stream for its lifetime:
+  10,000 cycles of a lock, a request of `closed`, and a release left
+  10,000 entries and 10,000 processes. After the linger time, a later
+  request gave a promise that had stopped. Now the release starts the
+  linger time of each promise that it rejects, and the stream drops the
+  entry when the promise stops: the same cycles leave no entry, and a
+  later request gets a new promise that is rejected with `Web.TypeError`.
+  The promise keeps its identity while it lives, as the Streams Standard
+  specifies. The specification `tla/ReleasedLock.tla` has the design
+  (audit M-17).
+- A stream identifies the lock of a reader by a reference, not by a pid.
+  Before, the stream compared the pid in a request with the pid of the
+  reader: a process that knew that pid could read chunks from the stream,
+  or release the lock, with a direct message. Now each request has the
+  reference of the lock, which only the reader struct has: a request with
+  a different value gets `{:error, :not_locked_by_reader}` and takes no
+  chunk (audit second-pass Informational 2).
+- A promise ignores an exit signal and a message that it did not cause.
+  Before, a pending promise stopped at each exit signal that it could trap,
+  from each process: a call of `Process.exit(pid, :normal)`, or the stop of
+  a process that linked to the promise, rejected each `Web.await/1` with
+  `Web.TypeError`. A message `{:subscribe, value}` or `{:peek, value}` with
+  a value that is not a reference stopped the promise with an exception,
+  and a message with an unknown reference to the executor of
+  `Web.Promise.all/1`, `any/1`, `race/1` or `all_settled/1` rejected the
+  combined promise. Now the promise stops only at the stop of its executor
+  or of its owner, and the combinator takes only the answers to its own
+  subscriptions. The step StrayExit of `tla/Promise.tla` has the design
+  (found in the check of the audit, new item 4).
+- A `Web.TextDecoder` starts no process for a call with no stream state.
+  Before, `Web.TextDecoder.new/2` started a process that stayed until the
+  owner stopped: 20,000 decoders in one process added 20,000 processes and
+  67 MiB. Now a decoder is data. A call with `stream: true` that keeps a
+  state starts one process, and the call that gives the initial state
+  again (a call with no `stream` option, for example) stops it. The same
+  20,000 decoders add no process. The decoder keeps the behavior of the
+  Encoding Standard, also when copies of the decoder in two processes
+  decode at the same time. After the stop of the owner, a call raises
+  `Web.TypeError`, as before. The specification
+  `tla/TextDecoderState.tla` has the design (audit M-15).
+- A BYOB read with a large `min` costs the size of its bytes. Before, each
+  fill of the read copied all the bytes of the buffer, in the stream
+  process for an enqueue, and in the source for `respond/2` with a binary:
+  a read of 1 MB in chunks of 1,000 bytes took 177 ms, and 4 MB took 2.0 s.
+  Now the stream keeps the bytes of the fills, and writes them into the
+  buffer one time when the read is complete: 1 MB takes 15 ms, and 4 MB
+  takes 66 ms. `Web.ReadableStreamBYOBRequest.view/1` gives the buffer with
+  the bytes of the earlier fills, as before; the process that calls it
+  makes that copy (audit M-16).
+- The pending BYOB reads of a byte stream are a queue. Before, each read
+  appended its descriptor to a list: 20,000 pending reads took 4.2 s. Now
+  each read costs one step (audit L-34).
+- The total size of a queue is a double, as the Streams Standard
+  specifies. Before, a total above the range of a double stopped the
+  stream process: two chunks of size `1.0e308`, a size or a high water
+  mark of `10 ** 400`, or a byte stream with the high water mark
+  `:infinity`. Now such a total is Infinity, and the desired size is
+  `:neg_infinity` (`:nan` with a high water mark of Infinity). A size above
+  the range of a double is Infinity: the enqueue raises `Web.RangeError`,
+  and the stream is errored. A high water mark above that range is
+  `:infinity` (audit L-35).
+- `Web.ReadableStream.pipe_to/3` and `Web.ReadableStream.pipe_through/3`
+  take the options as a keyword list or a map, as the dictionary
+  `StreamPipeOptions` of the Streams Standard. Before, a map of options
+  stopped the process of the pipe, and the call did not return: no stream
+  closed, and the two streams stayed locked. Now a map gives the same pipe
+  as a keyword list. Options that are not a keyword list or a map give
+  `Web.TypeError` and lock no stream: `pipe_to/3` rejects, and
+  `pipe_through/3` raises (audit L-36).
+- The new setting `config :web, unawaited_promise_timeout: ms` limits the
+  time that a settled `Web.Promise` keeps an outcome that no process took.
+  The default is `:infinity`, as before: ECMAScript gives a promise no time
+  limit. Before, fire-and-forget code in a long process kept each promise
+  until the process stopped: 20,000 calls of `Web.Promise.then/3` that no
+  process awaited kept 20,000 processes and 55 MiB, and a rejection that no
+  code handled had no report while the process lived. With a time, such a promise stops after that
+  time, and a rejection that no code handled has its report then. A
+  promise that a process got keeps its linger time. The specification
+  `tla/Promise.tla` has the step UnawaitedExpire (audit L-30).
+- The documentation of `Web.TextEncoder.encode_into/3`,
+  `Web.Uint8Array.set_from_base64/3`, and `Web.Uint8Array.set_from_hex/2`
+  tells their cost. A `Web.ArrayBuffer` is an immutable binary, thus each
+  call copies all the bytes of the buffer of the view, also when it writes
+  few bytes. A loop that writes small parts into one large buffer costs
+  the size of the buffer for each part. The behavior does not change
+  (audit second-pass Informational 7).
+- The documentation of `Web.ReadableStream.tee/1` and of the transfer of a
+  stream tells their cost. A branch of a tee that no process reads keeps
+  each chunk, as the Streams Standard specifies, with approximately 100
+  bytes for each chunk in addition to the chunk. Each transfer of a stream
+  adds one process to a chain, as the cross-realm streams of the Standard
+  do. The behavior does not change (audit second-pass Informational 10).
+
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a
   task of that event loop, as the steps "processResponse" of the Fetch

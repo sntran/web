@@ -75,7 +75,7 @@ defmodule Web.ReadableStreamTest do
       ReadableStream.enqueue(pid, "a")
 
       assert Enum.reduce_while(stream, 0, fn _chunk, _acc ->
-               ReadableStream.release_lock(pid)
+               StreamEngine.release_reader(pid)
                {:halt, :stopped}
              end) == :stopped
     end
@@ -271,7 +271,7 @@ defmodule Web.ReadableStreamTest do
 
       # A release by a process that has no lock has no effect, as in the
       # Streams Standard.
-      assert :ok = ReadableStream.release_lock(pid)
+      assert :ok = StreamEngine.release_reader(pid)
     end
 
     test "disturbed?/1, locked?/1, and read_all/1 helpers" do

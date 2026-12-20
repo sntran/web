@@ -61,6 +61,11 @@ defmodule Web.ReadableStream do
   that process can read the new stream after the process that sent it stopped. The stream of
   the list stays while the new stream runs. When the process of the stream of the list stops,
   the new stream gives the chunk that it has, and then it is errored with a `Web.TypeError`.
+
+  Each transfer adds one process: the new stream reads the stream of the list. Thus a stream
+  that moves 3 times is a chain of 4 processes, and each chunk goes through each process of
+  the chain. The Streams Standard has the same chain: each transfer pipes the stream of the
+  list into a new stream through a message port. A writable stream that moves is a chain too.
   """
 
   use Web.Stream
@@ -838,12 +843,10 @@ defmodule Web.ReadableStream do
 
   @doc false
   # The lock of a reader for this process on the stream process `pid`, with
-  # no reader struct: `:ok` or `{:error, reason}`.
+  # no reader struct: `{:ok, lock}` with the reference of the lock, or
+  # `{:error, reason}`. The requests of the reader name the lock.
   def __get_reader__(pid, opts \\ []) when is_pid(pid) and is_list(opts) do
-    case lock_reader(pid, reader_mode_from_options(opts)) do
-      {:ok, _lock} -> :ok
-      {:error, reason} -> {:error, reason}
-    end
+    lock_reader(pid, reader_mode_from_options(opts))
   end
 
   @doc false
@@ -920,32 +923,17 @@ defmodule Web.ReadableStream do
   end
 
   @doc false
-  # A batch read of `max` chunks at most, for the lock of `owner`. See the
+  # A batch read of `max` chunks at most, for the reader lock `lock`. See the
   # request `:read_batch` of `Web.Stream`. The answer is `{:chunks, list}`,
   # `{:ok, chunk}`, `:done`, or `{:error, reason}`.
-  def read_batch(pid, owner, max) when is_pid(pid) and is_integer(max) and max > 0 do
-    Web.Stream.request(pid, {:read_batch, owner, max}, {:error, :not_locked_by_reader})
+  def read_batch(pid, lock, max) when is_pid(pid) and is_integer(max) and max > 0 do
+    Web.Stream.request(pid, {:read_batch, lock, max}, {:error, :not_locked_by_reader})
   end
 
   @doc false
-  # The release of the reader lock of `owner` on the stream process `pid`.
-  def release_lock(pid, owner \\ self()) do
-    Web.Stream.call(pid, {:release_lock, :reader, owner}, :ok)
-  end
-
-  @doc false
-  # The promise `closed` of a reader.
-  def reader_closed(pid, owner) do
-    Web.Stream.promise_call(pid, {:wait_closed, :reader, owner}, :ok, fn
-      :ok ->
-        {:ok, :ok}
-
-      {:error, {:errored, reason}} ->
-        {:error, reason}
-
-      {:error, :lock_released} ->
-        {:error, %TypeError{message: "This reader is no longer locked."}}
-    end)
+  # The release of the reader lock `lock` on the stream process `pid`.
+  def release_lock(pid, lock) do
+    Web.Stream.call(pid, {:release_lock, :reader, lock}, :ok)
   end
 
   @doc false
@@ -1118,8 +1106,10 @@ defmodule Web.ReadableStream do
 
     * Each chunk of the stream goes to the two branches.
     * A read from one of the two branches reads the stream. A branch that no
-      process reads keeps each chunk in its queue. It does not slow down
-      the other branch, and its queue has no limit.
+      process reads keeps each chunk in its queue, as the Streams Standard
+      specifies. It does not slow down the other branch, and its queue has
+      no limit. Each chunk in that queue takes approximately 100 bytes in
+      addition to the chunk. Cancel a branch that no process reads.
     * When the stream ends or has an error, the two branches end or get
       that error.
     * A cancel of one branch has no effect on the stream. When the two
@@ -1190,7 +1180,9 @@ defmodule Web.ReadableStream do
   ## Options
 
   The options are the members of the dictionary `StreamPipeOptions` of the
-  Streams Standard:
+  Streams Standard, as a keyword list or a map. Each other value rejects
+  with `Web.TypeError`, as WebIDL converts the dictionary before the steps
+  of the method:
 
     * `:prevent_close` - do not close the destination when the source
       closes.
@@ -1203,8 +1195,15 @@ defmodule Web.ReadableStream do
       of the signal. Each other value except `nil` rejects with
       `Web.TypeError`, as the type `AbortSignal` of the member specifies.
   """
-  @spec pipe_to(t(), WritableStream.t(), keyword()) :: Promise.t()
+  @spec pipe_to(t(), WritableStream.t(), keyword() | map()) :: Promise.t()
   def pipe_to(readable, writable, options \\ []) do
+    case pipe_options(options) do
+      {:ok, options} -> pipe_to_with_options(readable, writable, options)
+      {:error, error} -> Promise.reject(error)
+    end
+  end
+
+  defp pipe_to_with_options(readable, writable, options) do
     {ready, wait_for_locks} = pipe_lock_signal()
 
     promise =
@@ -1270,7 +1269,7 @@ defmodule Web.ReadableStream do
         ready.(:ok)
 
         # The pipe releases its locks before its promise settles.
-        case ReadableStreamPipe.run(reader.controller_pid, writer.controller_pid, options) do
+        case ReadableStreamPipe.run(reader, writer.controller_pid, options) do
           :ok -> resolve.(:ok)
           {:error, reason} -> reject.(reason)
         end
@@ -1305,20 +1304,25 @@ defmodule Web.ReadableStream do
 
   The transform is the dictionary `ReadableWritablePair`: a map or a struct
   with the fields `readable` and `writable`, for example a
-  `Web.TransformStream`. The options are the options of `pipe_to/3`. The
-  pipe from this stream to the writable side runs in a different process.
+  `Web.TransformStream`. The options are the options of `pipe_to/3`, as a
+  keyword list or a map. The pipe from this stream to the writable side
+  runs in a different process.
 
-  Raises `Web.TypeError` if this stream or the writable side is locked.
+  Raises `Web.TypeError` if this stream or the writable side is locked, and
+  for options that are not a keyword list or a map.
   """
-  @spec pipe_through(t(), %{readable: t(), writable: WritableStream.t()}, keyword()) :: t()
+  @spec pipe_through(t(), %{readable: t(), writable: WritableStream.t()}, keyword() | map()) ::
+          t()
   def pipe_through(
         readable,
         %{readable: transformed_readable, writable: transformed_writable},
         options \\ []
       ) do
     # A stream that is locked raises here, as in the Streams Standard.
-    case start_pipe(readable, transformed_writable, options) do
-      :ok -> transformed_readable
+    with {:ok, options} <- pipe_options(options),
+         :ok <- start_pipe(readable, transformed_writable, options) do
+      transformed_readable
+    else
       {:error, error} -> raise error
     end
   end
@@ -1326,6 +1330,24 @@ defmodule Web.ReadableStream do
   # ---------------------------------------------------------------------------
   # Private pipe helpers
   # ---------------------------------------------------------------------------
+
+  # The conversion of the dictionary `StreamPipeOptions`: a keyword list or
+  # a map. `nil` is `undefined`: no member. The pipe ignores other members.
+  defp pipe_options(nil), do: {:ok, []}
+  defp pipe_options(options) when is_map(options), do: {:ok, Map.to_list(options)}
+
+  defp pipe_options(options) when is_list(options) do
+    if Keyword.keyword?(options), do: {:ok, options}, else: invalid_pipe_options(options)
+  end
+
+  defp pipe_options(options), do: invalid_pipe_options(options)
+
+  defp invalid_pipe_options(options) do
+    {:error,
+     TypeError.exception(
+       "The options of a pipe must be a keyword list or a map, got: #{inspect(options)}"
+     )}
+  end
 
   # A member of `StreamPipeOptions` that is not given is `nil`.
   defp check_pipe_signal!(nil), do: :ok
@@ -1401,7 +1423,7 @@ defmodule Web.ReadableStream do
     end
   end
 
-  defp release_reader_lock(reader), do: release_lock(reader.controller_pid)
+  defp release_reader_lock(reader), do: release_lock(reader.controller_pid, reader.lock)
 end
 
 defimpl Enumerable, for: Web.ReadableStream do

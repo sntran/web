@@ -9,7 +9,8 @@ defmodule Web.ReadableStreamBYOBRequest do
   its bytes with the response.
 
     * `respond/2` with a binary puts the bytes at the start of the view, and
-      responds with their number. This is the form of an Elixir source.
+      responds with their number. This is the form of an Elixir source. The
+      stream takes the bytes with no copy of the buffer.
     * `respond/2` with an integer responds with that number of bytes of the
       view, as `respond(bytesWritten)`.
     * `respond_with_new_view/2` gives a different view of a buffer with the
@@ -17,6 +18,12 @@ defmodule Web.ReadableStreamBYOBRequest do
 
   After a response, the request is not valid: `view/1` returns `nil`, and
   the buffer of the view is detached.
+
+  A read with the option `:min` can get many fills. The stream writes the
+  bytes of these fills into the buffer one time, at the end of the read.
+  `view/1` gives a buffer with these bytes: the process that calls it
+  writes them into a copy of the buffer. Thus a source that only needs the
+  length of the view, and responds with a binary, does not copy the buffer.
 
       iex> stream =
       ...>   Web.ReadableStream.new(%{
@@ -49,7 +56,22 @@ defmodule Web.ReadableStreamBYOBRequest do
   """
   @spec view(t()) :: Uint8Array.t() | nil
   def view(%__MODULE__{controller_pid: pid, id: id, view: view}) do
-    if Web.Stream.call(pid, {:byob_request_view, id}, false), do: view
+    case Web.Stream.call(pid, {:byob_request_view, id}, nil) do
+      nil -> nil
+      {position, unwritten} -> with_unwritten(view, position, unwritten)
+    end
+  end
+
+  # The stream keeps the bytes of the fills of a read until the read is
+  # complete, and the buffer of the view of the request does not have them:
+  # see `Web.Internal.ByteStreamController`. The process that asks for the
+  # view writes them into the buffer. Thus the stream does not copy its
+  # buffer for each fill.
+  defp with_unwritten(view, _position, []), do: view
+
+  defp with_unwritten(view, position, unwritten) do
+    bytes = IO.iodata_to_binary(unwritten)
+    %{view | buffer: ArrayBuffer.replace(view.buffer, position, bytes)}
   end
 
   @doc """
@@ -69,16 +91,11 @@ defmodule Web.ReadableStreamBYOBRequest do
     send_request(request, {:byob_respond, request.id, bytes_written, request.view})
   end
 
-  def respond(%__MODULE__{view: view} = request, bytes) when is_binary(bytes) do
-    # The bytes go into the buffer of the view, at the start of the view. A
-    # response that is larger than the view gets the `RangeError` of the
-    # stream.
-    view =
-      if byte_size(bytes) <= view.byte_length,
-        do: %{view | buffer: ArrayBuffer.replace(view.buffer, view.byte_offset, bytes)},
-        else: view
-
-    respond(%{request | view: view}, byte_size(bytes))
+  # The bytes go to the stream, which puts them at the start of the view
+  # with no copy of the buffer. A response that is larger than the view gets
+  # the `RangeError` of the stream.
+  def respond(%__MODULE__{} = request, bytes) when is_binary(bytes) do
+    send_request(request, {:byob_respond_bytes, request.id, bytes})
   end
 
   def respond(%__MODULE__{}, bytes_written) do

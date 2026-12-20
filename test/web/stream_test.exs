@@ -260,7 +260,7 @@ defmodule Web.StreamTest do
 
       :ok = Web.ReadableStreamBYOBRequest.respond(request, 0)
       assert_receive {:read_result, %{done: true}}, 1_000
-      assert ReadableStream.__get_slots__(stream.controller_pid).bytes.pull_intos == []
+      assert :queue.is_empty(ReadableStream.__get_slots__(stream.controller_pid).bytes.pull_intos)
     end
   end
 

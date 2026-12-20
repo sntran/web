@@ -17,6 +17,8 @@ defmodule Web.TLA.PromiseConformanceTest do
 
   @clients [:c1, :c2, :c3]
   @linger 15
+  # A time that does not end in a run.
+  @long 600_000
 
   defp command do
     frequency([
@@ -24,7 +26,23 @@ defmodule Web.TLA.PromiseConformanceTest do
       {6, tuple({constant(:await), member_of(@clients)})},
       {1, constant(:mark_handled)},
       {1, constant(:owner_stop)},
+      {1, tuple({constant(:stray_exit), member_of([:normal, :stray])})},
       {1, constant(:pause)}
+    ])
+  end
+
+  # The operations with the setting `:unawaited_promise_timeout`. The test
+  # sends the message of each timer: the real timers are too long to end in
+  # the run. Thus the test controls the time.
+  defp unawaited_command do
+    frequency([
+      {3, tuple({constant(:settle), member_of(["fulfilled", "rejected"])})},
+      {6, tuple({constant(:await), member_of(@clients)})},
+      {1, constant(:mark_handled)},
+      {1, constant(:owner_stop)},
+      {1, tuple({constant(:stray_exit), member_of([:normal, :stray])})},
+      {2, constant(:unawaited_time)},
+      {1, constant(:linger_time)}
     ])
   end
 
@@ -53,16 +71,37 @@ defmodule Web.TLA.PromiseConformanceTest do
     end
   end
 
+  # The specification with the constant Unawaited set to TRUE: the setting
+  # `:unawaited_promise_timeout` is a time (audit L-30).
+  property "the promise with an unawaited time does each step as the specification permits" do
+    check all(commands <- list_of(unawaited_command(), max_length: 14), max_runs: 120) do
+      system = start_system(linger: @long, unawaited: @long)
+      start = SpecModel.start("Promise", {"Unawaited = FALSE", "Unawaited = TRUE"})
+
+      capture_log(fn ->
+        try do
+          Enum.reduce(commands ++ [:owner_stop], start, fn command, model ->
+            model = run(command, model, system)
+            assert_same_state(model, system)
+            model
+          end)
+        after
+          stop_system(system)
+        end
+      end)
+    end
+  end
+
   # ---------------------------------------------------------------------------
   # The real system: an owner that makes the promise, and three clients
   # ---------------------------------------------------------------------------
 
-  defp start_system do
+  defp start_system(options \\ [linger: @linger]) do
     test = self()
 
     owner =
       spawn(fn ->
-        send(test, {:promise, Promise.__with_resolvers__(linger: @linger)})
+        send(test, {:promise, Promise.__with_resolvers__(options)})
         Process.sleep(:infinity)
       end)
 
@@ -80,8 +119,18 @@ defmodule Web.TLA.PromiseConformanceTest do
       resolve: resolve,
       reject: reject,
       clients: clients,
-      monitor: Process.monitor(promise.pid)
+      monitor: Process.monitor(promise.pid),
+      # The test sends the timer messages only with long timers.
+      timers: if(options[:linger] == @long, do: :test, else: :real),
+      token: token(resolve)
     }
+  end
+
+  # The reference that the messages of the timers of the promise carry. The
+  # function `resolve` has it.
+  defp token(resolve) do
+    {:env, env} = Function.info(resolve, :env)
+    Enum.find(env, &is_reference/1)
   end
 
   defp stop_system(system) do
@@ -176,6 +225,19 @@ defmodule Web.TLA.PromiseConformanceTest do
     end
   end
 
+  # A process that is not the executor sends an exit signal that the promise
+  # can trap. The signal comes before the request of `Promise.peek/1`, because
+  # the two come from the same process. Thus the promise read the signal when
+  # the peek returns.
+  defp run({:stray_exit, reason}, model, system) do
+    Process.exit(system.promise.pid, reason)
+    _status = Promise.peek(system.promise)
+
+    if SpecModel.enabled?(model, "StrayExit"),
+      do: SpecModel.step!(model, "StrayExit"),
+      else: model
+  end
+
   # The test waits for more than the linger time. After that time, the
   # promise is stopped if, and only if, the specification permits the step
   # Expire.
@@ -183,6 +245,35 @@ defmodule Web.TLA.PromiseConformanceTest do
     Process.sleep(3 * @linger)
 
     if SpecModel.enabled?(model, "Expire") do
+      assert_stopped(system)
+      SpecModel.step!(model, "Expire")
+    else
+      model
+    end
+  end
+
+  # The time of the setting `:unawaited_promise_timeout` is complete. The
+  # test sends the message of the timer at each time, also before the
+  # settlement: the promise must ignore it then. The message comes before
+  # the request of `Promise.peek/1`, thus the promise read it when the peek
+  # returns.
+  defp run(:unawaited_time, model, system) do
+    send(system.promise.pid, {:unawaited, system.token})
+    _status = Promise.peek(system.promise)
+
+    if SpecModel.enabled?(model, "UnawaitedExpire") do
+      assert_stopped(system)
+      SpecModel.step!(model, "UnawaitedExpire")
+    else
+      model
+    end
+  end
+
+  # The linger time is complete. The promise starts that timer only at the
+  # first delivery, thus the test sends its message only then.
+  defp run(:linger_time, model, system) do
+    if SpecModel.enabled?(model, "Expire") do
+      send(system.promise.pid, {:expire, system.token})
       assert_stopped(system)
       SpecModel.step!(model, "Expire")
     else
@@ -267,7 +358,8 @@ defmodule Web.TLA.PromiseConformanceTest do
     # specification keeps can be stopped only if the step Expire is possible:
     # then the linger time was complete at this moment.
     if state["alive"] do
-      assert Process.alive?(system.promise.pid) or SpecModel.enabled?(model, "Expire"),
+      assert Process.alive?(system.promise.pid) or
+               (system.timers == :real and SpecModel.enabled?(model, "Expire")),
              "the promise stopped, but the specification keeps it: #{inspect(state)}"
     else
       refute Process.alive?(system.promise.pid),

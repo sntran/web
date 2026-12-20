@@ -82,7 +82,7 @@ defmodule Web.StreamLifetimeTest do
       assert ReadableStream.disturbed?(stream)
       assert await(ReadableStream.cancel(stream)) == :ok
       assert ReadableStream.get_desired_size(stream.controller_pid) == nil
-      assert ReadableStream.release_lock(stream.controller_pid) == :ok
+      assert ReadableStream.release_lock(stream.controller_pid, make_ref()) == :ok
 
       assert_raise TypeError, ~r/The stream is not available/, fn ->
         ReadableStream.get_reader(stream)
@@ -500,8 +500,15 @@ defmodule Web.StreamLifetimeTest do
 
   describe "a text decoder" do
     test "stops its state process when its owner stops" do
-      decoder = in_short_process(fn -> TextDecoder.new() end)
-      assert_down(decoder.state_pid)
+      # A call with `stream: true` that keeps bytes starts the process.
+      {decoder, pid} =
+        in_short_process(fn ->
+          decoder = TextDecoder.new()
+          "" = TextDecoder.decode(decoder, <<0xE2>>, %{stream: true})
+          {decoder, GenServer.whereis(TextDecoder.State.name(decoder.ref))}
+        end)
+
+      assert_down(pid)
 
       assert_raise TypeError, ~r/The TextDecoder is not available/, fn ->
         TextDecoder.decode(decoder, "a")

@@ -69,6 +69,95 @@ defmodule Web.TLA.ModelCheckTest do
     test "a report of a rejection after the stop of the owner is found" do
       assert_violates(SpecModel.check("Promise", bug("report_late")), "NoFalseReport")
     end
+
+    test "a promise that stops at an exit signal of a different process is found" do
+      assert_violates(SpecModel.check("Promise", bug("stop_at_stray_exit")), "KeptWhilePending")
+    end
+  end
+
+  describe "Promise with the setting :unawaited_promise_timeout (audit L-30)" do
+    @unawaited {"Unawaited = FALSE", "Unawaited = TRUE"}
+
+    defp unawaited(replace \\ []), do: SpecModel.check("Promise", [@unawaited | replace])
+
+    test "the design has all its properties" do
+      assert_holds(unawaited())
+    end
+
+    test "a settled promise that does not stop when no client gets it is found" do
+      assert_violates(unawaited([bug("no_unawaited")]), "UnawaitedStops")
+    end
+
+    test "a time that starts before the settlement is found" do
+      assert_violates(unawaited([bug("unawaited_while_pending")]), "KeptWhilePending")
+    end
+
+    test "a time that stops a promise after its delivery is found" do
+      assert_violates(unawaited([bug("unawaited_after_delivery")]), "UnawaitedOnlyUndelivered")
+    end
+
+    test "a stop with no report of a rejection that no code handled is found" do
+      assert_violates(unawaited([bug("unawaited_no_report")]), "ReportsUnhandled")
+    end
+
+    test "an outcome that the linger time releases before a client gets it is found" do
+      assert_violates(unawaited([bug("expire_before_delivery")]), "KeptForOwner")
+    end
+  end
+
+  describe "TextDecoderState" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("TextDecoderState"))
+    end
+
+    test "a call with no process that does not check the owner is found" do
+      assert_violates(SpecModel.check("TextDecoderState", bug("no_owner_check")), "OneState")
+    end
+
+    test "a call that keeps bytes and starts no process is found" do
+      assert_violates(SpecModel.check("TextDecoderState", bug("no_start")), "OneState")
+    end
+
+    test "a start that replaces the state of a process that a different caller started is found" do
+      assert_violates(SpecModel.check("TextDecoderState", bug("overwrite")), "OneState")
+    end
+
+    test "a process that stays with the initial state is found" do
+      assert_violates(SpecModel.check("TextDecoderState", bug("keep_initial")), "NoIdleProcess")
+    end
+
+    test "a call that does not start again after the stop of the process is found" do
+      assert_violates(
+        SpecModel.check("TextDecoderState", bug("no_retry")),
+        "ErrorOnlyAfterOwner"
+      )
+    end
+  end
+
+  describe "ReleasedLock" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("ReleasedLock"))
+    end
+
+    test "a request that gives a promise that stopped is found" do
+      assert_violates(SpecModel.check("ReleasedLock", bug("no_alive_check")), "NoDeadPromise")
+    end
+
+    test "a release that drops the promise of the reader is found" do
+      assert_violates(SpecModel.check("ReleasedLock", bug("drop_entry")), "IdentityKept")
+    end
+
+    test "a released promise that does not start its linger time is found" do
+      assert_violates(SpecModel.check("ReleasedLock", bug("no_forget")), "EntryGoes")
+    end
+
+    test "a stream that does not monitor a released promise is found" do
+      assert_violates(SpecModel.check("ReleasedLock", bug("no_monitor")), "NoStaleEntry")
+    end
+
+    test "a stream that keeps the entry after the stop of the promise is found" do
+      assert_violates(SpecModel.check("ReleasedLock", bug("keep_entry")), "NoStaleEntry")
+    end
   end
 
   describe "ByteTee" do

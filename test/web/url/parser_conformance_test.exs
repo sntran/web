@@ -163,4 +163,199 @@ defmodule Web.URL.ParserConformanceTest do
       assert with_colon != nil
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # The file slash state
+  # ---------------------------------------------------------------------------
+
+  # The file slash state of the URL Standard: when the first segment of the
+  # base path is a normalized Windows drive letter, a reference that starts
+  # with one slash keeps that drive letter. Before, the parser removed it.
+  # Node.js 22 (Ada) gives "file:///c:x/b" for "/b" with the base
+  # "file:///c:x", but "c:x" is not a Windows drive letter in the Standard.
+  test "a reference with one slash keeps the drive letter of a file base" do
+    for {input, base, expected} <- [
+          {"file:/b", "file://h/c:/x", "file://h/c:/b"},
+          {"/b", "file://h/c:/x", "file://h/c:/b"},
+          {"\\b", "file://h/c:/x", "file://h/c:/b"},
+          {"file:\\b", "file://h/c:/x", "file://h/c:/b"},
+          {"FILE:/b", "file://h/c:/x", "file://h/c:/b"},
+          {"file:/b", "file:///c|/x", "file:///c:/b"},
+          {"file:/b", "file:///C:/x", "file:///C:/b"},
+          {"/b", "file:///c:", "file:///c:/b"},
+          {"/b", "file:///c:/", "file:///c:/b"},
+          {"/b?q#f", "file:///c:/x/y", "file:///c:/b?q#f"},
+          {"/b", "file:///c:/x?q#f", "file:///c:/b"},
+          {"file:/?q", "file:///c:/x", "file:///c:/?q"},
+          {"file:/#f", "file:///c:/x", "file:///c:/#f"},
+          {"/", "file:///c:/x", "file:///c:/"},
+          {"file:/./b", "file://h/c:/x", "file://h/c:/b"},
+          {"file:/../b", "file://h/c:/x", "file://h/c:/b"},
+          {"file:/b/..", "file://h/c:/x", "file://h/c:/"},
+          {"file:/%2e%2e", "file://h/c:/x", "file://h/c:/"},
+          {"/..\\..", "file:///c:/x", "file:///c:/"},
+          {"/ b", "file:///c:/x", "file:///c:/%20b"},
+          {"/c:x", "file:///c:/x", "file:///c:/c:x"},
+          {"/c|x", "file:///c:/x", "file:///c:/c|x"},
+          {"/b", "file://localhost/c:/x", "file:///c:/b"},
+          {"file:/d:/b", "file://h/c:/x", "file://h/d:/b"},
+          {"/c|", "file:///c:/x", "file:///c:"},
+          {"file:/b", "file://h/x/c:/y", "file://h/b"},
+          {"/b", "file://h/%43:/x", "file://h/b"},
+          {"/b", "file:///c:x", "file:///b"},
+          {"//h/b", "file:///c:/x", "file://h/b"}
+        ] do
+      assert href(input, base) == expected, "input #{inspect(input)}, base #{inspect(base)}"
+    end
+  end
+
+  # The reference with one slash continues the path after the drive letter
+  # of the base, thus it gives the URL of the host, the drive letter, and
+  # the reference. With no drive letter, it gives the URL of the host and
+  # the reference.
+  property "a reference with one slash gives the drive letter of the base and the reference" do
+    check all(
+            host <- member_of(["", "h"]),
+            first <- member_of(["c:", "C:", "c|", "z:", "c:x", "%63:", "cc:", "c"]),
+            last <- member_of(["", "/", "/x", "/x/y/"]),
+            separator <- member_of(["/", "\\"]),
+            head <- member_of(["b", "..", ".", "%2e", "%2E%2e", "x y", "c"]),
+            tail <- list_of(member_of(["b", "..", ".", "", "c"]), max_length: 3),
+            suffix <- member_of(["", "?q", "#f", "?q#f"])
+          ) do
+      base = "file://" <> host <> "/" <> first <> last
+      input = separator <> Enum.join([head | tail], separator) <> suffix
+
+      drive =
+        if first in ["c:", "C:", "c|", "z:"], do: "/" <> String.replace(first, "|", ":"), else: ""
+
+      assert href(input, base) == href("file://" <> host <> drive <> input)
+    end
+  end
+
+  # The file state and the shorten step of the URL Standard: a
+  # path-relative reference starts in the directory of the base, and ".."
+  # does not remove a drive letter that is the first segment of the path.
+  # Before, ".." with the base "file:///c:/x" gave "file:///".
+  test "a path-relative reference keeps the drive letter of a file base" do
+    for {input, base, expected} <- [
+          {"..", "file:///c:/x", "file:///c:/"},
+          {"../b", "file:///c:/x", "file:///c:/b"},
+          {"..\\b", "file:///c:/x/", "file:///c:/b"},
+          {"../..", "file:///c:/x/y", "file:///c:/"},
+          {"../../..", "file:///c:/x/y", "file:///c:/"},
+          {"./../..", "file:///c:/x", "file:///c:/"},
+          {"x/../..", "file:///c:/", "file:///c:/"},
+          {"x/%2e/..", "file:///c:/y/", "file:///c:/y/"},
+          {"..", "file://h/c:/x/y", "file://h/c:/"},
+          {"file:..", "file:///c:/x", "file:///c:/"},
+          {"..?q#f", "file:///z:/x", "file:///z:/?q#f"},
+          {"%2E%2e/.././..?q#f", "file://h/c|", "file://h/c:/?q#f"},
+          {"x y?q#f", "file://h/c:", "file://h/c:/x%20y?q#f"},
+          {"b", "file:///c:", "file:///c:/b"},
+          {".", "file:///c:", "file:///c:/"},
+          {"..", "file:///c:", "file:///c:/"},
+          {"b", "file:///C:/x/y", "file:///C:/x/b"},
+          {"x/d|", "file:///c:/", "file:///c:/x/d|"},
+          {"", "file:///c:/x", "file:///c:/x"},
+          {"?q", "file:///c:/x", "file:///c:/x?q"},
+          {"#f", "file:///c:/x", "file:///c:/x#f"}
+        ] do
+      assert href(input, base) == expected, "input #{inspect(input)}, base #{inspect(base)}"
+    end
+  end
+
+  # The path-relative reference continues the directory of the base, thus
+  # it gives the URL of the host, the directory, and the reference.
+  property "a path-relative reference gives the directory of the base and the reference" do
+    check all(
+            host <- member_of(["", "h"]),
+            drive <- member_of(["c:", "C:", "c|", "z:"]),
+            {tail, directory} <-
+              member_of([
+                {"", "/"},
+                {"/", "/"},
+                {"/z", "/"},
+                {"/x/", "/x/"},
+                {"/x/z", "/x/"},
+                {"/x/y/z", "/x/y/"}
+              ]),
+            scheme <- member_of(["", "file:"]),
+            separator <- member_of(["/", "\\"]),
+            head <- member_of(["b", "..", ".", "%2e", "%2E%2e", "x y", "c"]),
+            segments <- list_of(member_of(["b", "..", ".", "%2e", "", "c"]), max_length: 3),
+            suffix <- member_of(["", "?q", "#f", "?q#f"])
+          ) do
+      base = "file://" <> host <> "/" <> drive <> tail
+      input = Enum.join([head | segments], separator) <> suffix
+      prefix = "file://" <> host <> "/" <> String.replace(drive, "|", ":") <> directory
+
+      assert href(scheme <> input, base) == href(prefix <> input)
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # A file URL with no file base
+  # ---------------------------------------------------------------------------
+
+  # The file state of the URL Standard uses the base only when the base is a
+  # file URL. With no file base, the rest of the input is the path of a URL
+  # with the empty host. Before, "file:.//b" with a file base did not use
+  # the base, and "file:..//b" or "file:%2e//b" lost the empty segment.
+  test "a file URL uses the base only when the base is a file URL" do
+    for {input, base, expected} <- [
+          {"file:.//b", "file:///x/y", "file:///x//b"},
+          {"file:.//b", "file://h/x/y", "file://h/x//b"},
+          {"file:.//b?q", "file:///x/y", "file:///x//b?q"},
+          {"file:.//", "file:///x/y", "file:///x//"},
+          {"file:.//b", "file:///c:", "file:///c://b"},
+          {"file:.//b", "http://h/x", "file:////b"},
+          {"file:.//b", "about:blank", "file:////b"},
+          {"file:.//b", nil, "file:////b"},
+          {"file:..//b", nil, "file:////b"},
+          {"file:..//b", "file:///x/y", "file:////b"},
+          {"file:%2e//b", nil, "file:////b"},
+          {"file:%2E//b", "http://h/x", "file:////b"},
+          {"file:%2e\\\\b", nil, "file:////b"},
+          {"file:%2e%2e//b", nil, "file:////b"},
+          {"file:%2e//", nil, "file:////"},
+          {"file:%2e//b/../c", nil, "file:////c"},
+          {"file:b", "http://h/x/y", "file:///b"},
+          {"file:/b", "http://h/c:/x", "file:///b"},
+          {"file:c:/x", "http://h/", "file:///c:/x"},
+          {"file:..", "https://a/b/c", "file:///"},
+          {"file:?q", "http://h/x", "file:///?q"},
+          {"file:", "http://h/x", "file:///"},
+          {"file:", "file:///x/y?q#f", "file:///x/y?q"}
+        ] do
+      assert href(input, base) == expected, "input #{inspect(input)}, base #{inspect(base)}"
+    end
+  end
+
+  property "a file URL with a base that is not a file URL is the same as with no base" do
+    check all(
+            parts <-
+              list_of(
+                member_of(["/", "\\", ".", "..", "%2e", "%2E%2e", "b", "c:", "c|", "?q", "#f"]),
+                max_length: 5
+              ),
+            base <-
+              member_of(["http://h/x/y", "https://a/", "ws://h", "foo://h/x", "about:blank"])
+          ) do
+      input = "file:" <> Enum.join(parts)
+      assert href(input, base) == href(input)
+    end
+  end
+
+  property "a file URL with no file base gives the path of a URL with the empty host" do
+    check all(
+            head <- member_of([".", "..", "%2e", "%2E%2e", "b", "x y"]),
+            separators <- member_of(["", "/", "//", "\\", "/\\", "\\\\"]),
+            parts <-
+              list_of(member_of(["/", "\\", ".", "..", "%2e", "b", "?q", "#f"]), max_length: 4)
+          ) do
+      rest = head <> separators <> Enum.join(parts)
+      assert href("file:" <> rest) == href("file:///" <> rest)
+    end
+  end
 end

@@ -426,10 +426,7 @@ defmodule Web.URL.Parser do
     normalized_source = normalize_for_scheme(source, scheme)
     base_uri = URIParser.parse(normalized_base)
 
-    merged =
-      base_uri
-      |> URI.merge(URIParser.parse_reference(normalized_source))
-      |> preserve_file_drive_root(base_uri, normalized_source, scheme)
+    merged = URI.merge(base_uri, URIParser.parse_reference(normalized_source))
 
     authority_present? =
       authority_present_in_input?(normalized_base) or
@@ -518,28 +515,6 @@ defmodule Web.URL.Parser do
   defp normalize_fragment_value(nil), do: nil
   defp normalize_fragment_value(fragment), do: Encoding.encode_fragment_component(fragment)
 
-  defp preserve_file_drive_root(%URI{} = merged, %URI{} = base_uri, source, "file") do
-    base_path = base_uri.path || ""
-
-    case file_drive_root_mode(merged.path, base_path, source) do
-      :base_path ->
-        %{merged | host: base_uri.host, authority: base_uri.authority, path: base_path}
-
-      :drive_root ->
-        %{
-          merged
-          | host: base_uri.host,
-            authority: base_uri.authority,
-            path: windows_drive_root(base_path)
-        }
-
-      :unchanged ->
-        merged
-    end
-  end
-
-  defp preserve_file_drive_root(%URI{} = merged, _base_uri, _source, _scheme), do: merged
-
   defp build_absolute_for_scheme(
          rest,
          "file",
@@ -548,16 +523,20 @@ defmodule Web.URL.Parser do
          normalized_rest,
          authority_present?
        ) do
+    base = file_base(base)
+
     cond do
       file_windows_drive_reference?(rest) and
           (is_nil(base) or String.starts_with?(normalized_rest, "//")) ->
         build_file_drive_reference(rest, "")
 
-      String.starts_with?(normalized_rest, ".//") ->
-        build_empty_authority_fields(String.slice(normalized_rest, 1..-1//1), "file")
-
       not is_nil(base) and not String.starts_with?(rest, "//") ->
-        build_special_relative(rest, "file", base)
+        build_relative(rest, base)
+
+      # With no file base, the file state goes to the path state, with the
+      # empty host. Thus "file:..//b" gives the same URL as "file:///..//b".
+      not String.starts_with?(normalized_rest, "/") ->
+        parse("file:///" <> normalized_rest)
 
       true ->
         parse_and_build_fields(normalized, "file", authority_present?)
@@ -576,6 +555,20 @@ defmodule Web.URL.Parser do
       build_special_absolute(rest, scheme, base, normalized, normalized_rest, authority_present?)
     else
       build_non_special_absolute(rest, normalized, scheme)
+    end
+  end
+
+  # The file state of the URL Standard uses the base only when the base is
+  # a file URL. With a base of a different scheme, the parse of a file URL
+  # is the same as with no base. For example, "file:.//b" with the base
+  # "file:///x/y" gives "file:///x//b", and with the base "http://h/x" it
+  # gives "file:////b".
+  defp file_base(nil), do: nil
+
+  defp file_base(base) do
+    case split_scheme(href_from_base(base)) do
+      {:ok, "file", _rest} -> base
+      _other -> nil
     end
   end
 
@@ -617,9 +610,44 @@ defmodule Web.URL.Parser do
       file_windows_drive_reference?(source) ->
         build_file_drive_reference(source, base_file_host(base_href))
 
+      drive_path = file_drive_path(normalized_source, URIParser.parse(base_href).path) ->
+        build_file_drive_reference(drive_path, base_file_host(base_href))
+
       true ->
         build_relative_with_base_scheme(source, base_href, "file")
     end
+  end
+
+  # The file state and the file slash state of the URL Standard, with a
+  # base path that starts with a normalized Windows drive letter, as in
+  # "file:///c:/x". A reference that starts with one slash keeps the drive
+  # letter: "/b" gives "/c:/b". A path-relative reference starts in the
+  # directory of the base: "b" gives "/c:/b", and ".." does not remove the
+  # drive letter. The reference does not start with a drive letter here.
+  defp file_drive_path(source, base_path) do
+    drive = base_drive_letter(base_path)
+
+    cond do
+      is_nil(drive) or source == "" or String.starts_with?(source, ["?", "#"]) -> nil
+      String.starts_with?(source, "/") -> "/" <> drive <> source
+      true -> base_directory(base_path) <> source
+    end
+  end
+
+  defp base_drive_letter(<<?/, letter, ?:>>) when alpha?(letter), do: <<letter, ?:>>
+
+  defp base_drive_letter(<<?/, letter, ?:, ?/, _rest::binary>>) when alpha?(letter),
+    do: <<letter, ?:>>
+
+  defp base_drive_letter(_path), do: nil
+
+  # The shorten step of the URL Standard: the base path with no last
+  # segment, but a path of one drive letter stays. "/c:/x/y" gives
+  # "/c:/x/", and "/c:" gives "/c:/".
+  defp base_directory(base_path) do
+    segments = String.split(base_path, "/")
+    kept = if length(segments) > 2, do: Enum.drop(segments, -1), else: segments
+    Enum.join(kept, "/") <> "/"
   end
 
   defp build_relative_for_scheme(source, base_href, scheme) do
@@ -663,14 +691,6 @@ defmodule Web.URL.Parser do
     normalized = normalize_for_scheme(scheme <> ":" <> rest, scheme)
     normalized_rest = String.replace_prefix(normalized, scheme <> ":", "")
 
-    if scheme == "file" do
-      parse_and_build_fields(normalized, scheme, authority_present_in_input?(normalized))
-    else
-      build_special_relative_fallback_for_scheme(scheme, normalized, normalized_rest)
-    end
-  end
-
-  defp build_special_relative_fallback_for_scheme(scheme, normalized, normalized_rest) do
     if special_authority_repair_needed?(normalized_rest) do
       build_repaired_special_source(scheme, normalized_rest)
     else
@@ -821,21 +841,6 @@ defmodule Web.URL.Parser do
       hash_present?: not is_nil(context.fragment)
     }
   end
-
-  defp file_drive_root_mode("/", base_path, source) do
-    cond do
-      windows_drive_root_path?(base_path) and (String.starts_with?(source, ".") or source == "/") ->
-        :base_path
-
-      source == "/" and windows_drive_prefix?(base_path) ->
-        :drive_root
-
-      true ->
-        :unchanged
-    end
-  end
-
-  defp file_drive_root_mode(_merged_path, _base_path, _source), do: :unchanged
 
   # The port state of the URL Standard: digits, or no digits. With no
   # digits, the port stays null, as in "foo://h:/".
@@ -1014,14 +1019,6 @@ defmodule Web.URL.Parser do
   defp do_percent_encode_opaque_path(<<char::utf8, rest::binary>>, acc) do
     do_percent_encode_opaque_path(rest, [<<char::utf8>> | acc])
   end
-
-  defp windows_drive_root_path?(<<?/, letter, ?:, ?/>>) when alpha?(letter), do: true
-  defp windows_drive_root_path?(_path), do: false
-
-  defp windows_drive_prefix?(<<?/, letter, ?:, ?/, _rest::binary>>) when alpha?(letter), do: true
-  defp windows_drive_prefix?(_path), do: false
-
-  defp windows_drive_root(<<prefix::binary-size(4), _rest::binary>>), do: prefix
 
   defp parse_userinfo(nil), do: {"", ""}
 

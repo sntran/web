@@ -3447,6 +3447,18 @@ All notable changes to this project are documented in this file.
   and the port stays null, as the "port state" of the URL Standard
   specifies. Before, the parser refused an empty port in a URL that is not
   special, and after a host in brackets.
+- A reference with a file base whose first path segment is a Windows
+  drive letter keeps that drive letter, as the "file slash state" and the
+  "shorten" step of the URL Standard specify. `"/b"` or `"file:/b"` with
+  the base `"file://h/c:/x"` gives `file://h/c:/b`, and `".."` with the
+  base `"file:///c:/x"` gives `file:///c:/`. Before, the result had no
+  drive letter.
+- A `file:` input uses the base only when the base is a file URL, as the
+  "file state" of the URL Standard specifies. `"file:.//b"` with the base
+  `"file:///x/y"` gives `file:///x//b`. With no file base, the rest of the
+  input is the path: `"file:..//b"` and `"file:%2e//b"` give `file:////b`.
+  Before, the parser did not use the file base for `"file:.//b"`, and the
+  empty segment after `".."` or `"%2e"` was lost.
 
 ## [0.4.0] - 2026-04-17
 

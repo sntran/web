@@ -75,7 +75,10 @@ defmodule Web.FormDataTest do
     end
   end
 
-  test "parse decodes RFC 5987 filename* parameters" do
+  # RFC 7578, section 4.2: a form does not use the parameter `filename*`,
+  # and the multipart/form-data parser of the Fetch Standard does not read
+  # it. The parser ignores it, also when it comes after `filename`.
+  test "parse ignores the parameter filename*" do
     boundary = "----utf8-boundary"
 
     payload =
@@ -84,14 +87,20 @@ defmodule Web.FormDataTest do
           name: "upload",
           value: "payload",
           disposition:
-            "form-data; name=\"upload\"; filename=\"fallback.txt\"; filename*=utf-8''%E2%82%ACrates.txt"
+            "form-data; name=\"upload\"; filename=\"cat.jpg\"; filename*=utf-8''..%2F..%2Fapp%2Fshell.php"
+        },
+        %{
+          name: "first",
+          value: "payload",
+          disposition:
+            "form-data; name=\"first\"; filename*=utf-8''%E2%82%ACrates.txt; filename=\"fallback.txt\""
         }
       ])
 
     form_data = Web.FormData.parse(payload, boundary)
 
-    assert %Web.File{name: "€rates.txt"} =
-             Web.FormData.get(form_data, "upload")
+    assert %Web.File{name: "cat.jpg"} = Web.FormData.get(form_data, "upload")
+    assert %Web.File{name: "fallback.txt"} = Web.FormData.get(form_data, "first")
   end
 
   # The defect: the caller held the stream of the file with no read, and a
@@ -604,84 +613,83 @@ defmodule Web.FormDataTest do
     assert %Web.File{name: "a\"b.txt"} = Web.FormData.get(form, "upload")
   end
 
-  test "filename* decodes iso-8859-1 values" do
-    boundary = "latin1-boundary"
+  # A part with `filename*` and no `filename` is a field: the parser does
+  # not decode the parameter, thus its bytes do not become a file name.
+  test "a part with only the parameter filename* is a field" do
+    for value <- [
+          "iso-8859-1''%A3rates.txt",
+          "utf-8''bad%ZZname.txt",
+          "not-rfc5987",
+          "x-custom''ab%20cd.txt",
+          "UTF-8''a%00b%FF%2F",
+          "\"..%2F..%2Fx\""
+        ] do
+      boundary = "filename-star-boundary"
 
-    form =
-      multipart_payload(boundary, [
-        %{
-          name: "upload",
-          value: "payload",
-          disposition: "form-data; name=\"upload\"; filename*=iso-8859-1''%A3rates.txt"
-        }
-      ])
-      |> Web.FormData.parse(boundary)
+      form =
+        multipart_payload(boundary, [
+          %{
+            name: "upload",
+            value: "payload",
+            disposition: "form-data; name=\"upload\"; filename*=" <> value
+          }
+        ])
+        |> Web.FormData.parse(boundary)
 
-    assert %Web.File{name: "£rates.txt"} = Web.FormData.get(form, "upload")
+      assert Web.FormData.get(form, "upload") == "payload", value
+    end
   end
 
-  test "filename* preserves invalid percent escapes" do
-    boundary = "invalid-percent-boundary"
+  # The rules of the parser that the documentation of `Web.FormData` gives
+  # as different from some other parsers.
+  test "the last copy of a part header wins, padding is data, and names decode three escapes" do
+    parse = fn body -> body |> Web.FormData.parse("B") |> Enum.to_list() end
 
-    form =
-      multipart_payload(boundary, [
-        %{
-          name: "upload",
-          value: "payload",
-          disposition: "form-data; name=\"upload\"; filename*=utf-8''bad%ZZname.txt"
-        }
-      ])
-      |> Web.FormData.parse(boundary)
+    assert parse.(
+             "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n" <>
+               "Content-Disposition: form-data; name=\"b\"\r\n\r\n1\r\n--B--\r\n"
+           ) == [["b", "1"]]
 
-    assert %Web.File{name: "bad%ZZname.txt"} = Web.FormData.get(form, "upload")
+    assert parse.(
+             "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--B \r\n" <>
+               "Content-Disposition: form-data; name=\"c\"\r\n\r\n2\r\n--B--\r\n"
+           ) == [["a", "1\r\n--B \r\nContent-Disposition: form-data; name=\"c\"\r\n\r\n2"]]
+
+    assert_raise Web.TypeError, ~r/invalid opening boundary/, fn ->
+      parse.("--B \r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--B--\r\n")
+    end
+
+    assert parse.(
+             "--B\r\nContent-Disposition: form-data; name=\"a%22b%0Ac%0D%41\"\r\n\r\n1\r\n--B--\r\n"
+           ) == [["a\"b\nc\r%41", "1"]]
   end
 
-  test "malformed extended filename parameters fall back to regular decoding" do
-    boundary = "extended-fallback-boundary"
+  property "the parameter filename* does not change the entry" do
+    star_value = string(Enum.concat([?a..?z, [?%, ?', ?/, ?., ?-, ?\s], ?0..?9]), max_length: 24)
 
-    form =
-      multipart_payload(boundary, [
-        %{
-          name: "upload",
-          value: "payload",
-          disposition: "form-data; name=\"upload\"; filename*=not-rfc5987"
-        }
-      ])
-      |> Web.FormData.parse(boundary)
+    check all(
+            star <- star_value,
+            filename <- one_of([constant(nil), string(?a..?z, min_length: 1, max_length: 8)]),
+            star_first? <- boolean()
+          ) do
+      boundary = "filename-star-property"
+      star_param = "; filename*=" <> star
+      plain_param = if filename, do: "; filename=\"" <> filename <> "\"", else: ""
 
-    assert %Web.File{name: "not-rfc5987"} = Web.FormData.get(form, "upload")
-  end
+      params =
+        if star_first?, do: star_param <> plain_param, else: plain_param <> star_param
 
-  test "filename* with an unknown charset falls back to decoded bytes" do
-    boundary = "unknown-charset-boundary"
+      form =
+        multipart_payload(boundary, [
+          %{name: "upload", value: "payload", disposition: "form-data; name=\"upload\"" <> params}
+        ])
+        |> Web.FormData.parse(boundary)
 
-    form =
-      multipart_payload(boundary, [
-        %{
-          name: "upload",
-          value: "payload",
-          disposition: "form-data; name=\"upload\"; filename*=x-custom''abc.txt"
-        }
-      ])
-      |> Web.FormData.parse(boundary)
-
-    assert %Web.File{name: "abc.txt"} = Web.FormData.get(form, "upload")
-  end
-
-  test "filename* with an unknown charset preserves percent-decoded bytes" do
-    boundary = "unknown-charset-percent-boundary"
-
-    form =
-      multipart_payload(boundary, [
-        %{
-          name: "upload",
-          value: "payload",
-          disposition: "form-data; name=\"upload\"; filename*=x-custom''ab%20cd.txt"
-        }
-      ])
-      |> Web.FormData.parse(boundary)
-
-    assert %Web.File{name: "ab cd.txt"} = Web.FormData.get(form, "upload")
+      case filename do
+        nil -> assert Web.FormData.get(form, "upload") == "payload"
+        name -> assert %Web.File{name: ^name} = Web.FormData.get(form, "upload")
+      end
+    end
   end
 
   test "invalid multipart chunk types raise a type error" do

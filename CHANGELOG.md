@@ -2963,6 +2963,18 @@ All notable changes to this project are documented in this file.
   `application/x-www-form-urlencoded` was a form, for example
   `multipart/form-dataX` and `application/x-www-form-urlencodedjunk`. Now
   these reject with `Web.TypeError`. (audit L-29)
+- The parser of `multipart/form-data` ignores the parameter `filename*`
+  (RFC 8187), as RFC 7578, section 4.2, and the Fetch Standard specify. A
+  part with only `filename*` is a field. Before, `filename*` won over
+  `filename`, and its percent-decoded bytes became the name of the file
+  with no check: a filter that examined `filename="cat.jpg"` passed, and
+  the application got `../../app/shell.php`, a NUL, or bytes that are not
+  UTF-8. The documentation of `Web.FormData` now says that a file name
+  comes from the sender, and that the parser does not examine it. It also
+  gives three rules of the parser that are different from some other
+  parsers: the last copy of a part header wins, transport padding after a
+  boundary in the middle of the body is data, and a name decodes only
+  `%0A`, `%0D`, and `%22`. (audit L-2, first pass Informational 18)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

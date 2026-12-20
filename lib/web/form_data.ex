@@ -114,6 +114,26 @@ defmodule Web.FormData do
       different value raises `ArgumentError`;
     * each header of a part is UTF-8.
 
+  The name of an entry and the field `name` of a `Web.File` come from the
+  sender, and the parser does not examine them: a file name can have "/",
+  "..", or a control character. Do not use a file name as a path. The
+  parser ignores the parameter `filename*` of RFC 8187: RFC 7578, section
+  4.2, says that a form does not use it, and the Fetch Standard does not
+  read it. A part with only `filename*` is a field.
+
+  These rules of the parser are different from some other parsers:
+
+    * when a part has the same header more than one time, the last header
+      wins;
+    * a delimiter in the middle of the body has CR LF or "--" immediately
+      after the boundary. RFC 2046 permits spaces and tabs there
+      ("transport padding"): the parser reads such a line as data of the
+      part. At the start of the body, such a line makes the parse fail;
+    * in the name of an entry and of a file, the parser decodes only
+      `%0A`, `%0D`, and `%22`, to a line feed, a carriage return, and a
+      quotation mark, as the HTML Standard encodes them. Each other "%"
+      stays.
+
   The process of a live form, and the streams of its files, stop when the
   process that called `form_data/1` stops. A body of the type
   `application/x-www-form-urlencoded` gives a form with no process.
@@ -1428,22 +1448,21 @@ defmodule Web.FormData do
     # as `C:\dir\file.txt` is not changed. Some other clients escape a
     # quotation mark with a backslash. Thus a quotation mark after a
     # backslash is part of the text, unless the parameter ends there.
+    #
+    # A name with "*" at its end, for example `filename*` of RFC 8187, is a
+    # different name: the parser does not decode its value, and the form
+    # uses only `name` and `filename`. RFC 7578, section 4.2, says that
+    # `filename*` must not be used in multipart/form-data, and the
+    # multipart/form-data parser of the Fetch Standard does not read it.
     defp parse_disposition_params(value) do
-      ~r/;\s*([!#$%&'*+\-.^_`|~0-9A-Za-z]+\*?)\s*=\s*("(?:[^"]|(?<=\\)"(?!\s*(?:;|\z)))*"|[^;]*)/u
+      ~r/;\s*([!#$%&'*+\-.^_`|~0-9A-Za-z]+)\s*=\s*("(?:[^"]|(?<=\\)"(?!\s*(?:;|\z)))*"|[^;]*)/u
       |> Regex.scan(value, capture: :all_but_first)
       |> Enum.reduce(%{}, fn [name, raw_value], acc ->
-        decoded_value =
-          if String.ends_with?(name, "*") do
-            decode_extended_param(raw_value)
-          else
-            decode_regular_param(raw_value)
-          end
-
-        Map.put(acc, String.downcase(name), decoded_value)
+        Map.put(acc, String.downcase(name), decode_param(raw_value))
       end)
     end
 
-    defp decode_regular_param(raw_value) do
+    defp decode_param(raw_value) do
       value = String.trim(raw_value)
 
       if String.starts_with?(value, "\"") and String.ends_with?(value, "\"") and
@@ -1455,45 +1474,6 @@ defmodule Web.FormData do
         value
       end
     end
-
-    defp decode_extended_param(raw_value) do
-      value = String.trim(raw_value)
-
-      case Regex.run(~r/\A([^']*)'([^']*)'(.*)\z/u, value, capture: :all_but_first) do
-        [charset, _language, encoded] ->
-          decode_rfc5987_value(charset, encoded)
-
-        _ ->
-          decode_regular_param(value)
-      end
-    end
-
-    defp decode_rfc5987_value(charset, encoded) do
-      decoded = percent_decode(encoded)
-
-      case String.downcase(String.trim(charset)) do
-        current when current in ["utf-8", "utf8", ""] -> decoded
-        "iso-8859-1" -> :unicode.characters_to_binary(decoded, :latin1, :utf8)
-        _ -> decoded
-      end
-    end
-
-    defp percent_decode(binary) do
-      percent_decode(binary, [])
-      |> Enum.reverse()
-      |> IO.iodata_to_binary()
-    end
-
-    defp percent_decode(<<>>, acc), do: acc
-
-    defp percent_decode(<<"%", hi, lo, rest::binary>>, acc) do
-      case Integer.parse(<<hi, lo>>, 16) do
-        {value, ""} -> percent_decode(rest, [<<value>> | acc])
-        _ -> percent_decode(rest, [<<"%", hi, lo>> | acc])
-      end
-    end
-
-    defp percent_decode(<<char, rest::binary>>, acc), do: percent_decode(rest, [<<char>> | acc])
 
     # A read of the source. The parser waits for the source, and it takes a
     # cancel of the form, an abort of its signal, and the stop of its owner
@@ -1935,11 +1915,12 @@ defmodule Web.FormData do
 
     # A name in quotation marks has escapes for a line feed, a carriage
     # return, and a quotation mark, as the HTML Standard specifies for the
-    # encoding of a form. The parameter `filename*` has its own encoding.
+    # encoding of a form. The form ignores the parameter `filename*`: a part
+    # with only that parameter is a field.
     defp parse_form_data_disposition(value) do
       params = parse_disposition_params(value)
       name = unescape(Map.get(params, "name"))
-      filename = Map.get(params, "filename*") || unescape(Map.get(params, "filename"))
+      filename = unescape(Map.get(params, "filename"))
 
       case name do
         nil ->

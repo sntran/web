@@ -1038,4 +1038,33 @@ defmodule Web.Security.FormsTest do
       end
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # L-2: the parameter filename*
+  # ---------------------------------------------------------------------------
+
+  describe "L-2: the parameter filename*" do
+    # `filename*` won over `filename`, and its decoded bytes became the
+    # name of the file with no check. A filter that examined
+    # `filename="cat.jpg"` passed, and the application got a path.
+    test "the parser ignores filename*, as RFC 7578 and the Fetch Standard specify" do
+      disposition =
+        ~s(form-data; name="f"; filename="cat.jpg"; filename*=UTF-8''..%2F..%2Fapp%2Fshell.php)
+
+      body = multipart(["--B\r\nContent-Disposition: ", disposition, "\r\n\r\nxx\r\n"])
+
+      assert form_outcome("multipart/form-data; boundary=B", body) ==
+               {:fulfilled, [{"f", {:file, "cat.jpg", "text/plain"}}]}
+
+      # With no `filename`, the part is a field: no file name comes from
+      # the bytes of `filename*`.
+      body =
+        multipart([
+          "--B\r\nContent-Disposition: form-data; name=\"f\"; filename*=UTF-8''a%00b%FF%2F",
+          "\r\n\r\nxx\r\n"
+        ])
+
+      assert form_outcome("multipart/form-data; boundary=B", body) == {:fulfilled, [{"f", "xx"}]}
+    end
+  end
 end

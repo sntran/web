@@ -3354,6 +3354,12 @@ All notable changes to this project are documented in this file.
   few bytes. A loop that writes small parts into one large buffer costs
   the size of the buffer for each part. The behavior does not change
   (audit second-pass Informational 7).
+- The documentation of `Web.ReadableStream.tee/1` and of the transfer of a
+  stream tells their cost. A branch of a tee that no process reads keeps
+  each chunk, as the Streams Standard specifies, with approximately 100
+  bytes for each chunk in addition to the chunk. Each transfer of a stream
+  adds one process to a chain, as the cross-realm streams of the Standard
+  do. The behavior does not change (audit second-pass Informational 10).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

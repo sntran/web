@@ -61,6 +61,11 @@ defmodule Web.ReadableStream do
   that process can read the new stream after the process that sent it stopped. The stream of
   the list stays while the new stream runs. When the process of the stream of the list stops,
   the new stream gives the chunk that it has, and then it is errored with a `Web.TypeError`.
+
+  Each transfer adds one process: the new stream reads the stream of the list. Thus a stream
+  that moves 3 times is a chain of 4 processes, and each chunk goes through each process of
+  the chain. The Streams Standard has the same chain: each transfer pipes the stream of the
+  list into a new stream through a message port. A writable stream that moves is a chain too.
   """
 
   use Web.Stream
@@ -1101,8 +1106,10 @@ defmodule Web.ReadableStream do
 
     * Each chunk of the stream goes to the two branches.
     * A read from one of the two branches reads the stream. A branch that no
-      process reads keeps each chunk in its queue. It does not slow down
-      the other branch, and its queue has no limit.
+      process reads keeps each chunk in its queue, as the Streams Standard
+      specifies. It does not slow down the other branch, and its queue has
+      no limit. Each chunk in that queue takes approximately 100 bytes in
+      addition to the chunk. Cancel a branch that no process reads.
     * When the stream ends or has an error, the two branches end or get
       that error.
     * A cancel of one branch has no effect on the stream. When the two

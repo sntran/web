@@ -9,6 +9,7 @@ defmodule Web.MessagePortTest do
   alias Web.AsyncContext.Snapshot
   alias Web.AsyncContext.Variable
   alias Web.DOMException
+  alias Web.Internal.EventTarget.Listeners
   alias Web.Internal.MessagePort, as: Engine
   alias Web.Internal.MessageTarget
   alias Web.Internal.StructuredData
@@ -247,7 +248,7 @@ defmodule Web.MessagePortTest do
 
   # The listeners in the store of the port.
   defp listeners(%MessagePort{address: pid}),
-    do: :sys.get_state(:sys.get_state(pid).target.store).listeners.entries
+    do: Listeners.entries(:sys.get_state(:sys.get_state(pid).target.store).listeners)
 
   defp data_clone_error(fun) do
     exception = assert_raise DOMException, fun

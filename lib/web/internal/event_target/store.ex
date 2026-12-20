@@ -91,6 +91,8 @@ defmodule Web.Internal.EventTarget.Store do
       listeners ->
         {reply, listeners} = Listeners.handle(listeners, request, client)
         {reply, listeners} = watch_signal(request, reply, listeners)
+        # The process monitors no owner: see the lifetime `:with_owner`.
+        {_owners, listeners} = Listeners.take_touched(listeners)
         _previous = Process.put(@local, listeners)
         reply
     end
@@ -121,14 +123,14 @@ defmodule Web.Internal.EventTarget.Store do
   def handle_call({:listeners, request}, {client, _tag}, %{mode: :with_owner} = state) do
     {reply, listeners} = Listeners.handle(state.listeners, request, client)
     {reply, listeners} = watch_signal(request, reply, listeners)
+    {_owners, listeners} = Listeners.take_touched(listeners)
     {:reply, reply, %{state | listeners: listeners}}
   end
 
   def handle_call({:listeners, request}, {client, _tag}, state) do
     {reply, listeners} = Listeners.handle(state.listeners, request, client)
-    state = %{state | listeners: listeners}
-    state = %{state | monitors: Listeners.monitor_owners(listeners, state.monitors)}
-    reply(reply, state)
+    {listeners, monitors} = Listeners.monitor_owners(listeners, state.monitors)
+    reply(reply, %{state | listeners: listeners, monitors: monitors})
   end
 
   def handle_call(_request, _from, state), do: reply({:error, :unknown_request}, state)
@@ -147,7 +149,7 @@ defmodule Web.Internal.EventTarget.Store do
 
   def handle_info({:DOWN, ref, :process, pid, _reason}, %{monitors: monitors} = state)
       when :erlang.map_get(pid, monitors) == ref do
-    listeners = Listeners.remove_owner(state.listeners, pid)
+    {_owners, listeners} = Listeners.take_touched(Listeners.remove_owner(state.listeners, pid))
     noreply(%{state | listeners: listeners, monitors: Map.delete(monitors, pid)})
   end
 

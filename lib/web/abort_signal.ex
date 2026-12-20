@@ -465,9 +465,13 @@ defmodule Web.AbortSignal do
         owner_down?: false,
         # The listeners of the event `abort`, and the abort algorithms of
         # the listeners of other targets. Each one belongs to a process:
-        # `monitors` has a monitor for each of these processes.
+        # `monitors` has a monitor for each of these processes. The
+        # algorithms are in a tree, in the sequence of their numbers, and
+        # `algorithm_owners` has the numbers of each process.
         listeners: Listeners.new(),
-        algorithms: [],
+        algorithms: :gb_trees.empty(),
+        algorithm_owners: %{},
+        next_algorithm: 0,
         monitors: %{},
         # The signals that depend on this signal, in the sequence in which
         # they were made, with a monitor and the sequence of each one, and
@@ -1134,7 +1138,7 @@ defmodule Web.AbortSignal do
   # The listeners: see `Web.Internal.EventTarget.Listeners`.
   def handle_call({:listeners, request}, {client, _tag}, state) do
     {reply, listeners} = Listeners.handle(state.listeners, request, client)
-    reply(reply, monitor_owners(%{state | listeners: listeners}))
+    reply(reply, monitor_owners(%{state | listeners: listeners}, []))
   end
 
   def handle_call({:add_algorithm, _algorithm}, _from, %{aborted: {:aborted, _}} = state) do
@@ -1142,8 +1146,16 @@ defmodule Web.AbortSignal do
   end
 
   def handle_call({:add_algorithm, algorithm}, {client, _tag}, state) do
-    state = %{state | algorithms: state.algorithms ++ [{client, algorithm}]}
-    reply(:ok, monitor_owners(state))
+    number = state.next_algorithm
+
+    state = %{
+      state
+      | algorithms: :gb_trees.insert(number, algorithm, state.algorithms),
+        algorithm_owners: Map.update(state.algorithm_owners, client, [number], &[number | &1]),
+        next_algorithm: number + 1
+    }
+
+    reply(:ok, monitor_owners(state, [client]))
   end
 
   # `any/1` adds each new signal one time: the list of its sources has no
@@ -1222,16 +1234,18 @@ defmodule Web.AbortSignal do
       send(subscriber, {:abort, state.ref, reason})
     end)
 
-    algorithms = Enum.map(state.algorithms, fn {_client, algorithm} -> algorithm end)
+    algorithms = :gb_trees.values(state.algorithms)
+    clients = Map.keys(state.algorithm_owners)
 
     state = %{
       state
       | aborted: {:aborted, reason},
-        algorithms: [],
+        algorithms: :gb_trees.empty(),
+        algorithm_owners: %{},
         aborter_ref: Process.monitor(aborter)
     }
 
-    {algorithms, monitor_owners(state)}
+    {algorithms, monitor_owners(state, clients)}
   end
 
   defp mark_dependent(dependent, key, reason, aborter) do
@@ -1311,9 +1325,18 @@ defmodule Web.AbortSignal do
         noreply(%{state | keepers: Map.delete(state.keepers, pid)})
 
       Map.get(Map.get(state, :monitors, %{}), pid) == ref ->
-        listeners = Listeners.remove_owner(state.listeners, pid)
-        algorithms = Enum.reject(state.algorithms, &(elem(&1, 0) == pid))
-        noreply(monitor_owners(%{state | listeners: listeners, algorithms: algorithms}))
+        {numbers, algorithm_owners} = Map.pop(state.algorithm_owners, pid, [])
+
+        {_owners, listeners} =
+          Listeners.take_touched(Listeners.remove_owner(state.listeners, pid))
+
+        noreply(%{
+          state
+          | listeners: listeners,
+            algorithms: Enum.reduce(numbers, state.algorithms, &:gb_trees.delete/2),
+            algorithm_owners: algorithm_owners,
+            monitors: Map.delete(state.monitors, pid)
+        })
 
       Map.get(Map.get(state, :dependent_monitors, %{}), pid) == ref ->
         noreply(%{
@@ -1330,19 +1353,21 @@ defmodule Web.AbortSignal do
 
   def handle_info(_message, state), do: noreply(state)
 
-  # The processes that own a listener or an abort algorithm.
-  defp monitor_owners(state) do
-    owners =
-      MapSet.union(Listeners.owners(state.listeners), MapSet.new(state.algorithms, &elem(&1, 0)))
+  # The signal monitors each process that owns a listener or an abort
+  # algorithm. Only the processes whose listeners changed, and `clients`,
+  # can have a different state now.
+  defp monitor_owners(state, clients) do
+    {touched, listeners} = Listeners.take_touched(state.listeners)
 
     monitors =
-      Enum.reduce(owners, state.monitors, fn pid, acc ->
-        Map.put_new_lazy(acc, pid, fn -> Process.monitor(pid) end)
+      Enum.reduce(touched ++ clients, state.monitors, fn pid, monitors ->
+        owner? =
+          Listeners.owner?(listeners, pid) or Map.has_key?(state.algorithm_owners, pid)
+
+        Listeners.monitor_owner(monitors, pid, owner?)
       end)
 
-    {gone, kept} = Map.split_with(monitors, fn {pid, _ref} -> not MapSet.member?(owners, pid) end)
-    Enum.each(gone, fn {_pid, ref} -> Process.demonitor(ref, [:flush]) end)
-    %{state | monitors: kept}
+    %{state | listeners: listeners, monitors: monitors}
   end
 
   # A signal with no owner, no subscriber, no listener, and no signal that

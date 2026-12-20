@@ -8,6 +8,7 @@ defmodule Web.EventTargetTest do
 
   alias Web.AsyncContext.Snapshot
   alias Web.Internal.EventTarget.Dispatch
+  alias Web.Internal.EventTarget.Listeners
   alias Web.Internal.EventTarget.Runner
   alias Web.Internal.EventTarget.Store
   alias Web.Test.ReportForwarder
@@ -179,7 +180,7 @@ defmodule Web.EventTargetTest do
              )
 
       refute_received :called
-      assert :sys.get_state(system.store).listeners.entries == []
+      assert Listeners.entries(:sys.get_state(system.store).listeners) == []
     end
 
     test "a signal that aborts after the check of the add removes the listener" do
@@ -187,7 +188,7 @@ defmodule Web.EventTargetTest do
       signal = %Web.AbortSignal{pid: spawn_link(&late_abort_signal/0), ref: make_ref()}
 
       add(system, "x", fn -> :ok end, %{signal: signal})
-      assert :sys.get_state(system.store).listeners.entries == []
+      assert Listeners.entries(:sys.get_state(system.store).listeners) == []
 
       # A second add of the same listener is not added again, and adds no
       # abort algorithm.
@@ -196,8 +197,8 @@ defmodule Web.EventTargetTest do
       callback = fn -> :ok end
       add(system, "x", callback, %{signal: controller.signal})
       add(system, "x", callback, %{signal: controller.signal})
-      assert [_listener] = :sys.get_state(system.store).listeners.entries
-      assert [_algorithm] = :sys.get_state(controller.signal.pid).algorithms
+      assert [_listener] = Listeners.entries(:sys.get_state(system.store).listeners)
+      assert [_algorithm] = :gb_trees.values(:sys.get_state(controller.signal.pid).algorithms)
     end
   end
 

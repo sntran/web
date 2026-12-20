@@ -365,6 +365,86 @@ defmodule Web.Security.SignalsTest do
   defp from_other_process(fun), do: fun |> Task.async() |> Task.await()
 
   # ---------------------------------------------------------------------------
+  # The listeners of a target (audit M-10)
+  # ---------------------------------------------------------------------------
+
+  describe "the listeners of a target" do
+    # Before the fix, the process of a target looked at each listener for
+    # each add and for the call of each listener in a dispatch: 4,000
+    # listeners took 528 ms to add and 721 ms to dispatch.
+    test "of an event target cost linear time to add and to dispatch" do
+      {small_add, small_dispatch} = listeners_cost(:target, 1_000)
+      {large_add, large_dispatch} = listeners_cost(:target, 2_000)
+
+      assert large_add < 2.5 * small_add,
+             "1,000 adds cost #{small_add} reductions, 2,000 cost #{large_add}"
+
+      assert large_dispatch < 2.5 * small_dispatch,
+             "a dispatch to 1,000 listeners costs #{small_dispatch} reductions, " <>
+               "to 2,000 #{large_dispatch}"
+    end
+
+    test "of a signal cost linear time to add and to abort" do
+      {small_add, small_abort} = listeners_cost(:signal, 1_000)
+      {large_add, large_abort} = listeners_cost(:signal, 2_000)
+
+      assert large_add < 2.5 * small_add,
+             "1,000 adds cost #{small_add} reductions, 2,000 cost #{large_add}"
+
+      assert large_abort < 2.5 * small_abort,
+             "an abort with 1,000 listeners costs #{small_abort} reductions, " <>
+               "with 2,000 #{large_abort}"
+    end
+  end
+
+  # The reductions of the process of the target for `count` adds of a
+  # listener and of an abort algorithm, and for a dispatch, or the abort
+  # of a signal.
+  defp listeners_cost(kind, count) do
+    {target, fire} =
+      case kind do
+        :target ->
+          target = EventTarget.new()
+          {target, fn -> EventTarget.dispatch_event(target, Event.new("x")) end}
+
+        :signal ->
+          controller = AbortController.new()
+          {controller.signal, fn -> AbortController.abort(controller) end}
+      end
+
+    type = if kind == :signal, do: "abort", else: "x"
+    counter = :counters.new(1, [])
+    start = reductions(target.pid)
+
+    for i <- 1..count do
+      # A guard: the check stops before it uses too much memory.
+      true = :erlang.memory(:total) < 1_000_000_000
+      EventTarget.add_event_listener(target, type, fn -> :counters.add(counter, 1, i) end)
+
+      if kind == :signal,
+        do: :ok = AbortSignal.__add_algorithm__(target, {:counters, :add, [counter, 1, 0]})
+    end
+
+    added = reductions(target.pid)
+
+    # The last listener reads the reductions: the process of a signal
+    # stops after its abort.
+    test = self()
+    pid = target.pid
+    EventTarget.add_event_listener(target, type, fn -> send(test, {:fired, reductions(pid)}) end)
+    fire.()
+    assert_received {:fired, fired}
+    assert :counters.get(counter, 1) == div(count * (count + 1), 2)
+    Process.exit(target.pid, :kill)
+    {added - start, fired - added}
+  end
+
+  defp reductions(pid) do
+    {:reductions, count} = Process.info(pid, :reductions)
+    count
+  end
+
+  # ---------------------------------------------------------------------------
   # Wrong messages to the store of an event target
   # ---------------------------------------------------------------------------
 

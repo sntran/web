@@ -33,6 +33,7 @@ defmodule Web.TLA.EventTargetConformanceTest do
 
   alias Web.Event
   alias Web.EventTarget
+  alias Web.Internal.EventTarget.Listeners
   alias Web.Test.SpecModel
 
   @linger 15
@@ -454,7 +455,7 @@ defmodule Web.TLA.EventTargetConformanceTest do
 
   # The listeners of the store, with their owners, in their sequence.
   defp real_list(system) do
-    for entry <- :sys.get_state(store(system)).listeners.entries do
+    for entry <- Listeners.entries(:sys.get_state(store(system)).listeners) do
       name = if entry.callback == (&__MODULE__.l1/1), do: "l1", else: "l2"
       {name, entry.owner}
     end

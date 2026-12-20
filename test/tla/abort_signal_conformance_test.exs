@@ -459,7 +459,7 @@ defmodule Web.TLA.AbortSignalConformanceTest do
     real = :sys.get_state(system.signal.pid)
 
     owners =
-      MapSet.union(Listeners.owners(real.listeners), MapSet.new(real.algorithms, &elem(&1, 0)))
+      MapSet.union(Listeners.owners(real.listeners), MapSet.new(Map.keys(real.algorithm_owners)))
 
     for {name, pid} <- system.clients,
         MapSet.member?(owners, pid),

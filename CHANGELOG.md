@@ -3288,6 +3288,18 @@ All notable changes to this project are documented in this file.
   aborted the signal of a timeout with that reason; now only the timer of
   the server ends a timeout. `tla/AbortTimeouts.tla` specifies the server
   (audit M-9).
+- An add, a remove, and the call of each listener in a dispatch cost the
+  same time for each number of listeners of an event target or a signal.
+  Before, the process of the target looked at each listener for each of
+  these steps, and at each owner for each request: 4,000 listeners of
+  `Web.EventTarget.new/0` took 528 ms to add and 721 ms to dispatch, and
+  4,000 listeners and abort algorithms of a signal had the same quadratic
+  cost. Now the list keeps its listeners in maps and in a tree for each
+  type, and the process changes only the monitors of the owners whose
+  listeners changed: 4,000 listeners take 20 ms to add and 9 ms to
+  dispatch. The sequence of the listeners and the rules of the DOM
+  Standard do not change: a listener that a dispatch adds does not run in
+  that dispatch, and a listener that it removes does not run (audit M-10).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

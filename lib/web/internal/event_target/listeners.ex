@@ -15,7 +15,19 @@ defmodule Web.Internal.EventTarget.Listeners do
   # `:handler`. It has its place in the list from the time when it gets a
   # callback, until it gets `nil`, as the HTML Standard specifies.
 
-  defstruct entries: [], handlers: %{}, next_id: 0
+  #
+  # Each operation costs the same time for each size of the list, except
+  # the clone of the listeners of a type, which is linear in their number.
+  # The ids of the listeners grow: the sequence of the ids is the sequence
+  # of the list.
+
+  defstruct entries: %{},
+            types: %{},
+            index: %{},
+            owned: %{},
+            touched: [],
+            handlers: %{},
+            next_id: 0
 
   @type callback :: (term() -> any()) | (-> any())
 
@@ -29,8 +41,16 @@ defmodule Web.Internal.EventTarget.Listeners do
           owner: pid()
         }
 
+  # `entries` maps an id to its listener. `types` has the ids of each type,
+  # in their sequence. `index` maps the type, the callback, and the capture
+  # of a listener to its id. `owned` has the ids of each owner. `touched`
+  # has the owners whose listeners changed: see `take_touched/1`.
   @type t :: %__MODULE__{
-          entries: [entry()],
+          entries: %{optional(non_neg_integer()) => entry()},
+          types: %{optional(String.t()) => :gb_sets.set(non_neg_integer())},
+          index: %{optional({String.t(), callback() | :handler, boolean()}) => non_neg_integer()},
+          owned: %{optional(pid()) => MapSet.t(non_neg_integer())},
+          touched: [pid()],
           handlers: %{optional(String.t()) => callback()},
           next_id: non_neg_integer()
         }
@@ -47,12 +67,19 @@ defmodule Web.Internal.EventTarget.Listeners do
           {:added, non_neg_integer(), t()} | {:exists, t()}
   def add(%__MODULE__{} = list, type, callback, options, owner) do
     capture = Map.get(options, :capture, false) == true
+    # Two functions are the same callback when they are equal: they come
+    # from the same code, and they have the same values of the variables
+    # that they use. A key of a map is equal only to an exactly equal term,
+    # as `===/2`.
+    key = {type, callback, capture}
 
-    if Enum.any?(list.entries, &same?(&1, type, callback, capture)) do
+    if Map.has_key?(list.index, key) do
       {:exists, list}
     else
+      id = list.next_id
+
       entry = %{
-        id: list.next_id,
+        id: id,
         type: type,
         callback: callback,
         capture: capture,
@@ -61,36 +88,96 @@ defmodule Web.Internal.EventTarget.Listeners do
         owner: owner
       }
 
-      {:added, entry.id, %{list | entries: list.entries ++ [entry], next_id: list.next_id + 1}}
+      ids = Map.get_lazy(list.types, type, &:gb_sets.empty/0)
+
+      list = %{
+        list
+        | entries: Map.put(list.entries, id, entry),
+          types: Map.put(list.types, type, :gb_sets.add_element(id, ids)),
+          index: Map.put(list.index, key, id),
+          owned: Map.update(list.owned, owner, MapSet.new([id]), &MapSet.put(&1, id)),
+          touched: [owner | list.touched],
+          next_id: id + 1
+      }
+
+      {:added, id, list}
     end
   end
 
   @doc "The steps of `removeEventListener`: the listener with this type, callback, and capture."
   @spec remove(t(), String.t(), callback(), boolean()) :: t()
   def remove(%__MODULE__{} = list, type, callback, capture) do
-    %{list | entries: Enum.reject(list.entries, &same?(&1, type, callback, capture))}
+    case Map.fetch(list.index, {type, callback, capture}) do
+      {:ok, id} -> remove_id(list, id)
+      :error -> list
+    end
   end
 
   @doc "Removes the listener with this id, for example at the abort of its signal."
   @spec remove_id(t(), non_neg_integer()) :: t()
   def remove_id(%__MODULE__{} = list, id) do
-    %{list | entries: Enum.reject(list.entries, &(&1.id == id))}
+    case Map.pop(list.entries, id) do
+      {nil, _entries} ->
+        list
+
+      {entry, entries} ->
+        ids = :gb_sets.delete(id, Map.fetch!(list.types, entry.type))
+        owned = MapSet.delete(Map.fetch!(list.owned, entry.owner), id)
+
+        %{
+          list
+          | entries: entries,
+            types:
+              if(:gb_sets.is_empty(ids),
+                do: Map.delete(list.types, entry.type),
+                else: Map.put(list.types, entry.type, ids)
+              ),
+            index: Map.delete(list.index, {entry.type, entry.callback, entry.capture}),
+            owned:
+              if(MapSet.size(owned) == 0,
+                do: Map.delete(list.owned, entry.owner),
+                else: Map.put(list.owned, entry.owner, owned)
+              ),
+            touched: [entry.owner | list.touched]
+        }
+    end
   end
 
   @doc "Removes the listeners and the event handlers of a process that stopped."
   @spec remove_owner(t(), pid()) :: t()
   def remove_owner(%__MODULE__{} = list, owner) do
-    {gone, kept} = Enum.split_with(list.entries, &(&1.owner == owner))
-    types = for %{callback: :handler, type: type} <- gone, do: type
-    %{list | entries: kept, handlers: Map.drop(list.handlers, types)}
+    ids = Map.get(list.owned, owner, MapSet.new())
+
+    types =
+      for id <- ids, %{callback: :handler, type: type} <- [Map.fetch!(list.entries, id)], do: type
+
+    list = Enum.reduce(ids, list, &remove_id(&2, &1))
+    %{list | handlers: Map.drop(list.handlers, types)}
   end
 
   @doc "The processes that own a listener."
   @spec owners(t()) :: MapSet.t(pid())
-  def owners(%__MODULE__{entries: entries}), do: MapSet.new(entries, & &1.owner)
+  def owners(%__MODULE__{owned: owned}), do: MapSet.new(Map.keys(owned))
+
+  @doc "Tells if the process owns a listener."
+  @spec owner?(t(), pid()) :: boolean()
+  def owner?(%__MODULE__{owned: owned}, pid), do: Map.has_key?(owned, pid)
+
+  @doc """
+  Returns the owners whose listeners changed after the last call, and the
+  list with no such owner. The process of a target uses them to change
+  its monitors.
+  """
+  @spec take_touched(t()) :: {[pid()], t()}
+  def take_touched(%__MODULE__{touched: touched} = list), do: {touched, %{list | touched: []}}
+
+  @doc "The listeners, in their sequence."
+  @spec entries(t()) :: [entry()]
+  def entries(%__MODULE__{entries: entries}),
+    do: entries |> Map.values() |> Enum.sort_by(& &1.id)
 
   @spec empty?(t()) :: boolean()
-  def empty?(%__MODULE__{entries: entries}), do: entries == []
+  def empty?(%__MODULE__{entries: entries}), do: entries == %{}
 
   @doc """
   The clone of the listeners of a type, for the steps "invoke". Each item
@@ -99,8 +186,15 @@ defmodule Web.Internal.EventTarget.Listeners do
   @spec clone(t(), String.t()) :: [
           %{id: non_neg_integer(), capture: boolean(), passive: boolean()}
         ]
-  def clone(%__MODULE__{entries: entries}, type) do
-    for %{type: ^type} = entry <- entries, do: Map.take(entry, [:id, :capture, :passive])
+  def clone(%__MODULE__{} = list, type) do
+    case Map.fetch(list.types, type) do
+      {:ok, ids} ->
+        for id <- :gb_sets.to_list(ids),
+            do: Map.take(Map.fetch!(list.entries, id), [:id, :capture, :passive])
+
+      :error ->
+        []
+    end
   end
 
   @doc """
@@ -112,11 +206,11 @@ defmodule Web.Internal.EventTarget.Listeners do
   """
   @spec begin(t(), non_neg_integer()) :: {:ok, callback() | nil, t()} | {:removed, t()}
   def begin(%__MODULE__{} = list, id) do
-    case Enum.find(list.entries, &(&1.id == id)) do
-      nil ->
+    case Map.fetch(list.entries, id) do
+      :error ->
         {:removed, list}
 
-      entry ->
+      {:ok, entry} ->
         list = if entry.once, do: remove_id(list, id), else: list
         {:ok, callback(list, entry), list}
     end
@@ -128,8 +222,8 @@ defmodule Web.Internal.EventTarget.Listeners do
   """
   @spec set_handler(t(), String.t(), callback() | nil, pid()) :: t()
   def set_handler(%__MODULE__{} = list, type, nil, _owner) do
-    entries = Enum.reject(list.entries, &(&1.type == type and &1.callback == :handler))
-    %{list | entries: entries, handlers: Map.delete(list.handlers, type)}
+    list = remove(list, type, :handler, false)
+    %{list | handlers: Map.delete(list.handlers, type)}
   end
 
   def set_handler(%__MODULE__{} = list, type, callback, owner) do
@@ -179,32 +273,38 @@ defmodule Web.Internal.EventTarget.Listeners do
   def handle(list, _request, _client), do: {{:error, :unknown_request}, list}
 
   @doc """
-  Monitors each owner of a listener, and stops the monitors of the
-  processes that own no listener. `monitors` maps a pid to its monitor.
+  Monitors each owner of a listener that is not monitored, and stops the
+  monitor of each process that owns no listener now. `monitors` maps a pid
+  to its monitor. Looks only at the owners whose listeners changed: see
+  `take_touched/1`. Returns the list and the monitors.
   """
-  @spec monitor_owners(t(), %{optional(pid()) => reference()}) :: %{
-          optional(pid()) => reference()
-        }
+  @spec monitor_owners(t(), %{optional(pid()) => reference()}) ::
+          {t(), %{optional(pid()) => reference()}}
   def monitor_owners(list, monitors) do
-    owners = owners(list)
+    {touched, list} = take_touched(list)
+    {list, Enum.reduce(touched, monitors, &monitor_owner(&2, &1, owner?(list, &1)))}
+  end
 
-    monitors =
-      Enum.reduce(owners, monitors, fn pid, acc ->
-        Map.put_new_lazy(acc, pid, fn -> Process.monitor(pid) end)
-      end)
+  @doc """
+  Monitors `pid` when `owner?` is true, and stops its monitor when
+  `owner?` is false.
+  """
+  @spec monitor_owner(%{optional(pid()) => reference()}, pid(), boolean()) ::
+          %{optional(pid()) => reference()}
+  def monitor_owner(monitors, pid, true),
+    do: Map.put_new_lazy(monitors, pid, fn -> Process.monitor(pid) end)
 
-    {gone, kept} = Map.split_with(monitors, fn {pid, _ref} -> not MapSet.member?(owners, pid) end)
-    Enum.each(gone, fn {_pid, ref} -> Process.demonitor(ref, [:flush]) end)
-    kept
+  def monitor_owner(monitors, pid, false) do
+    case Map.pop(monitors, pid) do
+      {nil, monitors} ->
+        monitors
+
+      {ref, monitors} ->
+        Process.demonitor(ref, [:flush])
+        monitors
+    end
   end
 
   defp callback(list, %{callback: :handler, type: type}), do: get_handler(list, type)
   defp callback(_list, %{callback: callback}), do: callback
-
-  # Two functions are the same callback when they are equal: they come from
-  # the same code, and they have the same values of the variables that they
-  # use.
-  defp same?(entry, type, callback, capture) do
-    entry.type == type and entry.callback === callback and entry.capture == capture
-  end
 end

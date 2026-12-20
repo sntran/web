@@ -9,6 +9,7 @@ defmodule Web.EventTargetLifetimeTest do
   alias Web.AbortSignal
   alias Web.Event
   alias Web.EventTarget
+  alias Web.Internal.EventTarget.Listeners
   alias Web.Test.Signals
 
   @linger 50
@@ -92,7 +93,7 @@ defmodule Web.EventTargetLifetimeTest do
         AbortSignal.onabort(signal, fn -> :ok end)
       end)
 
-      eventually(fn -> :sys.get_state(object.pid).listeners.entries == [] end)
+      eventually(fn -> Listeners.empty?(:sys.get_state(object.pid).listeners) end)
     end
 
     assert AbortSignal.onabort(signal) == nil

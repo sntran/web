@@ -124,15 +124,14 @@ defmodule Web.Internal.AsyncPermit do
 
   @doc """
   Gives back the permit of the process with the reference `ref`, at the
-  end of its work: the process keeps no permit. A process that stopped
-  has no entry, and keeps its permit until its exit.
+  end of its work: the process keeps no permit. The process sends its
+  messages before its exit, and only its exit removes its entry: thus the
+  entry is in `running`.
   """
   @spec release_job(map(), reference()) :: map()
   def release_job(state, ref) do
-    case Enum.find(state.running, fn {_pid, entry} -> entry.ref == ref end) do
-      {pid, entry} -> state |> release(entry.permit) |> put_in([:running, pid, :permit], nil)
-      nil -> state
-    end
+    {pid, entry} = Enum.find(state.running, fn {_pid, entry} -> entry.ref == ref end)
+    state |> release(entry.permit) |> put_in([:running, pid, :permit], nil)
   end
 
   @doc """

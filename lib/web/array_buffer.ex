@@ -140,10 +140,7 @@ defmodule Web.ArrayBuffer do
     new(zeros!(index!(byte_length, "byte length")))
   end
 
-  def new(other) do
-    raise TypeError,
-          "ArrayBuffer input must be a binary or a byte length, got: #{inspect(other)}"
-  end
+  def new(other), do: invalid_input!(other)
 
   @doc """
   Makes a buffer from a binary or a byte length, with the options of
@@ -189,7 +186,15 @@ defmodule Web.ArrayBuffer do
     end
   end
 
-  def new(other, _options), do: new(other)
+  def new(other, _options), do: invalid_input!(other)
+
+  # Each argument that is not a binary or an integer. The error is the
+  # same for `new/1` and `new/2`.
+  @spec invalid_input!(term()) :: no_return()
+  defp invalid_input!(other) do
+    raise TypeError,
+          "ArrayBuffer input must be a binary or a byte length, got: #{inspect(other)}"
+  end
 
   defp max_byte_length_option!(options) when is_list(options) or is_map(options) do
     if is_list(options) and not Keyword.keyword?(options) do

@@ -8,6 +8,7 @@ defmodule Web.LockManagerTest do
   use ExUnitProperties
 
   alias Web.AbortController
+  alias Web.AbortSignal.Reasons
   alias Web.AsyncContext.Variable
   alias Web.DOMException
   alias Web.Internal.EventLoop
@@ -1122,7 +1123,7 @@ defmodule Web.LockManagerTest do
         signal.pid,
         {:run,
          fn ->
-           :ok = Web.AbortSignal.Reasons.put(controller.signal.ref, :forged)
+           :ok = Reasons.put(controller.signal.ref, :forged)
            send(Web.Internal.LockManager, {:abort, controller.signal.ref, :forged})
          end}
       )

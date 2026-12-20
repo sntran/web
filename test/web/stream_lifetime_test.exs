@@ -515,6 +515,10 @@ defmodule Web.StreamLifetimeTest do
       end
 
       assert TextDecoder.dispose(decoder) == :ok
+
+      # `dispose/1` can find the process just before its stop. The stop of
+      # a process that stopped is not an error.
+      assert TextDecoder.State.stop(pid) == :ok
     end
 
     test "stops its state process when its stream is cancelled" do

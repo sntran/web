@@ -3704,6 +3704,12 @@ All notable changes to this project are documented in this file.
   stream that has its end now stays closed. `tla/FormDataParser.tla` has
   the property `ClosedStaysClosed` and the `Bug` values
   `"wait_for_reader"`, `"no_buffer"`, and `"late_pull_errors"`.
+- The parse of a `multipart/form-data` body accepts a part with an empty
+  name (`name=""`), as "parse multipart/form-data headers" of the Fetch
+  Standard specifies: only a part with no name is a failure. Before, the
+  parse rejected the body with `Web.TypeError`, thus `Web.FormData.append/4`
+  with the name `""` gave a form that `Web.Response.form_data/1` could not
+  read again.
 
 ## [0.4.0] - 2026-04-17
 

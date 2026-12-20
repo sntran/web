@@ -1932,11 +1932,10 @@ defmodule Web.FormData do
       name = unescape(Map.get(params, "name"))
       filename = unescape(Map.get(params, "filename"))
 
+      # "Parse multipart/form-data headers" of the Fetch Standard: a part
+      # with no name is a failure. An empty name (`name=""`) is a name.
       case name do
         nil ->
-          {:error, TypeError.exception("Malformed multipart body: missing disposition name")}
-
-        "" ->
           {:error, TypeError.exception("Malformed multipart body: missing disposition name")}
 
         _name ->

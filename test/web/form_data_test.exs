@@ -264,7 +264,7 @@ defmodule Web.FormDataTest do
   end
 
   property "append gives the entries that a parse of the encoded form gives" do
-    check all(pairs <- list_of(tuple({form_name(), form_bytes()}), max_length: 4)) do
+    check all(pairs <- list_of(tuple({form_bytes(), form_bytes()}), max_length: 4)) do
       form =
         Enum.reduce(pairs, Web.FormData.new(), fn {n, v}, f -> Web.FormData.append(f, n, v) end)
 
@@ -279,13 +279,10 @@ defmodule Web.FormDataTest do
   end
 
   # Random bytes with no CR, LF, or "%": the encoding changes each line
-  # end to CR LF, and the parse decodes "%22" in a name. A name of the
-  # property is not empty: the parser refuses an empty name.
+  # end to CR LF, and the parse decodes "%22" in a name.
   defp form_bytes do
     map(binary(max_length: 4), &String.replace(&1, ["\r", "\n", "%"], "x"))
   end
-
-  defp form_name, do: map(form_bytes(), &("n" <> &1))
 
   test "set on a live form replaces the first entry with the name at its position" do
     boundary = "live-set-boundary"
@@ -861,16 +858,24 @@ defmodule Web.FormDataTest do
     end
   end
 
-  test "empty disposition names raise a type error" do
+  # "Parse a multipart/form-data name" of the Fetch Standard gives the
+  # bytes between the quotation marks: no bytes is an empty name, not a
+  # failure.
+  test "an empty disposition name is a name" do
     payload =
       "--empty-name\r\n" <>
         ~s(Content-Disposition: form-data; name=""; filename="x.txt"\r\n\r\n) <>
         "value\r\n" <>
+        "--empty-name\r\n" <>
+        ~s(Content-Disposition: form-data; name=""\r\n\r\n) <>
+        "text\r\n" <>
         "--empty-name--\r\n"
 
-    assert_raise Web.TypeError, ~r/missing disposition name/, fn ->
-      Web.FormData.parse(payload, "empty-name")
-    end
+    form = Web.FormData.parse(payload, "empty-name")
+    assert [["", %Web.File{name: "x.txt"}], ["", "text"]] = Enum.to_list(form)
+
+    form = Web.FormData.append(Web.FormData.new(), "", "v")
+    assert Enum.to_list(await(Web.Response.form_data(Web.Response.new(form)))) == [["", "v"]]
   end
 
   test "incomplete header blocks raise a type error" do

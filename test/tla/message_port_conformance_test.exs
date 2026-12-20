@@ -18,7 +18,8 @@ defmodule Web.TLA.MessagePortConformanceTest do
 
   @constants [
     {"MaxMessages = 2", "MaxMessages = #{@max_messages}"},
-    {"MaxTransfers = 1", "MaxTransfers = #{@max_transfers}"}
+    {"MaxTransfers = 1", "MaxTransfers = #{@max_transfers}"},
+    {"Forge = FALSE", "Forge = TRUE"}
   ]
 
   # The steps that the processes of the ports do with no command.
@@ -35,7 +36,8 @@ defmodule Web.TLA.MessagePortConformanceTest do
       {4, constant(:start)},
       {3, constant(:transfer)},
       {1, constant(:close_a)},
-      {1, constant(:close_b)}
+      {1, constant(:close_b)},
+      {2, constant(:forge)}
     ])
   end
 
@@ -131,6 +133,31 @@ defmodule Web.TLA.MessagePortConformanceTest do
         # The specification has no more transfers.
         {model, system}
     end
+  end
+
+  # A process with no handle sends answers to the server of port b, as a
+  # listener process: with the numbers of a counter, and with new
+  # references. The command posts a message first, thus port b can have an
+  # item with its listener process when the answers come. In the
+  # specification, the tag of such an answer is 0.
+  defp run(:forge, model, system) do
+    {model, system} = run(:post, model, system)
+
+    forged =
+      for kind <- [:event_returned, :event_done],
+          tag <- Enum.to_list(0..10) ++ [make_ref()],
+          do: {kind, tag}
+
+    for message <- forged, do: send(system.b.address, message)
+
+    model =
+      Enum.reduce(["returned", "done"], model, fn kind, model ->
+        if SpecModel.enabled?(model, "ForgeAnswer", [kind, 0]),
+          do: SpecModel.step!(model, "ForgeAnswer", [kind, 0]),
+          else: model
+      end)
+
+    {model, system}
   end
 
   defp step_if_enabled(model, action) do

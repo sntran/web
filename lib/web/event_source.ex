@@ -111,7 +111,8 @@ defmodule Web.EventSource do
   The VM cannot tell when an event source has no more references. An event
   source stays until one of these occurs:
 
-    * a process calls `close/1`;
+    * a process calls `close/1` with the event source. The process of the
+      event source ignores a close of a process that has only its pid;
     * its holder stops. The holder is the process that made the event
       source.
 

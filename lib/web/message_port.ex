@@ -27,6 +27,18 @@ defmodule Web.MessagePort do
   As in a browser, `add_event_listener/4` does not start the port. Call
   `start/1` after it.
 
+  The queue has no limit, and `post_message/3` does not wait for the
+  listeners, as in the HTML Standard. Thus a sender that is faster than
+  the listeners, or a port that does not start, keeps each message in the
+  memory of the process of the port. The library has no setting for a
+  limit: a limit that drops or refuses a message is not in the Standard,
+  and a sender that waits for the other port can wait with no end, for
+  example when the two listeners send to each other, or when the other
+  port does not start. For a flow with backpressure, transfer a
+  `Web.ReadableStream` in a message: the receiver reads each chunk when it
+  needs it. Or let the receiver send an answer for each message, and send
+  the next message after the answer.
+
   ## Events
 
     * `message` - a `Web.MessageEvent` with the message in `data` and the
@@ -46,6 +58,18 @@ defmodule Web.MessagePort do
   The listener steps are those of the DOM Standard: see
   `Web.EventTarget`. `dispatch_event/2` runs the listeners in the calling
   process, before it returns.
+
+  ## Context
+
+  The port runs its listeners in the empty `Web.AsyncContext`, as the
+  section "Web integration" of the AsyncContext proposal specifies for the
+  events of a port: the values of the variables of the sender, and the
+  abort signal of its request, do not go with a message. The metadata of
+  `Logger` in a listener is the metadata of the process that made the
+  channel, at the time that it made it. After a transfer, it is the
+  metadata of the port that got the message, or of the process that
+  called `Web.structured_clone/2`. Put in the message the values that the
+  receiver needs.
 
   ## A handle
 

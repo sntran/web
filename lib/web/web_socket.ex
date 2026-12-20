@@ -48,7 +48,10 @@ defmodule Web.WebSocket do
   status 401 then gives one new request with `Authorization: Basic` and
   the user and the password of the URL (the "authentication fetch" of the
   Fetch Standard), on a new connection or on a new tunnel of HTTP/2. A
-  second 401 fails the connection.
+  second 401 fails the connection. On `ws:`, the connection has no TLS:
+  the user and the password go over the network as cleartext, as for a
+  fetch of an `http:` URL. The Standards permit it: put credentials only
+  in a `wss:` URL.
 
   The socket offers the extension `permessage-deflate` (RFC 7692), as the
   browsers do, and accepts each parameter of the RFC in the response.
@@ -99,6 +102,11 @@ defmodule Web.WebSocket do
   `send/2` does not wait for the network. A different process sends the
   bytes, thus a slow peer does not stop the reads. `buffered_amount/1`
   gives the bytes of the messages that did not leave the process yet.
+
+  `send/2` and `close/3` need the socket: the process of the socket
+  ignores such a request from a process that has only its pid, for
+  example from the children of a supervisor. Thus such a process cannot
+  send a frame, close the connection, or change `buffered_amount/1`.
 
   ## The close
 

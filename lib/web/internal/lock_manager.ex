@@ -66,15 +66,37 @@ defmodule Web.Internal.LockManager do
   #
   # ## The signal
   #
-  # The lock manager subscribes to the signal of a request: a signal that
-  # aborted rejects the promise, and makes no request. The subscription
-  # stops at the grant. An abort while the request waits: the lock manager
-  # removes the request, and rejects the promise. With no event
-  # loop, the callback starts at the grant: an abort after the grant comes
-  # after the start of the callback, and has no effect. With an event loop,
-  # the callback process subscribes to the signal until its task starts. An
-  # abort in that time rejects the promise. The task then releases the lock,
-  # and the callback does not run.
+  # The calling process does the check of an aborted signal: an aborted
+  # signal rejects the promise at once, and makes no request. The lock
+  # manager then subscribes to the signal of a request that waits, with no
+  # wait for the process of the signal: it sends the subscription with
+  # `:gen_server.send_request/4`, monitors the process of the signal, and
+  # puts the request in its queue at once. A node-wide process does not wait
+  # for a process that a caller gave it: a signal that does not answer stops
+  # only its own request. The answer of the signal comes later as a
+  # message:
+  #
+  #   * `:ok`: the lock manager gets the abort as a message;
+  #   * `{:error, :aborted}`: the signal aborted after the check of the
+  #     calling process. The lock manager removes the request, as for an
+  #     abort.
+  #
+  # The subscription stops at the grant. An abort while the request waits:
+  # the lock manager removes the request, and rejects the promise. With no
+  # event loop, the callback starts at the grant: an abort after the grant
+  # comes after the start of the callback, and has no effect. With an event
+  # loop, the callback process subscribes to the signal until its task
+  # starts. An abort in that time rejects the promise. The task then
+  # releases the lock, and the callback does not run.
+  #
+  # An abort message has the reference of the signal, and each process
+  # that has the signal knows it. Thus the lock manager uses an abort
+  # message only when the store of the reasons
+  # (`Web.AbortSignal.Reasons`) has the reason of that signal: the signal
+  # puts its reason there before it sends its abort messages. The promise
+  # rejects with the reason of the store. When the store has no reason,
+  # the monitor message of the process of the signal ends the request: the
+  # process stops after the abort.
   #
   # ## The stops
   #
@@ -92,6 +114,48 @@ defmodule Web.Internal.LockManager do
   #     their releases have no effect.
   #   * The lock manager stops each monitor and each subscription of a
   #     request that it removes. Thus no message of a removed request comes.
+  #
+  # ## The messages of other processes
+  #
+  # Each process of the node can send a message to the registered name.
+  # The lock manager ignores each message that it does not know: a message
+  # of a different form, a request or a release with fields of a wrong
+  # type, a monitor message of a monitor that it did not make, a release of
+  # a lock that it does not know, and an abort of a signal that did not
+  # abort. Thus such a message does not stop the lock manager, and does not
+  # change its state. The lock manager traps exits: an exit signal of a
+  # different process is also a message that it ignores. Only its
+  # supervisor and an exit with the reason `:kill` can stop it.
+  #
+  # ## The stop of the lock manager
+  #
+  # The state of the lock manager is in its process. When the process stops
+  # (for example, with the reason `:kill`), its supervisor starts a new lock
+  # manager with no lock and no request. The requests that waited go away,
+  # and their promises do not settle. The new lock manager must not grant a
+  # lock while a callback of the old lock manager runs: else two callbacks
+  # can hold one exclusive lock. Thus:
+  #
+  #   1. The lock manager links each callback process at its spawn. When
+  #      the lock manager stops, each of its callback processes stops,
+  #      also while its callback runs. A callback process removes the link
+  #      before its release, because its callback does not run then.
+  #   2. Each callback process registers in the registry of
+  #      `Web.Internal.LazyStream` before its callback, and then examines
+  #      the lock manager that started it. A callback process that finds it
+  #      stopped stops, and its callback does not run.
+  #   3. A new lock manager reads the registry at its start, and monitors
+  #      each callback process that it finds there. It grants no lock until
+  #      each of them sent its release or stopped. A release settles the
+  #      promise of the callback process. A stop rejects it with a
+  #      `Web.DOMException` `"AbortError"`: the old lock manager can have
+  #      settled it, and then the rejection has no effect.
+  #
+  # A callback process that runs its callback registered before the check,
+  # and the lock manager was alive at the check. Thus the lock manager
+  # stopped after the registration, and the new lock manager reads the
+  # registry after that stop: it finds the callback process. See
+  # `tla/WebLocks.tla`.
   #
   # ## The cost
   #
@@ -122,14 +186,25 @@ defmodule Web.Internal.LockManager do
 
   use GenServer
 
+  alias Web.AbortSignal.Reasons
   alias Web.AsyncContext.Snapshot
   alias Web.Internal.EventLoop
+  alias Web.Internal.LazyStream
+
+  # The outcome of a callback: `nil` when the lock manager settles no
+  # promise.
+  defguardp is_outcome(outcome)
+            when outcome == nil or
+                   (is_tuple(outcome) and tuple_size(outcome) == 2 and
+                      elem(outcome, 0) in [:fulfilled, :rejected])
 
   @typedoc """
   A lock request. The fields `callback` to `snapshot` are the data of the
   callback process, and `group_leader` is its group leader. `subscription`
   is the subscription of the lock manager to the signal while the request
-  waits. `pid` and `monitor` are the callback process after the grant.
+  waits: the process and the reference of the signal, and the monitor of
+  the process. `pid` and `monitor` are the callback process after the
+  grant.
   """
   @type request :: %{
           ref: reference(),
@@ -215,6 +290,10 @@ defmodule Web.Internal.LockManager do
 
   @impl true
   def init(nil) do
+    # An exit signal of a different process is a message: see "The messages
+    # of other processes".
+    Process.flag(:trap_exit, true)
+
     # `queues` maps each name with a request that waits to the first and
     # the last reference of its queue. `held` maps each name with a held
     # lock to its locks (a map from the reference of each lock to its
@@ -226,15 +305,64 @@ defmodule Web.Internal.LockManager do
     #     reference `next` (`nil` at the start and at the end);
     #   * `{:held, name}`: the request holds its lock;
     #   * `{:unavailable, request}`: a request with `if_available` that got
-    #     `nil`, while its callback process runs.
+    #     `nil`, while its callback process runs;
+    #   * `{:fenced, holder}`: a callback process of an old lock manager.
     #
     # `watch` maps each monitor of a callback process, of a signal, or of a
     # client to its request or its client. `signals` maps the reference of
     # each signal to the requests that wait for its abort, with their
     # sequence numbers. `clients` maps each client to its monitor and the
     # references of its known requests. `seq` gives the sequence number of
-    # each request when it comes, and again at its grant.
-    {:ok, %{queues: %{}, held: %{}, index: %{}, watch: %{}, signals: %{}, clients: %{}, seq: 0}}
+    # each request when it comes, and again at its grant. `subscribing` has
+    # the subscriptions to the signals that did not answer, and `fenced` is
+    # the count of the callback processes of an old lock manager.
+    state = %{
+      queues: %{},
+      held: %{},
+      index: %{},
+      watch: %{},
+      signals: %{},
+      clients: %{},
+      seq: 0,
+      subscribing: :gen_server.reqids_new(),
+      fenced: 0
+    }
+
+    {:ok, state, {:continue, :fence}}
+  end
+
+  # The read of the registry comes before the first message.
+  @impl true
+  def handle_continue(:fence, state), do: {:noreply, Enum.reduce(old_holders(), state, &fence/2)}
+
+  # The callback processes of an old lock manager: see "The stop of the lock
+  # manager".
+  defp old_holders do
+    Registry.select(LazyStream.registry(), [
+      {{{__MODULE__, :"$1"}, :"$2", :"$3"}, [], [{{:"$1", :"$2", :"$3"}}]}
+    ])
+  end
+
+  defp fence({ref, pid, {resolve, reject}}, state) do
+    monitor = Process.monitor(pid)
+    holder = %{monitor: monitor, resolve: resolve, reject: reject}
+
+    %{
+      state
+      | index: Map.put(state.index, ref, {:fenced, holder}),
+        watch: Map.put(state.watch, monitor, {:holder, ref}),
+        fenced: state.fenced + 1
+    }
+  end
+
+  # A callback process of an old lock manager sent its release or stopped.
+  # The lock manager grants the locks after the last one.
+  defp unfence(state, ref) do
+    state = %{state | index: Map.delete(state.index, ref), fenced: state.fenced - 1}
+
+    if state.fenced == 0,
+      do: state.queues |> Map.keys() |> Enum.reduce(state, &process(&2, &1)),
+      else: state
   end
 
   @impl true
@@ -255,38 +383,50 @@ defmodule Web.Internal.LockManager do
     {:reply, %{held: held, pending: pending}, state}
   end
 
+  # A call that the lock manager does not know: the lock manager ignores it,
+  # and the caller gets no answer.
+  def handle_call(_request, _from, state), do: {:noreply, state}
+
+  # The lock manager has no cast: it ignores each cast.
   @impl true
-  def handle_info({:request, request}, state) do
-    case subscribe(request) do
-      {:ok, request} ->
-        request = %{request | seq: state.seq}
-        state = watch_client(%{state | seq: state.seq + 1}, request)
+  def handle_cast(_request, state), do: {:noreply, state}
 
-        state =
-          cond do
-            request.steal -> steal(state, request)
-            request.if_available -> request_if_available(state, request)
-            true -> state |> enqueue(request, :back) |> process(request.name)
-          end
+  @impl true
+  def handle_info({:request, request}, state) when is_map(request) do
+    if valid_request?(request) and not is_map_key(state.index, request.ref) do
+      request = %{request | subscription: nil, pid: nil, monitor: nil, seq: state.seq}
+      state = watch_client(%{state | seq: state.seq + 1}, request)
 
-        {:noreply, state}
+      state =
+        cond do
+          request.steal -> steal(state, request)
+          request.if_available -> request_if_available(state, request)
+          true -> wait(state, request)
+        end
 
-      {:error, reason} ->
-        request.reject.(reason)
-        {:noreply, state}
+      {:noreply, state}
+    else
+      {:noreply, state}
     end
   end
 
   # The callback ended: release the lock, then settle the promise. The
   # release of a lock that the lock manager does not know (a stolen lock)
   # has no effect.
-  def handle_info({:release, ref, outcome}, state) do
+  def handle_info({:release, ref, outcome}, state)
+      when is_reference(ref) and is_outcome(outcome) do
     case Map.fetch(state.index, ref) do
       {:ok, {:held, name}} ->
         {request, state} = take_held(state, name, ref)
         Process.demonitor(request.monitor, [:flush])
         state = state |> forget(request, request.monitor) |> process(name)
         if outcome, do: settle(request, outcome)
+        {:noreply, state}
+
+      {:ok, {:fenced, holder}} ->
+        Process.demonitor(holder.monitor, [:flush])
+        state = unfence(%{state | watch: Map.delete(state.watch, holder.monitor)}, ref)
+        if outcome, do: settle(holder, outcome)
         {:noreply, state}
 
       _unknown ->
@@ -298,46 +438,164 @@ defmodule Web.Internal.LockManager do
   # request" for each of them, in the sequence of the requests. The abort
   # of one request can grant a lock to a later request of the same signal:
   # that request does not wait any more, and its abort has no effect, as an
-  # abort after the grant.
-  def handle_info({:abort, signal_ref, reason}, state) do
-    aborted =
-      state.signals
-      |> Map.get(signal_ref, %{})
-      |> Enum.sort_by(&elem(&1, 1))
-      |> Enum.map(&elem(&1, 0))
-
-    {:noreply,
-     Enum.reduce(aborted, state, fn ref, state ->
-       if queued?(state, ref), do: abort(state, ref, fn _request -> reason end), else: state
-     end)}
+  # abort after the grant. The reason comes from the store of the reasons:
+  # see "The signal".
+  def handle_info({:abort, signal_ref, _reason}, state)
+      when is_map_key(state.signals, signal_ref) do
+    case Reasons.get(signal_ref) do
+      nil -> {:noreply, state}
+      reason -> {:noreply, abort_signal(state, signal_ref, reason)}
+    end
   end
 
-  # A monitor message that the lock manager does not know stops the lock
-  # manager: it removes each monitor that it stops, with its message.
+  # A monitor message of a monitor that the lock manager did not make, or
+  # that it stopped, has no effect.
   def handle_info({:DOWN, monitor, :process, _pid, reason}, state) do
-    case Map.fetch!(state.watch, monitor) do
-      {:holder, ref} ->
+    case Map.fetch(state.watch, monitor) do
+      {:ok, {:holder, ref}} ->
         {:noreply, holder_down(state, Map.fetch!(state.index, ref), ref, reason)}
 
       # The process of the signal stopped with no message: the signal
-      # aborted, or no abort can come. Its reason tells which.
-      {:signal, ref} ->
-        {:noreply, abort(state, ref, &Web.AbortSignal.reason(&1.signal))}
+      # aborted, or no abort can come. The library reads a signal with no
+      # process as aborted.
+      {:ok, {:signal, ref}} ->
+        {:noreply, abort(state, ref, &stop_reason(&1, reason))}
 
-      {:client, client} ->
+      {:ok, {:client, client}} ->
         {:noreply, client_down(state, client, monitor)}
+
+      :error ->
+        {:noreply, state}
     end
   end
 
-  # The lock manager subscribes to the signal of a request: this is also the
-  # check of an aborted signal.
-  defp subscribe(%{signal: nil} = request), do: {:ok, request}
+  # The answer of a signal to the subscription of a request, or a message
+  # that the lock manager does not know.
+  def handle_info(message, state) do
+    case :gen_server.check_response(message, state.subscribing, true) do
+      {response, ref, subscribing} ->
+        {:noreply, subscribed(%{state | subscribing: subscribing}, ref, response)}
 
-  defp subscribe(request) do
-    case Web.AbortSignal.subscribe(request.signal) do
-      {:ok, subscription} -> {:ok, %{request | subscription: subscription}}
-      {:error, :aborted} -> {:error, Web.AbortSignal.reason(request.signal)}
+      _no_answer ->
+        {:noreply, state}
     end
+  end
+
+  # The fields of a request that the lock manager and the callback process
+  # use. A request of `request/6` has them.
+  # The caller matched a map.
+  defp valid_request?(request) do
+    Enum.all?(request_fields(), fn {key, valid?} ->
+      case Map.fetch(request, key) do
+        {:ok, value} -> valid?.(value)
+        :error -> false
+      end
+    end)
+  end
+
+  defp request_fields do
+    [
+      ref: &is_reference/1,
+      name: &is_binary/1,
+      mode: &(&1 in ["exclusive", "shared"]),
+      if_available: &is_boolean/1,
+      steal: &is_boolean/1,
+      signal: &(&1 == nil or is_struct(&1, Web.AbortSignal)),
+      callback: &(is_function(&1, 0) or is_function(&1, 1)),
+      owner: &is_pid/1,
+      group_leader: &is_pid/1,
+      loop: &(&1 == nil or is_tuple(&1)),
+      client: &is_pid/1,
+      snapshot: &is_struct(&1, Snapshot),
+      resolve: &is_function(&1, 1),
+      reject: &is_function(&1, 1),
+      subscription: &any?/1,
+      pid: &any?/1,
+      monitor: &any?/1,
+      seq: &any?/1
+    ]
+  end
+
+  defp any?(_value), do: true
+
+  # The lock manager subscribes to the signal of a request that waits, with
+  # no wait: see "The signal". The process of the signal gets the call
+  # `{:subscribe, pid}` of `Web.AbortSignal.subscribe/1`, and the cast
+  # `{:unsubscribe, pid}` of `Web.AbortSignal.unsubscribe/1` stops the
+  # subscription. The cast comes after the call, thus it stops the
+  # subscription also before the answer.
+  defp subscribe(state, request) do
+    case signal_process(request.signal) do
+      {pid, signal_ref} ->
+        subscribing =
+          :gen_server.send_request(pid, {:subscribe, self()}, request.ref, state.subscribing)
+
+        subscription = %{
+          type: :abort_signal,
+          pid: pid,
+          ref: signal_ref,
+          monitor_ref: Process.monitor(pid)
+        }
+
+        {%{state | subscribing: subscribing}, %{request | subscription: subscription}}
+
+      nil ->
+        {state, request}
+    end
+  end
+
+  # The process and the reference of the signal that gives the abort: a
+  # lazy signal gets its abort from its source. A signal that no abort can
+  # reach has no process.
+  defp signal_process(%Web.AbortSignal{lazy: {_sequence, nil}}), do: nil
+  defp signal_process(%Web.AbortSignal{lazy: {_sequence, source}}), do: signal_process(source)
+
+  defp signal_process(%Web.AbortSignal{pid: pid, ref: ref})
+       when is_pid(pid) and is_reference(ref),
+       do: {pid, ref}
+
+  defp signal_process(_signal), do: nil
+
+  # The answer of the signal. A signal that aborted after the check of the
+  # calling process ends the request that waits. A process of the signal
+  # that stopped before its answer sends its monitor message too.
+  defp subscribed(state, ref, {:reply, {:error, :aborted}}) do
+    case Map.fetch(state.index, ref) do
+      {:ok, {:queued, %{subscription: %{ref: signal_ref}}, _previous, _next}} ->
+        abort(state, ref, fn _request -> Reasons.get(signal_ref) || default_reason() end)
+
+      _not_waiting ->
+        state
+    end
+  end
+
+  defp subscribed(state, _ref, _response), do: state
+
+  defp abort_signal(state, signal_ref, reason) do
+    state.signals
+    |> Map.fetch!(signal_ref)
+    |> Enum.sort_by(&elem(&1, 1))
+    |> Enum.reduce(state, fn {ref, _seq}, state -> abort_queued(state, ref, reason) end)
+  end
+
+  defp abort_queued(state, ref, reason) do
+    if queued?(state, ref), do: abort(state, ref, fn _request -> reason end), else: state
+  end
+
+  # The reason of a signal with a process that stopped: the exit reason of
+  # an abort, else the reason of the store, else the default reason.
+  defp stop_reason(_request, {:shutdown, {:aborted, reason}}), do: reason
+
+  defp stop_reason(request, _exit_reason),
+    do: Reasons.get(request.subscription.ref) || default_reason()
+
+  defp default_reason, do: Web.AbortSignal.default_reason()
+
+  # A request with no option waits in the queue of its name, with its
+  # subscription to its signal.
+  defp wait(state, request) do
+    {state, request} = subscribe(state, request)
+    state |> enqueue(request, :back) |> process(request.name)
   end
 
   defp abort(state, ref, reason) do
@@ -350,6 +608,11 @@ defmodule Web.Internal.LockManager do
   defp queued?(state, ref), do: match?({:ok, {:queued, _, _, _}}, Map.fetch(state.index, ref))
 
   # The callback process stopped before its release: its lock is released.
+  defp holder_down(state, {:fenced, holder}, ref, _reason) do
+    holder.reject.(Web.DOMException.new("The lock manager stopped.", "AbortError"))
+    unfence(%{state | watch: Map.delete(state.watch, holder.monitor)}, ref)
+  end
+
   defp holder_down(state, {:unavailable, request}, ref, reason) do
     state = forget(%{state | index: Map.delete(state.index, ref)}, request, request.monitor)
     if reason != :normal, do: request.reject.(reason)
@@ -420,7 +683,7 @@ defmodule Web.Internal.LockManager do
   # monitors its callback process until it stops, as for the stop of its
   # client.
   defp request_if_available(state, request) do
-    if not is_map_key(state.queues, request.name) and
+    if state.fenced == 0 and not is_map_key(state.queues, request.name) and
          grantable?(request, Map.get(state.held, request.name)) do
       state |> enqueue(request, :back) |> process(request.name)
     else
@@ -458,7 +721,10 @@ defmodule Web.Internal.LockManager do
 
   # The steps "process the lock request queue": the first request of the
   # queue gets the lock while it is grantable. Only the first request can
-  # be grantable.
+  # be grantable. While a callback process of an old lock manager runs, no
+  # request is grantable: see "The stop of the lock manager".
+  defp process(%{fenced: fenced} = state, _name) when fenced > 0, do: state
+
   defp process(state, name) do
     case Map.fetch(state.queues, name) do
       {:ok, {first, _last}} ->
@@ -659,29 +925,46 @@ defmodule Web.Internal.LockManager do
 
   # The callback process gets the group leader of the requester at its
   # spawn: the lock manager has that group leader for the time of the
-  # spawn.
+  # spawn. The link and the monitor start with the process: see "The stop
+  # of the lock manager".
   defp spawn_holder(request, lock) do
     leader = Process.group_leader()
     Process.group_leader(self(), request.group_leader)
-    spawned = spawn_monitor(fn -> start_holder(holder(request, lock)) end)
+    manager = self()
+
+    spawned =
+      :erlang.spawn_opt(fn -> start_holder(holder(request, lock, manager)) end, [:link, :monitor])
+
     Process.group_leader(self(), leader)
     spawned
   end
 
   # The data of the callback process: `lock` is `nil` for a request with
-  # `if_available` that is not grantable.
-  defp holder(request, lock) do
+  # `if_available` that is not grantable, and `manager` is the lock manager
+  # that started it.
+  defp holder(request, lock, manager) do
     request
     |> Map.take([:ref, :callback, :signal, :owner, :loop, :snapshot, :resolve, :reject])
-    |> Map.put(:lock, lock)
+    |> Map.merge(%{lock: lock, manager: manager})
   end
 
   defp start_holder(holder) do
-    # The callback process acts for the global object of the requester: the
-    # same owner of its promises, and the same event loop.
-    Web.Promise.put_owner(holder.owner)
-    holder = %{holder | loop: EventLoop.start(holder.loop)}
-    Snapshot.run(holder.snapshot, fn -> run(holder) end)
+    # The registration comes before the check of the lock manager: see
+    # "The stop of the lock manager".
+    {:ok, _owner} =
+      Registry.register(
+        LazyStream.registry(),
+        {__MODULE__, holder.ref},
+        {holder.resolve, holder.reject}
+      )
+
+    if Process.alive?(holder.manager) do
+      # The callback process acts for the global object of the requester:
+      # the same owner of its promises, and the same event loop.
+      Web.Promise.put_owner(holder.owner)
+      holder = %{holder | loop: EventLoop.start(holder.loop)}
+      Snapshot.run(holder.snapshot, fn -> run(holder) end)
+    end
   end
 
   # With no event loop, the callback runs at once.
@@ -735,7 +1018,7 @@ defmodule Web.Internal.LockManager do
   # released when its result settles.
   defp run_task(%{aborted: true} = holder) do
     EventLoop.done(holder.loop)
-    send(__MODULE__, {:release, holder.ref, nil})
+    release(holder, nil)
   end
 
   defp run_task(holder) do
@@ -747,8 +1030,28 @@ defmodule Web.Internal.LockManager do
 
   # The outcome of the result of the callback releases the lock. With no
   # lock, the callback process settles the promise itself.
-  defp finish(%{lock: nil} = holder, outcome), do: settle(holder, outcome)
-  defp finish(holder, outcome), do: send(__MODULE__, {:release, holder.ref, outcome})
+  defp finish(%{lock: nil} = holder, outcome) do
+    Process.unlink(holder.manager)
+    settle(holder, outcome)
+  end
+
+  defp finish(holder, outcome), do: release(holder, outcome)
+
+  # The callback does not run any more: a stop of the lock manager does not
+  # stop this process now. The release goes to the lock manager of the
+  # registered name: after a stop, the new lock manager knows this process
+  # from the registry. With no lock manager, the release has no effect.
+  defp release(holder, outcome) do
+    Process.unlink(holder.manager)
+
+    case Process.whereis(__MODULE__) do
+      # The lock manager stopped, and its supervisor did not start the new
+      # lock manager yet.
+      # coveralls-ignore-next-line
+      nil -> :ok
+      pid -> send(pid, {:release, holder.ref, outcome})
+    end
+  end
 
   defp result(holder), do: await(invoke(holder.callback, holder.lock))
 

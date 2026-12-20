@@ -779,6 +779,56 @@ defmodule Web.WebSocketTest do
     end
   end
 
+  # L-18: the engine took the requests of each process. A process that had
+  # only its pid (from the children of `Web.HandleSupervisor`) sent frames
+  # with any opcode, a close frame with the code 1006, and made
+  # `bufferedAmount` 18446744073709551570.
+  describe "the requests of a process with no handle" do
+    test "have no effect", %{url: url} do
+      {socket, conn} = open(url)
+      engine = socket.address
+
+      for message <- [
+            {:send, 1, "x"},
+            {:send, make_ref(), 1, "forged"},
+            {:send, socket.cells, 3, "reserved opcode"},
+            {:send, socket.cells, 1, :not_bytes},
+            {:close, make_ref(), <<1006::16>>},
+            {:close, <<1006::16>>},
+            {:fail, make_ref()},
+            :fail
+          ],
+          do: GenServer.cast(engine, message)
+
+      send(engine, {:web_run_task, make_ref()})
+      assert {:timeout, _call} = catch_exit(GenServer.call(engine, :hello, 0))
+
+      assert {:timeout, _call} =
+               catch_exit(GenServer.call(engine, {:write, make_ref(), 1, "x"}, 0))
+
+      _state = :sys.get_state(engine)
+
+      assert WebSocket.ready_state(socket) == 1
+      assert WebSocket.buffered_amount(socket) == 0
+      # The first frame of the client after the requests is the frame of
+      # `send/2`.
+      :ok = WebSocket.send(socket, "real")
+      assert_receive {:client_frame, ^conn, frame}
+      assert {frame.opcode, frame.payload} == {0x1, "real"}
+      wait_buffered(socket, 0)
+    end
+
+    # A process that has the handle can send the message with no add to
+    # `bufferedAmount`: the cell stays at 0.
+    test "do not make bufferedAmount less than 0", %{url: url} do
+      {socket, conn} = open(url)
+      GenServer.cast(socket.address, {:send, socket.cells, 1, "abcd"})
+      assert_receive {:client_frame, ^conn, %{opcode: 0x1, payload: "abcd"}}
+      wait_writer(:sys.get_state(socket.address).conn.pid)
+      assert WebSocket.buffered_amount(socket) == 0
+    end
+  end
+
   defp wait_buffered(socket, amount) do
     if WebSocket.buffered_amount(socket) == amount do
       :ok

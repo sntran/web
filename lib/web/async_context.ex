@@ -13,7 +13,10 @@ defmodule Web.AsyncContext do
   Each Erlang process has its own context. A `Web.Promise`, a stream, a
   timer, and each other function of the library that runs a callback in a
   different process take a snapshot: the callback then runs with the
-  values of the caller.
+  values of the caller. The listeners of a `Web.MessagePort` and of a
+  `Web.BroadcastChannel` are different: they run in the empty context, as
+  the proposal specifies for their events, with the metadata of `Logger`
+  of the receiver.
 
   The library adds to a snapshot the parts of the context that Elixir and
   Erlang have: the metadata of `Logger`, the list `$callers`, and the

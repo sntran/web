@@ -152,7 +152,7 @@ defmodule Web.MessagePortTest do
       }
 
       link = :sys.get_state(port1.address).link
-      send(port2.address, {:port_message, link, %{record: record, snapshot: Snapshot.new()}})
+      send(port2.address, {:port_message, link, %{record: record}})
       assert_receive {:error, %MessageEvent{type: "messageerror", is_trusted: true}}
     end
 
@@ -213,6 +213,35 @@ defmodule Web.MessagePortTest do
   # ---------------------------------------------------------------------------
 
   # Makes a channel, and closes its ports at the end of the test.
+  defp metadata_gen, do: map_of(member_of([:a, :b, :c, :d]), integer(), max_length: 3)
+
+  defp logger_metadata do
+    case :logger.get_process_metadata() do
+      :undefined -> %{}
+      metadata -> metadata
+    end
+  end
+
+  # The context of a listener: a variable, the Logger metadata, the list
+  # `$callers`, and the abort signal of a request that the listener makes.
+  defp listener_context(variable) do
+    request = Web.Request.new("http://127.0.0.1:1/")
+    aborted? = Web.AbortSignal.aborted?(request.signal)
+    {:context, Variable.get(variable), Logger.metadata(), Process.get(:"$callers"), aborted?}
+  end
+
+  # Runs `fun` in a process with a different context: a value of the
+  # variable, Logger metadata, a list `$callers`, and an aborted signal.
+  defp in_sender_context(variable, fun) do
+    :logger.update_process_metadata(%{session: "secret-session-id"})
+    Process.put(:"$callers", [self()])
+    signal = Web.AbortSignal.abort(:sender_gone)
+
+    Variable.run(variable, "req-42", fn ->
+      Web.AsyncContext.with_signal(signal, fun)
+    end)
+  end
+
   defp channel do
     %{port1: port1, port2: port2} = MessageChannel.new()
 
@@ -380,23 +409,55 @@ defmodule Web.MessagePortTest do
       assert_receive {:done, 20}
     end
 
-    test "the listener runs in the async context of the sender" do
+    test "the listener runs in the empty async context, with the Logger metadata of the receiver" do
+      :logger.update_process_metadata(%{receiver: "test"})
+      {port1, port2} = channel()
+      :logger.update_process_metadata(%{receiver: "later"})
+      test = self()
+      request_id = Variable.new(name: "request_id")
+      MessagePort.onmessage(port2, fn _event -> send(test, listener_context(request_id)) end)
+
+      in_sender_context(request_id, fn -> MessagePort.post_message(port1, "from the sender") end)
+
+      # The AsyncContext proposal: the context of the sender does not go
+      # to the listener.
+      assert_receive {:context, nil, metadata, nil, false}
+      assert metadata[:receiver] == "test"
+      assert metadata[:session] == nil
+    end
+
+    test "a transferred port runs its listeners with the Logger metadata of the port that got it" do
+      :logger.update_process_metadata(%{receiver: "test"})
       {port1, port2} = channel()
       test = self()
       request_id = Variable.new(name: "request_id")
+      MessagePort.onmessage(port2, forward_data(:got))
 
-      MessagePort.onmessage(port2, fn _event ->
-        send(test, {:request_id, Variable.get(request_id)})
-      end)
+      # A different process makes a channel, and sends one port of it.
+      maker =
+        spawn_link(fn ->
+          :logger.update_process_metadata(%{receiver: "maker"})
+          %{port1: other1, port2: other2} = MessageChannel.new()
+          MessagePort.post_message(port1, other2, [other2])
+          send(test, {:other1, other1})
 
-      Variable.run(request_id, "req-42", fn ->
-        MessagePort.post_message(port1, "with context")
-      end)
+          receive do
+            :post ->
+              in_sender_context(request_id, fn -> MessagePort.post_message(other1, :hi) end)
+          end
 
-      MessagePort.post_message(port1, "no context")
+          receive do: (:stop -> :ok)
+        end)
 
-      assert_receive {:request_id, "req-42"}
-      assert_receive {:request_id, nil}
+      assert_receive {:got, %MessagePort{} = moved}
+      assert_receive {:other1, _other1}
+      MessagePort.onmessage(moved, fn _event -> send(test, listener_context(request_id)) end)
+      send(maker, :post)
+
+      assert_receive {:context, nil, metadata, nil, false}
+      assert metadata[:receiver] == "test"
+      assert metadata[:session] == nil
+      send(maker, :stop)
     end
 
     test "the transfer list can be a keyword list" do
@@ -440,15 +501,13 @@ defmodule Web.MessagePortTest do
       }
 
       link = :sys.get_state(port1.address).link
-      send(port2.address, {:port_message, link, %{record: record, snapshot: snapshot()}})
+      send(port2.address, {:port_message, link, %{record: record}})
 
       assert_receive {:error, %MessageEvent{type: "messageerror", target: ^port2}}
       refute_receive {:message, _event}, 30
       assert is_function(MessagePort.onmessageerror(port2), 1)
     end
   end
-
-  defp snapshot, do: Snapshot.new()
 
   # ---------------------------------------------------------------------------
   # The port message queue
@@ -511,6 +570,38 @@ defmodule Web.MessagePortTest do
         assert_receive {:start, ^index}
         assert_receive {:end, ^index}
       end
+    end
+
+    test "an answer of a process with no handle does not give a message again" do
+      {port1, port2} = channel()
+      test = self()
+
+      MessagePort.onmessage(port2, fn event ->
+        send(test, {:got, event.data, self()})
+
+        receive do
+          :continue -> :ok
+        end
+      end)
+
+      MessagePort.post_message(port1, "once")
+      assert_receive {:got, "once", listener}
+
+      # The listener process has the item. A different process sends the
+      # answers of a listener process, with a counter and with references.
+      tags = Enum.to_list(0..40) ++ [make_ref()]
+
+      for kind <- [:event_returned, :event_done],
+          tag <- tags,
+          do: send(port2.address, {kind, tag})
+
+      assert {_tag, %{record: _record}} = :sys.get_state(port2.address).in_flight
+
+      send(listener, :continue)
+      MessagePort.post_message(port1, "next")
+      assert_receive {:got, "next", ^listener}
+      send(listener, :continue)
+      refute_received {:got, _data, _listener}
     end
   end
 
@@ -1102,7 +1193,7 @@ defmodule Web.MessagePortTest do
 
       # A message with a link that is not correct is ignored.
       send(port2.address, {:port_message, make_ref(), %{}})
-      send(port2.address, {:set_holder, make_ref(), self()})
+      send(port2.address, {:set_holder, make_ref(), self(), %Snapshot{}})
       GenServer.cast(port2.address, :unexpected)
       assert GenServer.call(port2.address, :unexpected) == {:error, :detached}
 
@@ -1146,6 +1237,44 @@ defmodule Web.MessagePortTest do
   # ---------------------------------------------------------------------------
 
   describe "properties" do
+    property "a listener gets the Logger metadata of the receiver, and no value of the sender" do
+      check all(
+              receiver <- metadata_gen(),
+              holder <- one_of([constant(nil), metadata_gen()]),
+              sender <- metadata_gen(),
+              value <- integer(),
+              max_runs: 30
+            ) do
+        test = self()
+        variable = Variable.new(name: "value")
+        :logger.set_process_metadata(receiver)
+        %{port1: port1, port2: port2} = MessageChannel.new()
+
+        # A transfer gives the port the metadata of the process that moves it.
+        {port2, expected} =
+          case holder do
+            nil ->
+              {port2, receiver}
+
+            holder ->
+              :logger.set_process_metadata(holder)
+              {Web.structured_clone(port2, transfer: [port2]), holder}
+          end
+
+        MessagePort.onmessage(port2, fn _event ->
+          send(test, {:context, logger_metadata(), Variable.get(variable)})
+        end)
+
+        :logger.set_process_metadata(sender)
+        Variable.run(variable, value, fn -> MessagePort.post_message(port1, :hello) end)
+
+        assert_receive {:context, ^expected, nil}
+        :logger.unset_process_metadata()
+        MessagePort.close(port1)
+        MessagePort.close(port2)
+      end
+    end
+
     property "each message arrives one time, in sequence, in the two directions" do
       check all(
               to_port2 <- list_of(term_gen(), max_length: 20),

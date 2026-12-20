@@ -43,6 +43,11 @@
 (* (an event message, or a chunk), "error", and "close" (the event close,  *)
 (* or the promise closed).                                                  *)
 (*                                                                           *)
+(* With the constant Forge, a process that has only the pid of the engine  *)
+(* sends a message "forged": a send, a close, or a failure with no cells of *)
+(* the handle. The engine ignores it. Thus each message frame of the client *)
+(* comes from a call of send/2, and bufferedAmount does not go below 0.     *)
+(*                                                                           *)
 (* The constant Bug is "none" for the design. Each other value removes one  *)
 (* rule of the design.                                                       *)
 EXTENDS Naturals, Sequences
@@ -51,6 +56,7 @@ CONSTANTS
     Mode,         \* "socket" or "stream"
     MaxFrames,    \* the largest number of frames of the server
     MaxSends,     \* the largest number of calls of send/2
+    Forge,        \* TRUE: a different process sends messages "forged"
     Bug           \* "none", or the name of a rule to remove
 
 VARIABLES
@@ -195,7 +201,7 @@ HandleInbox ==
             /\ UNCHANGED <<sentClose>>
        ELSE IF m = "close" /\ phase = "open" /\ ~sentClose
        THEN StartClosing
-       ELSE IF m = "send" /\ Writable
+       ELSE IF (m = "send" \/ (m = "forged" /\ Bug = "no_token")) /\ Writable
        THEN /\ out' = Append(out, "msg")
             /\ UNCHANGED <<ready, phase, timer, buffered, sentClose, events, wasClean>>
        ELSE UNCHANGED <<ready, phase, timer, out, buffered, sentClose, events, wasClean>>
@@ -417,6 +423,16 @@ ReaderRead ==
                    holderAlive, holderDown, events, wasClean, closeCalled>>
     /\ UNCHANGED pongVars
 
+\* A process with no handle sends a send with no cells. One such message
+\* waits at most.
+ForgeSend ==
+    /\ Forge /\ Count(inbox, "forged") = 0
+    /\ inbox' = Append(inbox, "forged")
+    /\ UNCHANGED <<ready, phase, answer, wire, frames, out, sent, sends, buffered,
+                   sentClose, receivedClose, failed, timer, flushDone, holderAlive,
+                   holderDown, events, wasClean, closeCalled, pull, queued>>
+    /\ UNCHANGED pongVars
+
 HolderStops ==
     /\ holderAlive
     /\ holderAlive' = FALSE
@@ -430,7 +446,7 @@ Next ==
     \/ HandleFlush \/ HandlePongDone \/ TimerFires \/ HandleHolderDown
     \/ \E a \in {"accept", "refuse"} : ServerAnswer(a)
     \/ \E f \in {"msg", "ping", "close", "bad", "eof"} : ServerSends(f)
-    \/ CallClose \/ CallSend \/ ReaderRead \/ HolderStops
+    \/ CallClose \/ CallSend \/ ReaderRead \/ HolderStops \/ ForgeSend
     \/ UNCHANGED vars
 
 \* The engine and the writer do each step that they can do. The server and
@@ -489,6 +505,9 @@ NoFrameAfterClose ==
 \* bufferedAmount counts the bytes of each send/2 that did not leave the
 \* writer, also after the close.
 BufferedCount == buffered = sends - Count(sent, "msg")
+
+\* Each message frame of the client comes from a call of send/2.
+NoForgedFrame == Count(sent \o out, "msg") <= sends
 
 \* Mode "stream": the queue of the readable has one chunk at most.
 QueueBound == queued <= 1

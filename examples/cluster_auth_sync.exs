@@ -21,13 +21,13 @@ use Web
 {:module, receiver, bytecode, _result} =
   defmodule AuthSync.Receiver do
     # Runs on the peer node. A channel "auth-sync" gives each message to
-    # `parent`. The listener runs in the `AsyncContext` of the sender. The
-    # channel stays while this process runs: it is the holder.
-    def run(parent, request_id) do
+    # `parent`. The listener runs in the empty `AsyncContext`, as the
+    # AsyncContext proposal specifies: the context of the sender does not go
+    # with the message. The channel stays while this process runs: it is the
+    # holder.
+    def run(parent) do
       BroadcastChannel.new("auth-sync")
-      |> BroadcastChannel.onmessage(fn event ->
-        send(parent, {:received, event, AsyncContext.Variable.get(request_id)})
-      end)
+      |> BroadcastChannel.onmessage(fn event -> send(parent, {:received, event}) end)
 
       send(parent, :ready)
       Process.sleep(:infinity)
@@ -55,32 +55,29 @@ end
   :erpc.call(peer_node, :code, :load_binary, [receiver, ~c"nofile", bytecode])
 
 parent = self()
-request_id = AsyncContext.Variable.new(name: "request_id")
 
 # 2. Start the receiver on the peer node.
-Node.spawn(peer_node, receiver, :run, [parent, request_id])
+Node.spawn(peer_node, receiver, :run, [parent])
 receive do: (:ready -> :ok)
 
 # 3. This node sends a message. The message is a structured clone: the
-#    peer node gets a copy of the map and of the buffer.
+#    peer node gets a copy of the map and of the buffer. The receiver needs
+#    the request ID, thus the message has it.
 channel = BroadcastChannel.new("auth-sync")
 buffer = ArrayBuffer.new("token-A")
-
-AsyncContext.Variable.run(request_id, "req-42", fn ->
-  BroadcastChannel.post_message(channel, %{revoked: "token-A", key: buffer})
-end)
+BroadcastChannel.post_message(channel, %{revoked: "token-A", key: buffer, request_id: "req-42"})
 
 # `ArrayBuffer.transfer/2` moves the bytes to a new buffer, and detaches
 # this buffer. The copy of the peer node keeps its bytes.
 _moved = ArrayBuffer.transfer(buffer)
 
 receive do
-  {:received, event, received_request_id} ->
+  {:received, event} ->
     IO.puts("origin of the message:  #{event.origin}")
     IO.puts("revoked token:          #{event.data.revoked}")
     IO.puts("bytes of the copy:      #{ArrayBuffer.byte_length(event.data.key)}")
     IO.puts("local buffer detached?: #{ArrayBuffer.detached?(buffer)}")
-    IO.puts("request_id on the peer: #{received_request_id}")
+    IO.puts("request_id on the peer: #{event.data.request_id}")
 after
   5_000 -> IO.puts("no message came from the peer node")
 end

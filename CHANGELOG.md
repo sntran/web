@@ -551,8 +551,7 @@ All notable changes to this project are documented in this file.
 - `Web.Internal.EventTarget.Server` plus fixture coverage for registry-backed,
   process-local listener storage and abort-driven watcher cleanup.
 - `examples/cluster_auth_sync.exs`, demonstrating cross-node
-  `BroadcastChannel` delivery, structured-clone isolation, and
-  `AsyncContext` propagation.
+  `BroadcastChannel` delivery and structured-clone isolation.
 - `examples/secure_worker.exs`, demonstrating capability handover with a
   private `MessagePort` and a secret-holding worker.
 - `Web.structured_clone/1` and `Web.structured_clone/2`, backed by
@@ -3373,6 +3372,111 @@ All notable changes to this project are documented in this file.
   approximately 40 MiB at most for the `br` codings of a response. Text
   with long copies decodes up to 25% slower (450 to 340 MB/s); usual text
   (55 MB/s) decodes at the same speed. (audit L-12)
+- The lock manager of the Web Locks API ignores a message that it does
+  not expect: a `:DOWN` message of a monitor that it did not make, an
+  abort message that its signal did not send, a call or a cast that it
+  does not know, and a request, a release, or another message with the
+  wrong form. Before, one such message
+  stopped the lock manager. Its supervisor started a new lock manager,
+  which did not know the held locks: a callback of the old lock manager
+  held a lock, and a callback of the new lock manager got the same
+  exclusive lock. After 4 such messages in 1 s, `Web.Supervisor` stopped.
+  Now the lock manager stays with its state. Also, the process of each
+  callback has a link to the lock manager and records its lock: when the
+  lock manager stops, a callback that does not trap exits stops, and a
+  new lock manager grants no lock until each callback of the old lock
+  manager released its lock or stopped. Thus two callbacks never hold the
+  same exclusive lock. A request that waited in the old lock manager
+  stays pending. The specification `tla/WebLocks.tla` has the design
+  (audit M-6).
+- The lock manager does not wait for the process of the signal of a
+  request. Before, it made a call to the signal process for each request
+  with a signal: a signal process that did not answer stopped all the
+  lock requests of the node for 9.95 s, and then the request rejected
+  with an `"AbortError"`, but the signal did not abort. Now the lock
+  manager sends the subscription and gets the answer later as a message:
+  the other requests do not wait, and a signal that does not answer stops
+  only its own request. The calling process checks if the signal aborted,
+  as the steps of `request()` in the Standard specify, and the promise
+  rejects at once (audit M-8).
+- A `Web.CountingGovernor` removes a waiter that aborts or stops in
+  constant time. Before, each removal read the full queue: the stop of
+  20,000 waiters cost 24.9 times the time of 5,000. Now the cost grows as
+  the count: the abort of 20,000 waiters costs 1.34 million reductions of
+  the governor, and of 5,000, 0.33 million (4.0 times). The queue keeps
+  the reference of a waiter that went away until a grant comes to it, or
+  until the queue has more such references than waiters. Also, the
+  governor ignores a cast, a call, or an acquisition that it does not
+  know. Before, one such cast stopped the governor: its waiters rejected,
+  and its tokens went away (audit M-12).
+- The process of a `Web.WebSocket`, of a `Web.WebSocketStream`, and of a
+  `Web.EventSource` takes a request only with the cells of its handle,
+  or from its own streams and event loop. Before, each process that had
+  its pid (for example from the children of `Web.HandleSupervisor`) could
+  send frames with any opcode and with RSV bits, send a close frame with
+  the code 1006 and a payload of 302 bytes, close an event source, steal
+  the end of a pull of the readable stream, and stop the process with the
+  message of an event loop. Forged sends made `bufferedAmount`
+  18446744073709551570. Now the process ignores such messages and each
+  call that it does not know, and the writer subtracts from
+  `bufferedAmount` at most its value: it never goes below 0. The
+  specification `tla/WebSocket.tla` has the forged send. The listeners of
+  each event target of the library are still open to each process that
+  has the pid of the target (audit L-18).
+- The store of the URLs of `URL.create_object_url/1` removes the URLs of
+  a process only for the `:DOWN` message of its own monitor of that
+  process, and ignores each other message, call, or cast that it does not
+  know. Before, a forged `:DOWN` message revoked all the URLs of a
+  process that was alive, and an unknown message or call stopped the
+  store: all the URLs of the node went away. The scope of `:pg` of
+  `Web.BroadcastChannel` ignores a message, a call, or a cast that it
+  does not know, and a `:DOWN` message of a monitor that it did not make.
+  Before, one such message stopped the scope: the channels of the node
+  got no more messages. For the two processes, 4 such messages in 5
+  seconds stopped `Web.Supervisor` (audit check, new problem 4).
+- The promises `opened` and `closed` of a `Web.WebSocketStream` and of a
+  socket of `Web.connect/2` stop after the linger time of each promise
+  (`config :web, linger: ms`), as the other promises. Before, they kept
+  their outcome until the holder stopped: after the linger time, each
+  closed socket left 2 processes, and 300 sockets left 600 processes.
+  Now no process stays. Keep the awaited value, not the promise, when
+  you need the value later (audit M-14).
+- A `Web.MessagePort` gives each message to its listeners one time, also
+  when a different process sends messages to the process of the port.
+  Before, the answer of the listener process had the number of the item,
+  from a counter: a process with no handle sent each number, and one
+  posted message came 42 times. Now each item has a new reference as its
+  tag, and the port takes an answer only with the tag of the item that
+  the listener process has. The specification `tla/MessagePort.tla` has
+  the answers of other processes (audit M-13).
+- The listeners of a `Web.MessagePort` and of a `Web.BroadcastChannel` run
+  in the empty `Web.AsyncContext`, as the section "Web integration" of the
+  AsyncContext proposal specifies for the events of `MessagePort` and of
+  `BroadcastChannel`. Before, a message took the snapshot of the sender:
+  each listener got the values of the variables of the sender, its abort
+  signal (a `Web.Request` that a listener made had the aborted signal of
+  the sender), and its `Logger` metadata in the place of the metadata of
+  the receiver. Now the metadata of `Logger` in a listener is the metadata
+  of the process that made the port or the channel, and a message does not
+  carry a snapshot. Code that read a variable of the sender in a listener
+  must put the value in the message: see the README and
+  `examples/cluster_auth_sync.exs` (audit L-8).
+- The documentation of `Web.WebSocket` and the README tell that on a
+  `ws:` URL the user and the password of the URL go as cleartext in the
+  authentication fetch after a 401. The behavior does not change: the
+  WebSockets Standard changes `ws:` to `http:`, and the steps of the Fetch
+  Standard for the credentials do not examine the scheme. Put credentials
+  only in a `wss:` URL. Node.js 22 (undici) never sends the credentials
+  of the URL (audit first pass Informational 5).
+- The documentation of `Web.MessagePort` and the README tell that the
+  queue of a port has no limit, and that `post_message/3` does not wait,
+  as in the HTML Standard. The library adds no setting for a limit: a
+  limit that drops or refuses a message is not in the Standard, and a
+  sender that waits for the other port can wait with no end (two
+  listeners that send to each other, or a port that does not start). The
+  documentation gives two ways to get backpressure: a transferred
+  `Web.ReadableStream`, or an answer for each message (audit second pass
+  Informational 1).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

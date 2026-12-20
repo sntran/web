@@ -214,6 +214,9 @@ defmodule Web.AbortSignal do
       :ok
   """
 
+  # A signal process is not a child of a supervisor: `child_spec/1` of
+  # `use GenServer` is not part of the API.
+  @doc false
   use GenServer
 
   alias Web.AbortSignal.Reasons

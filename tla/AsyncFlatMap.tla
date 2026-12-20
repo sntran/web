@@ -7,32 +7,40 @@
 (* sequence of their reads. An "outer" job reads the source, runs the       *)
 (* mapper, and gives the next inner iterator: a generation. Only one outer  *)
 (* job runs at a time, and only when no inner iterator is open. When an     *)
-(* inner iterator is open, each entry with no job gets an "inner" job: a    *)
-(* read of that iterator, at the same time as the other reads.              *)
+(* inner iterator is open, an entry with no job gets an "inner" job: a read *)
+(* of that iterator, at the same time as the other reads. The reads of the  *)
+(* open inner iterator that run are fewer than its window: max(First, the   *)
+(* values that it gave). Thus a new inner iterator gets one read, and each  *)
+(* value after the first lets two reads start ("slow start").               *)
 (*                                                                          *)
 (* An inner read that gives the end removes its job, and each later job of  *)
-(* its generation: their entries get later values. An inner read that      *)
-(* fails waits ("deferred") while a read of the same generation before it  *)
-(* can still give the end. The first job gives its result to the first     *)
-(* entry. An error closes the source before its entry gets it. return()    *)
-(* closes the open inner iterator and the source when the calls before it  *)
-(* have their results.                                                      *)
+(* its generation: their entries get later values. An inner read that fails *)
+(* waits ("deferred") while a read of the same generation before it can     *)
+(* still give the end. The first job gives its result to the first entry.   *)
+(* An error closes the source before its entry gets it. return() closes the *)
+(* open inner iterator and the source when the calls before it have their   *)
+(* results.                                                                 *)
 (*                                                                          *)
-(* The iterators answer each read with each outcome, in each sequence. The *)
+(* The iterators answer each read with each outcome, in each sequence. The  *)
 (* module shows that each call gets the result of a sequential run on the   *)
-(* same answers (SeqRun), that the reads of one inner iterator run at the same *)
-(* time, that the source is read only after the end of the inner iterator, *)
-(* and that return() closes the inner iterator of the last value.          *)
+(* same answers (SeqRun), that the reads of one inner iterator run at the   *)
+(* same time up to its window, that the reads of an inner iterator that     *)
+(* give the end are at most its window, that the source is read only after  *)
+(* the end of the inner iterator, and that return() closes the inner        *)
+(* iterator of the last value.                                              *)
 (*                                                                          *)
 (* The constant Bug is "none" for the design. Each other value removes one  *)
-(* rule of the design. The value "one_at_a_time" is the behavior before    *)
-(* this design: one read at a time.                                         *)
+(* rule of the design. The value "one_at_a_time" is the behavior before the *)
+(* concurrent reads: one read at a time. The value "no_slow_start" is the   *)
+(* behavior before the window: each entry with no job gets a read at once   *)
+(* (audit L-34).                                                            *)
 EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS
     Calls,      \* the calls of the users: each is one next() or one return()
     Inners,     \* the number of the inner iterators that the source can give
     MaxJobs,    \* a bound of the jobs of the model
+    First,      \* the window of a new inner iterator: 1 in the code
     Bug         \* "none", or the name of a rule to remove
 
 JobIds == 1..MaxJobs
@@ -110,6 +118,19 @@ Started == 1..njobs
 Unstarted == Len(waiting) - Len(jobs)
 
 OuterRunning == \E j \in Range(jobs) : kind[j] = "outer"
+
+\* The reads of the inner iterator g that run.
+InFlight(g) ==
+    Cardinality({j \in Range(jobs) : kind[j] = "inner" /\ gen[j] = g /\ st[j] = "running"})
+
+\* The answers of the inner iterator g with the outcome o.
+Answers(g, o) == Cardinality({j \in Started : kind[j] = "inner" /\ gen[j] = g /\ ans[j] = o})
+
+\* The reads of the inner iterator g that can run at the same time: First,
+\* and then one for each value that it gave. The code has First = 1. A model
+\* with First = 2 has two reads of one inner iterator at the same time with
+\* fewer calls: it examines the rules for an end and an error of such reads.
+Window(g) == IF Answers(g, "value") > First THEN Answers(g, "value") ELSE First
 
 -----------------------------------------------------------------------------
 \* The result of a sequential run on the same answers
@@ -228,13 +249,17 @@ StartOuter ==
                    accepting, completed, alive>>
 
 \* A read of the open inner iterator for the first entry with no job, at
-\* the same time as the other reads.
+\* the same time as the other reads, when the reads that run are fewer than
+\* the window.
 StartPull ==
     /\ alive /\ ~completed
     /\ Unstarted > 0
     /\ ~OuterRunning
     /\ inner # 0 /\ ~failed
     /\ Bug = "one_at_a_time" => \A j \in Range(jobs) : kind[j] # "inner" \/ gen[j] # inner
+    /\ CASE Bug = "no_slow_start" -> TRUE
+         [] Bug = "no_growth" -> InFlight(inner) < First
+         [] OTHER -> InFlight(inner) < Window(inner)
     /\ njobs < MaxJobs
     /\ njobs' = njobs + 1
     /\ jobs' = Append(jobs, njobs + 1)
@@ -451,11 +476,19 @@ InOrder ==
             => answer[d] # "none"
 
 \* The reads of an open inner iterator run at the same time: an entry with
-\* no job can get a read at once.
+\* no job gets a read at once when the reads that run are fewer than the
+\* window.
 Eager ==
     (alive /\ ~completed /\ Unstarted > 0 /\ ~OuterRunning /\ inner # 0 /\ ~failed
-     /\ njobs < MaxJobs)
+     /\ njobs < MaxJobs /\ InFlight(inner) < Window(inner))
         => ENABLED StartPull
+
+\* The cost (audit L-34): the reads of an inner iterator that give the end
+\* are at most its window: max(First, its values), whatever the count of the
+\* calls. Thus with First = 1, the reads of the inner iterators that give
+\* the end are at most (their values) + (their count), and not (the calls) *
+\* (their count).
+FewEnds == \A g \in 1..Inners : Answers(g, "done") <= Window(g)
 
 \* The source is read again only after an end of the inner iterator before.
 SourceLazy ==

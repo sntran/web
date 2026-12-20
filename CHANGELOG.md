@@ -2922,6 +2922,17 @@ All notable changes to this project are documented in this file.
   of a proxy to `CONNECT` (`{:proxy, :headers_timeout}`, also with
   `connect_timeout: :infinity`), and to each fetch of `Web.EventSource`.
   The specification `tla/HeadersTimeout.tla` has the design.
+- `Web.connect/2` parses the host of the address with the host parser of
+  the URL Standard, in each form of the address: the text `"host:port"`,
+  the map, and the keyword list. A host that the parser refuses raises a
+  `SocketError`, and the socket connects to the host that the parser gives
+  (`"Example.COM"` is `"example.com"`). Before, the map and the keyword
+  list accepted each binary, and the text accepted each byte before the
+  first `:`: with a proxy for `:tcp`, a host with CR and LF put header
+  lines and a second request in the request `CONNECT`, before the header
+  `Proxy-Authorization` with the credentials of the proxy. The request
+  `CONNECT` of the proxy also refuses a host with CR, LF, NUL, or a space
+  (`{:proxy, :invalid_host}`), as a second guard. (audit M-4)
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

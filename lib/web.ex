@@ -496,15 +496,20 @@ defmodule Web do
   API of WinterTC.
 
   `address` is a string `"host:port"`, or a `SocketAddress`: a map or a
-  keyword list with `:hostname` and `:port`. The options are the members
+  keyword list with `:hostname` and `:port`. The host parser of the URL
+  Standard parses the host: a domain, an IPv4 address, or an IPv6 address
+  (with brackets in the string). The socket connects to the host that the
+  parser gives, for example `"example.com"` for `"Example.COM"`. The
+  options are the members
   of `SocketOptions`: `:secure_transport` (`"off"`, the default, `"on"`,
   or `"starttls"`), `:allow_half_open`, `:sni`, and `:alpn`. See
   `Web.Socket` for each member and for the settings of the application. A
   dictionary of Web IDL ignores each other member.
 
   Raises a `SocketError` (a `Web.TypeError`) for an address or an option
-  that is not valid. The socket connects after the call: see the promise
-  `opened`.
+  that is not valid, for example a host that the URL parser refuses, such
+  as a host with a space, CR, or LF. The socket connects after the call:
+  see the promise `opened`.
   """
   @spec connect(String.t() | map() | keyword(), map() | keyword()) :: Web.Socket.t()
   def connect(address, options \\ %{}) do

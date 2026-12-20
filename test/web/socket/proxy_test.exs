@@ -475,6 +475,19 @@ defmodule Web.Socket.ProxyTest do
                List.duplicate("CONNECT [::1]:7 HTTP/1.1\r\nHost: [::1]:7\r\n\r\n", 2)
     end
 
+    # Audit M-4, the second guard: `Web.connect/2` refuses such a host
+    # first.
+    test "sends no request for a host with CR, LF, NUL, or a space" do
+      proxy = TestProxy.start(answer: "HTTP/1.1 200 OK\r\n\r\n")
+      route = Proxy.parse("http://user:secret@127.0.0.1:#{proxy.port}")
+
+      for host <- ["a\r\nX-Injected: yes", "a\nb", "a\rb", "a\0b", "a b"] do
+        assert Proxy.connect(route, host, 7, []) == {:error, {:proxy, :invalid_host}}
+      end
+
+      assert TestProxy.heads(proxy) == []
+    end
+
     test "a peer that sends first: its bytes in the packet of the answer stay" do
       {origin, _listener} = echo_server("220 ready\r\n")
       proxy = TestProxy.start(greeting: true, routes: %{"origin.test:25" => origin})

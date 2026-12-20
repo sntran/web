@@ -4,6 +4,7 @@ defmodule Web.FetchProxyTest do
   # start the connection pools again, thus they do not run at the same time
   # as other tests.
   use ExUnit.Case, async: false
+  use ExUnitProperties
   use Web
 
   alias Web.Dispatcher.HTTP.Conn
@@ -353,6 +354,86 @@ defmodule Web.FetchProxyTest do
       upgraded_reader = Web.ReadableStream.get_reader(upgraded.readable)
       assert read_all(upgraded_reader, "") == "250 secure\r\n"
       assert TestProxy.heads(proxy) == [connect_head("localhost:#{port}")]
+    end
+
+    # Audit M-4: a host with CR and LF put header lines and a second
+    # request in the request `CONNECT`, before the credentials of the
+    # proxy.
+    test "refuses a host that the URL parser refuses, in each form of the address" do
+      proxy = TestProxy.start(refuse: true)
+      set_env(:proxy, tcp: "http://user:secret@127.0.0.1:#{proxy.port}")
+      injected = "x HTTP/1.1\r\nX-Injected yes\r\n\r\nGET /admin HTTP/1.1\r\nY"
+
+      for host <- [injected, "a\nb", "a\rb", "a\0b", "a b", "a/b", "a@b", "[a]", "a%0d%0ab", ""],
+          address <- [
+            "#{host}:80",
+            %{hostname: host, port: 80},
+            [hostname: host, port: 80],
+            %{"hostname" => host, "port" => 80}
+          ] do
+        assert_raise TypeError, ~r/SocketError: invalid address/, fn -> Web.connect(address) end
+      end
+
+      assert TestProxy.heads(proxy) == []
+    end
+
+    test "sends the host that the URL parser gives" do
+      proxy = TestProxy.start(refuse: true)
+      set_env(:proxy, tcp: proxy.url)
+
+      for {address, authority} <- [
+            {"Example.COM:80", "example.com:80"},
+            {"0x7f.1:80", "127.0.0.1:80"},
+            {"[0:0::1]:80", "[::1]:80"},
+            {%{hostname: "::1", port: 80}, "[::1]:80"},
+            {[hostname: "ex%61mple.test", port: 7], "example.test:7"}
+          ] do
+        socket = Web.connect(address)
+
+        assert {:rejected, %TypeError{cause: {:proxy, {:status, 403}}}} =
+                 Promise.wait(socket.opened)
+
+        assert List.last(TestProxy.heads(proxy)) == connect_head(authority)
+      end
+    end
+
+    property "the request CONNECT has one line for the host, and a host of the URL parser" do
+      proxy = TestProxy.start(refuse: true)
+      set_env(:proxy, tcp: proxy.url)
+      chars = ~c"aZ09.-_:@/[]% \r\n\0\t#?\\"
+
+      check all(
+              host <- string(chars, max_length: 12),
+              form <- member_of([:text, :map, :keyword]),
+              max_runs: 200
+            ) do
+        address =
+          case form do
+            :text -> "#{host}:80"
+            :map -> %{hostname: host, port: 80}
+            :keyword -> [hostname: host, port: 80]
+          end
+
+        heads = TestProxy.heads(proxy)
+
+        try do
+          Web.connect(address)
+        rescue
+          error in TypeError -> assert error.message == "SocketError: invalid address"
+        else
+          socket ->
+            assert {:rejected, _error} = Promise.wait(socket.opened)
+            assert [head] = TestProxy.heads(proxy) -- heads
+
+            assert ["CONNECT " <> request_line, "Host: " <> authority, "", ""] =
+                     String.split(head, "\r\n")
+
+            assert request_line == authority <> " HTTP/1.1"
+            name = String.replace_suffix(authority, ":80", "")
+            refute String.contains?(name, ["\r", "\n", "\0", " ", "/", "@"])
+            assert Web.URL.hostname(Web.URL.new("http://#{name}/")) == name
+        end
+      end
     end
   end
 

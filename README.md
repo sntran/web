@@ -888,7 +888,11 @@ Socket.close(socket)
 ```
 
 An IPv6 address has brackets, as in a URL: `Web.connect("[::1]:8080")`, or
-`Web.connect(%{hostname: "::1", port: 8080})`. For a name, the socket
+`Web.connect(%{hostname: "::1", port: 8080})`. The host parser of the URL
+Standard parses the host of each form of the address, and the socket
+connects to the host that it gives (`"Example.COM"` is `"example.com"`). A
+host that the parser refuses, for example a host with a space, CR, LF,
+`/`, or `@`, raises a `SocketError`. For a name, the socket
 connects to each IPv4 address in sequence, and then to each IPv6 address,
 as `fetch` does. The socket sends each write at once (the option `nodelay`
 of TCP). The socket reads its connection only when the readable side wants

@@ -107,6 +107,12 @@ defmodule Web.Socket do
       and the socket does not know the address of the host. The
       `local_address` is the local address of the connection to the proxy.
 
+  The host parser of the URL Standard parses the host of the address: a
+  domain, an IPv4 address, or an IPv6 address. The socket connects to the
+  host that the parser gives. A host that the parser refuses, for example
+  a host with a space, CR, or LF, makes `Web.connect/2` raise a
+  `SocketError`.
+
   The socket connects to each IPv4 address of a name in sequence, and then
   to each IPv6 address, until one address accepts the connection.
 
@@ -137,6 +143,9 @@ defmodule Web.Socket do
   @readable_hwm 65_536
 
   @secure_transports ["off", "on", "starttls"]
+
+  # The forbidden host code points of the URL Standard.
+  @forbidden_host_code_points [0x00, ?\t, ?\n, ?\r, ?\s] ++ ~c"#/:<>?@[\\]^|"
 
   @typedoc "A handle to one socket. The fields `address`, `token`, and `flags` are private."
   @type t :: %__MODULE__{
@@ -1047,8 +1056,9 @@ defmodule Web.Socket do
   # An IPv6 address in the text of an address has brackets, as in a URL:
   # `"[::1]:8080"`.
   defp normalize_address!(address) when is_binary(address) do
-    with {host, port_text} when host != "" and port_text != "" <- split_address(address),
-         {port, ""} when port in 0..65_535 <- Integer.parse(port_text) do
+    with {host, port_text} when port_text != "" <- split_address(address),
+         {port, ""} when port in 0..65_535 <- Integer.parse(port_text),
+         {:ok, host} <- parse_host(host) do
       {host, port}
     else
       _invalid -> raise socket_error("invalid address")
@@ -1072,15 +1082,59 @@ defmodule Web.Socket do
 
     port = Map.get(address, :port) || Map.get(address, "port")
 
-    if is_binary(host) and is_integer(port) and port in 0..65_535 do
+    with true <- is_binary(host) and is_integer(port) and port in 0..65_535,
+         {:ok, host} <- parse_host(host) do
       {host, port}
     else
-      raise socket_error("invalid address")
+      _invalid -> raise socket_error("invalid address")
     end
   end
 
   defp normalize_address!(_address) do
     raise socket_error("invalid address")
+  end
+
+  # The Sockets API has no parser for the host of an address. The host
+  # parser of the URL Standard gives the host: a domain, an IPv4 address,
+  # or an IPv6 address in brackets. Thus `connect` and `fetch` accept the
+  # same hosts, and the socket connects to the host that the parser gives,
+  # for example `"example.com"` for `"Example.COM"`. A `SocketAddress` can
+  # also have an IPv6 address with no brackets, such as `"::1"`.
+  #
+  # A host that the URL parser refuses is not valid. Before the parse, a
+  # host with a forbidden host code point (for example CR, LF, NUL, a
+  # space, `/`, `@`, or `:`) is not valid: the URL parser removes a tab or
+  # a newline, and it reads `/` or `@` as the end of a host. Without this
+  # check, CR and LF put lines in the request `CONNECT` to a proxy.
+  defp parse_host(host) do
+    text = if ipv6_text?(host), do: "[" <> host <> "]", else: host
+
+    with true <- String.valid?(text) and host_text?(text),
+         %Web.URL{} = url <- Web.URL.parse("http://" <> text <> "/") do
+      {:ok, Web.URL.hostname(url)}
+    else
+      _invalid -> :error
+    end
+  end
+
+  # An IPv6 address with no brackets has `:`, and only hexadecimal digits,
+  # `:`, and `.`.
+  defp ipv6_text?(host),
+    do: String.contains?(host, ":") and ipv6_chars?(host)
+
+  defp ipv6_chars?(text),
+    do: text |> :binary.bin_to_list() |> Enum.all?(&(&1 in ~c"0123456789abcdefABCDEF:."))
+
+  defp host_text?("[" <> rest) do
+    case :binary.split(rest, "]") do
+      [address, ""] -> address != "" and ipv6_chars?(address)
+      _other -> false
+    end
+  end
+
+  defp host_text?(text) do
+    text != "" and
+      not (text |> :binary.bin_to_list() |> Enum.any?(&(&1 in @forbidden_host_code_points)))
   end
 
   defp split_address("[" <> rest) do

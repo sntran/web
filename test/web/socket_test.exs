@@ -956,6 +956,19 @@ defmodule Web.SocketTest do
     for address <- ["[::1", "[::1]8080", "::1:8080"] do
       assert_raise TypeError, ~r/SocketError: invalid address/, fn -> Web.connect(address) end
     end
+
+    # The host parser of the URL Standard refuses the host (audit M-4).
+    for host <- ["", "a b", "a\r\nb", "a/b", "a@b", "[1.2.3.4]", "[::1", "1.2.3.4.5", <<0xFF>>],
+        address <- ["#{host}:80", %{hostname: host, port: 80}, [hostname: host, port: 80]] do
+      assert_raise TypeError, ~r/SocketError: invalid address/, fn -> Web.connect(address) end
+    end
+  end
+
+  test "connect uses the host that the URL parser gives" do
+    {port, _task} = start_tcp_server(&wait_for_tcp_stop_or_close/1)
+    socket = Web.connect(%{hostname: "LocalHost", port: port})
+    assert_opened_remote(socket, "localhost:#{port}")
+    assert await(Socket.close(socket)) == nil
   end
 
   test "connect raises for invalid option types" do

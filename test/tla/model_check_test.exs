@@ -1023,6 +1023,15 @@ defmodule Web.TLA.ModelCheckTest do
         "CancelClosesConnection"
       )
     end
+
+    # The fault of a version before: the holder did not monitor the process
+    # of a read of all the bytes, and read the full body after its stop.
+    test "a holder that reads the body for a read of all the bytes that stopped is found" do
+      assert_violates(
+        SpecModel.check("ResponseBody", bug("taker_unwatched")),
+        "TakerStopEndsReads"
+      )
+    end
   end
 
   describe "ConnectionPool" do
@@ -1060,6 +1069,40 @@ defmodule Web.TLA.ModelCheckTest do
 
     test "a pool that stops with connections in use is found" do
       assert_violates(SpecModel.check("ConnectionPool", bug("stop_in_use")), "SlotsMatch")
+    end
+
+    # The fault of a version before: a request waited with no time limit,
+    # and a server that kept the connections of the origin kept it.
+    test "a wait with no time limit is found" do
+      assert_violates(SpecModel.check("ConnectionPool", bug("no_wait_limit")), "WaitersServed")
+    end
+
+    test "a process that waits for a pool that stopped with a failure is found" do
+      assert_violates(SpecModel.check("ConnectionPool", bug("crash_unwatched")), "QueueMatch")
+    end
+  end
+
+  describe "RequestRetry" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("RequestRetry"))
+    end
+
+    # RFC 9110, section 9.2.2: the server can have done the first attempt.
+    test "a request that is not idempotent and goes again after its write is found" do
+      assert_violates(SpecModel.check("RequestRetry", bug("retry_after_write")), "AtMostOnce")
+    end
+
+    # A server that closes each idle connection of the pool gets the
+    # request one time for each connection.
+    test "new attempts with no limit are found" do
+      assert_violates(SpecModel.check("RequestRetry", bug("no_retry_limit")), "RetryLimit")
+    end
+
+    test "a request that the server did not get and that does not go again is found" do
+      assert_violates(
+        SpecModel.check("RequestRetry", bug("idempotent_only")),
+        "FailsOnlyWhenUnsafe"
+      )
     end
   end
 

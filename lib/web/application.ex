@@ -249,6 +249,30 @@ defmodule Web.Application do
     end
   end
 
+  @default_pool_timeout 300_000
+
+  @doc false
+  # The time that a request of `Web.fetch/2` waits for a connection of the
+  # pool of its origin, in milliseconds, from the setting `:pool_timeout`:
+  # 300000 ms by default, the same as `:headers_timeout`, or `:infinity`
+  # for no limit. The wait occurs when the 25 connections of the origin are
+  # in use. At the limit, the request stops its wait, and the fetch rejects
+  # with the cause `:pool_timeout`. See `Web.Dispatcher.HTTP.Exchange` and
+  # `tla/ConnectionPool.tla`. Raises `ArgumentError` for a value that is not
+  # a positive integer or `:infinity`.
+  @spec pool_timeout() :: pos_integer() | :infinity
+  def pool_timeout do
+    case Application.get_env(:web, :pool_timeout, @default_pool_timeout) do
+      time when (is_integer(time) and time > 0) or time == :infinity ->
+        time
+
+      time ->
+        raise ArgumentError,
+              "The setting :pool_timeout of :web must be a positive integer or " <>
+                ":infinity, got: #{inspect(time)}"
+    end
+  end
+
   @doc false
   # The time limit of the response head of a request, in milliseconds,
   # from the setting `:headers_timeout`: 300000 ms by default, as

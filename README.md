@@ -494,7 +494,10 @@ A read of all the bytes, for example `Web.Response.text/1`, keeps all the
 decoded body in memory. A small compressed body can expand much: for
 example, 75 bytes of brotli can give 80 MiB. The setting `:max_body_size`
 limits these reads. A stream read has no limit, because it has
-backpressure.
+backpressure. A read of all the bytes has no backpressure: when the
+process of the read stops, for example because the caller of `text/1`
+stops, the process of the request stops the body and closes the
+connection. It does not read the rest of the body.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
@@ -558,19 +561,21 @@ the metadata: `sha256`, `sha384`, or `sha512`. Else the fetch gives a
 network error. Metadata with no known algorithm gives no check.
 
 `fetch` has no time limit for a full request, as in the Fetch Standard. Use
-`AbortSignal.timeout/1` for that limit. Four settings limit the wait for
+`AbortSignal.timeout/1` for that limit. Five settings limit the wait for
 the network:
 
 | Setting                             | Default   | Time                                                              |
 | ----------------------------------- | --------- | ----------------------------------------------------------------- |
 | `config :web, connect_timeout: ms`  | 10000 ms  | To open a connection: the look-up, the connects, and TLS.         |
 | `config :web, headers_timeout: ms`  | 300000 ms | From the send of the request to the end of the final head.        |
+| `config :web, pool_timeout: ms`     | 300000 ms | To wait for a free connection of the pool of the origin.          |
 | `config :web, receive_timeout: ms`  | 300000 ms | To wait for the next message: a part of the head or of the body.  |
 | `config :web, send_timeout: ms`     | 30000 ms  | To send bytes that the server does not take.                      |
 
 A request that fails for one of these limits rejects with `Web.TypeError`.
-The field `cause` is `:headers_timeout` for the limit of the head, and
-`:timeout` for the other limits. The value `:infinity` removes a limit.
+The field `cause` is `:headers_timeout` for the limit of the head,
+`:pool_timeout` for the wait for a connection of the pool, and `:timeout`
+for the other limits. The value `:infinity` removes a limit.
 Each message of the network starts the receive timeout again. The limit
 of the head is `headersTimeout` of undici: it starts one time, when the
 request (with its body) is on the network. An interim response (1xx), a
@@ -612,17 +617,28 @@ not follow the grammar of RFC 9110. A TLS connection that offers HTTP/2
 suites that RFC 9113 prohibits for HTTP/2.
 
 Each origin (a scheme, a host, and a port) has a pool of 25 connections. A
-request waits for a free connection with no time limit, as in a browser,
-and its signal stops the wait. The process of the request owns the socket
+request waits for a free connection. Its signal stops the wait, and the
+setting `:pool_timeout` limits it: a browser has no such limit, but a
+server that keeps the 25 connections must not keep the other requests of
+the origin for all time. A pool that stops with a failure, for example at
+the stop of the application, rejects the requests that wait with
+`Web.TypeError`. The process of the request owns the socket
 while the response comes, thus no other process is between the network
 and the response. With `[:http2]`, one process of the origin owns the
 shared connection. With `[:http1, :http2]`, the first new connection of a
 TLS origin that selects HTTP/2 becomes the shared connection, and the next
 requests of the origin use it. A request on an idle connection that the
-server closed, and a request that an HTTP/2 server did not process, go
-again on a new connection. A request with a body from a stream does not go
-again, except when the shared connection stopped before it took the
-request: the body starts only when the shared connection took the request.
+server closed goes again one time at most, on a different connection. RFC
+9110 (section 9.2.2) tells that the server can have done a request that it
+read before its close. Thus a request with a method that is not idempotent
+(not GET, HEAD, OPTIONS, PUT, or DELETE), for example POST, goes again only
+when no byte of it went on the network: the socket of the connection was
+closed before the write. Else the fetch rejects with `Web.TypeError`. A
+request that an HTTP/2 server did not process goes again on a new
+connection, with each method (see below). A request with a body from a
+stream does not go again, except when the shared connection stopped before
+it took the request: the body starts only when the shared connection took
+the request.
 
 An idle connection of a pool closes after the idle time, as RFC 9112
 (section 9.6) permits. A pool with no connection in use and no request that
@@ -2137,8 +2153,9 @@ easy to make and hard to find with an example test:
 | `FormDataParser.tla` | The live parser of a multipart form: each call gets an answer and does not wait for the reader of a file, each file keeps its bytes, a file part ends, and a file stream starts only for a caller of the file and stops when the iteration goes past it. |
 | `AbortSignal.tla`    | Subscriptions, the abort message, and the stop of a signal. |
 | `LazySignal.tla`     | The signal of a request: no process until a listener needs one, one process for all the copies, and the listener of each copy runs at the abort. |
-| `ResponseBody.tla`   | The body that a request holds: all its chunks, or an error. |
-| `ConnectionPool.tla` | The connections of an origin, and the slots of a counting governor: the limit, the queue, the stops, the idle time, and a request that comes after the stop of its pool. |
+| `ResponseBody.tla`   | The body that a request holds: all its chunks, or an error, and no read of the body after the stop of the process of a read of all the bytes. |
+| `ConnectionPool.tla` | The connections of an origin, and the slots of a counting governor: the limit, the queue, the stops, the idle time, a request that comes after the stop of its pool, the time limit of a wait, and a pool that stops with a failure. |
+| `RequestRetry.tla`  | The new attempts of a request after the failure of an idle connection: a request with a method that is not idempotent goes to the server one time at most, one new attempt at most, and a failure only when a new attempt is not safe or is over the limit. |
 | `RequestFraming.tla` | A request body from a stream with a `Content-Length` of the caller: no byte after the length, a request that fails closes its connection, a connection in the pool is at the end of a request, `Connection: close` is not used again, and each request ends. |
 | `SocketFlow.tla`     | A request reads its socket one message at a time, at the limit. |
 | `DecoderWork.tla`    | The work of the content decoder of a request: one quantity of work for each message, one message `decode` at most in the mailbox, no read of the socket while the decoder has work, and an abort that waits for two messages at most. |

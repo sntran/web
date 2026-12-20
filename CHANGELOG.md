@@ -3196,6 +3196,52 @@ All notable changes to this project are documented in this file.
   parts of an application read different values from the same input. Now
   the two give `a=%EF%BF%BD`. The conversion of a query string occurs
   before the parse, as in the constructor of the URL Standard.
+- A read of all the bytes of a `fetch` response (`text/1`, `json/1`,
+  `bytes/1`, `array_buffer/1`, `blob/1`, and a fetch with `:integrity`)
+  stops the body when the process of the read stops, for example because
+  its caller stopped: the connection closes. Before, the process of the
+  request did not monitor the process of the read, and read the full body
+  into its memory with no backpressure for no reader: a server that sent
+  quickly put 37.6 MB in the process 6 seconds after the stop of the
+  caller, and a server that sent a byte now and then kept the process and
+  its socket for as long as it wanted. Now the process of the request
+  reads one message of its socket at most after that stop. The
+  specification `tla/ResponseBody.tla` has the design (audit H-4).
+- A request of `fetch` that waits for a connection of the pool of its
+  origin has a time limit, the new setting `config :web, pool_timeout: ms`
+  (300000 ms by default, `:infinity` for no limit). At the limit, the
+  fetch rejects with `Web.TypeError` and the cause `:pool_timeout`. Before,
+  the wait had no limit: a server that kept the 25 connections of its
+  origin with slow bodies kept each other request of the origin, and the
+  26th fetch still waited after 8 s. Now, with `pool_timeout: 3000`, it
+  rejects after 3 s. The specification `tla/ConnectionPool.tla` has the
+  design (audit L-3).
+- A request of `fetch` that waits for a connection of a pool that stops
+  with a failure, for example at the stop of the application, rejects with
+  `Web.TypeError` and the cause `{:connection_process_stopped, reason}`.
+  Before, the process of the request failed with `ArgumentError` when it
+  stopped its wait, and the caller got an error that told that the promise
+  is not available. The specification `tla/ConnectionPool.tla` has the
+  design (found in the check of audit L-3).
+- A request of `fetch` on an idle connection of the pool that the server
+  closed goes again one time at most, and a request with a method that is
+  not idempotent (RFC 9110, section 9.2.2: not GET, HEAD, OPTIONS, PUT, or
+  DELETE) goes again only when no byte of it went on the network. Before,
+  each method went again after each such failure, also after the server
+  read the request: with 25 idle connections that the server closed after
+  it read the request, one POST came to the server 26 times. Now it comes
+  one time, and the fetch rejects with `Web.TypeError`. A GET comes 2
+  times at most. A request that an HTTP/2 server did not process (RFC
+  9113, section 8.7) goes again as before. The specification
+  `tla/RequestRetry.tla` has the design (audit M-3).
+- An HTTP/2 connection uses a SETTINGS frame with many values of
+  SETTINGS_INITIAL_WINDOW_SIZE in a time that grows with the values plus
+  the streams. Before, each value changed the window of each stream: one
+  frame of 16 KB has 2,730 values, and 4 such frames on a connection with
+  400 streams took 611 ms of the process and 87.8 million reductions. Now
+  they take 14 ms and 0.3 million reductions. The client still checks
+  each value in its sequence (RFC 9113, sections 6.5.3 and 6.9.2), and
+  changes the windows one time (audit L-13).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

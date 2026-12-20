@@ -464,6 +464,140 @@ defmodule Web.Dispatcher.HTTPProcessTest do
     HTTPServer.start_link([:gate | response])
   end
 
+  describe "a read of all the bytes whose process stops" do
+    # The server sends the head and a part of the body when the test lets
+    # it, and then tells the test when the client closes the connection.
+    defp partial_server do
+      port =
+        HTTPServer.start_link(
+          [:gate, "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\ndata"],
+          false,
+          false,
+          self()
+        )
+
+      {port, "http://localhost:#{port}/"}
+    end
+
+    # Starts `fun` in a new process, and returns that process and the
+    # process of its request: the process that `RequestProcess.start/4`
+    # makes. The test traces the messages that the process of the request
+    # gets before the server sends the head: the read comes after the head.
+    defp start_caller(port, fun) do
+      pid =
+        spawn(fn ->
+          receive do: (:go -> :ok)
+          fun.()
+          receive do: (:never -> :ok)
+        end)
+
+      :erlang.trace(pid, true, [:procs, :set_on_spawn])
+      send(pid, :go)
+      request = request_process()
+      :erlang.trace(request, true, [:receive])
+      assert_receive {:http_server_gate, ^port, server}, 2_000
+      send(server, :go)
+      {pid, request}
+    end
+
+    defp request_process do
+      assert_receive {:trace, _parent, :spawn, child, {:erlang, :apply, [fun, []]}}, 2_000
+
+      case Function.info(fun, :module) do
+        {:module, Web.Dispatcher.RequestProcess} -> child
+        _other -> request_process()
+      end
+    end
+
+    # The process of the request has the request of the read in its
+    # mailbox.
+    defp assert_take(request) do
+      assert_receive {:trace, ^request, :receive, {:web_body, _ref, {:take, _tag, taker}}},
+                     2_000
+
+      taker
+    end
+
+    # The process of the request stops, and the server sees the close of
+    # the connection. The process of the request does not read the rest of
+    # the body for a reader that stopped.
+    defp assert_closed(request) do
+      monitor = Process.monitor(request)
+      assert_receive :http_client_closed, 2_000
+      assert_receive {:DOWN, ^monitor, :process, ^request, _reason}, 2_000
+    end
+
+    for function <- [:text, :json, :bytes, :array_buffer, :blob] do
+      test "closes the connection when the caller of #{function}/1 stops" do
+        {port, url} = partial_server()
+
+        {caller, request} =
+          start_caller(port, fn ->
+            response = Web.await(Web.fetch(url))
+            _read = apply(Web.Response, unquote(function), [response])
+          end)
+
+        _taker = assert_take(request)
+        Process.exit(caller, :kill)
+        assert_closed(request)
+      end
+
+      test "closes the connection when the promise of #{function}/1 stops" do
+        {port, url} = partial_server()
+        test = self()
+
+        {_caller, request} =
+          start_caller(port, fn ->
+            response = Web.await(Web.fetch(url))
+            send(test, {:read, apply(Web.Response, unquote(function), [response])})
+          end)
+
+        _taker = assert_take(request)
+        assert_receive {:read, read}, 2_000
+        Process.exit(read.pid, :kill)
+        assert_closed(request)
+      end
+    end
+
+    test "closes the connection when the caller of a fetch with integrity metadata stops" do
+      {port, url} = partial_server()
+      integrity = "sha256-" <> Base.encode64(:crypto.hash(:sha256, "datadata"))
+      {caller, request} = start_caller(port, fn -> Web.fetch(url, integrity: integrity) end)
+
+      _taker = assert_take(request)
+      Process.exit(caller, :kill)
+      assert_closed(request)
+    end
+
+    # The reader stopped before the process of the request handled the
+    # request of the read: the monitor gives the stop at once.
+    test "closes the connection when the reader stopped before its request was handled" do
+      {port, url} = partial_server()
+      test = self()
+
+      {caller, request} =
+        start_caller(port, fn ->
+          response = Web.await(Web.fetch(url))
+          send(test, :response)
+          receive do: (:read -> :ok)
+          send(test, {:read, Web.Response.text(response)})
+        end)
+
+      # The process of the request does not handle the request of the read
+      # while the test suspends it.
+      assert_receive :response, 2_000
+      :erlang.suspend_process(request)
+      send(caller, :read)
+      taker = assert_take(request)
+      assert_receive {:read, read}, 2_000
+      monitor = Process.monitor(taker)
+      Process.exit(read.pid, :kill)
+      assert_receive {:DOWN, ^monitor, :process, ^taker, _reason}, 2_000
+      :erlang.resume_process(request)
+      assert_closed(request)
+    end
+  end
+
   describe "a response with no body, or a redirect, before its end" do
     @stalled_no_body [
       "HTTP/1.1 205 Reset Content\r\nContent-Length: 10\r\n\r\nab",

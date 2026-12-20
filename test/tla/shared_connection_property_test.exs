@@ -16,7 +16,7 @@ defmodule Web.TLA.SharedConnectionPropertyTest do
   # 5.1.2). Thus Bandit can refuse that stream with REFUSED_STREAM. The
   # request goes again (section 8.7). A request that a GOAWAY frame gives
   # back goes again also. After `@max_refusals` new attempts that the
-  # server refused or gave back, the request fails: see `retry/2` in
+  # server refused or gave back, the request fails: see `retry/3` in
   # `Web.Dispatcher.HTTP.Exchange`, and ErrorOnlyAfterFailure in the model.
   use ExUnit.Case, async: false
   use ExUnitProperties

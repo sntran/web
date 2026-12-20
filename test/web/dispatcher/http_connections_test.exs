@@ -67,7 +67,19 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
     {:ok, server} = start_supervised({BanditServer, options}, id: id)
     {:ok, {_address, port}} = ThousandIsland.listener_info(server)
     scheme = Keyword.fetch!(options, :scheme)
-    %{server: id, port: port, base: "#{scheme}://localhost:#{port}"}
+    %{server: id, pid: server, port: port, base: "#{scheme}://localhost:#{port}"}
+  end
+
+  # The acceptor of a server: `Web.Test.BanditServer` starts one.
+  defp acceptor(%{pid: server}) do
+    pool = ThousandIsland.Server.acceptor_pool_supervisor_pid(server)
+
+    [acceptor] =
+      for {_id, supervisor, :supervisor, _modules} <- Supervisor.which_children(pool),
+          {:acceptor, pid, :worker, _modules} <- Supervisor.which_children(supervisor),
+          do: pid
+
+    acceptor
   end
 
   defp start_tls_server(options) do
@@ -306,6 +318,27 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       finish(tl(tl(busy)), tl(rest))
     end
 
+    # The server did not get the request: no byte of it went on the
+    # network. Thus a request with a method that is not idempotent goes
+    # again also (RFC 9110, section 9.2.2).
+    test "sends a POST request again when the socket of an idle connection closed before it",
+         context do
+      {busy, [first | rest]} = fill(context)
+      pool = pool(context)
+      waiting = fetch(context.base <> "/size", method: "POST", body: "data")
+      eventually(fn -> waiting(pool) == 1 end)
+
+      :erlang.suspend_process(waiting.pid)
+      send(first, :release)
+      eventually(fn -> port_of(waiting.pid) != nil end)
+      :erlang.port_close(port_of(waiting.pid))
+      :erlang.resume_process(waiting.pid)
+
+      send(hd(rest), :release)
+      assert await(Response.text(await(waiting))) == "4"
+      finish(tl(tl(busy)), tl(rest))
+    end
+
     test "gives back a connection that came after the abort of the request that waited",
          context do
       {busy, [first | rest]} = fill(context)
@@ -488,6 +521,124 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       assert_receive {:DOWN, ^monitor, :process, ^pool, :normal}, 2_000
       assert await(Response.text(await(promise))) == "ok"
       refute pool(context) == pool
+    end
+  end
+
+  describe "the wait for a connection of the pool" do
+    setup do
+      start_server()
+    end
+
+    test "has the limit of the setting pool_timeout, 300000 ms by default", context do
+      set_env(:pool_timeout, 1)
+      Application.delete_env(:web, :pool_timeout)
+      assert Web.Application.pool_timeout() == 300_000
+
+      for value <- [0, -1, 1.5, "300", :none] do
+        Application.put_env(:web, :pool_timeout, value)
+
+        assert %TypeError{cause: %ArgumentError{message: message}} =
+                 catch_exit(await(fetch(context.base <> "/")))
+
+        assert message ==
+                 "The setting :pool_timeout of :web must be a positive integer or " <>
+                   ":infinity, got: #{inspect(value)}"
+      end
+
+      # A request that gets a connection at once does not wait.
+      Application.put_env(:web, :pool_timeout, :infinity)
+      assert await(Response.text(await(fetch(context.base <> "/")))) == "ok"
+
+      # A request on the shared HTTP/2 connection does not use the pool,
+      # and the setting is checked also.
+      use_protocols([:http2])
+      Application.put_env(:web, :pool_timeout, 0)
+      assert %TypeError{cause: %ArgumentError{}} = catch_exit(await(fetch(context.base <> "/")))
+    end
+
+    test "rejects a request at the limit, and the pool removes it", context do
+      set_env(:pool_timeout, 50)
+      {busy, handlers} = fill(context)
+      pool = pool(context)
+
+      waiting = fetch(context.base <> "/")
+
+      assert %TypeError{cause: :pool_timeout, message: message} = catch_exit(await(waiting))
+      assert message == "fetch failed: no connection of the pool of the origin was free in time"
+      assert waiting(pool) == 0
+      assert slots(pool) == 25
+      finish(busy, handlers)
+    end
+
+    # The pool gives a slot for a new connection: the wait ends, and the
+    # connect has its own limit, the setting `:connect_timeout`. The test
+    # suspends the acceptor of the server, thus the TLS handshake waits.
+    test "ends when the request gets a slot for a new connection" do
+      trust_test_authority([:http1])
+      set_env(:pool_timeout, 60_000)
+      context = start_tls_server([])
+      {busy, [first | rest]} = fill(context)
+      pool = Pool.get(origin(context.port, :https))
+      waiting = fetch(context.base <> "/")
+      eventually(fn -> waiting(pool) == 1 end)
+      assert %{phase: :checkout, deadline: deadline} = exchange(waiting.pid)
+      assert is_integer(deadline)
+
+      acceptor = acceptor(context)
+      :erlang.suspend_process(acceptor)
+      send(first, :close)
+      eventually(fn -> exchange(waiting.pid).phase == :connect end)
+      assert exchange(waiting.pid).deadline == :infinity
+      :erlang.resume_process(acceptor)
+
+      assert await(Response.text(await(waiting))) == "ok"
+      finish(busy, rest)
+    end
+
+    # The pool gives a connection to the request after the end of its
+    # wait, and before it gets the cancel: the request gives the connection
+    # back. The pool does not handle its messages while the test suspends
+    # it.
+    test "gives back a connection that came after the end of the wait", context do
+      set_env(:pool_timeout, 50)
+      {busy, [first | rest]} = fill(context)
+      pool = pool(context)
+      waiting = fetch(context.base <> "/")
+      eventually(fn -> waiting(pool) == 1 end)
+
+      :ok = :sys.suspend(pool)
+      send(first, :release)
+
+      eventually(fn ->
+        match?({:messages, [{:checkin, _slot, _conn}]}, Process.info(pool, :messages))
+      end)
+
+      eventually(fn -> queue_length(pool) == 2 end)
+      assert {:messages, [_checkin, {:cancel, _pid, _slot}]} = Process.info(pool, :messages)
+      :ok = :sys.resume(pool)
+
+      assert %TypeError{cause: :pool_timeout} = catch_exit(await(waiting))
+      eventually(fn -> length(idle(pool)) == 1 and waiting(pool) == 0 and slots(pool) == 24 end)
+      finish(tl(busy), rest)
+    end
+
+    # The pool stops with a reason that is not `:normal`, for example at the
+    # stop of the application, while a request waits: the request rejects
+    # with a `TypeError`, and its process does not fail.
+    test "rejects a request when the pool stops with a failure", context do
+      {busy, handlers} = fill(context)
+      pool = pool(context)
+      waiting = fetch(context.base <> "/")
+      eventually(fn -> waiting(pool) == 1 end)
+
+      Process.exit(pool, :shutdown)
+
+      assert %TypeError{cause: {:connection_process_stopped, :shutdown}} =
+               catch_exit(await(waiting))
+
+      # The process of the request keeps the outcome for the linger time.
+      assert Process.alive?(waiting.pid)
+      finish(busy, handlers)
     end
   end
 
@@ -693,6 +844,17 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       fetch_first(url)
       assert await(Response.text(await(fetch(url)))) == "second"
       assert_received :answered
+    end
+
+    # RFC 9110, section 9.2.2: the server can have done the request that it
+    # read before its close. POST is not idempotent: the request does not
+    # go again, and the fetch rejects with a network error.
+    test "does not send a request with a method that is not idempotent again" do
+      url = closing_server()
+      fetch_first(url)
+
+      assert %TypeError{cause: :closed} =
+               catch_exit(await(fetch(url, method: "POST", body: "data")))
     end
 
     # The server answers the first request on a connection, and answers

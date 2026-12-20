@@ -9,7 +9,10 @@ defmodule Web.TLA.ConnectionPoolConformanceTest do
   # states.
   #
   # The idle time of the pool is long: the test ends a timer of the pool
-  # itself, with the message of the timer.
+  # itself, with the message of the timer. The time limit of a wait is a
+  # timer of the process of the request: a client stops its wait itself
+  # (`WaitTimeout`). The test stops the pool with the reason `:shutdown`
+  # (`PoolCrash`), as the stop of the application does.
   use ExUnit.Case, async: true
   use ExUnitProperties
 
@@ -27,20 +30,22 @@ defmodule Web.TLA.ConnectionPoolConformanceTest do
     proc = member_of(@procs)
 
     frequency([
-      {5, tuple({constant("Checkout"), proc})},
+      {6, tuple({constant("Checkout"), proc})},
       {3, tuple({constant("Return"), proc})},
       {2, tuple({constant("Release"), proc})},
-      {2, tuple({constant("Cancel"), proc})},
+      {2, tuple({constant("Cancel"), constant(:waiting)})},
+      {2, tuple({constant("WaitTimeout"), constant(:waiting)})},
       {2, tuple({constant("Stop"), proc})},
       {1, constant("ServerClose")},
       {1, constant("IdleClose")},
       {1, constant("PoolStop")},
+      {1, constant("PoolCrash")},
       {1, constant(:stale_timers)}
     ])
   end
 
   property "the pool does each step as the specification permits" do
-    check all(commands <- list_of(command(), max_length: 24), max_runs: 60) do
+    check all(commands <- list_of(command(), max_length: 24), max_runs: 200) do
       system = start_system()
 
       try do
@@ -200,7 +205,9 @@ defmodule Web.TLA.ConnectionPoolConformanceTest do
 
   # A client speaks the protocol of the pool. It does one command at a
   # time. After each message to the pool, it waits until the pool handled
-  # it: an answer of the pool to that message is then in its mailbox.
+  # it: an answer of the pool to that message is then in its mailbox. A
+  # client monitors its pool while it waits, as the process of a request
+  # does, and gives its connection back to the pool that gave it.
   defp client(test, origin, port, state) do
     receive do
       {:command, command} ->
@@ -213,32 +220,49 @@ defmodule Web.TLA.ConnectionPoolConformanceTest do
   defp client_command("Checkout", origin, port, state) do
     pool = get_pool(origin)
     slot = make_ref()
+    monitor = Process.monitor(pool)
     send(pool, {:checkout, self(), slot})
     _sync = :sys.get_state(pool)
-    take_grant(%{state | holder: "waiting", slot: slot}, port)
+    state = Map.merge(state, %{holder: "waiting", slot: slot, pool: pool, monitor: monitor})
+    take_grant(state, port)
   end
 
-  defp client_command("Return", origin, _port, state) do
-    pool = lookup(origin)
-    {:ok, conn} = Conn.controlling_process(state.conn, pool)
-    send(pool, {:checkin, state.slot, conn})
-    _sync = :sys.get_state(pool)
+  # The pool of the connection can be a pool that stopped with a failure:
+  # the connection then closes, as in `Web.Dispatcher.HTTP.Exchange`.
+  defp client_command("Return", _origin, _port, state) do
+    case Conn.controlling_process(state.conn, state.pool) do
+      {:ok, conn} ->
+        send(state.pool, {:checkin, state.slot, conn})
+
+      {:error, _reason} ->
+        Conn.close(state.conn)
+        send(state.pool, {:checkin, state.slot, :closed})
+    end
+
+    sync(state.pool)
     %{holder: "none", slot: nil}
   end
 
-  defp client_command("Release", origin, _port, state) do
-    pool = lookup(origin)
+  defp client_command("Release", _origin, _port, state) do
     Conn.close(state.conn)
-    send(pool, {:checkin, state.slot, :closed})
-    _sync = :sys.get_state(pool)
+    send(state.pool, {:checkin, state.slot, :closed})
+    sync(state.pool)
     %{holder: "none", slot: nil}
   end
 
-  defp client_command("Cancel", origin, _port, state) do
+  defp client_command("Cancel", _origin, _port, state) do
     slot = state.slot
-    send(lookup(origin), {:cancel, self(), slot})
+    send(state.pool, {:cancel, self(), slot})
     assert_receive {^slot, :canceled}, 2_000
+    Process.demonitor(state.monitor, [:flush])
     %{holder: "none", slot: nil}
+  end
+
+  # The time limit of the wait ends: the process of a request stops its
+  # wait as at an abort, and its request fails.
+  defp client_command("WaitTimeout", origin, port, state) do
+    %{holder: "none"} = client_command("Cancel", origin, port, state)
+    %{holder: "timedout", slot: nil}
   end
 
   # The test sends the request for the client: the client monitors the
@@ -258,22 +282,33 @@ defmodule Web.TLA.ConnectionPoolConformanceTest do
   defp client_command(:status, _origin, port, state), do: take_grant(state, port)
 
   # A client that waits can have its grant in its mailbox. With a slot, the
-  # client opens its connection.
-  defp take_grant(%{holder: "waiting", slot: slot} = state, port) do
+  # client opens its connection. A grant comes before the stop of the pool
+  # that sent it. A pool that stopped with a failure gives no grant: the
+  # request fails.
+  defp take_grant(%{holder: "waiting", slot: slot, monitor: monitor} = state, port) do
     receive do
       {^slot, {:conn, conn}} ->
+        Process.demonitor(monitor, [:flush])
         Map.merge(state, %{holder: "conn", conn: conn})
 
       {^slot, :connect} ->
+        Process.demonitor(monitor, [:flush])
         options = [hostname: "localhost", protocols: [:http1], mode: :passive]
         {:ok, conn} = Conn.connect(:http, "localhost", port, options)
         Map.merge(state, %{holder: "slot", conn: conn})
+
+      {:DOWN, ^monitor, :process, _pid, :shutdown} ->
+        %{holder: "lost", slot: nil}
     after
       0 -> state
     end
   end
 
   defp take_grant(state, _port), do: state
+
+  # The client waits until the pool handled its message. A pool that
+  # stopped handles no message.
+  defp sync(pool), do: if(Process.alive?(pool), do: :sys.get_state(pool))
 
   defp call(system, name, command) do
     pid = system.clients[name]
@@ -338,6 +373,23 @@ defmodule Web.TLA.ConnectionPoolConformanceTest do
     end
   end
 
+  # The pool stops with the reason `:shutdown`, as at the stop of the
+  # application. Its idle connections close with it, and it leaves the
+  # registry.
+  defp run("PoolCrash", model, system) do
+    if SpecModel.enabled?(model, "PoolCrash") do
+      pool = pool(system)
+      idle = :sys.get_state(pool).idle
+      monitor = Process.monitor(pool)
+      Process.exit(pool, :shutdown)
+      assert_receive {:DOWN, ^monitor, :process, ^pool, :shutdown}, 2_000
+      for conn <- idle, do: assert(Port.info(Conn.get_socket(conn)) == nil)
+      {SpecModel.step!(model, "PoolCrash"), system}
+    else
+      {model, system}
+    end
+  end
+
   # The message of a timer that ended after its connection left the pool,
   # or after a checkout, changes nothing. The specification has no step.
   defp run(:stale_timers, model, system) do
@@ -362,6 +414,15 @@ defmodule Web.TLA.ConnectionPoolConformanceTest do
       {SpecModel.step!(model, "Stop", [name]), start_client(system, name)}
     else
       {model, system}
+    end
+  end
+
+  # A wait ends only for a process that waits: the command takes the first
+  # of them, as a random process seldom waits.
+  defp run({action, :waiting}, model, system) do
+    case Enum.find(@procs, &(SpecModel.get(model, "holder")[&1] == "waiting")) do
+      nil -> {model, system}
+      name -> run({action, name}, model, system)
     end
   end
 

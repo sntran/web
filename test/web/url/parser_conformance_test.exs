@@ -67,4 +67,42 @@ defmodule Web.URL.ParserConformanceTest do
       assert href(input, base) == expected
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # The empty input with a base that has an opaque path
+  # ---------------------------------------------------------------------------
+
+  # The no scheme state of the URL Standard: with a base that has an opaque
+  # path, an input that does not start with "#" is a failure, also the
+  # empty input. Before, the empty input gave the base.
+  test "the empty input with a base that has an opaque path is a failure" do
+    for {input, base} <- [
+          {"", "foo:a/b"},
+          {"", "about:blank"},
+          {"", "javascript:x"},
+          {" ", "foo:a"},
+          {"\t", "foo:a"},
+          {"", "foo:a/b "}
+        ] do
+      assert href(input, base) == nil, "input #{inspect(input)}, base #{inspect(base)}"
+    end
+
+    assert href("#f", "foo:a") == "foo:a#f"
+    assert href("", "foo:/a") == "foo:/a"
+    assert href("", "foo://h/a") == "foo://h/a"
+  end
+
+  property "only a fragment is valid with a base that has an opaque path" do
+    check all(
+            path <- string(Enum.concat([?a..?z, [?:, ?., ?\s]]), min_length: 1, max_length: 6),
+            input <- string([?a, ?/, ?., ??, ?#, ?\s, ?\t], max_length: 4)
+          ) do
+      base = "foo:" <> path
+      stripped = input |> String.replace("\t", "") |> String.trim()
+
+      if String.starts_with?(stripped, "#"),
+        do: assert(href(input, base) != nil),
+        else: assert(href(input, base) == nil)
+    end
+  end
 end

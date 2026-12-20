@@ -3439,6 +3439,9 @@ All notable changes to this project are documented in this file.
   `"  http://a.example/\t"` or `"http:a.example/x"` was a failure, and
   `"//b.example/"` with the base `"file://h:1/c"`, which is not a valid
   URL, gave `file://b.example/`.
+- The empty input with a base that has an opaque path, such as `""` with
+  the base `"about:blank"`, is a failure, as the "no scheme state" of the
+  URL Standard specifies. Before, it gave the base.
 
 ## [0.4.0] - 2026-04-17
 

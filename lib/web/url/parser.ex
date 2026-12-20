@@ -629,9 +629,6 @@ defmodule Web.URL.Parser do
       :authority ->
         parse(scheme <> ":" <> normalized_source)
 
-      :opaque_self ->
-        parse(base_href)
-
       :opaque_fragment ->
         build_opaque_fragment_reference(normalized_source, base_href)
 
@@ -656,7 +653,9 @@ defmodule Web.URL.Parser do
     end
   end
 
-  defp opaque_relative_mode(""), do: :opaque_self
+  # The no scheme state of the URL Standard: with a base that has an
+  # opaque path, only a fragment is valid. Thus the empty input, such as
+  # "" with the base "about:blank", is a failure.
   defp opaque_relative_mode("#" <> _rest), do: :opaque_fragment
   defp opaque_relative_mode(_source), do: :opaque_invalid
 

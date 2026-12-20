@@ -494,7 +494,10 @@ A read of all the bytes, for example `Web.Response.text/1`, keeps all the
 decoded body in memory. A small compressed body can expand much: for
 example, 75 bytes of brotli can give 80 MiB. The setting `:max_body_size`
 limits these reads. A stream read has no limit, because it has
-backpressure.
+backpressure. A read of all the bytes has no backpressure: when the
+process of the read stops, for example because the caller of `text/1`
+stops, the process of the request stops the body and closes the
+connection. It does not read the rest of the body.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
@@ -2056,7 +2059,7 @@ easy to make and hard to find with an example test:
 | `FormDataParser.tla` | The live parser of a multipart form: each call gets an answer and does not wait for the reader of a file, each file keeps its bytes, a file part ends, and a file stream starts only for a caller of the file and stops when the iteration goes past it. |
 | `AbortSignal.tla`    | Subscriptions, the abort message, and the stop of a signal. |
 | `LazySignal.tla`     | The signal of a request: no process until a listener needs one, one process for all the copies, and the listener of each copy runs at the abort. |
-| `ResponseBody.tla`   | The body that a request holds: all its chunks, or an error. |
+| `ResponseBody.tla`   | The body that a request holds: all its chunks, or an error, and no read of the body after the stop of the process of a read of all the bytes. |
 | `ConnectionPool.tla` | The connections of an origin, and the slots of a counting governor: the limit, the queue, the stops, the idle time, and a request that comes after the stop of its pool. |
 | `RequestFraming.tla` | A request body from a stream with a `Content-Length` of the caller: no byte after the length, a request that fails closes its connection, a connection in the pool is at the end of a request, `Connection: close` is not used again, and each request ends. |
 | `SocketFlow.tla`     | A request reads its socket one message at a time, at the limit. |

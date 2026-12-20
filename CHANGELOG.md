@@ -2922,6 +2922,17 @@ All notable changes to this project are documented in this file.
   of a proxy to `CONNECT` (`{:proxy, :headers_timeout}`, also with
   `connect_timeout: :infinity`), and to each fetch of `Web.EventSource`.
   The specification `tla/HeadersTimeout.tla` has the design.
+- A read of all the bytes of a `fetch` response (`text/1`, `json/1`,
+  `bytes/1`, `array_buffer/1`, `blob/1`, and a fetch with `:integrity`)
+  stops the body when the process of the read stops, for example because
+  its caller stopped: the connection closes. Before, the process of the
+  request did not monitor the process of the read, and read the full body
+  into its memory with no backpressure for no reader: a server that sent
+  quickly put 37.6 MB in the process 6 seconds after the stop of the
+  caller, and a server that sent a byte now and then kept the process and
+  its socket for as long as it wanted. Now the process of the request
+  reads one message of its socket at most after that stop. The
+  specification `tla/ResponseBody.tla` has the design (audit H-4).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

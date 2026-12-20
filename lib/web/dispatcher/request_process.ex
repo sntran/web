@@ -26,6 +26,11 @@ defmodule Web.Dispatcher.RequestProcess do
   #   * A body that no process reads in the time of `unread_body_timeout`
   #     releases its connection, and a later read rejects. When the owner
   #     stops, the body waits for the linger time, as a stream does.
+  #   * The process monitors each reader: the stream process, the process
+  #     of a read of all the bytes, and the reader of `push_body/1`. When
+  #     the reader stops, the body stops, and the connection closes. A read
+  #     of all the bytes has no backpressure: with no monitor, the process
+  #     would read the full body for a reader that stopped.
   #
   # A connection that fails before the end of the body gives an error to
   # each read: a body that is not complete never looks complete. A cancel or
@@ -343,7 +348,7 @@ defmodule Web.Dispatcher.RequestProcess do
       mode: :buffer,
       taker: nil,
       stream: nil,
-      stream_monitor: nil,
+      reader_monitor: nil,
       stream_wants?: false,
       deadline: deadline(Web.Application.unread_body_timeout()),
       # The limit of a read of all the bytes: see `reader_request/2`.
@@ -497,9 +502,21 @@ defmodule Web.Dispatcher.RequestProcess do
   # subsequent piece: the bytes leave the buffer at once. The setting
   # `:max_body_size` limits the bytes of the read: see `refuse_take/1`. Its
   # default `:infinity` is larger than each integer in the term order.
+  #
+  # The read has no backpressure, thus the process monitors the reader, as
+  # it monitors a stream process: when the reader stops, the body stops,
+  # and the connection closes. Else the process reads the body to its end
+  # for no reader. See `TakerStop` in `tla/ResponseBody.tla`.
   defp reader_request(body, {:take, reply, pid}) do
     body.network.credit(body.size)
-    body = %{body | mode: :take, taker: {reply, pid}, limit: Web.Application.max_body_size()}
+
+    body = %{
+      body
+      | mode: :take,
+        taker: {reply, pid},
+        reader_monitor: Process.monitor(pid),
+        limit: Web.Application.max_body_size()
+    }
 
     cond do
       body.size > body.limit -> refuse_take(body)
@@ -516,7 +533,7 @@ defmodule Web.Dispatcher.RequestProcess do
   defp reader_request(%{mode: :buffer} = body, :pull) do
     case LazyStream.__stream__(body.lazy) do
       pid when is_pid(pid) ->
-        %{body | mode: :stream, stream: pid, stream_monitor: Process.monitor(pid)}
+        %{body | mode: :stream, stream: pid, reader_monitor: Process.monitor(pid)}
         |> reader_request(:pull)
         |> close_if_ended()
 
@@ -538,7 +555,7 @@ defmodule Web.Dispatcher.RequestProcess do
   # process monitors it as it monitors a stream process. The bytes that
   # the process has go in one message.
   defp reader_request(body, {:push, tag, pid}) do
-    %{body | mode: :push, taker: {tag, pid}, stream_monitor: Process.monitor(pid)}
+    %{body | mode: :push, taker: {tag, pid}, reader_monitor: Process.monitor(pid)}
     |> push_pieces()
     |> push_end()
   end
@@ -551,14 +568,17 @@ defmodule Web.Dispatcher.RequestProcess do
   end
 
   defp other_message(body, {:DOWN, monitor, :process, _pid, _reason})
-       when monitor == body.stream_monitor do
+       when monitor == body.reader_monitor do
     stop_body(body)
   end
 
   defp other_message(body, _message), do: body
 
   # The owner stopped. A body that no process reads waits for the linger
-  # time, then it stops. An owner that failed gives no linger time.
+  # time, then it stops. An owner that failed gives no linger time. A body
+  # that a process reads continues for its reader, which can be a process
+  # that is not the owner. The process monitors each reader: the stop of
+  # the reader stops the body (see `other_message/2`).
   defp owner_down(%{mode: :buffer} = body, reason) when reason in [:normal, :noproc] do
     %{body | deadline: min(body.deadline, deadline(Web.Promise.default_linger()))}
   end

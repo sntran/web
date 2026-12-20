@@ -1023,6 +1023,15 @@ defmodule Web.TLA.ModelCheckTest do
         "CancelClosesConnection"
       )
     end
+
+    # The fault of a version before: the holder did not monitor the process
+    # of a read of all the bytes, and read the full body after its stop.
+    test "a holder that reads the body for a read of all the bytes that stopped is found" do
+      assert_violates(
+        SpecModel.check("ResponseBody", bug("taker_unwatched")),
+        "TakerStopEndsReads"
+      )
+    end
   end
 
   describe "ConnectionPool" do

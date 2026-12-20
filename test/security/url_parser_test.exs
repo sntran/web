@@ -121,6 +121,19 @@ defmodule Web.Security.URLParserTest do
     assert href("C|/x", "file://h:1/c") == nil
   end
 
+  # One letter and ":" is a Windows drive letter: "file://a:/x" is
+  # "file:///a:/x". Thus the text before the separator has two letters or
+  # more.
+  property "L-27: a file URL with an at sign or a colon in its authority is a failure" do
+    check all(
+            user <- string(?a..?z, min_length: 2, max_length: 6),
+            separator <- member_of(["@", ":"]),
+            host <- string(Enum.concat(?a..?z, ?0..?9), max_length: 6)
+          ) do
+      assert href("file://" <> user <> separator <> host <> "/x") == nil
+    end
+  end
+
   property "L-27: brackets with no IPv6 address are a failure" do
     check all(label <- string(Enum.concat([?a..?z, ?0..?9, [?.]]), max_length: 10)) do
       assert href("foo://[" <> label <> "]/") == nil
@@ -282,6 +295,16 @@ defmodule Web.Security.URLParserTest do
     # With no base, a special URL with no host is a failure.
     for input <- ["http:", "http:?x", "https:#x"] do
       assert href(input) == nil, "input #{inspect(input)}"
+    end
+  end
+
+  property "H-2: with no base, the slashes after a special scheme are optional" do
+    check all(
+            scheme <- member_of(["http", "https", "ws", "wss", "ftp"]),
+            slashes <- string([?/, ?\\], max_length: 4),
+            host <- string(?a..?z, min_length: 1, max_length: 8)
+          ) do
+      assert href(scheme <> ":" <> slashes <> host <> "/x") == scheme <> "://" <> host <> "/x"
     end
   end
 

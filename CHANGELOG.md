@@ -3320,6 +3320,15 @@ All notable changes to this project are documented in this file.
 - The pending BYOB reads of a byte stream are a queue. Before, each read
   appended its descriptor to a list: 20,000 pending reads took 4.2 s. Now
   each read costs one step (audit L-34).
+- The total size of a queue is a double, as the Streams Standard
+  specifies. Before, a total above the range of a double stopped the
+  stream process: two chunks of size `1.0e308`, a size or a high water
+  mark of `10 ** 400`, or a byte stream with the high water mark
+  `:infinity`. Now such a total is Infinity, and the desired size is
+  `:neg_infinity` (`:nan` with a high water mark of Infinity). A size above
+  the range of a double is Infinity: the enqueue raises `Web.RangeError`,
+  and the stream is errored. A high water mark above that range is
+  `:infinity` (audit L-35).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

@@ -790,4 +790,152 @@ defmodule Web.Security.StreamsTest do
       assert large < 6 * small, "1,000 reads: #{small}, 4,000 reads: #{large}"
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # L-35: a queue total beyond the range of a double
+  # ---------------------------------------------------------------------------
+
+  # A readable stream with two chunks of `size` in its queue, and its
+  # controller.
+  defp sized_readable(sizes, hwm) do
+    test = self()
+
+    stream =
+      ReadableStream.new(
+        %{
+          start: fn controller ->
+            results =
+              for {_size, index} <- Enum.with_index(sizes) do
+                try do
+                  ReadableStreamDefaultController.enqueue(controller, index)
+                rescue
+                  error in [Web.RangeError, Web.TypeError] -> error
+                end
+              end
+
+            send(test, {:started, controller, results})
+          end
+        },
+        size: fn index -> Enum.at(sizes, index) end,
+        high_water_mark: hwm
+      )
+
+    assert_receive {:started, controller, results}
+    {stream, controller, results}
+  end
+
+  # The double of a number, or :infinity: the reference for the sizes.
+  defp reference_double(number) do
+    :erlang.float(number)
+  rescue
+    ArgumentError -> :infinity
+  end
+
+  defp reference_sum(:infinity, _size), do: :infinity
+  defp reference_sum(_total, :infinity), do: :infinity
+
+  defp reference_sum(total, size) do
+    total + size
+  rescue
+    ArithmeticError -> :infinity
+  end
+
+  defp reference_desired(:infinity, :infinity), do: :nan
+  defp reference_desired(:infinity, _total), do: :infinity
+  defp reference_desired(_hwm, :infinity), do: :neg_infinity
+  defp reference_desired(hwm, total), do: hwm - total
+
+  describe "a queue total above the range of a double (audit L-35)" do
+    test "two sizes of 1.0e308 give a total of Infinity, and the stream stays readable" do
+      {stream, controller, results} = sized_readable([1.0e308, 1.0e308], 1)
+      assert results == [:ok, :ok]
+      assert ReadableStreamDefaultController.desired_size(controller) == :neg_infinity
+
+      reader = ReadableStream.get_reader(stream)
+      assert Web.await(ReadableStreamDefaultReader.read(reader)) == %{value: 0, done: false}
+      assert Web.await(ReadableStreamDefaultReader.read(reader)) == %{value: 1, done: false}
+      # Infinity minus a size is Infinity, as in DequeueValue.
+      assert ReadableStreamDefaultController.desired_size(controller) == :neg_infinity
+    end
+
+    test "an integer size above the range of a double is Infinity: RangeError" do
+      {stream, _controller, [result]} = sized_readable([Integer.pow(10, 400)], 1)
+      assert %Web.RangeError{} = result
+      reader = ReadableStream.get_reader(stream)
+
+      assert {:rejected, %Web.RangeError{}} =
+               Web.Promise.wait(ReadableStreamDefaultReader.read(reader))
+    end
+
+    test "a high water mark above the range of a double is Infinity" do
+      {_stream, controller, _results} = sized_readable([1], Integer.pow(10, 400))
+      assert ReadableStreamDefaultController.desired_size(controller) == :infinity
+
+      {_stream, controller, _results} = sized_readable([1.0e308, 1.0e308], :infinity)
+      assert ReadableStreamDefaultController.desired_size(controller) == :nan
+    end
+
+    test "a writable stream with two sizes of 1.0e308 stays writable" do
+      stream =
+        WritableStream.new(%{write: fn _chunk, _controller -> :ok end},
+          size: fn _ -> 1.0e308 end,
+          high_water_mark: 1
+        )
+
+      writer = WritableStream.get_writer(stream)
+      writes = for chunk <- [:a, :b], do: WritableStreamDefaultWriter.write(writer, chunk)
+      assert Enum.map(writes, &Web.await/1) == [:ok, :ok]
+    end
+
+    test "a byte stream with the high water mark :infinity pulls" do
+      test = self()
+
+      stream =
+        ReadableStream.new(
+          %{type: "bytes", pull: fn controller -> send(test, {:pull, controller}) end},
+          high_water_mark: :infinity
+        )
+
+      assert_receive {:pull, _controller}
+      assert Process.alive?(stream.controller_pid)
+    end
+
+    property "the desired size is the high water mark less the sum of the sizes as doubles" do
+      size =
+        one_of([
+          integer(0..1_000),
+          float(min: 0.0, max: 1.0e308),
+          member_of([1.0e308, 1.7e308, Integer.pow(2, 53) + 1, Integer.pow(10, 400)])
+        ])
+
+      check all(
+              sizes <- list_of(size, min_length: 1, max_length: 6),
+              hwm <- one_of([integer(0..10), constant(:infinity), constant(Integer.pow(10, 400))]),
+              max_runs: 200
+            ) do
+        {_stream, controller, results} = sized_readable(sizes, hwm)
+        doubles = Enum.map(sizes, &reference_double/1)
+
+        # The chunks before the first size of Infinity go to the queue. That
+        # size errors the stream: its desired size is nil.
+        {accepted, rest} = Enum.split_while(doubles, &(&1 != :infinity))
+        assert Enum.take(results, length(accepted)) == List.duplicate(:ok, length(accepted))
+
+        expected =
+          if rest == [] do
+            total = Enum.reduce(accepted, 0, &reference_sum(&2, &1))
+            reference_desired(reference_double(hwm) |> infinity_hwm(hwm), total)
+          end
+
+        actual = ReadableStreamDefaultController.desired_size(controller)
+
+        if is_number(expected),
+          do: assert_in_delta(actual, expected, abs(expected) * 1.0e-12 + 1.0e-9),
+          else: assert(actual == expected)
+      end
+    end
+  end
+
+  defp infinity_hwm(_double, :infinity), do: :infinity
+  defp infinity_hwm(double, _hwm), do: double
 end

@@ -80,6 +80,11 @@ defmodule Web.ReadableStreamDefaultController do
   attribute `desiredSize`. It is `nil` for an errored stream, and 0 for a
   closed stream.
 
+  The sizes add as doubles, as in the Streams Standard: a total above the
+  range of a double is Infinity, and the desired size is then
+  `:neg_infinity`. A high water mark of `:infinity` gives `:infinity`, or
+  `:nan` when the total is also Infinity.
+
   ## Examples
 
   The function `start` runs in the process that makes the stream:

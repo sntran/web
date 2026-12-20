@@ -185,7 +185,9 @@ defmodule Web.WritableStreamDefaultWriter do
   the high water mark less the size of the queue. It is `nil` when the
   stream is erroring or errored, and 0 when it is closed. A writer that
   released its lock raises `Web.TypeError`, as the Streams Standard
-  specifies.
+  specifies. The sizes add as doubles: see
+  `Web.ReadableStreamDefaultController.desired_size/1` for a total above
+  the range of a double.
   """
   def desired_size(%__MODULE__{controller_pid: pid, owner_pid: owner_pid} = writer) do
     case Web.Stream.call(pid, as_writer(writer, {:desired_size, :writer, owner_pid}), nil) do

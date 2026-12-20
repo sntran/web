@@ -44,6 +44,7 @@ defmodule Web.Internal.ByteStreamController do
   # `adopt/2`.
 
   alias Web.ArrayBuffer
+  alias Web.Internal.QueuingStrategy
   alias Web.RangeError
   alias Web.ReadableStreamBYOBRequest
   alias Web.TypeError
@@ -596,7 +597,9 @@ defmodule Web.Internal.ByteStreamController do
     not data.bytes.close_requested and
       (not :queue.is_empty(data.read_requests) or
          not :queue.is_empty(data.bytes.read_into_requests) or
-         data.readable_hwm - data.total_queued_size > 0)
+         QueuingStrategy.positive?(
+           QueuingStrategy.desired(data.readable_hwm, data.total_queued_size)
+         ))
   end
 
   @doc false

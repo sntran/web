@@ -74,6 +74,12 @@ defmodule Web.TextEncoder do
   other bytes, and the other bytes of its buffer, do not change. Use the
   changed destination in place of the given one.
 
+  The changed destination has a new buffer: the function copies all the
+  bytes of the buffer, also when it writes few bytes. Thus a loop that
+  writes small parts into one large buffer costs the size of the buffer for
+  each part. To encode many parts, encode each part with `encode/2`, and
+  join the bytes of the parts one time at the end.
+
   A detached destination has no space: the result is `read: 0` and
   `written: 0`.
 

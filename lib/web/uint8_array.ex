@@ -94,6 +94,12 @@ defmodule Web.Uint8Array do
   valid, ECMAScript writes the bytes before the error and then throws:
   these functions raise, thus the caller keeps its view, with no new
   bytes.
+
+  The new view has a new buffer: each of these functions copies all the
+  bytes of the buffer, also when it writes few bytes. Thus a loop that
+  writes small parts into one large buffer costs the size of the buffer for
+  each part. To decode many parts, decode each part with `from_base64/2`
+  or `from_hex/1`, and join the bytes of the parts one time at the end.
   """
 
   alias Web.ArrayBuffer

@@ -3347,6 +3347,13 @@ All notable changes to this project are documented in this file.
   time, and a rejection that no code handled has its report then. A
   promise that a process got keeps its linger time. The specification
   `tla/Promise.tla` has the step UnawaitedExpire (audit L-30).
+- The documentation of `Web.TextEncoder.encode_into/3`,
+  `Web.Uint8Array.set_from_base64/3`, and `Web.Uint8Array.set_from_hex/2`
+  tells their cost. A `Web.ArrayBuffer` is an immutable binary, thus each
+  call copies all the bytes of the buffer of the view, also when it writes
+  few bytes. A loop that writes small parts into one large buffer costs
+  the size of the buffer for each part. The behavior does not change
+  (audit second-pass Informational 7).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

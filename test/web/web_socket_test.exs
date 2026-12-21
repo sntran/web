@@ -45,7 +45,8 @@ defmodule Web.WebSocketTest do
     {socket, conn}
   end
 
-  defp monitor(socket), do: Process.monitor(socket.address)
+  # The engine has the monitor when this returns: see `Web.Test.Signals`.
+  defp monitor(socket), do: Web.Test.Signals.monitor(socket.address)
 
   defp stopped(ref) do
     assert_receive {:DOWN, ^ref, :process, _pid, reason}

@@ -36,7 +36,8 @@ defmodule Web.WebSocketStreamTest do
 
   defp close_frame(code, reason \\ ""), do: Server.frame(0x8, <<code::16, reason::binary>>)
 
-  defp monitor(stream), do: Process.monitor(stream.address)
+  # The engine has the monitor when this returns: see `Web.Test.Signals`.
+  defp monitor(stream), do: Web.Test.Signals.monitor(stream.address)
 
   describe "new/2" do
     test "opens the connection with the subprotocol and the extensions", %{url: url} do

@@ -281,13 +281,26 @@ defmodule Web.Security.WebSocketTest do
   describe "finding WS-4: the compression context of each connection" do
     test "a connection with permessage-deflate and no send does not keep a deflate context" do
       count = 32
-      plain = system_memory_of(count, [])
-      deflate = system_memory_of(count, [{"Sec-WebSocket-Extensions", "permessage-deflate"}])
-      each = div(deflate - plain, count)
+
+      # The system memory of the VM changes also for the work of other
+      # processes: for example, a process of an earlier test that deletes
+      # its ETS table. Thus one round can give a wrong result, for example
+      # less system memory after the connections with no extension. A
+      # deflate context for each connection costs more than 200 KiB in
+      # each round, thus the test keeps the lowest result of three rounds.
+      rounds =
+        for _round <- 1..3 do
+          plain = system_memory_of(count, [])
+          deflate = system_memory_of(count, [{"Sec-WebSocket-Extensions", "permessage-deflate"}])
+          {plain, deflate, div(deflate - plain, count)}
+        end
+
+      each = rounds |> Enum.map(&elem(&1, 2)) |> Enum.min()
 
       assert each < 64 * @kib,
-             "#{count} connections: #{plain} bytes of system memory with no extension, " <>
-               "#{deflate} bytes with permessage-deflate: #{each} bytes more for each one"
+             "#{count} connections, for each round the bytes of system memory with no " <>
+               "extension, with permessage-deflate, and more for each connection: " <>
+               inspect(rounds)
     end
   end
 

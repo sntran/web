@@ -3832,6 +3832,27 @@ All notable changes to this project are documented in this file.
   "no_target_monitor", "no_remove_on_exists", "no_post_check",
   "handle_after_add", "no_cast", "no_demonitor", and "guessable"
   (audit M-11).
+- The target of a listener with the option `:signal` reads the signal
+  when it adds the listener, and adds no listener of a signal that
+  aborted. Before, a signal that aborted after the add of the abort
+  algorithm, and before the target added the listener, ran the algorithm
+  while the target had no listener: the algorithm had no effect. Only the
+  process that added the listener read the signal after the add, and
+  removed the listener. When that process stopped before its read, the
+  listener stayed after the abort: on a message port until the port
+  closed, and on a target of `Web.EventTarget.new/0` or a signal while a
+  different process kept the listener. Now the abort removes each
+  listener of a signal on the node of the target, as the DOM Standard
+  specifies. The read sends no message: it reads the store of the reasons
+  and the life of the process of the signal. Thus the process of a target
+  still never waits for a signal (audit M-8). The abort puts the reason
+  in the store before an abort algorithm runs: thus the read finds each
+  abort that comes before the add. A signal on a different node, or a
+  lazy signal with a source on a different node, needs a call for the
+  read: for it, only the read of the process that added the listener
+  removes the listener, as before. `tla/ListenerSignal.tla` has the read,
+  the constant `Remote`, and the bug value "no_store_check" (follow-up of
+  audit M-11).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

@@ -60,6 +60,16 @@ defmodule Web.EventTarget do
   removes the listener while it is on the target, also when the process
   that added it stopped and a different process keeps the listener.
 
+  The target reads the signal when it adds the listener, with no message
+  to the signal, and adds no listener of a signal that aborted. Thus the
+  abort removes the listener also when the signal aborts while a process
+  adds the listener, and that process stops before the add is complete.
+  The target cannot read a signal on a different node with no message:
+  the process that adds the listener reads such a signal after the add,
+  and removes the listener when the signal aborted. When that process
+  stops in the add, the listener of such a signal can stay after the
+  abort.
+
   ## The callback
 
   A callback is a function with one argument, the event, or with no

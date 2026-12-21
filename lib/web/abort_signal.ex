@@ -226,6 +226,19 @@ defmodule Web.AbortSignal do
   way, the option `:signal` of `Web.WebSocketStream.new/2` adds an
   algorithm only until the end of the opening handshake.
 
+  The target reads the signal when it adds the listener, with no message
+  to the signal: it reads the store of the reasons and the life of the
+  process, as `aborted?/1` does for a signal on its node. A signal that
+  aborted takes no listener. The abort puts the reason in the store of
+  the reasons before an abort algorithm runs, and the abort of a source
+  does this before the algorithms of the lazy signals that depend on it.
+  Thus the abort removes each listener of a signal on the node of the
+  target, also when the signal aborts while a process adds the listener
+  and that process stops. For a signal on a different node, or a lazy
+  signal with a source on a different node, the process that adds the
+  listener reads the signal after the add: see "The lifetime" in
+  `Web.EventTarget`.
+
   The specifications are `tla/LazySignal.tla`, `tla/LazyAny.tla`, and
   `tla/ListenerSignal.tla`.
 

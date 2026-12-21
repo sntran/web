@@ -60,6 +60,16 @@ defmodule Web.EventTarget do
   removes the listener while it is on the target, also when the process
   that added it stopped and a different process keeps the listener.
 
+  The target reads the signal when it adds the listener, with no message
+  to the signal, and adds no listener of a signal that aborted. Thus the
+  abort removes the listener also when the signal aborts while a process
+  adds the listener, and that process stops before the add is complete.
+  The target cannot read a signal on a different node with no message:
+  the process that adds the listener reads such a signal after the add,
+  and removes the listener when the signal aborted. When that process
+  stops in the add, the listener of such a signal can stay after the
+  abort.
+
   ## The callback
 
   A callback is a function with one argument, the event, or with no
@@ -192,8 +202,14 @@ defmodule Web.EventTarget do
   # target never waits for the process of the signal. A listener that the
   # list has already keeps its own algorithm: the caller removes the new
   # one. A signal that aborted after the add of the algorithm can run the
-  # algorithm before the add of the listener: the caller then removes the
-  # listener. The specification is `tla/ListenerSignal.tla`.
+  # algorithm before the add of the listener. The target reads the signal
+  # at the add, with no message, and adds no listener for a signal that
+  # aborted: the caller then removes the new algorithm. The target cannot
+  # read a signal on a different node with no call: thus the caller also
+  # reads the signal after the add, and removes the listener of a signal
+  # that aborted. See "The read of the signal at the add" in
+  # `Web.Internal.EventTarget.Listeners`. The specification is
+  # `tla/ListenerSignal.tla`.
   @spec __add__(pid() | nil, String.t() | atom(), callback(), map()) :: :ok
   def __add__(nil, _type, _callback, _options), do: :ok
 
@@ -222,13 +238,14 @@ defmodule Web.EventTarget do
     :ok
   end
 
-  # The signal aborted after the add of the algorithm: the listener goes.
+  # The signal aborted after the read of the target, or the target could
+  # not read it (a signal on a different node): the listener goes.
   defp added({:added, _id}, pid, signal, {_signal_pid, token}) do
     if Web.AbortSignal.aborted?(signal), do: Store.remove_listener(pid, token), else: :ok
   end
 
-  # A listener that the list has already, or a target that stopped: the
-  # new algorithm goes.
+  # A signal that aborted, a listener that the list has already, or a
+  # target that stopped: the new algorithm goes.
   defp added(_exists, _pid, _signal, handle), do: Web.AbortSignal.__remove_algorithm__(handle)
 
   @doc false

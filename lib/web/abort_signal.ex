@@ -226,6 +226,19 @@ defmodule Web.AbortSignal do
   way, the option `:signal` of `Web.WebSocketStream.new/2` adds an
   algorithm only until the end of the opening handshake.
 
+  The target reads the signal when it adds the listener, with no message
+  to the signal: it reads the store of the reasons and the life of the
+  process, as `aborted?/1` does for a signal on its node. A signal that
+  aborted takes no listener. The abort puts the reason in the store of
+  the reasons before an abort algorithm runs, and the abort of a source
+  does this before the algorithms of the lazy signals that depend on it.
+  Thus the abort removes each listener of a signal on the node of the
+  target, also when the signal aborts while a process adds the listener
+  and that process stops. For a signal on a different node, or a lazy
+  signal with a source on a different node, the process that adds the
+  listener reads the signal after the add: see "The lifetime" in
+  `Web.EventTarget`.
+
   The specifications are `tla/LazySignal.tla`, `tla/LazyAny.tla`, and
   `tla/ListenerSignal.tla`.
 
@@ -1744,6 +1757,48 @@ defmodule Web.AbortSignal do
         {:aborted, receive_signal_reason(signal)}
     end
   end
+
+  @doc false
+  # Tells if the signal aborted, with no message to a process: `true`,
+  # `false`, or `:unknown`. The process of an event target reads the signal
+  # of a listener with it at the add of the listener (see
+  # `Web.Internal.EventTarget.Listeners`): that process never sends a
+  # message to a signal and waits for it.
+  #
+  # For a signal on this node, the read is the read of `read_state/1`: the
+  # row of the signal in the store of the reasons (`Reasons.member?/2`, an
+  # `:ets.member/2`) and the life of its process (`Process.alive?/1` on a
+  # pid of this node). Neither sends a message. The read does not get the
+  # reason, thus it does not call `receive_signal_reason/1`. It does not
+  # call `subscribe/1`, `:erpc`, or `GenServer.call/3`. A lazy signal reads
+  # each of its sources in the same way: a source is never a lazy signal.
+  # The test "at the add of a listener, sends no message" of
+  # `test/security/signals_test.exs` traces the sends of the read.
+  #
+  # A signal on a different node needs a call: it gives `:unknown`. A lazy
+  # signal with a source on a different node gives `:unknown` when no
+  # source on this node aborted.
+  @spec __aborted_here__(term()) :: boolean() | :unknown
+  def __aborted_here__(%__MODULE__{aborted: true}), do: true
+
+  def __aborted_here__(%__MODULE__{lazy: {_sequence, sources}}) do
+    reads = Enum.map(sources, &__aborted_here__/1)
+
+    cond do
+      true in reads -> true
+      :unknown in reads -> :unknown
+      true -> false
+    end
+  end
+
+  def __aborted_here__(%__MODULE__{pid: pid, ref: ref}) when is_pid(pid) and node(pid) == node(),
+    do: Reasons.member?(ref, pid) or not Process.alive?(pid)
+
+  def __aborted_here__(%__MODULE__{pid: pid}) when is_pid(pid), do: :unknown
+
+  # `nil`, a signal with no process that did not abort, and a value that is
+  # not a signal.
+  def __aborted_here__(_signal), do: false
 end
 
 defimpl Web.EventTarget.Protocol, for: Web.AbortSignal do

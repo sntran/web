@@ -480,7 +480,9 @@ keeps the abort algorithm only while the listener is on its target: a
 remove of the listener, or the stop of the target, removes the algorithm.
 Thus a signal that lives for a long time can be the signal of many
 listeners, and the process of a lazy signal stops after its last listener
-goes.
+goes. The target reads the signal when it adds the listener, with no
+message to the signal: a signal that aborted takes no listener, also when
+it aborts while a process adds the listener.
 
 ### 🌊 Zero-Buffer Streaming
 
@@ -2228,7 +2230,7 @@ easy to make and hard to find with an example test:
 | `FormDataParser.tla` | The live parser of a multipart form: each call gets an answer and does not wait for the reader of a file, each file keeps its bytes, a file part ends, and a file stream starts only for a caller of the file and stops when the iteration goes past it. |
 | `AbortSignal.tla`    | Subscriptions, the abort message, and the stop of a signal. |
 | `LazySignal.tla`     | The signal of a request: no process until a listener needs one, one process for all the copies, and the listener of each copy runs at the abort. |
-| `ListenerSignal.tla` | The abort algorithm of a listener with a signal: it stays only while the listener is on a live target, the abort removes the listener, the process of a target never waits for a signal, and only the token of the algorithm removes the listener. |
+| `ListenerSignal.tla` | The abort algorithm of a listener with a signal: it stays only while the listener is on a live target, the abort removes the listener (also when the process that adds it stops in the add, for a signal on the node of the target), the process of a target never waits for a signal, and only the token of the algorithm removes the listener. |
 | `ResponseBody.tla`   | The body that a request holds: all its chunks, or an error, and no read of the body after the stop of the process of a read of all the bytes. |
 | `ConnectionPool.tla` | The connections of an origin, and the slots of a counting governor: the limit, the queue, the stops, the idle time, a request that comes after the stop of its pool, the time limit of a wait, and a pool that stops with a failure. |
 | `RequestRetry.tla`  | The new attempts of a request after the failure of an idle connection: a request with a method that is not idempotent goes to the server one time at most, one new attempt at most, and a failure only when a new attempt is not safe or is over the limit. |

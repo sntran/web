@@ -6,6 +6,7 @@ defmodule Web.EventTargetTest do
 
   import ExUnit.CaptureLog
 
+  alias Web.AbortSignal.Reasons
   alias Web.AsyncContext.Snapshot
   alias Web.Internal.EventTarget.Dispatch
   alias Web.Internal.EventTarget.Listeners
@@ -216,6 +217,30 @@ defmodule Web.EventTargetTest do
       assert [_listener] = Listeners.entries(:sys.get_state(system.store).listeners)
       assert [_algorithm] = :gb_trees.values(:sys.get_state(controller.signal.pid).algorithms)
     end
+
+    # An adder that stops in the add: the signal aborts after the add of
+    # the algorithm, and the adder stops before its read of the signal after
+    # the add. The store reads the signal at the add, and adds no listener.
+    test "a signal that aborts in the add of an adder that stops adds no listener" do
+      system = start_runner()
+      ref = make_ref()
+      signal = %Web.AbortSignal{pid: spawn_link(fn -> marking_signal(ref) end), ref: ref}
+      add? = &match?({:"$gen_call", _from, {:listeners, {:add, "x", _, _, _}}}, &1)
+
+      # The store gets the add while it does not run: the adder waits for
+      # the answer, and stops before it.
+      :ok = :sys.suspend(system.store)
+
+      {adder, monitor} =
+        Signals.after_message(system.store, add?, fn ->
+          spawn_monitor(fn -> add(system, "x", fn -> :ok end, %{signal: signal}) end)
+        end)
+
+      Process.exit(adder, :kill)
+      assert_receive {:DOWN, ^monitor, :process, ^adder, :killed}
+      :ok = :sys.resume(system.store)
+      assert Listeners.entries(:sys.get_state(system.store).listeners) == []
+    end
   end
 
   describe "the store of the calling process" do
@@ -257,6 +282,21 @@ defmodule Web.EventTargetTest do
     assert_received 2
     refute_received 2
     refute_received 1
+  end
+
+  # A signal that is not aborted at the check of the add, and that aborts
+  # in the add of its abort algorithm: the reason is in the store of the
+  # reasons before the answer.
+  defp marking_signal(ref) do
+    receive do
+      {:"$gen_call", from, {:add_algorithm, _algorithm, _owner, _token}} ->
+        :ok = Reasons.put(ref, :late)
+        GenServer.reply(from, :ok)
+        marking_signal(ref)
+
+      {:"$gen_cast", {:remove_algorithm, _token}} ->
+        marking_signal(ref)
+    end
   end
 
   # A signal that is not aborted at the check of the add, and that aborted

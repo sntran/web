@@ -16,6 +16,8 @@ defmodule Web.Security.SignalsTest do
   alias Web.Event
   alias Web.EventTarget
   alias Web.Internal.AbortTimeouts
+  alias Web.Internal.EventTarget.Listeners
+  alias Web.Internal.EventTarget.Store
   alias Web.Internal.MessageTarget
   alias Web.Test.Cost
   alias Web.Test.EchoServer
@@ -838,6 +840,84 @@ defmodule Web.Security.SignalsTest do
         Process.exit(target.pid, :kill)
       end
     end
+
+    # Before the fix, a signal that aborted after the add of the algorithm,
+    # and before the add of the listener, ran the algorithm while the
+    # target had no listener: the algorithm had no effect. Only the read of
+    # the signal after the add, in the process that added the listener,
+    # removed the listener. When that process stopped before its read, the
+    # listener stayed on the target after the abort: on a message port until
+    # it closed, and on a target of new/0 or a signal while a second process
+    # kept it. Now the target reads the signal at the add, and adds no
+    # listener.
+    test "takes no listener of a signal that aborted in the add, on each kind of target" do
+      for kind <- [:event_target, :message_port, :abort_signal], lazy? <- [false, true] do
+        {target, store, type, stop} = gap_target(kind)
+        controller = AbortController.new()
+        signal = if lazy?, do: AbortSignal.any([controller.signal]), else: controller.signal
+        test = self()
+        callback = fn -> send(test, :listener) end
+        options = %{signal: signal}
+
+        # Two processes add the same listener. Each one adds its algorithm
+        # before the abort. The algorithms run at the abort, and find no
+        # listener.
+        first = add_algorithm(signal, store)
+        second = add_algorithm(signal, store)
+        assert AbortController.abort(controller, :stop) == :ok
+
+        # The first process gives the add, and stops before its read of the
+        # signal. The second process (this test) gives the add, and stays.
+        first_answer = add_and_stop(store, type, callback, options, first)
+        second_answer = Store.request(store, {:add, type, callback, options, second}, :exists)
+
+        assert Listeners.entries(:sys.get_state(store).listeners) == [], inspect({kind, lazy?})
+        assert {first_answer, second_answer} == {:aborted, :aborted}
+        {_target, true} = EventTarget.dispatch_event(target, Event.new(type))
+        refute_received :listener
+        stop.()
+      end
+    end
+  end
+
+  # A target of each kind, the process of its store, the type of its
+  # listeners, and a function that stops it.
+  defp gap_target(:event_target) do
+    target = EventTarget.new()
+    {target, target.pid, "x", fn -> Process.exit(target.pid, :kill) end}
+  end
+
+  defp gap_target(:message_port) do
+    %Web.MessageChannel{port1: port1, port2: port2} = Web.MessageChannel.new()
+    {:ok, store} = MessageTarget.call(port1, :store)
+    {port1, store, "message", fn -> Enum.each([port1, port2], &Web.MessagePort.close/1) end}
+  end
+
+  defp gap_target(:abort_signal) do
+    controller = AbortController.new()
+    {controller.signal, controller.signal.pid, "x", fn -> AbortController.abort(controller) end}
+  end
+
+  # The first step of a process that adds a listener with a signal: the
+  # abort algorithm, with the store of the target as its owner, as
+  # `Web.EventTarget.__add__/4` adds it. Returns the handle.
+  defp add_algorithm(signal, store) do
+    token = make_ref()
+    algorithm = {Store, :remove_listener, [store, token]}
+    assert {:ok, handle} = AbortSignal.__add_algorithm__(signal, algorithm, store, token)
+    handle
+  end
+
+  # The add of the listener by a process that stops before its read of the
+  # signal after the add. Returns the answer of the store.
+  defp add_and_stop(store, type, callback, options, handle) do
+    {pid, monitor} =
+      spawn_monitor(fn ->
+        exit({:answer, Store.request(store, {:add, type, callback, options, handle}, :exists)})
+      end)
+
+    assert_receive {:DOWN, ^monitor, :process, ^pid, {:answer, answer}}
+    answer
   end
 
   # The number of algorithms of the signal, when the signal handled the
@@ -1189,6 +1269,53 @@ defmodule Web.Security.SignalsTest do
       refute Reasons.member?(signal.ref, signal.pid)
       assert AbortSignal.aborted?(signal)
       assert %Web.DOMException{name: "AbortError"} = AbortSignal.reason(signal)
+    end
+
+    # The process of an event target reads the signal of a listener at the
+    # add, and never sends a message to a signal and waits for it (audit
+    # M-8). The read sends no message, for each kind of signal. A signal on
+    # a different node needs a call: the read does not know its state.
+    test "at the add of a listener, sends no message" do
+      live = AbortController.new()
+      lazy = AbortSignal.any([live.signal, AbortController.new().signal])
+      source = AbortController.new()
+      lazy_aborted = AbortSignal.any([live.signal, source.signal])
+      :ok = AbortController.abort(source, :stop)
+      killed = AbortController.new().signal
+      true = Process.exit(killed.pid, :kill)
+      stopped = AbortController.new()
+      monitor = Process.monitor(stopped.signal.pid)
+      :ok = AbortController.abort(stopped, :stop)
+      assert_receive {:DOWN, ^monitor, :process, _pid, _reason}
+      remote = %AbortSignal{pid: Signals.remote_pid(), ref: make_ref()}
+      with_remote = %{lazy | lazy: {0, [live.signal, remote]}}
+      aborted_with_remote = %{lazy | lazy: {0, [stopped.signal, remote]}}
+
+      # A signal whose process runs the steps of its abort.
+      in_steps = controller_with_slow_steps()
+      aborter = spawn(fn -> AbortController.abort(in_steps, :slow) end)
+      assert_receive {:in_steps, ^aborter}
+
+      for {signal, expected} <- [
+            {nil, false},
+            {:not_a_signal, false},
+            {AbortSignal.abort(:stop), true},
+            {live.signal, false},
+            {in_steps.signal, true},
+            {stopped.signal, true},
+            {killed, true},
+            {lazy, false},
+            {lazy_aborted, true},
+            {AbortSignal.__dependent__(nil), false},
+            {remote, :unknown},
+            {with_remote, :unknown},
+            {aborted_with_remote, true}
+          ] do
+        assert Signals.sent_by(fn -> AbortSignal.__aborted_here__(signal) end) == {expected, []},
+               inspect(signal)
+      end
+
+      send(aborter, :go)
     end
 
     # The store of the reasons is on the node of the signal: a read makes one

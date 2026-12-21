@@ -20,12 +20,18 @@
 (*      takes no algorithm, and the add ends.                              *)
 (*   2. The adder gives the handle of the algorithm (the process of S and  *)
 (*      the token) to the store with the add of the listener. The store    *)
-(*      keeps the handle with a new listener. For a listener that the store *)
-(*      has already, and for a store that stopped, the adder removes the    *)
-(*      new algorithm.                                                      *)
+(*      reads S first, with no message: the store of the reasons and the    *)
+(*      life of the process of S, on its node. S that aborted takes no      *)
+(*      listener. Else the store keeps the handle with a new listener. For  *)
+(*      S that aborted, for a listener that the store has already, and for  *)
+(*      a store that stopped, the adder removes the new algorithm.          *)
 (*   3. S can abort after step 1, and run the algorithm before step 2: the  *)
-(*      algorithm then finds no listener. Thus the adder reads S after step *)
-(*      2, and removes the listener when S aborted.                         *)
+(*      algorithm then finds no listener. The abort marks S in the store of *)
+(*      the reasons before a process runs an algorithm: thus the read of    *)
+(*      step 2 finds the abort, and the store takes no listener. S on a     *)
+(*      different node (the constant Remote) needs a call for a read: the   *)
+(*      store does not read it. Thus the adder also reads S after step 2,   *)
+(*      and removes the listener when S aborted.                            *)
 (*                                                                          *)
 (* Each remove of a listener in its store sends a cast with the token to S: *)
 (* a remove by a different process (removeEventListener, or a listener with *)
@@ -40,9 +46,10 @@
 (*                                                                          *)
 (* An adder can stop at each time. An adder that stops between step 1 and   *)
 (* the end of step 3 leaves an orphan: an algorithm with no listener (until *)
-(* the stop of the target or the abort), or, when S aborted before step 2,  *)
-(* a listener that the abort did not remove. No other process knows of the  *)
-(* add. The properties name these orphans.                                  *)
+(* the stop of the target or the abort), or, for S on a different node      *)
+(* that aborted before step 2, a listener that the abort did not remove. No *)
+(* other process knows of the add. The properties name these orphans. For   *)
+(* S on the node of the store, the abort removes each listener of S.        *)
 (*                                                                          *)
 (* The engine of a Web.WebSocketStream is a target with one listener of     *)
 (* this kind, the opening handshake: the engine removes the algorithm at    *)
@@ -55,6 +62,9 @@
 (* not to the target. With "drop_at_adder_stop", the algorithm belongs to   *)
 (* the target, and the stop of the adder also removes it: then the abort    *)
 (* does not remove a listener that a different adder keeps on the target.   *)
+(* With "no_store_check", the store does not read S at the add, as before   *)
+(* the follow-up of audit M-11: an adder that stops after step 2 then       *)
+(* leaves a listener after the abort.                                       *)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
@@ -62,7 +72,10 @@ CONSTANTS
     Targets,    \* the targets
     Linger,     \* the targets whose listener belongs to its adders
     MaxAdds,    \* the largest number of adds of each adder
+    Remote,     \* TRUE when S is on a different node than the stores
     Bug         \* "none", or the name of a rule to remove
+
+ASSUME Remote \in BOOLEAN
 
 VARIABLES
     live,       \* the adders that are alive
@@ -196,13 +209,25 @@ AddAlgorithm(p, t) ==
                /\ pc' = [pc EXCEPT ![p] = "alg"]
     /\ UNCHANGED <<live, talive, ltok, lown, sdowns, casts, aborted, running, orphans>>
 
-\* Step 2: the add of the listener with the handle. With the bug
+\* The store reads S at the add, with no message. S on a different node
+\* needs a call: the store does not read it. With the bug "no_store_check",
+\* the store does not read S.
+StoreReads == ~Remote /\ Bug # "no_store_check"
+
+\* Step 2: the add of the listener with the handle. The store reads S first:
+\* S that aborted takes no listener, and the adder removes the new
+\* algorithm. The read and the add are one step of the store: the request
+\* of an algorithm comes before it or after it. With the bug
 \* "no_remove_on_exists", the adder does not remove the new algorithm of a
 \* listener that the store has already.
 AddListener(p) ==
     /\ p \in live /\ pc[p] = "alg"
     /\ LET t == tgt[p] IN
-       IF talive[t] /\ ltok[t] = NoTok
+       IF talive[t] /\ aborted /\ StoreReads
+          THEN /\ casts' = casts \cup {Tok(p)}
+               /\ pc' = [pc EXCEPT ![p] = "idle"]
+               /\ UNCHANGED <<ltok, lown>>
+       ELSE IF talive[t] /\ ltok[t] = NoTok
           THEN /\ ltok' = [ltok EXCEPT ![t] = IF Bug = "handle_after_add" THEN NoHandle
                                                 ELSE Tok(p)]
                /\ lown' = [lown EXCEPT ![t] = {p}]
@@ -215,8 +240,10 @@ AddListener(p) ==
     /\ UNCHANGED <<live, tgt, adds, talive, sdowns, algs, mons, downs, aborted, proc,
                    running, orphans>>
 
-\* Step 3: the read of S after the add. With the bug "no_post_check", the
-\* adder does not read S. With the bug "handle_after_add", the store gets
+\* Step 3: the read of S after the add. Only S on a different node needs
+\* it: for S on the node of the store, the read of step 2 finds each abort
+\* that comes before the add. With the bug "no_post_check", the adder does
+\* not read S. With the bug "handle_after_add", the store gets
 \* the handle only now, in a different request: a listener that went away
 \* before it does not take the handle, and the algorithm stays.
 Check(p) ==
@@ -291,7 +318,11 @@ Guess(a) ==
                    aborted, proc, running, orphans>>
 
 \* The abort: S takes its algorithms and its monitors go away. With no
-\* process, S has no algorithm.
+\* process, S has no algorithm. The process of S marks S (the row of the
+\* store of the reasons) and takes the algorithms in one step: no add of an
+\* algorithm comes between them, and the mark is there before a process
+\* runs an algorithm. A lazy S with a process marks its source first: the
+\* reads of S read the source.
 Abort ==
     /\ ~aborted
     /\ aborted' = TRUE
@@ -390,10 +421,13 @@ Holds(a) == talive[a.target] /\ ltok[a.target] = a.tok
 NoStaleAlgorithm ==
     Quiet => \A a \in algs : Holds(a) \/ (a.tok \in orphans /\ talive[a.target])
 
-\* After the steps of the abort: no live target has a listener of S, except
-\* an orphan.
+\* After the steps of the abort: no live target has a listener of S, also
+\* when an adder stopped in its add. For S on a different node, the store
+\* does not read S: the listener of an adder that stopped in its add can
+\* stay, an orphan.
 AbortRemoves ==
-    (aborted /\ Quiet) => \A t \in Targets : (talive[t] /\ ltok[t] # NoTok) => ltok[t] \in orphans
+    (aborted /\ Quiet) =>
+        \A t \in Targets : (talive[t] /\ ltok[t] # NoTok) => (Remote /\ ltok[t] \in orphans)
 
 \* The process of S has no use: each algorithm is for a listener that went
 \* away, and is not an orphan.

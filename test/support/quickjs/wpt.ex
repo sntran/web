@@ -361,13 +361,18 @@ defmodule Web.Test.QuickJS.WPT do
       # `window.stop()`.
       {:path, "eventsource/eventsource-request-cancellation.window.js",
        "runner: no event load, and no window.stop()"},
-      # The test measures the time between two events `open`, with the
-      # clock, and allows 1000 ms ± 25 %. In 1 full run with cover, on a
-      # busy machine (load 4 to 12 on 4 cores), the time was more than
-      # 1250 ms. The two files with a reconnection time of 3000 ms allow
-      # 750 ms more.
+      # These tests measure the time between two events `open`, with the
+      # clock, and allow the reconnection time ± 25 %. In 1 full run with
+      # cover, on a busy machine (load 4 to 12 on 4 cores), the time was
+      # more than 1250 ms for a reconnection time of 1000 ms. In a
+      # different full run with cover, the time was out of 3000 ms ± 750 ms.
+      # The tests of the parser in `test/web/internal/event_stream_test.exs`
+      # examine the same rules of the field `retry` with no clock.
       {:test, "eventsource/format-field-retry-bogus-2.any.js", "format-field-retry-bogus-2",
-       @slow_reconnect}
+       @slow_reconnect},
+      {:test, "eventsource/format-field-retry-bogus.any.js", "format-field-retry-bogus",
+       @slow_reconnect},
+      {:test, "eventsource/format-field-retry.any.js", "format-field-retry", @slow_reconnect}
     ]
   end
 

@@ -3462,9 +3462,10 @@ All notable changes to this project are documented in this file.
   (55 MB/s) decodes at the same speed. (audit L-12)
 - The lock manager of the Web Locks API ignores a message that it does
   not expect: a `:DOWN` message of a monitor that it did not make, an
-  abort message that its signal did not send, a call or a cast that it
-  does not know, and a request, a release, or another message with the
-  wrong form. Before, one such message
+  abort message that its signal did not send, a cast that it does not
+  know, and a request, a release, or another message with the wrong form.
+  A call that it does not know gets an error: see the entry about
+  `{:error, :unknown_request}`. Before, one such message
   stopped the lock manager. Its supervisor started a new lock manager,
   which did not know the held locks: a callback of the old lock manager
   held a lock, and a callback of the new lock manager got the same

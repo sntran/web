@@ -54,24 +54,25 @@ defmodule Web.Platform.TestTest do
       end
     end
 
-    defp serve_script(socket, {:tracked_response, tracker, delay_ms, status, headers, body}) do
+    # The server keeps the request until the process `gate` releases it,
+    # thus the requests of the test run at the same time. The tracker counts
+    # the requests that the servers keep. The count goes down before the
+    # response, thus before the fetch can end and the next fetch can start.
+    defp serve_script(socket, {:gated_response, tracker, gate, status, headers, body}) do
       Agent.update(tracker, fn %{current: current, max: max} = state ->
         next = current + 1
         %{state | current: next, max: Kernel.max(max, next)}
       end)
 
-      # The server keeps the request for some time, thus the requests of
-      # the test run at the same time.
-      try do
-        Process.sleep(delay_ms)
-        send_response(socket, status, headers, body)
-      after
-        Agent.update(tracker, fn %{current: current} = state ->
-          %{state | current: Kernel.max(current - 1, 0)}
-        end)
+      send(gate, {:held, self()})
 
-        :gen_tcp.close(socket)
+      receive do
+        :release -> :ok
       end
+
+      Agent.update(tracker, fn %{current: current} = state -> %{state | current: current - 1} end)
+      send_response(socket, status, headers, body)
+      :gen_tcp.close(socket)
     end
 
     defp serve_script(socket, {:response, status, headers, body}) do
@@ -208,6 +209,7 @@ defmodule Web.Platform.TestTest do
 
   test "load_json!/1 shares a global governor capped at five concurrent fetches" do
     {:ok, tracker} = Agent.start_link(fn -> %{current: 0, max: 0} end)
+    test = self()
 
     urls =
       for index <- 1..8 do
@@ -215,7 +217,7 @@ defmodule Web.Platform.TestTest do
 
         server =
           ScriptedHTTPServer.start_link([
-            {:tracked_response, tracker, 150, 200, [{"content-type", "application/json"}],
+            {:gated_response, tracker, test, 200, [{"content-type", "application/json"}],
              ~s({"index":#{index}})}
           ])
 
@@ -224,24 +226,62 @@ defmodule Web.Platform.TestTest do
         url
       end
 
-    try do
-      results =
-        urls
-        |> Task.async_stream(&PlatformTest.load_json!/1,
-          max_concurrency: 8,
-          ordered: false,
-          timeout: 5_000
-        )
-        |> Enum.map(fn {:ok, result} -> result end)
+    # A trace of the messages of the governor tells when it got the
+    # requests for a token of the eight fetches.
+    :ok = PlatformTest.ensure_fetch_governor()
+    %{pid: governor} = :persistent_term.get({PlatformTest, :fetch_governor})
+    session = :trace.session_create(:fetch_governor, self(), [])
 
-      assert Enum.sort_by(results, & &1["index"]) ==
+    try do
+      1 = :trace.process(session, governor, true, [:receive])
+
+      loads =
+        Task.async(fn ->
+          urls
+          |> Task.async_stream(&PlatformTest.load_json!/1,
+            max_concurrency: 8,
+            ordered: false,
+            timeout: 5_000
+          )
+          |> Enum.map(fn {:ok, result} -> result end)
+        end)
+
+      # Five fetches get a token, and their servers keep the requests. The
+      # three other fetches wait in the governor.
+      await_acquires(governor, 8)
+      state = :sys.get_state(governor)
+      assert state.in_use == 5
+      assert map_size(state.waiting) == 3
+      held = for _index <- 1..5, do: assert_held()
+      assert Agent.get(tracker, & &1.current) == 5
+
+      # Each response releases a token, and a fetch that waits gets it.
+      Enum.each(held, &send(&1, :release))
+      for _index <- 1..3, do: send(assert_held(), :release)
+
+      assert Enum.sort_by(Task.await(loads, 10_000), & &1["index"]) ==
                Enum.map(1..8, fn index -> %{"index" => index} end)
 
       assert Agent.get(tracker, & &1.max) == 5
     after
+      :trace.session_destroy(session)
       Enum.each(urls, &clear_cache/1)
       Agent.stop(tracker)
     end
+  end
+
+  # Waits until the governor got `count` requests for a token.
+  defp await_acquires(_governor, 0), do: :ok
+
+  defp await_acquires(governor, count) do
+    assert_receive {:trace, ^governor, :receive, {:"$gen_cast", {:acquire, _, _, _, _}}}, 5_000
+    await_acquires(governor, count - 1)
+  end
+
+  # A server keeps a request. Returns the server.
+  defp assert_held do
+    assert_receive {:held, server}, 5_000
+    server
   end
 
   test "load_json!/1 fails promptly when a response body stalls after headers" do

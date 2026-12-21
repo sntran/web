@@ -238,16 +238,6 @@ defmodule Web.TLA.AbortSignalConformanceTest do
     end
   end
 
-  # The signal of `AbortSignal.any/1` is lazy: a listener of the maker
-  # starts its process, and keeps it while the maker is alive. The test uses
-  # the struct of the signal with the pid of that process.
-  defp make_dependent(signal, test) do
-    dep = AbortSignal.any([signal])
-    EventTarget.add_event_listener(dep, "abort", fn -> :ok end)
-    send(test, {:dependent, %{dep | pid: AbortSignal.__listener_pid__(dep)}})
-    Process.sleep(:infinity)
-  end
-
   defp run(:depend, model, system) do
     if SpecModel.enabled?(model, "Depend") and SpecModel.get(model, "maker_alive") do
       test = self()
@@ -354,6 +344,16 @@ defmodule Web.TLA.AbortSignalConformanceTest do
       end
 
     {model, system}
+  end
+
+  # The signal of `AbortSignal.any/1` is lazy: a listener of the maker
+  # starts its process, and keeps it while the maker is alive. The test uses
+  # the struct of the signal with the pid of that process.
+  defp make_dependent(signal, test) do
+    dep = AbortSignal.any([signal])
+    EventTarget.add_event_listener(dep, "abort", fn -> :ok end)
+    send(test, {:dependent, %{dep | pid: AbortSignal.__listener_pid__(dep)}})
+    Process.sleep(:infinity)
   end
 
   # The signal gets the stop of the client from the system: the test waits

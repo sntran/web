@@ -1,16 +1,17 @@
 defmodule Web.StreamLifetimeTest do
-  # These tests set the linger time for the application and count the
-  # processes of the VM. Thus they cannot run at the same time as other tests.
+  # These tests set the linger time for the application. Thus they cannot
+  # run at the same time as other tests. They count only the processes that
+  # the test made: see `Web.Test.Processes`.
   use ExUnit.Case, async: false
 
   use Web
 
+  alias Web.Test.Processes
   alias Web.Test.Signals
   alias Web.Test.StreamEngine
 
   @linger 100
   @count 200
-  @tolerance 20
 
   setup do
     previous = Application.get_env(:web, :linger)
@@ -43,19 +44,6 @@ defmodule Web.StreamLifetimeTest do
     assert_receive {:result, ^pid, result}
     assert_down(pid)
     result
-  end
-
-  defp process_count, do: :erlang.system_info(:process_count)
-
-  defp settle(baseline, attempts \\ 150) do
-    difference = process_count() - baseline
-
-    if difference <= @tolerance or attempts == 0 do
-      difference
-    else
-      Process.sleep(20)
-      settle(baseline, attempts - 1)
-    end
   end
 
   describe "a readable stream" do
@@ -522,14 +510,14 @@ defmodule Web.StreamLifetimeTest do
     end
 
     test "stops its state process when its stream is cancelled" do
-      baseline = process_count()
+      processes = Processes.track()
 
       for _ <- 1..@count do
         stream = TextDecoderStream.new()
         assert await(ReadableStream.cancel(stream.readable, :not_necessary)) == :ok
       end
 
-      assert settle(baseline) <= @tolerance
+      Processes.assert_stopped(processes)
     end
   end
 
@@ -738,27 +726,27 @@ defmodule Web.StreamLifetimeTest do
 
   describe "a process that stays alive" do
     test "does not keep the streams that it read to the end" do
-      baseline = process_count()
+      processes = Processes.track()
 
       for _ <- 1..@count do
         assert Enum.to_list(ReadableStream.from(["a", "b"])) == ["a", "b"]
       end
 
-      assert settle(baseline) <= @tolerance
+      Processes.assert_stopped(processes)
     end
 
     test "does not keep the response bodies that it read" do
-      baseline = process_count()
+      processes = Processes.track()
 
       for _ <- 1..@count do
         assert await(Response.text(Response.new("hello"))) == "hello"
       end
 
-      assert settle(baseline) <= @tolerance
+      Processes.assert_stopped(processes)
     end
 
     test "does not keep a pipeline that it read to the end" do
-      baseline = process_count()
+      processes = Processes.track()
 
       for _ <- 1..@count do
         result =
@@ -771,11 +759,11 @@ defmodule Web.StreamLifetimeTest do
         assert result == "ab"
       end
 
-      assert settle(baseline) <= @tolerance
+      Processes.assert_stopped(processes)
     end
 
     test "does not keep the two branches of a clone that it read" do
-      baseline = process_count()
+      processes = Processes.track()
 
       for _ <- 1..@count do
         {first, second} = Response.clone(Response.new("hello"))
@@ -783,22 +771,22 @@ defmodule Web.StreamLifetimeTest do
         assert await(Response.text(second)) == "hello"
       end
 
-      assert settle(baseline) <= @tolerance
+      Processes.assert_stopped(processes)
     end
 
     test "does not keep a stream that it read in part" do
-      baseline = process_count()
+      processes = Processes.track()
 
       for _ <- 1..@count do
         stream = ReadableStream.from(Stream.repeatedly(fn -> "x" end))
         assert Enum.take(stream, 2) == ["x", "x"]
       end
 
-      assert settle(baseline) <= @tolerance
+      Processes.assert_stopped(processes)
     end
 
     test "does not keep the writable streams that it closed" do
-      baseline = process_count()
+      processes = Processes.track()
 
       for _ <- 1..@count do
         stream = WritableStream.new(%{write: fn _chunk, _controller -> :ok end})
@@ -807,23 +795,23 @@ defmodule Web.StreamLifetimeTest do
         assert await(WritableStreamDefaultWriter.close(writer)) == :ok
       end
 
-      assert settle(baseline) <= @tolerance
+      Processes.assert_stopped(processes)
     end
   end
 
   describe "a process that stops" do
     test "does not leave the response bodies that it did not read" do
-      baseline = process_count()
+      processes = Processes.track()
 
       for _ <- 1..@count do
         in_short_process(fn -> Response.new("not read") end)
       end
 
-      assert settle(baseline) <= @tolerance
+      Processes.assert_stopped(processes)
     end
 
     test "does not leave the streams that it read in part" do
-      baseline = process_count()
+      processes = Processes.track()
 
       for _ <- 1..@count do
         in_short_process(fn ->
@@ -834,7 +822,7 @@ defmodule Web.StreamLifetimeTest do
         end)
       end
 
-      assert settle(baseline) <= @tolerance
+      Processes.assert_stopped(processes)
     end
   end
 end

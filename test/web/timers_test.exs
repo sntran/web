@@ -386,7 +386,9 @@ defmodule Web.TimersTest do
       assert length(trefs) == 2
       assert Enum.all?(trefs, &is_integer(:erlang.read_timer(&1)))
 
-      monitor = Process.monitor(host)
+      # The host stops on the stop of `caller`, not on a signal of the test:
+      # it must have the monitor before the kill.
+      monitor = Signals.monitor(host)
       Process.exit(caller, :kill)
       assert_receive {:DOWN, ^monitor, :process, ^host, :normal}
       for tref <- trefs, do: assert(:erlang.read_timer(tref) == false)
@@ -395,8 +397,14 @@ defmodule Web.TimersTest do
     test "a host with no timer stops, and the next timer starts a new host" do
       test = self()
 
-      first = Web.set_timeout(sender(test, :first), 1)
+      # A timer of 1 ms can end, and the host can stop, before the monitor.
+      # Thus the timer has a long time, and the test sends the message of its
+      # Erlang timer after the monitor. The monitor and the message come
+      # from the test: the host gets them in this sequence.
+      first = Web.set_timeout(sender(test, :first), @hour)
+      [tref] = trefs(host(first))
       monitor = Process.monitor(host(first))
+      send(host(first), {:timeout, tref, :fire})
       assert_receive :first
       assert_receive {:DOWN, ^monitor, :process, _host, :normal}
 
@@ -436,8 +444,10 @@ defmodule Web.TimersTest do
             1
           )
 
+        # With no other timer, the host stops on the clear of the process
+        # of the interval, not on a signal of the test.
         host = host(interval)
-        host_monitor = Process.monitor(host)
+        host_monitor = Signals.monitor(host)
         assert_receive {:running, pid}
         1 = :erlang.trace(pid, true, [:procs])
         monitor = Process.monitor(pid)
@@ -476,8 +486,9 @@ defmodule Web.TimersTest do
           1
         )
 
+      # The host stops on the stop of `pid`, not on a signal of the test.
       host = host(interval)
-      monitor = Process.monitor(host)
+      monitor = Signals.monitor(host)
       assert_receive {:running, pid}
       Process.exit(pid, :kill)
       assert_receive {:DOWN, ^monitor, :process, ^host, :normal}

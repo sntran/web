@@ -1,14 +1,15 @@
 defmodule Web.PromiseLeakTest do
-  # These tests count the processes of the VM. Thus they cannot run at the
-  # same time as other tests.
+  # These tests set the linger time for the application. Thus they cannot
+  # run at the same time as other tests. They count only the processes that
+  # the test made: see `Web.Test.Processes`.
   use ExUnit.Case, async: false
 
   import Web, only: [await: 1]
 
   alias Web.Promise
+  alias Web.Test.Processes
 
   @count 2_000
-  @tolerance 20
   # A short linger time, thus the tests do not wait for the default time.
   @linger 100
 
@@ -25,21 +26,6 @@ defmodule Web.PromiseLeakTest do
     end)
   end
 
-  defp process_count, do: :erlang.system_info(:process_count)
-
-  # Waits until the process count is near `baseline`, and returns the last
-  # difference.
-  defp settle(baseline, attempts \\ 100) do
-    difference = process_count() - baseline
-
-    if difference <= @tolerance or attempts == 0 do
-      difference
-    else
-      Process.sleep(20)
-      settle(baseline, attempts - 1)
-    end
-  end
-
   test "the application setting gives the default linger time" do
     promise = Promise.new(fn resolve, _reject -> resolve.(:value) end)
     assert await(promise) == :value
@@ -49,28 +35,28 @@ defmodule Web.PromiseLeakTest do
   end
 
   test "settled promises start no process" do
-    baseline = process_count()
+    processes = Processes.track()
 
     for index <- 1..@count do
       assert await(Promise.resolve(index)) == index
       assert catch_exit(await(Promise.reject(index))) == index
     end
 
-    assert process_count() - baseline <= @tolerance
+    Processes.assert_stopped(processes, 0)
   end
 
   test "a process that stays alive does not keep the promises that it awaited" do
-    baseline = process_count()
+    processes = Processes.track()
 
     for index <- 1..@count do
       assert await(Promise.new(fn resolve, _reject -> resolve.(index) end)) == index
     end
 
-    assert settle(baseline) <= @tolerance
+    Processes.assert_stopped(processes)
   end
 
   test "a process that stays alive does not keep awaited chains and combinators" do
-    baseline = process_count()
+    processes = Processes.track()
 
     for index <- 1..div(@count, 10) do
       first = Promise.new(fn resolve, _reject -> resolve.(index) end)
@@ -81,11 +67,11 @@ defmodule Web.PromiseLeakTest do
       assert await(Promise.race([first, second])) in [index, index + 1]
     end
 
-    assert settle(baseline) <= @tolerance
+    Processes.assert_stopped(processes)
   end
 
   test "pending promises stop when their owner stops" do
-    baseline = process_count()
+    processes = Processes.track()
     parent = self()
 
     owner =
@@ -99,9 +85,9 @@ defmodule Web.PromiseLeakTest do
       end)
 
     assert_receive :promises_started, 5_000
-    assert process_count() - baseline >= @count
+    assert length(Processes.list(processes)) > @count
 
     Process.exit(owner, :kill)
-    assert settle(baseline) <= @tolerance
+    Processes.assert_stopped(processes)
   end
 end

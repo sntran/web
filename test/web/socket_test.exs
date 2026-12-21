@@ -1031,9 +1031,9 @@ defmodule Web.SocketTest do
     writer = Web.WritableStream.get_writer(socket.writable)
     close = WritableStreamDefaultWriter.close(writer)
 
-    # The close has no time limit: it waits for the connection.
-    assert Web.Promise.wait(Web.Promise.race([close, timeout_promise(100)])) ==
-             {:fulfilled, :still_pending}
+    # The close waits in the server of the socket for the connection.
+    assert eventually_debug(socket, fn _debug -> waiting(socket) == 1 end)
+    assert Web.Promise.peek(close) == :pending
 
     send(connector, {gate, {:ok, {:fake_tcp, make_ref()}}})
 
@@ -1195,11 +1195,14 @@ defmodule Web.SocketTest do
   test "a write that waits for a slow peer does not stop the reads" do
     parent = self()
 
-    # The peer sends data, and reads nothing until the test tells it.
+    # The peer sends data, and reads, when the test tells it.
     {port, _task} =
       start_tcp_server(fn peer ->
-        :ok = :gen_tcp.send(peer, "from the peer")
         send(parent, {:peer, self()})
+
+        receive do
+          :send -> :ok = :gen_tcp.send(peer, "from the peer")
+        end
 
         receive do
           :read -> :ok
@@ -1220,23 +1223,26 @@ defmodule Web.SocketTest do
     assert_receive {:peer, peer}
 
     # The test writes until the buffers of the two sides are full: that
-    # write waits.
+    # write waits. After each write, the stream is at rest: the write is
+    # complete, or it waits in the send of the socket.
     writer = Web.WritableStream.get_writer(socket.writable)
     chunk = :binary.copy("x", 8_000_000)
 
     write =
       Enum.find_value(1..40, fn _index ->
         write = WritableStreamDefaultWriter.write(writer, chunk)
+        settle_write(socket)
 
-        case Web.Promise.wait(Web.Promise.race([write, timeout_promise(200)])) do
-          {:fulfilled, :still_pending} -> write
+        case Web.Promise.peek(write) do
+          :pending -> write
           {:fulfilled, :ok} -> nil
         end
       end)
 
     assert %Web.Promise{} = write
 
-    # The socket reads while the write waits.
+    # The socket reads the data that comes while the write waits.
+    send(peer, :send)
     reader = ReadableStream.get_reader(socket.readable)
     assert read_chunk!(reader) == "from the peer"
 
@@ -1245,11 +1251,13 @@ defmodule Web.SocketTest do
     assert await(Socket.close(socket)) == nil
   end
 
-  defp timeout_promise(ms) do
-    Web.Promise.new(fn resolve, _reject ->
-      Process.sleep(ms)
-      resolve.(:still_pending)
-    end)
+  # Waits until the process of the writable stream of `socket`, and the
+  # process of its write, are at rest. The process of a write that waits
+  # for the peer waits in the send of the socket.
+  defp settle_write(socket) do
+    stream = socket.writable.controller_pid
+    tasks = for %{pid: pid} <- [Web.WritableStream.__get_slots__(stream).active_task], do: pid
+    Web.Test.ScriptedIterator.settle([stream | tasks])
   end
 
   test "connect normalizes alternate address and option forms" do

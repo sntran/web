@@ -302,9 +302,28 @@ defmodule Web.TLA.StreamLifetimeConformanceTest do
       end
 
     cond do
-      slots == nil or same_state?(model, slots, system) -> {model, queue}
+      slots == nil -> stopped(model, queue, candidates)
+      same_state?(model, slots, system) -> {model, queue}
       expired = Enum.find(candidates, &same_state?(&1, slots, system)) -> {expired, []}
       true -> {model, queue}
+    end
+  end
+
+  # The stream stopped before the look at its state. The stop steps of the
+  # model can give that stop. If they cannot, the owner rule came before the
+  # operation, and the stop steps of that candidate can give the stop. For
+  # example, the owner stops, its linger time ends, and the stream cancels.
+  # Then a different process takes the lock, and the stream stops after the
+  # linger time of a complete stream: a lock has no effect on that stop. On
+  # a busy machine, the two linger times can end before the look.
+  defp stopped(model, queue, candidates) do
+    if SpecModel.get(stop_steps(model), "running") do
+      case Enum.find(candidates, &(not SpecModel.get(stop_steps(&1), "running"))) do
+        nil -> {model, queue}
+        expired -> {expired, []}
+      end
+    else
+      {model, queue}
     end
   end
 

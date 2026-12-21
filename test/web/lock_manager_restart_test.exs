@@ -33,9 +33,45 @@ defmodule Web.LockManagerRestartTest do
     end
   end
 
+  # A callback that traps exits stays after a test that fails, and the
+  # fence of the lock manager stays with it: the other tests of locks then
+  # get no lock. Thus the test stops each callback at its end. A callback
+  # that ended is not changed.
   defp started(tag) do
     assert_receive {:started, ^tag, pid}
+    on_exit(fn -> Process.exit(pid, :kill) end)
     pid
+  end
+
+  # Waits until the new lock manager fences `count` callbacks of the old
+  # lock manager. The new lock manager fences each callback of the old one
+  # in the registry. The registry removes the entry of a callback that
+  # stopped a short time after the stop, thus the new lock manager can fence
+  # a callback that stopped. It then gets the stop from its monitor. That
+  # stop comes from the callback, not from the test: the messages of the
+  # test can come before it. A trace of the messages of the new lock manager
+  # tells when the stop came. A request for the state after the trace comes
+  # after the messages that came before.
+  defp await_fenced(manager, stopped, count) do
+    session = :trace.session_create(:lock_manager_restart, self(), [])
+
+    try do
+      1 = :trace.process(session, manager, true, [:receive])
+
+      case :sys.get_state(manager) do
+        %{fenced: ^count} ->
+          :ok
+
+        %{fenced: more} when more == count + 1 ->
+          assert_receive {:trace, ^manager, :receive, {:DOWN, _ref, :process, ^stopped, _reason}},
+                         5_000
+
+          assert %{fenced: ^count} = :sys.get_state(manager)
+          :ok
+      end
+    after
+      :trace.session_destroy(session)
+    end
   end
 
   # The supervisor starts the new lock manager after the stop of the old
@@ -90,7 +126,7 @@ defmodule Web.LockManagerRestartTest do
     next = LockManager.request(next_name, fn lock -> lock.mode end)
     assert Web.await(LockManager.request(unique(), [if_available: true], & &1)) == nil
     assert state(next_name) == %{held: [], pending: ["exclusive"]}
-    assert %{fenced: 2} = :sys.get_state(new)
+    await_fenced(new, killed_pid, 2)
 
     # A stop of a callback process of the old lock manager rejects its
     # promise. The fence stays for the other one.

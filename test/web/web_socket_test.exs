@@ -8,6 +8,7 @@ defmodule Web.WebSocketTest do
   import Web.Test.Dynamic, only: [dynamic: 1]
 
   alias Web.Dispatcher.HTTP
+  alias Web.Test.Signals
   alias Web.TestWebSocketServer, as: Server
   alias Web.WebSocket
 
@@ -46,7 +47,7 @@ defmodule Web.WebSocketTest do
   end
 
   # The engine has the monitor when this returns: see `Web.Test.Signals`.
-  defp monitor(socket), do: Web.Test.Signals.monitor(socket.address)
+  defp monitor(socket), do: Signals.monitor(socket.address)
 
   defp stopped(ref) do
     assert_receive {:DOWN, ^ref, :process, _pid, reason}

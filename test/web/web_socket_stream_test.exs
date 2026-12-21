@@ -6,6 +6,7 @@ defmodule Web.WebSocketStreamTest do
   alias Web.Internal.WebSocket, as: Engine
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultReader, as: Reader
+  alias Web.Test.Signals
   alias Web.TestWebSocketServer, as: Server
   alias Web.WebSocketError
   alias Web.WebSocketStream
@@ -37,7 +38,7 @@ defmodule Web.WebSocketStreamTest do
   defp close_frame(code, reason \\ ""), do: Server.frame(0x8, <<code::16, reason::binary>>)
 
   # The engine has the monitor when this returns: see `Web.Test.Signals`.
-  defp monitor(stream), do: Web.Test.Signals.monitor(stream.address)
+  defp monitor(stream), do: Signals.monitor(stream.address)
 
   describe "new/2" do
     test "opens the connection with the subprotocol and the extensions", %{url: url} do

@@ -68,9 +68,14 @@ defmodule Web.SocketLifetimeTest do
 
   property "an awaited promise opened or closed stops after the linger time, as each promise",
            context do
+    # The lists of the promises to await: each name one time at most, in
+    # each sequence. `uniq_list_of/2` fails when it gets the same name ten
+    # times in sequence: with two names, this occurs in approximately one
+    # check of 200.
     check all(
             kind <- member_of([:socket, :stream]),
-            awaited <- uniq_list_of(member_of([:opened, :closed]), max_length: 2),
+            awaited <-
+              member_of([[], [:opened], [:closed], [:opened, :closed], [:closed, :opened]]),
             max_runs: 12
           ) do
       object = closed_object(kind, context)
@@ -78,9 +83,12 @@ defmodule Web.SocketLifetimeTest do
 
       # A peek is not a delivery: the outcome is there before the await.
       for {_name, promise} <- promises, do: assert({_status, _value} = Promise.peek(promise))
-      for name <- awaited, do: assert({:fulfilled, _value} = Promise.wait(promises[name]))
 
+      # The monitors come before the awaits: a promise with no delivery
+      # does not stop, and the await comes after the monitor from the same
+      # process. Thus each promise has its monitor before it can stop.
       monitors = Map.new(promises, fn {name, promise} -> {name, Process.monitor(promise.pid)} end)
+      for name <- awaited, do: assert({:fulfilled, _value} = Promise.wait(promises[name]))
 
       for name <- awaited do
         ref = monitors[name]

@@ -23,6 +23,7 @@ defmodule Web.Dispatcher.HTTPProcessTest do
   alias Web.Dispatcher.HTTP
   alias Web.Dispatcher.HTTP.Exchange
   alias Web.Dispatcher.HTTPTest.HTTPServer
+  alias Web.Dispatcher.RequestProcess
   alias Web.ReadableStream
   alias Web.Request
 
@@ -92,6 +93,28 @@ defmodule Web.Dispatcher.HTTPProcessTest do
     case Process.info(request, :dictionary) do
       {:dictionary, dictionary} -> :proplists.get_value({Exchange, :state}, dictionary, nil)
       nil -> nil
+    end
+  end
+
+  # The time of the next wait of the process of a request for an event, in
+  # milliseconds or `:infinity`: the second argument of
+  # `RequestProcess.next_event/2`. A message with no use makes the process
+  # wait again, and a trace of the call gives the time.
+  defp next_wait(request) do
+    Code.ensure_loaded!(RequestProcess)
+    session = :trace.session_create(:next_wait, self(), [])
+
+    try do
+      1 = :trace.function(session, {RequestProcess, :next_event, 2}, true, [:local])
+      1 = :trace.process(session, request, true, [:call])
+      send(request, :no_use)
+
+      assert_receive {:trace, ^request, :call, {RequestProcess, :next_event, [_context, time]}},
+                     5_000
+
+      time
+    after
+      :trace.session_destroy(session)
     end
   end
 
@@ -726,10 +749,11 @@ defmodule Web.Dispatcher.HTTPProcessTest do
           else: Application.delete_env(:web, :unread_body_timeout)
       end)
 
-      {resp, _request} = stalled_response()
-      # The read comes some time after the response. The body has no time
-      # limit, thus it stays.
-      Process.sleep(50)
+      {resp, request} = stalled_response()
+      # The process holds the body with no time limit: it waits for the
+      # next event with no end of the wait. Thus the body stays for a later
+      # read.
+      assert next_wait(request) == :infinity
 
       assert %{done: false} =
                Web.await(

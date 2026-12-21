@@ -499,9 +499,10 @@ defmodule Web.Dispatcher.HTTPTest do
   end
 
   test "fetch/1 returns an error when the process of the request stops before the head" do
+    # The server does not send the head: the test does not let it continue.
     port =
       HTTPServer.start_link([
-        {:sleep, 200},
+        :gate,
         "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata"
       ])
 

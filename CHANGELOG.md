@@ -3832,6 +3832,34 @@ All notable changes to this project are documented in this file.
   "no_target_monitor", "no_remove_on_exists", "no_post_check",
   "handle_after_add", "no_cast", "no_demonitor", and "guessable"
   (audit M-11).
+- The time limit of a response head (`config :web, headers_timeout: ms`)
+  holds also when the server sends with no gap. The process of a request
+  examines the limit before each wait for a message of the network. Before,
+  a `receive` took a message that was in the mailbox before it examined
+  its time: a server that sent interim responses (1xx) as fast as the
+  process took them always put a message in the mailbox, and the limit did
+  not end the request. With a limit of 300 ms on HTTP/1.1, a server that
+  sent `103` responses with no gap for 3 s and then a `200` response gave
+  a fulfilled `fetch` after 3.1 to 3.3 s and 1.1 to 1.5 million interim
+  responses. The opening handshake of `Web.WebSocket` and the answer of a
+  proxy to `CONNECT` had the same problem in their reads of the socket: a
+  read with the time 0 gives the bytes that the socket has. The handshake
+  opened after 3.1 s and 2.3 million interim responses, and the `CONNECT`
+  completed after 3.4 to 3.8 s, with interim answers or with header lines
+  that did not end. Now each of these ends after 300 to 307 ms with the
+  cause `:headers_timeout` (`{:proxy, :headers_timeout}` for the proxy,
+  and the close code 1006 for the WebSocket). On HTTP/1.1 the connection
+  closes. On HTTP/2 the stream gets RST_STREAM CANCEL, and the connection
+  stays open. HTTP/2 ended at the limit also before, but only because the
+  process of the connection sends the frames in batches, with gaps. The
+  process of a request keeps nothing for an interim response: it uses
+  34,804 bytes after 1,000 and after 100,000 interim responses on
+  HTTP/1.1, and 34,813 bytes on HTTP/2 (the process of the connection uses
+  9,055 bytes). A head that comes one byte at a time with no end ends at
+  the time limit, before the limit of 256 KiB for a header section: with a
+  limit of 300 ms, approximately 80,000 bytes came. The specification
+  `tla/HeadersTimeout.tla` now has a server that sends with no gap, and the
+  bug value "check_only_when_idle" (audit L-3).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

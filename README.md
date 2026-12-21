@@ -614,11 +614,13 @@ Each message of the network starts the receive timeout again. The limit
 of the head is `headersTimeout` of undici: it starts one time, when the
 request (with its body) is on the network. An interim response (1xx), a
 part of the head, and a new attempt of the request do not start it again.
-Thus a server cannot keep a request with no response for a long time. At
-the limit, the connection closes, or the stream of a shared HTTP/2
-connection gets `RST_STREAM`. Each request of a redirect has its own
-limit, as in undici. The body has no such limit: a slow body has only the
-receive timeout. A send that fails for its limit closes the connection,
+Thus a server cannot keep a request with no response for a long time. The
+limit holds also when the server sends with no gap, for example interim
+responses as fast as the client reads them: the client examines the limit
+before each read, and keeps nothing for an interim response. At the limit,
+the connection closes, or the stream of a shared HTTP/2 connection gets
+`RST_STREAM`. Each request of a redirect has its own limit, as in undici.
+The body has no such limit: a slow body has only the receive timeout. A send that fails for its limit closes the connection,
 and the request does not go again: a part of it can be on the network. The
 other requests that started on a shared HTTP/2 connection also fail. The
 limit of a send applies also to the connections of `Web.EventSource`,
@@ -1126,9 +1128,10 @@ credentials of the proxy. The connection of the response closes.
 The setting `:connect_timeout` is one time limit for the connect to the
 proxy, the answer to `CONNECT`, and the TLS handshake. The answer to
 `CONNECT` also has the limit of a response head, `:headers_timeout`, from
-the send of `CONNECT`: an interim answer (1xx) does not start it again. In
-Resource Timing, the connect times include the proxy, and
-`secure_connection_start` is the start of the TLS handshake in the tunnel.
+the send of `CONNECT`: an interim answer (1xx) does not start it again,
+also when the proxy sends with no gap. In Resource Timing, the connect
+times include the proxy, and `secure_connection_start` is the start of the
+TLS handshake in the tunnel.
 The look-up times are for the name of the proxy: the proxy looks up the
 name of the host.
 
@@ -1246,7 +1249,8 @@ tunnel: a `ws:` URL uses the proxy of `http:`, and a `wss:` URL the proxy
 of `https:`. The setting `:connect_timeout` limits the connect. The
 shorter of the settings `:receive_timeout` and `:headers_timeout` is one
 limit for the response of the opening handshake, from the send of the
-request: an interim response (1xx) does not start it again.
+request: an interim response (1xx) does not start it again, also when the
+server sends with no gap.
 
 The opening handshake is a fetch. A URL with a bad port of the Fetch
 Standard fails the connection with no connect, as for `fetch`. The user and

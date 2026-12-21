@@ -104,9 +104,10 @@ defmodule Web.Socket do
       to the host and the port (the method `CONNECT`), and the bytes of
       the socket go through the tunnel. The answer of the proxy has the
       time of `connect_timeout`, and the limit of a response head
-      (`config :web, headers_timeout: ms`) from the send of `CONNECT`. A
-      failure before the tunnel is open has the cause `{:proxy, reason}`.
-      Through a proxy, the `remote_address` of `opened` is the address of
+      (`config :web, headers_timeout: ms`) from the send of `CONNECT`,
+      also when the proxy sends with no gap. A failure before the tunnel
+      is open has the cause `{:proxy, reason}`. Through a proxy, the
+      `remote_address` of `opened` is the address of
       `Web.connect/2`, as with no proxy: the proxy connects to the host,
       and the socket does not know the address of the host. The
       `local_address` is the local address of the connection to the proxy.

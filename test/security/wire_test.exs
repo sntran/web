@@ -15,6 +15,7 @@ defmodule Web.Security.WireTest do
   alias Web.Dispatcher.HTTP.HTTP2.Frame
   alias Web.Dispatcher.HTTP.Multiplex
   alias Web.Socket.Proxy
+  alias Web.Test.Signals
 
   @moduletag timeout: 60_000
   @moduletag capture_log: true
@@ -718,7 +719,7 @@ defmodule Web.Security.WireTest do
           server = serve(fn -> keep_open(listener, test) end)
           assert await(fetch("http://localhost:#{port}/")).status == 200
           pid = Multiplex.lookup({:http, "localhost", port})
-          monitor = Web.Test.Signals.monitor(pid)
+          monitor = Signals.monitor(pid)
           send(server, :finish)
           {pid, monitor}
         end

@@ -6,6 +6,7 @@ defmodule Web.SocketTest do
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultReader
   alias Web.Socket
+  alias Web.Test.ScriptedIterator
   alias Web.TypeError
   alias Web.WritableStreamDefaultWriter
 
@@ -1258,7 +1259,7 @@ defmodule Web.SocketTest do
   defp settle_write(socket) do
     stream = socket.writable.controller_pid
     tasks = for %{pid: pid} <- [Web.WritableStream.__get_slots__(stream).active_task], do: pid
-    Web.Test.ScriptedIterator.settle([stream | tasks])
+    ScriptedIterator.settle([stream | tasks])
   end
 
   test "connect normalizes alternate address and option forms" do

@@ -14,6 +14,7 @@ defmodule Web.Security.WireTest do
 
   alias Web.Dispatcher.HTTP.HTTP2.Frame
   alias Web.Dispatcher.HTTP.Multiplex
+  alias Web.Socket.Proxy
 
   @moduletag timeout: 60_000
   @moduletag capture_log: true
@@ -723,6 +724,412 @@ defmodule Web.Security.WireTest do
       end
 
       for _origin <- 1..20, do: assert_receive({:closed, {:goaway, 0, :no_error, ""}}, 1_000)
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # L-3: a flood of interim responses
+  # ---------------------------------------------------------------------------
+
+  # Before, the process of a request examined the limit of the head only
+  # when its mailbox was empty. A server that sent interim responses as
+  # fast as the client read them kept a message in the mailbox: with a
+  # limit of 300 ms, the request waited until the server stopped. Now the
+  # process examines the limit before each wait. The same rule applies to
+  # the passive reads of the answer of a proxy to CONNECT.
+
+  @early "HTTP/1.1 103 Early Hints\r\nlink: </style.css>; rel=preload; as=style\r\n" <>
+           "link: </script.js>; rel=preload; as=script\r\n\r\n"
+  @continue "HTTP/1.1 100 Continue\r\n\r\n"
+  @final "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
+
+  # A block of 100 interim responses: 50 of each kind.
+  @block 100
+  @interims :binary.copy(@early <> @continue, div(@block, 2))
+
+  # The limit of the head, and the longest time of a request that the
+  # limit stops, also on a busy machine.
+  @limit 300
+  @late 2_000
+
+  # The memory of a process after a garbage collection can change by some
+  # kilobytes for the same data: the size of the heap changes in steps, and
+  # a message can be in the mailbox. A process that keeps one word for each
+  # interim response keeps 99,000 words or more (792,000 bytes) more after
+  # 100,000 interim responses than after 1,000.
+  @memory_margin 65_536
+
+  # The longest time of a flood. At its end, the server sends the final
+  # head: a request that the limit did not stop then completes.
+  @stop 10 * @limit
+
+  defp elapsed(fun) do
+    started = System.monotonic_time(:millisecond)
+    result = fun.()
+    {result, System.monotonic_time(:millisecond) - started}
+  end
+
+  # The memory of a process after a garbage collection: its heap, its
+  # stack, its mailbox, and the binaries out of its heap that it keeps.
+  # Each binary counts one time.
+  defp memory(pid) do
+    true = :erlang.garbage_collect(pid)
+    {:memory, memory} = Process.info(pid, :memory)
+    {:binary, binaries} = Process.info(pid, :binary)
+    memory + (binaries |> Enum.uniq_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1)) |> Enum.sum())
+  end
+
+  # Sends `data` again and again, as fast as the client reads it, until
+  # the client closes the connection, or until `stop`. At `stop`, the
+  # server sends `last`. Returns `{:closed, count}` or `{:final, count}`,
+  # with the count of the sends of `data`.
+  defp flood(socket, data, last, stop, count \\ 0) do
+    cond do
+      System.monotonic_time(:millisecond) > stop ->
+        _result = :gen_tcp.send(socket, last)
+        {:final, count}
+
+      :gen_tcp.send(socket, data) == :ok ->
+        flood(socket, data, last, stop, count + 1)
+
+      true ->
+        {:closed, count}
+    end
+  end
+
+  # A server that accepts one connection, reads the head of the request,
+  # sends `first`, and then sends `data` again and again: see `flood/5`.
+  # It tells the test the result.
+  defp flood_server(listener, first, data, last) do
+    test = self()
+
+    serve(fn ->
+      {:ok, socket} = :gen_tcp.accept(listener, 5_000)
+      read_head(socket)
+      :ok = :gen_tcp.send(socket, first)
+      stop = System.monotonic_time(:millisecond) + @stop
+      send(test, {:flood, flood(socket, data, last, stop)})
+    end)
+  end
+
+  describe "L-3: a flood of interim responses of HTTP/1.1" do
+    setup do
+      use_protocols([:http1])
+      :ok
+    end
+
+    test "a flood with no gap ends at the limit, and the connection closes" do
+      set_env(:headers_timeout, @limit)
+      {listener, port} = listen()
+      flood_server(listener, "", @interims, @final)
+
+      {outcome, time} = elapsed(fn -> Promise.wait(fetch("http://localhost:#{port}/")) end)
+      assert_receive {:flood, flood}, @stop + 5_000
+
+      assert match?({:rejected, %TypeError{cause: :headers_timeout}}, outcome),
+             "The request ended after #{time} ms with #{inspect(outcome, limit: 3)}. " <>
+               "The server sent #{inspect(flood)} blocks of #{@block} interim responses."
+
+      assert time >= @limit and time < @late
+      assert {:closed, blocks} = flood
+      assert blocks > 0
+    end
+
+    # The server sends a head that does not end: the status line, and then
+    # one byte at a time of a field line with no end. The parser keeps the
+    # bytes of the line, and its limit of 256 KiB for the header section
+    # can end the request first. One byte at a time, the server sends much
+    # less in the limit: approximately 80,000 bytes in 300 ms on a usual
+    # machine. The limit of this test is shorter, thus a fast machine also
+    # sends less than 256 KiB: the limit of the time ends the request.
+    test "a head that comes one byte at a time with no end ends at the limit" do
+      limit = 100
+      set_env(:headers_timeout, limit)
+      {listener, port} = listen()
+      flood_server(listener, "HTTP/1.1 200 OK\r\nx-long: ", "a", "\r\n\r\n")
+
+      {outcome, time} = elapsed(fn -> Promise.wait(fetch("http://localhost:#{port}/")) end)
+      assert_receive {:flood, flood}, @stop + 5_000
+
+      assert match?({:rejected, %TypeError{cause: :headers_timeout}}, outcome),
+             "The request ended after #{time} ms with #{inspect(outcome, limit: 3)}. " <>
+               "The server sent #{inspect(flood)} bytes."
+
+      assert time >= limit and time < @late
+      assert {:closed, bytes} = flood
+      assert bytes > 0 and bytes < 262_144
+    end
+
+    test "the client keeps nothing for an interim response" do
+      set_env(:headers_timeout, 60_000)
+      {listener, port} = listen()
+      promise = fetch("http://localhost:#{port}/")
+      {:ok, socket} = :gen_tcp.accept(listener, 5_000)
+      read_head(socket)
+      1 = :erlang.trace(promise.pid, true, [:receive])
+
+      small = flood_count(socket, promise, 1_000)
+      large = flood_count(socket, promise, 100_000)
+      1 = :erlang.trace(promise.pid, false, [:receive])
+
+      assert large <= small + @memory_margin,
+             "The process of the request has #{small} bytes after 1,000 interim " <>
+               "responses, and #{large} bytes after 100,000."
+
+      assert Promise.peek(promise) == :pending
+      :ok = :gen_tcp.send(socket, @final)
+      assert await(Response.text(await(promise))) == "ok"
+    end
+  end
+
+  # Sends `count` interim responses, and then one small interim response:
+  # the process then drops the large messages of the flood. Returns the
+  # memory of the process of the request after it took them all.
+  defp flood_count(socket, promise, count) do
+    blocks = div(count, @block)
+    for _block <- 1..blocks//1, do: :ok = :gen_tcp.send(socket, @interims)
+    :ok = :gen_tcp.send(socket, @continue)
+    await_taken(promise, blocks * byte_size(@interims) + byte_size(@continue))
+    assert Process.info(promise.pid, :message_queue_len) == {:message_queue_len, 0}
+    memory(promise.pid)
+  end
+
+  # Waits until the process of the request took `bytes` bytes of its
+  # socket: the trace of the process shows each message. Then a call to
+  # the process comes after these messages: the answer shows that the
+  # process handled them.
+  defp await_taken(promise, bytes) when bytes <= 0, do: Promise.peek(promise)
+
+  defp await_taken(%Promise{pid: pid} = promise, bytes) do
+    receive do
+      {:trace, ^pid, :receive, {:tcp, _socket, data}} ->
+        await_taken(promise, bytes - byte_size(data))
+    after
+      10_000 -> flunk("The process of the request did not take #{bytes} bytes.")
+    end
+  end
+
+  describe "L-3: a flood of interim heads of HTTP/2" do
+    setup do
+      use_protocols([:http2])
+      :ok
+    end
+
+    test "a flood with no gap ends at the limit, and the stream gets RST_STREAM" do
+      set_env(:headers_timeout, @limit)
+      {listener, port} = listen()
+      test = self()
+
+      serve(fn ->
+        socket = accept_h2(listener)
+        read_until(socket, &match?({:headers, 1, _block, _end, _headers, _priority, _pad}, &1))
+        write_frames(socket, [{:settings, []}])
+        stop = System.monotonic_time(:millisecond) + @stop
+        result = flood_h2(socket, h2_interims(), stop, 0, "")
+        send(test, {:flood, result, ping(socket, "")})
+        drain(socket)
+      end)
+
+      {outcome, time} = elapsed(fn -> Promise.wait(fetch("http://localhost:#{port}/")) end)
+      assert_receive {:flood, flood, ping}, @stop + 5_000
+
+      assert match?({:rejected, %TypeError{cause: :headers_timeout}}, outcome),
+             "The request ended after #{time} ms with #{inspect(outcome, limit: 3)}. " <>
+               "The server sent #{inspect(flood)} blocks of 100 interim heads."
+
+      assert time >= @limit and time < @late
+      assert {:reset, :cancel, blocks} = flood
+      assert blocks > 0
+      # The connection stays open: it answers a PING frame.
+      assert ping == :ack
+    end
+
+    test "the client keeps nothing for an interim head" do
+      set_env(:headers_timeout, 60_000)
+      {listener, port} = listen()
+      promise = fetch("http://localhost:#{port}/")
+      socket = accept_h2(listener)
+      read_until(socket, &match?({:headers, 1, _block, _end, _headers, _priority, _pad}, &1))
+      write_frames(socket, [{:settings, []}])
+      conn = Multiplex.lookup({:http, "localhost", port})
+      block = h2_interims()
+
+      small = flood_count_h2(socket, promise, conn, block, 1_000)
+      large = flood_count_h2(socket, promise, conn, block, 100_000)
+
+      assert large.request <= small.request + @memory_margin and
+               large.connection <= small.connection + @memory_margin,
+             "After 1,000 interim heads: #{inspect(small)}. After 100,000: #{inspect(large)}."
+
+      write_frames(socket, [
+        {:headers, 1, @ok, false, true, nil, nil},
+        {:data, 1, "ok", true, nil}
+      ])
+
+      assert await(Response.text(await(promise))) == "ok"
+    end
+  end
+
+  # A field of HPACK with no index: the dynamic table does not change.
+  defp literal(name, value), do: [0x00, byte_size(name), name, byte_size(value), value]
+
+  # The frames of 100 interim heads on the stream 1: heads with the status
+  # 103 and 100, and heads of 103 in a HEADERS frame and a CONTINUATION
+  # frame.
+  defp h2_interims do
+    early =
+      IO.iodata_to_binary([
+        literal(":status", "103"),
+        literal("link", "</style.css>; rel=preload; as=style"),
+        literal("link", "</script.js>; rel=preload; as=script")
+      ])
+
+    continue = IO.iodata_to_binary(literal(":status", "100"))
+    <<first::binary-size(10), rest::binary>> = early
+
+    [
+      {:headers, 1, early, false, true, nil, nil},
+      {:headers, 1, continue, false, true, nil, nil},
+      {:headers, 1, first, false, false, nil, nil},
+      {:continuation, 1, rest, true},
+      {:headers, 1, continue, false, true, nil, nil}
+    ]
+    |> List.duplicate(25)
+    |> List.flatten()
+    |> Enum.map(&Frame.encode/1)
+    |> IO.iodata_to_binary()
+  end
+
+  # Sends `block` again and again, as fast as the client reads it, until
+  # the client resets the stream 1 or closes the connection, or until
+  # `stop`. At `stop`, the server sends a final response. Before each
+  # send, the server reads the frames of the client that came, with no
+  # wait.
+  defp flood_h2(socket, block, stop, count, buffer) do
+    case :gen_tcp.recv(socket, 0, 0) do
+      {:ok, data} -> flood_h2_frames(socket, block, stop, count, buffer <> data)
+      {:error, :timeout} -> flood_h2_frames(socket, block, stop, count, buffer)
+      {:error, reason} -> {:closed, reason, count}
+    end
+  end
+
+  defp flood_h2_frames(socket, block, stop, count, buffer) do
+    {frames, rest} = client_frames(buffer, [])
+
+    case Enum.find(frames, &match?({kind, _, _} when kind in [:rst_stream, :goaway], &1)) do
+      {:rst_stream, 1, code} ->
+        {:reset, code, count}
+
+      nil ->
+        cond do
+          System.monotonic_time(:millisecond) > stop ->
+            write_frames(socket, [
+              {:headers, 1, @ok, false, true, nil, nil},
+              {:data, 1, "ok", true, nil}
+            ])
+
+            {:final, count}
+
+          :gen_tcp.send(socket, block) == :ok ->
+            flood_h2(socket, block, stop, count + 1, rest)
+
+          true ->
+            {:closed, :send, count}
+        end
+
+      other ->
+        {:other, other, count}
+    end
+  end
+
+  # The complete frames in `buffer`, and the bytes after them.
+  defp client_frames(buffer, frames) do
+    case Frame.decode(buffer, 16_777_215) do
+      {:ok, frame, rest} -> client_frames(rest, [frame | frames])
+      _more -> {Enum.reverse(frames), buffer}
+    end
+  end
+
+  # Sends a PING frame, and reads the frames of the client until its
+  # answer. Returns `:ack`, or the reason when the connection closed.
+  defp ping(socket, buffer) do
+    case :gen_tcp.send(socket, Frame.encode({:ping, false, "flooded!"})) do
+      :ok -> await_ack(socket, buffer)
+      {:error, reason} -> {:closed, reason}
+    end
+  end
+
+  defp await_ack(socket, buffer) do
+    {frames, rest} = client_frames(buffer, [])
+
+    if {:ping, true, "flooded!"} in frames do
+      :ack
+    else
+      case :gen_tcp.recv(socket, 0, 5_000) do
+        {:ok, data} -> await_ack(socket, rest <> data)
+        {:error, reason} -> {:closed, reason, frames}
+      end
+    end
+  end
+
+  # Sends `count` interim heads, then one small interim head and a PING
+  # frame. The answer to the PING frame comes after the client read the
+  # frames before it. A call to the process of the connection, and then
+  # to the process of the request, shows that they handled the events.
+  # Returns the memory of the two processes.
+  defp flood_count_h2(socket, promise, conn, block, count) do
+    for _block <- 1..div(count, 100)//1, do: :ok = :gen_tcp.send(socket, block)
+    small = IO.iodata_to_binary(literal(":status", "100"))
+
+    write_frames(socket, [{:headers, 1, small, false, true, nil, nil}, {:ping, false, "counted!"}])
+
+    read_until(socket, &(&1 == {:ping, true, "counted!"}))
+    _state = :sys.get_state(conn)
+    assert Promise.peek(promise) == :pending
+    %{request: memory(promise.pid), connection: memory(conn)}
+  end
+
+  describe "L-3: the answer of a proxy to CONNECT" do
+    # The proxy sends interim answers with no gap.
+    test "a flood of interim answers ends at the limit, and the connection closes" do
+      {listener, port} = listen()
+      flood_server(listener, "", :binary.copy(@continue, @block), "HTTP/1.1 200 OK\r\n\r\n")
+      route = Proxy.parse("http://127.0.0.1:#{port}")
+      options = [timeout: :infinity, headers_timeout: @limit]
+
+      {result, time} =
+        elapsed(fn -> Proxy.connect(route, "origin.test", 7, options) end)
+
+      assert_receive {:flood, flood}, @stop + 5_000
+
+      assert result == {:error, {:proxy, :headers_timeout}},
+             "The connect ended after #{time} ms with #{inspect(result, limit: 3)}. " <>
+               "The proxy sent #{inspect(flood)} blocks of #{@block} interim answers."
+
+      assert time >= @limit and time < @late
+      assert {:closed, blocks} = flood
+      assert blocks > 0
+    end
+
+    # The proxy sends header fields of one answer with no gap and no end.
+    test "a header section with no end ends at the limit" do
+      {listener, port} = listen()
+      lines = :binary.copy("x-field: value\r\n", @block)
+      flood_server(listener, "HTTP/1.1 200 OK\r\n", lines, "\r\n")
+      route = Proxy.parse("http://127.0.0.1:#{port}")
+      options = [timeout: :infinity, headers_timeout: @limit]
+
+      {result, time} =
+        elapsed(fn -> Proxy.connect(route, "origin.test", 7, options) end)
+
+      assert_receive {:flood, flood}, @stop + 5_000
+
+      assert result == {:error, {:proxy, :headers_timeout}},
+             "The connect ended after #{time} ms with #{inspect(result, limit: 3)}. " <>
+               "The proxy sent #{inspect(flood)} blocks of #{@block} header fields."
+
+      assert time >= @limit and time < @late
+      assert {:closed, _blocks} = flood
     end
   end
 

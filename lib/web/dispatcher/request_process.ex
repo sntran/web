@@ -231,9 +231,25 @@ defmodule Web.Dispatcher.RequestProcess do
     end
   end
 
+  # The process examines the time limits of the network before each wait.
+  # A `receive` takes a message that is in the mailbox before it examines
+  # its time, also with the time 0. Thus a server that sends with no gap
+  # always puts a message in the mailbox before the wait, and the `after`
+  # clause never runs. At the end of a time limit, the request thus fails
+  # before the process takes a message. A message that comes in a wait
+  # comes before the end of the wait. See `tla/HeadersTimeout.tla`.
   defp receive_event(%{network: network} = context, timeout) do
-    wait = network.wait_time()
+    case network.wait_time() do
+      0 ->
+        network.expire()
+        network_event(network)
 
+      wait ->
+        wait_event(context, timeout, wait)
+    end
+  end
+
+  defp wait_event(%{network: network} = context, timeout, wait) do
     receive do
       message ->
         case network.handle(message) do

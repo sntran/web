@@ -1,19 +1,26 @@
 --------------------------- MODULE HeadersTimeout ---------------------------
 (* The time limit of the response head of a request of Web.Dispatcher.HTTP *)
 (* (the setting `headers_timeout`), with the receive timeout. See           *)
-(* Web.Dispatcher.HTTP.Exchange.                                            *)
+(* Web.Dispatcher.HTTP.Exchange and Web.Dispatcher.RequestProcess.          *)
 (*                                                                          *)
-(* The process of the request waits for the network in `receive ... after`: *)
-(* it takes a message of its mailbox before the end of a time. The receive  *)
-(* timeout is the time of one wait: each message starts it again. The      *)
-(* limit of the head starts one time, when the request is on the network,  *)
-(* and it ends when the final head is complete. An interim response (1xx), *)
-(* a part of the head, and a new attempt of the request after a refusal of *)
-(* the server do not start it again. At the end of a time, the request     *)
-(* fails, and its stream closes: the connection closes, or the process of  *)
-(* the shared connection resets the stream (RST_STREAM).                   *)
+(* The process of the request waits for the network in `receive ... after`. *)
+(* A `receive` takes a message that is in the mailbox before it examines    *)
+(* its time, also with the time 0. Thus the process examines the time      *)
+(* limits before each wait: at the end of a time, the request fails, also  *)
+(* with messages in the mailbox. In a wait, a message that comes before    *)
+(* the end of the time comes first. The receive timeout is the time of one *)
+(* wait: each message starts it again. The limit of the head starts one    *)
+(* time, when the request is on the network, and it ends when the final    *)
+(* head is complete. An interim response (1xx), a part of the head, and a  *)
+(* new attempt of the request after a refusal of the server do not start   *)
+(* it again. At the end of a time, the request fails, and its stream       *)
+(* closes: the connection closes, or the process of the shared connection  *)
+(* resets the stream (RST_STREAM).                                          *)
 (*                                                                          *)
-(* The clock counts units of time. The server sends the messages of one    *)
+(* The clock counts units of time. The work of the process on a message    *)
+(* takes one unit at most, and the server can send its next message in     *)
+(* that time: a server that sends with no gap puts a message in the        *)
+(* mailbox before each wait. The server sends the messages of one          *)
 (* response: interim responses, parts of the final head, the end of the    *)
 (* final head, parts of the body, and the end of the body. Before the      *)
 (* final head, it can refuse the stream: the request then goes again on a  *)
@@ -22,10 +29,15 @@
 (* again, thus the module has no refusal after it. A redirect is a new     *)
 (* request with a new limit: this module is one request of the chain.      *)
 (*                                                                          *)
-(* The module shows that the request waits for its final head for          *)
-(* HeadLimit at most, that the limit does not stop a body, that a final    *)
-(* head in the mailbox comes before the end of the limit, and that no      *)
-(* stream stays open after a failure.                                      *)
+(* The same rule applies to the passive reads of the connector of the      *)
+(* opening handshake of a WebSocket and of the answer of a proxy to        *)
+(* CONNECT: a read with the time that stays is a wait of this module, and  *)
+(* a read with the time 0 gives the bytes that the socket has.             *)
+(*                                                                          *)
+(* The module shows that the request ends at the limit of the head, also   *)
+(* when the server sends with no gap, that the limit does not stop a body,  *)
+(* that a final head that comes in a wait comes before the end of the       *)
+(* limit, and that no stream stays open after a failure.                    *)
 (*                                                                          *)
 (* The constant Bug is "none" for the design. Each other value removes one  *)
 (* rule of the design.                                                      *)
@@ -47,26 +59,30 @@ Min(a, b) == IF a <= b THEN a ELSE b
 Kinds == {"interim", "piece", "final", "data", "end", "refuse"}
 
 VARIABLES
-    clock,     \* the time now
-    phase,     \* the request: "idle", "head", "body", "done", or "failed"
-    server,    \* the next messages of the server: "head", "answered" (after
-               \* an interim response), "block" (after a part of the head),
-               \* "body", "ended", or "refused"
-    mailbox,   \* the messages of the network in the mailbox of the process
-    sends,     \* the number of messages that the server sent
-    headDue,   \* the end of the limit of the head, or Off
-    recvDue,   \* the end of the receive timeout, or Off
-    sentAt,    \* the time when the request went on the network
-    finalAt,   \* the time when the server sent the final head, or Off
-    headSeen,  \* the process took the final head
-    cause,     \* the reason of a failure: "none", "headers_timeout", or
-               \* "timeout"
-    stream,    \* "none", "open", "closing" (a close or a reset on its
-               \* way), or "closed"
-    retries    \* the new attempts of the request
+    clock,       \* the time now
+    phase,       \* the request: "idle", "head", "body", "done", or "failed"
+    server,      \* the next messages of the server: "head", "answered"
+                 \* (after an interim response), "block" (after a part of
+                 \* the head), "body", "ended", or "refused"
+    mailbox,     \* the messages of the network in the mailbox of the process
+    sends,       \* the number of messages that the server sent
+    headDue,     \* the end of the limit of the head, or Off
+    recvDue,     \* the end of the receive timeout, or Off
+    sentAt,      \* the time when the request went on the network
+    finalInWait, \* the final head came while the process waited for it
+                 \* with no message in its mailbox
+    headSeen,    \* the process took the final head
+    cause,       \* the reason of a failure: "none", "headers_timeout", or
+                 \* "timeout"
+    stream,      \* "none", "open", "closing" (a close or a reset on its
+                 \* way), or "closed"
+    retries,     \* the new attempts of the request
+    proc         \* the process: "wait" (in `receive`), "busy" (it works on
+                 \* the message that it took), or "ready" (the work is
+                 \* done: it examines the time limits next)
 
 vars == <<clock, phase, server, mailbox, sends, headDue, recvDue, sentAt,
-          finalAt, headSeen, cause, stream, retries>>
+          finalInWait, headSeen, cause, stream, retries, proc>>
 
 Init ==
     /\ clock = 0
@@ -77,11 +93,12 @@ Init ==
     /\ headDue = Off
     /\ recvDue = Off
     /\ sentAt = 0
-    /\ finalAt = Off
+    /\ finalInWait = FALSE
     /\ headSeen = FALSE
     /\ cause = "none"
     /\ stream = "none"
     /\ retries = 0
+    /\ proc = "ready"
 
 \* The request goes on the network: the two times start.
 Send ==
@@ -91,7 +108,8 @@ Send ==
     /\ headDue' = IF Bug = "no_limit" THEN Off ELSE clock + HeadLimit
     /\ recvDue' = clock + RecvLimit
     /\ stream' = "open"
-    /\ UNCHANGED <<clock, server, mailbox, sends, finalAt, headSeen, cause, retries>>
+    /\ proc' = "ready"
+    /\ UNCHANGED <<clock, server, mailbox, sends, finalInWait, headSeen, cause, retries>>
 
 \* The messages that the server can send next.
 Allowed(s) ==
@@ -110,9 +128,9 @@ After(s, m) ==
       [] m = "refuse" -> "refused"
       [] OTHER -> s
 
-\* The server sends a message on the open stream. It refuses the stream
-\* only before an interim response, and only while the request can go
-\* again.
+\* The server sends a message on the open stream, also while the process
+\* works: there is no gap. It refuses the stream only before an interim
+\* response, and only while the request can go again.
 ServerSend(m) ==
     /\ stream = "open"
     /\ sends < MaxSends
@@ -122,9 +140,10 @@ ServerSend(m) ==
     /\ mailbox' = Append(mailbox, m)
     /\ sends' = sends + 1
     /\ server' = After(server, m)
-    /\ finalAt' = IF m = "final" THEN clock ELSE finalAt
+    /\ finalInWait' = (finalInWait \/
+                        (m = "final" /\ phase = "head" /\ proc = "wait" /\ mailbox = <<>>))
     /\ UNCHANGED <<clock, phase, headDue, recvDue, sentAt, headSeen, cause, stream,
-                   retries>>
+                   retries, proc>>
 
 \* The process takes a message of the network. The receive timeout starts
 \* again. The limit of the head ends at the final head.
@@ -160,30 +179,58 @@ Take(m) ==
             /\ headDue' = IF Bug = "retry_restarts" THEN clock + HeadLimit ELSE headDue
             /\ UNCHANGED <<phase, headSeen, stream>>
 
-\* The process takes the first message of its mailbox. A message after the
-\* end of the request has no effect.
+\* The process takes the first message of its mailbox in a wait, and works
+\* on it. A message after the end of the request has no effect.
 Handle ==
     /\ mailbox # <<>>
     /\ mailbox' = Tail(mailbox)
     /\ IF phase \in {"head", "body"}
-       THEN Take(Head(mailbox))
-       ELSE UNCHANGED <<phase, server, headDue, recvDue, headSeen, stream, retries>>
-    /\ UNCHANGED <<clock, sends, sentAt, finalAt, cause>>
+       THEN /\ proc = "wait"
+            /\ proc' = "busy"
+            /\ Take(Head(mailbox))
+       ELSE UNCHANGED <<phase, server, headDue, recvDue, headSeen, stream, retries, proc>>
+    /\ UNCHANGED <<clock, sends, sentAt, finalInWait, cause>>
 
-\* The end of a time, with no message in the mailbox: the request fails,
-\* and its stream starts to close. At the same time, the reason is the
-\* limit of the head. With the bug, the end of the time comes before a
-\* message that waits in the mailbox.
+\* The work on a message takes time: one unit at most.
+Work ==
+    /\ phase \in {"head", "body"}
+    /\ proc = "busy"
+    /\ clock < MaxClock
+    /\ clock' = clock + 1
+    /\ proc' = "ready"
+    /\ UNCHANGED <<phase, server, mailbox, sends, headDue, recvDue, sentAt, finalInWait,
+                   headSeen, cause, stream, retries>>
+
+\* After its work, the process examines the time limits, and waits before
+\* the end of a time. With the bug, it waits also after the end of a
+\* time: then it takes a message that is in its mailbox, and it finds the
+\* end of the time only with no message.
+Wait ==
+    /\ phase \in {"head", "body"}
+    /\ proc \in {"busy", "ready"}
+    /\ clock < Min(headDue, recvDue) \/ Bug = "check_only_when_idle"
+    /\ proc' = "wait"
+    /\ UNCHANGED <<clock, phase, server, mailbox, sends, headDue, recvDue, sentAt,
+                   finalInWait, headSeen, cause, stream, retries>>
+
+\* The end of a time: the request fails, and its stream starts to close. At
+\* the same time, the reason is the limit of the head. Before a wait, the
+\* process finds the end also with messages in its mailbox. In a wait, the
+\* end comes only with no message in the mailbox: a message comes first.
+\* With the bug "timer_first", the end of a wait comes before a message
+\* that waits in the mailbox.
 Expire ==
     /\ phase \in {"head", "body"}
-    /\ mailbox = <<>> \/ Bug = "timer_first"
     /\ clock >= Min(headDue, recvDue)
+    /\ \/ proc \in {"busy", "ready"} /\ Bug # "check_only_when_idle"
+       \/ proc = "wait" /\ (mailbox = <<>> \/ Bug = "timer_first")
     /\ phase' = "failed"
     /\ cause' = IF clock >= headDue THEN "headers_timeout" ELSE "timeout"
     /\ headDue' = Off
     /\ recvDue' = Off
     /\ stream' = IF Bug = "no_close" THEN stream ELSE "closing"
-    /\ UNCHANGED <<clock, server, mailbox, sends, sentAt, finalAt, headSeen, retries>>
+    /\ UNCHANGED <<clock, server, mailbox, sends, sentAt, finalInWait, headSeen, retries,
+                   proc>>
 
 \* The connection closes, or the process of the shared connection resets
 \* the stream.
@@ -191,22 +238,25 @@ Close ==
     /\ stream = "closing"
     /\ stream' = "closed"
     /\ UNCHANGED <<clock, phase, server, mailbox, sends, headDue, recvDue, sentAt,
-                   finalAt, headSeen, cause, retries>>
+                   finalInWait, headSeen, cause, retries, proc>>
 
-\* The time goes on. It does not go past the end of a time of a process
-\* that waits: at that time, the process takes a message or fails.
+\* The time goes on while the process waits. It does not go past the end
+\* of a time of a wait: at that time, the process takes a message or
+\* fails. While the process works, the time goes on only in Work.
 Tick ==
     /\ clock < MaxClock
-    /\ phase \in {"head", "body"} => clock < Min(headDue, recvDue)
+    /\ phase \in {"head", "body"} => proc = "wait" /\ clock < Min(headDue, recvDue)
     /\ clock' = clock + 1
-    /\ UNCHANGED <<phase, server, mailbox, sends, headDue, recvDue, sentAt, finalAt,
-                   headSeen, cause, stream, retries>>
+    /\ UNCHANGED <<phase, server, mailbox, sends, headDue, recvDue, sentAt, finalInWait,
+                   headSeen, cause, stream, retries, proc>>
 
 Next ==
     \/ Send
     \/ Tick
     \/ \E m \in Kinds : ServerSend(m)
     \/ Handle
+    \/ Work
+    \/ Wait
     \/ Expire
     \/ Close
     \/ UNCHANGED vars
@@ -214,6 +264,7 @@ Next ==
 Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(Handle)
+    /\ WF_vars(Wait)
     /\ WF_vars(Expire)
     /\ WF_vars(Close)
 
@@ -230,25 +281,29 @@ TypeOK ==
     /\ headDue \in (0..(MaxClock + HeadLimit)) \cup {Off}
     /\ recvDue \in (0..(MaxClock + RecvLimit)) \cup {Off}
     /\ sentAt \in 0..MaxClock
-    /\ finalAt \in (0..MaxClock) \cup {Off}
+    /\ finalInWait \in BOOLEAN
     /\ headSeen \in BOOLEAN
     /\ cause \in {"none", "headers_timeout", "timeout"}
     /\ stream \in {"none", "open", "closing", "closed"}
     /\ retries \in 0..Retries
+    /\ proc \in {"wait", "busy", "ready"}
 
-\* The request waits for its final head for HeadLimit at most from the time
-\* when it went on the network: interim responses, parts of the head, and
-\* new attempts do not make the wait longer.
-HeadInTime == phase = "head" => clock <= sentAt + HeadLimit
+\* The request ends at the limit of the head. It waits for its final head
+\* for HeadLimit at most from the time when it went on the network, and
+\* one unit more for the work on the message that it took last. Interim
+\* responses, parts of the head, new attempts, and a server that sends with
+\* no gap do not make the wait longer.
+HeadInTime == phase = "head" => clock <= sentAt + HeadLimit + 1
 
 \* The limit of the head does not stop a body: after the final head, only
 \* the receive timeout applies.
 BodyNotStopped == cause = "headers_timeout" => ~headSeen
 
-\* A final head that the server sent before the end of the limit is not
-\* lost: the process takes its mailbox before the end of a time.
-HeadInMailboxWins ==
-    cause = "headers_timeout" => (finalAt = Off \/ finalAt >= sentAt + HeadLimit)
+\* A final head that comes while the process waits is not lost: in a wait,
+\* a message comes before the end of the time. A final head that comes
+\* while the process works can come too late: at the end of the limit, the
+\* process fails before its next wait.
+HeadInMailboxWins == cause = "headers_timeout" => ~finalInWait
 
 \* After a failure, the stream closes: no connection and no stream stays.
 Released == phase = "failed" ~> stream = "closed"

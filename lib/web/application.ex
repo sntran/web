@@ -325,10 +325,11 @@ defmodule Web.Application do
   # `headersTimeout` of undici, or `:infinity` for no limit. The time
   # starts when the request is on the network, and ends when the final
   # head is complete. An interim response (1xx) or a part of the head does
-  # not start it again: see `Web.Dispatcher.HTTP.Exchange`. The opening
-  # handshake of a WebSocket and the answer of a proxy to `CONNECT` have
-  # the same limit. Raises `ArgumentError` for a value that is not a
-  # positive integer or `:infinity`.
+  # not start it again, also when the peer sends with no gap: see
+  # `Web.Dispatcher.HTTP.Exchange`. The opening handshake of a WebSocket
+  # and the answer of a proxy to `CONNECT` have the same limit. Raises
+  # `ArgumentError` for a value that is not a positive integer or
+  # `:infinity`.
   @spec headers_timeout() :: pos_integer() | :infinity
   def headers_timeout do
     case Application.get_env(:web, :headers_timeout, @default_headers_timeout) do

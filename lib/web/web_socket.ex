@@ -136,8 +136,8 @@ defmodule Web.WebSocket do
       `config :web, headers_timeout: ms` - the shorter of the two is the
       time for the response of the opening handshake, from the send of the
       request, also with the request of an authentication fetch. An
-      interim response (1xx) does not start the time again. An open
-      connection has no time limit;
+      interim response (1xx) does not start the time again, also when the
+      server sends with no gap. An open connection has no time limit;
     * `config :web, tls_options: [...]` - the options of `:ssl` for a
       `wss:` connection: see `Web.Socket`;
     * `config :web, proxy: ...` - the HTTP proxy, as for `Web.fetch/2`. A

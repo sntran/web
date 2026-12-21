@@ -705,10 +705,11 @@ defmodule Web do
       request (with its body) to the end of the final response head, as
       `headersTimeout` of undici. The default is 300000 ms. An interim
       response (1xx), a part of the head, and a new attempt of the request
-      do not start the time again. Each request of a redirect has its own
-      time. The cause is `:headers_timeout`. The connection closes, or the
-      stream of a shared HTTP/2 connection gets `RST_STREAM`. The body has
-      no such limit.
+      do not start the time again. The limit holds also when the server
+      sends with no gap, and the client keeps nothing for an interim
+      response. Each request of a redirect has its own time. The cause is
+      `:headers_timeout`. The connection closes, or the stream of a shared
+      HTTP/2 connection gets `RST_STREAM`. The body has no such limit.
     - `config :web, pool_timeout: ms` - the time that a request waits for
       a connection of the pool of its origin, when the 25 connections of
       the origin are in use. The default is 300000 ms. The cause is

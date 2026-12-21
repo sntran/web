@@ -55,7 +55,9 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # ## The time limits
   #
   # The process waits for the network in `receive ... after`: see
-  # `wait_time/0` and `expire/0`. It has three time limits:
+  # `wait_time/0` and `expire/0`. It examines the time limits before each
+  # wait, also with messages in its mailbox: see
+  # `Web.Dispatcher.RequestProcess`. It has three time limits:
   #
   #   * The wait for a connection of the pool (the setting
   #     `:pool_timeout`) applies while the 25 connections of the origin are
@@ -70,10 +72,13 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   #     An interim response (1xx), a part of the head, a CONTINUATION frame
   #     of HTTP/2, and a new attempt of the request (see `retry/3`) do not
   #     start it again. Thus a server cannot keep the request with no head
-  #     for a long time. At the end of the limit, the request fails with
-  #     the reason `:headers_timeout`: the connection closes, or the stream
-  #     of a shared connection gets RST_STREAM. The body has the receive
-  #     timeout only: a slow body does not fail.
+  #     for a long time. The limit holds also when the server sends with no
+  #     gap, for example interim responses as fast as the process takes
+  #     them. The process keeps nothing for an interim response. At the
+  #     end of the limit, the request fails with the reason
+  #     `:headers_timeout`: the connection closes, or the stream of a
+  #     shared connection gets RST_STREAM. The body has the receive timeout
+  #     only: a slow body does not fail.
   #
   # A redirect is a new request: `start/1` starts a new limit for it, as
   # undici does for each request of a redirect chain. The body of the

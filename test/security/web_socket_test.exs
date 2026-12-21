@@ -357,6 +357,88 @@ defmodule Web.Security.WebSocketTest do
     end
   end
 
+  describe "finding L-3: interim responses before the status 101" do
+    # Before, the connector of the handshake read the response with the
+    # time that stayed. A read with the time 0 gives the bytes that the
+    # socket has: a server that sent interim responses with no gap kept
+    # the handshake until it stopped. Now the connector examines the time
+    # before each read.
+    @limit 300
+    @late 2_000
+    @stop 10 * @limit
+
+    test "a flood of interim responses ends the handshake at the limit" do
+      put_setting(:receive_timeout, :infinity)
+      put_setting(:headers_timeout, @limit)
+      {listener, url} = listen()
+      test = self()
+
+      interims =
+        :binary.copy(
+          "HTTP/1.1 103 Early Hints\r\nlink: </a.css>; rel=preload; as=style\r\n\r\n" <>
+            "HTTP/1.1 100 Continue\r\n\r\n",
+          50
+        )
+
+      spawn_link(fn ->
+        {:ok, server} = :gen_tcp.accept(listener, 5_000)
+        head = read_head(server, "")
+        stop = System.monotonic_time(:millisecond) + @stop
+        send(test, {:flood, flood(server, interims, Server.response(head), stop)})
+      end)
+
+      started = System.monotonic_time(:millisecond)
+      socket = WebSocket.new(url)
+      engine = socket.address
+      on_exit(fn -> Process.exit(engine, :kill) end)
+      1 = :erlang.trace(engine, true, [:receive])
+
+      for type <- ["open", "close"] do
+        WebSocket.add_event_listener(socket, type, fn event -> send(test, {:ws, type, event}) end)
+      end
+
+      receive do
+        {:ws, "close", event} ->
+          time = System.monotonic_time(:millisecond) - started
+          assert_receive {:flood, flood}, @stop + 5_000
+          assert event.code == 1006
+          assert_received {:trace, ^engine, :receive, {_ref, {:error, :headers_timeout}}}
+          assert time >= @limit and time < @late
+          assert {:closed, blocks} = flood
+          assert blocks > 0
+
+        {:ws, "open", _event} ->
+          time = System.monotonic_time(:millisecond) - started
+          assert_receive {:flood, flood}, 5_000
+
+          flunk(
+            "The handshake opened after #{time} ms. The server sent " <>
+              "#{inspect(flood)} blocks of 100 interim responses."
+          )
+      after
+        @stop + 5_000 -> flunk("The handshake did not end.")
+      end
+    end
+  end
+
+  # Sends `data` again and again, as fast as the client reads it, until
+  # the client closes the connection, or until `stop`. At `stop`, the
+  # server sends `last`. Returns `{:closed, count}` or `{:final, count}`,
+  # with the count of the sends of `data`.
+  defp flood(socket, data, last, stop, count \\ 0) do
+    cond do
+      System.monotonic_time(:millisecond) > stop ->
+        _result = :gen_tcp.send(socket, last)
+        {:final, count}
+
+      :gen_tcp.send(socket, data) == :ok ->
+        flood(socket, data, last, stop, count + 1)
+
+      true ->
+        {:closed, count}
+    end
+  end
+
   # ---------------------------------------------------------------------------
   # EventSource
   # ---------------------------------------------------------------------------

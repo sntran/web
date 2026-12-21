@@ -3784,15 +3784,54 @@ All notable changes to this project are documented in this file.
   stopped now reads the store of the reasons of that node with one more
   call. Before, it gave the default reason. The lazy signal of `any/1`
   reads its sources: thus it needs that call to keep the reason of a
-  source on a different node. The option `:signal` of a listener still
-  keeps the process of the signal until the abort, or until the process of
-  the abort algorithm stops. `tla/LazyAny.tla` has the design, with the
-  bug values "last_reason", "no_row_last", "no_stop_row",
+  source on a different node. For the abort algorithm of the option
+  `:signal` of a listener, see the next entry. `tla/LazyAny.tla` has the
+  design, with the bug values "last_reason", "no_row_last", "no_stop_row",
   "mark_given_reason", "init_ignores_aborted", "order_by_start",
   "unsorted_adds", "keep_with_owner", and "no_remove".
   `tla/LazySignal.tla` has no owner now, and the bug value
   "no_start_keep". In `tla/AbortSignal.tla`, the stop of a signal with no
   use puts the default reason (audit M-11).
+- The abort algorithm of the option `:signal` of a listener stays on the
+  signal only while the listener is on a target that is alive. Before, the
+  algorithm stayed until the abort, or until the process that added the
+  listener stopped. In one process that stays, after 1, 501, and 2,001
+  listeners that left their targets (with `remove_event_listener/4`, with
+  the option `:once`, with the close of a message port, with a new signal
+  of `Web.AbortSignal.any/1`, and with the stop of the process that added
+  the listener), a signal that stays had 0, 100, and 400 algorithms, a
+  lazy signal had 1, 101, and 401 algorithms, and 1, 101, and 401 more
+  processes stayed: the process of the lazy signal, and the processes of
+  the signals of `any/1`. At 2,001 listeners, the process of the signal
+  that stays used 401,248 bytes. Now the signals have no algorithm, no
+  process stays, and the process of the signal uses 2,792 bytes after 1,
+  501, and 2,001 listeners. The process that adds the listener adds the
+  algorithm first, with the process of the target as its owner and a new
+  token, and gives the handle of the algorithm to the target with the add.
+  Each remove of the listener removes the algorithm with a cast: the
+  process of a target never waits for the process of a signal. Before, the
+  process of a message port, of a broadcast channel, of an `EventSource`,
+  or of a `WebSocket` added the algorithm itself, with a call to the
+  signal, also to a signal on a different node. Now it does not call a
+  signal. The signal monitors the target, and removes the algorithms of a
+  target that stops. A listener that the target has already keeps its
+  first algorithm, and the new algorithm goes. When the signal aborts
+  between the add of the algorithm and the add of the listener, the caller
+  reads the signal after the add and removes the listener. Only the token
+  of the algorithm removes the listener at the abort. Before, the request
+  of the abort steps had the number of the listener: a different process
+  could remove the listener with a number that it guessed. The behavior
+  changes: the stop of the process that added the listener does not remove
+  the algorithm. Thus the abort removes a listener that a different
+  process keeps on the target after the first process stopped, as the DOM
+  Standard specifies. Before, that listener stayed after the abort. The
+  signal of `Web.WebSocketStream.new/2` keeps its algorithm only until the
+  connection is established: the engine of the stream owns the algorithm,
+  and removes it at the open. `tla/ListenerSignal.tla` has the design,
+  with the bug values "adder_owner", "drop_at_adder_stop",
+  "no_target_monitor", "no_remove_on_exists", "no_post_check",
+  "handle_after_add", "no_cast", "no_demonitor", and "guessable"
+  (audit M-11).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

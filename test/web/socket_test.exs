@@ -1223,8 +1223,9 @@ defmodule Web.SocketTest do
     assert_receive {:peer, peer}
 
     # The test writes until the buffers of the two sides are full: that
-    # write waits. After each write, the stream is at rest: the write is
-    # complete, or it waits in the send of the socket.
+    # write waits. After each write, the test waits until the stream is at
+    # rest: then the write is complete, or it waits in the send of the
+    # socket.
     writer = Web.WritableStream.get_writer(socket.writable)
     chunk = :binary.copy("x", 8_000_000)
 

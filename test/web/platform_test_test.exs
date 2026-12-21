@@ -255,7 +255,8 @@ defmodule Web.Platform.TestTest do
       held = for _index <- 1..5, do: assert_held()
       assert Agent.get(tracker, & &1.current) == 5
 
-      # Each response releases a token, and a fetch that waits gets it.
+      # After its response, a fetch releases its token, and a fetch that
+      # waits gets it.
       Enum.each(held, &send(&1, :release))
       for _index <- 1..3, do: send(assert_held(), :release)
 
@@ -278,7 +279,7 @@ defmodule Web.Platform.TestTest do
     await_acquires(governor, count - 1)
   end
 
-  # A server keeps a request. Returns the server.
+  # Waits until a server keeps a request, and returns the server.
   defp assert_held do
     assert_receive {:held, server}, 5_000
     server

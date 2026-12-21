@@ -385,8 +385,12 @@ defmodule Web.RequestSignalTest do
       assert EventTarget.add_event_listener(signal, "abort", recorder(:abort)) == signal
       assert AbortSignal.onabort(signal, recorder(:handler)) == signal
 
-      assert AbortSignal.__add_algorithm__(signal, {Kernel, :send, [self(), :algorithm]}) ==
-               :aborted
+      assert AbortSignal.__add_algorithm__(
+               signal,
+               {Kernel, :send, [self(), :algorithm]},
+               self(),
+               make_ref()
+             ) == :aborted
 
       assert process_of(signal) == nil
       assert AbortSignal.onabort(signal) == nil

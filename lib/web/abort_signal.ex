@@ -214,13 +214,18 @@ defmodule Web.AbortSignal do
       that lives for a long time can make a lazy signal for each request:
       after the request, no process and no memory stay for the signal.
 
-  The option `:signal` of a listener adds an abort algorithm. The
-  algorithm stays until the abort, or until its process stops: the
-  process of the target, or the process that added the listener. Thus it
-  keeps the process of a lazy signal also after
-  `Web.EventTarget.remove_event_listener/4`.
+  The option `:signal` of a listener adds an abort algorithm to the
+  signal. The algorithm stays only while the listener is on a target that
+  is alive. Each remove of the listener removes the algorithm: a call of
+  `Web.EventTarget.remove_event_listener/4`, the call of a listener with
+  the option `:once`, and the stop of the processes that added it (see
+  "The lifetime" in `Web.EventTarget`). The stop of the target also
+  removes it. Thus the process of a lazy signal stops after its last
+  listener goes, and a signal that lives for a long time has an
+  algorithm only for each listener that is on a target now.
 
-  The specifications are `tla/LazySignal.tla` and `tla/LazyAny.tla`.
+  The specifications are `tla/LazySignal.tla`, `tla/LazyAny.tla`, and
+  `tla/ListenerSignal.tla`.
 
       iex> controller = Web.AbortController.new()
       iex> request = Web.Request.new("https://example.com", signal: controller.signal)
@@ -291,6 +296,10 @@ defmodule Web.AbortSignal do
           ref: reference() | nil,
           lazy: nil | {integer(), t() | nil}
         }
+
+  @typedoc false
+  # The process of the signal and the token of an abort algorithm.
+  @type algorithm_handle :: {pid(), reference()}
 
   @typedoc false
   @type subscription ::
@@ -568,10 +577,13 @@ defmodule Web.AbortSignal do
         # The listeners of the event `abort`, and the abort algorithms of
         # the listeners of other targets. Each one belongs to a process:
         # `monitors` has a monitor for each of these processes. The
-        # algorithms are in a tree, in the sequence of their numbers, and
-        # `algorithm_owners` has the numbers of each process.
+        # algorithms are in a tree, in the sequence of their numbers.
+        # `algorithm_tokens` maps the token of each algorithm to its number
+        # and its owner, and `algorithm_owners` has the tokens of each
+        # owner.
         listeners: Listeners.new(),
         algorithms: :gb_trees.empty(),
+        algorithm_tokens: %{},
         algorithm_owners: %{},
         next_algorithm: 0,
         monitors: %{},
@@ -804,22 +816,54 @@ defmodule Web.AbortSignal do
   # for a signal that aborted: the algorithm does not run. A lazy signal
   # starts its process: the algorithm runs after the listeners of the
   # source, as the Standard specifies.
-  @spec __add_algorithm__(t(), {module(), atom(), list()}) :: :ok | :aborted
-  def __add_algorithm__(%__MODULE__{lazy: {_sequence, _sources}} = signal, algorithm) do
-    __with_process__(signal, :aborted, &add_algorithm(&1, algorithm))
+  #
+  # The algorithm belongs to `owner`, the process of the operation that the
+  # algorithm stops, for example the process of the target of a listener:
+  # the signal removes the algorithm when that process stops. `token` is a
+  # new reference of the caller. The result `{:ok, handle}` has the pid of
+  # the process of the signal and the token: only the handle removes the
+  # algorithm (see `__remove_algorithm__/1`).
+  @spec __add_algorithm__(t(), {module(), atom(), list()}, pid(), reference()) ::
+          {:ok, algorithm_handle()} | :aborted
+  def __add_algorithm__(
+        %__MODULE__{lazy: {_sequence, _sources}} = signal,
+        algorithm,
+        owner,
+        token
+      ) do
+    __with_process__(signal, :aborted, &add_algorithm(&1, algorithm, owner, token))
   end
 
-  def __add_algorithm__(%__MODULE__{pid: pid}, {_module, _function, _args} = algorithm)
+  def __add_algorithm__(
+        %__MODULE__{pid: pid},
+        {_module, _function, _args} = algorithm,
+        owner,
+        token
+      )
       when is_pid(pid),
-      do: add_algorithm(pid, algorithm)
+      do: add_algorithm(pid, algorithm, owner, token)
 
-  def __add_algorithm__(%__MODULE__{}, _algorithm), do: :aborted
+  def __add_algorithm__(%__MODULE__{}, _algorithm, _owner, _token), do: :aborted
 
-  defp add_algorithm(pid, algorithm) do
-    GenServer.call(pid, {:add_algorithm, algorithm}, :infinity)
+  defp add_algorithm(pid, algorithm, owner, token) do
+    case GenServer.call(pid, {:add_algorithm, algorithm, owner, token}, :infinity) do
+      :ok -> {:ok, {pid, token}}
+      # A signal that aborted, or a token that the signal has already.
+      _aborted_or_denied -> :aborted
+    end
   catch
     :exit, _reason -> :aborted
   end
+
+  @doc false
+  # Removes the abort algorithm of the handle of `__add_algorithm__/4`, with
+  # no wait: a cast to the process of the signal. Thus the process of a
+  # target can remove the algorithm of a listener also when the process of
+  # the signal does not answer, or is on a different node. A signal that
+  # aborted, or that stopped, ignores the message.
+  @spec __remove_algorithm__(algorithm_handle()) :: :ok
+  def __remove_algorithm__({pid, token}) when is_pid(pid) and is_reference(token),
+    do: GenServer.cast(pid, {:remove_algorithm, token})
 
   @doc false
   # The steps "signal abort", in the calling process: the signal and the
@@ -1175,7 +1219,7 @@ defmodule Web.AbortSignal do
   #   * `{:abort_done, ref}` has the monitor of the process that aborted the
   #     signal;
   #   * an unsubscribe and a release have the token of their subscribe and
-  #     keep;
+  #     keep, and the remove of an abort algorithm has the token of its add;
   #   * a message `:DOWN` changes the state only with the reference of a
   #     monitor of the signal.
   #
@@ -1254,21 +1298,35 @@ defmodule Web.AbortSignal do
     reply(reply, monitor_owners(%{state | listeners: listeners}, []))
   end
 
-  def handle_call({:add_algorithm, _algorithm}, _from, %{aborted: {:aborted, _}} = state) do
+  def handle_call(
+        {:add_algorithm, _algorithm, _owner, _token},
+        _from,
+        %{aborted: {:aborted, _}} = state
+      ) do
     {:reply, :aborted, state}
   end
 
-  def handle_call({:add_algorithm, algorithm}, {client, _tag}, state) do
+  # The algorithm belongs to `owner`, and only its token removes it: see
+  # `__add_algorithm__/4`. A token that the signal has already is refused.
+  def handle_call(
+        {:add_algorithm, {module, function, args} = algorithm, owner, token},
+        _from,
+        state
+      )
+      when is_atom(module) and is_atom(function) and is_list(args) and is_pid(owner) and
+             is_reference(token) and not is_map_key(state.algorithm_tokens, token) do
     number = state.next_algorithm
 
     state = %{
       state
       | algorithms: :gb_trees.insert(number, algorithm, state.algorithms),
-        algorithm_owners: Map.update(state.algorithm_owners, client, [number], &[number | &1]),
+        algorithm_tokens: Map.put(state.algorithm_tokens, token, {number, owner}),
+        algorithm_owners:
+          Map.update(state.algorithm_owners, owner, MapSet.new([token]), &MapSet.put(&1, token)),
         next_algorithm: number + 1
     }
 
-    reply(:ok, monitor_owners(state, [client]))
+    reply(:ok, monitor_owners(state, [owner]))
   end
 
   # `any/1` adds each new signal one time: the list of its sources has no
@@ -1347,6 +1405,7 @@ defmodule Web.AbortSignal do
       state
       | aborted: {:aborted, reason},
         algorithms: :gb_trees.empty(),
+        algorithm_tokens: %{},
         algorithm_owners: %{},
         aborter_ref: Process.monitor(aborter)
     }
@@ -1379,6 +1438,34 @@ defmodule Web.AbortSignal do
       end
 
     noreply(%{state | subscribers: subscribers})
+  end
+
+  # The listener of an abort algorithm left its target, or the operation of
+  # the algorithm ended: see `__remove_algorithm__/1`. The owner keeps its
+  # monitor only for its other algorithms and listeners. A token that the
+  # signal does not have changes nothing.
+  def handle_cast({:remove_algorithm, token}, state) do
+    case Map.pop(state.algorithm_tokens, token) do
+      {{number, owner}, tokens} ->
+        owned = MapSet.delete(Map.fetch!(state.algorithm_owners, owner), token)
+
+        owners =
+          if MapSet.size(owned) == 0,
+            do: Map.delete(state.algorithm_owners, owner),
+            else: Map.put(state.algorithm_owners, owner, owned)
+
+        state = %{
+          state
+          | algorithms: :gb_trees.delete(number, state.algorithms),
+            algorithm_tokens: tokens,
+            algorithm_owners: owners
+        }
+
+        noreply(monitor_owners(state, [owner]))
+
+      {nil, _tokens} ->
+        noreply(state)
+    end
   end
 
   # The operation of a copy of a lazy signal is complete.
@@ -1431,7 +1518,8 @@ defmodule Web.AbortSignal do
         noreply(%{state | keepers: Map.delete(state.keepers, pid)})
 
       Map.get(Map.get(state, :monitors, %{}), pid) == ref ->
-        {numbers, algorithm_owners} = Map.pop(state.algorithm_owners, pid, [])
+        {tokens, algorithm_owners} = Map.pop(state.algorithm_owners, pid, MapSet.new())
+        {numbers, algorithm_tokens} = Map.split(state.algorithm_tokens, MapSet.to_list(tokens))
 
         {_owners, listeners} =
           Listeners.take_touched(Listeners.remove_owner(state.listeners, pid))
@@ -1439,7 +1527,11 @@ defmodule Web.AbortSignal do
         noreply(%{
           state
           | listeners: listeners,
-            algorithms: Enum.reduce(numbers, state.algorithms, &:gb_trees.delete/2),
+            algorithms:
+              Enum.reduce(numbers, state.algorithms, fn {_token, {number, _owner}}, tree ->
+                :gb_trees.delete(number, tree)
+              end),
+            algorithm_tokens: algorithm_tokens,
             algorithm_owners: algorithm_owners,
             monitors: Map.delete(state.monitors, pid)
         })

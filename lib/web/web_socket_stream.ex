@@ -175,15 +175,22 @@ defmodule Web.WebSocketStream do
     {pid, cells} = Engine.start(:stream, url, protocols, self(), promises)
 
     # The abort steps of the signal. A signal that aborted after the check
-    # runs them now.
+    # runs them now. The algorithm belongs to the engine: the signal removes
+    # it when the engine stops.
     if signal do
       algorithm = {Engine, :abort_handshake, [pid, cells, promises, signal]}
 
-      if Web.AbortSignal.__add_algorithm__(signal, algorithm) == :aborted,
+      case Web.AbortSignal.__add_algorithm__(signal, algorithm, pid, make_ref()) do
+        {:ok, _handle} ->
+          :ok
+
         # A different process aborted the signal between the check and the
         # add: a test cannot make it at a known time.
-        # coveralls-ignore-next-line
-        do: Engine.abort_handshake(pid, cells, promises, signal)
+        # coveralls-ignore-start
+        :aborted ->
+          Engine.abort_handshake(pid, cells, promises, signal)
+          # coveralls-ignore-stop
+      end
     end
 
     handle(pid, url, opened, closed, cells)

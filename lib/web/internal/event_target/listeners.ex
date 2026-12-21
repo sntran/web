@@ -16,6 +16,16 @@ defmodule Web.Internal.EventTarget.Listeners do
   # An event handler, such as `onabort`, is a listener with the callback
   # `:handler`. It has its place in the list from the time when it gets a
   # callback, until it gets `nil`, as the HTML Standard specifies.
+  #
+  # A listener with the option `signal` has the handle of its abort
+  # algorithm (see `Web.AbortSignal.__add_algorithm__/4`): the pid of the
+  # process of the signal and a token. The algorithm removes the listener
+  # with the token (`{:remove_watched, token}`), not with the id: a
+  # different process cannot remove the listener with a number that it
+  # guesses. Each remove of the listener removes its algorithm from the
+  # signal with a cast, the one effect of this module on a different
+  # process: the process of the target never waits for the process of a
+  # signal. The specification is `tla/ListenerSignal.tla`.
 
   #
   # Each operation costs the same time for each size of the list, except
@@ -26,6 +36,7 @@ defmodule Web.Internal.EventTarget.Listeners do
   defstruct entries: %{},
             types: %{},
             index: %{},
+            watched: %{},
             owned: %{},
             touched: [],
             handlers: %{},
@@ -40,17 +51,20 @@ defmodule Web.Internal.EventTarget.Listeners do
           capture: boolean(),
           passive: boolean(),
           once: boolean(),
-          owners: MapSet.t(pid())
+          owners: MapSet.t(pid()),
+          watch: Web.AbortSignal.algorithm_handle() | nil
         }
 
   # `entries` maps an id to its listener. `types` has the ids of each type,
   # in their sequence. `index` maps the type, the callback, and the capture
-  # of a listener to its id. `owned` has the ids of each owner. `touched`
-  # has the owners whose listeners changed: see `take_touched/1`.
+  # of a listener to its id. `watched` maps the token of the abort
+  # algorithm of a listener to its id. `owned` has the ids of each owner.
+  # `touched` has the owners whose listeners changed: see `take_touched/1`.
   @type t :: %__MODULE__{
           entries: %{optional(non_neg_integer()) => entry()},
           types: %{optional(String.t()) => :gb_sets.set(non_neg_integer())},
           index: %{optional({String.t(), callback() | :handler, boolean()}) => non_neg_integer()},
+          watched: %{optional(reference()) => non_neg_integer()},
           owned: %{optional(pid()) => MapSet.t(non_neg_integer())},
           touched: [pid()],
           handlers: %{optional(String.t()) => callback()},
@@ -63,11 +77,13 @@ defmodule Web.Internal.EventTarget.Listeners do
   @doc """
   The steps "add an event listener", from step 5: a listener with the same
   type, callback, and capture is not added again, but it then also belongs
-  to `owner`. Returns `{:added, id, list}` or `{:exists, list}`.
+  to `owner`. A new listener keeps `watch`, the handle of the abort
+  algorithm of its signal, or `nil`. Returns `{:added, id, list}` or
+  `{:exists, list}`: the caller then removes the algorithm of `watch`.
   """
-  @spec add(t(), String.t(), callback(), map(), pid()) ::
+  @spec add(t(), String.t(), callback(), map(), pid(), Web.AbortSignal.algorithm_handle() | nil) ::
           {:added, non_neg_integer(), t()} | {:exists, t()}
-  def add(%__MODULE__{} = list, type, callback, options, owner) do
+  def add(%__MODULE__{} = list, type, callback, options, owner, watch \\ nil) do
     capture = Map.get(options, :capture, false) == true
     # Two functions are the same callback when they are equal: they come
     # from the same code, and they have the same values of the variables
@@ -77,7 +93,7 @@ defmodule Web.Internal.EventTarget.Listeners do
 
     case Map.fetch(list.index, key) do
       {:ok, id} -> {:exists, add_owner(list, id, owner)}
-      :error -> add_new(list, key, options, owner)
+      :error -> add_new(list, key, options, owner, watch)
     end
   end
 
@@ -96,7 +112,7 @@ defmodule Web.Internal.EventTarget.Listeners do
     end
   end
 
-  defp add_new(list, {type, callback, capture} = key, options, owner) do
+  defp add_new(list, {type, callback, capture} = key, options, owner, watch) do
     id = list.next_id
 
     entry = %{
@@ -106,7 +122,8 @@ defmodule Web.Internal.EventTarget.Listeners do
       capture: capture,
       passive: Map.get(options, :passive, false) == true,
       once: Map.get(options, :once, false) == true,
-      owners: MapSet.new([owner])
+      owners: MapSet.new([owner]),
+      watch: watch
     }
 
     ids = Map.get_lazy(list.types, type, &:gb_sets.empty/0)
@@ -116,6 +133,7 @@ defmodule Web.Internal.EventTarget.Listeners do
       | entries: Map.put(list.entries, id, entry),
         types: Map.put(list.types, type, :gb_sets.add_element(id, ids)),
         index: Map.put(list.index, key, id),
+        watched: watch(list.watched, watch, id),
         owned: Map.update(list.owned, owner, MapSet.new([id]), &MapSet.put(&1, id)),
         touched: [owner | list.touched],
         next_id: id + 1
@@ -123,6 +141,9 @@ defmodule Web.Internal.EventTarget.Listeners do
 
     {:added, id, list}
   end
+
+  defp watch(watched, nil, _id), do: watched
+  defp watch(watched, {_pid, token}, id), do: Map.put(watched, token, id)
 
   @doc "The steps of `removeEventListener`: the listener with this type, callback, and capture."
   @spec remove(t(), String.t(), callback(), boolean()) :: t()
@@ -133,7 +154,22 @@ defmodule Web.Internal.EventTarget.Listeners do
     end
   end
 
-  @doc "Removes the listener with this id, for example at the abort of its signal."
+  @doc """
+  The abort steps of a listener with a signal: removes the listener whose
+  abort algorithm has this token.
+  """
+  @spec remove_watched(t(), reference()) :: t()
+  def remove_watched(%__MODULE__{} = list, token) do
+    case Map.fetch(list.watched, token) do
+      {:ok, id} -> remove_id(list, id)
+      :error -> list
+    end
+  end
+
+  @doc """
+  Removes the listener with this id. The signal of the listener then
+  removes its abort algorithm: see `release/1`.
+  """
   @spec remove_id(t(), non_neg_integer()) :: t()
   def remove_id(%__MODULE__{} = list, id) do
     case Map.pop(list.entries, id) do
@@ -141,6 +177,7 @@ defmodule Web.Internal.EventTarget.Listeners do
         list
 
       {entry, entries} ->
+        :ok = release(entry.watch)
         ids = :gb_sets.delete(id, Map.fetch!(list.types, entry.type))
         list = Enum.reduce(entry.owners, list, &disown(&2, &1, id))
 
@@ -152,10 +189,19 @@ defmodule Web.Internal.EventTarget.Listeners do
                 do: Map.delete(list.types, entry.type),
                 else: Map.put(list.types, entry.type, ids)
               ),
-            index: Map.delete(list.index, {entry.type, entry.callback, entry.capture})
+            index: Map.delete(list.index, {entry.type, entry.callback, entry.capture}),
+            watched: unwatch(list.watched, entry.watch)
         }
     end
   end
+
+  defp unwatch(watched, nil), do: watched
+  defp unwatch(watched, {_pid, token}), do: Map.delete(watched, token)
+
+  # The listener left its target: its abort algorithm leaves its signal.
+  # The cast does not wait for the process of the signal.
+  defp release(nil), do: :ok
+  defp release(watch), do: Web.AbortSignal.__remove_algorithm__(watch)
 
   # The listener `id` does not belong to `owner` now.
   defp disown(list, owner, id) do
@@ -286,17 +332,19 @@ defmodule Web.Internal.EventTarget.Listeners do
   the new list.
   """
   @spec handle(t(), term(), pid()) :: {term(), t()}
-  def handle(list, {:add, type, callback, options}, client) do
-    case add(list, type, callback, options, client) do
-      {:added, id, list} -> {{:added, id}, list}
-      {:exists, list} -> {:exists, list}
-    end
-  end
+  def handle(list, {:add, type, callback, options}, client),
+    do: add_reply(add(list, type, callback, options, client))
+
+  # A token that the list has already is not a new handle: the request
+  # changes nothing.
+  def handle(list, {:add, type, callback, options, {pid, token} = watch}, client)
+      when is_pid(pid) and is_reference(token) and not is_map_key(list.watched, token),
+      do: add_reply(add(list, type, callback, options, client, watch))
 
   def handle(list, {:remove, type, callback, capture}, _client),
     do: {:ok, remove(list, type, callback, capture)}
 
-  def handle(list, {:remove_id, id}, _client), do: {:ok, remove_id(list, id)}
+  def handle(list, {:remove_watched, token}, _client), do: {:ok, remove_watched(list, token)}
   def handle(list, {:clone, type}, _client), do: {clone(list, type), list}
 
   def handle(list, {:begin, id}, _client) do
@@ -346,6 +394,9 @@ defmodule Web.Internal.EventTarget.Listeners do
         monitors
     end
   end
+
+  defp add_reply({:added, id, list}), do: {{:added, id}, list}
+  defp add_reply({:exists, list}), do: {:exists, list}
 
   defp callback(list, %{callback: :handler, type: type}), do: get_handler(list, type)
   defp callback(_list, %{callback: callback}), do: callback

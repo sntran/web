@@ -16,6 +16,7 @@ defmodule Web.Security.SignalsTest do
   alias Web.Event
   alias Web.EventTarget
   alias Web.Internal.AbortTimeouts
+  alias Web.Internal.MessageTarget
   alias Web.Test.Cost
   alias Web.Test.EchoServer
   alias Web.Test.Signals
@@ -131,6 +132,9 @@ defmodule Web.Security.SignalsTest do
       tuple({constant(:cast), tuple({constant(:abort_done), ref})}),
       tuple({constant(:cast), tuple({constant(:unsubscribe), pid, ref})}),
       tuple({constant(:cast), tuple({constant(:release), pid, ref})}),
+      tuple({constant(:cast), tuple({constant(:remove_algorithm), ref})}),
+      tuple({constant(:cast), tuple({constant(:remove_algorithm), constant(0)})}),
+      tuple({constant(:call), tuple({constant(:add_algorithm), constant(:x), pid, ref})}),
       tuple({constant(:cast), constant(:unknown)}),
       tuple(
         {constant(:info), tuple({constant(:DOWN), ref, constant(:process), pid, constant(:x)})}
@@ -258,7 +262,7 @@ defmodule Web.Security.SignalsTest do
     property "cannot change the state of the signal with a wrong message" do
       check all(
               messages <-
-                list_of(signal_message([:owner, :listener, :subscriber]), max_length: 12),
+                list_of(signal_message([:owner, :listener, :subscriber, :target]), max_length: 12),
               max_runs: 50
             ) do
         test = self()
@@ -273,7 +277,13 @@ defmodule Web.Security.SignalsTest do
           end)
 
         {subscriber, {:ok, _subscription}} = in_process(fn -> AbortSignal.subscribe(signal) end)
-        names = %{owner: self(), listener: listener, subscriber: subscriber}
+
+        # A listener of a target, with the signal: its abort algorithm
+        # stays on the signal.
+        target = EventTarget.new()
+        callback = fn -> send(test, :target_listener) end
+        EventTarget.add_event_listener(target, "x", callback, signal: signal)
+        names = %{owner: self(), listener: listener, subscriber: subscriber, target: target.pid}
 
         for message <- messages do
           message = put_in_pid(message, names)
@@ -285,11 +295,16 @@ defmodule Web.Security.SignalsTest do
         state = :sys.get_state(signal.pid)
         assert Map.has_key?(state.subscribers, subscriber)
         assert Map.has_key?(state.monitors, listener)
+        assert [{_token, {_number, owner}}] = Map.to_list(state.algorithm_tokens)
+        assert owner == target.pid
+        assert :gb_trees.size(state.algorithms) == 1
 
         assert AbortController.abort(controller, :real) == :ok
         assert_received {:listener, :real}
         refute_received {:listener, _reason}
-        Enum.each([listener, subscriber], &Process.exit(&1, :kill))
+        {_target, true} = EventTarget.dispatch_event(target, Event.new("x"))
+        refute_received :target_listener
+        Enum.each([listener, subscriber, target.pid], &Process.exit(&1, :kill))
       end
     end
   end
@@ -463,7 +478,14 @@ defmodule Web.Security.SignalsTest do
       EventTarget.add_event_listener(target, type, fn -> :counters.add(counter, 1, i) end)
 
       if kind == :signal,
-        do: :ok = AbortSignal.__add_algorithm__(target, {:counters, :add, [counter, 1, 0]})
+        do:
+          {:ok, _handle} =
+            AbortSignal.__add_algorithm__(
+              target,
+              {:counters, :add, [counter, 1, 0]},
+              self(),
+              make_ref()
+            )
     end
 
     added = reductions(target.pid)
@@ -667,6 +689,282 @@ defmodule Web.Security.SignalsTest do
   end
 
   # ---------------------------------------------------------------------------
+  # The abort algorithm of a listener (audit M-11)
+  # ---------------------------------------------------------------------------
+
+  describe "the abort algorithm of a listener" do
+    # Before the fix, the abort algorithm of the option :signal stayed on
+    # the signal until the abort, or until the process that added the
+    # listener stopped. In one process that stays, after 1, 501, and 2,001
+    # listeners that left their targets, the signal that stays had 0, 100,
+    # and 400 algorithms, the lazy signal had 1, 101, and 401 algorithms,
+    # and 1, 101, and 401 more processes stayed (the lazy signal and the
+    # signals of any/1). At 2,001 listeners, the process of the signal used
+    # 401,248 bytes. After the fix: 0 algorithms, 0 more processes, and
+    # 2,792 bytes after each step.
+    @tag timeout: 120_000
+    test "leaves the signal when the listener leaves its target, in a process that stays" do
+      Application.put_env(:web, :linger, 20)
+
+      {owner, {controller, target}} =
+        in_process(fn -> {AbortController.new(), EventTarget.new()} end)
+
+      lazy = AbortSignal.any([controller.signal])
+      worker = spawn_link(fn -> listener_loop(controller.signal, lazy, target) end)
+
+      first = run_listeners(worker, 1, controller.signal, lazy)
+      small = run_listeners(worker, 500, controller.signal, lazy)
+      large = run_listeners(worker, 1_500, controller.signal, lazy)
+
+      message = "1, 501, 2,001 listeners: #{inspect([first, small, large])}"
+
+      for round <- [first, small, large] do
+        assert round.algorithms == 0, message
+        assert round.lazy == nil, message
+      end
+
+      assert small.processes - first.processes < 50, message
+      assert large.processes - small.processes < 50, message
+      assert large.memory <= small.memory + 1_000, message
+
+      # The listeners that stay on a target keep their algorithms, and the
+      # abort removes them.
+      send(worker, {:keep, self()})
+      assert_receive {:kept, ^worker}
+
+      for pid <- [controller.signal.pid, AbortSignal.__listener_pid__(lazy)],
+          do: assert(:gb_trees.size(:sys.get_state(pid).algorithms) == 1)
+
+      AbortController.abort(controller, :stop)
+      {_target, true} = EventTarget.dispatch_event(target, Event.new("x"))
+      refute_received :listener
+
+      Process.unlink(worker)
+      Enum.each([worker, owner], &Process.exit(&1, :kill))
+    end
+
+    # Before the fix, the algorithm belonged to the process that added the
+    # listener: it stayed on the signal when the target stopped first.
+    test "leaves the signal when the target stops" do
+      controller = AbortController.new()
+      signal = controller.signal
+      target = EventTarget.new()
+      EventTarget.add_event_listener(target, "x", fn -> :ok end, signal: signal)
+      assert :gb_trees.size(:sys.get_state(signal.pid).algorithms) == 1
+
+      target_pid = target.pid
+      down? = &match?({:DOWN, _ref, :process, ^target_pid, _reason}, &1)
+      Signals.after_message(signal.pid, down?, fn -> Process.exit(target_pid, :kill) end)
+
+      state = :sys.get_state(signal.pid)
+      assert :gb_trees.size(state.algorithms) == 0
+      assert state.algorithm_tokens == %{}
+      assert state.algorithm_owners == %{}
+      assert AbortController.abort(controller, :stop) == :ok
+    end
+
+    test "takes no second algorithm with the same token, and removes one only with its token" do
+      controller = AbortController.new()
+      signal = controller.signal
+      counter = :counters.new(1, [])
+      token = make_ref()
+      algorithm = {:counters, :add, [counter, 1, 1]}
+      assert {:ok, handle} = AbortSignal.__add_algorithm__(signal, algorithm, self(), token)
+      assert AbortSignal.__add_algorithm__(signal, algorithm, self(), token) == :aborted
+
+      :ok = AbortSignal.__remove_algorithm__({signal.pid, make_ref()})
+      assert :gb_trees.size(:sys.get_state(signal.pid).algorithms) == 1
+      :ok = AbortSignal.__remove_algorithm__({signal.pid, token})
+      assert :sys.get_state(signal.pid).algorithm_tokens == %{}
+      assert AbortController.abort(controller, :stop) == :ok
+      assert :counters.get(counter, 1) == 0
+      assert elem(handle, 0) == signal.pid
+    end
+
+    test "ignores the remove of an algorithm during the abort" do
+      controller = AbortController.new()
+      signal = controller.signal
+      token = make_ref()
+      algorithm = {__MODULE__, :remove_in_abort, [signal.pid, token, self()]}
+      assert {:ok, _handle} = AbortSignal.__add_algorithm__(signal, algorithm, self(), token)
+      assert AbortController.abort(controller, :stop) == :ok
+      assert_received {:tokens, tokens}
+      assert tokens == %{}
+    end
+
+    test "leaves the process of a lazy signal free to stop" do
+      Application.put_env(:web, :linger, 20)
+      controller = AbortController.new()
+      lazy = AbortSignal.any([controller.signal])
+      target = EventTarget.new()
+      callback = fn -> :ok end
+      EventTarget.add_event_listener(target, "x", callback, signal: lazy)
+      pid = AbortSignal.__listener_pid__(lazy)
+      assert is_pid(pid)
+
+      EventTarget.remove_event_listener(target, "x", callback)
+      assert_down(pid)
+      assert AbortSignal.__listener_pid__(lazy) == nil
+    end
+
+    property "stays while the listener is on its target, for each order of the steps" do
+      check all(steps <- list_of(member_of([:add, :remove, :abort]), max_length: 8)) do
+        controller = AbortController.new()
+        signal = controller.signal
+        target = EventTarget.new()
+        test = self()
+        callback = fn -> send(test, :listener) end
+
+        on? =
+          Enum.reduce(steps, false, fn
+            :add, on? ->
+              EventTarget.add_event_listener(target, "x", callback, signal: signal)
+              on? or not AbortSignal.aborted?(signal)
+
+            :remove, _on? ->
+              EventTarget.remove_event_listener(target, "x", callback)
+              false
+
+            :abort, _on? ->
+              AbortController.abort(controller, :stop)
+              false
+          end)
+
+        expected = if on?, do: 1, else: 0
+        assert algorithms(signal, expected, 1_000) == expected, inspect(steps)
+        {_target, true} = EventTarget.dispatch_event(target, Event.new("x"))
+        assert_listener(on?, steps)
+        Process.exit(target.pid, :kill)
+      end
+    end
+  end
+
+  # The number of algorithms of the signal, when the signal handled the
+  # casts of the target. A signal that stopped has no algorithm.
+  defp algorithms(%AbortSignal{pid: pid} = signal, expected, attempts) do
+    size = :gb_trees.size(:sys.get_state(pid).algorithms)
+
+    if size != expected and attempts > 0,
+      do: algorithms(signal, expected, attempts - 1),
+      else: size
+  catch
+    :exit, _reason -> 0
+  end
+
+  defp assert_listener(true, _steps), do: assert_received(:listener)
+  defp assert_listener(false, steps), do: refute_received(:listener, inspect(steps))
+
+  # An abort algorithm: it removes itself from the signal, as the store of
+  # a listener does, and sends the tokens of the signal to the test.
+  @doc false
+  def remove_in_abort(pid, token, test) do
+    :ok = AbortSignal.__remove_algorithm__({pid, token})
+    send(test, {:tokens, :sys.get_state(pid).algorithm_tokens})
+  end
+
+  # A process that stays, and adds and removes `count` listeners with a
+  # signal for each message `{:run, count, from}`, in five ways in turn.
+  defp listener_loop(signal, lazy, target) do
+    receive do
+      {:run, count, from} ->
+        for i <- 1..count do
+          # A guard: the check stops before it uses too much memory.
+          true = :erlang.memory(:total) < 1_000_000_000
+          add_and_leave(rem(i, 5), signal, lazy, target)
+        end
+
+        send(from, {:ran, self()})
+        listener_loop(signal, lazy, target)
+
+      {:keep, from} ->
+        test = from
+        callback = fn -> send(test, :listener) end
+        EventTarget.add_event_listener(target, "x", callback, signal: signal)
+        EventTarget.add_event_listener(target, "x", callback, signal: lazy, capture: true)
+        send(from, {:kept, self()})
+        listener_loop(signal, lazy, target)
+    end
+  end
+
+  # A remove of the listener.
+  defp add_and_leave(0, signal, _lazy, target) do
+    callback = fn -> :ok end
+    EventTarget.add_event_listener(target, "x", callback, signal: signal)
+    EventTarget.remove_event_listener(target, "x", callback)
+  end
+
+  # A listener with the option once that runs, with a lazy signal that stays.
+  defp add_and_leave(1, _signal, lazy, target) do
+    EventTarget.add_event_listener(target, "once", fn -> :ok end, signal: lazy, once: true)
+    {_target, true} = EventTarget.dispatch_event(target, Event.new("once"))
+  end
+
+  # A target that stops with the listener: the ports of a channel that
+  # close.
+  defp add_and_leave(2, signal, _lazy, _target) do
+    %Web.MessageChannel{port1: port1, port2: port2} = Web.MessageChannel.new()
+    {:ok, store} = MessageTarget.call(port1, :store)
+    EventTarget.add_event_listener(port1, "message", fn -> :ok end, signal: signal)
+    pids = [port1.address, port2.address, store]
+    monitors = Enum.map(pids, &Process.monitor/1)
+    Enum.each([port1, port2], &Web.MessagePort.close/1)
+
+    for {pid, monitor} <- Enum.zip(pids, monitors) do
+      receive do
+        {:DOWN, ^monitor, :process, ^pid, _reason} -> :ok
+      end
+    end
+  end
+
+  # A new signal of any/1 for each listener, and a remove.
+  defp add_and_leave(3, signal, _lazy, target) do
+    callback = fn -> :ok end
+    EventTarget.add_event_listener(target, "x", callback, signal: AbortSignal.any([signal]))
+    EventTarget.remove_event_listener(target, "x", callback)
+  end
+
+  # A process that adds the listener and stops: the listener goes away.
+  defp add_and_leave(4, signal, _lazy, target) do
+    {adder, monitor} =
+      spawn_monitor(fn ->
+        EventTarget.add_event_listener(target, "x", fn -> :ok end, signal: signal)
+      end)
+
+    receive do
+      {:DOWN, ^monitor, :process, ^adder, _reason} -> :ok
+    end
+  end
+
+  # Runs `count` listeners in `worker`. Then each message of the targets to
+  # the signal is handled, and each process of a signal of any/1 with no
+  # use stops after the linger time. Returns the number of algorithms of
+  # the signal, the process of the lazy signal, the number of processes,
+  # and the memory of the signal.
+  defp run_listeners(worker, count, signal, lazy) do
+    send(worker, {:run, count, self()})
+    assert_receive {:ran, ^worker}, 100_000
+    no_algorithms(signal.pid, 1_000)
+    Enum.each(Signals.dependents(signal.pid), &assert_down(&1.pid))
+    no_dependents(signal.pid, 1_000)
+    true = :erlang.garbage_collect(signal.pid)
+    {:memory, memory} = Process.info(signal.pid, :memory)
+
+    %{
+      algorithms: :gb_trees.size(:sys.get_state(signal.pid).algorithms),
+      lazy: AbortSignal.__listener_pid__(lazy),
+      processes: length(Process.list()),
+      memory: memory
+    }
+  end
+
+  # The signal removes the algorithms when it gets the casts of the
+  # targets and the stops of the targets.
+  defp no_algorithms(pid, attempts) do
+    size = :gb_trees.size(:sys.get_state(pid).algorithms)
+    if size > 0 and attempts > 0, do: no_algorithms(pid, attempts - 1), else: size
+  end
+
+  # ---------------------------------------------------------------------------
   # The owners of a listener (audit L-31)
   # ---------------------------------------------------------------------------
 
@@ -724,6 +1022,33 @@ defmodule Web.Security.SignalsTest do
 
       stop_owner(target.pid, first)
       stop_owner(target.pid, second)
+      {_target, true} = EventTarget.dispatch_event(target, Event.new("x"))
+      refute_received :listener
+    end
+
+    # Before the fix, the algorithm of the signal went away when the first
+    # process stopped: the abort did not remove the listener that the
+    # second process kept (audit M-11).
+    test "goes away at the abort of the signal of the first process, after it stopped" do
+      controller = AbortController.new()
+      signal = controller.signal
+      target = EventTarget.new()
+      test = self()
+      callback = fn -> send(test, :listener) end
+
+      {first, _signal} =
+        in_process(fn ->
+          EventTarget.add_event_listener(target, "x", callback, signal: signal)
+          # The signal also monitors this process: thus the test knows when
+          # the signal handled the stop.
+          EventTarget.add_event_listener(signal, "abort", fn -> :ok end)
+        end)
+
+      EventTarget.add_event_listener(target, "x", callback)
+      down? = &match?({:DOWN, _ref, :process, ^first, _reason}, &1)
+      Signals.after_message(signal.pid, down?, fn -> stop_owner(target.pid, first) end)
+
+      assert AbortController.abort(controller, :stop) == :ok
       {_target, true} = EventTarget.dispatch_event(target, Event.new("x"))
       refute_received :listener
     end
@@ -1037,6 +1362,34 @@ defmodule Web.Security.SignalsTest do
         {_target, true} = EventTarget.dispatch_event(target, Event.new("x"))
         assert_received :listener
       end
+    end
+
+    # Before the fix, a process removed a listener with a signal with the
+    # message of its abort steps and a number that it guessed (audit M-11).
+    test "removes a listener with a signal only at the abort of the signal" do
+      controller = AbortController.new()
+      target = EventTarget.new()
+      test = self()
+      callback = fn -> send(test, :listener) end
+      EventTarget.add_event_listener(target, "x", callback, signal: controller.signal)
+
+      for id <- 0..3, do: deliver(target.pid, {:call, {:listeners, {:remove_id, id}}})
+
+      for _attempt <- 1..3,
+          do: deliver(target.pid, {:call, {:listeners, {:remove_watched, make_ref()}}})
+
+      # A handle with a token that the target has already adds nothing.
+      [{token, _id}] = Map.to_list(:sys.get_state(target.pid).listeners.watched)
+      add = {:add, "x", fn -> :ok end, %{}, {self(), token}}
+      deliver(target.pid, {:call, {:listeners, add}})
+
+      {_target, true} = EventTarget.dispatch_event(target, Event.new("x"))
+      assert_received :listener
+      assert map_size(:sys.get_state(target.pid).listeners.entries) == 1
+
+      assert AbortController.abort(controller, :stop) == :ok
+      {_target, true} = EventTarget.dispatch_event(target, Event.new("x"))
+      refute_received :listener
     end
 
     test "cannot stop a target with no use before the linger time" do

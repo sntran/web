@@ -602,13 +602,19 @@ defmodule Web.Internal.WebSocket.Connection do
 
   # A read in the time that stays. The end of the time is not a socket
   # error: the result is `{:expired, reason}`, with the reason of the
-  # limit.
+  # limit. A read with the time 0 gives the bytes that the socket has,
+  # thus the connector examines the time before each read: a server that
+  # sends interim responses with no gap cannot keep the handshake for a
+  # long time.
   defp recv(socket, {deadline, reason}) do
-    case Transport.recv(socket, 0, remaining(deadline)) do
-      {:error, :timeout} -> {:expired, reason}
-      result -> result
+    case remaining(deadline) do
+      0 -> {:expired, reason}
+      time -> socket |> Transport.recv(0, time) |> expired(reason)
     end
   end
+
+  defp expired({:error, :timeout}, reason), do: {:expired, reason}
+  defp expired(result, _reason), do: result
 
   # The first byte of the response tells that the server answered: see
   # `exchange/3`. The end of the time limit is not a socket error. Each

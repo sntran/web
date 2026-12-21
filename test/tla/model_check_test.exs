@@ -3407,5 +3407,12 @@ defmodule Web.TLA.ModelCheckTest do
     test "a failure that does not close the stream is found" do
       assert_violates(SpecModel.check("HeadersTimeout", bug("no_close")), "Released")
     end
+
+    test "a limit that the process examines only with an empty mailbox is found" do
+      assert_violates(
+        SpecModel.check("HeadersTimeout", bug("check_only_when_idle")),
+        "HeadInTime"
+      )
+    end
   end
 end

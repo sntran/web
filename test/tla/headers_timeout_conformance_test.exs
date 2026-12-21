@@ -46,8 +46,9 @@ defmodule Web.TLA.HeadersTimeoutConformanceTest do
   ]
 
   # The steps of the process of the request and of the connection with no
-  # command.
-  @process [{"Handle", []}, {"Close", []}]
+  # command: the process takes a message, examines the time limits before
+  # its next wait, and the connection closes the stream.
+  @process [{"Handle", []}, {"Wait", []}, {"Close", []}]
 
   # The fields of the final head: the block is longer than the parts that
   # a run can send.
@@ -191,7 +192,11 @@ defmodule Web.TLA.HeadersTimeoutConformanceTest do
     assert {:until, time} = head(promise)
     assert time >= before + limit and time <= after_send + limit
 
-    model = "HeadersTimeout" |> SpecModel.start(@constants) |> SpecModel.step!("Send")
+    model =
+      "HeadersTimeout"
+      |> SpecModel.start(@constants)
+      |> SpecModel.step!("Send")
+      |> SpecModel.settle(@process)
 
     state = %{
       server: server,

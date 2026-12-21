@@ -3832,6 +3832,12 @@ All notable changes to this project are documented in this file.
   "no_target_monitor", "no_remove_on_exists", "no_post_check",
   "handle_after_add", "no_cast", "no_demonitor", and "guessable"
   (audit M-11).
+- The lock manager of the Web Locks API answers a call that it does not
+  know with `{:error, :unknown_request}`, and does not change its state.
+  The listener store of `Web.EventTarget` gives the same answer. Before,
+  the lock manager gave no answer: a process that made such a call with
+  the time limit `:infinity` waited forever. The held locks and the
+  requests that wait do not change (found in the check of audit M-6).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

@@ -969,10 +969,11 @@ defmodule Web.LockManagerTest do
           ],
           do: send(manager, message)
 
-      # An exit signal of a different process is a message.
+      # An exit signal of a different process is a message. A call that the
+      # lock manager does not know gets an error.
       Process.exit(manager, :stop)
       GenServer.cast(manager, :hello)
-      assert {:timeout, _call} = catch_exit(GenServer.call(manager, :hello, 0))
+      assert GenServer.call(manager, :hello) == {:error, :unknown_request}
 
       assert state(name) == %{held: ["exclusive"], pending: ["exclusive"]}
       assert Process.whereis(Web.Internal.LockManager) == manager

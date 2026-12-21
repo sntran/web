@@ -131,9 +131,11 @@ defmodule Web.Internal.LockManager do
   # type, a monitor message of a monitor that it did not make, a release of
   # a lock that it does not know, and an abort of a signal that did not
   # abort. Thus such a message does not stop the lock manager, and does not
-  # change its state. The lock manager traps exits: an exit signal of a
-  # different process is also a message that it ignores. Only its
-  # supervisor and an exit with the reason `:kill` can stop it.
+  # change its state. A call that the lock manager does not know gets the
+  # answer `{:error, :unknown_request}`, and does not change the state. The
+  # lock manager traps exits: an exit signal of a different process is also
+  # a message that it ignores. Only its supervisor and an exit with the
+  # reason `:kill` can stop it.
   #
   # ## The stop of the lock manager
   #
@@ -391,9 +393,10 @@ defmodule Web.Internal.LockManager do
     {:reply, %{held: held, pending: pending}, state}
   end
 
-  # A call that the lock manager does not know: the lock manager ignores it,
-  # and the caller gets no answer.
-  def handle_call(_request, _from, state), do: {:noreply, state}
+  # A call that the lock manager does not know gets an error, and does not
+  # change the state. Thus a caller that waits with no time limit does not
+  # wait forever.
+  def handle_call(_request, _from, state), do: {:reply, {:error, :unknown_request}, state}
 
   # The lock manager has no cast: it ignores each cast.
   @impl true

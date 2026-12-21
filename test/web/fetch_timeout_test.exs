@@ -56,6 +56,19 @@ defmodule Web.FetchTimeoutTest do
     port
   end
 
+  # The state of the network side of the process of a request: see
+  # `Web.Dispatcher.HTTP.Exchange`.
+  defp exchange(request) do
+    {:dictionary, dictionary} = Process.info(request, :dictionary)
+    :proplists.get_value({Exchange, :state}, dictionary)
+  end
+
+  # Returns when the monotonic clock in milliseconds, the clock of the time
+  # limits, is later than `time`. The wait is shorter than 1 ms.
+  defp pass(time) do
+    if System.monotonic_time(:millisecond) > time, do: :ok, else: pass(time)
+  end
+
   defp elapsed(fun) do
     started = System.monotonic_time(:millisecond)
     result = fun.()
@@ -120,19 +133,51 @@ defmodule Web.FetchTimeoutTest do
       assert Web.TestBytes.binary(first) <> rest == body
     end
 
-    test "does not stop a response that arrives slowly but with no long pause" do
+    # A response that arrives slowly, but with no long pause, does not stop:
+    # the time limit starts again at each message, thus its end moves
+    # later. The server sends each byte of the body when the test tells it,
+    # and the test reads the end of the time limit in the state of the
+    # process of the request. Thus no pause depends on the scheduler.
+    test "starts again at each message of the body" do
+      set_env(:receive_timeout, 60_000)
+      test = self()
+
       port =
         start_server(fn socket ->
           :gen_tcp.send(socket, "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n")
 
-          # Each pause is shorter than the timeout.
-          for byte <- ~w(h e l l o) do
-            Process.sleep(div(@receive_timeout, 3))
-            :gen_tcp.send(socket, byte)
+          for _byte <- 1..5 do
+            send(test, {:next_byte, self()})
+
+            receive do
+              {:send, byte} -> :gen_tcp.send(socket, byte)
+            end
           end
         end)
 
-      assert await(Response.text(await(fetch("http://localhost:#{port}/")))) == "hello"
+      promise = fetch("http://localhost:#{port}/")
+      reader = ReadableStream.get_reader(await(promise).body)
+
+      for byte <- ~w(h e l l) do
+        %{deadline: before, timeout: timeout} = exchange(promise.pid)
+        # The time limit before started at `before - timeout`. The clock
+        # passes that time, thus a time limit that starts again ends later.
+        pass(before - timeout)
+        assert_receive {:next_byte, server}
+        send(server, {:send, byte})
+
+        # The read gets the byte after the process of the request took it.
+        assert %{value: value, done: false} = await(ReadableStreamDefaultReader.read(reader))
+        assert Web.TestBytes.binary(value) == byte
+        assert %{deadline: deadline} = exchange(promise.pid)
+        assert is_integer(deadline) and deadline > before
+      end
+
+      assert_receive {:next_byte, server}
+      send(server, {:send, "o"})
+      assert %{value: value, done: false} = await(ReadableStreamDefaultReader.read(reader))
+      assert Web.TestBytes.binary(value) == "o"
+      assert %{done: true} = await(ReadableStreamDefaultReader.read(reader))
     end
 
     test "can be removed with the value :infinity" do

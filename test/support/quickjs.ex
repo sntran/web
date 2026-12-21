@@ -22,8 +22,12 @@ defmodule Web.Test.QuickJS do
     if File.exists?(program) do
       program
     else
-      # Tests can start at the same time: one of them downloads.
-      :global.trans({__MODULE__, :download}, fn -> download(program) end, [node()], :infinity)
+      # Tests can start at the same time: one of them downloads. The lock
+      # of `:global` is for one requester, and the requester is the calling
+      # process. With one requester for all the processes, each process
+      # gets the lock at the same time, and two downloads write the same
+      # file.
+      :global.trans({__MODULE__, self()}, fn -> download(program) end, [node()], :infinity)
     end
   end
 

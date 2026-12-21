@@ -712,15 +712,16 @@ defmodule Web.Security.SignalsTest do
       lazy = AbortSignal.any([controller.signal])
       worker = spawn_link(fn -> listener_loop(controller.signal, lazy, target) end)
 
-      first = run_listeners(worker, 1, controller.signal, lazy)
-      small = run_listeners(worker, 500, controller.signal, lazy)
-      large = run_listeners(worker, 1_500, controller.signal, lazy)
+      first = run_listeners(worker, 1, controller.signal, lazy, target)
+      small = run_listeners(worker, 500, controller.signal, lazy, target)
+      large = run_listeners(worker, 1_500, controller.signal, lazy, target)
 
       message = "1, 501, 2,001 listeners: #{inspect([first, small, large])}"
 
       for round <- [first, small, large] do
         assert round.algorithms == 0, message
         assert round.lazy == nil, message
+        assert round.handles == 0, message
       end
 
       assert small.processes - first.processes < 50, message
@@ -939,8 +940,8 @@ defmodule Web.Security.SignalsTest do
   # the signal is handled, and each process of a signal of any/1 with no
   # use stops after the linger time. Returns the number of algorithms of
   # the signal, the process of the lazy signal, the number of processes,
-  # and the memory of the signal.
-  defp run_listeners(worker, count, signal, lazy) do
+  # the memory of the signal, and the number of handles of the target.
+  defp run_listeners(worker, count, signal, lazy, target) do
     send(worker, {:run, count, self()})
     assert_receive {:ran, ^worker}, 100_000
     no_algorithms(signal.pid, 1_000)
@@ -953,7 +954,9 @@ defmodule Web.Security.SignalsTest do
       algorithms: :gb_trees.size(:sys.get_state(signal.pid).algorithms),
       lazy: AbortSignal.__listener_pid__(lazy),
       processes: length(Process.list()),
-      memory: memory
+      memory: memory,
+      # The target keeps no handle of a listener that went away.
+      handles: map_size(:sys.get_state(target.pid).listeners.watched)
     }
   end
 

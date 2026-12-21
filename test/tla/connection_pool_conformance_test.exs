@@ -18,6 +18,7 @@ defmodule Web.TLA.ConnectionPoolConformanceTest do
 
   alias Web.Dispatcher.HTTP.Conn
   alias Web.Dispatcher.HTTP.Pool
+  alias Web.Test.Signals
   alias Web.Test.SpecModel
 
   @procs ["a", "b", "c"]
@@ -266,10 +267,13 @@ defmodule Web.TLA.ConnectionPoolConformanceTest do
   end
 
   # The test sends the request for the client: the client monitors the
-  # pool, as the process of a request does.
+  # pool, as the process of a request does. The pool can stop on a message
+  # of the test, not of the client: it must have the monitor before the
+  # client answers the test. See `Web.Test.Signals.monitor/1`.
   defp client_command(:ask, origin, _port, state) do
     pool = lookup(origin)
-    Map.merge(state, %{holder: "asking", slot: make_ref(), monitor: Process.monitor(pool)})
+    monitor = Signals.monitor(pool)
+    Map.merge(state, %{holder: "asking", slot: make_ref(), monitor: monitor})
   end
 
   # The pool stopped before it got the request: the client gets the stop

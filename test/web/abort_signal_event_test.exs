@@ -312,7 +312,9 @@ defmodule Web.AbortSignalEventTest do
     test "a source that stops at the start of the process of the signal aborts the signal" do
       source = %AbortSignal{pid: spawn(fn -> fake_source(:stop) end), ref: make_ref()}
       signal = AbortSignal.any([source, AbortController.new().signal])
-      monitor = Process.monitor(source.pid)
+      # The source stops on the call of the process of the signal, not on a
+      # signal of the test.
+      monitor = Signals.monitor(source.pid)
 
       listen(signal, :signal)
       assert_receive {:DOWN, ^monitor, :process, _pid, :normal}

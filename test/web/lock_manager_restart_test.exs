@@ -1,9 +1,10 @@
 defmodule Web.LockManagerRestartTest do
   # M-6 of the security audit: the stop of the lock manager of the node. Its
-  # supervisor starts a new lock manager with no state. The test stops the
-  # lock manager one time: it runs alone (`async: false`), because the
-  # other tests use the same lock manager. See "The stop of the lock
-  # manager" in `Web.Internal.LockManager`, and `tla/WebLocks.tla`.
+  # supervisor starts a new lock manager with no state. A test stops the
+  # lock manager one time, and a different test compares the full state of
+  # the lock manager: they run alone (`async: false`), because the other
+  # tests use the same lock manager. See "The stop of the lock manager" in
+  # `Web.Internal.LockManager`, and `tla/WebLocks.tla`.
   use ExUnit.Case, async: false
 
   alias Web.DOMException
@@ -104,5 +105,37 @@ defmodule Web.LockManagerRestartTest do
     assert Web.await(next) == "exclusive"
     assert %{fenced: 0} = :sys.get_state(new)
     assert Web.Promise.peek(lost) == :pending
+  end
+
+  # Before, the lock manager gave no answer to a call that it does not
+  # know: a caller that waited with no time limit waited forever. Now the
+  # call gets an error, and the lock manager does not change its state. The
+  # short time limit of each call makes the test fail at once when no
+  # answer comes. A stop of the lock manager writes a crash report: the
+  # monitor tells that it did not stop.
+  test "a call that the lock manager does not know gets an error, and changes no state" do
+    name = unique()
+    manager = Process.whereis(@manager)
+    monitor = Process.monitor(manager)
+    held = LockManager.request(name, trapping(:held))
+    held_pid = started(:held)
+    waiting = LockManager.request(name, fn lock -> lock.mode end)
+    assert state(name) == %{held: ["exclusive"], pending: ["exclusive"]}
+
+    before = :sys.get_state(manager)
+
+    for request <- [:hello, :query!, {:request, %{}}, {:release, make_ref(), :x}, make_ref()],
+        do: assert(GenServer.call(manager, request, 1_000) == {:error, :unknown_request})
+
+    assert :sys.get_state(manager) == before
+
+    # The held lock and the request that waits continue.
+    send(held_pid, {:held, :release})
+    assert Web.await(held) == :held
+    assert Web.await(waiting) == "exclusive"
+    assert state(name) == %{held: [], pending: []}
+    refute_received {:DOWN, ^monitor, :process, _pid, _reason}
+    assert Process.whereis(@manager) == manager
+    Process.demonitor(monitor, [:flush])
   end
 end

@@ -544,7 +544,8 @@ MCallback(r) ==
 
 \* A message of a different process: a message of a different form, or a
 \* monitor message of a monitor that the lock manager did not make. The
-\* lock manager ignores it.
+\* lock manager ignores it. A call of a different form gets an error answer:
+\* the answer goes to the caller, and the lock manager changes no variable.
 MStray ==
     /\ Forge /\ Ready
     /\ IF Bug = "stray_stops" THEN crashed' = TRUE ELSE UNCHANGED crashed

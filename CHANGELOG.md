@@ -3462,9 +3462,10 @@ All notable changes to this project are documented in this file.
   (55 MB/s) decodes at the same speed. (audit L-12)
 - The lock manager of the Web Locks API ignores a message that it does
   not expect: a `:DOWN` message of a monitor that it did not make, an
-  abort message that its signal did not send, a call or a cast that it
-  does not know, and a request, a release, or another message with the
-  wrong form. Before, one such message
+  abort message that its signal did not send, a cast that it does not
+  know, and a request, a release, or another message with the wrong form.
+  A call that it does not know gets an error: see the entry about
+  `{:error, :unknown_request}`. Before, one such message
   stopped the lock manager. Its supervisor started a new lock manager,
   which did not know the held locks: a callback of the old lock manager
   held a lock, and a callback of the new lock manager got the same
@@ -3832,6 +3833,12 @@ All notable changes to this project are documented in this file.
   "no_target_monitor", "no_remove_on_exists", "no_post_check",
   "handle_after_add", "no_cast", "no_demonitor", and "guessable"
   (audit M-11).
+- The lock manager of the Web Locks API answers a call that it does not
+  know with `{:error, :unknown_request}`, and does not change its state.
+  The listener store of `Web.EventTarget` gives the same answer. Before,
+  the lock manager gave no answer: a process that made such a call with
+  the time limit `:infinity` waited forever. The held locks and the
+  requests that wait do not change (found in the check of audit M-6).
 
 ### Fixed
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a

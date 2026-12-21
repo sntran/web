@@ -16,8 +16,14 @@ defmodule Web.TLA.ListenerSignalConformanceTest do
   # (the messages to S and to the stores), and the test compares the two
   # states.
   #
-  # Each add of the real system ends before the next command: no adder
-  # stops in an add, thus the test makes no orphan.
+  # The command `:add` does the three steps of an add in one command, with
+  # `Web.EventTarget.add_event_listener/4`. The commands `:algorithm`,
+  # `:listener`, and `:check` do the steps one at a time, as
+  # `Web.EventTarget.__add__/4` does them: the add of the algorithm, the
+  # add of the listener with the handle, and the read of S after the add.
+  # Thus the abort can come between two steps, and an adder can stop in an
+  # add: after the add of its algorithm, or after the add of its listener
+  # and before its read of S. The store reads S at the add of the listener.
   #
   # The test sets the linger time for the application. Thus it cannot run
   # at the same time as other tests.
@@ -27,6 +33,7 @@ defmodule Web.TLA.ListenerSignalConformanceTest do
   alias Web.AbortController
   alias Web.AbortSignal
   alias Web.EventTarget
+  alias Web.Internal.EventTarget.Store
   alias Web.Internal.MessageTarget
   alias Web.Test.Signals
   alias Web.Test.SpecModel
@@ -62,6 +69,9 @@ defmodule Web.TLA.ListenerSignalConformanceTest do
 
     frequency([
       {6, tuple({constant(:add), proc, target})},
+      {3, tuple({constant(:algorithm), proc, target})},
+      {3, tuple({constant(:listener), proc})},
+      {2, tuple({constant(:check), proc})},
       {3, tuple({constant(:remove), target})},
       {2, tuple({constant(:kill), proc})},
       {2, tuple({constant(:stop), target})},
@@ -92,7 +102,29 @@ defmodule Web.TLA.ListenerSignalConformanceTest do
           # A remove, and a new add with a new process of S.
           [{:add, "p1", "t1"}, {:remove, "t1"}, :wait, {:add, "p1", "t1"}, :abort],
           # An add after the abort adds nothing.
-          [:abort, {:add, "p1", "t1"}, {:add, "p2", "t2"}]
+          [:abort, {:add, "p1", "t1"}, {:add, "p2", "t2"}],
+          # S aborts after the add of the algorithm, and before the add of
+          # the listener. The adder stops before its read of S: the store
+          # reads S, and adds no listener.
+          [{:algorithm, "p1", "t2"}, :abort, {:listener, "p1"}, {:kill, "p1"}],
+          # The same with two adders of the listener of a target of new/0:
+          # the second adder does not keep a listener of the first one.
+          [
+            {:algorithm, "p1", "t1"},
+            {:algorithm, "p2", "t1"},
+            :abort,
+            {:listener, "p1"},
+            {:listener, "p2"},
+            {:kill, "p1"}
+          ],
+          # An adder that stops after the add of the listener, before its
+          # read: the algorithm removes the listener at the abort.
+          [{:algorithm, "p1", "t2"}, {:listener, "p1"}, {:kill, "p1"}, :abort],
+          # An adder that stops after the add of the algorithm: the
+          # algorithm stays until the abort.
+          [{:algorithm, "p1", "t2"}, {:kill, "p1"}, {:add, "p2", "t2"}, :abort],
+          # The three steps, with the abort before the read of S.
+          [{:algorithm, "p1", "t1"}, {:listener, "p1"}, :abort, {:check, "p1"}]
         ] do
       run_commands(commands)
     end
@@ -154,14 +186,53 @@ defmodule Web.TLA.ListenerSignalConformanceTest do
     end
   end
 
-  # An adder: it adds the listener with S, and tells the test.
-  defp adder do
+  # An adder: it adds the listener with S, and tells the test. It also does
+  # the steps of an add one at a time, as `Web.EventTarget.__add__/4` does
+  # them, and keeps the add that it does in `add`.
+  defp adder(add \\ nil) do
     receive do
       {:add, target, type, signal, from} ->
         target =
           EventTarget.add_event_listener(target, type, &__MODULE__.listener/1, signal: signal)
 
         send(from, {:added, self(), target})
+        adder(add)
+
+      {:algorithm, store, type, signal, from} ->
+        token = make_ref()
+        algorithm = {Store, :remove_listener, [store, token]}
+
+        add =
+          with false <- AbortSignal.aborted?(signal),
+               {:ok, handle} <- AbortSignal.__add_algorithm__(signal, algorithm, store, token) do
+            %{store: store, type: type, signal: signal, handle: handle}
+          else
+            _aborted -> nil
+          end
+
+        send(from, {:step, self()})
+        adder(add)
+
+      {:listener, from} ->
+        request = {:add, add.type, &__MODULE__.listener/1, %{signal: add.signal}, add.handle}
+
+        add =
+          case Store.request(add.store, request, :exists) do
+            {:added, _id} ->
+              add
+
+            _aborted_or_exists ->
+              :ok = AbortSignal.__remove_algorithm__(add.handle)
+              nil
+          end
+
+        send(from, {:step, self()})
+        adder(add)
+
+      {:check, from} ->
+        {_pid, token} = add.handle
+        if AbortSignal.aborted?(add.signal), do: Store.remove_listener(add.store, token)
+        send(from, {:step, self()})
         adder()
     end
   end
@@ -192,6 +263,33 @@ defmodule Web.TLA.ListenerSignalConformanceTest do
       |> SpecModel.step!("AddAlgorithm", [proc, target])
       |> step_if("AddListener", [proc])
       |> step_if("Check", [proc])
+    else
+      model
+    end
+  end
+
+  defp run({:algorithm, proc, target}, model, system) do
+    if SpecModel.enabled?(model, "AddAlgorithm", [proc, target]) do
+      step(system, proc, {:algorithm, system.stores[target], @types[target], system.signal})
+      SpecModel.step!(model, "AddAlgorithm", [proc, target])
+    else
+      model
+    end
+  end
+
+  defp run({:listener, proc}, model, system) do
+    if SpecModel.enabled?(model, "AddListener", [proc]) do
+      step(system, proc, :listener)
+      SpecModel.step!(model, "AddListener", [proc])
+    else
+      model
+    end
+  end
+
+  defp run({:check, proc}, model, system) do
+    if SpecModel.enabled?(model, "Check", [proc]) do
+      step(system, proc, :check)
+      SpecModel.step!(model, "Check", [proc])
     else
       model
     end
@@ -284,6 +382,20 @@ defmodule Web.TLA.ListenerSignalConformanceTest do
   defp kill(pid, false, _system) do
     Process.exit(pid, :kill)
     assert_down(pid)
+  end
+
+  # One step of an add of an adder.
+  defp step(system, proc, step) do
+    pid = system.adders[proc]
+
+    message =
+      case step do
+        {:algorithm, store, type, signal} -> {:algorithm, store, type, signal, self()}
+        step -> {step, self()}
+      end
+
+    send(pid, message)
+    assert_receive {:step, ^pid}, 2_000
   end
 
   defp step_if(model, action, args) do

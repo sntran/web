@@ -7,16 +7,24 @@ defmodule Web.Internal.EventTargetListenersTest do
   # belongs to each process that added it (audit L-31). A listener with a
   # signal keeps the handle of its abort algorithm, and each remove of the
   # listener removes the algorithm with one cast (audit M-11): the handles
-  # of the test have the pid of the test process, which gets the casts.
+  # of the test have the pid of the test process, which gets the casts. The
+  # add of a listener with a handle reads the signal of the options, and
+  # adds no listener for a signal that aborted.
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  alias Web.AbortController
+  alias Web.AbortSignal
   alias Web.Internal.EventTarget.Listeners
+  alias Web.Test.Signals
 
   def first(_event), do: :first
   def second(_event), do: :second
 
   @callbacks [&__MODULE__.first/1, &__MODULE__.second/1]
+
+  # The names of the signals of the adds with a handle: see `signals/0`.
+  @signals [:none, :live, :lazy, :remote, :aborted, :stopped, :lazy_aborted]
 
   # ---------------------------------------------------------------------------
   # The model
@@ -57,8 +65,12 @@ defmodule Web.Internal.EventTargetListenersTest do
   defp model_run(model, {:add, type, callback, options}, client),
     do: model_add(model, type, callback, options, client)
 
-  defp model_run(model, {:add, type, callback, options, watch}, client),
-    do: model_add(model, type, callback, options, client, watch)
+  # The test gives each signal a name: see `signals/0`.
+  defp model_run(model, {:add, type, callback, options, watch}, client) do
+    if Map.get(options, :aborted, false),
+      do: {:aborted, model},
+      else: model_add(model, type, callback, options, client, watch)
+  end
 
   defp model_run(model, {:remove, type, callback, capture}, _client),
     do: {:ok, %{model | entries: Enum.reject(model.entries, &same?(&1, type, callback, capture))}}
@@ -127,7 +139,7 @@ defmodule Web.Internal.EventTargetListenersTest do
 
     frequency([
       {6, tuple({constant(:request), tuple({constant(:add), type, callback, options}), client})},
-      {3, tuple({constant(:add_watched), type, callback, options, client})},
+      {3, tuple({constant(:add_watched), type, callback, options, member_of(@signals), client})},
       {2,
        tuple({constant(:request), tuple({constant(:remove), type, callback, boolean()}), client})},
       {2, tuple({constant(:remove_watched), integer(0..6), client})},
@@ -146,6 +158,7 @@ defmodule Web.Internal.EventTargetListenersTest do
   property "each step gives the list, the answer, and the owners of the model" do
     clients = for _ <- 1..3, do: spawn(fn -> Process.sleep(:infinity) end)
     on_exit(fn -> Enum.each(clients, &Process.exit(&1, :kill)) end)
+    Process.put(:signals, signals())
 
     check all(operations <- list_of(operation(), max_length: 30), max_runs: 300) do
       start = {Listeners.new(), %{entries: [], handlers: %{}, next_id: 0}, %{}}
@@ -197,11 +210,25 @@ defmodule Web.Internal.EventTargetListenersTest do
     {list, model}
   end
 
-  # An add with the handle of an abort algorithm: a new token each time.
-  defp run({:add_watched, type, callback, options, client}, list, model, clients) do
+  # An add with the handle of an abort algorithm: a new token each time. The
+  # options have a signal, and the model knows if it aborted.
+  defp run({:add_watched, type, callback, options, name, client}, list, model, clients) do
     watch = {self(), make_ref()}
     Process.put(:tokens, [elem(watch, 1) | Process.get(:tokens, [])])
-    run({:request, {:add, type, callback, options, watch}, client}, list, model, clients)
+    {signal, aborted?} = Map.fetch!(Process.get(:signals), name)
+    client = Enum.at(clients, client)
+
+    {reply, list} =
+      Listeners.handle(
+        list,
+        {:add, type, callback, Map.put(options, :signal, signal), watch},
+        client
+      )
+
+    request = {:add, type, callback, Map.put(options, :aborted, aborted?), watch}
+    {model_reply, model} = model_run(model, request, client)
+    assert reply == model_reply, inspect(name)
+    {list, model}
   end
 
   # A remove with the token of an add, or with a new token.
@@ -213,6 +240,31 @@ defmodule Web.Internal.EventTargetListenersTest do
   defp run({:remove_owner, client}, list, model, clients) do
     client = Enum.at(clients, client)
     {Listeners.remove_owner(list, client), model_remove_owner(model, client)}
+  end
+
+  # The signals of the adds with a handle, by name, and if each one aborted.
+  # A signal whose process stopped reads as aborted. A signal on a
+  # different node cannot be read with no message: the list adds its
+  # listener.
+  defp signals do
+    live = AbortController.new()
+    source = AbortController.new()
+    lazy_aborted = AbortSignal.any([live.signal, source.signal])
+    :ok = AbortController.abort(source, :stop)
+    stopped = AbortController.new().signal
+    # `Process.alive?/1` returns after the exit signal of this process.
+    true = Process.exit(stopped.pid, :kill)
+    false = Process.alive?(stopped.pid)
+
+    %{
+      none: {nil, false},
+      live: {live.signal, false},
+      lazy: {AbortSignal.any([live.signal, AbortController.new().signal]), false},
+      remote: {%AbortSignal{pid: Signals.remote_pid(), ref: make_ref()}, false},
+      aborted: {AbortSignal.abort(:stop), true},
+      stopped: {stopped, true},
+      lazy_aborted: {lazy_aborted, true}
+    }
   end
 
   defp watches(model),

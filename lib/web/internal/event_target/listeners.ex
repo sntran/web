@@ -25,7 +25,9 @@ defmodule Web.Internal.EventTarget.Listeners do
   # guesses. Each remove of the listener removes its algorithm from the
   # signal with a cast, the one effect of this module on a different
   # process: the process of the target never waits for the process of a
-  # signal. The specification is `tla/ListenerSignal.tla`.
+  # signal. At the add, the list reads the signal with no message, and adds
+  # no listener for a signal that aborted: see "The read of the signal at
+  # the add". The specification is `tla/ListenerSignal.tla`.
 
   #
   # Each operation costs the same time for each size of the list, except
@@ -327,17 +329,22 @@ defmodule Web.Internal.EventTarget.Listeners do
   @doc """
   Does a request of a client of the process of a target. The process
   calls this function with the pid of the client. Returns the answer and
-  the new list.
+  the new list. The add of a listener with the handle of an abort algorithm
+  answers `:aborted` for a signal that aborted.
   """
   @spec handle(t(), term(), pid()) :: {term(), t()}
   def handle(list, {:add, type, callback, options}, client),
     do: add_reply(add(list, type, callback, options, client))
 
   # A token that the list has already is not a new handle: the request
-  # changes nothing.
+  # changes nothing. A signal that aborted takes no listener: see "The read
+  # of the signal at the add" below.
   def handle(list, {:add, type, callback, options, {pid, token} = watch}, client)
-      when is_pid(pid) and is_reference(token) and not is_map_key(list.watched, token),
-      do: add_reply(add(list, type, callback, options, client, watch))
+      when is_pid(pid) and is_reference(token) and not is_map_key(list.watched, token) do
+    if Web.AbortSignal.__aborted_here__(Map.get(options, :signal)) == true,
+      do: {:aborted, list},
+      else: add_reply(add(list, type, callback, options, client, watch))
+  end
 
   def handle(list, {:remove, type, callback, capture}, _client),
     do: {:ok, remove(list, type, callback, capture)}
@@ -359,6 +366,59 @@ defmodule Web.Internal.EventTarget.Listeners do
 
   # A request that the list does not know changes nothing.
   def handle(list, _request, _client), do: {{:error, :unknown_request}, list}
+
+  # ---------------------------------------------------------------------------
+  # The read of the signal at the add
+  #
+  # Step 2 of "add an event listener": a listener whose signal aborted is
+  # not added. The process that adds the listener reads the signal before
+  # it adds the abort algorithm, and again after the add of the listener
+  # (see `Web.EventTarget.__add__/4`). Between the two reads, the signal can
+  # abort and run the algorithm before the add of the listener: the
+  # algorithm then finds no listener. When the process that adds the
+  # listener stops before its second read, no process removes the
+  # listener.
+  #
+  # Thus the list reads the signal itself at the add of a listener with a
+  # handle, with no message (see `Web.AbortSignal.__aborted_here__/1`), and
+  # adds no listener for a signal that aborted. The answer `:aborted` tells
+  # the process that adds the listener to remove the new algorithm.
+  #
+  # The read finds each abort that comes before the add, for a signal on
+  # this node. The abort marks the signal before an abort algorithm runs:
+  # in one request to the process of the signal, `mark/3` of
+  # `Web.AbortSignal` puts the row of the reason in the store of the
+  # reasons, and then gives the algorithms to the process that runs them.
+  # The abort of a source marks the source, and then each lazy signal that
+  # depends on it: the algorithms of a lazy signal run after the mark of
+  # its source, and the read of a lazy signal reads its sources. The
+  # algorithm of a listener removes the listener with a request to the
+  # process of the target, and the read and the add are in one request of
+  # that process. Thus:
+  #
+  #   * when the process of the target does the add before the mark, the
+  #     request of the algorithm comes after the mark, thus after the add,
+  #     and removes the listener;
+  #   * when the process of the target does the request of the algorithm
+  #     first (the list has no listener with its token, and the request
+  #     changes nothing), the mark is in the store at the add: the read
+  #     finds it, and the list adds no listener.
+  #
+  # A signal whose process stopped with no abort, for example a process
+  # that was killed, reads as aborted, and runs no algorithm. Thus the list
+  # adds no listener for it. A listener that the list has at the stop
+  # stays: no algorithm removes it. The read needs the store of the
+  # reasons, thus the application `:web` must run, as for
+  # `Web.AbortSignal.aborted?/1`.
+  #
+  # A signal on a different node, and a lazy signal with a source on a
+  # different node, need a call for the read: the answer of the read is
+  # `:unknown`, and the list adds the listener. Then only the second read
+  # of the process that adds the listener removes it after an abort that
+  # came before the add. When that process stops before its second read,
+  # the listener can stay after the abort. The specification is
+  # `tla/ListenerSignal.tla`, with the constant `Remote`.
+  # ---------------------------------------------------------------------------
 
   @doc """
   Monitors each owner of a listener that is not monitored, and stops the

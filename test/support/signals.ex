@@ -100,6 +100,60 @@ defmodule Web.Test.Signals do
   end
 
   @doc """
+  A pid of a process on a different node, which is not connected: a test
+  can give it to a read that must not send a message to it. The pid is in
+  the external term format (`NEW_PID_EXT`).
+  """
+  @spec remote_pid() :: pid()
+  def remote_pid do
+    node = "elsewhere@127.0.0.1"
+    :erlang.binary_to_term(<<131, 88, 119, byte_size(node), node::binary, 1::32, 0::32, 1::32>>)
+  end
+
+  @doc """
+  Runs `fun`, and returns its result and the messages that the calling
+  process sent while `fun` ran, as `{to, message}`. A trace of the sends of
+  the process gives them: a different process gets the trace messages.
+  """
+  @spec sent_by((-> result)) :: {result, [{term(), term()}]} when result: term()
+  def sent_by(fun) do
+    tracer = spawn_link(&collect_sends/0)
+    1 = :erlang.trace(self(), true, [:send, {:tracer, tracer}])
+
+    result =
+      try do
+        fun.()
+      after
+        1 = :erlang.trace(self(), false, [:send])
+      end
+
+    ref = :erlang.trace_delivered(self())
+
+    receive do
+      {:trace_delivered, _pid, ^ref} -> :ok
+    end
+
+    send(tracer, {:sent, self()})
+
+    receive do
+      {:sent, ^tracer, sent} -> {result, sent}
+    end
+  end
+
+  defp collect_sends(sent \\ []) do
+    receive do
+      {:trace, _pid, :send, message, to} ->
+        collect_sends([{to, message} | sent])
+
+      {:trace, _pid, :send_to_non_existing_process, message, to} ->
+        collect_sends([{to, message} | sent])
+
+      {:sent, from} ->
+        send(from, {:sent, self(), Enum.reverse(sent)})
+    end
+  end
+
+  @doc """
   The signals that depend on the signal of the process `pid`, in their
   sequence, from the state of the process.
   """

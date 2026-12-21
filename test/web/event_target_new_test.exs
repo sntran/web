@@ -209,7 +209,9 @@ defmodule Web.EventTargetNewTest do
       assert received() == []
     end
 
-    test "a signal that aborts after the check of the add removes the listener" do
+    # The target reads the signal at the add of the listener, and adds no
+    # listener.
+    test "a signal that aborts after the add of its algorithm adds no listener" do
       ref = make_ref()
       signal = %Web.AbortSignal{pid: spawn_link(fn -> late_abort_signal(ref) end), ref: ref}
 
@@ -219,6 +221,18 @@ defmodule Web.EventTargetNewTest do
       assert dispatch(target, Event.new("x"))
       assert received() == []
       assert Listeners.entries(:sys.get_state(target.pid).listeners) == []
+    end
+
+    # The target cannot read a signal on a different node with no call: the
+    # read of the adder after the add removes the listener. The store of
+    # this test aborts the signal after the add, as such a signal can.
+    test "a signal that aborts after the add of the listener: the adder removes it" do
+      controller = AbortController.new()
+      test = self()
+      store = spawn_link(fn -> aborting_store(controller, test) end)
+
+      :ok = EventTarget.__add__(store, "x", recorder(:a), %{signal: controller.signal})
+      assert_received {:removed, ^store, true}
     end
 
     test "a value that is not a signal raises a TypeError, also with no callback" do
@@ -251,7 +265,8 @@ defmodule Web.EventTargetNewTest do
   # A signal that is not aborted at the check of `add_event_listener/4`,
   # and that aborts after the add of its abort algorithm: the algorithm
   # runs before the add of the listener, and has no effect. The reason is
-  # in the store of the reasons before the answer.
+  # in the store of the reasons before the answer: thus the target finds
+  # it at the add.
   defp late_abort_signal(ref) do
     receive do
       {:"$gen_call", from, {:add_algorithm, _algorithm, _owner, _token}} ->
@@ -261,6 +276,24 @@ defmodule Web.EventTargetNewTest do
 
       {:"$gen_cast", {:remove_algorithm, _token}} ->
         late_abort_signal(ref)
+    end
+  end
+
+  # A store that adds the listener, and aborts the signal before its
+  # answer: the abort algorithm of the listener runs in this process, and
+  # its request to this process changes nothing. The store tells the test
+  # when the adder removes the listener with the token of its algorithm.
+  defp aborting_store(controller, test) do
+    receive do
+      {:"$gen_call", from, {:listeners, {:add, "x", _callback, _options, {_pid, token}}}} ->
+        :ok = AbortController.abort(controller, :late)
+        GenServer.reply(from, {:added, 0})
+
+        receive do
+          {:"$gen_call", from, {:listeners, {:remove_watched, removed}}} ->
+            send(test, {:removed, self(), removed == token})
+            GenServer.reply(from, :ok)
+        end
     end
   end
 end

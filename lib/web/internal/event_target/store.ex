@@ -27,10 +27,11 @@ defmodule Web.Internal.EventTarget.Store do
   # listener adds the algorithm first, and gives its handle to the store
   # with the add (see `Web.EventTarget.__add__/4`). The store keeps the
   # handle with the listener, and each remove of the listener removes the
-  # algorithm with a cast: see `Web.Internal.EventTarget.Listeners`. Thus
-  # the store never waits for the process of a signal, also when that
-  # process does not answer or is on a different node. The specification
-  # is `tla/ListenerSignal.tla`.
+  # algorithm with a cast: see `Web.Internal.EventTarget.Listeners`. At the
+  # add, the store reads the signal with no message, and adds no listener
+  # for a signal that aborted. Thus the store never waits for the process of
+  # a signal, also when that process does not answer or is on a different
+  # node. The specification is `tla/ListenerSignal.tla`.
   #
   # The store changes its state only for a request of a client, or for the
   # stop of a process that it monitors: a message `:DOWN` with a different

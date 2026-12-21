@@ -222,7 +222,9 @@ defmodule Web.AbortSignal do
   "The lifetime" in `Web.EventTarget`). The stop of the target also
   removes it. Thus the process of a lazy signal stops after its last
   listener goes, and a signal that lives for a long time has an
-  algorithm only for each listener that is on a target now.
+  algorithm only for each listener that is on a target now. In the same
+  way, the option `:signal` of `Web.WebSocketStream.new/2` adds an
+  algorithm only until the end of the opening handshake.
 
   The specifications are `tla/LazySignal.tla`, `tla/LazyAny.tla`, and
   `tla/ListenerSignal.tla`.

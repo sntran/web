@@ -6,8 +6,10 @@ defmodule Web.EventTargetNewTest do
   import ExUnit.CaptureLog
 
   alias Web.AbortController
+  alias Web.AbortSignal.Reasons
   alias Web.Event
   alias Web.EventTarget
+  alias Web.Internal.EventTarget.Listeners
 
   defp dispatch(target, event), do: elem(EventTarget.dispatch_event(target, event), 1)
 
@@ -208,13 +210,15 @@ defmodule Web.EventTargetNewTest do
     end
 
     test "a signal that aborts after the check of the add removes the listener" do
-      signal = %Web.AbortSignal{pid: spawn_link(&late_abort_signal/0), ref: make_ref()}
+      ref = make_ref()
+      signal = %Web.AbortSignal{pid: spawn_link(fn -> late_abort_signal(ref) end), ref: ref}
 
       target =
         EventTarget.add_event_listener(EventTarget.new(), "x", recorder(:a), signal: signal)
 
       assert dispatch(target, Event.new("x"))
       assert received() == []
+      assert Listeners.entries(:sys.get_state(target.pid).listeners) == []
     end
 
     test "a value that is not a signal raises a TypeError, also with no callback" do
@@ -244,20 +248,19 @@ defmodule Web.EventTargetNewTest do
     controller.signal
   end
 
-  # A signal that is not aborted at the check of `add_event_listener/4`, and
-  # that aborted when the listener asks for its abort algorithm.
-  defp late_abort_signal do
+  # A signal that is not aborted at the check of `add_event_listener/4`,
+  # and that aborts after the add of its abort algorithm: the algorithm
+  # runs before the add of the listener, and has no effect. The reason is
+  # in the store of the reasons before the answer.
+  defp late_abort_signal(ref) do
     receive do
-      {:"$gen_call", from, :subscribe} ->
-        GenServer.reply(from, {:ok, make_ref()})
-        late_abort_signal()
+      {:"$gen_call", from, {:add_algorithm, _algorithm, _owner, _token}} ->
+        :ok = Reasons.put(ref, :late)
+        GenServer.reply(from, :ok)
+        late_abort_signal(ref)
 
-      {:"$gen_cast", {:unsubscribe, _pid, _token}} ->
-        late_abort_signal()
-
-      {:"$gen_call", from, {:add_algorithm, _algorithm}} ->
-        GenServer.reply(from, :aborted)
-        late_abort_signal()
+      {:"$gen_cast", {:remove_algorithm, _token}} ->
+        late_abort_signal(ref)
     end
   end
 end

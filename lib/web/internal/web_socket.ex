@@ -104,8 +104,9 @@ defmodule Web.Internal.WebSocket do
   #
   # ## The requests
   #
-  # The messages of `send/2`, of `close/3`, of the abort of the signal, and
-  # of the writes of a `Web.WebSocketStream` have the cells of the handle.
+  # The messages of `send/2`, of `close/3`, of the abort of the signal, of
+  # the handle of the abort algorithm of the signal, and of the writes of a
+  # `Web.WebSocketStream` have the cells of the handle.
   # A process that has only the pid of the engine (for example from the
   # children of `Web.HandleSupervisor`) does not have them. The engine
   # ignores a request with different cells, a send with an opcode that is
@@ -444,6 +445,20 @@ defmodule Web.Internal.WebSocket do
 
   defp set_ready(word, ready), do: (word &&& bnot(@ready_bits)) ||| ready
 
+  @doc """
+  Gives the engine of a `Web.WebSocketStream` the handle of the abort
+  algorithm of its signal (see `Web.AbortSignal.__add_algorithm__/4`). The
+  algorithm belongs to the engine: after the opening handshake, the abort
+  has no effect. The engine removes the algorithm when the connection is
+  established, or at once when the connection is established already.
+  When the handshake fails, the engine stops, and the signal removes the
+  algorithm of the engine that stopped. The engine does not wait for the
+  process of the signal.
+  """
+  @spec watch_handshake(pid(), :atomics.atomics_ref(), Web.AbortSignal.algorithm_handle()) :: :ok
+  def watch_handshake(pid, cells, handle),
+    do: GenServer.cast(pid, {:watch_handshake, cells, handle})
+
   # ---------------------------------------------------------------------------
   # The sink of a WebSocketStream
   # ---------------------------------------------------------------------------
@@ -529,6 +544,9 @@ defmodule Web.Internal.WebSocket do
       active: false,
       timer: nil,
       stream: nil,
+      # The handle of the abort algorithm of the signal of a
+      # WebSocketStream, until the end of the opening handshake.
+      signal: nil,
       stop: false,
       # The event loop of the global object of the holder, or `nil`.
       loop: EventLoop.start(loop)
@@ -596,6 +614,18 @@ defmodule Web.Internal.WebSocket do
     else
       {:noreply, state}
     end
+  end
+
+  # The handle of the abort algorithm of the signal: see
+  # `watch_handshake/3`.
+  def handle_cast(
+        {:watch_handshake, cells, {pid, token} = handle},
+        %{cells: cells, signal: nil} = state
+      )
+      when is_pid(pid) and is_reference(token) do
+    if state.phase == :connecting,
+      do: {:noreply, %{state | signal: handle}},
+      else: {:noreply, release_signal(%{state | signal: handle})}
   end
 
   def handle_cast(_message, state), do: {:noreply, state}
@@ -801,8 +831,18 @@ defmodule Web.Internal.WebSocket do
     deflate = if result.extensions, do: Deflate.new(result.extensions)
 
     %{state | phase: :open, deflate: deflate, decoder: Frame.feed(state.decoder, result.rest)}
+    |> release_signal()
     |> queue_task({:open, word, result})
     |> process()
+  end
+
+  # The connection is established: the abort algorithm of the signal
+  # leaves the signal.
+  defp release_signal(%{signal: nil} = state), do: state
+
+  defp release_signal(%{signal: handle} = state) do
+    :ok = Web.AbortSignal.__remove_algorithm__(handle)
+    %{state | signal: nil}
   end
 
   defp index(protocols, protocol), do: Enum.find_index(protocols, &(&1 == protocol)) + 1

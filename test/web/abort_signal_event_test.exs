@@ -110,7 +110,7 @@ defmodule Web.AbortSignalEventTest do
         AbortSignal.subscribe(signal),
         AbortSignal.aborted?(signal),
         AbortSignal.reason(signal),
-        AbortSignal.__add_algorithm__(signal, {Kernel, :send, [me, :algorithm]}),
+        AbortSignal.__add_algorithm__(signal, {Kernel, :send, [me, :algorithm]}, me, make_ref()),
         GenServer.call(signal.pid, {:add_dependent, AbortController.new().signal, make_ref()})
       })
     end)
@@ -138,7 +138,15 @@ defmodule Web.AbortSignalEventTest do
   test "an abort algorithm runs before the event" do
     controller = AbortController.new()
     me = self()
-    :ok = AbortSignal.__add_algorithm__(controller.signal, {Kernel, :send, [me, :algorithm]})
+
+    {:ok, _handle} =
+      AbortSignal.__add_algorithm__(
+        controller.signal,
+        {Kernel, :send, [me, :algorithm]},
+        me,
+        make_ref()
+      )
+
     listen(controller.signal, :listener)
 
     :ok = AbortController.abort(controller)
@@ -146,10 +154,20 @@ defmodule Web.AbortSignalEventTest do
     assert names() == [:listener]
 
     # A signal that aborted takes no algorithm.
-    assert AbortSignal.__add_algorithm__(controller.signal, {Kernel, :send, [me, :x]}) ==
+    assert AbortSignal.__add_algorithm__(
+             controller.signal,
+             {Kernel, :send, [me, :x]},
+             me,
+             make_ref()
+           ) ==
              :aborted
 
-    assert AbortSignal.__add_algorithm__(AbortSignal.abort(), {Kernel, :send, [me, :x]}) ==
+    assert AbortSignal.__add_algorithm__(
+             AbortSignal.abort(),
+             {Kernel, :send, [me, :x]},
+             me,
+             make_ref()
+           ) ==
              :aborted
   end
 

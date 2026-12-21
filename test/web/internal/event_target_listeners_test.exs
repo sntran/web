@@ -4,7 +4,10 @@ defmodule Web.Internal.EventTargetListenersTest do
   # steps of the DOM Standard on each item. The model is the simple form of
   # the steps. The real list keeps maps and trees, so that each step costs
   # the same time for each size of the list (audit M-10). A listener
-  # belongs to each process that added it (audit L-31).
+  # belongs to each process that added it (audit L-31). A listener with a
+  # signal keeps the handle of its abort algorithm, and each remove of the
+  # listener removes the algorithm with one cast (audit M-11): the handles
+  # of the test have the pid of the test process, which gets the casts.
   use ExUnit.Case, async: true
   use ExUnitProperties
 
@@ -19,7 +22,7 @@ defmodule Web.Internal.EventTargetListenersTest do
   # The model
   # ---------------------------------------------------------------------------
 
-  defp model_add(model, type, callback, options, owner) do
+  defp model_add(model, type, callback, options, owner, watch \\ nil) do
     capture = Map.get(options, :capture, false) == true
 
     if Enum.any?(model.entries, &same?(&1, type, callback, capture)) do
@@ -33,7 +36,8 @@ defmodule Web.Internal.EventTargetListenersTest do
         capture: capture,
         passive: Map.get(options, :passive, false) == true,
         once: Map.get(options, :once, false) == true,
-        owners: MapSet.new([owner])
+        owners: MapSet.new([owner]),
+        watch: watch
       }
 
       {{:added, entry.id},
@@ -53,11 +57,14 @@ defmodule Web.Internal.EventTargetListenersTest do
   defp model_run(model, {:add, type, callback, options}, client),
     do: model_add(model, type, callback, options, client)
 
+  defp model_run(model, {:add, type, callback, options, watch}, client),
+    do: model_add(model, type, callback, options, client, watch)
+
   defp model_run(model, {:remove, type, callback, capture}, _client),
     do: {:ok, %{model | entries: Enum.reject(model.entries, &same?(&1, type, callback, capture))}}
 
-  defp model_run(model, {:remove_id, id}, _client),
-    do: {:ok, %{model | entries: Enum.reject(model.entries, &(&1.id == id))}}
+  defp model_run(model, {:remove_watched, token}, _client),
+    do: {:ok, %{model | entries: Enum.reject(model.entries, &match?({_pid, ^token}, &1.watch))}}
 
   defp model_run(model, {:clone, type}, _client) do
     {for(%{type: ^type} = entry <- model.entries, do: Map.take(entry, [:id, :capture, :passive])),
@@ -120,9 +127,10 @@ defmodule Web.Internal.EventTargetListenersTest do
 
     frequency([
       {6, tuple({constant(:request), tuple({constant(:add), type, callback, options}), client})},
+      {3, tuple({constant(:add_watched), type, callback, options, client})},
       {2,
        tuple({constant(:request), tuple({constant(:remove), type, callback, boolean()}), client})},
-      {1, tuple({constant(:request), tuple({constant(:remove_id), id}), client})},
+      {2, tuple({constant(:remove_watched), integer(0..6), client})},
       {2, tuple({constant(:request), tuple({constant(:clone), type}), client})},
       {3, tuple({constant(:request), tuple({constant(:begin), id}), client})},
       {2,
@@ -141,11 +149,17 @@ defmodule Web.Internal.EventTargetListenersTest do
 
     check all(operations <- list_of(operation(), max_length: 30), max_runs: 300) do
       start = {Listeners.new(), %{entries: [], handlers: %{}, next_id: 0}, %{}}
+      Process.put(:tokens, [])
 
       {_list, _model, monitors} =
         Enum.reduce(operations, start, fn operation, {list, model, monitors} ->
           before = Listeners.owners(list)
+          watched = watches(model)
           {list, model} = run(operation, list, model, clients)
+
+          # Each listener with a signal that left the list removed its
+          # algorithm one time, with a cast.
+          assert released() == MapSet.difference(watched, watches(model))
 
           # The owners whose listeners changed are in `touched`: the
           # monitors of the other processes do not change.
@@ -183,13 +197,50 @@ defmodule Web.Internal.EventTargetListenersTest do
     {list, model}
   end
 
+  # An add with the handle of an abort algorithm: a new token each time.
+  defp run({:add_watched, type, callback, options, client}, list, model, clients) do
+    watch = {self(), make_ref()}
+    Process.put(:tokens, [elem(watch, 1) | Process.get(:tokens, [])])
+    run({:request, {:add, type, callback, options, watch}, client}, list, model, clients)
+  end
+
+  # A remove with the token of an add, or with a new token.
+  defp run({:remove_watched, index, client}, list, model, clients) do
+    token = Enum.at(Process.get(:tokens, []), index, make_ref())
+    run({:request, {:remove_watched, token}, client}, list, model, clients)
+  end
+
   defp run({:remove_owner, client}, list, model, clients) do
     client = Enum.at(clients, client)
     {Listeners.remove_owner(list, client), model_remove_owner(model, client)}
   end
 
+  defp watches(model),
+    do: for(%{watch: {_pid, token}} <- model.entries, into: MapSet.new(), do: token)
+
+  defp released do
+    receive do
+      {:"$gen_cast", {:remove_algorithm, token}} -> MapSet.put(released(), token)
+    after
+      0 -> MapSet.new()
+    end
+  end
+
   test "a request that the list does not know changes nothing" do
     list = Listeners.new()
     assert Listeners.handle(list, :unknown, self()) == {{:error, :unknown_request}, list}
+
+    # An add with a handle that is not a pid and a token, or with a token
+    # that the list has already.
+    assert Listeners.handle(list, {:add, "x", &first/1, %{}, :handle}, self()) ==
+             {{:error, :unknown_request}, list}
+
+    token = make_ref()
+
+    {{:added, 0}, list} =
+      Listeners.handle(list, {:add, "x", &first/1, %{}, {self(), token}}, self())
+
+    assert Listeners.handle(list, {:add, "y", &first/1, %{}, {self(), token}}, self()) ==
+             {{:error, :unknown_request}, list}
   end
 end

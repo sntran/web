@@ -49,6 +49,17 @@ defmodule Web.EventTarget do
   A listener of a message port or of a broadcast channel stays until a
   process removes it, or until the port or the channel closes.
 
+  The option `:signal` adds an abort algorithm to the signal. The
+  algorithm belongs to the target, and stays only while the listener is
+  on the target: each remove of the listener removes it from the signal,
+  also the remove of a listener with the option `:once` when it runs, and
+  the remove when each process that the listener belongs to stopped. The
+  stop of the target also removes it. Thus a signal that lives for a long
+  time, or the process of a lazy signal (see `Web.AbortSignal`), keeps
+  nothing for the listeners that went away. The abort of the signal
+  removes the listener while it is on the target, also when the process
+  that added it stopped and a different process keeps the listener.
+
   ## The callback
 
   A callback is a function with one argument, the event, or with no
@@ -171,30 +182,54 @@ defmodule Web.EventTarget do
   # The steps "add an event listener" for a target whose process keeps the
   # listeners, with the options of "flatten more". `nil` is a target with
   # no process: a port or a channel that is closed. A listener with a
-  # signal that aborted is not added. The abort of the signal removes the
-  # listener.
+  # signal that aborted is not added.
+  #
+  # Step 6, the abort steps of a listener with a signal. The caller adds the
+  # abort algorithm first, with the process of the target as its owner, and
+  # gives the handle of the algorithm to the target with the add. Thus the
+  # target has the handle of each listener with a signal, and each remove of
+  # the listener removes the algorithm from the signal. The process of the
+  # target never waits for the process of the signal. A listener that the
+  # list has already keeps its own algorithm: the caller removes the new
+  # one. A signal that aborted after the add of the algorithm can run the
+  # algorithm before the add of the listener: the caller then removes the
+  # listener. The specification is `tla/ListenerSignal.tla`.
   @spec __add__(pid() | nil, String.t() | atom(), callback(), map()) :: :ok
   def __add__(nil, _type, _callback, _options), do: :ok
 
   def __add__(pid, type, callback, %{} = options) do
-    signal = Map.get(options, :signal)
+    case Map.get(options, :signal) do
+      nil ->
+        _reply = Store.request(pid, {:add, to_string(type), callback, options}, :exists)
+        :ok
 
-    if signal != nil and Web.AbortSignal.aborted?(signal) do
-      :ok
-    else
-      case Store.request(pid, {:add, to_string(type), callback, options}, :exists) do
-        {:added, id} when signal != nil -> remove_at_abort(signal, pid, id)
-        _other -> :ok
-      end
+      signal ->
+        add_with_signal(pid, to_string(type), callback, options, signal)
     end
   end
 
-  defp remove_at_abort(signal, pid, id) do
-    case Web.AbortSignal.__add_algorithm__(signal, {Store, :remove_listener, [pid, id]}) do
-      :ok -> :ok
-      :aborted -> Store.remove_listener(pid, id)
+  defp add_with_signal(pid, type, callback, options, signal) do
+    token = make_ref()
+    algorithm = {Store, :remove_listener, [pid, token]}
+
+    with false <- Web.AbortSignal.aborted?(signal),
+         {:ok, handle} <- Web.AbortSignal.__add_algorithm__(signal, algorithm, pid, token) do
+      pid
+      |> Store.request({:add, type, callback, options, handle}, :exists)
+      |> added(pid, signal, handle)
     end
+
+    :ok
   end
+
+  # The signal aborted after the add of the algorithm: the listener goes.
+  defp added({:added, _id}, pid, signal, {_signal_pid, token}) do
+    if Web.AbortSignal.aborted?(signal), do: Store.remove_listener(pid, token), else: :ok
+  end
+
+  # A listener that the list has already, or a target that stopped: the
+  # new algorithm goes.
+  defp added(_exists, _pid, _signal, handle), do: Web.AbortSignal.__remove_algorithm__(handle)
 
   @doc false
   # The steps "remove an event listener", for a target whose process keeps

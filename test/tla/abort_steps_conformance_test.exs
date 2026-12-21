@@ -97,8 +97,13 @@ defmodule Web.TLA.AbortStepsConformanceTest do
 
   defp prepare(:add_algorithm, model, system) do
     if SpecModel.enabled?(model, "AddAlgorithm") do
-      :ok =
-        AbortSignal.__add_algorithm__(system.signal, {Kernel, :send, [self(), {:step, "alg"}]})
+      {:ok, _handle} =
+        AbortSignal.__add_algorithm__(
+          system.signal,
+          {Kernel, :send, [self(), {:step, "alg"}]},
+          self(),
+          make_ref()
+        )
 
       SpecModel.step!(model, "AddAlgorithm")
     else

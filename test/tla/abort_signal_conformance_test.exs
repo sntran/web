@@ -151,7 +151,14 @@ defmodule Web.TLA.AbortSignalConformanceTest do
         client(name, signal, subscriptions, {:listener, listener})
 
       {{:use, :algorithm}, from} ->
-        :ok = AbortSignal.__add_algorithm__(signal, {Kernel, :send, [from, {:used, name}]})
+        {:ok, _handle} =
+          AbortSignal.__add_algorithm__(
+            signal,
+            {Kernel, :send, [from, {:used, name}]},
+            self(),
+            make_ref()
+          )
+
         send(from, {:reply, self(), :ok})
         client(name, signal, subscriptions, :algorithm)
 

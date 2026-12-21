@@ -20,9 +20,17 @@ defmodule Web.Internal.EventTarget.Store do
   #     store stops when its owner stops: after the close or the transfer
   #     of the port, when the event that the listener process does now is
   #     complete. A listener stays until a process removes it, or until its
-  #     signal aborts: the store adds the abort algorithm of the listener
-  #     itself, thus the algorithm stays also when the process that added
-  #     the listener stops.
+  #     signal aborts.
+  #
+  # The abort algorithm of a listener with a signal belongs to the store:
+  # the signal removes it when the store stops. The process that adds the
+  # listener adds the algorithm first, and gives its handle to the store
+  # with the add (see `Web.EventTarget.__add__/4`). The store keeps the
+  # handle with the listener, and each remove of the listener removes the
+  # algorithm with a cast: see `Web.Internal.EventTarget.Listeners`. Thus
+  # the store never waits for the process of a signal, also when that
+  # process does not answer or is on a different node. The specification
+  # is `tla/ListenerSignal.tla`.
   #
   # The store changes its state only for a request of a client, or for the
   # stop of a process that it monitors: a message `:DOWN` with a different
@@ -90,7 +98,6 @@ defmodule Web.Internal.EventTarget.Store do
 
       listeners ->
         {reply, listeners} = Listeners.handle(listeners, request, client)
-        {reply, listeners} = watch_signal(request, reply, listeners)
         # The process monitors no owner: see the lifetime `:with_owner`.
         {_owners, listeners} = Listeners.take_touched(listeners)
         _previous = Process.put(@local, listeners)
@@ -100,9 +107,10 @@ defmodule Web.Internal.EventTarget.Store do
 
   @doc false
   # The abort steps of a listener with a signal: "remove an event listener".
-  @spec remove_listener(pid(), non_neg_integer()) :: :ok
-  def remove_listener(pid, id) do
-    _ok = request(pid, {:remove_id, id}, :ok)
+  # The token is the token of the abort algorithm of the listener.
+  @spec remove_listener(pid(), reference()) :: :ok
+  def remove_listener(pid, token) do
+    _ok = request(pid, {:remove_watched, token}, :ok)
     :ok
   end
 
@@ -122,7 +130,6 @@ defmodule Web.Internal.EventTarget.Store do
   @impl true
   def handle_call({:listeners, request}, {client, _tag}, %{mode: :with_owner} = state) do
     {reply, listeners} = Listeners.handle(state.listeners, request, client)
-    {reply, listeners} = watch_signal(request, reply, listeners)
     {_owners, listeners} = Listeners.take_touched(listeners)
     {:reply, reply, %{state | listeners: listeners}}
   end
@@ -161,26 +168,6 @@ defmodule Web.Internal.EventTarget.Store do
   end
 
   def handle_info(_message, state), do: noreply(state)
-
-  # The steps "add an event listener", step 6, in the store: the abort of
-  # the signal removes the listener. A signal that aborted after the check
-  # of the caller removes the listener now. The caller adds no algorithm.
-  defp watch_signal({:add, _type, _callback, %{signal: %Web.AbortSignal{} = signal}}, reply, list) do
-    case reply do
-      {:added, id} ->
-        algorithm = {__MODULE__, :remove_listener, [self(), id]}
-
-        case Web.AbortSignal.__add_algorithm__(signal, algorithm) do
-          :ok -> {:added, list}
-          :aborted -> {:added, Listeners.remove_id(list, id)}
-        end
-
-      :exists ->
-        {:exists, list}
-    end
-  end
-
-  defp watch_signal(_request, reply, list), do: {reply, list}
 
   # A store with no use keeps the time of its last message.
   defp reply(reply, state) do

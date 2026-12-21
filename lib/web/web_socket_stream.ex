@@ -121,7 +121,9 @@ defmodule Web.WebSocketStream do
     * `:protocols` - a list of subprotocols. The default is `[]`;
     * `:signal` - a `Web.AbortSignal`. Its abort before the connection is
       established fails the connection, and the two promises reject with
-      its reason. Its abort later has no effect.
+      its reason. Its abort later has no effect: the signal keeps the
+      abort algorithm of the stream only until the end of the opening
+      handshake.
 
   Raises `Web.DOMException` with the name `SyntaxError` for a URL or a
   subprotocol that is not valid: see `Web.WebSocket.new/2`. Raises
@@ -175,15 +177,23 @@ defmodule Web.WebSocketStream do
     {pid, cells} = Engine.start(:stream, url, protocols, self(), promises)
 
     # The abort steps of the signal. A signal that aborted after the check
-    # runs them now.
+    # runs them now. The algorithm belongs to the engine, and leaves the
+    # signal at the end of the opening handshake: see
+    # `Engine.watch_handshake/3`.
     if signal do
       algorithm = {Engine, :abort_handshake, [pid, cells, promises, signal]}
 
-      if Web.AbortSignal.__add_algorithm__(signal, algorithm) == :aborted,
+      case Web.AbortSignal.__add_algorithm__(signal, algorithm, pid, make_ref()) do
+        {:ok, handle} ->
+          Engine.watch_handshake(pid, cells, handle)
+
         # A different process aborted the signal between the check and the
         # add: a test cannot make it at a known time.
-        # coveralls-ignore-next-line
-        do: Engine.abort_handshake(pid, cells, promises, signal)
+        # coveralls-ignore-start
+        :aborted ->
+          Engine.abort_handshake(pid, cells, promises, signal)
+          # coveralls-ignore-stop
+      end
     end
 
     handle(pid, url, opened, closed, cells)

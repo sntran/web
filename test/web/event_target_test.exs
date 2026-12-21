@@ -270,7 +270,7 @@ defmodule Web.EventTargetTest do
       {:"$gen_cast", {:unsubscribe, _pid, _token}} ->
         late_abort_signal()
 
-      {:"$gen_call", from, {:add_algorithm, _algorithm}} ->
+      {:"$gen_call", from, {:add_algorithm, _algorithm, _owner, _token}} ->
         GenServer.reply(from, :aborted)
         late_abort_signal()
     end

@@ -3,6 +3,7 @@ defmodule Web.WebSocketStreamTest do
   # `Web.TestWebSocketServer`.
   use ExUnit.Case, async: true
 
+  alias Web.Internal.WebSocket, as: Engine
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultReader, as: Reader
   alias Web.TestWebSocketServer, as: Server
@@ -133,6 +134,57 @@ defmodule Web.WebSocketStreamTest do
       :ok = Server.close_conn(conn)
       assert {:fulfilled, %{close_code: 1000, reason: ""}} = Web.Promise.wait(stream.closed)
     end
+
+    # Before the fix, the algorithm stayed on the signal until the abort,
+    # or until the process that made the stream stopped (audit M-11).
+    test "the abort algorithm leaves the signal at the open", %{url: url} do
+      controller = Web.AbortController.new()
+      {stream, conn, head} = connect(url, signal: controller.signal)
+      assert algorithms(controller.signal, 1, 0) == 1
+      :ok = Server.send_bytes(conn, Server.response(head))
+      assert {:fulfilled, _info} = Web.Promise.wait(stream.opened)
+      assert algorithms(controller.signal, 0, 1_000) == 0
+      WebSocketStream.close(stream)
+    end
+
+    test "the abort algorithm leaves the signal when the handshake fails", %{url: url} do
+      controller = Web.AbortController.new()
+      {stream, conn, _head} = connect(url, signal: controller.signal)
+      :ok = Server.close_conn(conn)
+      assert {:rejected, %WebSocketError{}} = Web.Promise.wait(stream.opened)
+      assert algorithms(controller.signal, 0, 1_000) == 0
+    end
+
+    test "a handle after the end of the handshake leaves the signal at once", %{url: url} do
+      controller = Web.AbortController.new()
+      signal = controller.signal
+      {stream, _conn, _info} = open(url)
+      algorithm = {Engine, :abort_handshake, [stream.address, stream.cells]}
+
+      assert {:ok, handle} =
+               Web.AbortSignal.__add_algorithm__(signal, algorithm, stream.address, make_ref())
+
+      # A handle with different cells, and a handle that is not a handle,
+      # have no effect.
+      :ok = Engine.watch_handshake(stream.address, :atomics.new(1, []), handle)
+      :ok = Engine.watch_handshake(stream.address, stream.cells, :handle)
+      _state = :sys.get_state(stream.address)
+      assert algorithms(signal, 1, 0) == 1
+
+      :ok = Engine.watch_handshake(stream.address, stream.cells, handle)
+      assert algorithms(signal, 0, 1_000) == 0
+      WebSocketStream.close(stream)
+    end
+  end
+
+  # The number of algorithms of the signal, when the signal handled the
+  # casts of the engine.
+  defp algorithms(signal, expected, attempts) do
+    size = :gb_trees.size(:sys.get_state(signal.pid).algorithms)
+
+    if size != expected and attempts > 0,
+      do: algorithms(signal, expected, attempts - 1),
+      else: size
   end
 
   describe "the readable side" do

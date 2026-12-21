@@ -547,6 +547,50 @@ defmodule Web.TLA.ModelCheckTest do
     end
   end
 
+  describe "ListenerSignal (audit M-11)" do
+    defp listener_signal_bug(name), do: SpecModel.check("ListenerSignal", bug(name))
+
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("ListenerSignal"))
+    end
+
+    test "an algorithm that belongs to the adder, and stays after the stop of the target, is found" do
+      assert_violates(listener_signal_bug("adder_owner"), "NoStaleAlgorithm")
+    end
+
+    test "an algorithm that the stop of the adder removes is found" do
+      assert_violates(listener_signal_bug("drop_at_adder_stop"), "AbortRemoves")
+    end
+
+    test "a signal that does not monitor the target of an algorithm is found" do
+      assert_violates(listener_signal_bug("no_target_monitor"), "NoStaleAlgorithm")
+    end
+
+    test "an adder that keeps the algorithm of a listener that the store has already is found" do
+      assert_violates(listener_signal_bug("no_remove_on_exists"), "NoStaleAlgorithm")
+    end
+
+    test "an adder that does not read the signal after the add is found" do
+      assert_violates(listener_signal_bug("no_post_check"), "AbortRemoves")
+    end
+
+    test "a handle that the store gets after the add of the listener is found" do
+      assert_violates(listener_signal_bug("handle_after_add"), "NoStaleAlgorithm")
+    end
+
+    test "a store that does not remove the algorithm when its listener goes is found" do
+      assert_violates(listener_signal_bug("no_cast"), "NoStaleAlgorithm")
+    end
+
+    test "a signal that keeps the monitor of an owner with no algorithm is found" do
+      assert_violates(listener_signal_bug("no_demonitor"), "UnusedStops")
+    end
+
+    test "a remove of an algorithm with a number that a process can guess is found" do
+      assert_violates(listener_signal_bug("guessable"), "AbortRemoves")
+    end
+  end
+
   describe "AbortSteps" do
     test "the design has all its properties" do
       assert_holds(SpecModel.check("AbortSteps"))

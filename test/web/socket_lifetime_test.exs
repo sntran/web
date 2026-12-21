@@ -78,9 +78,12 @@ defmodule Web.SocketLifetimeTest do
 
       # A peek is not a delivery: the outcome is there before the await.
       for {_name, promise} <- promises, do: assert({_status, _value} = Promise.peek(promise))
-      for name <- awaited, do: assert({:fulfilled, _value} = Promise.wait(promises[name]))
 
+      # The monitors come before the awaits: a promise with no delivery
+      # does not stop, and the await comes after the monitor from the same
+      # process. Thus each promise has its monitor before it can stop.
       monitors = Map.new(promises, fn {name, promise} -> {name, Process.monitor(promise.pid)} end)
+      for name <- awaited, do: assert({:fulfilled, _value} = Promise.wait(promises[name]))
 
       for name <- awaited do
         ref = monitors[name]

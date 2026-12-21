@@ -79,7 +79,7 @@ defmodule Web.EventSourceTest do
   end
 
   # The process has the monitor when this returns: see `Web.Test.Signals`.
-  defp monitor(source), do: Web.Test.Signals.monitor(source.address)
+  defp monitor(source), do: Signals.monitor(source.address)
 
   defp stopped(ref) do
     assert_receive {:DOWN, ^ref, :process, _pid, reason}

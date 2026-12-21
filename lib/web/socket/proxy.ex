@@ -603,13 +603,19 @@ defmodule Web.Socket.Proxy do
   end
 
   # A read in the time that stays. The end of the time gives the reason of
-  # the limit.
+  # the limit. A read with the time 0 gives the line that the socket has,
+  # thus the function examines the time before each read: a proxy that
+  # sends interim answers or header fields with no gap cannot keep the
+  # connect for a long time.
   defp recv(socket, {deadline, reason}) do
-    case Transport.recv(socket, 0, remaining(deadline)) do
-      {:error, :timeout} -> {:error, reason}
-      result -> result
+    case remaining(deadline) do
+      0 -> {:error, reason}
+      time -> socket |> Transport.recv(0, time) |> expired(reason)
     end
   end
+
+  defp expired({:error, :timeout}, reason), do: {:error, reason}
+  defp expired(result, _reason), do: result
 
   # The TLS handshake with the host, in the tunnel, in the time that stays.
   defp secure(socket, {_proxy, host, _port}, options, deadline) do

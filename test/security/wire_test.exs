@@ -14,6 +14,7 @@ defmodule Web.Security.WireTest do
 
   alias Web.Dispatcher.HTTP.HTTP2.Frame
   alias Web.Dispatcher.HTTP.Multiplex
+  alias Web.Socket.Proxy
 
   @moduletag timeout: 60_000
   @moduletag capture_log: true
@@ -734,7 +735,8 @@ defmodule Web.Security.WireTest do
   # when its mailbox was empty. A server that sent interim responses as
   # fast as the client read them kept a message in the mailbox: with a
   # limit of 300 ms, the request waited until the server stopped. Now the
-  # process examines the limit before each wait.
+  # process examines the limit before each wait. The same rule applies to
+  # the passive reads of the answer of a proxy to CONNECT.
 
   @early "HTTP/1.1 103 Early Hints\r\nlink: </style.css>; rel=preload; as=style\r\n" <>
            "link: </script.js>; rel=preload; as=script\r\n\r\n"
@@ -1077,6 +1079,50 @@ defmodule Web.Security.WireTest do
     _state = :sys.get_state(conn)
     assert Promise.peek(promise) == :pending
     %{request: memory(promise.pid), connection: memory(conn)}
+  end
+
+  describe "L-3: the answer of a proxy to CONNECT" do
+    # The proxy sends interim answers with no gap.
+    test "a flood of interim answers ends at the limit, and the connection closes" do
+      {listener, port} = listen()
+      flood_server(listener, "", :binary.copy(@continue, @block), "HTTP/1.1 200 OK\r\n\r\n")
+      route = Proxy.parse("http://127.0.0.1:#{port}")
+      options = [timeout: :infinity, headers_timeout: @limit]
+
+      {result, time} =
+        elapsed(fn -> Proxy.connect(route, "origin.test", 7, options) end)
+
+      assert_receive {:flood, flood}, @stop + 5_000
+
+      assert result == {:error, {:proxy, :headers_timeout}},
+             "The connect ended after #{time} ms with #{inspect(result, limit: 3)}. " <>
+               "The proxy sent #{inspect(flood)} blocks of #{@block} interim answers."
+
+      assert time >= @limit and time < @late
+      assert {:closed, blocks} = flood
+      assert blocks > 0
+    end
+
+    # The proxy sends header fields of one answer with no gap and no end.
+    test "a header section with no end ends at the limit" do
+      {listener, port} = listen()
+      lines = :binary.copy("x-field: value\r\n", @block)
+      flood_server(listener, "HTTP/1.1 200 OK\r\n", lines, "\r\n")
+      route = Proxy.parse("http://127.0.0.1:#{port}")
+      options = [timeout: :infinity, headers_timeout: @limit]
+
+      {result, time} =
+        elapsed(fn -> Proxy.connect(route, "origin.test", 7, options) end)
+
+      assert_receive {:flood, flood}, @stop + 5_000
+
+      assert result == {:error, {:proxy, :headers_timeout}},
+             "The connect ended after #{time} ms with #{inspect(result, limit: 3)}. " <>
+               "The proxy sent #{inspect(flood)} blocks of #{@block} header fields."
+
+      assert time >= @limit and time < @late
+      assert {:closed, _blocks} = flood
+    end
   end
 
   # ---------------------------------------------------------------------------

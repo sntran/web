@@ -7,6 +7,7 @@ defmodule Web.FetchRulesTest do
   use Web
 
   alias Web.Test.EchoServer
+  alias Web.Test.Processes
 
   @linger 100
 
@@ -37,17 +38,6 @@ defmodule Web.FetchRulesTest do
       response |> Response.text() |> await() |> String.split("\n", parts: 3)
 
     %{method: method, headers: URI.decode_query(header_text), body: body}
-  end
-
-  defp settle(baseline, attempts \\ 150) do
-    difference = :erlang.system_info(:process_count) - baseline
-
-    if difference <= 10 or attempts == 0 do
-      difference
-    else
-      Process.sleep(20)
-      settle(baseline, attempts - 1)
-    end
   end
 
   defp assert_down(pid) do
@@ -467,15 +457,18 @@ defmodule Web.FetchRulesTest do
       assert %TypeError{} = catch_exit(await(Response.text(response)))
     end
 
+    # The processes of the test are the processes of the requests and the
+    # tasks of the test server. The pool of the origin stays for its idle
+    # time: it is a process of the application, and is not counted.
     test "does not leave processes in a process that stays alive", %{port: port} do
-      baseline = :erlang.system_info(:process_count)
+      processes = Processes.track()
 
       for _ <- 1..20 do
         assert %Response{status: 200} = await(fetch(url(port, "/echo")))
         assert %Response{status: 200} = await(fetch(url(port, "/hold")))
       end
 
-      assert settle(baseline) <= 10
+      Processes.assert_stopped(processes)
     end
 
     test "is not changed by the time limit when a process reads it", %{port: port} do

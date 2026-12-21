@@ -1,17 +1,18 @@
 defmodule Web.AbortSignalLifetimeTest do
-  # These tests set the linger time for the application and count the
-  # processes of the VM. Thus they cannot run at the same time as other tests.
+  # These tests set the linger time for the application. Thus they cannot
+  # run at the same time as other tests. They count only the processes that
+  # the test made: see `Web.Test.Processes`.
   use ExUnit.Case, async: false
 
   use Web
 
   alias Web.AbortSignal.Reasons
   alias Web.EventTarget
+  alias Web.Test.Processes
   alias Web.Test.Signals
 
   @linger 100
   @count 200
-  @tolerance 20
 
   setup do
     previous = Application.get_env(:web, :linger)
@@ -43,19 +44,6 @@ defmodule Web.AbortSignalLifetimeTest do
     assert_receive {:result, ^pid, result}
     assert_down(pid)
     result
-  end
-
-  defp process_count, do: :erlang.system_info(:process_count)
-
-  defp settle(baseline, attempts \\ 150) do
-    difference = process_count() - baseline
-
-    if difference <= @tolerance or attempts == 0 do
-      difference
-    else
-      Process.sleep(20)
-      settle(baseline, attempts - 1)
-    end
   end
 
   defp subscribers(signal), do: :sys.get_state(signal.pid).subscribers
@@ -243,18 +231,18 @@ defmodule Web.AbortSignalLifetimeTest do
 
   describe "processes" do
     test "do not stay for signals whose owner stopped" do
-      baseline = process_count()
+      processes = Processes.track()
 
       for _ <- 1..@count do
         in_short_process(fn -> AbortController.new() end)
         in_short_process(fn -> AbortSignal.timeout(60_000) end)
       end
 
-      assert settle(baseline) <= @tolerance
+      Processes.assert_stopped(processes)
     end
 
     test "do not stay for AbortSignal.any/1 when the owner stopped" do
-      baseline = process_count()
+      processes = Processes.track()
 
       for _ <- 1..div(@count, 4) do
         in_short_process(fn ->
@@ -264,12 +252,12 @@ defmodule Web.AbortSignalLifetimeTest do
         end)
       end
 
-      assert settle(baseline) <= @tolerance
+      Processes.assert_stopped(processes)
     end
 
     test "do not stay for streams that have an ambient signal" do
       controller = AbortController.new()
-      baseline = process_count()
+      processes = Processes.track()
 
       for _ <- 1..@count do
         stream =
@@ -278,11 +266,10 @@ defmodule Web.AbortSignalLifetimeTest do
         assert Enum.to_list(stream) == ["a", "b"]
       end
 
-      assert settle(baseline) <= @tolerance
+      Processes.assert_stopped(processes)
 
-      # The count of processes has a tolerance, thus some streams can be in
-      # their last step at this time. The signal removes each stream that
-      # stops.
+      # Each stream stopped. The signal removes each stream when it gets the
+      # stop from its monitor: this can occur a short time later.
       assert wait_for_no_subscribers(controller.signal) == %{}
     end
   end

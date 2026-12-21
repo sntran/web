@@ -671,12 +671,19 @@ defmodule Web.Security.WireTest do
     end
 
     # A server of HTTP/2 with prior knowledge: it answers the first request
-    # of its connection, and keeps the connection open. It tells the test
-    # the last GOAWAY frame of the client before the close.
+    # of its connection, and keeps the connection open. The response ends
+    # when the server gets `:finish`: until then, the connection has a
+    # stream. The server tells the test the last GOAWAY frame of the client
+    # before the close.
     defp keep_open(listener, test) do
       socket = accept_h2(listener)
       read_until(socket, &match?({:headers, 1, _, _, true, _, _}, &1))
-      write_frames(socket, [{:settings, []}, {:headers, 1, @ok, true, true, nil, nil}])
+      write_frames(socket, [{:settings, []}, {:headers, 1, @ok, false, true, nil, nil}])
+
+      receive do
+        :finish -> write_frames(socket, [{:data, 1, "", true, nil}])
+      end
+
       send(test, {:closed, last_goaway(socket, nil)})
     end
 
@@ -697,8 +704,9 @@ defmodule Web.Security.WireTest do
     # for each origin, for the life of the node. Now a connection with no
     # stream closes after the time of the setting `:pool_idle_timeout`: it
     # sends GOAWAY with NO_ERROR, and its process stops. The test monitors
-    # the process of each origin after its fetch: with a short idle time,
-    # a process can stop before the next fetch ends.
+    # the process of each origin while its response has a stream, and then
+    # lets the server end the response: with a short idle time, a process
+    # can stop before the next fetch ends.
     test "BR-1: a shared HTTP/2 connection with no stream stops" do
       use_protocols([:http2])
       set_env(:pool_idle_timeout, 50)
@@ -707,15 +715,13 @@ defmodule Web.Security.WireTest do
       monitors =
         for _origin <- 1..20 do
           {listener, port} = listen()
-          serve(fn -> keep_open(listener, test) end)
+          server = serve(fn -> keep_open(listener, test) end)
           assert await(fetch("http://localhost:#{port}/")).status == 200
-
-          case Multiplex.lookup({:http, "localhost", port}) do
-            nil -> nil
-            pid -> {pid, Process.monitor(pid)}
-          end
+          pid = Multiplex.lookup({:http, "localhost", port})
+          monitor = Web.Test.Signals.monitor(pid)
+          send(server, :finish)
+          {pid, monitor}
         end
-        |> Enum.reject(&is_nil/1)
 
       for {pid, monitor} <- monitors do
         assert_receive {:DOWN, ^monitor, :process, ^pid, :normal},

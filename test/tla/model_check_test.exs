@@ -7,11 +7,13 @@ defmodule Web.TLA.ModelCheckTest do
   # sure that a property finds it. Thus a property that cannot fail is found.
   use ExUnit.Case, async: true
 
-  # A model check is work of the processor, with no wait. The largest checks
-  # take approximately 12 s alone. In a run with coverage on a busy machine,
-  # they took more than the time limit of 30 s. The time limit stops only a
-  # check that does not end.
-  @moduletag timeout: 120_000
+  # A model check is work of the processor, with no wait. With a load
+  # average of 6, the largest checks of each specification other than
+  # WebLocks take up to 42 s. In a full run with a high load, a check can
+  # take three times as long. The time limit stops only a check that does
+  # not end: a check that passes does not wait longer. For WebLocks, see
+  # its own time limit.
+  @moduletag timeout: 300_000
 
   alias Web.Test.SpecModel
 
@@ -3142,6 +3144,12 @@ defmodule Web.TLA.ModelCheckTest do
   end
 
   describe "WebLocks" do
+    # With a load average of 6, the largest checks of this specification
+    # take 62 s and 82 s. In a full run with a high load, they took more
+    # than 120 s. The time limit is only for a check that does not end: a
+    # check that passes does not wait longer.
+    @describetag timeout: 600_000
+
     # The configuration of `tla/WebLocks.cfg` has three requests and no
     # option. Each other configuration has two requests and one option.
     @locks_steal [
@@ -3191,10 +3199,22 @@ defmodule Web.TLA.ModelCheckTest do
       assert_holds(web_locks())
     end
 
-    test "the design has all its properties with steal, if_available, and an event loop" do
+    # Each configuration is a test of its own, with its own time limit: the
+    # tests of a module run one after the other, and in a full run with a
+    # high load, the four checks in one test took more than 120 seconds.
+    test "the design has all its properties with steal" do
       assert_holds(web_locks(@locks_steal))
+    end
+
+    test "the design has all its properties with if_available" do
       assert_holds(web_locks(@locks_if_available))
+    end
+
+    test "the design has all its properties with an event loop" do
       assert_holds(web_locks(@locks_loop))
+    end
+
+    test "the design has all its properties with two shared requests" do
       assert_holds(web_locks(@locks_two_shared))
     end
 

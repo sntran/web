@@ -891,8 +891,12 @@ defmodule Web.AsyncIteratorTest do
     # Gives a value to each read of the inner iterator that runs, and makes
     # a new call for each value: thus `width` calls wait. Returns the count
     # of the reads that run in each round, until it is `width`.
-    defp rounds(iterator, width, counts) do
-      Script.settle([iterator.pid])
+    #
+    # The process of the inner iterator gives each read to the test. It is
+    # not linked to the iterator: the barrier waits for it too, else the
+    # test can count the reads of a round before all of them come.
+    defp rounds(iterator, inner, width, counts) do
+      Script.settle([iterator.pid, inner.pid])
       reads = take_reads(:inner, [])
       counts = [length(reads) | counts]
 
@@ -906,7 +910,7 @@ defmodule Web.AsyncIteratorTest do
         true ->
           Enum.each(reads, &Script.give(&1, :value))
           Enum.each(reads, fn _read -> AsyncIterator.next(iterator) end)
-          rounds(iterator, width, counts)
+          rounds(iterator, inner, width, counts)
       end
     end
 
@@ -925,7 +929,7 @@ defmodule Web.AsyncIteratorTest do
       Script.give(Script.assert_read(:source), :a)
 
       # The window is max(1, the values): 1, 1, 2, 4, and so on.
-      {counts, reads} = rounds(iterator, 100, [])
+      {counts, reads} = rounds(iterator, inner, 100, [])
       assert counts == [1, 1, 2, 4, 8, 16, 32, 64, 100]
 
       Enum.each(reads, &Script.finish/1)

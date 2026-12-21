@@ -8,6 +8,7 @@ defmodule Web.ReadableStreamTeeTest do
   alias Web.ArrayBuffer
   alias Web.Internal.ReadableStreamTee
   alias Web.ReadableStreamBYOBReader
+  alias Web.Test.Rest
   alias Web.Uint8Array
 
   @linger 100
@@ -193,17 +194,30 @@ defmodule Web.ReadableStreamTeeTest do
     end
 
     test "is read only when a branch needs a chunk" do
-      stream = ReadableStream.new(counting_source(self()))
-      [left, _right] = ReadableStream.tee(stream)
+      source = counting_source(self())
+      group = Rest.start_group()
+
+      # The stream, the tee process, the branches, and the workers that run
+      # the callbacks are in the group. The test is not in the group.
+      left =
+        Rest.run_in_group(group, fn ->
+          [left, _right] = source |> ReadableStream.new() |> ReadableStream.tee()
+          left
+        end)
+
       reader = ReadableStream.get_reader(left)
 
       assert read(reader) == %{value: 0, done: false}
       assert read(reader) == %{value: 1, done: false}
 
       # This is a negative check: the count of the pulls must stay below a
-      # limit. Many processes do the tee, and no message tells when they did
-      # all their work. Thus the test waits for some time before the check.
-      Process.sleep(100)
+      # limit. No message tells when the processes of the tee did all their
+      # work. Thus the test counts the pulls when the processes of the group
+      # are at rest. The pull callback runs in a worker that is not linked
+      # to the stream: a barrier on the stream, the tee process, and the
+      # branches does not see it. A tee that reads with no end is never at
+      # rest: the time limit stops it.
+      Rest.await_rest(group, 5_000)
 
       # The source filled its own queue and the queues of the branches. It
       # did not continue without a read.

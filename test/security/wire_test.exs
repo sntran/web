@@ -752,6 +752,13 @@ defmodule Web.Security.WireTest do
   @limit 300
   @late 2_000
 
+  # The memory of a process after a garbage collection can change by some
+  # kilobytes for the same data: the size of the heap changes in steps, and
+  # a message can be in the mailbox. A process that keeps one word for each
+  # interim response keeps 99,000 words or more (792,000 bytes) more after
+  # 100,000 interim responses than after 1,000.
+  @memory_margin 65_536
+
   # The longest time of a flood. At its end, the server sends the final
   # head: a request that the limit did not stop then completes.
   @stop 10 * @limit
@@ -865,7 +872,7 @@ defmodule Web.Security.WireTest do
       large = flood_count(socket, promise, 100_000)
       1 = :erlang.trace(promise.pid, false, [:receive])
 
-      assert large <= small,
+      assert large <= small + @memory_margin,
              "The process of the request has #{small} bytes after 1,000 interim " <>
                "responses, and #{large} bytes after 100,000."
 
@@ -950,7 +957,8 @@ defmodule Web.Security.WireTest do
       small = flood_count_h2(socket, promise, conn, block, 1_000)
       large = flood_count_h2(socket, promise, conn, block, 100_000)
 
-      assert large.request <= small.request and large.connection <= small.connection,
+      assert large.request <= small.request + @memory_margin and
+               large.connection <= small.connection + @memory_margin,
              "After 1,000 interim heads: #{inspect(small)}. After 100,000: #{inspect(large)}."
 
       write_frames(socket, [

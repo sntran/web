@@ -22,6 +22,15 @@ defmodule Web.TLA.HeadersTimeoutConformanceTest do
   # takes the time to the end of the limit. A slow machine can make such a
   # run fail: run it again alone.
   #
+  # One test sends interim heads with no gap until the request fails. In
+  # the specification, the work on each message takes one unit of time,
+  # and the server sends the next message in that time: the request fails
+  # before a wait, with a message in its mailbox.
+  #
+  # The last tests examine the steps of the process of the request
+  # (`Web.Dispatcher.RequestProcess.next_event/2`) with a network that the
+  # test controls: its clock is the clock of the specification.
+  #
   # The tests change the settings of the application, thus they do not run
   # at the same time as other tests.
   use ExUnit.Case, async: false
@@ -29,6 +38,7 @@ defmodule Web.TLA.HeadersTimeoutConformanceTest do
   use Web
 
   alias Web.Dispatcher.HTTP.HPACK
+  alias Web.Dispatcher.RequestProcess
   alias Web.Test.HTTP2ScriptServer, as: Server
   alias Web.Test.SpecModel
 
@@ -146,6 +156,27 @@ defmodule Web.TLA.HeadersTimeoutConformanceTest do
     finish(state)
   end
 
+  # The server sends interim heads with no gap until the request fails:
+  # the limit ends while the process works, and the request fails before
+  # its next wait. The client resets the stream, and the connection stays
+  # open.
+  test "the limit ends while interim heads come with no gap" do
+    state = start(@short)
+    flood(state, interims())
+    assert {:rejected, %TypeError{cause: :headers_timeout}} = Promise.wait(state.promise)
+    assert System.monotonic_time(:millisecond) >= state.time
+
+    model = flood_model(state.model)
+    assert SpecModel.get(model, "cause") == "headers_timeout"
+
+    id = state.id
+    assert_receive {:frame, {:rst_stream, ^id, :cancel}}, 5_000
+    state = %{state | model: model}
+    assert_same_state(state)
+    Server.ping(state.server)
+    finish(state)
+  end
+
   defp run_all(state, messages) do
     Enum.reduce(messages, state, fn message, state ->
       if SpecModel.enabled?(state.model, "ServerSend", [message]) do
@@ -235,6 +266,43 @@ defmodule Web.TLA.HeadersTimeoutConformanceTest do
     else
       state
     end
+  end
+
+  # Sends blocks of interim heads until the request settles. The answer to
+  # a PING frame after two blocks shows that the client read them: thus few
+  # frames wait in the socket.
+  defp flood(state, block) do
+    Server.frames(state.server, block)
+    Server.frames(state.server, block)
+    Server.ping(state.server)
+    if Promise.peek(state.promise) == :pending, do: flood(state, block)
+  end
+
+  # In the specification: the process takes an interim head, the server
+  # sends the next one while the process works, and the work takes one
+  # unit of time. At the end of the limit, the process examines the time
+  # before its next wait, with a message in its mailbox, and the request
+  # fails.
+  defp flood_model(model) do
+    if SpecModel.enabled?(model, "Expire") do
+      assert SpecModel.get(model, "proc") == "ready"
+      assert SpecModel.get(model, "mailbox") != []
+      model |> SpecModel.step!("Expire") |> SpecModel.settle(@process)
+    else
+      model
+      |> send_interim()
+      |> SpecModel.step!("Handle")
+      |> send_interim()
+      |> SpecModel.step!("Work")
+      |> SpecModel.settle([{"Wait", []}])
+      |> flood_model()
+    end
+  end
+
+  defp send_interim(model) do
+    if SpecModel.enabled?(model, "ServerSend", ["interim"]),
+      do: SpecModel.step!(model, "ServerSend", ["interim"]),
+      else: model
   end
 
   # The server stops. A request that did not complete then fails: the test
@@ -338,6 +406,21 @@ defmodule Web.TLA.HeadersTimeoutConformanceTest do
     end
   end
 
+  # The frames of 100 interim heads on the stream 1. Each field has no
+  # index of HPACK: the dynamic tables do not change, thus the test sends
+  # the same bytes again.
+  defp interims do
+    block =
+      IO.iodata_to_binary([
+        literal(":status", "103"),
+        literal("link", "</style.css>; rel=preload; as=style")
+      ])
+
+    List.duplicate({:headers, 1, block, false, true, nil, nil}, 100)
+  end
+
+  defp literal(name, value), do: [0x00, byte_size(name), name, byte_size(value), value]
+
   # A header block, with the encoder of the test. The test sends each head
   # of the connection with this encoder: the dynamic table of the client
   # then has the same entries.
@@ -346,6 +429,147 @@ defmodule Web.TLA.HeadersTimeoutConformanceTest do
     {block, encoder} = HPACK.encode(fields, encoder)
     Process.put(:encoder, encoder)
     IO.iodata_to_binary(block)
+  end
+
+  # ---------------------------------------------------------------------------
+  # The steps of the process of the request
+  # ---------------------------------------------------------------------------
+
+  defmodule Network do
+    @moduledoc false
+
+    # A network of `Web.Dispatcher.RequestProcess` that the test controls.
+    # The clock and the limit of the head are the values of the
+    # specification, in the dictionary of the process. The message
+    # `{Network, :interim}` is an interim head: it gives no event. The test
+    # does a step only with a message in the mailbox or at the end of the
+    # limit, thus a wait before the end of the limit is long.
+    @behaviour RequestProcess
+
+    @impl true
+    def next do
+      case Process.get({__MODULE__, :events}, []) do
+        [event | rest] ->
+          Process.put({__MODULE__, :events}, rest)
+          {:ok, event}
+
+        [] ->
+          :none
+      end
+    end
+
+    @impl true
+    def handle({__MODULE__, :interim}), do: :handled
+    def handle(_message), do: :unknown
+
+    @impl true
+    def wait_time do
+      if Process.get({__MODULE__, :clock}) >= Process.get({__MODULE__, :due}),
+        do: 0,
+        else: 60_000
+    end
+
+    @impl true
+    def expire do
+      Process.put({__MODULE__, :due}, :infinity)
+      Process.put({__MODULE__, :events}, [{:error, :headers_timeout}])
+      :ok
+    end
+
+    @impl true
+    def credit(_bytes), do: :ok
+
+    @impl true
+    def read, do: :ok
+
+    @impl true
+    def finish, do: :ok
+
+    @impl true
+    def close, do: :ok
+  end
+
+  # The operations of a run: the server sends an interim head, the work on
+  # the last message takes one unit of time, or the process does its next
+  # step.
+  property "the process examines the limit of the head before each wait" do
+    check all(operations <- list_of(member_of([:send, :work, :step]), max_length: 30)) do
+      run_process(operations)
+    end
+  end
+
+  # The server sends with no gap: at the end of the limit, an interim head
+  # waits in the mailbox. The process fails the request, and does not take
+  # the message.
+  test "the process fails the request at the limit with a message in its mailbox" do
+    model = run_process([:send, :step, :send, :work, :step, :send, :work, :step])
+    assert SpecModel.get(model, "cause") == "headers_timeout"
+    assert SpecModel.get(model, "mailbox") == ["interim"]
+  end
+
+  defp run_process(operations) do
+    assert Process.info(self(), :message_queue_len) == {:message_queue_len, 0}
+    model = "HeadersTimeout" |> SpecModel.start(@constants) |> SpecModel.step!("Send")
+    Process.put({Network, :events}, [])
+    Process.put({Network, :due}, SpecModel.get(model, "headDue"))
+    Process.put({Network, :clock}, SpecModel.get(model, "clock"))
+    model = Enum.reduce(operations, model, &process_operation/2)
+    flush_interims()
+    model
+  end
+
+  defp process_operation(:send, model) do
+    if SpecModel.enabled?(model, "ServerSend", ["interim"]) do
+      send(self(), {Network, :interim})
+      model |> SpecModel.step!("ServerSend", ["interim"]) |> assert_mailbox()
+    else
+      model
+    end
+  end
+
+  defp process_operation(:work, model) do
+    if SpecModel.enabled?(model, "Work") do
+      model = SpecModel.step!(model, "Work")
+      Process.put({Network, :clock}, SpecModel.get(model, "clock"))
+      model
+    else
+      model
+    end
+  end
+
+  # The process examines the time limit before its wait. At the end of
+  # the limit, the request fails. Else the process takes the first message
+  # of its mailbox. With no message before the end of the limit, the
+  # process waits: the test does not do this step.
+  defp process_operation(:step, model) do
+    cond do
+      SpecModel.enabled?(model, "Expire") ->
+        assert next_event() == {:error, :headers_timeout}
+        model |> SpecModel.step!("Expire") |> assert_mailbox()
+
+      SpecModel.enabled?(model, "Wait") and SpecModel.get(model, "mailbox") != [] ->
+        assert next_event() == :network
+        model |> SpecModel.step!("Wait") |> SpecModel.step!("Handle") |> assert_mailbox()
+
+      true ->
+        model
+    end
+  end
+
+  defp next_event, do: RequestProcess.next_event(%{network: Network}, :infinity)
+
+  defp assert_mailbox(model) do
+    length = length(SpecModel.get(model, "mailbox"))
+    assert Process.info(self(), :message_queue_len) == {:message_queue_len, length}
+    model
+  end
+
+  defp flush_interims do
+    receive do
+      {Network, :interim} -> flush_interims()
+    after
+      0 -> :ok
+    end
   end
 
   # ---------------------------------------------------------------------------

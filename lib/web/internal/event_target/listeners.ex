@@ -167,32 +167,30 @@ defmodule Web.Internal.EventTarget.Listeners do
   end
 
   @doc """
-  Removes the listener with this id. The signal of the listener then
-  removes its abort algorithm: see `release/1`.
+  Removes the listener with this id. The list must have the id: each
+  caller finds it in `entries`, `index`, `watched`, or `owned` first. No
+  request has an id: a different process cannot remove a listener with a
+  number that it guesses. The signal of the listener then removes its
+  abort algorithm: see `release/1`.
   """
   @spec remove_id(t(), non_neg_integer()) :: t()
   def remove_id(%__MODULE__{} = list, id) do
-    case Map.pop(list.entries, id) do
-      {nil, _entries} ->
-        list
+    {entry, entries} = Map.pop!(list.entries, id)
+    :ok = release(entry.watch)
+    ids = :gb_sets.delete(id, Map.fetch!(list.types, entry.type))
+    list = Enum.reduce(entry.owners, list, &disown(&2, &1, id))
 
-      {entry, entries} ->
-        :ok = release(entry.watch)
-        ids = :gb_sets.delete(id, Map.fetch!(list.types, entry.type))
-        list = Enum.reduce(entry.owners, list, &disown(&2, &1, id))
-
-        %{
-          list
-          | entries: entries,
-            types:
-              if(:gb_sets.is_empty(ids),
-                do: Map.delete(list.types, entry.type),
-                else: Map.put(list.types, entry.type, ids)
-              ),
-            index: Map.delete(list.index, {entry.type, entry.callback, entry.capture}),
-            watched: unwatch(list.watched, entry.watch)
-        }
-    end
+    %{
+      list
+      | entries: entries,
+        types:
+          if(:gb_sets.is_empty(ids),
+            do: Map.delete(list.types, entry.type),
+            else: Map.put(list.types, entry.type, ids)
+          ),
+        index: Map.delete(list.index, {entry.type, entry.callback, entry.capture}),
+        watched: unwatch(list.watched, entry.watch)
+    }
   end
 
   defp unwatch(watched, nil), do: watched

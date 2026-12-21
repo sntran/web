@@ -8,6 +8,7 @@ defmodule Web.StreamStandardTest do
   import Web.Test.Dynamic, only: [dynamic: 1]
 
   alias Web.ReadableStreamDefaultReader, as: Reader
+  alias Web.Test.ScriptedIterator
   alias Web.TransformStreamDefaultController
   alias Web.WritableStreamDefaultWriter, as: Writer
 
@@ -446,7 +447,7 @@ defmodule Web.StreamStandardTest do
             send(test, {:written, chunk})
           end,
           close: fn _controller ->
-            send(test, :close_called)
+            send(test, {:close_called, self()})
             closed
           end
         })
@@ -458,15 +459,18 @@ defmodule Web.StreamStandardTest do
       close = WritableStream.close(stream)
 
       # The close callback runs after the two writes.
-      assert_receive :close_called
+      assert_receive {:close_called, worker}
       assert_received {:written, 1}
       assert_received {:written, 2}
       assert Enum.map(writes, &await/1) == [:ok, :ok]
 
       # The close waits for the promise of the sink. This is a negative
-      # check, and no message tells when the stream did all its work. Thus
-      # the test waits for some time before the check.
-      Process.sleep(30)
+      # check, and no message tells when the stream did all its work. The
+      # callback, and the wait for the promise that it returns, run in the
+      # worker of the stream. The worker tells the test before it gives its
+      # result to the stream. Thus the test waits until the worker and the
+      # stream are at rest, and then examines the promise.
+      ScriptedIterator.settle([stream.controller_pid, worker])
       assert Promise.peek(close) == :pending
       resolve.(:ok)
       assert await(close) == :ok

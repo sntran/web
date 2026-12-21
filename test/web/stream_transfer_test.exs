@@ -286,13 +286,15 @@ defmodule Web.StreamTransferTest do
       test = self()
       MessagePort.onmessage(port2, fn event -> send(test, {:stream, event.data}) end)
 
-      sender =
-        spawn(fn ->
+      # The sender can stop before a later call of `Process.monitor/1`, and
+      # the reason of DOWN is then `:noproc`. Thus `spawn_monitor/1` starts
+      # the process and its monitor in one step.
+      {sender, ref} =
+        spawn_monitor(fn ->
           stream = ReadableStream.from(["a", "b"])
           :ok = MessagePort.post_message(port1, stream, [stream])
         end)
 
-      ref = Process.monitor(sender)
       assert_receive {:DOWN, ^ref, :process, ^sender, :normal}
       assert_receive {:stream, %ReadableStream{} = stream}
       assert Enum.to_list(stream) == ["a", "b"]

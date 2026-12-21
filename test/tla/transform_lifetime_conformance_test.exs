@@ -18,17 +18,19 @@ defmodule Web.TLA.TransformLifetimeConformanceTest do
   #     fires at once: a timeout 0 of `:gen_statem` comes before the next
   #     message of the side. Thus the test waits for no timer.
   #   * After each operation, the test waits until the processes of the
-  #     system are at rest: see `await_rest/1`. Then the sides did each step
-  #     of their messages and of their timers. The test compares the state
-  #     one time, and the real sides must have done each timer step that the
-  #     specification permits.
+  #     system are at rest: see `Web.Test.Rest.await_rest/1`. The processes
+  #     of the system have the group leader of the system. Then the sides
+  #     did each step of their messages and of their timers. The test
+  #     compares the state one time, and the real sides must have done each
+  #     timer step that the specification permits.
   #   * Each wait for a message or a result has no time limit.
   #
   # The module does not run at the same time as other tests. Each look of
-  # `await_rest/1` asks each process of the node for its state. Alone, the
-  # property takes approximately 1.5 seconds. With the asynchronous tests
-  # at the same time, the node has many more processes and a high load: in
-  # 1 full run with cover, the property took more than 30 seconds.
+  # `Web.Test.Rest.await_rest/1` asks each process of the node for its
+  # state. Alone, the property takes approximately 1.5 seconds. With the
+  # asynchronous tests at the same time, the node has many more processes
+  # and a high load: in 1 full run with cover, the property took more than
+  # 30 seconds.
   use ExUnit.Case, async: false
   use ExUnitProperties
 
@@ -36,6 +38,7 @@ defmodule Web.TLA.TransformLifetimeConformanceTest do
 
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultReader, as: Reader
+  alias Web.Test.Rest
   alias Web.Test.SpecModel
   alias Web.TransformStream
   alias Web.TransformStreamDefaultController, as: Controller
@@ -374,7 +377,7 @@ defmodule Web.TLA.TransformLifetimeConformanceTest do
   # real sides, with no message in the inboxes, and with no timer step that
   # the specification permits.
   defp follow(model, system, steps \\ []) do
-    await_rest(system)
+    Rest.await_rest(system.group)
     observed = observe(system)
 
     states =
@@ -400,43 +403,6 @@ defmodule Web.TLA.TransformLifetimeConformanceTest do
 
   defp timer_step?(model),
     do: Enum.any?(@timers, fn {action, args} -> SpecModel.enabled?(model, action, args) end)
-
-  # The processes of the system are at rest when two looks at them see the
-  # same processes, each one waiting with an empty queue, and with the same
-  # number of reductions: no process ran between the two looks. One look is
-  # not sufficient: it sees the processes one after the other, and a message
-  # can be on its way from a process that it saw to a process that it saw
-  # before. The processes of the system have the group leader of the
-  # system, as in the bridge of the WPT runner. The wait has no time limit.
-  defp await_rest(system), do: await_rest(system, nil)
-
-  defp await_rest(system, previous) do
-    current = look(system.group)
-
-    unless current != nil and current == previous do
-      Process.sleep(1)
-      await_rest(system, current)
-    end
-  end
-
-  @at_rest [:group_leader, :status, :message_queue_len, :reductions]
-
-  # The reductions of each process of the system, or `nil` when a process
-  # runs or has a message.
-  defp look(group) do
-    Enum.reduce_while(Process.list(), %{}, fn pid, snapshot ->
-      case Process.info(pid, @at_rest) do
-        [group_leader: ^group, status: :waiting, message_queue_len: 0, reductions: reductions] ->
-          {:cont, Map.put(snapshot, pid, reductions)}
-
-        [{:group_leader, ^group} | _busy] ->
-          {:halt, nil}
-
-        _other ->
-          {:cont, snapshot}
-      end
-    end)
-  end
 
   defp reachable(start), do: reachable([start], MapSet.new([key(start)]), [start])
 

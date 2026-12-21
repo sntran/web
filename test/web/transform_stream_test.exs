@@ -7,6 +7,7 @@ defmodule Web.TransformStreamTest do
   import ExUnit.CaptureLog
 
   alias Web.ReadableStreamDefaultReader, as: Reader
+  alias Web.Test.Rest
   alias Web.Test.Signals
   alias Web.Test.StreamEngine
   alias Web.TransformStreamDefaultController, as: Controller
@@ -472,30 +473,37 @@ defmodule Web.TransformStreamTest do
 
     test "goes through a pipe: a source with no end is read only for the reader" do
       counter = :counters.new(1, [])
+      group = Rest.start_group()
 
-      source =
-        ReadableStream.new(%{
-          pull: fn controller ->
-            :counters.add(counter, 1, 1)
-            ReadableStreamDefaultController.enqueue(controller, :counters.get(counter, 1))
-          end
-        })
-
+      # The streams, their workers, and the processes of the pipes are in
+      # the group. The test is not in the group: it is the owner and the
+      # reader.
       result =
-        source
-        |> ReadableStream.pipe_through(TransformStream.new())
-        |> ReadableStream.pipe_through(TransformStream.new())
+        Rest.run_in_group(group, fn ->
+          source =
+            ReadableStream.new(%{
+              pull: fn controller ->
+                :counters.add(counter, 1, 1)
+                ReadableStreamDefaultController.enqueue(controller, :counters.get(counter, 1))
+              end
+            })
+
+          source
+          |> ReadableStream.pipe_through(TransformStream.new())
+          |> ReadableStream.pipe_through(TransformStream.new())
+        end)
 
       # These are negative checks: the count of the pulls must stay below a
-      # limit. Many processes do the pipes, and no message tells when they
-      # did all their work. Thus the test waits for some time before each
-      # check.
-      Process.sleep(150)
+      # limit. No message tells when the processes of the pipes did all
+      # their work. Thus the test counts the pulls when the processes of the
+      # group are at rest. A pipe that reads with no end is never at rest:
+      # the time limit stops it.
+      Rest.await_rest(group, 5_000)
       pulled_with_no_reader = :counters.get(counter, 1)
       assert pulled_with_no_reader <= 6
 
       assert Enum.take(result, 3) == [1, 2, 3]
-      Process.sleep(100)
+      Rest.await_rest(group, 5_000)
       assert :counters.get(counter, 1) <= pulled_with_no_reader + 6
     end
   end

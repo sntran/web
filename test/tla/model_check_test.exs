@@ -548,10 +548,23 @@ defmodule Web.TLA.ModelCheckTest do
   end
 
   describe "ListenerSignal (audit M-11)" do
+    @remote {"Remote = FALSE", "Remote = TRUE"}
+
     defp listener_signal_bug(name), do: SpecModel.check("ListenerSignal", bug(name))
+
+    defp remote_listener_signal_bug(name),
+      do: SpecModel.check("ListenerSignal", [@remote, bug(name)])
 
     test "the design has all its properties" do
       assert_holds(SpecModel.check("ListenerSignal"))
+    end
+
+    test "the design with a signal on a different node has all its properties" do
+      assert_holds(SpecModel.check("ListenerSignal", @remote))
+    end
+
+    test "a store that does not read the signal at the add is found" do
+      assert_violates(listener_signal_bug("no_store_check"), "AbortRemoves")
     end
 
     test "an algorithm that belongs to the adder, and stays after the stop of the target, is found" do
@@ -570,8 +583,11 @@ defmodule Web.TLA.ModelCheckTest do
       assert_violates(listener_signal_bug("no_remove_on_exists"), "NoStaleAlgorithm")
     end
 
+    # For a signal on the node of the store, the read of the store at the add
+    # finds each abort before the add: only a signal on a different node
+    # needs the read of the adder after the add.
     test "an adder that does not read the signal after the add is found" do
-      assert_violates(listener_signal_bug("no_post_check"), "AbortRemoves")
+      assert_violates(remote_listener_signal_bug("no_post_check"), "AbortRemoves")
     end
 
     test "a handle that the store gets after the add of the listener is found" do

@@ -605,7 +605,9 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
   describe "the options of TLS" do
     # The options of `:ssl.connect/4`, as a trace of the calls gives them.
     # A process cannot trace its calls to itself: an other process does
-    # the connect.
+    # the connect. Before the connect, the process makes its options: on a
+    # busy machine, the first read of the certificates can take more than
+    # 1 second. The time limit is only for a library that does not connect.
     defp ssl_options(fun) do
       session = :trace.session_create(:tls_options, self(), [])
 
@@ -625,7 +627,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
           {:trace, ^pid, :call, {:ssl, :connect, [_address, _port, options, _timeout]}} ->
             options
         after
-          1_000 -> flunk("no call of :ssl.connect/4")
+          10_000 -> flunk("no call of :ssl.connect/4")
         end
       after
         :trace.session_destroy(session)

@@ -247,7 +247,10 @@ defmodule Web.ServerPlugTest do
     test "init/1 gives the handler, and refuses a value that is not a module" do
       assert Web.init(Handler) == Handler
 
-      assert_raise ArgumentError, ~r/must be a module/, fn -> Web.init(handler: Handler) end
+      # `Process.get/2` hides the value from the type checker, which finds
+      # that this call can only raise.
+      options = Process.get(:no_key, handler: Handler)
+      assert_raise ArgumentError, ~r/must be a module/, fn -> Web.init(options) end
     end
 
     test "use Web gives the behaviour Web" do

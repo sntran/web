@@ -23,6 +23,7 @@ defmodule Web.TLA.PipeToPropertyTest do
   alias Web.Internal.ReadableStreamPipe
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultController, as: Source
+  alias Web.Test.Poll
   alias Web.Test.StreamEngine
   alias Web.TypeError
   alias Web.WritableStream
@@ -31,15 +32,6 @@ defmodule Web.TLA.PipeToPropertyTest do
 
   defp slots(%ReadableStream{controller_pid: pid}), do: ReadableStream.__get_slots__(pid)
   defp slots(%WritableStream{controller_pid: pid}), do: WritableStream.__get_slots__(pid)
-
-  defp eventually(fun) do
-    if fun.() do
-      :ok
-    else
-      Process.sleep(1)
-      eventually(fun)
-    end
-  end
 
   defp source(test) do
     stream =
@@ -177,7 +169,7 @@ defmodule Web.TLA.PipeToPropertyTest do
     read = min(length(chunks), case.started + case.hwm - 1)
 
     if case.ending != :source_close and case.started > 0 do
-      eventually(fn -> slots(dest).queued_write_count == read - case.started end)
+      Poll.eventually(fn -> slots(dest).queued_write_count == read - case.started end)
     end
 
     {reason, chunks} =
@@ -216,7 +208,7 @@ defmodule Web.TLA.PipeToPropertyTest do
     # The write is complete: the destination is ready, and the pipe reads.
     send(worker, :go)
 
-    eventually(fn ->
+    Poll.eventually(fn ->
       {:messages, messages} = Process.info(pid, :messages)
       Enum.any?(messages, &match?({:"$gen_call", _from, {:read, _pipe}}, &1))
     end)

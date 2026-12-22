@@ -14,6 +14,7 @@ defmodule Web.PipeRulesTest do
   alias Web.Internal.ReadableStreamPipe
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultController, as: Source
+  alias Web.Test.Poll
   alias Web.Test.StreamEngine
   alias Web.TypeError
   alias Web.WritableStream
@@ -71,7 +72,7 @@ defmodule Web.PipeRulesTest do
     # completes the start after it. A destination that did not start gets
     # an abort that waits for the start, thus the pipe gets the notice of
     # the abort steps at once (see "a destination that did not start").
-    eventually(fn -> slots(stream).active_operation != :start end)
+    Poll.eventually(fn -> slots(stream).active_operation != :start end)
     {stream, controller}
   end
 
@@ -79,32 +80,20 @@ defmodule Web.PipeRulesTest do
   defp slots(%WritableStream{controller_pid: pid}), do: WritableStream.__get_slots__(pid)
 
   # The process of the pipe holds the reader lock of the source.
-  defp pipe_process(source), do: eventually(fn -> slots(source).reader_pid end)
+  defp pipe_process(source), do: Poll.eventually(fn -> slots(source).reader_pid end)
 
   # The pipe waits for the promise `ready` of the destination.
   defp waits_for_ready(dest),
-    do: eventually(fn -> not :queue.is_empty(slots(dest).ready_waiters) end)
+    do: Poll.eventually(fn -> not :queue.is_empty(slots(dest).ready_waiters) end)
 
   # The pipe waits for a read of the source.
   defp waits_for_read(source),
-    do: eventually(fn -> not :queue.is_empty(slots(source).read_requests) end)
-
-  defp eventually(fun, attempts \\ 400) do
-    case fun.() do
-      result when result not in [nil, false] ->
-        result
-
-      _no ->
-        if attempts == 0, do: flunk("the condition did not become true")
-        Process.sleep(5)
-        eventually(fun, attempts - 1)
-    end
-  end
+    do: Poll.eventually(fn -> not :queue.is_empty(slots(source).read_requests) end)
 
   # Waits until the mailbox of the suspended process `pid` has a message for
   # which `fun` gives true.
   defp in_mailbox(pid, fun) do
-    eventually(fn ->
+    Poll.eventually(fn ->
       {:messages, messages} = Process.info(pid, :messages)
       Enum.any?(messages, fun)
     end)
@@ -125,7 +114,7 @@ defmodule Web.PipeRulesTest do
   # it waits in its loop, or for the answer of an action, with no message. A
   # process that waits for a call to a stream is not idle.
   defp idle(pid) do
-    eventually(fn ->
+    Poll.eventually(fn ->
       case Process.info(pid, [:current_function, :message_queue_len]) do
         nil ->
           true
@@ -314,7 +303,7 @@ defmodule Web.PipeRulesTest do
       in_mailbox(pipe_pid, &match?({_tag, :ok}, &1))
 
       send(worker, {:result, :ok})
-      eventually(fn -> slots(dest).pending_write_request == nil end)
+      Poll.eventually(fn -> slots(dest).pending_write_request == nil end)
       assert :ok = Sink.error(sink, :boom)
       in_mailbox(pipe_pid, &match?({_tag, {:error, {:errored, :boom}}}, &1))
       :erlang.resume_process(pipe_pid)
@@ -356,7 +345,7 @@ defmodule Web.PipeRulesTest do
       assert_receive {:write, worker, "a"}
 
       assert :ok = Sink.error(sink, :dest_boom)
-      eventually(fn -> slots(dest).state == :erroring end)
+      Poll.eventually(fn -> slots(dest).state == :erroring end)
       assert :ok = Source.error(controller, :boom)
       settled(source, pipe_pid)
 

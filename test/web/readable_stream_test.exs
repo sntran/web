@@ -9,6 +9,7 @@ defmodule Web.ReadableStreamTest do
   alias Web.ReadableStreamBYOBReader
   alias Web.ReadableStreamDefaultController
   alias Web.ReadableStreamDefaultReader
+  alias Web.Test.Poll
   alias Web.Test.StreamEngine
   alias Web.TypeError
 
@@ -251,7 +252,7 @@ defmodule Web.ReadableStreamTest do
 
       # The stream gets the DOWN message of the reader from the runtime. No
       # message to the test tells when the stream handled it.
-      eventually(fn -> ReadableStream.__get_slots__(pid).reader_pid == nil end)
+      Poll.eventually(fn -> ReadableStream.__get_slots__(pid).reader_pid == nil end)
       assert ReadableStream.__get_slots__(pid).reader_pid == nil
 
       # Send a DOWN message with a ref that doesn't match
@@ -544,7 +545,7 @@ defmodule Web.ReadableStreamTest do
       _branches = ReadableStream.tee(stream)
 
       # The tee process reads the source after the branches pull.
-      eventually(fn -> ReadableStream.disturbed?(stream) end)
+      Poll.eventually(fn -> ReadableStream.disturbed?(stream) end)
       assert ReadableStream.disturbed?(stream) == true
     end
 
@@ -1140,7 +1141,7 @@ defmodule Web.ReadableStreamTest do
   end
 
   defp wait_for_stream_state(pid, expected_state) do
-    eventually(fn -> ReadableStream.__get_slots__(pid).state == expected_state end)
+    Poll.eventually(fn -> ReadableStream.__get_slots__(pid).state == expected_state end)
     assert ReadableStream.__get_slots__(pid).state == expected_state
   end
 
@@ -1148,23 +1149,8 @@ defmodule Web.ReadableStreamTest do
   # comes from a different process, thus the test cannot put it in a
   # sequence with its own messages.
   defp wait_for_read_request(pid) do
-    eventually(fn -> not :queue.is_empty(ReadableStream.__get_slots__(pid).read_requests) end)
-  end
-
-  # Examines the condition until it is true, with a limit of 2 seconds for
-  # a busy machine. Use it only when no message tells that a different
-  # process did its step.
-  defp eventually(condition, attempts \\ 200) do
-    cond do
-      condition.() ->
-        :ok
-
-      attempts > 1 ->
-        Process.sleep(10)
-        eventually(condition, attempts - 1)
-
-      true ->
-        flunk("The condition did not become true in the time limit.")
-    end
+    Poll.eventually(fn ->
+      not :queue.is_empty(ReadableStream.__get_slots__(pid).read_requests)
+    end)
   end
 end

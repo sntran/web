@@ -9,16 +9,9 @@ defmodule Web.StreamWorkerTest do
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultController
   alias Web.ReadableStreamDefaultReader
+  alias Web.Test.Poll
   alias Web.WritableStream
   alias Web.WritableStreamDefaultWriter
-
-  defp eventually(fun, attempts \\ 200) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && eventually(fun, attempts - 1)
-    end
-  end
 
   # A source that gives the integers from 1 to `count`, and tells the test
   # the process of each pull, and the desired size that the pull sees.
@@ -67,9 +60,10 @@ defmodule Web.StreamWorkerTest do
 
       assert Enum.to_list(stream) == [1, 2, 3]
       assert [{worker, _index, _demand} | _pulls] = pulls()
+      worker_monitor = Process.monitor(worker)
 
       assert_receive {:DOWN, ^monitor, :process, _pid, :normal}, 10_000
-      eventually(fn -> not Process.alive?(worker) end)
+      assert_receive {:DOWN, ^worker_monitor, :process, ^worker, _reason}, 5_000
     end
 
     test "is killed at a cancel while a pull waits, and a new worker runs the cancel" do
@@ -175,7 +169,7 @@ defmodule Web.StreamWorkerTest do
       stream = ReadableStream.new(counting_source(self(), 1_000), high_water_mark: 4)
       reader = ReadableStream.get_reader(stream)
 
-      eventually(fn ->
+      Poll.eventually(fn ->
         ReadableStream.__get_slots__(stream.controller_pid).total_queued_size == 4
       end)
 
@@ -184,7 +178,7 @@ defmodule Web.StreamWorkerTest do
       # The stream pulls to its high water mark again, and no more: the
       # batch of 8 does not make the source fill a queue of 8 chunks. A
       # stream with no pull that runs starts no pull before the next read.
-      eventually(fn ->
+      Poll.eventually(fn ->
         slots = ReadableStream.__get_slots__(stream.controller_pid)
         slots.total_queued_size == 4 and not slots.pulling
       end)
@@ -223,7 +217,7 @@ defmodule Web.StreamWorkerTest do
 
       # The read starts a pull. Wait for the end of the pulls: a stream with
       # no pull that runs starts no pull before the next read.
-      eventually(fn -> not ReadableStream.__get_slots__(stream.controller_pid).pulling end)
+      Poll.eventually(fn -> not ReadableStream.__get_slots__(stream.controller_pid).pulling end)
       assert ReadableStream.__get_slots__(stream.controller_pid).total_queued_size <= 1
     end
   end
@@ -283,11 +277,12 @@ defmodule Web.StreamWorkerTest do
       reader = ReadableStream.get_reader(stream)
       assert {:ok, %{value: 1}} = ReadableStreamDefaultReader.read_now(reader)
       assert_receive {:enumerator, enumerator}
+      monitor = Process.monitor(enumerator)
 
       Process.exit(stream.controller_pid, :kill)
 
       assert_receive :enumerable_ended, 1_000
-      eventually(fn -> not Process.alive?(enumerator) end)
+      assert_receive {:DOWN, ^monitor, :process, ^enumerator, _reason}, 5_000
     end
   end
 
@@ -315,7 +310,7 @@ defmodule Web.StreamWorkerTest do
 
       # The write of the sink waits. Wait until the source has the chunk for
       # its own limit and no pull runs: then the source has no more work.
-      eventually(fn ->
+      Poll.eventually(fn ->
         slots = ReadableStream.__get_slots__(stream.controller_pid)
         slots.total_queued_size == 1 and not slots.pulling
       end)
@@ -367,7 +362,7 @@ defmodule Web.StreamWorkerTest do
       pipe = ReadableStream.pipe_to(source, sink)
       assert_receive {:writing, worker, 1}
 
-      eventually(fn ->
+      Poll.eventually(fn ->
         ReadableStream.__get_slots__(source.controller_pid).total_queued_size == 8
       end)
 

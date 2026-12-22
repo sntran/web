@@ -7,6 +7,7 @@ defmodule Web.PrioritySignalingTest do
 
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultController
+  alias Web.Test.Poll
   alias Web.Test.StreamEngine
   alias Web.WritableStream
   alias Web.WritableStreamDefaultWriter
@@ -58,15 +59,12 @@ defmodule Web.PrioritySignalingTest do
     end
   end
 
+  # The stream is suspended: the abort stays in its mailbox until the
+  # stream continues. A failure of the poll stops the process that suspends
+  # the stream, and its link stops the test.
   defp continue_at_abort(pid) do
-    {:messages, messages} = Process.info(pid, :messages)
-
-    if Enum.any?(messages, &abort_message?/1) do
-      true = :erlang.resume_process(pid)
-    else
-      :erlang.yield()
-      continue_at_abort(pid)
-    end
+    await_message(pid, &abort_message?/1)
+    true = :erlang.resume_process(pid)
   end
 
   # The abort is a priority message. A usual message also counts: then the
@@ -91,14 +89,14 @@ defmodule Web.PrioritySignalingTest do
 
   # Waits until the mailbox of the process has a message for which `fun`
   # gives true. The process can be suspended.
-  defp await_message(pid, fun, attempts \\ 200) do
-    {:messages, messages} = Process.info(pid, :messages)
-
-    cond do
-      Enum.any?(messages, fun) -> :ok
-      attempts == 0 -> flunk("the message did not come")
-      true -> Process.sleep(5) && await_message(pid, fun, attempts - 1)
-    end
+  defp await_message(pid, fun) do
+    Poll.eventually(
+      fn ->
+        {:messages, messages} = Process.info(pid, :messages)
+        Enum.any?(messages, fun)
+      end,
+      message: "the message is not in the mailbox of the stream"
+    )
   end
 
   defp blocked_sink do
@@ -321,7 +319,10 @@ defmodule Web.PrioritySignalingTest do
       pid = stream.controller_pid
       reader = ReadableStream.get_reader(stream)
       read = Web.ReadableStreamDefaultReader.read(reader)
-      eventually(fn -> not :queue.is_empty(ReadableStream.__get_slots__(pid).read_requests) end)
+
+      Poll.eventually(fn ->
+        not :queue.is_empty(ReadableStream.__get_slots__(pid).read_requests)
+      end)
 
       while_suspended(pid, fn ->
         ReadableStream.enqueue(pid, "a")
@@ -433,15 +434,6 @@ defmodule Web.PrioritySignalingTest do
       # The stream forgot the fence.
       key = {:"$web_fence", fence}
       assert Process.info(pid, {:dictionary, key}) == {{:dictionary, key}, :undefined}
-    end
-  end
-
-  defp eventually(fun) do
-    if fun.() do
-      :ok
-    else
-      Process.sleep(1)
-      eventually(fun)
     end
   end
 

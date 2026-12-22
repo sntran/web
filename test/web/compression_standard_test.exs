@@ -5,6 +5,8 @@ defmodule Web.CompressionStandardTest do
   use ExUnitProperties
   use Web
 
+  alias Web.Test.Poll
+
   @formats ~w[brotli gzip deflate deflate-raw]
 
   # Gives the chunks of the readable side as binaries.
@@ -35,23 +37,6 @@ defmodule Web.CompressionStandardTest do
     case await(ReadableStreamDefaultReader.read(reader)) do
       %{done: true} = result -> [result]
       result -> [result | read_to_end(reader)]
-    end
-  end
-
-  # Examines the condition until it is true, with a limit of 2 seconds for a
-  # busy machine. Use it only when no message tells that a different process
-  # did its step.
-  defp wait_until(condition, attempts \\ 200) do
-    cond do
-      condition.() ->
-        :ok
-
-      attempts > 1 ->
-        Process.sleep(10)
-        wait_until(condition, attempts - 1)
-
-      true ->
-        flunk("The condition did not become true in the time limit.")
     end
   end
 
@@ -251,7 +236,7 @@ defmodule Web.CompressionStandardTest do
       # the stream does no more work before a read.
       read = ReadableStreamDefaultReader.read(ReadableStream.get_reader(stream.readable))
       assert %{done: false, value: %Uint8Array{}} = await(read)
-      wait_until(fn -> ReadableStream.__get_slots__(pid).active_task == nil end)
+      Poll.eventually(fn -> ReadableStream.__get_slots__(pid).active_task == nil end)
 
       slots = ReadableStream.__get_slots__(pid)
       assert Enum.count(writes, &(Promise.peek(&1) == :pending)) >= 45

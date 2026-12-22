@@ -85,6 +85,7 @@ defmodule Web.StreamTest do
   alias Web.ReadableStream
   alias Web.ReadableStreamBYOBReader
   alias Web.ReadableStreamDefaultReader
+  alias Web.Test.Poll
   alias Web.Test.StreamEngine
   alias Web.TransformStream
   alias Web.TypeError
@@ -818,7 +819,7 @@ defmodule Web.StreamTest do
       {:ok, pid} = Web.Stream.start_link(ReadableStream, high_water_mark: 2)
       # The stream pulls one time at the start, in its worker. Wait for the
       # end of that pull. A stream with no source does not pull again.
-      assert_wait(fn -> not ReadableStream.__get_slots__(pid).pulling end)
+      Poll.eventually(fn -> not ReadableStream.__get_slots__(pid).pulling end)
       slots = ReadableStream.__get_slots__(pid)
 
       assert slots.state == :readable
@@ -853,7 +854,7 @@ defmodule Web.StreamTest do
 
       assert :ok = await(WritableStreamDefaultWriter.abort(errored_writer, :boom))
 
-      assert_wait(fn ->
+      Poll.eventually(fn ->
         WritableStream.__get_slots__(errored_stream.controller_pid).state == :errored
       end)
 
@@ -1508,7 +1509,7 @@ defmodule Web.StreamTest do
 
       waiter = Task.async(fn -> :gen_statem.call(pid, :enqueue_ready, 1_000) end)
 
-      assert_wait(fn ->
+      Poll.eventually(fn ->
         :queue.len(Web.ReadableStream.__get_slots__(pid).enqueue_waiters) == 1
       end)
 
@@ -1542,7 +1543,7 @@ defmodule Web.StreamTest do
 
       Web.Stream.terminate(pid, :close)
 
-      assert_wait(fn ->
+      Poll.eventually(fn ->
         Web.ReadableStream.__get_slots__(pid).state == :closed
       end)
 
@@ -1690,7 +1691,7 @@ defmodule Web.StreamTest do
 
       send(ok_pid, {:internal, :maybe_pull})
 
-      assert_wait(fn ->
+      Poll.eventually(fn ->
         :gen_statem.call(ok_pid, :get_slots).active_task == nil
       end)
 
@@ -1706,7 +1707,7 @@ defmodule Web.StreamTest do
 
       send(pause_pid, {:internal, :maybe_pull})
 
-      assert_wait(fn ->
+      Poll.eventually(fn ->
         :gen_statem.call(pause_pid, :get_slots).active_task == nil
       end)
 
@@ -1716,7 +1717,7 @@ defmodule Web.StreamTest do
         )
 
       send(error_pid, {:internal, :maybe_pull})
-      assert_wait(fn -> :gen_statem.call(error_pid, :get_slots).state == :errored end)
+      Poll.eventually(fn -> :gen_statem.call(error_pid, :get_slots).state == :errored end)
 
       {:ok, unexpected_pid} =
         PromiseResultReadableStream.start_link(
@@ -1730,7 +1731,7 @@ defmodule Web.StreamTest do
 
       send(unexpected_pid, {:internal, :maybe_pull})
 
-      assert_wait(fn ->
+      Poll.eventually(fn ->
         :gen_statem.call(unexpected_pid, :get_slots).active_task == nil
       end)
 
@@ -1742,7 +1743,7 @@ defmodule Web.StreamTest do
         )
 
       send(shutdown_pid, {:internal, :maybe_pull})
-      assert_wait(fn -> :gen_statem.call(shutdown_pid, :get_slots).state == :errored end)
+      Poll.eventually(fn -> :gen_statem.call(shutdown_pid, :get_slots).state == :errored end)
 
       {:ok, nested_shutdown_pid} =
         PromiseResultReadableStream.start_link(
@@ -1755,7 +1756,7 @@ defmodule Web.StreamTest do
 
       send(nested_shutdown_pid, {:internal, :maybe_pull})
 
-      assert_wait(fn ->
+      Poll.eventually(fn ->
         :gen_statem.call(nested_shutdown_pid, :get_slots).state == :errored
       end)
 
@@ -1767,22 +1768,7 @@ defmodule Web.StreamTest do
         )
 
       send(generic_exit_pid, {:internal, :maybe_pull})
-      assert_wait(fn -> :gen_statem.call(generic_exit_pid, :get_slots).state == :errored end)
+      Poll.eventually(fn -> :gen_statem.call(generic_exit_pid, :get_slots).state == :errored end)
     end
-  end
-
-  defp assert_wait(fun, attempts \\ 20)
-
-  defp assert_wait(fun, attempts) when attempts > 0 do
-    if fun.() do
-      assert true
-    else
-      Process.sleep(25)
-      assert_wait(fun, attempts - 1)
-    end
-  end
-
-  defp assert_wait(_fun, 0) do
-    flunk("condition was not met in time")
   end
 end

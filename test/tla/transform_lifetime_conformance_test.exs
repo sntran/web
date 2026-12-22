@@ -23,7 +23,10 @@ defmodule Web.TLA.TransformLifetimeConformanceTest do
   #     did each step of their messages and of their timers. The test
   #     compares the state one time, and the real sides must have done each
   #     timer step that the specification permits.
-  #   * Each wait for a message or a result has no time limit.
+  #   * Each wait for a message or a result has no time limit. Only the
+  #     poll of a mailbox has a time limit: see `await_message/2`. The
+  #     message comes from a process that runs, and a fault must not make
+  #     the test wait with no end.
   #
   # The module does not run at the same time as other tests. Each look of
   # `Web.Test.Rest.await_rest/1` asks each process of the node for its
@@ -38,6 +41,7 @@ defmodule Web.TLA.TransformLifetimeConformanceTest do
 
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultReader, as: Reader
+  alias Web.Test.Poll
   alias Web.Test.Rest
   alias Web.Test.SpecModel
   alias Web.TransformStream
@@ -318,15 +322,15 @@ defmodule Web.TLA.TransformLifetimeConformanceTest do
   defp lock_request?(_message), do: false
 
   # Waits until the mailbox of the process has a message for which `fun`
-  # gives true. The process can be suspended. The sender of the message
-  # runs: the wait has no time limit.
+  # gives true. The process can be suspended.
   defp await_message(pid, fun) do
-    {:messages, messages} = Process.info(pid, :messages)
-
-    unless Enum.any?(messages, fun) do
-      Process.sleep(1)
-      await_message(pid, fun)
-    end
+    Poll.eventually(
+      fn ->
+        {:messages, messages} = Process.info(pid, :messages)
+        Enum.any?(messages, fun)
+      end,
+      message: "the message is not in the mailbox of #{inspect(pid)}"
+    )
   end
 
   defp close(model, system) do

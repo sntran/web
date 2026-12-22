@@ -11,6 +11,7 @@ defmodule Web.ReadableByteStreamTeeTest do
   alias Web.ReadableStreamBYOBReader, as: BYOBReader
   alias Web.ReadableStreamBYOBRequest, as: Request
   alias Web.ReadableStreamDefaultReader, as: Reader
+  alias Web.Test.Poll
   alias Web.Uint8Array
 
   # A byte stream with no callbacks, its controller, and its two branches.
@@ -51,27 +52,20 @@ defmodule Web.ReadableByteStreamTeeTest do
   # The read of a branch is a pull of the branch, then a message to the tee
   # process, then a BYOB read of the stream. The request of the stream comes
   # after these steps of other processes.
-  defp await_request(controller, attempts \\ 200) do
-    case Controller.byob_request(controller) do
-      %Request{} = request ->
-        request
-
-      nil when attempts > 0 ->
-        Process.sleep(5)
-        await_request(controller, attempts - 1)
-    end
+  defp await_request(controller) do
+    Poll.eventually(fn -> Controller.byob_request(controller) end,
+      message: "the stream has no BYOB request"
+    )
   end
 
   # Waits until the process has a message.
-  defp await_message(pid, attempts \\ 200) do
-    case Process.info(pid, :message_queue_len) do
-      {:message_queue_len, 0} when attempts > 0 ->
-        Process.sleep(5)
-        await_message(pid, attempts - 1)
-
-      {:message_queue_len, count} when count > 0 ->
-        :ok
-    end
+  defp await_message(pid) do
+    Poll.eventually(
+      fn ->
+        match?({:message_queue_len, count} when count > 0, Process.info(pid, :message_queue_len))
+      end,
+      message: "the process has no message"
+    )
   end
 
   defp assert_down(pid) do

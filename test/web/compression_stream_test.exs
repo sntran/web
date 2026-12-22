@@ -11,6 +11,7 @@ defmodule Web.CompressionPBTTest do
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultController
   alias Web.ReadableStreamDefaultReader
+  alias Web.Test.Poll
   alias Web.Uint8Array
   alias Web.WritableStream
   alias Web.WritableStreamDefaultWriter
@@ -441,10 +442,10 @@ defmodule Web.CompressionPBTTest do
       # space.
       waiter = Task.async(fn -> ReadableStreamDefaultController.wait_for_capacity(ctrl) end)
 
-      assert wait_until(2_000, fn ->
-               :queue.len(:gen_statem.call(pid, :get_slots).enqueue_waiters) >= 1
-             end),
-             "Waiter did not park in enqueue_waiters within 2s"
+      Poll.eventually(
+        fn -> :queue.len(:gen_statem.call(pid, :get_slots).enqueue_waiters) >= 1 end,
+        message: "the waiter is not in the queue enqueue_waiters"
+      )
 
       _read = start_read(cs)
       assert :ok == Task.await(waiter, 2_000)
@@ -460,10 +461,9 @@ defmodule Web.CompressionPBTTest do
 
       Web.Stream.terminate(pid, :close)
 
-      assert wait_until(2_000, fn ->
-               Web.ReadableStream.__get_slots__(pid).state == :closed
-             end),
-             "stream did not transition to :closed in time"
+      Poll.eventually(fn -> Web.ReadableStream.__get_slots__(pid).state == :closed end,
+        message: "the stream is not closed"
+      )
 
       assert :ok == ReadableStreamDefaultController.wait_for_capacity(ctrl)
     end
@@ -487,10 +487,10 @@ defmodule Web.CompressionPBTTest do
       waiter = Task.async(fn -> ReadableStreamDefaultController.wait_for_capacity(ctrl) end)
 
       # Give the waiter time to register in enqueue_waiters.
-      assert wait_until(2_000, fn ->
-               :queue.len(:gen_statem.call(pid, :get_slots).enqueue_waiters) >= 1
-             end),
-             "Waiter did not park in enqueue_waiters within 2s"
+      Poll.eventually(
+        fn -> :queue.len(:gen_statem.call(pid, :get_slots).enqueue_waiters) >= 1 end,
+        message: "the waiter is not in the queue enqueue_waiters"
+      )
 
       # Error the stream — enqueue_error_actions replies {:error, _} to the waiter.
       Web.ReadableStream.error(pid, :test_error)
@@ -626,31 +626,10 @@ defmodule Web.CompressionPBTTest do
   # Waits until the transform waits for space on the readable side. Then
   # the stream does no more work before a read.
   defp wait_for_full_readable_side(pid) do
-    assert wait_until(2_000, fn ->
-             not :queue.is_empty(ReadableStream.__get_slots__(pid).enqueue_waiters)
-           end)
-  end
-
-  # Polls `predicate.()` every 10 ms until it returns truthy or `timeout_ms` expires.
-  # Returns true if the predicate became truthy; false if the deadline was reached.
-  defp wait_until(timeout_ms, predicate) do
-    deadline = System.monotonic_time(:millisecond) + timeout_ms
-    do_wait_until(deadline, predicate)
-  end
-
-  defp do_wait_until(deadline, predicate) do
-    if predicate.() do
-      true
-    else
-      now = System.monotonic_time(:millisecond)
-
-      if now >= deadline do
-        false
-      else
-        Process.sleep(10)
-        do_wait_until(deadline, predicate)
-      end
-    end
+    Poll.eventually(
+      fn -> not :queue.is_empty(ReadableStream.__get_slots__(pid).enqueue_waiters) end,
+      message: "the transform does not wait for space on the readable side"
+    )
   end
 end
 

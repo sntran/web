@@ -9,6 +9,7 @@ defmodule Web.PipeBatchTest do
 
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultController
+  alias Web.Test.Poll
   alias Web.WritableStream
 
   # A source with the chunks in its queue, and closed.
@@ -26,20 +27,12 @@ defmodule Web.PipeBatchTest do
 
     # The start callback runs in the worker of the stream: the test waits
     # until the queue has each chunk.
-    eventually(fn -> queued(source) == length(chunks) end)
+    Poll.eventually(fn -> queued(source) == length(chunks) end)
     source
   end
 
   defp queued(stream) do
     stream.controller_pid |> ReadableStream.__get_slots__() |> Map.get(:queue) |> :queue.len()
-  end
-
-  defp eventually(fun, attempts \\ 200) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && eventually(fun, attempts - 1)
-    end
   end
 
   test "writes each chunk in the sequence of the source" do

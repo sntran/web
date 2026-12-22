@@ -10,6 +10,7 @@ defmodule Web.ReadableStreamPropertyTest do
   alias Web.ReadableStreamDefaultController
   alias Web.ReadableStreamDefaultReader
   alias Web.Response
+  alias Web.Test.Poll
   alias Web.TransformStream
 
   defp chunks, do: list_of(binary(max_length: 8), max_length: 12)
@@ -263,22 +264,15 @@ defmodule Web.ReadableStreamPropertyTest do
 
   # Waits until the stream does not pull, and cannot start a pull before a
   # read: its queue is full. A pull sends its message before it ends, thus
-  # the test has the messages of all the pulls. The limit is 2 seconds for a
-  # busy machine.
-  defp wait_for_idle(pid, attempts \\ 200) do
-    slots = ReadableStream.__get_slots__(pid)
-
-    cond do
-      not slots.pulling and slots.desired_size <= 0 ->
-        :ok
-
-      attempts > 1 ->
-        Process.sleep(10)
-        wait_for_idle(pid, attempts - 1)
-
-      true ->
-        flunk("The stream did not stop to pull in the time limit.")
-    end
+  # the test has the messages of all the pulls.
+  defp wait_for_idle(pid) do
+    Poll.eventually(
+      fn ->
+        slots = ReadableStream.__get_slots__(pid)
+        not slots.pulling and slots.desired_size <= 0
+      end,
+      message: "the stream did not stop its pulls"
+    )
   end
 
   defp count_pulls(ref, count \\ 0) do

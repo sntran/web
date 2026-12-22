@@ -41,6 +41,7 @@ defmodule Web.TLA.LazyStreamConformanceTest do
   alias Web.Internal.LazyStream
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultReader
+  alias Web.Test.Poll
   alias Web.Test.SpecModel
   alias Web.Uint8Array
 
@@ -540,7 +541,7 @@ defmodule Web.TLA.LazyStreamConformanceTest do
       # the copy finds that its process stopped.
       copy = start_copy(lazy, :read)
       assert_receive {:kept, ^pid}, 2_000
-      wait_until(fn -> calls?(copy) end)
+      Poll.eventually(fn -> calls?(copy) end)
       true = :erlang.suspend_process(copy)
       kill(pid)
       other = start_copy(lazy, :process)
@@ -763,11 +764,12 @@ defmodule Web.TLA.LazyStreamConformanceTest do
 
     test "registers itself in the state starting, and a claim after the state readable stops it" do
       {lazy, continued} = continued_start()
+      monitor = Process.monitor(continued)
       assert LazyStream.take(lazy) == {:ok, "hello"}
-      wait_until(fn -> not Process.alive?(continued) end)
+      assert_receive {:DOWN, ^monitor, :process, ^continued, _reason}, 5_000
 
       # Some time later, the registry has no key for the process.
-      wait_until(fn -> Registry.lookup(LazyStream.registry(), lazy.ref) == [] end)
+      Poll.eventually(fn -> Registry.lookup(LazyStream.registry(), lazy.ref) == [] end)
     end
 
     test "registers itself in the state starting, and a read after the state readable stops it" do
@@ -1134,6 +1136,7 @@ defmodule Web.TLA.LazyStreamConformanceTest do
       end)
 
     assert_receive {:at_step, pid}, 2_000
+    monitor = Process.monitor(pid)
 
     case victim do
       :copy -> kill(first)
@@ -1141,7 +1144,7 @@ defmodule Web.TLA.LazyStreamConformanceTest do
     end
 
     # The lifetime rules stop a process whose owner stopped.
-    wait_until(fn -> not Process.alive?(pid) end)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}, 5_000
     second = start_copy(lazy, :read)
 
     if step in [:read, :disturbed] do
@@ -1164,7 +1167,7 @@ defmodule Web.TLA.LazyStreamConformanceTest do
   defp stop_in_start(victim, first, _starter, lazy) do
     if victim == :copy, do: kill(first), else: :erlang.suspend_process(first)
     second = start_copy(lazy, :read)
-    wait_until(fn -> waits_for_down?(second) end)
+    Poll.eventually(fn -> waits_for_down?(second) end)
     second
   end
 
@@ -1386,14 +1389,6 @@ defmodule Web.TLA.LazyStreamConformanceTest do
     {:dictionary, dictionary} = Process.info(pid, :dictionary)
     {:"$ancestors", [parent | _ancestors]} = List.keyfind(dictionary, :"$ancestors", 0)
     parent
-  end
-
-  defp wait_until(fun, attempts \\ 200) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && wait_until(fun, attempts - 1)
-    end
   end
 
   # ---------------------------------------------------------------------------

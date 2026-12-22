@@ -4,6 +4,7 @@ defmodule Web.WritableStreamTest do
   import Web.Test.Dynamic, only: [dynamic: 1]
   use ExUnitProperties
 
+  alias Web.Test.Poll
   alias Web.Test.StreamEngine
   alias Web.TypeError
   alias Web.WritableStream
@@ -32,7 +33,11 @@ defmodule Web.WritableStreamTest do
       })
 
     assert_receive {:controller_size, 1}
-    assert_wait(fn -> WritableStream.__get_slots__(stream.controller_pid).state == :errored end)
+
+    Poll.eventually(fn ->
+      WritableStream.__get_slots__(stream.controller_pid).state == :errored
+    end)
+
     assert StreamEngine.desired_size(stream) == nil
   end
 
@@ -48,7 +53,10 @@ defmodule Web.WritableStreamTest do
       })
 
     assert_receive {:start_ok, 1}
-    assert_wait(fn -> WritableStream.__get_slots__(stream.controller_pid).state == :writable end)
+
+    Poll.eventually(fn ->
+      WritableStream.__get_slots__(stream.controller_pid).state == :writable
+    end)
   end
 
   test "default sink callbacks fall back to ok" do
@@ -157,7 +165,7 @@ defmodule Web.WritableStreamTest do
 
     write_b = Task.async(fn -> StreamEngine.write(pid, owner_pid, "b") end)
 
-    assert_wait(fn ->
+    Poll.eventually(fn ->
       WritableStream.__get_slots__(pid).queued_write_requests
       |> :queue.len()
       |> Kernel.==(1)
@@ -165,7 +173,7 @@ defmodule Web.WritableStreamTest do
 
     close_task = Task.async(fn -> StreamEngine.close(pid, owner_pid) end)
 
-    assert_wait(fn ->
+    Poll.eventually(fn ->
       slots = WritableStream.__get_slots__(pid)
       slots.state == :closing and not is_nil(slots.pending_close_request)
     end)
@@ -206,20 +214,20 @@ defmodule Web.WritableStreamTest do
 
     write_b = Task.async(fn -> StreamEngine.write(pid, owner_pid, "b") end)
 
-    assert_wait(fn ->
+    Poll.eventually(fn ->
       WritableStream.__get_slots__(pid).queued_write_requests
       |> :queue.len()
       |> Kernel.==(1)
     end)
 
     ready_task = Task.async(fn -> StreamEngine.ready(pid, owner_pid) end)
-    assert_wait(fn -> :queue.len(WritableStream.__get_slots__(pid).ready_waiters) == 1 end)
+    Poll.eventually(fn -> :queue.len(WritableStream.__get_slots__(pid).ready_waiters) == 1 end)
 
     # A close fulfils the promise `ready`, as WritableStreamClose specifies.
     close_task = Task.async(fn -> StreamEngine.close(pid, owner_pid) end)
     assert {:ok, :ok} = Task.yield(ready_task, 1_000)
 
-    assert_wait(fn ->
+    Poll.eventually(fn ->
       slots = WritableStream.__get_slots__(pid)
       slots.state == :closing and not is_nil(slots.pending_close_request)
     end)
@@ -387,7 +395,7 @@ defmodule Web.WritableStreamTest do
     assert_receive {:abort_finished, :slow_boom}
     assert {:ok, :ok} = Task.yield(abort_task, 500)
 
-    assert_wait(fn ->
+    Poll.eventually(fn ->
       slots = WritableStream.__get_slots__(stream.controller_pid)
       is_nil(slots.active_operation) and is_nil(slots.task_ref)
     end)
@@ -406,7 +414,7 @@ defmodule Web.WritableStreamTest do
     assert %RuntimeError{message: "abort failed"} =
              catch_exit(await(WritableStreamDefaultWriter.abort(raised_writer, :boom)))
 
-    assert_wait(fn ->
+    Poll.eventually(fn ->
       slots = WritableStream.__get_slots__(raised_stream.controller_pid)
       slots.state == :errored and slots.error_reason == :boom and is_nil(slots.active_operation)
     end)
@@ -425,7 +433,7 @@ defmodule Web.WritableStreamTest do
     assert catch_exit(await(WritableStreamDefaultWriter.abort(thrown_writer, :boom))) ==
              :abort_thrown
 
-    assert_wait(fn ->
+    Poll.eventually(fn ->
       slots = WritableStream.__get_slots__(thrown_stream.controller_pid)
       slots.state == :errored and slots.error_reason == :boom and is_nil(slots.active_operation)
     end)
@@ -448,7 +456,7 @@ defmodule Web.WritableStreamTest do
     rejected_start_stream =
       WritableStream.new(%{start: fn _controller -> Web.Promise.reject(:start_rejected) end})
 
-    assert_wait(fn ->
+    Poll.eventually(fn ->
       WritableStream.__get_slots__(rejected_start_stream.controller_pid).state == :errored
     end)
 
@@ -488,7 +496,7 @@ defmodule Web.WritableStreamTest do
 
     assert_receive :writer_locked
 
-    assert_wait(fn ->
+    Poll.eventually(fn ->
       WritableStream.__get_slots__(writer_lock_stream.controller_pid).writer_pid == nil
     end)
 
@@ -556,7 +564,7 @@ defmodule Web.WritableStreamTest do
     close_task =
       Task.async(fn -> StreamEngine.close(closing_stream.controller_pid, owner_pid) end)
 
-    assert_wait(fn ->
+    Poll.eventually(fn ->
       WritableStream.__get_slots__(closing_stream.controller_pid).state == :closing
     end)
 
@@ -568,7 +576,7 @@ defmodule Web.WritableStreamTest do
         StreamEngine.abort(closing_stream.controller_pid, owner_pid, :closing_abort)
       end)
 
-    assert_wait(fn ->
+    Poll.eventually(fn ->
       WritableStream.__get_slots__(closing_stream.controller_pid).state == :erroring
     end)
 
@@ -576,7 +584,7 @@ defmodule Web.WritableStreamTest do
     send(sink_pid, :continue)
     assert {:ok, :ok} = Task.yield(abort_task, 1_000)
 
-    assert_wait(fn ->
+    Poll.eventually(fn ->
       WritableStream.__get_slots__(closing_stream.controller_pid).state == :errored
     end)
 
@@ -588,7 +596,7 @@ defmodule Web.WritableStreamTest do
     errored_writer = WritableStream.get_writer(errored_stream)
     assert :ok = await(WritableStreamDefaultWriter.abort(errored_writer, :boom))
 
-    assert_wait(fn ->
+    Poll.eventually(fn ->
       WritableStream.__get_slots__(errored_stream.controller_pid).state == :errored
     end)
 
@@ -638,7 +646,11 @@ defmodule Web.WritableStreamTest do
            end)
 
     assert {:ok, :ok} = Task.yield(abort_task, 2_000)
-    assert_wait(fn -> WritableStream.__get_slots__(stream.controller_pid).state == :errored end)
+
+    Poll.eventually(fn ->
+      WritableStream.__get_slots__(stream.controller_pid).state == :errored
+    end)
+
     # The writer keeps its lock on the errored stream, as in the Streams
     # Standard.
     assert StreamEngine.writer_locked?(stream.controller_pid) == true
@@ -709,20 +721,5 @@ defmodule Web.WritableStreamTest do
   catch
     :exit, %TypeError{message: msg} -> {:type_error, msg}
     :exit, reason -> {:rejected, reason}
-  end
-
-  defp assert_wait(fun, attempts \\ 20)
-
-  defp assert_wait(fun, attempts) when attempts > 0 do
-    if fun.() do
-      assert true
-    else
-      Process.sleep(25)
-      assert_wait(fun, attempts - 1)
-    end
-  end
-
-  defp assert_wait(_fun, 0) do
-    flunk("condition was not met in time")
   end
 end

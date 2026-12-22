@@ -11,6 +11,7 @@ defmodule Web.WritableStreamAbortListenerTest do
 
   alias Web.AbortSignal
   alias Web.EventTarget
+  alias Web.Test.Poll
   alias Web.Test.Signals
   alias Web.TypeError
   alias Web.WritableStream
@@ -39,7 +40,8 @@ defmodule Web.WritableStreamAbortListenerTest do
     assert_receive {:controller, controller}
 
     # The stream handled the end of `start`.
-    if started, do: eventually(fn -> slots(stream.controller_pid).active_operation == nil end)
+    if started,
+      do: Poll.eventually(fn -> slots(stream.controller_pid).active_operation == nil end)
 
     %{
       stream: stream,
@@ -52,15 +54,6 @@ defmodule Web.WritableStreamAbortListenerTest do
   defp listen(signal, fun), do: EventTarget.add_event_listener(signal, "abort", fun)
 
   defp slots(pid), do: WritableStream.__get_slots__(pid)
-
-  defp eventually(fun) do
-    if fun.() do
-      :ok
-    else
-      Process.sleep(1)
-      eventually(fun)
-    end
-  end
 
   describe "an abort from a listener of the signal" do
     test "of a stream that started: the stream has the reason of the listener" do
@@ -140,11 +133,12 @@ defmodule Web.WritableStreamAbortListenerTest do
 
       # The listener sends the close to a stream that is suspended. The
       # process that suspends the stream lets it continue when the next
-      # request of the abort comes.
+      # request of the abort comes. It is linked to the listener: when its
+      # poll fails, the test fails.
       listen(signal, fn ->
         listener = self()
 
-        spawn(fn ->
+        spawn_link(fn ->
           true = :erlang.suspend_process(pid)
           send(listener, :suspended)
           resume_at_next_request(pid)
@@ -166,14 +160,15 @@ defmodule Web.WritableStreamAbortListenerTest do
   # Lets the suspended stream continue when it has a request of the abort
   # after the close of the listener.
   defp resume_at_next_request(pid) do
-    {:messages, messages} = Process.info(pid, :messages)
+    Poll.eventually(
+      fn ->
+        {:messages, messages} = Process.info(pid, :messages)
+        Enum.any?(messages, &next_request?/1)
+      end,
+      message: "the stream has no request of the abort"
+    )
 
-    if Enum.any?(messages, &next_request?/1) do
-      true = :erlang.resume_process(pid)
-    else
-      Process.sleep(1)
-      resume_at_next_request(pid)
-    end
+    true = :erlang.resume_process(pid)
   end
 
   defp next_request?({:"$gen_call", _from, request}),
@@ -198,7 +193,7 @@ defmodule Web.WritableStreamAbortListenerTest do
         # stream has the result of the write.
         listen(Controller.signal(controller), fn ->
           send(worker, :stop)
-          eventually(fn -> has_result?(slots(pid)) end)
+          send(test, {:result_held, poll_in_listener(fn -> has_result?(slots(pid)) end)})
         end)
 
         send(test, :writing)
@@ -216,6 +211,8 @@ defmodule Web.WritableStreamAbortListenerTest do
       assert_receive :writing
 
       abort = Writer.abort(writer, :e)
+      assert_received {:result_held, outcome}
+      assert outcome == :ok
       assert rejection(write) == :stopped
       assert await(abort) == :ok
       assert_received {:abort, :e}
@@ -226,6 +223,17 @@ defmodule Web.WritableStreamAbortListenerTest do
   # The stream keeps the result of a callback, or it handled it.
   defp has_result?(%{abort_window: %{held: [_ | _]}}), do: true
   defp has_result?(%{state: state}), do: state == :errored
+
+  # The dispatch of an event reports the exception of a listener, and then
+  # continues: a failure of a poll in a listener does not stop the test.
+  # Thus the listener gives the outcome of the poll to the test, and the
+  # test examines it.
+  defp poll_in_listener(fun) do
+    Poll.eventually(fun)
+    :ok
+  rescue
+    error in ExUnit.AssertionError -> {:failed, error.message}
+  end
 
   describe "a caller that stops" do
     test "in a listener: the stream does the abort with no caller" do
@@ -252,15 +260,18 @@ defmodule Web.WritableStreamAbortListenerTest do
 
       listen(signal, fn ->
         :ok = Controller.error(controller, :boom)
-        eventually(fn -> slots(pid).state == :errored end)
+        send(test, {:errored, poll_in_listener(fn -> slots(pid).state == :errored end)})
         Signals.kill_self()
       end)
 
       {caller, monitor} = spawn_monitor(fn -> Writer.abort(writer, :e) end)
+      # The poll of the listener has the time limit 5 seconds.
+      assert_receive {:errored, outcome}, 6_000
+      assert outcome == :ok
       assert_receive {:DOWN, ^monitor, :process, ^caller, :killed}
 
       assert rejection(Writer.closed(writer)) == :boom
-      eventually(fn -> slots(pid).abort_window == nil end)
+      Poll.eventually(fn -> slots(pid).abort_window == nil end)
       refute_received {:abort, _reason}
     end
   end
@@ -275,7 +286,7 @@ defmodule Web.WritableStreamAbortListenerTest do
       true = :erlang.suspend_process(pid)
       writer_abort = Task.async(fn -> rejection(Writer.abort(writer, :e)) end)
       stream_abort = Task.async(fn -> await(WritableStream.abort(stream, :e)) end)
-      eventually(fn -> requests(pid, {:abort_first_steps, :_, :e}) == 2 end)
+      Poll.eventually(fn -> requests(pid, {:abort_first_steps, :_, :e}) == 2 end)
       Process.exit(pid, :kill)
 
       assert %TypeError{} = Task.await(writer_abort)

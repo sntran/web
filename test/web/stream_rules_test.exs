@@ -14,6 +14,7 @@ defmodule Web.StreamRulesTest do
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultController
   alias Web.ReadableStreamDefaultReader
+  alias Web.Test.Poll
   alias Web.Test.Signals
   alias Web.Test.StreamEngine
   alias Web.TextEncoderStream
@@ -22,14 +23,6 @@ defmodule Web.StreamRulesTest do
   alias Web.TypeError
   alias Web.WritableStream
   alias Web.WritableStreamDefaultWriter
-
-  defp eventually(fun, attempts \\ 200) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && eventually(fun, attempts - 1)
-    end
-  end
 
   defp state(pid), do: ReadableStream.__get_slots__(pid).state
 
@@ -106,7 +99,10 @@ defmodule Web.StreamRulesTest do
           end
         end)
 
-      eventually(fn -> not :queue.is_empty(ReadableStream.__get_slots__(pid).read_requests) end)
+      Poll.eventually(fn ->
+        not :queue.is_empty(ReadableStream.__get_slots__(pid).read_requests)
+      end)
+
       Process.exit(pid, :kill)
 
       assert %TypeError{message: "This reader is no longer locked."} = Task.await(reading)
@@ -144,7 +140,7 @@ defmodule Web.StreamRulesTest do
       send(owner, :stop)
 
       # The stream waits the usual 5 seconds for a process that got it.
-      eventually(fn -> ReadableStream.__get_slots__(pid).lifetime_timer == 5_000 end)
+      Poll.eventually(fn -> ReadableStream.__get_slots__(pid).lifetime_timer == 5_000 end)
       Web.Stream.stop(pid)
     end
   end
@@ -385,7 +381,7 @@ defmodule Web.StreamRulesTest do
       pipe = ReadableStream.pipe_to(source, sink, signal: controller.signal)
 
       # The read of the pipe waits for a chunk that does not come.
-      eventually(fn ->
+      Poll.eventually(fn ->
         {:readable, data} = :sys.get_state(source.controller_pid)
         :queue.len(data.read_requests) == 1
       end)
@@ -430,7 +426,7 @@ defmodule Web.StreamRulesTest do
           Process.exit(sink.controller_pid, :the_destination_failed)
           Process.exit(write_process, :kill)
 
-          eventually(fn -> not ReadableStream.locked?(source) end)
+          Poll.eventually(fn -> not ReadableStream.locked?(source) end)
 
           # Wait for the end of the pipe. Then a call makes the source
           # handle the messages of the pipe.
@@ -449,8 +445,9 @@ defmodule Web.StreamRulesTest do
   describe "a tee" do
     test "whose process stopped has a complete cancel" do
       {:ok, tee} = ReadableStreamTee.start(ReadableStream.new().controller_pid)
+      monitor = Process.monitor(tee)
       Process.exit(tee, :kill)
-      eventually(fn -> not Process.alive?(tee) end)
+      assert_receive {:DOWN, ^monitor, :process, ^tee, :killed}, 5_000
 
       assert :ok = await(ReadableStreamTee.cancel(tee, 1, :late))
     end

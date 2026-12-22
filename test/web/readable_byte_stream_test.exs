@@ -15,6 +15,7 @@ defmodule Web.ReadableByteStreamTest do
   alias Web.ReadableStreamBYOBReader, as: BYOBReader
   alias Web.ReadableStreamBYOBRequest, as: Request
   alias Web.ReadableStreamDefaultReader, as: Reader
+  alias Web.Test.Poll
   alias Web.Test.StreamEngine
   alias Web.TextDecoderStream
   alias Web.TypeError
@@ -861,15 +862,10 @@ defmodule Web.ReadableByteStreamTest do
 
   # The end of a pull is a message of the worker of the stream. A pull that
   # follows starts in the same step as the end.
-  defp await_end_of_pull(pid, attempts \\ 200) do
-    case ReadableStream.__get_slots__(pid).pulling do
-      false ->
-        :ok
-
-      true when attempts > 0 ->
-        Process.sleep(5)
-        await_end_of_pull(pid, attempts - 1)
-    end
+  defp await_end_of_pull(pid) do
+    Poll.eventually(fn -> not ReadableStream.__get_slots__(pid).pulling end,
+      message: "the pull of the stream does not end"
+    )
   end
 
   # A chunk that fits into the view of the request is the response. A larger

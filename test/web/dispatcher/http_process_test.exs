@@ -373,6 +373,7 @@ defmodule Web.Dispatcher.HTTPProcessTest do
       assert Web.Uint8Array.to_binary(chunk) == "data"
 
       Process.exit(task.pid, :kill)
+      assert_down(task.pid)
       assert_receive {:http_server_gate, ^port, server}, 5_000
       send(server, :go)
       assert %{value: rest} = Web.await(Web.ReadableStreamDefaultReader.read(reader))

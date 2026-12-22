@@ -10,6 +10,7 @@ defmodule Web.EventTargetLifetimeTest do
   alias Web.Event
   alias Web.EventTarget
   alias Web.Internal.EventTarget.Listeners
+  alias Web.Test.Poll
   alias Web.Test.Signals
 
   @linger 50
@@ -43,15 +44,6 @@ defmodule Web.EventTargetLifetimeTest do
     monitor = Process.monitor(pid)
     refute_receive {:DOWN, ^monitor, :process, ^pid, _reason}, time
     Process.demonitor(monitor, [:flush])
-  end
-
-  # Examines `fun` until it gives true.
-  defp eventually(fun, attempts \\ 100) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(10) && eventually(fun, attempts - 1)
-    end
   end
 
   test "a target stops after its owner stopped and its last listener went away" do
@@ -93,7 +85,9 @@ defmodule Web.EventTargetLifetimeTest do
         AbortSignal.onabort(signal, fn -> :ok end)
       end)
 
-      eventually(fn -> Listeners.empty?(:sys.get_state(object.pid).listeners) end)
+      # The process of the object removes the listeners when it gets the
+      # stop of the short process from its monitor.
+      Poll.eventually(fn -> Listeners.empty?(:sys.get_state(object.pid).listeners) end)
     end
 
     assert AbortSignal.onabort(signal) == nil
@@ -126,7 +120,13 @@ defmodule Web.EventTargetLifetimeTest do
       end)
 
     assert_down(other)
-    eventually(fn -> Enum.map(Signals.dependents(source.pid), & &1.pid) == [dependent_pid] end)
+
+    Poll.eventually(
+      fn -> Enum.map(Signals.dependents(source.pid), & &1.pid) == [dependent_pid] end,
+      message: fn ->
+        "the source has the dependent signals #{inspect(Signals.dependents(source.pid))}"
+      end
+    )
 
     # The dependent signal with no listener stops, and then the source.
     EventTarget.remove_event_listener(dependent, "abort", listener)
@@ -137,7 +137,7 @@ defmodule Web.EventTargetLifetimeTest do
   test "a blob URL is revoked when the process that made it stops" do
     url = in_short_process(fn -> Web.URL.create_object_url(Web.Blob.new(["a"])) end)
 
-    eventually(fn ->
+    Poll.eventually(fn ->
       match?({:rejected, %Web.TypeError{}}, Web.Promise.wait(Web.fetch(url)))
     end)
   end

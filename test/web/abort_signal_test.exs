@@ -342,15 +342,15 @@ defmodule Web.AbortSignalTest do
     assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}, 1_000
   end
 
+  # Waits for the message of the abort, or for the stop of the process of
+  # the signal.
   defp wait_for_abort({:error, :aborted} = result), do: result
 
   defp wait_for_abort({:ok, subscription}) do
-    Enum.reduce_while(1..20, :ok, fn _, _ ->
-      case Web.AbortSignal.receive_abort(subscription, 25, true) do
-        :ok -> {:cont, :ok}
-        {:error, :aborted, _reason} -> {:halt, {:error, :aborted}}
-      end
-    end)
+    case Web.AbortSignal.receive_abort(subscription, 5_000, true) do
+      {:error, :aborted, _reason} -> {:error, :aborted}
+      :ok -> flunk("the signal did not abort in 5000 ms")
+    end
   after
     Web.AbortSignal.unsubscribe(subscription)
   end

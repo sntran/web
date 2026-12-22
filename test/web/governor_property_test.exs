@@ -6,6 +6,7 @@ defmodule Web.GovernorPropertyTest do
   alias Web.CountingGovernor
   alias Web.GovernorToken
   alias Web.Promise
+  alias Web.Test.Poll
 
   @clients [:a, :b, :c]
 
@@ -175,36 +176,22 @@ defmodule Web.GovernorPropertyTest do
     }
   end
 
-  # A machine that is busy can make the processes slow, thus the limit of
-  # the tries is large.
-  defp assert_same(governor, clients, model, attempts \\ 1_000) do
+  # The grants and the stops come to the clients after some time: the
+  # comparison waits for them.
+  defp assert_same(governor, clients, model) do
     expected = %{model | queue: length(model.queue)}
-    real = real_state(governor, clients, model)
 
-    cond do
-      real == expected ->
-        :ok
-
-      attempts == 0 ->
-        flunk("the governor has #{inspect(real)}, but the model has #{inspect(expected)}")
-
-      true ->
-        Process.sleep(2)
-        assert_same(governor, clients, model, attempts - 1)
-    end
+    Poll.eventually(fn -> real_state(governor, clients, model) == expected end,
+      message: fn ->
+        "the governor has #{inspect(real_state(governor, clients, model))}, " <>
+          "but the model has #{inspect(expected)}"
+      end
+    )
   end
 
   # ---------------------------------------------------------------------------
   # Properties
   # ---------------------------------------------------------------------------
-
-  defp wait_until(fun, attempts \\ 1_000) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(2) && wait_until(fun, attempts - 1)
-    end
-  end
 
   defp command do
     tuple({
@@ -285,7 +272,7 @@ defmodule Web.GovernorPropertyTest do
       assert :counters.get(counter, 1) == 0
 
       # The promise settles before the work releases its token.
-      wait_until(fn -> :sys.get_state(governor.pid).in_use == 0 end)
+      Poll.eventually(fn -> :sys.get_state(governor.pid).in_use == 0 end)
       Process.exit(governor.pid, :kill)
     end
   end

@@ -123,6 +123,21 @@ defmodule WebTest do
              |> await()
   end
 
+  test "use Web makes a module a handler, and also works outside the body of a module" do
+    assert [Web] in Keyword.get_values(UsingWeb.module_info(:attributes), :behaviour)
+
+    {response, _binding} =
+      Code.eval_string("""
+      use Web
+      await(Promise.resolve(Response.new("top")))
+      """)
+
+    assert %Web.Response{} = response
+
+    use Web
+    assert await(Promise.resolve(1)) == 1
+  end
+
   test "use Web aliases the public Web modules" do
     assert UsingWeb.aliases_work?()
   end

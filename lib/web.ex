@@ -22,7 +22,9 @@ defmodule Web do
   `use Web` imports the functions of this module, and adds an alias for
   each module of the API, for example `Request` for `Web.Request`.
   `Web.SyntaxError` has no alias: the alias would hide the `SyntaxError` of
-  Elixir. `use Web` also makes the module a handler: see "Handlers".
+  Elixir. In the body of a module, `use Web` also makes the module a
+  handler: see "Handlers". `use Web` also works in a function, in IEx, and
+  at the top of a script.
 
       defmodule MyApp.Status do
         use Web
@@ -201,8 +203,14 @@ defmodule Web do
   @optional_callbacks fetch: 2, connect: 2
 
   defmacro __using__(_opts) do
+    # Only the body of a module can have a behaviour: `use Web` also works
+    # in a function, in IEx, and at the top of a script.
+    behaviour =
+      if __CALLER__.module != nil and __CALLER__.function == nil,
+        do: quote(do: @behaviour(Web))
+
     quote do
-      @behaviour Web
+      unquote(behaviour)
 
       import Web,
         only: [

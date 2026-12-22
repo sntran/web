@@ -504,6 +504,8 @@ defmodule Web.ServerListenerTest do
       Web.Socket.close(client)
     end
 
+    # `:ssl` logs the alert of the listener as a notice.
+    @tag :capture_log
     test "gives no call when the handshake fails" do
       {listener, port} = listen(tls: tls_options([]))
       {connections, _socket} = Listener.parts(listener)

@@ -2671,7 +2671,9 @@ defmodule Web.FormDataTest do
           %{name: "after", value: "done"}
         ])
 
-      source = ReadableStream.from(byte_chunks(payload))
+      # The source has its process: the test tells it from the streams of
+      # the files.
+      source = ReadableStream.__with_process__(ReadableStream.from(byte_chunks(payload)))
       form = Web.FormData.parse(source, boundary)
       assert file_streams(form, source) == []
 

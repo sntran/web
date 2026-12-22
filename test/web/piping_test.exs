@@ -266,7 +266,7 @@ defmodule Web.PipingTest do
   end
 
   test "pipe_to/3 releases the reader lock when writer acquisition fails" do
-    source = ReadableStream.from(["x"])
+    source = ReadableStream.__with_process__(ReadableStream.from(["x"]))
     sink = WritableStream.new(%{})
     _writer = WritableStream.get_writer(sink)
 

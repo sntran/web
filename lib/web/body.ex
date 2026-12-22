@@ -470,8 +470,9 @@ defmodule Web.Body do
   # The steps of "consume body" that run before the function returns: the
   # check "unusable", and "get a reader". Returns `{:bytes, binary}` for a
   # body with its bytes in memory, `{:held, lazy}` for a body that a
-  # process holds, `{:reader, pid, lock}` for a stream process, or
-  # `{:error, reason}`.
+  # process holds, `{:enumerable, enumerable}` for a stream of
+  # `ReadableStream.from/1` with no process, `{:reader, pid, lock}` for a
+  # stream process, or `{:error, reason}`.
   defp acquire(nil), do: {:bytes, ""}
   defp acquire(body) when is_binary(body), do: {:bytes, body}
   defp acquire(body) when is_list(body), do: {:bytes, IO.iodata_to_binary(body)}
@@ -486,6 +487,9 @@ defmodule Web.Body do
 
       :held ->
         {:held, lazy}
+
+      {:enumerable, _enumerable} = source ->
+        source
 
       # A process that stopped before its first read gives the bytes to a
       # new take: see `Web.ReadableStream.__lock__/2`.
@@ -542,6 +546,8 @@ defmodule Web.Body do
   defp read_acquired({:bytes, binary}, _limit), do: {:ok, binary}
   defp read_acquired({:held, lazy}, _limit), do: LazyStream.take_held(lazy)
 
+  defp read_acquired({:enumerable, enumerable}, limit), do: read_enumerable(enumerable, limit)
+
   defp read_acquired({:reader, pid, lock}, limit),
     do: read_stream_chunks(pid, lock, [], 0, limit)
 
@@ -585,6 +591,35 @@ defmodule Web.Body do
       :error ->
         {:error, chunk_error()}
     end
+  end
+
+  # The chunks of a stream of `ReadableStream.from/1` with no process, in
+  # the process of the promise: the same checks as for the chunks of a
+  # stream process. A halt stops the enumerable, as the cancel of a stream
+  # process does. A failure of the enumerable is the error of the stream,
+  # as with a process: an exception for a raise, and the value for a throw
+  # or an exit.
+  defp read_enumerable(enumerable, limit) do
+    result =
+      Enum.reduce_while(enumerable, {[], 0}, fn chunk, {acc, size} ->
+        case Bytes.to_binary(chunk) do
+          {:ok, binary} when size + byte_size(binary) > limit ->
+            {:halt, {:failed, __size_error__(limit)}}
+
+          {:ok, binary} ->
+            {:cont, {[binary | acc], size + byte_size(binary)}}
+
+          :error ->
+            {:halt, {:failed, chunk_error()}}
+        end
+      end)
+
+    case result do
+      {:failed, error} -> {:error, error}
+      {acc, _size} -> {:ok, join_chunks(acc)}
+    end
+  catch
+    kind, reason -> {:error, Exception.normalize(kind, reason, __STACKTRACE__)}
   end
 
   # The read drops its chunks, and the stream gets a cancel with the error.

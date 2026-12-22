@@ -970,6 +970,17 @@ All notable changes to this project are documented in this file.
   `Web.TypeError`.
 
 ### Changed
+- `Web.ReadableStream.from/1` with an enumerable makes no process until a
+  read needs one. An enumeration of the stream (`Enum`), and a body
+  function such as `Web.Response.text/1`, run the enumerable in the
+  process of the read: each chunk costs no message. The stream is locked
+  during that read, and closed after it. A halt stops the enumerable, and
+  a failure of the enumerable is the error of the stream, as before. Each
+  other read, such as `get_reader/2`, a pipe, or `tee/1`, starts the
+  stream process, which runs the enumerable. Thus the code of the
+  enumerable must not use `self()`. A process that stops during its
+  enumeration leaves the stream locked. `tla/LazyStream.tla` has the
+  enumeration.
 - The QuickJS runner of WPT converts the WebIDL type
   `async_sequence<T>`, the argument of `ReadableStream.from()`. It calls
   the functions of a test with the `Reflect.apply` that it saves when it

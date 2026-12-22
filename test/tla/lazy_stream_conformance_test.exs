@@ -10,6 +10,12 @@ defmodule Web.TLA.LazyStreamConformanceTest do
   # compares the results and the two states. A second property does the
   # same with the array on a second node.
   #
+  # Two more properties do the same for the stream of an enumerable of
+  # `ReadableStream.from/1`, on this node and with the array on a second
+  # node. An enumeration takes the source with a claim, and keeps it for a
+  # later command: the copy runs the source to the end, or it stops before
+  # the end.
+  #
   # The tests of "a copy that stops during a stream read" stop a copy, its
   # starter, or the stream process at each step of a stream read, at a known
   # time. An abort signal holds a call of a step and tells it to the test:
@@ -47,6 +53,10 @@ defmodule Web.TLA.LazyStreamConformanceTest do
 
   @operations [:take, :take_chunks, :cancel, :tee, :proxy, :process, :read, :state]
 
+  # The operations of the stream of an enumerable. The functions `tee/1`,
+  # `proxy/1`, and `take_chunks/1` give only the state of such a stream.
+  @enumerable_operations [:take, :enumerate, :cancel, :process, :read, :state]
+
   # The values of the cell: see `Web.Internal.LazyStream`.
   @cell %{
     0 => "readable",
@@ -69,6 +79,12 @@ defmodule Web.TLA.LazyStreamConformanceTest do
     {"StreamKills = 0", "StreamKills = 20"},
     @all_ops
   ]
+  @enumerable_config List.replace_at(
+                       @model_config,
+                       3,
+                       {elem(@all_ops, 0),
+                        ~s(Ops = {"enumerate", "canceled", "locked", "read", "state"})}
+                     )
 
   # The model of the tests of a stop: a process can kill a starter or a
   # stream process one time.
@@ -83,7 +99,8 @@ defmodule Web.TLA.LazyStreamConformanceTest do
     proxy: "locked",
     process: "read",
     read: "read",
-    state: "state"
+    state: "state",
+    enumerate: "enumerate"
   }
 
   defp command do
@@ -95,9 +112,27 @@ defmodule Web.TLA.LazyStreamConformanceTest do
     ])
   end
 
+  defp enumerable_command do
+    frequency([
+      {8, tuple({constant(:operation), member_of(@enumerable_operations)})},
+      {2, constant(:read_held)},
+      {2, constant(:stop_holder)},
+      {2, constant(:finish_run)},
+      {1, constant(:stop_runner)},
+      {1, constant(:kill_stream)}
+    ])
+  end
+
   property "the copies do each operation as the specification permits" do
     check all(commands <- list_of(command(), max_length: 8), max_runs: 150) do
-      run_commands(commands, LazyStream.new({:bytes, "hello"}, nil), node())
+      run_commands(commands, LazyStream.new({:bytes, "hello"}, nil), node(), @model_config)
+    end
+  end
+
+  property "the copies of a stream of an enumerable do each operation as the specification permits" do
+    check all(commands <- list_of(enumerable_command(), max_length: 8), max_runs: 150) do
+      lazy = LazyStream.new({:enumerable, ["hello"]}, nil)
+      run_commands(commands, lazy, node(), @enumerable_config)
     end
   end
 
@@ -121,7 +156,23 @@ defmodule Web.TLA.LazyStreamConformanceTest do
         assert node(lazy.ref) == node
 
         try do
-          run_commands(commands, lazy, node)
+          run_commands(commands, lazy, node, @model_config)
+        after
+          :erpc.call(node, Agent, :stop, [agent])
+        end
+      end
+    end
+
+    property "the copies of a stream of an enumerable do each operation as the specification permits",
+             %{node: node} do
+      check all(commands <- list_of(enumerable_command(), max_length: 8), max_runs: 30) do
+        {:ok, agent} =
+          :erpc.call(node, Agent, :start, [LazyStream, :new, [{:enumerable, ["hello"]}, nil]])
+
+        lazy = :erpc.call(node, Agent, :get, [agent, Function, :identity, []])
+
+        try do
+          run_commands(commands, lazy, node, @enumerable_config)
         after
           :erpc.call(node, Agent, :stop, [agent])
         end
@@ -130,9 +181,9 @@ defmodule Web.TLA.LazyStreamConformanceTest do
   end
 
   # The copies are on this node. The array is on `node`.
-  defp run_commands(commands, lazy, node) do
-    system = %{lazy: lazy, node: node, copies: %{}, holders: [], given: 0}
-    model = SpecModel.start("LazyStream", @model_config)
+  defp run_commands(commands, lazy, node, config) do
+    system = %{lazy: lazy, node: node, copies: %{}, holders: [], runners: [], given: 0}
+    model = SpecModel.start("LazyStream", config)
 
     try do
       Enum.reduce(commands, {model, system}, fn command, {model, system} ->
@@ -158,6 +209,7 @@ defmodule Web.TLA.LazyStreamConformanceTest do
 
   # A process with a copy of the struct. It does its operation, and then it
   # keeps the stream process that it got, and its reader, until it stops.
+  # A copy that took the source of an enumerable runs it at `:finish`.
   defp start_copy(lazy, operation) do
     test = self()
 
@@ -176,6 +228,12 @@ defmodule Web.TLA.LazyStreamConformanceTest do
         {:ok, pid} = result
         send(test, {:result, self(), read_held(lazy, pid)})
         held_loop(test, lazy, result)
+
+      :finish ->
+        {:ok, enumerable} = result
+        chunks = Enum.to_list(enumerable)
+        :ok = LazyStream.end_enumeration(lazy)
+        send(test, {:result, self(), {:enumerated, Enum.join(chunks)}})
     end
   end
 
@@ -196,7 +254,15 @@ defmodule Web.TLA.LazyStreamConformanceTest do
     error in Web.TypeError -> {:raised, error.message}
   end
 
-  defp operate(:take, lazy), do: LazyStream.take(lazy)
+  # The source of an enumerable goes to the caller, which reads it.
+  defp operate(:take, lazy) do
+    case LazyStream.take(lazy) do
+      {:enumerable, enumerable} -> {:ok, Enum.join(enumerable)}
+      result -> result
+    end
+  end
+
+  defp operate(:enumerate, lazy), do: LazyStream.take_enumerable(lazy)
   defp operate(:take_chunks, lazy), do: LazyStream.take_chunks(lazy)
   defp operate(:tee, lazy), do: LazyStream.tee(lazy)
   defp operate(:proxy, lazy), do: LazyStream.proxy(lazy)
@@ -221,9 +287,11 @@ defmodule Web.TLA.LazyStreamConformanceTest do
     error in Web.TypeError -> {:raised, error.message}
   end
 
+  # The stream process of an enumerable gives its elements with no change.
   defp read_all(reader) do
     case Web.await(ReadableStreamDefaultReader.read(reader)) do
       %{done: true} -> []
+      %{value: chunk} when is_binary(chunk) -> [chunk | read_all(reader)]
       %{value: chunk} -> [Uint8Array.to_binary(chunk) | read_all(reader)]
     end
   end
@@ -259,7 +327,14 @@ defmodule Web.TLA.LazyStreamConformanceTest do
         model = model |> SpecModel.step!("Begin", [name, @spec_operation[operation]])
         model = settle(model, name, operation)
         check_result(model, name, operation, result)
-        {model, system |> record_holder(name, model) |> record_bytes(result)}
+
+        system =
+          system
+          |> record_holder(name, model)
+          |> record_runner(name, model)
+          |> record_bytes(result)
+
+        {model, system}
     end
   end
 
@@ -301,6 +376,35 @@ defmodule Web.TLA.LazyStreamConformanceTest do
     end
   end
 
+  # The last copy that took the source of an enumerable runs it to the end.
+  defp run(:finish_run, model, system) do
+    case system.runners do
+      [] ->
+        {model, system}
+
+      [name | runners] ->
+        pid = system.copies[name]
+        send(pid, :finish)
+        result = receive_result(pid)
+        model = SpecModel.step!(model, "Finish", [name])
+        check_result(model, name, :enumerate, result)
+        {model, %{system | runners: runners}}
+    end
+  end
+
+  # The last copy that took the source of an enumerable stops before the
+  # end. The stream stays locked.
+  defp run(:stop_runner, model, system) do
+    case system.runners do
+      [] ->
+        {model, system}
+
+      [name | runners] ->
+        kill(system.copies[name])
+        {SpecModel.step!(model, "CopyStop", [name]), %{system | runners: runners}}
+    end
+  end
+
   defp run(:kill_stream, model, system) do
     if SpecModel.enabled?(model, "StreamKill") do
       kill(stream_pid(system))
@@ -319,7 +423,7 @@ defmodule Web.TLA.LazyStreamConformanceTest do
 
     model = SpecModel.settle(model, actions)
 
-    if operation in [:take, :take_chunks, :tee, :proxy] and
+    if operation in [:take, :take_chunks, :tee, :proxy, :enumerate] and
          SpecModel.enabled?(model, "Drop", [name]),
        do: SpecModel.step!(model, "Drop", [name]),
        else: model
@@ -342,9 +446,10 @@ defmodule Web.TLA.LazyStreamConformanceTest do
 
   defp check_result(model, name, operation, result) do
     model_result =
-      if SpecModel.get(model, "cpc")[name] == "lock",
-        do: "lock",
-        else: SpecModel.get(model, "result")[name]
+      case SpecModel.get(model, "cpc")[name] do
+        step when step in ["lock", "run"] -> step
+        _other -> SpecModel.get(model, "result")[name]
+      end
 
     assert model_result in results(operation, result),
            "#{operation} of the copy #{name} gave #{inspect(result)}, " <>
@@ -367,6 +472,8 @@ defmodule Web.TLA.LazyStreamConformanceTest do
   defp results(:read, []), do: ["closed", "locked"]
   defp results(:read, {:raised, "ReadableStream is already locked"}), do: ["locked", "closed"]
   defp results(:read, {:raised, _not_available}), do: ["released", "failed"]
+  defp results(:enumerate, {:ok, ["hello"]}), do: ["run"]
+  defp results(:enumerate, {:enumerated, "hello"}), do: ["enumerated"]
   defp results(_operation, {:process, pid}) when is_pid(pid), do: ["process"]
 
   defp results(_operation, state) when state in [:readable, :consumed, :canceled, :locked, :gone],
@@ -376,6 +483,14 @@ defmodule Web.TLA.LazyStreamConformanceTest do
   defp record_holder(system, name, model) do
     if SpecModel.get(model, "cpc")[name] == "lock",
       do: %{system | holders: [name | system.holders]},
+      else: system
+  end
+
+  # A copy that took the source of an enumerable keeps it for a later
+  # command.
+  defp record_runner(system, name, model) do
+    if SpecModel.get(model, "cpc")[name] == "run",
+      do: %{system | runners: [name | system.runners]},
       else: system
   end
 
@@ -1048,6 +1163,82 @@ defmodule Web.TLA.LazyStreamConformanceTest do
       assert @cell[:atomics.get(lazy.ref, 1)] == SpecModel.get(model, "cell")
       kill(copy_c)
     end
+  end
+
+  # An enumeration of the stream of an enumerable, with the function
+  # `Enum.to_list/1`: the source runs in the process of the copy. A gate
+  # holds the source at its first element. Thus the test does the steps of
+  # a different copy while the copy runs the source.
+  describe "an enumeration of the stream of an enumerable" do
+    test "locks the stream while it runs the source, and the end closes the stream" do
+      {lazy, model, copy} = start_enumeration()
+
+      # A read of a different copy finds the lock.
+      assert_raise Web.TypeError, "ReadableStream is already locked", fn ->
+        ReadableStream.get_reader(%ReadableStream{lazy: lazy})
+      end
+
+      model =
+        model |> SpecModel.step!("Begin", ["b", "read"]) |> SpecModel.settle(internal("b", true))
+
+      assert SpecModel.get(model, "result")["b"] == "locked"
+      assert_spec_state(model, lazy)
+
+      # The source gives its last element.
+      {pid, monitor} = copy
+      send(pid, :go)
+      assert_receive {:DOWN, ^monitor, :process, ^pid, {:shutdown, ["hello"]}}
+      model = SpecModel.step!(model, "Finish", ["a"])
+      assert SpecModel.get(model, "result")["a"] == "enumerated"
+      assert SpecModel.get(model, "cell") == "consumed"
+      assert_spec_state(model, lazy)
+      refute ReadableStream.locked?(%ReadableStream{lazy: lazy})
+    end
+
+    test "keeps the lock when the copy stops while it runs the source" do
+      {lazy, model, {pid, monitor}} = start_enumeration()
+
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
+      model = SpecModel.step!(model, "CopyStop", ["a"])
+      assert SpecModel.get(model, "cell") == "locked"
+      assert_spec_state(model, lazy)
+      assert ReadableStream.locked?(%ReadableStream{lazy: lazy})
+    end
+  end
+
+  # Copy a enumerates the stream, and waits in the source at its first
+  # element.
+  defp start_enumeration do
+    test = self()
+
+    source =
+      Stream.map(["hello"], fn chunk ->
+        send(test, {:running, self()})
+
+        receive do
+          :go -> chunk
+        end
+      end)
+
+    lazy = LazyStream.new({:enumerable, source}, nil)
+    model = start_model([{elem(@all_ops, 0), ~s(Ops = {"enumerate", "read"})}])
+
+    {pid, _monitor} =
+      copy =
+      spawn_monitor(fn -> exit({:shutdown, Enum.to_list(%ReadableStream{lazy: lazy})}) end)
+
+    assert_receive {:running, ^pid}
+
+    model =
+      model
+      |> SpecModel.step!("Begin", ["a", "enumerate"])
+      |> SpecModel.settle(internal("a", false))
+
+    assert SpecModel.get(model, "cpc")["a"] == "run"
+    assert SpecModel.get(model, "cell") == "locked"
+    assert_spec_state(model, lazy)
+    {lazy, model, copy}
   end
 
   # The start of a stream process of the bytes, with the key of the stream:

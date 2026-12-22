@@ -23,7 +23,12 @@ defmodule Web.Internal.LazyStream do
   #     `fetch` body whose connection failed. Each read gets the error;
   #   * `{:held, pid}`: a process holds the bytes, or reads them. That is the
   #     process of a `fetch` request whose body was not complete when the
-  #     promise of `fetch` settled: see `Web.Dispatcher.HTTP`.
+  #     promise of `fetch` settled: see `Web.Dispatcher.HTTP`;
+  #   * `{:enumerable, enumerable}`: the source of `ReadableStream.from/1`.
+  #     A read of all the chunks in one process (an enumeration, or a body
+  #     function) runs the enumerable in that process: see
+  #     `take_enumerable/1`. The stream has no signal: with an ambient
+  #     signal, `ReadableStream.from/1` starts the stream process at once.
   #
   # The four problems of a stream with no process, and their solutions:
   #
@@ -62,6 +67,7 @@ defmodule Web.Internal.LazyStream do
           | {:view, Web.Uint8Array.t()}
           | {:error, term()}
           | {:held, pid()}
+          | {:enumerable, Enumerable.t()}
   @type t :: %__MODULE__{
           ref: :atomics.atomics_ref(),
           source: source(),
@@ -112,6 +118,17 @@ defmodule Web.Internal.LazyStream do
   @spec new(source(), AbortSignal.t() | nil) :: t()
   def new(source, signal \\ ambient_signal()) do
     %__MODULE__{ref: :atomics.new(1, signed: false), source: source, signal: abort_signal(signal)}
+  end
+
+  @doc """
+  Makes a stream with no process for the enumerable of
+  `ReadableStream.from/1`. Returns `nil` when the caller has an ambient
+  abort signal: the abort must error the stream, thus the stream needs
+  its process.
+  """
+  @spec enumerable(Enumerable.t()) :: t() | nil
+  def enumerable(enumerable) do
+    if abort_signal(ambient_signal()) == nil, do: new({:enumerable, enumerable}, nil)
   end
 
   # A request can have a signal in a different form, which cannot abort a
@@ -615,6 +632,13 @@ defmodule Web.Internal.LazyStream do
     )
   end
 
+  # The stream process of an enumerable takes one element at each pull, as
+  # the stream of `ReadableStream.from/1` with a process. The high water
+  # mark is 0: the first pull comes with the first read.
+  defp start_stream(%{source: {:enumerable, enumerable}} = lazy, :readable, owner) do
+    Web.ReadableStream.from_enumerable(enumerable, [owner: owner], registry_key: lazy.ref)
+  end
+
   # A read used the bytes, or a cancel came: the new process is a closed
   # stream that a read used. It closes itself at its first pull, which
   # comes at once: no step of the starter is necessary.
@@ -680,12 +704,20 @@ defmodule Web.Internal.LazyStream do
   of a body function of the Fetch Standard keeps its lock.
 
   Returns `{:ok, binary}`, `{:error, reason}` for an abort or a failure of
-  the body, `:held` for a source `{:held, pid}`, `:used` for a stream that
-  a read used, `:locked`, or `{:process, pid}` when the stream has a
-  process. After `:held`, `take_held/1` gives the bytes.
+  the body, `:held` for a source `{:held, pid}`, `{:enumerable,
+  enumerable}` for a source of `ReadableStream.from/1`, `:used` for a
+  stream that a read used, `:locked`, or `{:process, pid}` when the stream
+  has a process. After `:held`, `take_held/1` gives the bytes. The caller
+  reads the enumerable, and keeps the lock.
   """
   @spec take(t()) ::
-          {:ok, binary()} | {:error, term()} | :held | :used | :locked | {:process, pid()}
+          {:ok, binary()}
+          | {:error, term()}
+          | :held
+          | {:enumerable, Enumerable.t()}
+          | :used
+          | :locked
+          | {:process, pid()}
   def take(%__MODULE__{} = lazy) do
     case claim(lazy, :locked) do
       :ok -> take_source(lazy)
@@ -712,6 +744,41 @@ defmodule Web.Internal.LazyStream do
   # Standard. The holder got the abort, thus it gives no bytes.
   defp take_source(%{source: {:held, _holder}} = lazy) do
     with :ok <- check_signal(lazy), do: :held
+  end
+
+  defp take_source(%{source: {:enumerable, _enumerable} = source}), do: source
+
+  @doc """
+  Takes the source `{:enumerable, enumerable}` for an enumeration in the
+  calling process, with no process. The stream goes to the state
+  `:locked` before the function returns: the stream is locked while the
+  caller reads it, as for a reader of the Streams Standard. The caller
+  calls `end_enumeration/1` at the end. Returns `{:ok, enumerable}`, or
+  the state of a stream that a read used or that has a process. See
+  `tla/LazyStream.tla`.
+  """
+  @spec take_enumerable(t()) :: {:ok, Enumerable.t()} | state()
+  def take_enumerable(%__MODULE__{source: {:enumerable, enumerable}} = lazy) do
+    case claim(lazy, :locked) do
+      :ok -> {:ok, enumerable}
+      state -> state
+    end
+  end
+
+  @doc """
+  The end of an enumeration of `take_enumerable/1`: the last element, a
+  halt, or a failure. The state changes from `:locked` to `:consumed`:
+  the stream is closed, and has no lock, as after the end of an async
+  iterator of the Streams Standard. No other step changes the state
+  `:locked`, thus the change needs no compare. See `tla/LazyStream.tla`.
+  """
+  @spec end_enumeration(t()) :: :ok
+  def end_enumeration(%__MODULE__{ref: ref} = lazy) do
+    if local?(ref) do
+      :atomics.put(ref, 1, @consumed)
+    else
+      remote(lazy, :end_enumeration, [], :ok)
+    end
   end
 
   @doc """

@@ -560,14 +560,12 @@ defmodule Web.ServerListenerTest do
 
       assert kill(acceptor) == :killed
 
+      # The supervisor gives the stopped acceptor until its restart.
       Poll.eventually(fn ->
-        assert [{{Acceptor, 1}, pid, :worker, _modules}] =
-                 Enum.filter(
-                   Supervisor.which_children(listener),
-                   &match?({{Acceptor, _}, _, _, _}, &1)
-                 )
-
-        assert is_pid(pid) and pid != acceptor
+        match?(
+          [{{Acceptor, 1}, pid, :worker, _modules}] when is_pid(pid) and pid != acceptor,
+          Enum.filter(Supervisor.which_children(listener), &match?({{Acceptor, _}, _, _, _}, &1))
+        )
       end)
 
       client = Web.connect("127.0.0.1:#{port}")
@@ -621,7 +619,7 @@ defmodule Web.ServerListenerTest do
     test "an accepted socket of a peer that reset the connection has no remote address" do
       {client, accepted} = tcp_pair(linger: {true, 0})
       :ok = :gen_tcp.close(client)
-      Poll.eventually(fn -> assert {:error, _reason} = :inet.peername(accepted) end)
+      Poll.eventually(fn -> match?({:error, _reason}, :inet.peername(accepted)) end)
 
       socket = Web.Socket.__accept__(accepted, %{})
       assert %{remote_address: nil} = await(socket.opened)

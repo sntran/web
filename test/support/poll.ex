@@ -28,7 +28,9 @@ defmodule Web.Test.Poll do
 
   @doc """
   Calls `fun` until it returns a value that is not `nil` or `false`, and
-  returns that value.
+  returns that value. The function must return `false` for a state that
+  did not come, not raise: a raise, such as a failed `assert`, ends the
+  poll at once.
 
   When the value does not come in the time limit, the test fails. The
   last examination comes at the time limit or after it: thus a slow

@@ -18,6 +18,7 @@ defmodule Web.ProcessReportTest do
   alias Web.Dispatcher.HTTP.HTTP2
   alias Web.Dispatcher.HTTP.Pool
   alias Web.Test.HTTP2ScriptServer
+  alias Web.Test.Poll
   alias Web.Test.Signals
   alias Web.TestWebSocketServer, as: Server
 
@@ -104,9 +105,9 @@ defmodule Web.ProcessReportTest do
     test "shows no password of its URL" do
       # The `Request` constructor of the library refuses a URL with
       # credentials: the connection fails, and the process waits for
-      # `close/1`.
+      # `close/1`. The process connects after `new/2` returns.
       source = EventSource.new("http://user:#{@password}@127.0.0.1:1/events")
-      assert EventSource.ready_state(source) == EventSource.closed()
+      Poll.eventually(fn -> EventSource.ready_state(source) == EventSource.closed() end)
       assert source.url =~ @password
 
       assert_no_secret(source.address, [@password], source)

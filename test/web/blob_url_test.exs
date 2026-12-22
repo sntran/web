@@ -7,6 +7,7 @@ defmodule Web.BlobURLTest do
 
   alias Web.Blob
   alias Web.Internal.BlobURLStore
+  alias Web.Test.Poll
   alias Web.URL
 
   @uuid ~r/^blob:null\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
@@ -330,7 +331,7 @@ defmodule Web.BlobURLTest do
       # The store did the add: the call of the test comes after it.
       _state = :sys.get_state(store)
 
-      eventually(fn ->
+      Poll.eventually(fn ->
         BlobURLStore.resolve(first) == nil and
           BlobURLStore.resolve(second) == nil
       end)
@@ -355,7 +356,7 @@ defmodule Web.BlobURLTest do
       # The store did the add: the call of the test comes after it.
       _state = :sys.get_state(store)
 
-      eventually(fn -> BlobURLStore.resolve(url) == nil end)
+      Poll.eventually(fn -> BlobURLStore.resolve(url) == nil end)
     end
   end
 
@@ -479,31 +480,21 @@ defmodule Web.BlobURLTest do
   end
 
   # Waits until the mailbox of the store has the add of the process. Other
-  # tests can use the store at the same time.
-  defp await_add(store, maker, attempts \\ 200) do
-    {:messages, messages} = Process.info(store, :messages)
+  # tests can use the store at the same time. The store is suspended: a
+  # trace of its messages does not tell when the add comes, thus the test
+  # reads the mailbox.
+  defp await_add(store, maker) do
+    Poll.eventually(
+      fn ->
+        {:messages, messages} = Process.info(store, :messages)
 
-    cond do
-      Enum.any?(
-        messages,
-        &match?({:"$gen_call", {^maker, _tag}, {:add, _url, _blob, _owner}}, &1)
-      ) ->
-        :ok
-
-      attempts == 0 ->
-        flunk("the mailbox of the store does not have the add")
-
-      true ->
-        Process.sleep(5) && await_add(store, maker, attempts - 1)
-    end
-  end
-
-  defp eventually(fun, attempts \\ 200) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && eventually(fun, attempts - 1)
-    end
+        Enum.any?(
+          messages,
+          &match?({:"$gen_call", {^maker, _tag}, {:add, _url, _blob, _owner}}, &1)
+        )
+      end,
+      message: "the mailbox of the store does not have the add"
+    )
   end
 
   describe "a request with a Range header" do

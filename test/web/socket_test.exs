@@ -6,6 +6,7 @@ defmodule Web.SocketTest do
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultReader
   alias Web.Socket
+  alias Web.Test.Poll
   alias Web.Test.ScriptedIterator
   alias Web.TypeError
   alias Web.WritableStreamDefaultWriter
@@ -270,7 +271,7 @@ defmodule Web.SocketTest do
     assert_opened_remote(socket, "localhost:#{port}")
     assert_receive :first_two_chunks_sent, 1_000
 
-    assert_eventually(fn ->
+    Poll.eventually(fn ->
       info = socket_debug(socket)
       info.active == false and info.queued_size == 4 and info.desired_size == 0
     end)
@@ -278,7 +279,7 @@ defmodule Web.SocketTest do
     send(server_task, :send_third_chunk)
     assert_receive :third_chunk_sent, 1_000
 
-    assert_eventually(fn ->
+    Poll.eventually(fn ->
       info = socket_debug(socket)
       info.active == false and info.queued_size == 4 and info.desired_size == 0
     end)
@@ -1484,19 +1485,6 @@ defmodule Web.SocketTest do
     read_bytes!(reader, byte_count - byte_size(chunk), acc <> chunk)
   end
 
-  defp assert_eventually(fun, attempts \\ 40)
-
-  defp assert_eventually(_fun, 0), do: flunk("condition was not met in time")
-
-  defp assert_eventually(fun, attempts) do
-    if fun.() do
-      :ok
-    else
-      Process.sleep(25)
-      assert_eventually(fun, attempts - 1)
-    end
-  end
-
   defp fixture_path(file_name) do
     Path.expand("../support/ssl/" <> file_name, __DIR__)
   end
@@ -1516,18 +1504,27 @@ defmodule Web.SocketTest do
   # The server gets a failure of the connection, and then the request of
   # the sink that `fun` starts. The server is suspended until the request
   # is in its mailbox: the server stops at the failure, and the request
-  # gets no answer.
+  # gets no answer. A trace of the messages of the server tells when the
+  # request is in its mailbox.
   defp fail_before(socket, request, fun) do
     server = socket.address
     transport = :sys.get_state(server).socket
     :ok = :sys.suspend(server)
     send(server, {:tcp_error, transport, :econnreset})
-    promise = fun.()
+    session = :trace.session_create(:fail_before, self(), [])
 
-    assert_eventually(fn ->
-      {:messages, messages} = Process.info(server, :messages)
-      Enum.any?(messages, &match?({:"$gen_call", _from, {_token, ^request}}, &1))
-    end)
+    promise =
+      try do
+        1 = :trace.process(session, server, true, [:receive])
+        promise = fun.()
+
+        assert_receive {:trace, ^server, :receive, {:"$gen_call", _from, {_token, ^request}}},
+                       5_000
+
+        promise
+      after
+        :trace.session_destroy(session)
+      end
 
     :ok = :sys.resume(server)
     promise
@@ -1535,13 +1532,13 @@ defmodule Web.SocketTest do
 
   # The state of the server becomes the state of `fun`.
   defp eventually_debug(socket, fun) do
-    assert_eventually(fn -> fun.(socket_debug(socket)) end)
-    true
+    Poll.eventually(fn -> fun.(socket_debug(socket)) end)
   end
 
   # The server of the socket stopped.
-  defp assert_stopped(socket) do
-    assert_eventually(fn -> not Process.alive?(socket.address) end)
+  defp assert_stopped(%{address: server}) do
+    monitor = Process.monitor(server)
+    assert_receive {:DOWN, ^monitor, :process, ^server, _reason}, 5_000
   end
 
   defp socket_request(socket, body) do

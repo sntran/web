@@ -6,6 +6,27 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- Handlers: `use Web` adds the behaviour `Web`, with the optional
+  callbacks `fetch/2` for HTTP and `connect/2` for TCP, as the handlers
+  `fetch` and `connect` of a WinterTC runtime. The second argument is the
+  `SocketInfo` of the connection.
+- `Web` is a `Plug` when the application has the package `plug`, which is
+  now an optional dependency: `{Bandit, plug: {Web, MyApp}}`, or
+  `forward "/api", Web, MyApp` in Phoenix. The request has the full URL,
+  immutable headers, a byte stream body that reads the conn, and a signal
+  that aborts when the response is not complete. A stream body of the
+  response goes in chunks. A failure of the handler is a failure of the
+  plug, and after the head the response has no end. The setting
+  `:read_body_options` gives the options of each read of the conn.
+  `tla/ServerExchange.tla` is the design.
+- `Web.child_spec/1`: a TCP or TLS listener for `connect/2`, on `:gen_tcp`
+  and `:ssl` only, with the options `:handler`, `:port`, `:hostname`,
+  `:tls`, `:allow_half_open`, `:acceptors`, and `:name`. Each connection
+  is a `Web.Socket` in its own process. A failure of the handler goes to
+  the report of an exception, and closes the connection. The stop of the
+  listener closes each connection. `tla/ServerListener.tla` is the
+  design.
+
 - Resource Timing: each `Web.fetch/2` of an `http:` or `https:` URL adds a
   `Web.PerformanceResourceTiming` entry to the timeline of the global object
   of the process that calls it, at the end of the body or at the network

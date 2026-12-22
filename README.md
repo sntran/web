@@ -52,6 +52,9 @@ The library is made for the BEAM:
 * **Network**: `WebSocket` and `WebSocketStream` with `permessage-deflate`,
   `EventSource` for server-sent events, and `connect/2` of the Sockets API
   of WinterTC, for TCP and TLS sockets (`start_tls/1` upgrades a socket).
+* **Handlers**: a module with `fetch/2` and `connect/2`, as the handlers of
+  a WinterTC runtime. `Web` is a `Plug` for HTTP (in Phoenix or on Bandit),
+  and a TCP and TLS listener for `connect/2`.
 * **Cryptography**: the Web Cryptography API (`crypto`, `crypto.subtle`,
   and `CryptoKey`) on `:crypto` and `:public_key` of Erlang/OTP, with some
   of the Modern Algorithms (Ed448, X448, ChaCha20-Poly1305, SHA-3, ML-KEM,
@@ -1173,6 +1176,62 @@ Through a proxy, the `remote_address` of `opened` is the address of the
 call to `Web.connect/2`. The proxy connects to the host, so the socket does
 not know the address of the host. The `local_address` is the local address
 of the connection to the proxy.
+
+### 🖥 Handlers
+
+A handler is a module with the behaviour `Web`, as the default export of a
+module of a WinterTC runtime. `fetch/2` gets each HTTP request, and gives a
+`Response`. `connect/2` gets each TCP connection, as a `Socket`. The second
+argument is the `SocketInfo` of the connection.
+
+```elixir
+defmodule MyApp do
+  use Web
+
+  @impl Web
+  def fetch(request, %{remote_address: address}) do
+    case URLPattern.exec(URLPattern.new(%{pathname: "/hello/:name"}), Request.url(request)) do
+      nil -> Response.new("Not Found", status: 404)
+      match -> Response.json(%{hello: match.pathname.groups["name"], from: address})
+    end
+  end
+
+  @impl Web
+  def connect(socket, _info) do
+    ReadableStream.pipe_to(socket.readable, socket.writable)
+  end
+end
+
+children = [
+  # HTTP: `Web` is a plug. The package `plug` is an optional dependency.
+  {Bandit, plug: {Web, MyApp}, port: 4000},
+  # TCP: a listener on `:gen_tcp`, with no dependency. `tls: [...]` gives TLS.
+  {Web, handler: MyApp, port: 9000}
+]
+```
+
+In a Phoenix router, `forward "/api", Web, MyApp` sends the requests of a
+path to the handler. The request has the full URL, the headers with the
+guard "immutable", and a body that reads the conn when the handler reads
+it. Its signal aborts when the response is not complete: the client went
+away, or the handler failed. A stream body of the response goes in chunks,
+with backpressure. A failure of the handler is a failure of the plug: the
+server sends the status 500, or the response of `Plug.ErrorHandler`. After
+the head, a failure gives a response with no end. See `Web` for the
+details.
+
+| Setting | Default | Use |
+|---|---|---|
+| `config :web, read_body_options: [...]` | `[length: 65_536, read_length: 65_536]` | The options of `Plug.Conn.read_body/2` for each read of the body of a request. |
+
+For `connect/2`, each connection runs in its own process. The handler gets
+the socket after the TLS handshake. The connection stays until the socket
+closes. A failure of the handler goes to the report of an exception, and
+closes the connection. The stop of the listener closes each connection.
+
+There is no WebSocket upgrade in a handler yet: each runtime has its own
+API for it (`WebSocketPair` of Cloudflare, `Deno.upgradeWebSocket`). Phoenix
+or `WebSock` serve WebSockets.
 
 ### 📡 WebSockets
 

@@ -456,6 +456,18 @@ defmodule Web.Socket.Transport do
   def sockname(socket) when is_tls(socket), do: :ssl.sockname(socket)
   def sockname(socket), do: :inet.sockname(socket)
 
+  @doc "The address and port of the peer of the socket."
+  @spec peername(socket()) :: {:ok, {:inet.ip_address(), :inet.port_number()}} | {:error, term()}
+  def peername(socket) when is_tls(socket), do: :ssl.peername(socket)
+  def peername(socket), do: :inet.peername(socket)
+
+  @doc """
+  The TLS handshake of a server, on a socket of `:ssl.transport_accept/1`.
+  The socket stays passive.
+  """
+  @spec handshake(:ssl.sslsocket(), timeout()) :: {:ok, :ssl.sslsocket()} | {:error, term()}
+  def handshake(socket, timeout), do: :ssl.handshake(socket, timeout)
+
   @doc """
   The protocol that the Application-Layer Protocol Negotiation of the TLS
   handshake selected, or `nil`: a TCP socket, a server that selected no

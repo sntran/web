@@ -69,8 +69,11 @@ defmodule Web.ServerPlugTest do
     observer = spawn(&observe/0)
     Process.register(observer, @observer)
 
+    # The next test registers its observer: this observer must stop first.
     on_exit(fn ->
+      ref = Process.monitor(observer)
       Process.exit(observer, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^observer, _reason}, 5_000
 
       if previous == nil,
         do: Application.delete_env(:web, :linger),
@@ -121,6 +124,8 @@ defmodule Web.ServerPlugTest do
   end
 
   defp encode(fun), do: fun |> :erlang.term_to_binary() |> Base.encode64()
+
+  defp put_metadata(key, value), do: Logger.metadata([{key, value}])
 
   # Sends `message` to the test process, and gives an empty response.
   defp tell(test, message) do
@@ -918,7 +923,7 @@ defmodule Web.ServerPlugTest do
     test "the handler process has the callers and the metadata of the logger of the conn process",
          %{tracked: tracked} do
       test = self()
-      Logger.metadata(request_id: "r1")
+      put_metadata(:request_id, "r1")
 
       fun = fn _request, _info ->
         tell(test, {:context, Process.get(:"$callers"), Logger.metadata()})
@@ -936,7 +941,7 @@ defmodule Web.ServerPlugTest do
            "of the logger of the conn process",
          %{tracked: tracked} do
       test = self()
-      Logger.metadata(request_id: "r2")
+      put_metadata(:request_id, "r2")
 
       fun = fn request, _info ->
         send(@observer, {:context, request.signal, test, self()})

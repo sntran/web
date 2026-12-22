@@ -134,7 +134,9 @@ defmodule Web.Socket do
 
   A socket stays until `close/2`, until the peer closes (with no option
   `allow_half_open: true`), until the connection fails, or until the process
-  that made it stops: the socket then closes as with `close/2`. A
+  that made it stops: the socket then closes as with `close/2`. For a socket
+  of the listener of `Web.child_spec/1`, that process is the process of the
+  connection, which calls `c:Web.connect/2`. A
   function on a socket that is closed has no effect. Close a socket when
   the work is complete, or use `Web.using/2`.
 
@@ -198,7 +200,47 @@ defmodule Web.Socket do
   @spec start_socket(pid(), String.t() | map() | keyword(), map() | keyword()) :: t()
   def start_socket(holder_pid, address, options \\ %{}) when is_pid(holder_pid) do
     {host, port} = normalize_address!(address)
-    options = normalize_options!(options)
+    start_server(holder_pid, host, port, normalize_options!(options))
+  end
+
+  @doc false
+  # Makes a socket for a connection of the listener of `Web.child_spec/1`.
+  # `transport` is a socket of `:gen_tcp.accept/1`, or a socket of
+  # `:ssl.transport_accept/1` before its handshake. The calling process
+  # owns `transport`, and holds the new socket: the socket closes when that
+  # process stops. The function gives `transport` to the server of the
+  # socket. For TLS, the server does the handshake, and then fulfils
+  # `opened`. When the give fails, the function closes `transport`, and
+  # the connection fails. See `tla/ServerListener.tla`.
+  #
+  # The option `:allow_half_open` is the option of `Web.connect/2`.
+  @spec __accept__(Transport.socket(), map()) :: t()
+  def __accept__(transport, options) do
+    accepted = make_ref()
+    secure_transport = if Transport.tls?(transport), do: "on", else: "off"
+
+    options =
+      %{secure_transport: secure_transport, allow_half_open: options[:allow_half_open]}
+      |> normalize_options!()
+      |> Map.put(:accepted, accepted)
+
+    socket = start_server(self(), nil, nil, options)
+
+    give =
+      case Transport.controlling_process(transport, socket.address, :passive) do
+        :ok ->
+          transport
+
+        {:error, reason} ->
+          _ = Transport.close(transport)
+          {:error, reason}
+      end
+
+    send(socket.address, {__MODULE__, :accepted, accepted, give})
+    socket
+  end
+
+  defp start_server(holder_pid, host, port, options) do
     promises = deferred_socket_promises()
     boot_ref = make_ref()
 
@@ -288,6 +330,11 @@ defmodule Web.Socket do
   end
 
   @doc false
+  # A socket of `__accept__/2` waits for its transport.
+  def handle_continue(:connect, %{options: %{accepted: accepted}} = state) do
+    {:noreply, %{state | connecting: {:accept, accepted}}}
+  end
+
   def handle_continue(:connect, state) do
     {:noreply, start_connector(state, :connect, nil, fn -> connect_transport(state) end)}
   end
@@ -368,17 +415,20 @@ defmodule Web.Socket do
 
     case result do
       {:ok, socket, transport} ->
-        next_state =
-          %{state | socket: socket, transport: transport}
-          |> settle_opened_info()
-          |> listen()
-          |> answer_waiting()
-
-        {:noreply, next_state}
+        {:noreply, open(state, socket, transport)}
 
       {:error, reason} ->
         fail(state, socket_error(failure_message(kind), reason))
     end
+  end
+
+  # The transport of a socket of `__accept__/2`. The socket gets the address
+  # of the peer first. For TLS, a connector does the handshake.
+  def handle_info(
+        {__MODULE__, :accepted, accepted, give},
+        %{connecting: {:accept, accepted}} = state
+      ) do
+    accepted(%{state | connecting: nil}, give)
   end
 
   # The connector stopped with no result: a different process killed it.
@@ -632,7 +682,7 @@ defmodule Web.Socket do
         send(server, {__MODULE__, :connected, ref, result})
       end)
 
-    if give, do: Transport.controlling_process(give, pid)
+    if give, do: Transport.controlling_process(give, pid, :passive)
     send(pid, {ref, :go})
     %{state | connecting: {ref, pid, kind}}
   end
@@ -919,10 +969,51 @@ defmodule Web.Socket do
     |> Map.get(:total_queued_size)
   end
 
+  defp accepted(state, {:error, reason}),
+    do: fail(state, socket_error("connection failed", reason))
+
+  defp accepted(state, transport) do
+    state = peer(state, transport)
+
+    if Transport.tls?(transport) do
+      handshake = fn -> server_handshake(transport) end
+      {:noreply, start_connector(state, :handshake, transport, handshake)}
+    else
+      _ = Transport.setopts(transport, tcp_socket_options(state.options))
+      {:noreply, open(state, transport, :tcp)}
+    end
+  end
+
+  # The connection is open: `opened` fulfils, and the socket answers the
+  # requests that wait for the connection.
+  defp open(state, socket, transport) do
+    %{state | socket: socket, transport: transport}
+    |> settle_opened_info()
+    |> listen()
+    |> answer_waiting()
+  end
+
+  # The address of the peer of an accepted connection. A peer that reset
+  # the connection has no address.
+  defp peer(state, transport) do
+    case Transport.peername(transport) do
+      {:ok, {address, port}} -> %{state | host: address, port: port}
+      {:error, _reason} -> state
+    end
+  end
+
+  # The TLS handshake of an accepted connection, in the time of the setting
+  # `:connect_timeout`.
+  defp server_handshake(transport) do
+    with {:ok, tls_socket} <- Transport.handshake(transport, Web.Application.connect_timeout()) do
+      {:ok, tls_socket, :ssl}
+    end
+  end
+
   # The `SocketInfo` of the connection.
   defp socket_info(state) do
     %{
-      remote_address: Address.format(state.host, state.port),
+      remote_address: remote_address(state),
       local_address: local_address(state.socket),
       alpn: Transport.alpn(state.socket)
     }
@@ -930,6 +1021,9 @@ defmodule Web.Socket do
 
   # The members of `SocketInfo` that the socket cannot get are `nil`, as
   # `null`.
+  defp remote_address(%{host: nil}), do: nil
+  defp remote_address(state), do: Address.format(state.host, state.port)
+
   defp local_address(socket) do
     case Transport.sockname(socket) do
       {:ok, {address, port}} -> Address.format(address, port)

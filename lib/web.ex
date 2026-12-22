@@ -103,6 +103,59 @@ defmodule Web do
   does not get a body that looks complete. For example, Bandit closes the
   HTTP/1.1 connection.
 
+  ### TCP
+
+  `{Web, options}` is a child spec of a TCP or TLS listener for
+  `c:connect/2`. The listener uses only `:gen_tcp` and `:ssl` of
+  Erlang/OTP:
+
+      children = [{Web, handler: MyApp, port: 9000}]
+
+  Each connection runs in a new process, and is a `Web.Socket`, as the
+  socket of `Web.connect/2`. The process calls `c:connect/2` after `opened`
+  fulfils: for TLS, after the handshake. When the handshake fails, the
+  handler gets no call. The connection stays until the socket closes: the
+  handler closes it, or the peer closes it (with no option
+  `:allow_half_open`).
+
+      defmodule Echo do
+        use Web
+
+        @impl Web
+        def connect(socket, _info) do
+          ReadableStream.pipe_to(socket.readable, socket.writable)
+        end
+      end
+
+  A failure of `c:connect/2`, or a rejection of the promise that it gives,
+  goes to the report of an exception (see `report_error/1`), and closes the
+  socket, as `Web.Socket.close/2` with no reason. A failure after the close
+  of the socket has no report. The stop of the listener closes each
+  connection.
+
+  The options:
+
+    * `:handler` - the module with `c:connect/2`. This option is necessary;
+    * `:port` - the TCP port. This option is necessary. The port 0 gets a
+      free port;
+    * `:hostname` - the address of the listener: an IP address, or a name.
+      For a name, the listener uses its first IPv4 address, or else its
+      first IPv6 address. The default is `"0.0.0.0"`: each IPv4 address of
+      the host;
+    * `:tls` - options of `:ssl` for a TLS listener, for example
+      `:certfile`, `:keyfile`, and `:alpn_preferred_protocols`. The `alpn`
+      of the `SocketInfo` is the protocol that the handshake selected. The
+      handshake has the time of the setting `:connect_timeout`;
+    * `:allow_half_open` - the option of `Web.connect/2`. With `true`, a
+      close of the connection by the peer closes only the readable side.
+      The default is `false`;
+    * `:acceptors` - the number of processes that accept the connections.
+      The default is 10;
+    * `:name` - the name of the supervisor of the listener.
+
+  `Deno.serve` and `Bun.serve` have the options `hostname` and `port`, and
+  `Bun.serve` has the option `tls`.
+
   ## Examples
 
       iex> response = Web.await(Web.fetch("data:text/plain,hello"))
@@ -116,6 +169,7 @@ defmodule Web do
   alias Web.Dispatcher.HTTP
   alias Web.Internal.Integrity
   alias Web.Internal.LazyStream
+  alias Web.Internal.Listener
   alias Web.Internal.Report
   alias Web.Internal.StructuredData
   alias Web.Internal.Timer
@@ -258,6 +312,9 @@ defmodule Web do
   if Code.ensure_loaded?(Plug.Conn) do
     @behaviour Plug
 
+    # The alias is in this block: with no Plug, it has no use.
+    alias Web.Internal.PlugExchange
+
     @doc """
     Returns the handler of the plug, as `c:Plug.init/1`. See "Handlers".
     """
@@ -276,7 +333,25 @@ defmodule Web do
     """
     @spec call(Plug.Conn.t(), module()) :: Plug.Conn.t()
     def call(%Plug.Conn{} = conn, handler) when is_atom(handler),
-      do: Web.Internal.PlugExchange.run(conn, handler)
+      do: PlugExchange.run(conn, handler)
+  end
+
+  @doc """
+  Returns the child spec of a TCP or TLS listener for the callback
+  `c:connect/2` of a handler. See "Handlers". Raises `ArgumentError` for
+  an option that is not valid.
+
+      children = [{Web, handler: MyApp, port: 9000}]
+  """
+  @spec child_spec(keyword()) :: Supervisor.child_spec()
+  def child_spec(options) do
+    options = Listener.options!(options)
+
+    %{
+      id: {__MODULE__, options.name || {options.hostname, options.port}},
+      start: {Listener, :start_link, [options]},
+      type: :supervisor
+    }
   end
 
   @doc """

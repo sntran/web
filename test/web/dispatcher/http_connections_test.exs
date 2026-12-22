@@ -591,29 +591,38 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
     # The pool gives a connection to the request after the end of its
     # wait, and before it gets the cancel: the request gives the connection
     # back. The pool does not handle its messages while the test suspends
-    # it.
+    # it. The test also suspends the request until the connection is in the
+    # mailbox of the pool: thus the cancel comes after the connection. The
+    # time limit of the wait is long: the test must suspend the request
+    # before the end of the limit, also on a busy machine.
     test "gives back a connection that came after the end of the wait", context do
-      set_env(:pool_timeout, 50)
+      set_env(:pool_timeout, 1_000)
       {busy, [first | rest]} = fill(context)
       pool = pool(context)
-      waiting = fetch(context.base <> "/")
-      Poll.eventually(fn -> waiting(pool) == 1 end)
 
       # A trace of the messages of the pool tells when each message is in
       # its mailbox.
       :ok = :sys.suspend(pool)
       session = :trace.session_create(:pool_messages, self(), [])
 
-      try do
-        1 = :trace.process(session, pool, true, [:receive])
-        send(first, :release)
-        assert_receive {:trace, ^pool, :receive, {:checkin, _slot, _conn}}, 5_000
-        assert_receive {:trace, ^pool, :receive, {:cancel, _pid, _slot}}, 5_000
-      after
-        :trace.session_destroy(session)
-      end
+      {waiting, request} =
+        try do
+          1 = :trace.process(session, pool, true, [:receive])
+          waiting = fetch(context.base <> "/")
+          request = waiting.pid
+          assert_receive {:trace, ^pool, :receive, {:checkout, ^request, _slot}}, 5_000
+          :erlang.suspend_process(request)
+          send(first, :release)
+          assert_receive {:trace, ^pool, :receive, {:checkin, _slot, _conn}}, 5_000
+          :erlang.resume_process(request)
+          assert_receive {:trace, ^pool, :receive, {:cancel, ^request, _slot}}, 5_000
+          {waiting, request}
+        after
+          :trace.session_destroy(session)
+        end
 
-      assert {:messages, [{:checkin, _checkin, _conn}, {:cancel, _pid, _cancel}]} =
+      assert {:messages,
+              [{:checkout, ^request, slot}, {:checkin, _slot, _conn}, {:cancel, ^request, slot}]} =
                Process.info(pool, :messages)
 
       :ok = :sys.resume(pool)

@@ -5,6 +5,7 @@ defmodule Web.Internal.LazyStreamTest do
   alias Web.Internal.LazyStream
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultReader
+  alias Web.Test.Poll
   alias Web.Uint8Array
 
   defp read_all(reader) do
@@ -52,14 +53,6 @@ defmodule Web.Internal.LazyStreamTest do
   # The process waits for the end of a starter.
   defp waits_for_down?(pid) do
     Process.info(pid, :current_function) == {:current_function, {LazyStream, :await_down, 1}}
-  end
-
-  defp wait_until(fun, attempts \\ 200) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && wait_until(fun, attempts - 1)
-    end
   end
 
   describe "a stream of bytes with no process" do
@@ -169,7 +162,7 @@ defmodule Web.Internal.LazyStreamTest do
       assert_raise Web.TypeError, ~r/not available/, fn -> ReadableStream.get_reader(stream) end
 
       # Some time later, the registry has no key for the process.
-      wait_until(fn -> Registry.lookup(LazyStream.registry(), stream.lazy.ref) == [] end)
+      Poll.eventually(fn -> Registry.lookup(LazyStream.registry(), stream.lazy.ref) == [] end)
       assert LazyStream.state(stream.lazy) == :gone
     end
 
@@ -212,7 +205,7 @@ defmodule Web.Internal.LazyStreamTest do
       copy = Task.async(fn -> LazyStream.take(lazy) end)
 
       # A claim waits for the end of the starter, with no time limit.
-      wait_until(fn -> waits_for_down?(copy.pid) end)
+      Poll.eventually(fn -> waits_for_down?(copy.pid) end)
       send(starter, :go)
       assert_receive {:stream, stream_pid}
       assert Task.await(copy) == {:process, stream_pid}
@@ -239,7 +232,7 @@ defmodule Web.Internal.LazyStreamTest do
 
       assert_receive :starting
       copy = Task.async(fn -> LazyStream.take(lazy) end)
-      wait_until(fn -> waits_for_down?(copy.pid) end)
+      Poll.eventually(fn -> waits_for_down?(copy.pid) end)
       send(starter, :go)
       assert Task.await(copy) == {:ok, "hello"}
     end
@@ -261,7 +254,7 @@ defmodule Web.Internal.LazyStreamTest do
 
       assert_receive :registered
       copy = Task.async(fn -> LazyStream.process(lazy, test) end)
-      wait_until(fn -> waits_for_down?(copy.pid) end)
+      Poll.eventually(fn -> waits_for_down?(copy.pid) end)
       assert LazyStream.state(lazy) == :readable
 
       send(holder, :go)
@@ -278,7 +271,7 @@ defmodule Web.Internal.LazyStreamTest do
       # waits. Then the process stops before the keep.
       :erlang.suspend_process(pid)
       copy = Task.async(fn -> LazyStream.take(stream.lazy) end)
-      wait_until(fn -> calls?(copy.pid) end)
+      Poll.eventually(fn -> calls?(copy.pid) end)
       Process.exit(pid, :kill)
 
       # No read disturbed the process: the claim gets the bytes.
@@ -385,7 +378,7 @@ defmodule Web.Internal.LazyStreamTest do
       controller = %Web.ReadableByteStreamController{pid: stream.controller_pid}
       reader = ReadableStream.get_reader(stream, mode: "byob")
       read = Web.ReadableStreamBYOBReader.read(reader, Uint8Array.new(Web.ArrayBuffer.new(8)))
-      wait_until(fn -> Web.ReadableByteStreamController.byob_request(controller) != nil end)
+      Poll.eventually(fn -> Web.ReadableByteStreamController.byob_request(controller) != nil end)
 
       assert LazyStream.__close__(stream.controller_pid) == :ok
       assert %{done: true} = Web.await(read)

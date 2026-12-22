@@ -8,6 +8,7 @@ defmodule Web.ReadableStreamTeeTest do
   alias Web.ArrayBuffer
   alias Web.Internal.ReadableStreamTee
   alias Web.ReadableStreamBYOBReader
+  alias Web.Test.Poll
   alias Web.Test.Rest
   alias Web.Uint8Array
 
@@ -50,19 +51,9 @@ defmodule Web.ReadableStreamTeeTest do
 
   defp read(reader), do: await(ReadableStreamDefaultReader.read(reader))
 
-  # Examines `fun` until it returns true, with a short wait between two
-  # tries.
-  defp eventually(fun, attempts \\ 200) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && eventually(fun, attempts - 1)
-    end
-  end
-
   # Waits until a read of the branch waits for a chunk.
   defp await_pending_read(branch) do
-    eventually(fn ->
+    Poll.eventually(fn ->
       :queue.len(ReadableStream.__get_slots__(branch.controller_pid).read_requests) == 1
     end)
   end

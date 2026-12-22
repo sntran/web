@@ -18,6 +18,7 @@ defmodule Web.StreamPullRulesTest do
 
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultController
+  alias Web.Test.Poll
   alias Web.WritableStream
 
   @chunks 40
@@ -58,24 +59,21 @@ defmodule Web.StreamPullRulesTest do
   # change. The stream starts its first pull before it handles a call, and
   # it starts the next pull in the same step as the end of a pull. Thus a
   # stream with no pull that runs has no more work before a read.
-  defp settle(stream, attempts \\ 200) do
-    slots = ReadableStream.__get_slots__(stream.controller_pid)
-
-    cond do
-      not slots.pulling -> slots
-      attempts == 0 -> flunk("the stream did not stop its pulls")
-      true -> Process.sleep(5) && settle(stream, attempts - 1)
-    end
+  defp settle(stream) do
+    Poll.eventually(
+      fn ->
+        slots = ReadableStream.__get_slots__(stream.controller_pid)
+        if not slots.pulling, do: slots
+      end,
+      message: "the stream did not stop its pulls"
+    )
   end
 
-  defp wait_for_queue(stream, size, attempts \\ 200) do
-    queue = ReadableStream.__get_slots__(stream.controller_pid).queue
-
-    cond do
-      :queue.len(queue) >= size -> :ok
-      attempts == 0 -> flunk("the queue of the stream did not get #{size} chunks")
-      true -> Process.sleep(5) && wait_for_queue(stream, size, attempts - 1)
-    end
+  defp wait_for_queue(stream, size) do
+    Poll.eventually(
+      fn -> :queue.len(ReadableStream.__get_slots__(stream.controller_pid).queue) >= size end,
+      message: "the queue of the stream did not get #{size} chunks"
+    )
   end
 
   defp readers do

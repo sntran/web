@@ -9,6 +9,7 @@ defmodule Web.EventLoopTest do
   alias Web.EventSource
   alias Web.Internal.EventLoop
   alias Web.Test.EventStreamServer
+  alias Web.Test.Poll
   alias Web.Test.Signals
   alias Web.TestWebSocketServer, as: Server
   alias Web.WebSocket
@@ -438,14 +439,6 @@ defmodule Web.EventLoopTest do
       end
     end
 
-    # Examines a state until it is true, with no sleep.
-    defp until(fun) do
-      if not fun.() do
-        :erlang.yield()
-        until(fun)
-      end
-    end
-
     test "fulfils the promise in a task of the event loop", %{fetch_url: url} do
       {promise, conn} = start_fetch(url)
       :ok = EventStreamServer.reply(conn, 200, [], "data")
@@ -534,13 +527,15 @@ defmodule Web.EventLoopTest do
 
       # The process gets the head of the response, and then the abort, in
       # this sequence: the abort comes while the process waits for the end
-      # of the body.
-      until(fn -> listens?(request) end)
+      # of the body. Each state of the polls stays until the next step of
+      # the test: the server sends nothing before the head, and the process
+      # is suspended.
+      Poll.eventually(fn -> listens?(request) end)
       :erlang.suspend_process(request)
       :ok = EventStreamServer.respond(conn, 200, [])
-      until(fn -> Enum.any?(mailbox(request), &match?({:tcp, _socket, _data}, &1)) end)
+      Poll.eventually(fn -> Enum.any?(mailbox(request), &match?({:tcp, _socket, _data}, &1)) end)
       :ok = Web.AbortController.abort(controller, :stop)
-      until(fn -> Enum.any?(mailbox(request), &match?({:abort, _ref, :stop}, &1)) end)
+      Poll.eventually(fn -> Enum.any?(mailbox(request), &match?({:abort, _ref, :stop}, &1)) end)
       :erlang.resume_process(request)
 
       assert outcome(promise) == {:rejected, :stop}
@@ -559,7 +554,7 @@ defmodule Web.EventLoopTest do
       :erlang.suspend_process(request)
       ref = EventLoop.run(request)
       :ok = Web.AbortController.abort(controller, :stop)
-      until(fn -> length(mailbox(request)) >= 2 end)
+      Poll.eventually(fn -> length(mailbox(request)) >= 2 end)
       assert [{:web_run_task, ^ref}, {:abort, _signal, :stop} | _rest] = mailbox(request)
       :erlang.resume_process(request)
 

@@ -35,6 +35,7 @@ defmodule Web.TLA.EventTargetConformanceTest do
   alias Web.Event
   alias Web.EventTarget
   alias Web.Internal.EventTarget.Listeners
+  alias Web.Test.Poll
   alias Web.Test.SpecModel
 
   @linger 15
@@ -441,7 +442,13 @@ defmodule Web.TLA.EventTargetConformanceTest do
   # store removed its listeners.
   defp await_removal(model, system) do
     if SpecModel.get(model, "running"),
-      do: eventually(fn -> real_list(system) == expected_list(model, system) end)
+      do:
+        Poll.eventually(fn -> real_list(system) == expected_list(model, system) end,
+          message: fn ->
+            "the store has the listeners #{inspect(real_list(system))}, and the " <>
+              "specification has #{inspect(expected_list(model, system))}"
+          end
+        )
 
     model
   end
@@ -479,14 +486,6 @@ defmodule Web.TLA.EventTargetConformanceTest do
 
     for name <- SpecModel.get(model, "list") do
       {name, MapSet.new(owners[name], &if(&1 == "p1", do: system.p1, else: self()))}
-    end
-  end
-
-  defp eventually(fun, attempts \\ 200) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && eventually(fun, attempts - 1)
     end
   end
 end

@@ -14,6 +14,7 @@ defmodule Web.TLA.AbortSignalConformanceTest do
   alias Web.AbortSignal
   alias Web.EventTarget
   alias Web.Internal.EventTarget.Listeners
+  alias Web.Test.Poll
   alias Web.Test.Signals
   alias Web.Test.SpecModel
 
@@ -367,7 +368,13 @@ defmodule Web.TLA.AbortSignalConformanceTest do
   # until the signal removed the client.
   defp await_users(model, system) do
     if SpecModel.get(model, "running"),
-      do: eventually(fn -> real_users(system) == SpecModel.get(model, "users") end)
+      do:
+        Poll.eventually(fn -> real_users(system) == SpecModel.get(model, "users") end,
+          message: fn ->
+            "the signal has the users #{inspect(real_users(system))}, and the specification " <>
+              "has #{inspect(SpecModel.get(model, "users"))}"
+          end
+        )
 
     model
   end
@@ -479,13 +486,5 @@ defmodule Web.TLA.AbortSignalConformanceTest do
         MapSet.member?(owners, pid),
         into: MapSet.new(),
         do: to_string(name)
-  end
-
-  defp eventually(fun, attempts \\ 200) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && eventually(fun, attempts - 1)
-    end
   end
 end

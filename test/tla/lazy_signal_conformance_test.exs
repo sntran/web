@@ -26,6 +26,7 @@ defmodule Web.TLA.LazySignalConformanceTest do
   alias Web.AbortSignal
   alias Web.EventTarget
   alias Web.Internal.EventTarget.Listeners
+  alias Web.Test.Poll
   alias Web.Test.Signals
   alias Web.Test.SpecModel
 
@@ -133,7 +134,7 @@ defmodule Web.TLA.LazySignalConformanceTest do
 
       # Each process stops: the source aborted.
       for {_index, pid, _aborted} <- results, is_pid(pid), do: assert_down(pid)
-      eventually(fn -> AbortSignal.__listener_pid__(signal) == nil end)
+      Poll.eventually(fn -> AbortSignal.__listener_pid__(signal) == nil end)
       Enum.each(copies, &send(&1, :stop))
       flush_fired()
     end
@@ -456,11 +457,20 @@ defmodule Web.TLA.LazySignalConformanceTest do
 
     if state["src"] == "open" do
       expected = state["deps"]
-      eventually(fn -> real_deps(system, state) == expected end)
+
+      Poll.eventually(fn -> real_deps(system, state) == expected end,
+        message: fn ->
+          "the source has the dependent signals #{inspect(real_deps(system, state))}, " <>
+            "and the specification has #{inspect(expected)}"
+        end
+      )
     end
 
+    # A process that stopped does not start again: only a stop needs a wait.
     with {_maker, e} <- maker(system) do
-      eventually(fn -> Process.alive?(e.pid) == state["e"] in ["run", "aborted"] end)
+      if state["e"] in ["run", "aborted"],
+        do: assert(Process.alive?(e.pid), "the process of E stopped: #{inspect(state)}"),
+        else: assert_down(e.pid)
     end
   end
 
@@ -510,12 +520,4 @@ defmodule Web.TLA.LazySignalConformanceTest do
     do: list |> Enum.with_index(1) |> Map.new(fn {v, i} -> {i, v} end)
 
   defp indexed(map), do: map
-
-  defp eventually(fun, attempts \\ 200) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && eventually(fun, attempts - 1)
-    end
-  end
 end

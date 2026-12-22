@@ -29,6 +29,7 @@ defmodule Web.TLA.LazyAnyConformanceTest do
   alias Web.AbortSignal.Reasons
   alias Web.EventTarget
   alias Web.Internal.EventTarget.Listeners
+  alias Web.Test.Poll
   alias Web.Test.Signals
   alias Web.Test.SpecModel
 
@@ -137,8 +138,9 @@ defmodule Web.TLA.LazyAnyConformanceTest do
     true = :erlang.suspend_process(d_pid)
     spawn(fn -> send(test, {:aborted, AbortController.abort(a, :first)}) end)
 
-    # The row of a is in the store before the abort of a marks D.
-    until(fn -> Reasons.member?(a.signal.ref, a.signal.pid) end, 10_000_000)
+    # The row of a is in the store before the abort of a marks D. The row
+    # stays: the abort of a waits for D, which is suspended.
+    Poll.eventually(fn -> Reasons.member?(a.signal.ref, a.signal.pid) end)
     assert AbortController.abort(b, :second) == :ok
     assert_received {:mark, :first}
 
@@ -524,7 +526,14 @@ defmodule Web.TLA.LazyAnyConformanceTest do
     # message of the stop.
     if state["alive"][source] do
       expected = state["deps"][source]
-      until(fn -> real_deps(system, state, source) == expected end, 10_000)
+
+      Poll.eventually(fn -> real_deps(system, state, source) == expected end,
+        message: fn ->
+          "the source #{source} has the dependent signals " <>
+            "#{inspect(real_deps(system, state, source))}, and the specification has " <>
+            inspect(expected)
+        end
+      )
     end
   end
 
@@ -592,14 +601,4 @@ defmodule Web.TLA.LazyAnyConformanceTest do
     do: list |> Enum.with_index(1) |> Map.new(fn {v, i} -> {i, v} end)
 
   defp indexed(map), do: map
-
-  # Each attempt reads the state of a process with a call: the process
-  # handled each message that came before the call.
-  defp until(fun, attempts) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> until(fun, attempts - 1)
-    end
-  end
 end

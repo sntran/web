@@ -39,6 +39,7 @@ defmodule Web.TLA.FormDataParserPropertyTest do
   alias Web.FormData.Parser
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultReader, as: Reader
+  alias Web.Test.Poll
 
   @moduletag capture_log: true
 
@@ -245,18 +246,18 @@ defmodule Web.TLA.FormDataParserPropertyTest do
 
   # The answer of the get of the file, or `:stalled` when the parser waits
   # for a source that stalled.
-  defp await_upload(run, ref, attempts \\ 5_000) do
-    receive do
-      {^ref, {:ok, file}} -> {:ok, file}
-      {^ref, result} -> {:answer, result}
-    after
-      1 ->
-        cond do
-          stalled?(run) and at_rest?(run.parser) -> :stalled
-          attempts == 0 -> flunk("the get of the file got no answer")
-          true -> await_upload(run, ref, attempts - 1)
+  defp await_upload(run, ref) do
+    Poll.eventually(
+      fn ->
+        receive do
+          {^ref, {:ok, file}} -> {:ok, file}
+          {^ref, result} -> {:answer, result}
+        after
+          0 -> if stalled?(run) and at_rest?(run.parser), do: :stalled
         end
-    end
+      end,
+      message: "the get of the file got no answer"
+    )
   end
 
   defp stalled?(%{source_end: {:stall, at}, queue: queue}),
@@ -390,8 +391,9 @@ defmodule Web.TLA.FormDataParserPropertyTest do
                      when ref == run.parser_monitor,
                      @answer_time
 
-      wait_until(fn -> not readable?(run.file_stream) end)
-      refute readable?(run.file_stream), "the file stream stays after the stop of the parser"
+      Poll.eventually(fn -> not readable?(run.file_stream) end,
+        message: "the file stream stays after the stop of the parser"
+      )
     end
 
     %{run | stops: [kind | run.stops]}
@@ -426,7 +428,11 @@ defmodule Web.TLA.FormDataParserPropertyTest do
   # is at rest.
   defp settle(run) do
     pids = [run.parser, run.reader | Enum.map(run.calls, &elem(&1, 2))]
-    wait_until(fn -> pids |> Enum.filter(&is_pid/1) |> Enum.all?(&at_rest?/1) end)
+
+    Poll.eventually(fn -> pids |> Enum.filter(&is_pid/1) |> Enum.all?(&at_rest?/1) end,
+      message: "the processes of the run are not at rest"
+    )
+
     run
   end
 
@@ -435,14 +441,6 @@ defmodule Web.TLA.FormDataParserPropertyTest do
       nil -> true
       {:status, :waiting} -> true
       _other -> false
-    end
-  end
-
-  defp wait_until(fun, attempts \\ 500) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> :ok
-      true -> Process.sleep(1) && wait_until(fun, attempts - 1)
     end
   end
 
@@ -489,8 +487,9 @@ defmodule Web.TLA.FormDataParserPropertyTest do
     # StreamEndsWithParser: after a stop with its terminate, the file stream
     # is not readable.
     if stopped? and :kill not in run.stops and is_pid(run.file_stream) do
-      wait_until(fn -> not readable?(run.file_stream) end)
-      refute readable?(run.file_stream)
+      Poll.eventually(fn -> not readable?(run.file_stream) end,
+        message: "the file stream stays after the stop of the parser"
+      )
     end
   end
 

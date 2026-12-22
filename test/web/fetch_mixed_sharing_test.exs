@@ -19,6 +19,7 @@ defmodule Web.FetchMixedSharingTest do
   alias Web.Dispatcher.HTTP.Pool
   alias Web.Socket.Transport
   alias Web.Test.BanditServer
+  alias Web.Test.Poll
   alias Web.Test.Signals
 
   @ssl_directory Path.expand("../support/ssl", __DIR__)
@@ -115,16 +116,8 @@ defmodule Web.FetchMixedSharingTest do
   # back before it settles the promise of `fetch`, but the pool can get
   # the message after the test gets the response.
   defp assert_slots_back(context) do
-    eventually(fn -> pool_state(context).slots == %{} end)
+    Poll.eventually(fn -> pool_state(context).slots == %{} end)
     assert :queue.is_empty(pool_state(context).waiting)
-  end
-
-  defp eventually(fun, attempts \\ 400) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && eventually(fun, attempts - 1)
-    end
   end
 
   defp queue_length(pid), do: elem(Process.info(pid, :message_queue_len), 1)
@@ -184,7 +177,7 @@ defmodule Web.FetchMixedSharingTest do
       promises =
         try do
           promises = for _index <- 1..3, do: fetch(context.base)
-          eventually(fn -> queue_length(supervisor) == 3 end)
+          Poll.eventually(fn -> queue_length(supervisor) == 3 end)
           promises
         after
           true = :erlang.resume_process(supervisor)
@@ -198,7 +191,7 @@ defmodule Web.FetchMixedSharingTest do
 
       # Each request opened a connection. The two other connections closed.
       assert calls(@open) == 3
-      eventually(fn -> server_connections(context) == 1 end)
+      Poll.eventually(fn -> server_connections(context) == 1 end)
       assert pool_state(context).idle == []
       assert_slots_back(context)
     end
@@ -233,7 +226,7 @@ defmodule Web.FetchMixedSharingTest do
     assert shared_processes() == []
 
     ports = responses |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
-    eventually(fn -> length(pool_state(context).idle) == length(ports) end)
+    Poll.eventually(fn -> length(pool_state(context).idle) == length(ports) end)
     assert_slots_back(context)
 
     # The next request uses an idle connection of the pool.
@@ -281,11 +274,11 @@ defmodule Web.FetchMixedSharingTest do
     {first, second} =
       try do
         first = fetch(context.base)
-        eventually(fn -> queue_length(supervisor) == 1 end)
+        Poll.eventually(fn -> queue_length(supervisor) == 1 end)
         # The first request keeps its slot until its connection registers.
         assert map_size(pool_state(context).slots) == 25
         second = fetch(context.base)
-        eventually(fn -> :queue.len(pool_state(context).waiting) == 1 end)
+        Poll.eventually(fn -> :queue.len(pool_state(context).waiting) == 1 end)
         {first, second}
       after
         true = :erlang.resume_process(supervisor)
@@ -359,7 +352,7 @@ defmodule Web.FetchMixedSharingTest do
       {giver, mux, conn} = hand_over(context, & &1, fn _mux -> :ok end)
       {:ok, {_address, port}} = Transport.sockname(HTTP2.get_socket(conn))
       send(giver, :go)
-      eventually(fn -> :sys.get_state(mux).opener == nil end)
+      Poll.eventually(fn -> :sys.get_state(mux).opener == nil end)
 
       assert served(fetch(context.base)) == {port, "HTTP/2"}
       assert Multiplex.lookup(context.origin) == mux
@@ -406,7 +399,7 @@ defmodule Web.FetchMixedSharingTest do
       send(giver, :go)
       assert_receive {:DOWN, ^monitor, :process, ^mux, :normal}, 5_000
       # The registry takes the entry away after the stop.
-      eventually(fn -> Multiplex.lookup(context.origin) == nil end)
+      Poll.eventually(fn -> Multiplex.lookup(context.origin) == nil end)
     end
 
     # The test gives the socket, and sends its request after a request of
@@ -419,7 +412,7 @@ defmodule Web.FetchMixedSharingTest do
       mux = Multiplex.share(context.origin, conn)
 
       other = fetch(context.base)
-      eventually(fn -> :queue.len(:sys.get_state(mux).queue) == 1 end)
+      Poll.eventually(fn -> :queue.len(:sys.get_state(mux).queue) == 1 end)
       assert HTTP2.open_request_count(:sys.get_state(mux).conn) == 0
 
       ref = make_ref()

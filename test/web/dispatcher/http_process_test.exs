@@ -26,6 +26,7 @@ defmodule Web.Dispatcher.HTTPProcessTest do
   alias Web.Dispatcher.RequestProcess
   alias Web.ReadableStream
   alias Web.Request
+  alias Web.Test.Poll
 
   # Runs the request in a different process, and returns that process with
   # the process of the request: the process that `HTTP.fetch/1` makes. That
@@ -77,15 +78,11 @@ defmodule Web.Dispatcher.HTTPProcessTest do
     {resp, request}
   end
 
-  defp eventually(fun, attempts \\ 200) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && eventually(fun, attempts - 1)
-    end
+  # The process stopped: a monitor tells it.
+  defp assert_down(pid) do
+    monitor = Process.monitor(pid)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}, 5_000
   end
-
-  defp stopped?(pids), do: not Enum.any?(pids, &Process.alive?/1)
 
   # The state of the network side of the process of a request, or `nil`
   # before the start of the request and after the stop of the process.
@@ -157,7 +154,7 @@ defmodule Web.Dispatcher.HTTPProcessTest do
 
       assert resp.body.controller_pid == nil
       assert {:bytes, "data"} = resp.body.lazy.source
-      eventually(fn -> stopped?([request]) end)
+      assert_down(request)
 
       assert Enum.map(resp.body, &Web.Uint8Array.to_binary/1) == ["data"]
     end
@@ -168,7 +165,7 @@ defmodule Web.Dispatcher.HTTPProcessTest do
       request = Request.new("http://localhost:#{port}/", signal: controller.signal)
       {resp, process} = fetch_with_process(request)
 
-      eventually(fn -> stopped?([process]) end)
+      assert_down(process)
       Web.AbortController.abort(controller, :stop)
 
       assert catch_exit(Web.await(Web.Response.text(resp))) == :stop
@@ -188,7 +185,7 @@ defmodule Web.Dispatcher.HTTPProcessTest do
       assert {:held, ^request} = resp.body.lazy.source
 
       assert Web.await(Web.Response.text(resp)) == "datamore"
-      eventually(fn -> stopped?([request]) end)
+      assert_down(request)
     end
 
     test "is a byte stream, which a BYOB reader reads, and has immutable headers" do
@@ -309,7 +306,7 @@ defmodule Web.Dispatcher.HTTPProcessTest do
 
       # The process of the promise monitors the holder, and asks it for the
       # bytes.
-      eventually(fn ->
+      Poll.eventually(fn ->
         {:monitored_by, now} = Process.info(request, :monitored_by)
         length(now) > length(before)
       end)
@@ -334,14 +331,14 @@ defmodule Web.Dispatcher.HTTPProcessTest do
       assert_receive :reading, 1_000
       Process.exit(reader, :kill)
 
-      eventually(fn -> stopped?([request]) end)
+      assert_down(request)
     end
 
     test "stops its process at a cancel" do
       {resp, request} = stalled_response()
 
       assert :ok = Web.await(ReadableStream.cancel(resp.body, :no_more))
-      eventually(fn -> stopped?([request]) end)
+      assert_down(request)
     end
 
     test "stops its process when the process that called fetch stops" do
@@ -355,14 +352,15 @@ defmodule Web.Dispatcher.HTTPProcessTest do
       assert {:ok, _resp} = await_fetch(task)
       Process.exit(task.pid, :kill)
 
-      eventually(fn -> stopped?([request]) end)
+      assert_down(request)
     end
 
     test "continues for its stream after the stop of the process that called fetch" do
+      # The server sends the rest of the body when the test lets it.
       port =
         HTTPServer.start_link([
           "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\ndata",
-          {:sleep, 200},
+          :gate,
           "more"
         ])
 
@@ -375,9 +373,12 @@ defmodule Web.Dispatcher.HTTPProcessTest do
       assert Web.Uint8Array.to_binary(chunk) == "data"
 
       Process.exit(task.pid, :kill)
+      assert_down(task.pid)
+      assert_receive {:http_server_gate, ^port, server}, 5_000
+      send(server, :go)
       assert %{value: rest} = Web.await(Web.ReadableStreamDefaultReader.read(reader))
       assert Web.Uint8Array.to_binary(rest) == "more"
-      eventually(fn -> stopped?([request]) end)
+      assert_down(request)
     end
 
     test "stops its process when the stream stops after its first read" do
@@ -399,7 +400,7 @@ defmodule Web.Dispatcher.HTTPProcessTest do
 
       Process.exit(reader.controller_pid, :kill)
 
-      eventually(fn -> stopped?([request]) end)
+      assert_down(request)
     end
 
     test "keeps the bytes for the next reader when the stream stops before a read" do
@@ -425,7 +426,7 @@ defmodule Web.Dispatcher.HTTPProcessTest do
 
       assert_receive {:stream, stream}
       Process.exit(copy, :kill)
-      eventually(fn -> not Process.alive?(stream) end)
+      assert_down(stream)
 
       # No read took the bytes: the process of the request keeps them.
       assert Process.alive?(request)
@@ -455,7 +456,7 @@ defmodule Web.Dispatcher.HTTPProcessTest do
 
       # The stream releases the lock of a reader that stopped before a read,
       # and does not cancel: the process of the request keeps the bytes.
-      eventually(fn -> not ReadableStream.__locked__(stream) end)
+      Poll.eventually(fn -> not ReadableStream.__locked__(stream) end)
       assert Process.alive?(request)
       assert Web.await(Web.Response.text(resp)) == "datamore"
     end
@@ -634,11 +635,11 @@ defmodule Web.Dispatcher.HTTPProcessTest do
       {task, request} =
         start_fetch(Request.new("http://localhost:#{port}/", signal: controller.signal))
 
-      eventually(fn -> at_head?(request, :null) end)
+      Poll.eventually(fn -> at_head?(request, :null) end)
       Web.AbortController.abort(controller, :stop)
 
       assert await_fetch(task) == {:error, :aborted}
-      eventually(fn -> stopped?([request]) end)
+      assert_down(request)
     end
 
     test "of a redirect rejects at an abort" do
@@ -653,7 +654,7 @@ defmodule Web.Dispatcher.HTTPProcessTest do
       {task, request} =
         start_fetch(Request.new("http://localhost:#{port}/", signal: controller.signal))
 
-      eventually(fn -> at_head?(request, :discard) end)
+      Poll.eventually(fn -> at_head?(request, :discard) end)
       Web.AbortController.abort(controller, :stop)
       assert await_fetch(task) == {:error, :aborted}
     end
@@ -662,16 +663,16 @@ defmodule Web.Dispatcher.HTTPProcessTest do
       port = HTTPServer.start_link(@stalled_no_body)
       {task, request} = start_fetch(Request.new("http://localhost:#{port}/"))
 
-      eventually(fn -> at_head?(request, :null) end)
+      Poll.eventually(fn -> at_head?(request, :null) end)
       Process.exit(task.pid, :kill)
-      eventually(fn -> stopped?([request]) end)
+      assert_down(request)
     end
 
     test "answers an inspect of its promise" do
       port = HTTPServer.start_link(@stalled_no_body)
       promise = Web.fetch("http://localhost:#{port}/")
 
-      eventually(fn -> at_head?(promise.pid, :null) end)
+      Poll.eventually(fn -> at_head?(promise.pid, :null) end)
       assert inspect(promise) == "#Web.Promise<pending>"
     end
   end
@@ -685,7 +686,7 @@ defmodule Web.Dispatcher.HTTPProcessTest do
         start_fetch(Request.new("http://localhost:#{port}/", signal: controller.signal))
 
       # The request starts after the subscription to the signal.
-      eventually(fn -> exchange(request) != nil end)
+      Poll.eventually(fn -> exchange(request) != nil end)
       :ok = Web.AbortController.abort(controller, :stop)
       assert await_fetch(task) == {:error, :aborted}
     end
@@ -698,7 +699,7 @@ defmodule Web.Dispatcher.HTTPProcessTest do
         start_fetch(Request.new("http://localhost:#{port}/", signal: controller.signal))
 
       # The request starts after the subscription to the signal.
-      eventually(fn -> exchange(request) != nil end)
+      Poll.eventually(fn -> exchange(request) != nil end)
       Process.exit(controller.signal.pid, :kill)
       assert await_fetch(task) == {:error, :aborted}
     end
@@ -719,7 +720,7 @@ defmodule Web.Dispatcher.HTTPProcessTest do
                cause: :closed
              } = catch_exit(Web.await(read))
 
-      eventually(fn -> stopped?([request]) end)
+      assert_down(request)
     end
 
     test "gives all its bytes to a read after the end" do
@@ -732,7 +733,7 @@ defmodule Web.Dispatcher.HTTPProcessTest do
 
       {resp, request} = fetch_with_process(Request.new("http://localhost:#{port}/"))
       # At the end of the body, the socket goes back to the pool.
-      eventually(fn -> socket_of(request) == nil end)
+      Poll.eventually(fn -> socket_of(request) == nil end)
 
       # A message with no use has no effect.
       send(request, :no_use)
@@ -781,7 +782,7 @@ defmodule Web.Dispatcher.HTTPProcessTest do
       refute Process.alive?(owner)
       %{source: {:held, request}} = resp.body.lazy
 
-      eventually(fn -> stopped?([request]) end)
+      assert_down(request)
       assert %Web.TypeError{} = catch_exit(Web.await(Web.Response.text(resp)))
     end
 
@@ -842,15 +843,17 @@ defmodule Web.Dispatcher.HTTPProcessTest do
   describe "the time before the promise settles" do
     # The process of the request stops after it sent the request, while the
     # response comes. Thus the messages of the socket wait in its mailbox,
-    # before the message of the test.
+    # before the message of the test. A trace of the messages of a process
+    # that is suspended does not tell when the message of the socket comes:
+    # the test reads the mailbox.
     defp suspended_fetch(response, options) do
       port = late_server(response)
       {task, request} = start_fetch(Request.new("http://localhost:#{port}/", options))
       assert_receive {:http_server_gate, ^port, server}, 5_000
-      eventually(fn -> listens?(request) end)
+      Poll.eventually(fn -> listens?(request) end)
       :erlang.suspend_process(request)
       send(server, :go)
-      eventually(fn -> Enum.any?(mailbox(request), &match?({:tcp, _socket, _data}, &1)) end)
+      Poll.eventually(fn -> Enum.any?(mailbox(request), &match?({:tcp, _socket, _data}, &1)) end)
       {task, request}
     end
 
@@ -885,7 +888,7 @@ defmodule Web.Dispatcher.HTTPProcessTest do
 
       Process.exit(task.pid, :kill)
       :erlang.resume_process(request)
-      eventually(fn -> stopped?([request]) end)
+      assert_down(request)
     end
 
     test "a message with no use has no effect" do
@@ -924,7 +927,7 @@ defmodule Web.Dispatcher.HTTPProcessTest do
 
       assert catch_exit(Web.await(read)) == reason
       # The abort stops the process of the request.
-      eventually(fn -> stopped?([request]) end)
+      assert_down(request)
     end
 
     test "before the response of a HEAD request rejects, and stops the request" do
@@ -942,7 +945,7 @@ defmodule Web.Dispatcher.HTTPProcessTest do
       assert :ok = Web.AbortController.abort(controller, :stop)
 
       assert await_fetch(task) == {:error, :aborted}
-      eventually(fn -> stopped?([request]) end)
+      assert_down(request)
     end
 
     test "of a fetch rejects with the reason of the signal" do
@@ -979,7 +982,7 @@ defmodule Web.Dispatcher.HTTPProcessTest do
         ])
 
       {task, request} = start_fetch(Request.new("http://localhost:#{port}/"))
-      eventually(fn -> at_head?(request, :null) end)
+      Poll.eventually(fn -> at_head?(request, :null) end)
       Process.exit(request, :kill)
 
       # The process is the promise: the await gets the error of a promise

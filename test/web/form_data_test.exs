@@ -10,6 +10,7 @@ defmodule Web.FormDataTest do
   alias Web.FormData.Encoder
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultReader
+  alias Web.Test.Poll
   alias Web.Test.Signals
   alias Web.Test.StreamEngine
   alias Web.TestSupport.CrashReport
@@ -175,9 +176,9 @@ defmodule Web.FormDataTest do
     child_stream = Web.File.stream(file)
 
     assert :ok = cancel_form(form_data, :user_cancelled)
-    assert_eventually(fn -> source_cancel_reason(tracker) == :user_cancelled end)
-    assert_eventually(fn -> not Process.alive?(form_data.coordinator) end)
-    assert_eventually(fn -> not Process.alive?(child_stream.controller_pid) end)
+    Poll.eventually(fn -> source_cancel_reason(tracker) == :user_cancelled end)
+    assert_down(form_data.coordinator)
+    assert_down(child_stream.controller_pid)
   end
 
   test "local form data operations remain eager" do
@@ -437,8 +438,8 @@ defmodule Web.FormDataTest do
 
     assert Web.File.stream(frozen_file).controller_pid == file_stream_pid
 
-    assert_eventually(fn -> not Process.alive?(live_form.coordinator) end)
-    assert_eventually(fn -> ReadableStream.locked?(stream) == false end)
+    assert_down(live_form.coordinator)
+    Poll.eventually(fn -> ReadableStream.locked?(stream) == false end)
     assert await(Web.Blob.text(frozen_file)) == String.duplicate("z", 1024)
   end
 
@@ -467,7 +468,7 @@ defmodule Web.FormDataTest do
     # The parser stops after the change. The owner of the form gets the
     # stream of the second file: the stream stays while its owner is alive.
     owner = self()
-    assert_eventually(fn -> {:process, owner} in monitors(held.stream.controller_pid) end)
+    Poll.eventually(fn -> {:process, owner} in monitors(held.stream.controller_pid) end)
 
     # The reader took the bytes of the first file before the change. A read
     # of the file rejects, as before the change.
@@ -577,7 +578,7 @@ defmodule Web.FormDataTest do
       Web.FormData.parse(stream, boundary)
     end
 
-    assert_eventually(fn -> ReadableStream.locked?(stream) == false end)
+    Poll.eventually(fn -> ReadableStream.locked?(stream) == false end)
   end
 
   test "coordinator ignores unrelated messages when no signal subscription is active" do
@@ -598,9 +599,10 @@ defmodule Web.FormDataTest do
 
     file = Web.FormData.get(form, "upload")
 
+    # The coordinator handled the message before the call of the test.
     send(form.coordinator, :unrelated_message)
-
-    assert_eventually(fn -> Process.alive?(form.coordinator) end)
+    _state = :sys.get_state(form.coordinator)
+    assert Process.alive?(form.coordinator)
     assert Web.TestBytes.join(Web.File.stream(file)) == file_body
     assert Web.FormData.get(form, "after") == "ok"
   end
@@ -624,9 +626,10 @@ defmodule Web.FormDataTest do
 
     file = Web.FormData.get(form, "upload")
 
+    # The coordinator handled the message before the call of the test.
     send(form.coordinator, :unrelated_message)
-
-    assert_eventually(fn -> Process.alive?(form.coordinator) end)
+    _state = :sys.get_state(form.coordinator)
+    assert Process.alive?(form.coordinator)
     assert Web.TestBytes.join(Web.File.stream(file)) == file_body
     assert Web.FormData.get(form, "after") == "ok"
   end
@@ -772,7 +775,7 @@ defmodule Web.FormDataTest do
 
     # A new stream pulls its source one time, to fill its queue. The test
     # waits for that pull, thus it is not counted as a read of the parser.
-    assert_eventually(fn -> source_pulls(tracker) == 1 end)
+    Poll.eventually(fn -> source_pulls(tracker) == 1 end)
     pulls_before = settled_source_pulls(stream, tracker)
 
     assert :already_aborted = catch_exit(Web.FormData.parse(stream, "x", signal: signal))
@@ -995,8 +998,8 @@ defmodule Web.FormDataTest do
     stream = form |> Web.FormData.get("upload") |> Web.File.stream()
     Process.exit(signal_pid, :pid_signal_abort)
 
-    assert_eventually(fn -> not Process.alive?(form.coordinator) end)
-    assert_eventually(fn -> not Process.alive?(stream.controller_pid) end)
+    assert_down(form.coordinator)
+    assert_down(stream.controller_pid)
   end
 
   test "a form whose parser stopped raises TypeError for a field that it did not read" do
@@ -1013,7 +1016,7 @@ defmodule Web.FormDataTest do
 
     form = Web.FormData.parse(stream, boundary, signal: :stop_signal)
     send(form.coordinator, {:abort, :stop_signal, :stopped})
-    assert_eventually(fn -> not Process.alive?(form.coordinator) end)
+    assert_down(form.coordinator)
 
     assert_raise Web.TypeError, ~r/not available/, fn -> Web.FormData.get(form, "second") end
     assert_raise Web.TypeError, ~r/not available/, fn -> Enum.to_list(form) end
@@ -1036,8 +1039,8 @@ defmodule Web.FormDataTest do
     stream = form |> Web.FormData.get("upload") |> Web.File.stream()
     send(form.coordinator, {:abort, :token_signal, :token_abort})
 
-    assert_eventually(fn -> not Process.alive?(form.coordinator) end)
-    assert_eventually(fn -> not Process.alive?(stream.controller_pid) end)
+    assert_down(form.coordinator)
+    assert_down(stream.controller_pid)
   end
 
   test "abort signals cancel child streams and upstream" do
@@ -1057,9 +1060,9 @@ defmodule Web.FormDataTest do
 
     stream = form |> Web.FormData.get("upload") |> Web.File.stream()
     assert :ok = Web.AbortController.abort(controller, :signal_abort)
-    assert_eventually(fn -> source_cancel_reason(tracker) == :signal_abort end)
-    assert_eventually(fn -> not Process.alive?(form.coordinator) end)
-    assert_eventually(fn -> not Process.alive?(stream.controller_pid) end)
+    Poll.eventually(fn -> source_cancel_reason(tracker) == :signal_abort end)
+    assert_down(form.coordinator)
+    assert_down(stream.controller_pid)
   end
 
   test "ambient abort signals cancel the coordinator, child stream, and upstream" do
@@ -1088,9 +1091,9 @@ defmodule Web.FormDataTest do
     file_stream = form |> Web.FormData.get("upload") |> Web.File.stream()
 
     assert :ok = AbortController.abort(controller, :ambient_abort)
-    assert_eventually(fn -> source_cancel_reason(tracker) == :ambient_abort end)
-    assert_eventually(fn -> not Process.alive?(form.coordinator) end)
-    assert_eventually(fn -> not Process.alive?(file_stream.controller_pid) end)
+    Poll.eventually(fn -> source_cancel_reason(tracker) == :ambient_abort end)
+    assert_down(form.coordinator)
+    assert_down(file_stream.controller_pid)
   end
 
   test "multiple signal subscriptions ignore unrelated messages and honor explicit abort" do
@@ -1125,9 +1128,9 @@ defmodule Web.FormDataTest do
     assert Process.alive?(form.coordinator)
 
     assert :ok = AbortController.abort(explicit, :explicit_abort)
-    assert_eventually(fn -> source_cancel_reason(tracker) == :explicit_abort end)
-    assert_eventually(fn -> not Process.alive?(form.coordinator) end)
-    assert_eventually(fn -> not Process.alive?(file_stream.controller_pid) end)
+    Poll.eventually(fn -> source_cancel_reason(tracker) == :explicit_abort end)
+    assert_down(form.coordinator)
+    assert_down(file_stream.controller_pid)
     _ = AbortController.abort(ambient, :cleanup)
   end
 
@@ -1172,8 +1175,8 @@ defmodule Web.FormDataTest do
     stream = form |> Web.FormData.get("upload") |> Web.File.stream()
     send(form.coordinator, {:abort, :token_default_signal})
 
-    assert_eventually(fn -> not Process.alive?(form.coordinator) end)
-    assert_eventually(fn -> not Process.alive?(stream.controller_pid) end)
+    assert_down(form.coordinator)
+    assert_down(stream.controller_pid)
   end
 
   test "abort signal process exits abort the coordinator" do
@@ -1194,8 +1197,8 @@ defmodule Web.FormDataTest do
     stream = form |> Web.FormData.get("upload") |> Web.File.stream()
     Process.exit(controller.signal.pid, :signal_process_down)
 
-    assert_eventually(fn -> not Process.alive?(form.coordinator) end)
-    assert_eventually(fn -> not Process.alive?(stream.controller_pid) end)
+    assert_down(form.coordinator)
+    assert_down(stream.controller_pid)
   end
 
   test "abort signal shutdown tuples abort the coordinator" do
@@ -1216,8 +1219,8 @@ defmodule Web.FormDataTest do
     stream = form |> Web.FormData.get("upload") |> Web.File.stream()
     Process.exit(controller.signal.pid, {:shutdown, {:aborted, :signal_shutdown}})
 
-    assert_eventually(fn -> not Process.alive?(form.coordinator) end)
-    assert_eventually(fn -> not Process.alive?(stream.controller_pid) end)
+    assert_down(form.coordinator)
+    assert_down(stream.controller_pid)
   end
 
   test "a get after a cancel of the file stream raises the error of a body with no closing boundary" do
@@ -1240,7 +1243,7 @@ defmodule Web.FormDataTest do
       Web.FormData.get(form, "after")
     end
 
-    assert_eventually(fn -> not Process.alive?(form.coordinator) end)
+    assert_down(form.coordinator)
   end
 
   test "a get past a file part with no closing boundary raises, and the file stream gets the error" do
@@ -1290,7 +1293,7 @@ defmodule Web.FormDataTest do
     # The file part was complete before the error: its stream has all its
     # bytes and its end.
     assert read_rest(reader) == "payload"
-    assert_eventually(fn -> not Process.alive?(form.coordinator) end)
+    assert_down(form.coordinator)
   end
 
   test "reading a malformed truncated file errors the child stream" do
@@ -1328,7 +1331,7 @@ defmodule Web.FormDataTest do
         assert true
     end
 
-    assert_eventually(fn -> not Process.alive?(form.coordinator) end)
+    assert_down(form.coordinator)
   end
 
   test "source errors while reading file bodies propagate to file readers" do
@@ -1363,7 +1366,7 @@ defmodule Web.FormDataTest do
     assert match?({:error, %Web.TypeError{}}, result) or match?({:exit, _reason}, result),
            "unexpected result: #{inspect(result)}"
 
-    assert_eventually(fn -> not Process.alive?(form.coordinator) end)
+    assert_down(form.coordinator)
   end
 
   test "source errors while discarding a cancelled file propagate to a get" do
@@ -1420,7 +1423,7 @@ defmodule Web.FormDataTest do
 
     assert :ok = cancel_form(form_a, nil)
     assert source_cancel_reason(tracker_a) == nil
-    assert_eventually(fn -> not Process.alive?(form_a.coordinator) end)
+    assert_down(form_a.coordinator)
 
     {stream_b, tracker_b} = tracked_source(byte_chunks(payload))
     form_b = Web.FormData.parse(stream_b, boundary)
@@ -1428,7 +1431,7 @@ defmodule Web.FormDataTest do
 
     assert :ok = cancel_form(form_b, :normal)
     assert source_cancel_reason(tracker_b) == nil
-    assert_eventually(fn -> not Process.alive?(form_b.coordinator) end)
+    assert_down(form_b.coordinator)
   end
 
   test "parser child_pull closes controllers for stale and discarded pulls" do
@@ -1506,7 +1509,7 @@ defmodule Web.FormDataTest do
     # file as complete. The stream ends, thus it does not stay.
     cancel_form(form, :done)
 
-    assert_eventually(fn -> not Process.alive?(form.coordinator) end)
+    assert_down(form.coordinator)
 
     dead_stream = ReadableStream.new()
     dead_reader = ReadableStream.get_reader(dead_stream)
@@ -2235,10 +2238,10 @@ defmodule Web.FormDataTest do
     :erlang.suspend_process(coordinator)
     waiter = Task.async(fn -> Web.FormData.Parser.entries(coordinator) end)
     assert_receive :parser_entries_pull
-    assert_eventually(fn -> call_queued?(coordinator, waiter.pid) end)
+    Poll.eventually(fn -> call_queued?(coordinator, waiter.pid) end)
 
     concurrent_waiter = Task.async(fn -> Web.FormData.Parser.entries(coordinator) end)
-    assert_eventually(fn -> call_queued?(coordinator, concurrent_waiter.pid) end)
+    Poll.eventually(fn -> call_queued?(coordinator, concurrent_waiter.pid) end)
     :erlang.resume_process(coordinator)
     entries = Web.FormData.Parser.entries(coordinator)
 
@@ -2472,6 +2475,26 @@ defmodule Web.FormDataTest do
       end)
     end
 
+    # Runs `fun` as `call_result/1`, and returns the task when its call is
+    # in the mailbox of the parser. The parser waits for the source, thus
+    # it does not take the call. A trace of the messages of the parser
+    # tells when the call comes.
+    defp queued_call(coordinator, fun) do
+      session = :trace.session_create(:queued_call, self(), [])
+
+      try do
+        1 = :trace.process(session, coordinator, true, [:receive])
+        %{pid: pid} = task = call_result(fun)
+
+        assert_receive {:trace, ^coordinator, :receive, {:"$gen_call", {^pid, _tag}, _request}},
+                       5_000
+
+        task
+      after
+        :trace.session_destroy(session)
+      end
+    end
+
     # The body has the headers of a file part and some bytes of the file,
     # and then the source stalls. The stream of the file takes the bytes
     # when it starts. The test holds the lock of the file stream, and reads
@@ -2485,19 +2508,18 @@ defmodule Web.FormDataTest do
       %Web.File{stream: stream} = Web.FormData.get(form, "upload")
       reader = ReadableStream.get_reader(stream)
       assert %{done: false} = await(ReadableStreamDefaultReader.read(reader))
-      assert_eventually(fn -> reading?(form.coordinator) end)
+      Poll.eventually(fn -> reading?(form.coordinator) end)
       {form, reader, source}
     end
 
     test "a cancel while the parser waits for a source that stalls is prompt" do
       {form, reader, _source} = stalled_form()
-      waiter = call_result(fn -> Web.FormData.get(form, "missing") end)
-      assert_eventually(fn -> call_queued?(form.coordinator, waiter.pid) end)
+      waiter = queued_call(form.coordinator, fn -> Web.FormData.get(form, "missing") end)
 
       assert :ok = cancel_form(form, :user_cancelled)
       assert Task.await(waiter) == {:exit, :user_cancelled}
       assert :user_cancelled = catch_exit(read_rest(reader))
-      assert_eventually(fn -> not Process.alive?(form.coordinator) end)
+      assert_down(form.coordinator)
     end
 
     test "an abort of the signal while the parser waits for a source that stalls is prompt" do
@@ -2506,15 +2528,17 @@ defmodule Web.FormDataTest do
 
       assert :ok = AbortController.abort(controller, :signal_abort)
       assert :signal_abort = catch_exit(read_rest(reader))
-      assert_eventually(fn -> not Process.alive?(form.coordinator) end)
+      assert_down(form.coordinator)
 
       # A message that is not the abort of the signal has no effect.
       {form, _reader, _source} = stalled_form(signal: AbortController.new().signal)
       send(form.coordinator, {:abort, make_ref(), :other})
       send(form.coordinator, {:DOWN, make_ref(), :process, self(), :other})
 
-      assert_eventually(fn ->
-        {:message_queue_len, 0} == Process.info(form.coordinator, :message_queue_len)
+      # The parser took the messages, and waits.
+      Poll.eventually(fn ->
+        Process.info(form.coordinator, [:message_queue_len, :status]) ==
+          [message_queue_len: 0, status: :waiting]
       end)
 
       assert reading?(form.coordinator)
@@ -2524,8 +2548,7 @@ defmodule Web.FormDataTest do
     test "the stop of the owner while the parser waits for a source that stalls is prompt" do
       owner = spawn(fn -> receive(do: (:stop -> :ok)) end)
       {form, reader, _source} = stalled_form(owner: owner)
-      waiter = call_result(fn -> Web.FormData.get(form, "missing") end)
-      assert_eventually(fn -> call_queued?(form.coordinator, waiter.pid) end)
+      waiter = queued_call(form.coordinator, fn -> Web.FormData.get(form, "missing") end)
 
       send(owner, :stop)
 
@@ -2533,14 +2556,14 @@ defmodule Web.FormDataTest do
                Task.await(waiter)
 
       assert %Web.TypeError{} = catch_exit(read_rest(reader))
-      assert_eventually(fn -> not Process.alive?(form.coordinator) end)
+      assert_down(form.coordinator)
     end
 
     test "a source that stops while the parser waits for it fails the parse" do
       {form, reader, source} = stalled_form()
       Process.exit(source.controller_pid, :kill)
       assert :not_locked_by_reader = catch_exit(read_rest(reader))
-      assert_eventually(fn -> not Process.alive?(form.coordinator) end)
+      assert_down(form.coordinator)
     end
 
     test "the stop of the owner ends the file stream with a TypeError, also with no pull" do
@@ -2568,7 +2591,7 @@ defmodule Web.FormDataTest do
 
       # The stream has a chunk in its queue: it does not pull, thus only the
       # terminate of the parser ends it.
-      assert_eventually(fn ->
+      Poll.eventually(fn ->
         ReadableStream.__get_slots__(file.stream.controller_pid).state == :errored
       end)
     end
@@ -2717,9 +2740,9 @@ defmodule Web.FormDataTest do
       coordinator = form.coordinator
       :erlang.suspend_process(coordinator)
       change = call_result(fn -> Web.FormData.append(form, "added", "x") end)
-      assert_eventually(fn -> call_queued?(coordinator, change.pid) end)
+      Poll.eventually(fn -> call_queued?(coordinator, change.pid) end)
       assert %{done: false, value: first} = await(ReadableStreamDefaultReader.read(reader))
-      assert_eventually(fn -> pull_queued?(coordinator) end)
+      Poll.eventually(fn -> pull_queued?(coordinator) end)
       :erlang.resume_process(coordinator)
 
       assert {:ok, %Web.FormData{coordinator: nil}} = Task.await(change)
@@ -2907,7 +2930,7 @@ defmodule Web.FormDataTest do
   # Waits until a stream does not pull, and cannot start a pull before a
   # read: its queue is full, or it is closed.
   defp wait_for_idle_stream(pid) do
-    assert_eventually(fn ->
+    Poll.eventually(fn ->
       slots = ReadableStream.__get_slots__(pid)
       not slots.pulling and (slots.state != :readable or slots.desired_size <= 0)
     end)
@@ -3066,21 +3089,10 @@ defmodule Web.FormDataTest do
 
   defp comparable_entry(entry), do: entry
 
-  # The limit is long for a machine that is busy. The function returns when
-  # the condition is true.
-  defp assert_eventually(fun, attempts \\ 200)
-
-  defp assert_eventually(fun, attempts) when attempts > 0 do
-    if fun.() do
-      assert true
-    else
-      Process.sleep(10)
-      assert_eventually(fun, attempts - 1)
-    end
-  end
-
-  defp assert_eventually(_fun, 0) do
-    flunk("condition was not satisfied in time")
+  # The process stopped: a monitor tells it.
+  defp assert_down(pid) do
+    monitor = Process.monitor(pid)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}, 5_000
   end
 
   # Reads until a read fails, and returns the reason. A read that gives the
@@ -3100,6 +3112,7 @@ defmodule Web.FormDataEdgeTest do
 
   alias Web.FormData.Parser
   alias Web.ReadableStream
+  alias Web.Test.Poll
 
   # ---------------------------------------------------------------------------
   # The setting form_data_max_header_size
@@ -3247,8 +3260,8 @@ defmodule Web.FormDataEdgeTest do
 
     Process.exit(caller, :kill)
 
-    assert_eventually(fn -> not Process.alive?(coordinator) end)
-    assert_eventually(fn -> not Process.alive?(child_pid) end)
+    assert_down(coordinator)
+    assert_down(child_pid)
   end
 
   test "field-only forms complete and remain enumerable" do
@@ -3277,7 +3290,7 @@ defmodule Web.FormDataEdgeTest do
     assert Enum.to_list(Web.FormData.entries(appended)) == [["a", "1"], ["b", "2"], ["c", "3"]]
 
     # Internal drain stops the coordinator
-    assert_eventually(fn -> not Process.alive?(form.coordinator) end)
+    assert_down(form.coordinator)
   end
 
   @tag timeout: 120_000
@@ -3313,7 +3326,7 @@ defmodule Web.FormDataEdgeTest do
 
     # Coordinator is still alive after iteration; cancel to free resources
     cancel_form(form)
-    assert_eventually(fn -> not Process.alive?(form.coordinator) end)
+    assert_down(form.coordinator)
   end
 
   test "cancel releases the upstream lock" do
@@ -3340,8 +3353,8 @@ defmodule Web.FormDataEdgeTest do
 
     cancel_form(form, :done)
 
-    assert_eventually(fn -> not Process.alive?(form.coordinator) end)
-    assert_eventually(fn -> ReadableStream.locked?(stream) == false end)
+    assert_down(form.coordinator)
+    Poll.eventually(fn -> ReadableStream.locked?(stream) == false end)
   end
 
   @tag timeout: 120_000
@@ -3357,13 +3370,7 @@ defmodule Web.FormDataEdgeTest do
         form.coordinator
       end
 
-    assert_eventually(
-      fn ->
-        live_pids = MapSet.new(Process.list())
-        Enum.all?(coordinators, fn pid -> not MapSet.member?(live_pids, pid) end)
-      end,
-      200
-    )
+    Enum.each(coordinators, &assert_down/1)
   end
 
   test "Enum.to_list with two file parts discards both and returns all entries" do
@@ -3398,7 +3405,7 @@ defmodule Web.FormDataEdgeTest do
            ] = entries
 
     cancel_form(form)
-    assert_eventually(fn -> not Process.alive?(form.coordinator) end)
+    assert_down(form.coordinator)
   end
 
   test "Enum.to_list propagates upstream errors during file discard" do
@@ -3445,7 +3452,7 @@ defmodule Web.FormDataEdgeTest do
              entries
 
     cancel_form(form)
-    assert_eventually(fn -> not Process.alive?(form.coordinator) end)
+    assert_down(form.coordinator)
   end
 
   test "Enum.to_list not blocked by active file stream reader" do
@@ -3599,20 +3606,9 @@ defmodule Web.FormDataEdgeTest do
 
   defp cancel_form(%Web.FormData{}, _reason), do: :ok
 
-  # The limit is long for a machine that is busy. The function returns when
-  # the condition is true.
-  defp assert_eventually(fun, attempts \\ 200)
-
-  defp assert_eventually(fun, attempts) when attempts > 0 do
-    if fun.() do
-      assert true
-    else
-      Process.sleep(10)
-      assert_eventually(fun, attempts - 1)
-    end
-  end
-
-  defp assert_eventually(_fun, 0) do
-    flunk("condition was not satisfied in time")
+  # The process stopped: a monitor tells it.
+  defp assert_down(pid) do
+    monitor = Process.monitor(pid)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}, 5_000
   end
 end

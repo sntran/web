@@ -10,6 +10,7 @@ defmodule Web.Test.QuickJS.Server.WebSocketClient do
   # compressed with the extension `permessage-deflate`: `inflate/2` and
   # `deflate/2` keep one window for the connection.
 
+  alias Web.Test.Poll
   alias Web.Test.QuickJS.Server.Certificate
 
   defstruct [:transport, :socket, buffer: "", inflater: nil, deflater: nil]
@@ -320,24 +321,12 @@ defmodule Web.Test.QuickJS.Server.WebSocketClient do
   def close(%__MODULE__{transport: transport, socket: socket}), do: transport.close(socket)
 
   @doc """
-  Waits until `fun` gives true, for 10 seconds at most: a state of an other
-  process. The calling process lets the other processes run between two
-  calls.
+  Waits until `fun` gives true: a state of an other process. The wait is
+  the poll of the tests, `Web.Test.Poll.eventually/2`, with its time limit.
   """
-  def wait_until(fun, deadline \\ nil) do
-    deadline = deadline || System.monotonic_time(:millisecond) + 10_000
-
-    cond do
-      fun.() ->
-        :ok
-
-      System.monotonic_time(:millisecond) > deadline ->
-        raise "The condition did not become true in 10 seconds"
-
-      true ->
-        :erlang.yield()
-        wait_until(fun, deadline)
-    end
+  def wait_until(fun) do
+    Poll.eventually(fun)
+    :ok
   end
 
   @doc "The mask of RFC 6455 (section 5.3) with a key of 4 bytes."

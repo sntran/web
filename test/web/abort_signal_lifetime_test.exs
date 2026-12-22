@@ -8,6 +8,7 @@ defmodule Web.AbortSignalLifetimeTest do
 
   alias Web.AbortSignal.Reasons
   alias Web.EventTarget
+  alias Web.Test.Poll
   alias Web.Test.Processes
   alias Web.Test.Signals
 
@@ -47,26 +48,6 @@ defmodule Web.AbortSignalLifetimeTest do
   end
 
   defp subscribers(signal), do: :sys.get_state(signal.pid).subscribers
-
-  defp wait_for_no_subscribers(signal, attempts \\ 150) do
-    current = subscribers(signal)
-
-    if current == %{} or attempts == 0 do
-      current
-    else
-      Process.sleep(20)
-      wait_for_no_subscribers(signal, attempts - 1)
-    end
-  end
-
-  # Examines `fun` until it gives true. Returns false at the limit.
-  defp eventually(fun, attempts \\ 150) do
-    cond do
-      fun.() -> true
-      attempts == 0 -> false
-      true -> Process.sleep(20) && eventually(fun, attempts - 1)
-    end
-  end
 
   # Waits until the store of the reasons did one sweep. The store sends
   # `:sweep` to itself one time each second.
@@ -149,8 +130,14 @@ defmodule Web.AbortSignalLifetimeTest do
     test "is removed when the subscribed process stops" do
       signal = AbortController.new().signal
 
-      in_short_process(fn -> AbortSignal.subscribe(signal) end)
-      assert wait_for_no_subscribers(signal) == %{}
+      # The signal removes the subscriber when it gets the DOWN message of
+      # its monitor. Only the subscriber stops: the owner of the signal is
+      # the test process.
+      Signals.after_message(signal.pid, &match?({:DOWN, _ref, :process, _pid, _reason}, &1), fn ->
+        in_short_process(fn -> AbortSignal.subscribe(signal) end)
+      end)
+
+      assert subscribers(signal) == %{}
     end
   end
 
@@ -164,9 +151,9 @@ defmodule Web.AbortSignalLifetimeTest do
       assert AbortSignal.reason(signal) == :my_reason
 
       # The store removes old reasons one time each second.
-      assert eventually(fn ->
-               match?(%DOMException{name: "AbortError"}, AbortSignal.reason(signal))
-             end)
+      Poll.eventually(fn ->
+        match?(%DOMException{name: "AbortError"}, AbortSignal.reason(signal))
+      end)
     end
 
     test "stays for 5000 ms when the linger time is :infinity" do
@@ -270,7 +257,11 @@ defmodule Web.AbortSignalLifetimeTest do
 
       # Each stream stopped. The signal removes each stream when it gets the
       # stop from its monitor: this can occur a short time later.
-      assert wait_for_no_subscribers(controller.signal) == %{}
+      Poll.eventually(fn -> subscribers(controller.signal) == %{} end,
+        message: fn ->
+          "the signal has #{map_size(subscribers(controller.signal))} subscribers"
+        end
+      )
     end
   end
 
@@ -301,10 +292,19 @@ defmodule Web.AbortSignalLifetimeTest do
       # The owner is the copy: the process stays while the copy is alive.
       refute_down(pid, 4 * @linger)
 
-      Process.exit(copy, :kill)
-      assert_down(pid)
+      # The source removes the dependent signal when it gets the DOWN
+      # message of its monitor.
+      Signals.after_message(
+        controller.signal.pid,
+        &match?({:DOWN, _ref, :process, ^pid, _reason}, &1),
+        fn ->
+          Process.exit(copy, :kill)
+          assert_down(pid)
+        end
+      )
+
       assert AbortSignal.__listener_pid__(signal) == nil
-      assert eventually(fn -> Signals.dependents(controller.signal.pid) == [] end)
+      assert Signals.dependents(controller.signal.pid) == []
     end
 
     test "stops after the linger time when its owner stops and it has no listener" do

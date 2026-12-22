@@ -16,6 +16,7 @@ defmodule Web.MessagePortTest do
   alias Web.MessageChannel
   alias Web.MessageEvent
   alias Web.MessagePort
+  alias Web.Test.Poll
   alias Web.Test.Signals
 
   doctest Web.MessagePort
@@ -270,12 +271,20 @@ defmodule Web.MessagePortTest do
     fn event -> send(test, {tag, event.data}) end
   end
 
-  defp eventually(fun, attempts \\ 200) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && eventually(fun, attempts - 1)
-    end
+  defp assert_down(pid) do
+    monitor = Process.monitor(pid)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}, 5_000
+  end
+
+  # The server of the first port sends the message to the second port: no
+  # message tells the test that the second port put it in its queue.
+  defp await_queue(port, length) do
+    Poll.eventually(fn -> :queue.len(:sys.get_state(port.address).queue) == length end,
+      message: fn ->
+        "the queue of the port has #{:queue.len(:sys.get_state(port.address).queue)} messages, " <>
+          "not #{length}"
+      end
+    )
   end
 
   defp listener_pid(%MessagePort{address: pid}), do: :sys.get_state(pid).target.listener
@@ -526,7 +535,7 @@ defmodule Web.MessagePortTest do
       MessagePort.post_message(port1, "first")
       MessagePort.post_message(port1, "second")
       # The two messages wait in the queue of the second port.
-      eventually(fn -> :queue.len(:sys.get_state(port2.address).queue) == 2 end)
+      await_queue(port2, 2)
 
       MessagePort.onmessage(port2, forward_data(:got))
 
@@ -800,7 +809,7 @@ defmodule Web.MessagePortTest do
 
       MessagePort.post_message(port1, 1)
       MessagePort.close(port1)
-      eventually(fn -> :queue.len(:sys.get_state(port2.address).queue) == 1 end)
+      await_queue(port2, 1)
       refute_received {:got, 1}
 
       MessagePort.start(port2)
@@ -828,7 +837,7 @@ defmodule Web.MessagePortTest do
 
       assert :ok = MessagePort.close(port1)
       assert :ok = MessagePort.close(port1)
-      eventually(fn -> not Process.alive?(port1.address) end)
+      assert_down(port1.address)
 
       assert :ok = MessagePort.post_message(port1, "nothing")
       assert :ok = MessagePort.start(port1)
@@ -882,7 +891,7 @@ defmodule Web.MessagePortTest do
       Enum.each(1..20, &MessagePort.post_message(port1, &1))
 
       assert_receive {:got, 1}
-      eventually(fn -> :queue.len(:sys.get_state(port2.address).queue) == 19 end)
+      await_queue(port2, 19)
       send(listener_pid(port2), :continue)
       assert_receive :closed
       refute_receive {:got, _data}, 80
@@ -895,10 +904,7 @@ defmodule Web.MessagePortTest do
       store = :sys.get_state(server).target.store
 
       MessagePort.close(port1)
-
-      eventually(fn ->
-        not Process.alive?(server) and not Process.alive?(listener) and not Process.alive?(store)
-      end)
+      Enum.each([server, listener, store], &assert_down/1)
 
       assert Process.alive?(port2.address)
     end
@@ -1084,7 +1090,7 @@ defmodule Web.MessagePortTest do
       MessagePort.post_message(port1, "a port for you", [moved])
       assert_receive {:received, [new_handle]}
 
-      eventually(fn -> :sys.get_state(new_handle.address).holder == receiver end)
+      Poll.eventually(fn -> :sys.get_state(new_handle.address).holder == receiver end)
       refute_received {:DOWN, ^ref, :process, _pid, _reason}
 
       Process.exit(receiver, :kill)
@@ -1098,7 +1104,7 @@ defmodule Web.MessagePortTest do
 
       # The second port did not start: the message stays in its queue.
       MessagePort.post_message(port1, "kept", [moved])
-      eventually(fn -> :queue.len(:sys.get_state(port2.address).queue) == 1 end)
+      await_queue(port2, 1)
       refute_received {:DOWN, ^ref, :process, _pid, _reason}
 
       MessagePort.close(port2)
@@ -1164,7 +1170,7 @@ defmodule Web.MessagePortTest do
 
       Enum.each(1..3, &MessagePort.post_message(port1, &1))
       # The first message is in the mailbox of the listener process.
-      eventually(fn ->
+      Poll.eventually(fn ->
         match?({_number, %{record: _}}, :sys.get_state(port2.address).in_flight)
       end)
 
@@ -1343,7 +1349,7 @@ defmodule Web.MessagePortTest do
           if close_first, do: MessagePort.close(port2), else: MessagePort.close(port1)
         end)
 
-        eventually(fn -> not Enum.any?(pids, &Process.alive?/1) end)
+        Enum.each(pids, &assert_down/1)
       end
     end
   end

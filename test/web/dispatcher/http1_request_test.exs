@@ -148,10 +148,13 @@ defmodule Web.Dispatcher.HTTP.HTTP1.RequestTest do
       end
     end
 
+    # The generator makes the value from the permitted bytes only. A filter
+    # of random binaries removes most long values, and StreamData stops
+    # when it removes too many values one after the other.
     property "sends each other byte of a header value with no change" do
       check all(
-              value <- binary(),
-              not String.contains?(value, ["\0", "\r", "\n"])
+              codes <- list_of(member_of(Enum.to_list(0..255) -- [0, ?\r, ?\n])),
+              value = :erlang.list_to_binary(codes)
             ) do
         assert {bytes, :identity} = encode("GET", "/", [{"x-v", value}], nil)
         assert bytes =~ "\r\nx-v: " <> value <> "\r\n\r\n"

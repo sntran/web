@@ -32,6 +32,7 @@ defmodule Web.TLA.ByteTeePropertyTest do
   alias Web.ReadableStreamBYOBReader, as: BYOBReader
   alias Web.ReadableStreamBYOBRequest, as: Request
   alias Web.ReadableStreamDefaultReader, as: Reader
+  alias Web.Test.Poll
   alias Web.Uint8Array
 
   defp operation do
@@ -51,8 +52,9 @@ defmodule Web.TLA.ByteTeePropertyTest do
       system = Enum.reduce(operations, start_system(), &run/2)
 
       # ReadsEnd, before the end of the source.
-      assert eventually(fn -> at_rest?(system) end),
-             "a read of a branch waits, and the tee has no read in the source"
+      Poll.eventually(fn -> at_rest?(system) end,
+        message: "a read of a branch waits, and the tee has no read in the source"
+      )
 
       end_source(system, ending)
       results = Enum.map(Enum.reverse(system.reads), &await_read/1)
@@ -173,16 +175,6 @@ defmodule Web.TLA.ByteTeePropertyTest do
   end
 
   defp idle?(pid), do: Process.info(pid, :message_queue_len) == {:message_queue_len, 0}
-
-  # A helper that examines the condition until it is true, or until the
-  # limit.
-  defp eventually(fun, attempts \\ 400) do
-    cond do
-      fun.() -> true
-      attempts == 0 -> false
-      true -> Process.sleep(5) && eventually(fun, attempts - 1)
-    end
-  end
 
   # The underlying source closes, and responds with 0 bytes to the BYOB
   # read that waits, as the Streams Standard specifies: the close does not

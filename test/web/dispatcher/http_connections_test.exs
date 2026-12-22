@@ -14,6 +14,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
   alias Web.Dispatcher.HTTP.Multiplex
   alias Web.Dispatcher.HTTP.Pool
   alias Web.Test.BanditServer
+  alias Web.Test.Poll
   alias Web.Test.Signals
 
   @moduletag capture_log: true
@@ -131,14 +132,6 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
     use_protocols(protocols)
   end
 
-  defp eventually(fun, attempts \\ 400) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && eventually(fun, attempts - 1)
-    end
-  end
-
   defp origin(port, scheme \\ :http), do: {scheme, "localhost", port}
   defp pool(%{port: port}), do: Pool.get(origin(port))
   defp idle(pool), do: :sys.get_state(pool).idle
@@ -191,13 +184,13 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       assert slots(pool) == 25
 
       waiting = fetch(context.base <> "/")
-      eventually(fn -> waiting(pool) == 1 end)
+      Poll.eventually(fn -> waiting(pool) == 1 end)
 
       send(first, :release)
       assert await(Response.text(await(waiting))) == "ok"
 
       finish(tl(busy), rest)
-      eventually(fn -> length(idle(pool)) == 25 and slots(pool) == 0 end)
+      Poll.eventually(fn -> length(idle(pool)) == 25 and slots(pool) == 0 end)
     end
 
     test "stops the wait of an aborted request", context do
@@ -206,7 +199,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       controller = AbortController.new()
 
       waiting = fetch(context.base <> "/", signal: controller.signal)
-      eventually(fn -> waiting(pool) == 1 end)
+      Poll.eventually(fn -> waiting(pool) == 1 end)
       AbortController.abort(controller, :stop)
 
       assert catch_exit(await(waiting)) == :stop
@@ -219,10 +212,10 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       pool = pool(context)
 
       waiting = fetch(context.base <> "/")
-      eventually(fn -> waiting(pool) == 1 end)
+      Poll.eventually(fn -> waiting(pool) == 1 end)
       Process.exit(waiting.pid, :kill)
 
-      eventually(fn -> waiting(pool) == 0 end)
+      Poll.eventually(fn -> waiting(pool) == 0 end)
       finish(busy, handlers)
     end
 
@@ -231,19 +224,19 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       pool = pool(context)
       controller = AbortController.new()
       waiting = fetch(context.base <> "/", signal: controller.signal)
-      eventually(fn -> waiting(pool) == 1 end)
+      Poll.eventually(fn -> waiting(pool) == 1 end)
 
       # The abort is in the mailbox before the connection.
       :erlang.suspend_process(waiting.pid)
       AbortController.abort(controller, :stop)
-      eventually(fn -> queue_length(waiting.pid) > 0 end)
+      Poll.eventually(fn -> queue_length(waiting.pid) > 0 end)
       count = queue_length(waiting.pid)
       send(first, :release)
-      eventually(fn -> queue_length(waiting.pid) > count end)
+      Poll.eventually(fn -> queue_length(waiting.pid) > count end)
       :erlang.resume_process(waiting.pid)
 
       assert catch_exit(await(waiting)) == :stop
-      eventually(fn -> length(idle(pool)) == 1 and waiting(pool) == 0 end)
+      Poll.eventually(fn -> length(idle(pool)) == 1 and waiting(pool) == 0 end)
       finish(tl(busy), rest)
     end
 
@@ -252,34 +245,34 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       pool = pool(context)
       controller = AbortController.new()
       waiting = fetch(context.base <> "/", signal: controller.signal)
-      eventually(fn -> waiting(pool) == 1 end)
+      Poll.eventually(fn -> waiting(pool) == 1 end)
 
       :erlang.suspend_process(waiting.pid)
       AbortController.abort(controller, :stop)
-      eventually(fn -> queue_length(waiting.pid) > 0 end)
+      Poll.eventually(fn -> queue_length(waiting.pid) > 0 end)
       count = queue_length(waiting.pid)
 
       # The connection of the first request closes: the slot goes to the
       # request that waits.
       send(first, :close)
-      eventually(fn -> queue_length(waiting.pid) > count end)
+      Poll.eventually(fn -> queue_length(waiting.pid) > count end)
       :erlang.resume_process(waiting.pid)
 
       assert catch_exit(await(waiting)) == :stop
-      eventually(fn -> slots(pool) == 24 end)
+      Poll.eventually(fn -> slots(pool) == 24 end)
       finish(tl(busy), rest)
     end
 
     test "does not give an idle connection whose socket closed", context do
       assert await(fetch(context.base <> "/")).status == 200
       pool = pool(context)
-      eventually(fn -> length(idle(pool)) == 1 end)
+      Poll.eventually(fn -> length(idle(pool)) == 1 end)
 
       [conn] = idle(pool)
       :erlang.port_close(Conn.get_socket(conn))
 
       assert await(Response.text(await(fetch(context.base <> "/")))) == "ok"
-      eventually(fn -> length(idle(pool)) == 1 and idle(pool) != [conn] end)
+      Poll.eventually(fn -> length(idle(pool)) == 1 and idle(pool) != [conn] end)
     end
 
     test "does not keep a connection whose socket closed on its way back", context do
@@ -290,12 +283,12 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
 
       :erlang.suspend_process(pool)
       send(handler, :release)
-      eventually(fn -> Port.info(port, :connected) == {:connected, pool} end)
+      Poll.eventually(fn -> Port.info(port, :connected) == {:connected, pool} end)
       :erlang.port_close(port)
       :erlang.resume_process(pool)
 
       assert await(promise).status == 200
-      eventually(fn -> idle(pool) == [] and slots(pool) == 0 end)
+      Poll.eventually(fn -> idle(pool) == [] and slots(pool) == 0 end)
     end
 
     test "sends the request again on a new connection when the socket of an idle one closed",
@@ -303,13 +296,13 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       {busy, [first | rest]} = fill(context)
       pool = pool(context)
       waiting = fetch(context.base <> "/")
-      eventually(fn -> waiting(pool) == 1 end)
+      Poll.eventually(fn -> waiting(pool) == 1 end)
 
       # The pool gives the connection, and its socket closes before the
       # request is on it.
       :erlang.suspend_process(waiting.pid)
       send(first, :release)
-      eventually(fn -> port_of(waiting.pid) != nil end)
+      Poll.eventually(fn -> port_of(waiting.pid) != nil end)
       :erlang.port_close(port_of(waiting.pid))
       :erlang.resume_process(waiting.pid)
 
@@ -326,11 +319,11 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       {busy, [first | rest]} = fill(context)
       pool = pool(context)
       waiting = fetch(context.base <> "/size", method: "POST", body: "data")
-      eventually(fn -> waiting(pool) == 1 end)
+      Poll.eventually(fn -> waiting(pool) == 1 end)
 
       :erlang.suspend_process(waiting.pid)
       send(first, :release)
-      eventually(fn -> port_of(waiting.pid) != nil end)
+      Poll.eventually(fn -> port_of(waiting.pid) != nil end)
       :erlang.port_close(port_of(waiting.pid))
       :erlang.resume_process(waiting.pid)
 
@@ -345,7 +338,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       pool = pool(context)
       controller = AbortController.new()
       waiting = fetch(context.base <> "/", signal: controller.signal)
-      eventually(fn -> waiting(pool) == 1 end)
+      Poll.eventually(fn -> waiting(pool) == 1 end)
 
       # The abort comes first, then the connection that the pool gives to
       # the request: the request gives the connection back.
@@ -353,14 +346,14 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       AbortController.abort(controller, :stop)
       send(first, :release)
 
-      eventually(fn ->
+      Poll.eventually(fn ->
         {:messages, messages} = Process.info(waiting.pid, :messages)
         Enum.any?(messages, &match?({_slot, {:conn, _conn}}, &1))
       end)
 
       :erlang.resume_process(waiting.pid)
       assert catch_exit(await(waiting)) == :stop
-      eventually(fn -> length(idle(pool)) == 1 end)
+      Poll.eventually(fn -> length(idle(pool)) == 1 end)
       finish(tl(busy), rest)
     end
 
@@ -376,11 +369,11 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       controller = AbortController.new()
       promise = fetch("https://localhost:#{port}/", signal: controller.signal)
       pool = Pool.get(origin(port, :https))
-      eventually(fn -> slots(pool) == 1 end)
+      Poll.eventually(fn -> slots(pool) == 1 end)
 
       AbortController.abort(controller, :stop)
       assert catch_exit(await(promise)) == :stop
-      eventually(fn -> slots(pool) == 0 end)
+      Poll.eventually(fn -> slots(pool) == 0 end)
     end
 
     test "removes the idle connections that the server closes", _context do
@@ -390,13 +383,13 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       for promise <- promises, do: assert(await(promise).status == 200)
 
       pool = pool(context)
-      eventually(fn -> length(idle(pool)) == 2 end)
+      Poll.eventually(fn -> length(idle(pool)) == 2 end)
 
       # A message with no use has no effect.
       send(pool, :no_use)
       assert length(idle(pool)) == 2
 
-      eventually(fn -> idle(pool) == [] end)
+      Poll.eventually(fn -> idle(pool) == [] end)
     end
 
     # A request of the origin, and the return of its connection to the
@@ -580,14 +573,14 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       {busy, [first | rest]} = fill(context)
       pool = Pool.get(origin(context.port, :https))
       waiting = fetch(context.base <> "/")
-      eventually(fn -> waiting(pool) == 1 end)
+      Poll.eventually(fn -> waiting(pool) == 1 end)
       assert %{phase: :checkout, deadline: deadline} = exchange(waiting.pid)
       assert is_integer(deadline)
 
       acceptor = acceptor(context)
       :erlang.suspend_process(acceptor)
       send(first, :close)
-      eventually(fn -> exchange(waiting.pid).phase == :connect end)
+      Poll.eventually(fn -> exchange(waiting.pid).phase == :connect end)
       assert exchange(waiting.pid).deadline == :infinity
       :erlang.resume_process(acceptor)
 
@@ -604,21 +597,33 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       {busy, [first | rest]} = fill(context)
       pool = pool(context)
       waiting = fetch(context.base <> "/")
-      eventually(fn -> waiting(pool) == 1 end)
+      Poll.eventually(fn -> waiting(pool) == 1 end)
 
+      # A trace of the messages of the pool tells when each message is in
+      # its mailbox.
       :ok = :sys.suspend(pool)
-      send(first, :release)
+      session = :trace.session_create(:pool_messages, self(), [])
 
-      eventually(fn ->
-        match?({:messages, [{:checkin, _slot, _conn}]}, Process.info(pool, :messages))
-      end)
+      try do
+        1 = :trace.process(session, pool, true, [:receive])
+        send(first, :release)
+        assert_receive {:trace, ^pool, :receive, {:checkin, _slot, _conn}}, 5_000
+        assert_receive {:trace, ^pool, :receive, {:cancel, _pid, _slot}}, 5_000
+      after
+        :trace.session_destroy(session)
+      end
 
-      eventually(fn -> queue_length(pool) == 2 end)
-      assert {:messages, [_checkin, {:cancel, _pid, _slot}]} = Process.info(pool, :messages)
+      assert {:messages, [{:checkin, _checkin, _conn}, {:cancel, _pid, _cancel}]} =
+               Process.info(pool, :messages)
+
       :ok = :sys.resume(pool)
 
       assert %TypeError{cause: :pool_timeout} = catch_exit(await(waiting))
-      eventually(fn -> length(idle(pool)) == 1 and waiting(pool) == 0 and slots(pool) == 24 end)
+
+      Poll.eventually(fn ->
+        length(idle(pool)) == 1 and waiting(pool) == 0 and slots(pool) == 24
+      end)
+
       finish(tl(busy), rest)
     end
 
@@ -629,7 +634,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       {busy, handlers} = fill(context)
       pool = pool(context)
       waiting = fetch(context.base <> "/")
-      eventually(fn -> waiting(pool) == 1 end)
+      Poll.eventually(fn -> waiting(pool) == 1 end)
 
       Process.exit(pool, :shutdown)
 
@@ -660,7 +665,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       # The server compresses the 5 MB of the body to a few KB.
       response = await(fetch(context.base <> "/big"))
       {:held, process} = response.body.lazy.source
-      eventually(fn -> exchange(process).received? end)
+      Poll.eventually(fn -> exchange(process).received? end)
 
       {:dictionary, dictionary} = Process.info(process, :dictionary)
       assert :proplists.get_value({Exchange, :inflight}, dictionary) < 200_000
@@ -698,7 +703,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
 
       response = await(fetch("http://localhost:#{port}/"))
       {:held, process} = response.body.lazy.source
-      eventually(fn -> exchange(process).paused? end)
+      Poll.eventually(fn -> exchange(process).paused? end)
 
       # The binaries of the process, less the binaries of the line that the
       # parser did not finish: the pieces have 4 times their size at most.
@@ -722,7 +727,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       # The full body came. The decoder keeps it until the reader takes it.
       response = await(fetch(context.base <> "/big"))
       {:held, process} = response.body.lazy.source
-      eventually(fn -> exchange(process).received? end)
+      Poll.eventually(fn -> exchange(process).received? end)
 
       :erlang.port_close(port_of(process))
       assert byte_size(await(Response.text(response))) == 5_000_000
@@ -731,7 +736,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
     test "fails when the socket closes while the body waits for a reader", context do
       response = await(fetch(context.base <> "/big", headers: [{"accept-encoding", "identity"}]))
       {:held, process} = response.body.lazy.source
-      eventually(fn -> exchange(process).paused? end)
+      Poll.eventually(fn -> exchange(process).paused? end)
 
       :erlang.port_close(port_of(process))
 
@@ -1034,7 +1039,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
 
       AbortController.abort(controller, :stop)
       assert catch_exit(await(promise)) == :stop
-      eventually(fn -> :sys.get_state(mux).entries == %{} end)
+      Poll.eventually(fn -> :sys.get_state(mux).entries == %{} end)
       send(handler, :release)
 
       # A message with no use has no effect.
@@ -1048,7 +1053,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       mux = multiplex(context)
 
       Process.exit(promise.pid, :kill)
-      eventually(fn -> :sys.get_state(mux).entries == %{} end)
+      Poll.eventually(fn -> :sys.get_state(mux).entries == %{} end)
       send(handler, :release)
     end
 
@@ -1131,9 +1136,21 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
           end
         end)
 
+      # A trace of the messages of the process tells when the request is in
+      # its mailbox.
       assert_receive :registered
-      promise = fetch(context.base <> "/")
-      eventually(fn -> queue_length(fake) == 1 end)
+      session = :trace.session_create(:fake_connection, self(), [])
+
+      promise =
+        try do
+          1 = :trace.process(session, fake, true, [:receive])
+          promise = fetch(context.base <> "/")
+          assert_receive {:trace, ^fake, :receive, _request}, 5_000
+          promise
+        after
+          :trace.session_destroy(session)
+        end
+
       send(fake, :stop)
 
       assert await(Response.text(await(promise))) == "ok"
@@ -1172,14 +1189,14 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       # of the stream larger. Then the second chunk is the only message of
       # the process of the connection when the socket closes: the process
       # writes it.
-      eventually(fn -> stream_window(mux, promise.pid) > 65_535 end)
+      Poll.eventually(fn -> stream_window(mux, promise.pid) > 65_535 end)
 
       ref = Process.monitor(mux)
       socket = Conn.get_socket(:sys.get_state(mux).conn)
       :erlang.suspend_process(mux)
       send(source, {gate, :go})
 
-      eventually(fn ->
+      Poll.eventually(fn ->
         match?({:messages, [{:body, _ref, "chunk"}]}, Process.info(mux, :messages))
       end)
 
@@ -1392,12 +1409,12 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
 
       controller = AbortController.new()
       third = fetch(context.base <> "/", signal: controller.signal)
-      eventually(fn -> :queue.len(:sys.get_state(mux).queue) == 2 end)
+      Poll.eventually(fn -> :queue.len(:sys.get_state(mux).queue) == 2 end)
 
       # A request in the queue can stop.
       AbortController.abort(controller, :stop)
       assert catch_exit(await(third)) == :stop
-      eventually(fn -> :queue.len(:sys.get_state(mux).queue) == 1 end)
+      Poll.eventually(fn -> :queue.len(:sys.get_state(mux).queue) == 1 end)
 
       release_stream(handler, mux)
       assert await(first).status == 200
@@ -1418,7 +1435,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       mux = Multiplex.get(origin(context.port))
 
       try do
-        eventually(fn -> match?([%{pending: "one"}], queued(mux)) end)
+        Poll.eventually(fn -> match?([%{pending: "one"}], queued(mux)) end)
       rescue
         error -> flunk("#{Exception.message(error)}: #{inspect(:sys.get_state(mux))}")
       end
@@ -1447,7 +1464,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
 
       # The server has the exit message of the handler, and then the
       # message of the test.
-      eventually(fn -> handler not in elem(Process.info(server, :links), 1) end)
+      Poll.eventually(fn -> handler not in elem(Process.info(server, :links), 1) end)
       :sys.get_state(server)
       :erlang.resume_process(mux)
     end
@@ -1485,7 +1502,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
 
       # The two requests wait in the mailbox while the process connects.
       # Then the cancel of the abort waits there too.
-      eventually(fn ->
+      Poll.eventually(fn ->
         case Registry.lookup(Web.Dispatcher.HTTP.Registry, {Multiplex, context.origin}) do
           [{mux, _value}] -> queue_length(mux) == 2
           [] -> false

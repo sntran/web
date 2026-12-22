@@ -210,7 +210,13 @@ defmodule Web.TLA.AsyncBufferedConformanceTest do
 
     for call <- @calls, state["called"][call] != "none" do
       expected = {state["answer"][call], state["got"][call]}
-      assert result(system.promises[call]) == expected, "#{call} in #{inspect(state)}"
+      actual = result(system.promises[call])
+
+      # The text of the failure is made only for a failure: an inspect of
+      # the state at each step makes the property slow.
+      if actual != expected do
+        assert actual == expected, "#{call} in #{inspect(state)}"
+      end
     end
 
     assert length(system.reads) == state["reads"]

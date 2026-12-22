@@ -170,11 +170,11 @@ defmodule Web.TLA.TimersConformanceTest do
 
       receive do
         {:running, pid} ->
-          assert proc(model, p) == "run", "a callback ran: #{inspect(SpecModel.to_map(model))}"
+          if proc(model, p) != "run", do: flunk_state(model, "a callback ran")
           {model, put_in(system.procs[p], %{pid: pid, ref: ref})}
 
         {:web_task_done, ^ref, 0} ->
-          assert proc(model, p) == "idle", "no callback ran: #{inspect(SpecModel.to_map(model))}"
+          if proc(model, p) != "idle", do: flunk_state(model, "no callback ran")
           Process.demonitor(ref, [:flush])
           {model, %{system | procs: Map.delete(system.procs, p)}}
       end
@@ -200,6 +200,10 @@ defmodule Web.TLA.TimersConformanceTest do
   end
 
   defp proc(model, p), do: SpecModel.get(model, "proc")[to_string(p)]
+
+  # The text of the failure is made only for a failure: an inspect of the
+  # state at each step makes the property slow.
+  defp flunk_state(model, text), do: flunk("#{text}: #{inspect(SpecModel.to_map(model))}")
 
   # Each Erlang timer of the specification has its task in the queue of
   # the test: the time of each timer is 0 ms, thus the task comes at once

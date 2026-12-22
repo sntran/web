@@ -17,20 +17,12 @@ defmodule Web.TLA.PipeAbortPropertyTest do
   alias Web.AbortSignal
   alias Web.Internal.ReadableStreamPipe
   alias Web.ReadableStream
+  alias Web.Test.Poll
   alias Web.WritableStream
   alias Web.WritableStreamDefaultWriter, as: Writer
 
   defp slots(%ReadableStream{controller_pid: pid}), do: ReadableStream.__get_slots__(pid)
   defp slots(pid) when is_pid(pid), do: WritableStream.__get_slots__(pid)
-
-  defp eventually(fun) do
-    if fun.() do
-      :ok
-    else
-      Process.sleep(1)
-      eventually(fun)
-    end
-  end
 
   # The process of the pipe waits for the answer of an action, with no
   # message.
@@ -69,7 +61,7 @@ defmodule Web.TLA.PipeAbortPropertyTest do
   # The process of the pipe holds the reader lock of the source.
   defp readable_when_pipe_waits?(source) do
     pipe = slots(source).reader_pid
-    eventually(fn -> waits?(pipe) end)
+    Poll.eventually(fn -> waits?(pipe) end)
     slots(source).state == :readable
   end
 
@@ -139,7 +131,7 @@ defmodule Web.TLA.PipeAbortPropertyTest do
 
       # NoLateNotice: the pipe took the result of the abort, and it waits for
       # the cancel. It has no other message.
-      eventually(fn -> abort_done?(dest) and only_notices?(pipe_pid) end)
+      Poll.eventually(fn -> abort_done?(dest) and only_notices?(pipe_pid) end)
       assert {:messages, []} = Process.info(pipe_pid, :messages)
       send(cancel_worker, :go)
 

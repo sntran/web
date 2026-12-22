@@ -38,6 +38,7 @@ defmodule Web.TLA.TransformLifetimeConformanceTest do
 
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultReader, as: Reader
+  alias Web.Test.Poll
   alias Web.Test.Rest
   alias Web.Test.SpecModel
   alias Web.TransformStream
@@ -318,15 +319,15 @@ defmodule Web.TLA.TransformLifetimeConformanceTest do
   defp lock_request?(_message), do: false
 
   # Waits until the mailbox of the process has a message for which `fun`
-  # gives true. The process can be suspended. The sender of the message
-  # runs: the wait has no time limit.
+  # gives true. The process can be suspended.
   defp await_message(pid, fun) do
-    {:messages, messages} = Process.info(pid, :messages)
-
-    unless Enum.any?(messages, fun) do
-      Process.sleep(1)
-      await_message(pid, fun)
-    end
+    Poll.eventually(
+      fn ->
+        {:messages, messages} = Process.info(pid, :messages)
+        Enum.any?(messages, fun)
+      end,
+      message: "the message is not in the mailbox of #{inspect(pid)}"
+    )
   end
 
   defp close(model, system) do

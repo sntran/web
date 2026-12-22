@@ -18,6 +18,7 @@ defmodule Web.TLA.ConnectionPoolConformanceTest do
 
   alias Web.Dispatcher.HTTP.Conn
   alias Web.Dispatcher.HTTP.Pool
+  alias Web.Test.Poll
   alias Web.Test.Signals
   alias Web.Test.SpecModel
 
@@ -338,7 +339,7 @@ defmodule Web.TLA.ConnectionPoolConformanceTest do
       assert_receive :closed, 2_000
 
       # The pool sees the close, and removes the connection.
-      eventually(fn -> length(:sys.get_state(pool).idle) == length(idle) - 1 end)
+      Poll.eventually(fn -> length(:sys.get_state(pool).idle) == length(idle) - 1 end)
       {SpecModel.step!(model, "ServerClose"), system}
     else
       {model, system}
@@ -441,27 +442,28 @@ defmodule Web.TLA.ConnectionPoolConformanceTest do
     end
   end
 
-  defp eventually(fun, attempts \\ 200) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && eventually(fun, attempts - 1)
-    end
-  end
-
   # ---------------------------------------------------------------------------
   # The comparison
   # ---------------------------------------------------------------------------
 
   # The pool does some steps after a message to it, for example at the stop
-  # of a client: the comparison waits for them.
-  defp assert_same_state(model, system, attempts \\ 200) do
+  # of a client: the comparison waits for them. At the time limit, the
+  # message gives the difference that the last comparison found.
+  defp assert_same_state(model, system) do
+    Poll.eventually(fn -> difference(model, system) == nil end,
+      message: fn ->
+        "the pool does not have the state of the specification: " <>
+          (difference(model, system) || "the last comparison found no difference")
+      end
+    )
+  end
+
+  # The message of the first assertion of `compare/2` that fails, or `nil`.
+  defp difference(model, system) do
     compare(model, system)
+    nil
   rescue
-    error in ExUnit.AssertionError ->
-      if attempts == 0, do: reraise(error, __STACKTRACE__)
-      Process.sleep(5)
-      assert_same_state(model, system, attempts - 1)
+    error in ExUnit.AssertionError -> Exception.message(error)
   end
 
   defp compare(model, system) do

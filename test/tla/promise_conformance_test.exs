@@ -12,6 +12,7 @@ defmodule Web.TLA.PromiseConformanceTest do
 
   alias Web.Promise
   alias Web.PromiseRejectionEvent
+  alias Web.Test.Poll
   alias Web.Test.ReportForwarder
   alias Web.Test.SpecModel
 
@@ -301,24 +302,31 @@ defmodule Web.TLA.PromiseConformanceTest do
     end
   end
 
-  defp observe_await(client, system, attempts \\ 2_000) do
-    run = system.run
+  # The client gives its result in a message, or it waits for the promise.
+  # No message tells the test that the client waits: the poll examines the
+  # client and the promise.
+  defp observe_await(client, system) do
+    observed =
+      Poll.eventually(fn -> seen(system.run, client) || waits(system, client) end,
+        message: "the await of #{client} gave no result"
+      )
 
-    receive do
-      {:seen, ^run, ^client, result} -> result
-    after
-      0 ->
-        cond do
-          waits?(system.clients[client], system.promise.pid) -> :waits
-          attempts == 0 -> flunk("the await of #{client} gave no result")
-          true -> pause_and(fn -> observe_await(client, system, attempts - 1) end)
-        end
+    case observed do
+      {:seen, result} -> result
+      :waits -> :waits
     end
   end
 
-  defp pause_and(fun) do
-    Process.sleep(1)
-    fun.()
+  defp seen(run, client) do
+    receive do
+      {:seen, ^run, ^client, result} -> {:seen, result}
+    after
+      0 -> nil
+    end
+  end
+
+  defp waits(system, client) do
+    if waits?(system.clients[client], system.promise.pid), do: :waits
   end
 
   # The client is in the receive of `Promise.wait/1` and has no message to

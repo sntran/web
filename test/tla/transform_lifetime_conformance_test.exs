@@ -23,7 +23,10 @@ defmodule Web.TLA.TransformLifetimeConformanceTest do
   #     did each step of their messages and of their timers. The test
   #     compares the state one time, and the real sides must have done each
   #     timer step that the specification permits.
-  #   * Each wait for a message or a result has no time limit.
+  #   * Each wait for a message or a result has no time limit. Only the
+  #     poll of a mailbox has a time limit: see `await_message/2`. The
+  #     message comes from a process that runs, and a fault must not make
+  #     the test wait with no end.
   #
   # The module does not run at the same time as other tests. Each look of
   # `Web.Test.Rest.await_rest/1` asks each process of the node for its

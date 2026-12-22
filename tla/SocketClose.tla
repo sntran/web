@@ -15,6 +15,12 @@
 (* connection fails, the write rejects with the error of the failure, as   *)
 (* closed. At close(), it rejects with the error of a closed socket.       *)
 (*                                                                          *)
+(* A write after the connect runs in the process of the sink, and the      *)
+(* socket can read the end of the data of the peer during that write. The  *)
+(* write gets the result of its send: when its bytes are at the peer, it   *)
+(* fulfils. The close of the transport ends a send that waits, and the     *)
+(* write rejects with that failure.                                        *)
+(*                                                                          *)
 (* The constant Bug is "none" for the design. Each other value removes one  *)
 (* rule of the design. The values are the behavior of the library before   *)
 (* version 0.5.0.                                                           *)
@@ -36,12 +42,19 @@ VARIABLES
     gen,          \* 1 for the first socket, 2 for the socket of startTls()
     firstClosed,  \* the promise closed of the first socket
     upgraded,     \* the attribute upgraded of the first socket
-    write         \* a write during the connect: "none", "waiting", "sent",
+    write,        \* a write during the connect: "none", "waiting", "sent",
                   \* "failure" (it rejects with the error of the failure),
                   \* or "closed" (with the error of a closed socket)
+    flight,       \* a write after the connect: "none", "sending" (the
+                  \* process of the sink sends it), "sent" (its bytes are at
+                  \* the peer, and the result goes to the stream),
+                  \* "fulfilled", "failure" (the transport closed during the
+                  \* send), or "closed" (it rejects with the error of a
+                  \* closed stream)
+    atPeer        \* TRUE after the bytes of that write are at the peer
 
 vars == <<conn, opened, closed, readable, writable, peerFin, finSent, why,
-          gen, firstClosed, upgraded, write>>
+          gen, firstClosed, upgraded, write, flight, atPeer>>
 
 Init ==
     /\ conn = "connecting"
@@ -56,6 +69,8 @@ Init ==
     /\ firstClosed = "pending"
     /\ upgraded = FALSE
     /\ write = "none"
+    /\ flight = "none"
+    /\ atPeer = FALSE
 
 \* The writer writes during the connect: the write waits for the
 \* connection.
@@ -65,7 +80,7 @@ WriteEarly ==
     /\ write = "none"
     /\ write' = "waiting"
     /\ UNCHANGED <<conn, opened, closed, readable, writable, peerFin, finSent,
-                   why, gen, firstClosed, upgraded>>
+                   why, gen, firstClosed, upgraded, flight, atPeer>>
 
 \* The connect, or the TLS handshake of the second socket, is complete. A
 \* write that waits goes on the connection.
@@ -75,7 +90,7 @@ Connected ==
     /\ opened' = "fulfilled"
     /\ write' = IF write = "waiting" THEN "sent" ELSE write
     /\ UNCHANGED <<closed, readable, writable, peerFin, finSent, why, gen,
-                   firstClosed, upgraded>>
+                   firstClosed, upgraded, flight, atPeer>>
 
 \* The connection fails, at the connect or later: opened (if it is pending)
 \* and closed reject, the readable side is cancelled, and the writable side
@@ -95,7 +110,7 @@ Fail ==
     /\ write' \in IF write /= "waiting" THEN {write}
                    ELSE IF Bug = "write_reads_closed" THEN {"failure", "closed"}
                    ELSE {"failure"}
-    /\ UNCHANGED <<peerFin, finSent, gen, firstClosed, upgraded>>
+    /\ UNCHANGED <<peerFin, finSent, gen, firstClosed, upgraded, flight, atPeer>>
 
 \* The peer sends the end of its data.
 PeerFin ==
@@ -103,23 +118,28 @@ PeerFin ==
     /\ ~peerFin
     /\ peerFin' = TRUE
     /\ UNCHANGED <<conn, opened, closed, readable, writable, finSent, why, gen,
-                   firstClosed, upgraded, write>>
+                   firstClosed, upgraded, write, flight, atPeer>>
 
 \* The socket reads the end of the data: the readable side closes. With no
 \* allowHalfOpen, the writable side and the socket close too, and closed
-\* fulfils. With the bug, the option has no effect.
+\* fulfils. With the bug, the option has no effect. A write in flight
+\* stays in flight: the writable side closes after it. With the bug
+\* "close_rejects_flight", the close rejects that write with the error of a
+\* closed stream, as before this rule.
 ReadEnd ==
     /\ conn = "open"
     /\ peerFin
     /\ readable = "readable"
     /\ readable' = "closed"
     /\ IF HalfOpen /\ Bug /= "half_open_ignored"
-       THEN UNCHANGED <<conn, closed, writable, why>>
+       THEN UNCHANGED <<conn, closed, writable, why, flight>>
        ELSE /\ conn' = "closed"
             /\ closed' = "fulfilled"
             /\ writable' = IF writable = "writable" THEN "closed" ELSE writable
             /\ why' = "eof"
-    /\ UNCHANGED <<opened, peerFin, finSent, gen, firstClosed, upgraded, write>>
+            /\ flight' = IF Bug = "close_rejects_flight" /\ flight \in {"sending", "sent"}
+                          THEN "closed" ELSE flight
+    /\ UNCHANGED <<opened, peerFin, finSent, gen, firstClosed, upgraded, write, atPeer>>
 
 \* The reader cancels the readable side: the socket reads no more data. With
 \* the bug, the cancel closes the socket and fulfils closed.
@@ -133,14 +153,17 @@ Cancel ==
             /\ writable' = IF writable = "writable" THEN "errored" ELSE writable
             /\ why' = "cancel"
        ELSE UNCHANGED <<conn, closed, writable, why>>
-    /\ UNCHANGED <<opened, peerFin, finSent, gen, firstClosed, upgraded, write>>
+    /\ UNCHANGED <<opened, peerFin, finSent, gen, firstClosed, upgraded, write, flight,
+                   atPeer>>
 
 \* The writer closes the writable side: the socket sends the end of its
 \* data. With the bug, the close closes the socket and fulfils closed, as
-\* before version 0.5.0.
+\* before version 0.5.0. The close comes after the write in flight, as the
+\* Streams Standard specifies.
 CloseWriter ==
     /\ conn = "open"
     /\ writable = "writable"
+    /\ flight \notin {"sending", "sent"}
     /\ writable' = "closed"
     /\ finSent' = TRUE
     /\ IF Bug = "writer_close_closes"
@@ -149,13 +172,15 @@ CloseWriter ==
             /\ readable' = "closed"
             /\ why' = "writer"
        ELSE UNCHANGED <<conn, closed, readable, why>>
-    /\ UNCHANGED <<opened, peerFin, gen, firstClosed, upgraded, write>>
+    /\ UNCHANGED <<opened, peerFin, gen, firstClosed, upgraded, write, flight, atPeer>>
 
 \* The writer aborts the writable side: the socket sends the end of its
-\* data. With the bug, the abort closes the socket too.
+\* data. With the bug, the abort closes the socket too. The abort comes
+\* after the write in flight, as the Streams Standard specifies.
 AbortWriter ==
     /\ conn = "open"
     /\ writable = "writable"
+    /\ flight \notin {"sending", "sent"}
     /\ writable' = "errored"
     /\ finSent' = TRUE
     /\ IF Bug = "writer_close_closes"
@@ -164,7 +189,7 @@ AbortWriter ==
             /\ readable' = "closed"
             /\ why' = "writer"
        ELSE UNCHANGED <<conn, closed, readable, why>>
-    /\ UNCHANGED <<opened, peerFin, gen, firstClosed, upgraded, write>>
+    /\ UNCHANGED <<opened, peerFin, gen, firstClosed, upgraded, write, flight, atPeer>>
 
 \* close(reason): the readable side is cancelled, the writable side is
 \* aborted, a pending opened rejects, and closed fulfils. The holder that
@@ -180,17 +205,20 @@ Close ==
     /\ writable' = IF writable = "writable" THEN "errored" ELSE writable
     /\ why' = "close"
     /\ write' = IF write = "waiting" THEN "closed" ELSE write
-    /\ UNCHANGED <<peerFin, finSent, gen, firstClosed, upgraded>>
+    /\ UNCHANGED <<peerFin, finSent, gen, firstClosed, upgraded, flight, atPeer>>
 
 \* startTls() on the first socket: the first socket is upgraded and closed,
 \* and the second socket starts its handshake on the connection. With the
-\* bug, the first socket stays open.
+\* bug, the first socket stays open. The spec has no write in flight at
+\* startTls(): the bytes of such a write go on the connection before the
+\* handshake.
 StartTls ==
     /\ gen = 1
     /\ conn = "open"
     /\ readable = "readable"
     /\ writable = "writable"
     /\ ~peerFin
+    /\ flight \notin {"sending", "sent"}
     /\ gen' = 2
     /\ upgraded' = TRUE
     /\ firstClosed' = IF Bug = "upgrade_keeps_first_open" THEN "pending" ELSE "fulfilled"
@@ -202,14 +230,53 @@ StartTls ==
     /\ finSent' = FALSE
     /\ why' = "none"
     /\ write' = "none"
+    /\ flight' = "none"
+    /\ atPeer' = FALSE
     /\ UNCHANGED peerFin
+
+\* The writer writes after the connect: the process of the sink sends the
+\* bytes.
+StartWrite ==
+    /\ conn = "open"
+    /\ writable = "writable"
+    /\ flight = "none"
+    /\ flight' = "sending"
+    /\ UNCHANGED <<conn, opened, closed, readable, writable, peerFin, finSent,
+                   why, gen, firstClosed, upgraded, write, atPeer>>
+
+\* The send is complete: the bytes are at the peer. The result of the send
+\* is a message to the stream, and the message can come after the end of
+\* the data of the peer.
+Send ==
+    /\ flight = "sending"
+    /\ conn = "open"
+    /\ flight' = "sent"
+    /\ atPeer' = TRUE
+    /\ UNCHANGED <<conn, opened, closed, readable, writable, peerFin, finSent,
+                   why, gen, firstClosed, upgraded, write>>
+
+\* The transport closed during the send: the send fails.
+SendFails ==
+    /\ flight = "sending"
+    /\ conn = "closed"
+    /\ flight' = "failure"
+    /\ UNCHANGED <<conn, opened, closed, readable, writable, peerFin, finSent,
+                   why, gen, firstClosed, upgraded, write, atPeer>>
+
+\* The stream gets the result of the send: the write fulfils.
+WriteDone ==
+    /\ flight = "sent"
+    /\ flight' = "fulfilled"
+    /\ UNCHANGED <<conn, opened, closed, readable, writable, peerFin, finSent,
+                   why, gen, firstClosed, upgraded, write, atPeer>>
 
 \* The socket is closed: nothing more occurs.
 Done == conn = "closed" /\ UNCHANGED vars
 
 Next ==
     \/ WriteEarly \/ Connected \/ Fail \/ PeerFin \/ ReadEnd \/ Cancel \/ CloseWriter
-    \/ AbortWriter \/ Close \/ StartTls \/ Done
+    \/ AbortWriter \/ Close \/ StartTls \/ StartWrite \/ Send \/ SendFails
+    \/ WriteDone \/ Done
 
 Spec == Init /\ [][Next]_vars
 
@@ -231,6 +298,8 @@ TypeOK ==
     /\ firstClosed \in Promises
     /\ upgraded \in BOOLEAN
     /\ write \in {"none", "waiting", "sent", "failure", "closed"}
+    /\ flight \in {"none", "sending", "sent", "fulfilled", "failure", "closed"}
+    /\ atPeer \in BOOLEAN
 
 \* closed fulfils only at close(), or at the end of the data of the peer.
 ClosedFulfils == closed = "fulfilled" => why \in {"close", "eof"}
@@ -263,4 +332,10 @@ WriteError == write = "closed" => why = "close"
 
 \* When the socket closes, a write during the connect has its result.
 WriteSettled == conn = "closed" => write /= "waiting"
+
+\* A write in flight gets the result of its send: it never rejects with the
+\* error of a closed stream, and when its bytes are at the peer, it fulfils.
+FlightResult ==
+    /\ flight /= "closed"
+    /\ atPeer => flight \in {"sent", "fulfilled"}
 =============================================================================

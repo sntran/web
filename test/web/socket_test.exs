@@ -1165,6 +1165,55 @@ defmodule Web.SocketTest do
     assert_stopped(socket)
   end
 
+  test "with no allowHalfOpen, a close by the peer gives the write in flight its own result" do
+    {port, peer} =
+      start_tcp_server(fn peer ->
+        # The peer does not read. Thus the send of the second write waits.
+        receive do
+          :shut -> :ok = :gen_tcp.shutdown(peer, :write)
+        end
+
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    socket = Web.connect("localhost:#{port}")
+    assert_opened_remote(socket, "localhost:#{port}")
+    writer = Web.WritableStream.get_writer(socket.writable)
+
+    # The first write fills the buffers of the connection. Its send returns,
+    # and the send of the next write waits for the peer.
+    full = :binary.copy(<<0>>, 32 * 1024 * 1024)
+    assert :ok = await(WritableStreamDefaultWriter.write(writer, full))
+    write = WritableStreamDefaultWriter.write(writer, "in flight")
+
+    # The process of the sink sends the write. It stops here: the result of
+    # its send comes after the close.
+    engine = socket.writable.controller_pid
+    {_state, %{active_task: %{pid: sender}}} = :sys.get_state(engine)
+    true = :erlang.suspend_process(sender)
+
+    send(peer, :shut)
+    assert await(socket.closed) == nil
+
+    # The writable side waits for the write in flight.
+    Poll.eventually(
+      fn -> match?({:writable, %{close_after_write: true}}, engine_state(engine)) end,
+      message: "the writable side did not wait for the write in flight"
+    )
+
+    true = :erlang.resume_process(sender)
+
+    # The socket closed the transport, thus the send fails. The write rejects
+    # with that failure, not with the error of a closed stream.
+    assert %TypeError{message: "SocketError: " <> _} = catch_exit(await(write))
+
+    # The writable side is closed, not errored.
+    assert :ok = await(WritableStreamDefaultWriter.closed(writer))
+    assert_stopped(socket)
+  end
+
   test "with allowHalfOpen, a close by the peer closes only the readable side" do
     parent = self()
 
@@ -1536,6 +1585,13 @@ defmodule Web.SocketTest do
   end
 
   # The server of the socket stopped.
+  # The state of the process of a stream, or `:stopped`.
+  defp engine_state(engine) do
+    :sys.get_state(engine)
+  catch
+    :exit, _stopped -> :stopped
+  end
+
   defp assert_stopped(%{address: server}) do
     monitor = Process.monitor(server)
     assert_receive {:DOWN, ^monitor, :process, ^server, _reason}, 5_000

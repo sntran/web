@@ -4201,6 +4201,14 @@ All notable changes to this project are documented in this file.
   process of the promise, and the write read `closed` when it was still
   pending. `tla/SocketClose.tla` has the properties `WriteError` and
   `WriteSettled`, and the `Bug` value `"write_reads_closed"`.
+- A write to a `Web.Socket` that is in flight when the peer closes the
+  connection gets the result of its send. When its bytes are at the peer,
+  the write fulfils. When the close of the transport stops the send, the
+  write rejects with that `SocketError`. Before, the write rejected with
+  "The stream is closed.", also when the peer had its bytes and answered
+  them. The writable side still closes, after that write.
+  `tla/SocketClose.tla` has the property `FlightResult`, and the `Bug`
+  value `"close_rejects_flight"`.
 - `Web.ReadableStream.tee/1` gives an error of the stream to the two
   branches immediately, as the Streams Standard specifies.
 - `Web.fetch/2` rejects when the server gives no response headers, or stops

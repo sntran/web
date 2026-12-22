@@ -152,6 +152,9 @@ defmodule Web.Stream do
     # The transformer called `terminate`: the stream closes after the write
     # that is in progress.
     terminated: false,
+    # The sink closed a writable stream during a write: the stream closes
+    # after that write. See `close_after_write/1`.
+    close_after_write: false,
     # `{:errored, reason}` when the writable side of a closed transform
     # stream is in the errored state: the readable side was cancelled (the
     # reason of the cancel), or the transformer called `terminate`.
@@ -1000,6 +1003,21 @@ defmodule Web.Stream do
       pid when is_pid(pid) -> stop_worker(pid)
       nil -> :ok
     end
+  end
+
+  @doc """
+  Closes a writable stream for its sink, for example at the end of the data
+  of the peer of a socket. A write in flight completes with the result of
+  the sink, as for an error of the controller: a write whose bytes went to
+  the peer fulfils. Then the stream closes: the writes in the queue reject
+  with the error of a closed stream, and a close request fulfils. Without a
+  write in flight, the stream closes at once, as with `terminate/3`.
+
+  The sink must end the write in flight, for example with a close of its
+  connection: the stream closes only after that write.
+  """
+  def close_after_write(pid) when is_pid(pid) do
+    control_cast(pid, :close_after_write)
   end
 
   # A request of a writer of `Web.WritableStreamDefaultWriter`, with the
@@ -1966,6 +1984,18 @@ defmodule Web.Stream do
   defp handle_common(:cast, {:terminate, type, reason}, state, data)
        when type in [:cancel, :close, :abort, :error] do
     handle_terminate_request(type, reason, state, data)
+  end
+
+  # See `close_after_write/1`. A write in flight has its operation in the
+  # state "writable" or "closing"; in the state "erroring", the stream errors
+  # after that write, thus the close has its effect at once, as a terminate.
+  defp handle_common(:cast, :close_after_write, state, %{type: :consumer} = data)
+       when state in [:writable, :closing] and data.pending_write_request != nil do
+    {:keep_state, %{data | close_after_write: true}}
+  end
+
+  defp handle_common(:cast, :close_after_write, state, data) do
+    handle_terminate_request(:close, nil, state, data)
   end
 
   # Cancel
@@ -3088,9 +3118,22 @@ defmodule Web.Stream do
 
     data = clear_active_operation(data)
 
-    if state == :erroring,
-      do: finish_erroring(data, actions),
-      else: start_erroring(reason, data, actions)
+    cond do
+      state == :erroring -> finish_erroring(data, actions)
+      # The write rejects with its failure, and the stream closes: the sink
+      # closed it before the failure.
+      data.close_after_write -> close_after_flight(data, actions)
+      true -> start_erroring(reason, data, actions)
+    end
+  end
+
+  # The write in flight of `close_after_write/1` is complete: its caller has
+  # the result in `actions`. The stream closes now.
+  defp close_after_flight(data, actions) do
+    {_result, transition} =
+      termination_with_result(:close, nil, %{data | close_after_write: false})
+
+    add_actions(transition, actions)
   end
 
   # WritableStreamFinishErroring. The promise `closed` of the writer rejects
@@ -3975,6 +4018,9 @@ defmodule Web.Stream do
   # flight is complete, thus the error of the stream is complete.
   defp continue_after_consumer_completion(data, :erroring, actions),
     do: finish_erroring(data, actions)
+
+  defp continue_after_consumer_completion(%{close_after_write: true} = data, _state, actions),
+    do: close_after_flight(data, actions)
 
   defp continue_after_consumer_completion(data, state, actions) do
     cond do

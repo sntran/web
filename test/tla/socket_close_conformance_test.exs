@@ -11,7 +11,9 @@ defmodule Web.TLA.SocketCloseConformanceTest do
   # state: the promises opened and closed, the two streams, the transport,
   # the end of the data that the peer got, and the result of the write. The
   # startTls() of the specification is not a command: a test of
-  # `Web.SocketTest` does it on a TLS server.
+  # `Web.SocketTest` does it on a TLS server. A write in flight at the end
+  # of the data of the peer is not a command too: a test of
+  # `Web.SocketTest` holds the send of such a write.
   use ExUnit.Case, async: true
   use ExUnitProperties
 

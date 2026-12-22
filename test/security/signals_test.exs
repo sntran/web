@@ -728,7 +728,14 @@ defmodule Web.Security.SignalsTest do
 
       assert small.processes - first.processes < 50, message
       assert large.processes - small.processes < 50, message
-      assert large.memory <= small.memory + 1_000, message
+
+      # After a garbage collection, the heap of a process has a size of the
+      # series of heap sizes of the VM (233, 376, 610, ... words). The data
+      # of the signal is near the border of two sizes: with the same data,
+      # the memory can be 2,792 or 3,936 bytes. Thus the limit is more than
+      # one step of the series. Before the fix, the 1,500 listeners of the
+      # last step added about 300,000 bytes.
+      assert large.memory <= small.memory + 10_000, message
 
       # The listeners that stay on a target keep their algorithms, and the
       # abort removes them.

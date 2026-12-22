@@ -1,0 +1,1486 @@
+defmodule Web.ServerPlugTest do
+  # The plug `Web`: an exchange of `Plug.Conn` with the callback `fetch/2`
+  # of a handler. See `tla/ServerExchange.tla`. The conn of `Plug.Test` runs
+  # in the test process, thus the test process is the process of the conn.
+  # `Web.Test.PlugAdapter` gives the failures of the conn.
+  #
+  # The tests set the linger time for the application, and register a
+  # name. Thus they cannot run at the same time as other tests.
+  use ExUnit.Case, async: false
+  use ExUnitProperties
+  use Web
+
+  import ExUnit.CaptureLog
+
+  alias Web.Test.BanditServer
+  alias Web.Test.PlugAdapter
+  alias Web.Test.Poll
+  alias Web.Test.Processes
+
+  # The handler of the tests: each request has its function in the header
+  # `x-fun`. The handler has its own `fetch/2`, next to the import of
+  # `use Web`.
+  defmodule Handler do
+    use Web
+
+    @impl Web
+    def fetch(request, info) do
+      fun =
+        request.headers
+        |> Headers.get("x-fun")
+        |> Base.decode64!()
+        |> :erlang.binary_to_term()
+
+      fun.(request, info)
+    end
+  end
+
+  @linger 100
+  @observer Web.ServerPlugTest.Observer
+  @ssl_directory Path.expand("../support/ssl", __DIR__)
+
+  # A server of Bandit with HTTP/1.1, and one with TLS for HTTP/2.
+  setup_all do
+    options = [plug: {Web, Handler}, port: 0, startup_log: false]
+    {:ok, server} = BanditServer.start_link([scheme: :http] ++ options)
+    {:ok, {_address, port}} = ThousandIsland.listener_info(server)
+
+    {:ok, tls_server} =
+      BanditServer.start_link(
+        [
+          scheme: :https,
+          certfile: Path.join(@ssl_directory, "test_server_cert.pem"),
+          keyfile: Path.join(@ssl_directory, "test_server_key.pem")
+        ] ++ options
+      )
+
+    {:ok, {_address, tls_port}} = ThousandIsland.listener_info(tls_server)
+    %{port: port, base: "http://localhost:#{port}", tls_base: "https://localhost:#{tls_port}"}
+  end
+
+  # The observer adds a listener to the signal of a request. A listener
+  # stays only while the process that added it is alive, thus the handler
+  # process cannot add it: the abort can come after its stop. The observer
+  # starts before the test tracks its processes: it is not a process of the
+  # exchange.
+  setup do
+    previous = Application.get_env(:web, :linger)
+    Application.put_env(:web, :linger, @linger)
+    observer = spawn(&observe/0)
+    Process.register(observer, @observer)
+
+    # The next test registers its observer: this observer must stop first.
+    on_exit(fn ->
+      ref = Process.monitor(observer)
+      Process.exit(observer, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^observer, _reason}, 5_000
+
+      if previous == nil,
+        do: Application.delete_env(:web, :linger),
+        else: Application.put_env(:web, :linger, previous)
+    end)
+
+    %{tracked: Processes.track()}
+  end
+
+  defp observe do
+    receive do
+      {:watch, signal, test, from} ->
+        EventTarget.add_event_listener(signal, "abort", fn -> send(test, :aborted) end)
+        send(from, :watching)
+        observe()
+
+      # The listener tells the context of the process where it runs.
+      {:context, signal, test, from} ->
+        EventTarget.add_event_listener(signal, "abort", fn ->
+          send(test, {:context, Process.get(:"$callers"), Logger.metadata()})
+        end)
+
+        send(from, :watching)
+        observe()
+    end
+  end
+
+  # A conn of `Plug.Test` for the handler function `fun`. A body gets the
+  # header `content-length`. The other options are the options of
+  # `Web.Test.PlugAdapter.conn/2`, and `:headers`.
+  defp conn(method, path, fun, options \\ []) do
+    {body, options} = Keyword.pop(options, :body)
+    {headers, options} = Keyword.pop(options, :headers, [])
+    {peer_data, options} = Keyword.pop(options, :peer_data)
+    length = if body, do: [{"content-length", Integer.to_string(byte_size(body))}], else: []
+
+    method
+    |> Plug.Test.conn(path, body)
+    |> put_headers([{"x-fun", encode(fun)} | length ++ headers])
+    |> then(&if(peer_data, do: Plug.Test.put_peer_data(&1, peer_data), else: &1))
+    |> PlugAdapter.conn(options)
+  end
+
+  defp put_headers(conn, headers) do
+    Enum.reduce(headers, conn, fn {name, value}, conn ->
+      Plug.Conn.put_req_header(conn, name, value)
+    end)
+  end
+
+  defp encode(fun), do: fun |> :erlang.term_to_binary() |> Base.encode64()
+
+  defp put_metadata(key, value), do: Logger.metadata([{key, value}])
+
+  # Sends `message` to the test process, and gives an empty response.
+  defp tell(test, message) do
+    send(test, message)
+    Response.new("")
+  end
+
+  defp call(conn), do: Web.call(conn, Web.init(Handler))
+
+  # Runs the exchange in a new process, which is the process of the conn.
+  # The test gets `{:called, pid, result}`.
+  defp call_async(conn) do
+    test = self()
+
+    spawn(fn ->
+      result =
+        try do
+          {:ok, call(conn)}
+        rescue
+          exception -> {:raised, exception}
+        catch
+          kind, reason -> {:caught, kind, reason}
+        end
+
+      send(test, {:called, self(), result})
+    end)
+  end
+
+  # The listener of the observer runs in the process that aborts: the
+  # watcher of the exchange. The test gets `:aborted`.
+  defp watch_signal(request, test) do
+    send(@observer, {:watch, request.signal, test, self()})
+
+    receive do
+      :watching -> :ok
+    end
+  end
+
+  # The processes of the exchange: the watcher, the handler process, and a
+  # process that waits for a read of the conn.
+  defp exchange_processes(tracked) do
+    Enum.filter(Processes.list(tracked), fn pid ->
+      case Process.info(pid, :current_stacktrace) do
+        {:current_stacktrace, frames} ->
+          Enum.any?(frames, &(elem(&1, 0) == Web.Internal.PlugExchange))
+
+        nil ->
+          false
+      end
+    end)
+  end
+
+  # Waits for the stop of the processes of the exchange. After it, the
+  # watcher cannot abort the signal: its messages came before its stop.
+  defp await_exchange_stop(tracked) do
+    for pid <- exchange_processes(tracked) do
+      ref = Process.monitor(pid)
+      assert_receive {:DOWN, ^ref, :process, ^pid, _reason}, 5_000
+    end
+
+    :ok
+  end
+
+  # The observer stops: its listeners go, and the signals stop.
+  defp stop_observer do
+    observer = Process.whereis(@observer)
+    ref = Process.monitor(observer)
+    Process.exit(observer, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^observer, :killed}
+  end
+
+  # The messages of an exchange that stay in the mailbox of the process of
+  # the conn: each message of the exchange is a tuple with the alias of the
+  # exchange and an atom.
+  defp exchange_messages do
+    {:messages, messages} = Process.info(self(), :messages)
+
+    Enum.filter(messages, fn
+      {:DOWN, _ref, :process, _pid, _reason} -> true
+      message when is_tuple(message) and tuple_size(message) > 1 -> exchange_tag?(message)
+      _message -> false
+    end)
+  end
+
+  defp exchange_tag?(message),
+    do: is_reference(elem(message, 0)) and is_atom(elem(message, 1))
+
+  # The end of each exchange: the process of the conn has no message of the
+  # exchange, and the processes of the exchange stop.
+  defp assert_end(tracked) do
+    assert exchange_messages() == []
+    stopped(tracked)
+  end
+
+  defp stopped(tracked) do
+    stop_observer()
+    Processes.assert_stopped(tracked)
+  end
+
+  # Waits until the mailbox of `pid` has a message of the exchange with the
+  # atom `tag`. No message tells it.
+  defp await_message(pid, tag) do
+    Poll.eventually(fn ->
+      {:messages, messages} = Process.info(pid, :messages)
+      Enum.any?(messages, &(exchange_tag?(&1) and elem(&1, 1) == tag))
+    end)
+  end
+
+  defp bytes_source(chunks) do
+    %{
+      start: fn controller ->
+        Enum.each(chunks, &ReadableStreamDefaultController.enqueue(controller, &1))
+        ReadableStreamDefaultController.close(controller)
+      end
+    }
+  end
+
+  describe "the plug" do
+    test "init/1 gives the handler, and refuses a value that is not a module" do
+      assert Web.init(Handler) == Handler
+
+      assert_raise ArgumentError, ~r/must be a module/, fn -> Web.init(handler: Handler) end
+    end
+
+    test "use Web gives the behaviour Web" do
+      behaviours = :attributes |> Handler.module_info() |> Keyword.get_values(:behaviour)
+      assert Web in List.flatten(behaviours)
+    end
+
+    test "a response of bytes has its status, its headers, and its body", %{tracked: tracked} do
+      conn =
+        :get
+        |> conn("/", fn _request, _info ->
+          Response.new("hello",
+            status: 201,
+            headers: [{"x-a", "1"}, {"set-cookie", "a=1"}, {"set-cookie", "b=2"}]
+          )
+        end)
+        |> call()
+
+      assert conn.halted
+      assert conn.state == :sent
+      assert conn.status == 201
+      assert conn.resp_body == "hello"
+      assert Plug.Conn.get_resp_header(conn, "x-a") == ["1"]
+      assert Plug.Conn.get_resp_header(conn, "set-cookie") == ["a=1", "b=2"]
+      assert_received {PlugAdapter, :head, 201}
+      assert_end(tracked)
+    end
+
+    test "the headers of the response take the place of the headers of the conn with the same name",
+         %{tracked: tracked} do
+      conn =
+        :get
+        |> conn("/", fn _request, _info ->
+          Response.new("", headers: [{"x-a", "new"}, {"cache-control", "no-store"}])
+        end)
+        |> Plug.Conn.put_resp_header("x-a", "old")
+        |> Plug.Conn.put_resp_header("x-keep", "1")
+        |> call()
+
+      assert Plug.Conn.get_resp_header(conn, "x-a") == ["new"]
+      assert Plug.Conn.get_resp_header(conn, "x-keep") == ["1"]
+      assert Plug.Conn.get_resp_header(conn, "cache-control") == ["no-store"]
+      assert_end(tracked)
+    end
+
+    test "a response with no body has no bytes", %{tracked: tracked} do
+      conn = :get |> conn("/", fn _request, _info -> Response.new(nil, status: 204) end) |> call()
+
+      assert {conn.status, conn.resp_body} == {204, ""}
+      assert_end(tracked)
+    end
+
+    test "a promise of a response gives the response", %{tracked: tracked} do
+      conn =
+        :get
+        |> conn("/", fn _request, _info ->
+          Promise.new(fn resolve, _reject ->
+            set_timeout(fn -> resolve.(Response.new("later")) end, 0)
+          end)
+        end)
+        |> call()
+
+      assert {conn.status, conn.resp_body} == {200, "later"}
+      assert_end(tracked)
+    end
+
+    test "a forbidden method gets the status 405, with no call of the handler" do
+      test = self()
+
+      for method <- ["CONNECT", "TRACE", "TRACK", "track"] do
+        conn = method |> conn("/", fn _request, _info -> send(test, :called) end) |> call()
+        assert {conn.status, conn.halted} == {405, true}
+      end
+
+      refute_received :called
+    end
+  end
+
+  describe "the request" do
+    test "has the URL, the method, the headers, and the info of the conn", %{tracked: tracked} do
+      test = self()
+
+      conn =
+        :post
+        |> conn(
+          "/a/b?x=1",
+          fn request, info ->
+            send(
+              test,
+              {:request, Request.url(request), request.method,
+               Headers.get(request.headers, "x-b")}
+            )
+
+            send(test, {:info, info})
+            send(test, {:immutable, catch_error(Headers.set(request.headers, "x-c", "1"))})
+            Response.new("")
+          end,
+          body: "",
+          headers: [{"x-b", "2"}]
+        )
+        |> call()
+
+      assert conn.status == 200
+      assert_received {:request, "http://www.example.com/a/b?x=1", "POST", "2"}
+      assert_received {:info, %{remote_address: "127.0.0.1:111317", alpn: nil} = info}
+      assert info.local_address == "127.0.0.1:111318"
+      assert_received {:immutable, %TypeError{}}
+      assert_end(tracked)
+    end
+
+    test "has the full URL under forward" do
+      test = self()
+
+      :get
+      |> conn("/api/x", fn request, _info ->
+        tell(test, {:url, Request.url(request)})
+      end)
+      |> Map.merge(%{script_name: ["api"], path_info: ["x"]})
+      |> call()
+
+      assert_received {:url, "http://www.example.com/api/x"}
+    end
+
+    test "of HTTP/2 with TLS has the ALPN protocol h2" do
+      test = self()
+
+      :get
+      |> conn("https://example.com/", fn _request, info -> tell(test, info.alpn) end,
+        http_protocol: :"HTTP/2"
+      )
+      |> call()
+
+      assert_received "h2"
+    end
+
+    test "has no body for GET, HEAD, a length of 0, and HTTP/1 with no length" do
+      test = self()
+      fun = fn request, _info -> tell(test, {:body, request.body}) end
+
+      call(conn(:get, "/", fun))
+      call(conn(:head, "/", fun))
+      call(conn(:post, "/", fun, body: ""))
+      call(conn(:post, "/", fun))
+
+      for _ <- 1..4, do: assert_received({:body, nil})
+    end
+
+    test "has a body with a length, with transfer-encoding, and with HTTP/2" do
+      test = self()
+      fun = fn request, _info -> tell(test, {:body, await(Request.text(request))}) end
+
+      call(conn(:post, "/", fun, body: "abc"))
+
+      call(
+        :put
+        |> conn("/", fun, headers: [{"transfer-encoding", "chunked"}])
+        |> Map.update!(:adapter, fn {adapter, payload} ->
+          {adapter, put_in(payload.inner.req_body, "def")}
+        end)
+      )
+
+      call(
+        :patch
+        |> conn("/", fun, http_protocol: :"HTTP/2")
+        |> Map.update!(:adapter, fn {adapter, payload} ->
+          {adapter, put_in(payload.inner.req_body, "ghi")}
+        end)
+      )
+
+      assert_received {:body, "abc"}
+      assert_received {:body, "def"}
+      assert_received {:body, "ghi"}
+    end
+
+    test "has a body in parts, one part for each read" do
+      test = self()
+
+      fun = fn request, _info ->
+        reader = ReadableStream.get_reader(request.body)
+        reads = for _ <- 1..4, do: await(ReadableStreamDefaultReader.read(reader))
+
+        send(
+          test,
+          {:reads, Enum.map(reads, &{&1.done, &1.value && Uint8Array.to_binary(&1.value)})}
+        )
+
+        Response.new("")
+      end
+
+      call(conn(:post, "/", fun, body: "abcd", reads: [{:more, "ab"}, {:more, ""}, {:ok, "cd"}]))
+
+      assert_received {:reads, [{false, "ab"}, {false, "cd"}, {true, nil}, {true, nil}]}
+    end
+
+    test "has no empty chunk at the end" do
+      test = self()
+
+      fun = fn request, _info ->
+        reader = ReadableStream.get_reader(request.body)
+        reads = for _ <- 1..2, do: await(ReadableStreamDefaultReader.read(reader))
+
+        tell(
+          test,
+          {:reads, Enum.map(reads, &{&1.done, &1.value && Uint8Array.to_binary(&1.value)})}
+        )
+      end
+
+      call(conn(:post, "/", fun, body: "ab", reads: [{:more, "ab"}, {:ok, ""}]))
+      assert_received {:reads, [{false, "ab"}, {true, nil}]}
+    end
+
+    test "can be the body of the response", %{tracked: tracked} do
+      body = :binary.copy("x", 300_000)
+
+      conn =
+        call(conn(:post, "/", fn request, _info -> Response.new(request.body) end, body: body))
+
+      assert {conn.status, conn.resp_body} == {200, body}
+      assert_end(tracked)
+    end
+  end
+
+  describe "a stream body" do
+    test "goes in chunks: the chunks in the queue go as one chunk", %{tracked: tracked} do
+      test = self()
+
+      fun = fn _request, _info ->
+        count = :counters.new(1, [])
+
+        Response.new(
+          ReadableStream.new(%{
+            start: fn controller ->
+              ReadableStreamDefaultController.enqueue(controller, Uint8Array.from("a"))
+              ReadableStreamDefaultController.enqueue(controller, "b")
+            end,
+            pull: fn controller ->
+              :counters.add(count, 1, 1)
+              n = :counters.get(count, 1)
+              send(test, {:pull, n})
+
+              case n do
+                1 -> ReadableStreamDefaultController.enqueue(controller, "")
+                2 -> ReadableStreamDefaultController.enqueue(controller, "c")
+                _ -> ReadableStreamDefaultController.close(controller)
+              end
+            end
+          })
+        )
+      end
+
+      conn = call(conn(:get, "/", fun))
+
+      assert {conn.status, conn.resp_body} == {200, "abc"}
+      assert_received {PlugAdapter, :chunk, "ab"}
+      assert_received {PlugAdapter, :chunk, "c"}
+      refute_received {PlugAdapter, :chunk, _data}
+      assert_end(tracked)
+    end
+
+    test "that errors after the head gives a response with no end", %{tracked: tracked} do
+      test = self()
+
+      fun = fn request, _info ->
+        watch_signal(request, test)
+
+        Response.new(
+          ReadableStream.new(%{
+            start: fn controller -> ReadableStreamDefaultController.enqueue(controller, "a") end,
+            pull: fn controller ->
+              ReadableStreamDefaultController.error(controller, RuntimeError.exception("broken"))
+            end
+          })
+        )
+      end
+
+      error = assert_raise Plug.Conn.WrapperError, fn -> call(conn(:get, "/", fun)) end
+
+      assert %RuntimeError{message: "broken"} = error.reason
+      assert error.conn.state == :chunked
+      assert_received {PlugAdapter, :chunk, "a"}
+      assert_receive :aborted
+      assert_end(tracked)
+    end
+
+    test "with a chunk that is not bytes gives a response with no end", %{tracked: tracked} do
+      test = self()
+
+      fun = fn _request, _info ->
+        Response.new(
+          ReadableStream.new(%{
+            start: fn controller -> ReadableStreamDefaultController.enqueue(controller, :atom) end,
+            cancel: fn reason -> send(test, {:cancel, reason}) end
+          })
+        )
+      end
+
+      error = assert_raise Plug.Conn.WrapperError, fn -> call(conn(:get, "/", fun)) end
+
+      assert %TypeError{message: "A chunk of the body of the response must be" <> _} =
+               error.reason
+
+      assert_receive {:cancel, %TypeError{}}
+      assert_end(tracked)
+    end
+
+    test "that a read used, or that has a reader, is a failure", %{tracked: tracked} do
+      used = fn _request, _info ->
+        response = Response.new(ReadableStream.new(bytes_source(["a"])))
+        await(Response.text(response))
+        response
+      end
+
+      locked = fn _request, _info ->
+        response = Response.new(ReadableStream.new(bytes_source(["a"])))
+        ReadableStream.get_reader(response.body)
+        response
+      end
+
+      error = assert_raise Plug.Conn.WrapperError, fn -> call(conn(:get, "/", used)) end
+      assert %TypeError{message: "The body of the response is already used."} = error.reason
+      error = assert_raise Plug.Conn.WrapperError, fn -> call(conn(:get, "/", locked)) end
+      assert %TypeError{message: "The body of the response is locked."} = error.reason
+      assert_end(tracked)
+    end
+
+    test "stops when the client is gone: the signal aborts, and the stream is canceled",
+         %{tracked: tracked} do
+      test = self()
+
+      fun = fn request, _info ->
+        watch_signal(request, test)
+
+        Response.new(
+          ReadableStream.new(%{
+            pull: fn controller -> ReadableStreamDefaultController.enqueue(controller, "a") end,
+            cancel: fn reason -> send(test, {:cancel, reason}) end
+          })
+        )
+      end
+
+      conn = call(conn(:get, "/", fun, chunks: [:ok, {:error, :closed}]))
+
+      assert conn.halted
+      assert_received {PlugAdapter, :chunk, "a"}
+      assert_receive :aborted
+      assert_receive {:cancel, %DOMException{name: "AbortError"}}
+      assert_end(tracked)
+    end
+  end
+
+  describe "a failure of the handler" do
+    test "is a failure of the plug, and the signal aborts", %{tracked: tracked} do
+      test = self()
+
+      errors = [
+        {fn -> raise "boom" end, %RuntimeError{message: "boom"}},
+        {fn -> Promise.reject(RuntimeError.exception("no")) end, %RuntimeError{message: "no"}},
+        {fn -> :not_a_response end,
+         %TypeError{message: "The handler must give a Web.Response, got: :not_a_response."}},
+        {fn -> Response.error() end, %TypeError{message: "The handler gave a network error."}}
+      ]
+
+      for {failure, reason} <- errors do
+        fun = fn request, _info ->
+          watch_signal(request, test)
+          failure.()
+        end
+
+        error = assert_raise Plug.Conn.WrapperError, fn -> call(conn(:get, "/", fun)) end
+
+        assert {error.kind, error.reason} == {:error, reason}
+        assert error.conn.state == :unset
+        assert_receive :aborted
+      end
+
+      # Plug raises a throw and an exit with no wrapper.
+      assert catch_throw(call(conn(:get, "/", fn _request, _info -> throw(:thrown) end))) ==
+               :thrown
+
+      assert catch_throw(call(conn(:get, "/", fn _request, _info -> Promise.reject(:no) end))) ==
+               :no
+
+      assert catch_exit(call(conn(:get, "/", fn _request, _info -> exit(:exited) end))) == :exited
+      assert_end(tracked)
+    end
+
+    test "after the response does not abort the signal", %{tracked: tracked} do
+      test = self()
+
+      fun = fn request, _info ->
+        watch_signal(request, test)
+        Response.new("done")
+      end
+
+      assert call(conn(:get, "/", fun)).resp_body == "done"
+      await_exchange_stop(tracked)
+      refute_received :aborted
+      assert_end(tracked)
+    end
+  end
+
+  describe "the stop of a process" do
+    test "of the conn aborts the signal, and the other processes stop", %{tracked: tracked} do
+      test = self()
+
+      fun = fn request, _info ->
+        watch_signal(request, test)
+        send(test, {:handler, self()})
+
+        receive do
+          :respond -> Response.new("late")
+        end
+      end
+
+      c = call_async(conn(:get, "/", fun))
+      assert_receive {:handler, h}
+      Process.exit(c, :kill)
+      assert_receive :aborted
+      send(h, :respond)
+      stopped(tracked)
+    end
+
+    test "of the conn during a promise stops the handler process", %{tracked: tracked} do
+      test = self()
+
+      fun = fn _request, _info ->
+        send(test, {:handler, self()})
+        Promise.new(fn _resolve, _reject -> :ok end)
+      end
+
+      c = call_async(conn(:get, "/", fun))
+      assert_receive {:handler, _h}
+      Process.exit(c, :kill)
+      stopped(tracked)
+    end
+
+    test "of the conn during a stream body cancels the stream", %{tracked: tracked} do
+      test = self()
+
+      fun = fn _request, _info ->
+        Response.new(
+          ReadableStream.new(%{
+            pull: fn _controller -> send(test, :pull) end,
+            cancel: fn _reason -> send(test, :cancel) end
+          })
+        )
+      end
+
+      c = call_async(conn(:get, "/", fun))
+      assert_receive :pull
+      Process.exit(c, :kill)
+      assert_receive :cancel
+      stopped(tracked)
+    end
+
+    test "of the conn during a chunk cancels the stream", %{tracked: tracked} do
+      test = self()
+
+      fun = fn _request, _info ->
+        Response.new(
+          ReadableStream.new(%{
+            pull: fn controller -> ReadableStreamDefaultController.enqueue(controller, "a") end,
+            cancel: fn _reason -> send(test, :cancel) end
+          })
+        )
+      end
+
+      c = call_async(conn(:get, "/", fun, chunks: [:pause]))
+      assert_receive {PlugAdapter, :paused, ^c}
+      Process.exit(c, :kill)
+      assert_receive :cancel
+      stopped(tracked)
+    end
+
+    test "of the handler process before the head is a failure", %{tracked: tracked} do
+      test = self()
+
+      fun = fn _request, _info ->
+        send(test, {:handler, self()})
+        Process.sleep(:infinity)
+      end
+
+      c = call_async(conn(:get, "/", fun))
+      assert_receive {:handler, h}
+      Process.exit(h, :kill)
+      assert_receive {:called, ^c, {:caught, :exit, :killed}}
+      stopped(tracked)
+    end
+
+    test "of the handler process after the head gives a response with no end",
+         %{tracked: tracked} do
+      test = self()
+
+      fun = fn _request, _info ->
+        send(test, {:handler, self()})
+        Response.new(ReadableStream.new(%{pull: fn _controller -> send(test, :pull) end}))
+      end
+
+      c = call_async(conn(:get, "/", fun))
+      assert_receive {:handler, h}
+      assert_receive :pull
+      Process.exit(h, :kill)
+
+      assert_receive {:called, ^c, {:caught, :exit, :killed}}
+      stopped(tracked)
+    end
+  end
+
+  describe "a read of the body of the request" do
+    test "that fails before the head: each read fails, and the plug raises after the handler",
+         %{tracked: tracked} do
+      test = self()
+
+      fun = fn request, _info ->
+        watch_signal(request, self())
+        reader = ReadableStream.get_reader(request.body)
+        first = catch_exit(await(ReadableStreamDefaultReader.read(reader)))
+        assert_receive :aborted, 5_000
+        send(test, {:first, first})
+        Response.new("not sent")
+      end
+
+      error =
+        assert_raise Plug.Conn.WrapperError, fn ->
+          call(conn(:post, "/", fun, body: "abc", reads: [{:error, :closed}]))
+        end
+
+      assert %Plug.BadRequestError{} = error.reason
+      assert error.conn.state == :unset
+
+      assert_received {:first,
+                       %TypeError{message: "The body of the request is not complete: " <> _}}
+
+      refute_received {PlugAdapter, :head, _status}
+      assert_end(tracked)
+    end
+
+    test "that raises before the head: the plug raises that error after a failure of the handler",
+         %{tracked: tracked} do
+      test = self()
+
+      fun = fn request, _info ->
+        send(test, {:read, catch_exit(await(Request.text(request)))})
+        raise "after the read"
+      end
+
+      error =
+        assert_raise Plug.Conn.WrapperError, fn ->
+          call(
+            conn(:post, "/", fun, body: "abc", reads: [{:raise, RuntimeError.exception("gone")}])
+          )
+        end
+
+      assert %RuntimeError{message: "gone"} = error.reason
+
+      assert_received {:read,
+                       %TypeError{message: "The body of the request is not complete: gone"}}
+
+      assert_end(tracked)
+    end
+
+    test "waits when the process of the conn stops", %{tracked: tracked} do
+      test = self()
+
+      fun = fn request, _info ->
+        send(test, {:read, catch_exit(await(Request.text(request)))})
+        Response.new("")
+      end
+
+      c = call_async(conn(:post, "/", fun, body: "abc", reads: [:pause]))
+      assert_receive {PlugAdapter, :paused, ^c}
+      Process.exit(c, :kill)
+
+      assert_receive {:read,
+                      %TypeError{message: "The body of the request is not complete: :closed"}}
+
+      stopped(tracked)
+    end
+
+    test "that times out raises Plug.TimeoutError", %{tracked: tracked} do
+      fun = fn request, _info -> Response.new(await(Request.text(request))) end
+
+      error =
+        assert_raise Plug.Conn.WrapperError, fn ->
+          call(conn(:post, "/", fun, body: "abc", reads: [{:error, :timeout}]))
+        end
+
+      assert %Plug.TimeoutError{} = error.reason
+      assert_end(tracked)
+    end
+
+    test "that fails during the response stops the response", %{tracked: tracked} do
+      test = self()
+
+      fun = fn request, _info ->
+        watch_signal(request, test)
+
+        Response.new(
+          ReadableStream.new(%{
+            pull: fn controller ->
+              text = await(Request.text(request))
+              ReadableStreamDefaultController.enqueue(controller, text)
+            end,
+            cancel: fn _reason -> send(test, :cancel) end
+          })
+        )
+      end
+
+      error =
+        assert_raise Plug.Conn.WrapperError, fn ->
+          call(conn(:post, "/", fun, body: "abc", reads: [{:more, "a"}, {:error, :closed}]))
+        end
+
+      assert %Plug.BadRequestError{} = error.reason
+      assert error.conn.state == :chunked
+      assert_receive :aborted
+      assert_receive :cancel
+      assert_end(tracked)
+    end
+
+    test "after the end of the exchange fails", %{tracked: tracked} do
+      test = self()
+
+      fun = fn request, _info ->
+        reader =
+          spawn(fn ->
+            receive do
+              :read -> send(test, {:read, catch_exit(await(Request.text(request)))})
+            end
+          end)
+
+        send(test, {:reader, reader})
+        Response.new("done")
+      end
+
+      assert call(conn(:post, "/", fun, body: "abc")).resp_body == "done"
+      assert_received {:reader, reader}
+      send(reader, :read)
+      assert_receive {:read, %TypeError{message: "The body of the request is not complete" <> _}}
+      assert_end(tracked)
+    end
+
+    test "that waits in the mailbox at the end of the exchange fails", %{tracked: tracked} do
+      test = self()
+
+      fun = fn request, _info ->
+        spawn(fn ->
+          receive do
+            :read -> send(test, {:read, catch_exit(await(Request.text(request)))})
+          end
+        end)
+        |> then(&send(test, {:reader, &1}))
+
+        Response.new("done")
+      end
+
+      c = call_async(conn(:post, "/", fun, body: "abc", sends: [:pause]))
+      assert_receive {:reader, reader}
+      assert_receive {PlugAdapter, :paused, ^c}
+      send(reader, :read)
+      await_message(c, :read)
+      PlugAdapter.go(c)
+      assert_receive {:called, ^c, {:ok, %Plug.Conn{status: 200}}}
+
+      assert_receive {:read,
+                      %TypeError{message: "The body of the request is not complete: :closed"}}
+
+      stopped(tracked)
+    end
+  end
+
+  describe "the context" do
+    test "the handler process has the callers and the metadata of the logger of the conn process",
+         %{tracked: tracked} do
+      test = self()
+      put_metadata(:request_id, "r1")
+
+      fun = fn _request, _info ->
+        tell(test, {:context, Process.get(:"$callers"), Logger.metadata()})
+      end
+
+      call(conn(:get, "/", fun))
+      assert_received {:context, [^test | _callers], metadata}
+      assert metadata[:request_id] == "r1"
+      assert_end(tracked)
+    after
+      Logger.reset_metadata()
+    end
+
+    test "a listener of the signal runs in the watcher, with the callers and the metadata " <>
+           "of the logger of the conn process",
+         %{tracked: tracked} do
+      test = self()
+      put_metadata(:request_id, "r2")
+
+      fun = fn request, _info ->
+        send(@observer, {:context, request.signal, test, self()})
+
+        receive do
+          :watching -> raise "handler"
+        end
+      end
+
+      assert_raise Plug.Conn.WrapperError, fn -> call(conn(:get, "/", fun)) end
+      assert_receive {:context, [^test | _callers], metadata}
+      assert metadata[:request_id] == "r2"
+      assert_end(tracked)
+    after
+      Logger.reset_metadata()
+    end
+  end
+
+  describe "the end of the exchange" do
+    test "takes the messages of the exchange from the mailbox", %{tracked: tracked} do
+      test = self()
+
+      fun = fn request, _info ->
+        spawn(fn ->
+          receive do
+            :read -> send(test, {:read, catch_exit(await(Request.text(request)))})
+          end
+        end)
+        |> then(&send(test, {:reader, &1}))
+
+        Response.new(
+          ReadableStream.new(%{
+            pull: fn controller -> ReadableStreamDefaultController.enqueue(controller, "a") end
+          })
+        )
+      end
+
+      c =
+        call_async(
+          conn(:post, "/", fun, body: "abc", chunks: [:pause], reads: [:pause, {:error, :closed}])
+        )
+
+      assert_receive {:reader, reader}
+      assert_receive {PlugAdapter, :paused, ^c}
+      send(reader, :read)
+      await_message(c, :read)
+      PlugAdapter.go(c)
+      assert_receive {PlugAdapter, :paused, ^c}
+      await_message(c, :chunk)
+      PlugAdapter.go(c)
+
+      assert_receive {:called, ^c,
+                      {:raised, %Plug.Conn.WrapperError{reason: %Plug.BadRequestError{}}}}
+
+      assert_receive {:read, %TypeError{}}
+      stopped(tracked)
+    end
+  end
+
+  describe "the stream body of the response" do
+    test "that stops during a read gives a response with no end", %{tracked: tracked} do
+      test = self()
+
+      fun = fn _request, _info ->
+        stream =
+          ReadableStream.new(%{pull: fn _controller -> send(test, :pull) end}, high_water_mark: 0)
+
+        send(test, {:stream, stream})
+        send(test, {:handler, self()})
+        Response.new(stream)
+      end
+
+      c = call_async(conn(:get, "/", fun))
+      assert_receive {:stream, stream}
+      assert_receive {:handler, h}
+      assert_receive :pull
+      send(h, :not_of_the_exchange)
+      Process.exit(stream.controller_pid, :kill)
+
+      assert_receive {:called, ^c,
+                      {:raised, %Plug.Conn.WrapperError{reason: %TypeError{} = error}}}
+
+      assert error.message =~ "The body of the response stopped"
+      stopped(tracked)
+    end
+
+    test "of known bytes that a read used is a failure", %{tracked: tracked} do
+      fun = fn _request, _info ->
+        response = Response.new("a")
+        await(Response.text(response))
+        response
+      end
+
+      error = assert_raise Plug.Conn.WrapperError, fn -> call(conn(:get, "/", fun)) end
+      assert %TypeError{message: "The body of the response is already used."} = error.reason
+      assert_end(tracked)
+    end
+
+    test "of a view goes as a stream", %{tracked: tracked} do
+      conn =
+        call(conn(:get, "/", fn _request, _info -> Response.new(Uint8Array.from("view")) end))
+
+      assert conn.resp_body == "view"
+      assert_end(tracked)
+    end
+  end
+
+  describe "a promise of the handler" do
+    test "that stops before it settles is a failure", %{tracked: tracked} do
+      test = self()
+
+      fun = fn _request, _info ->
+        promise = Promise.new(fn _resolve, _reject -> :ok end)
+        send(test, {:promise, promise})
+        promise
+      end
+
+      c = call_async(conn(:get, "/", fun))
+      assert_receive {:promise, promise}
+      Process.exit(promise.pid, :kill)
+      assert_receive {:called, ^c, {:raised, %Plug.Conn.WrapperError{reason: %TypeError{}}}}
+      stopped(tracked)
+    end
+  end
+
+  describe "the info" do
+    test "has nil for an address that is not an IP address" do
+      test = self()
+
+      :get
+      |> conn("/", fn _request, info -> tell(test, info) end,
+        peer_data: %{address: {:local, "/tmp/socket"}, port: 0, ssl_cert: nil}
+      )
+      |> call()
+
+      assert_received %{remote_address: nil, local_address: "127.0.0.1:111318"}
+    end
+  end
+
+  describe "a failure of the conn" do
+    test "at the head is a failure of the plug, and the signal aborts", %{tracked: tracked} do
+      test = self()
+
+      fun = fn request, _info ->
+        watch_signal(request, test)
+        Response.new("a")
+      end
+
+      error =
+        assert_raise Plug.Conn.WrapperError, fn ->
+          call(conn(:get, "/", fun, sends: [{:raise, RuntimeError.exception("closed")}]))
+        end
+
+      assert %RuntimeError{message: "closed"} = error.reason
+      assert_receive :aborted
+      assert_end(tracked)
+    end
+
+    test "at a chunk is a failure of the plug", %{tracked: tracked} do
+      fun = fn _request, _info -> Response.new(ReadableStream.new(bytes_source(["a"]))) end
+
+      error =
+        assert_raise Plug.Conn.WrapperError, fn ->
+          call(conn(:get, "/", fun, chunks: [{:raise, RuntimeError.exception("closed")}]))
+        end
+
+      assert %RuntimeError{message: "closed"} = error.reason
+      assert_end(tracked)
+    end
+  end
+
+  describe "the property" do
+    # The body of the response, the read of the body of the request, and
+    # the failure of the conn.
+    defp exchange_case do
+      gen all(
+            body <-
+              one_of([
+                tuple({constant(:bytes), binary(max_length: 4)}),
+                tuple({constant(:stream), list_of(binary(max_length: 3), max_length: 4)}),
+                tuple({constant(:stream_error), list_of(binary(max_length: 3), max_length: 3)}),
+                constant(:raise)
+              ]),
+            read <- member_of([:none, :all, :fails]),
+            gone <-
+              one_of([
+                constant(:never),
+                constant(:head),
+                tuple({constant(:chunk), integer(0..3), member_of([:error, :raise])})
+              ])
+          ) do
+        {body, read, gone}
+      end
+    end
+
+    defp handler_fun(body, read, test) do
+      fn request, _info ->
+        watch_signal(request, test)
+
+        if read != :none do
+          send(test, {:read, read_text(request)})
+        end
+
+        case body do
+          {:bytes, data} -> Response.new(data)
+          {:stream, chunks} -> Response.new(ReadableStream.new(bytes_source(chunks)))
+          {:stream_error, chunks} -> Response.new(ReadableStream.new(failing_source(chunks)))
+          :raise -> raise "handler"
+        end
+      end
+    end
+
+    defp read_text(request) do
+      await(Request.text(request))
+    catch
+      :exit, reason -> reason
+    end
+
+    defp failing_source(chunks) do
+      %{
+        start: fn controller ->
+          Enum.each(chunks, &ReadableStreamDefaultController.enqueue(controller, &1))
+        end,
+        pull: fn controller ->
+          ReadableStreamDefaultController.error(controller, RuntimeError.exception("source"))
+        end
+      }
+    end
+
+    defp script(:fails, gone), do: [reads: [{:error, :closed}]] ++ script(:none, gone)
+    defp script(_read, :never), do: []
+    defp script(_read, :head), do: [sends: [{:raise, RuntimeError.exception("closed")}]]
+
+    defp script(_read, {:chunk, count, how}) do
+      failure =
+        if how == :error, do: {:error, :closed}, else: {:raise, RuntimeError.exception("closed")}
+
+      [chunks: List.duplicate(:ok, count) ++ [failure]]
+    end
+
+    defp run_exchange(conn) do
+      {:ok, call(conn)}
+    rescue
+      exception -> {:raised, exception}
+    end
+
+    defp written do
+      receive do
+        {PlugAdapter, :chunk, data} -> data <> written()
+      after
+        0 -> ""
+      end
+    end
+
+    # The response is complete when the conn has all the body, and the end.
+    defp complete?(body, read, gone, written) do
+      case body do
+        _body when read == :fails or gone == :head -> false
+        {:bytes, _data} -> true
+        {:stream, chunks} -> written == Enum.join(chunks)
+        _other -> false
+      end
+    end
+
+    defp observer do
+      unless Process.whereis(@observer) do
+        Process.register(spawn(&observe/0), @observer)
+      end
+    end
+
+    property "the signal aborts when the response is not complete, and each process stops",
+             %{tracked: tracked} do
+      test = self()
+
+      check all({body, read, gone} <- exchange_case(), max_runs: 60) do
+        observer()
+        fun = handler_fun(body, read, test)
+        conn = conn(:post, "/", fun, [body: "abc"] ++ script(read, gone))
+        result = run_exchange(conn)
+        await_exchange_stop(tracked)
+        written = written()
+
+        if complete?(body, read, gone, written) do
+          assert {:ok, %Plug.Conn{}} = result
+          refute_received :aborted
+
+          case body do
+            {:bytes, data} -> assert elem(result, 1).resp_body == data
+            {:stream, chunks} -> assert written == Enum.join(chunks)
+          end
+        else
+          assert_receive :aborted, 5_000
+
+          case {body, read, gone, result} do
+            {_body, :fails, _gone, {:raised, error}} ->
+              assert %Plug.BadRequestError{} = error.reason
+
+            {:raise, _read, _gone, {:raised, error}} ->
+              assert %RuntimeError{message: "handler"} = error.reason
+
+            {_body, _read, :head, {:raised, error}} ->
+              assert %RuntimeError{message: "closed"} = error.reason
+
+            {_body, _read, {:chunk, _count, :error}, {:ok, conn}} ->
+              assert conn.halted
+
+            # A failure of the conn at a chunk, or a failure of the stream.
+            {{kind, _chunks}, _read, gone, {:raised, error}} ->
+              assert %RuntimeError{message: message} = error.reason
+
+              assert {kind, message} == {:stream_error, "source"} or
+                       (message == "closed" and match?({:chunk, _count, :raise}, gone))
+          end
+        end
+
+        case {body, read} do
+          {_body, :none} -> refute_received {:read, _result}
+          {_body, :all} -> assert_received {:read, "abc"}
+          {_body, :fails} -> assert_received {:read, %TypeError{}}
+        end
+
+        assert written == binary_part(expected(body), 0, byte_size(written))
+
+        # One head, when the handler gives a response, and the conn takes
+        # the head.
+        if read == :fails or body == :raise or gone == :head do
+          refute_received {PlugAdapter, :head, _status}
+        else
+          assert_received {PlugAdapter, :head, 200}
+        end
+
+        refute_received {PlugAdapter, _tag, _data}
+        stopped(tracked)
+      end
+    end
+
+    defp expected({:bytes, _data}), do: ""
+    defp expected({kind, chunks}) when kind in [:stream, :stream_error], do: Enum.join(chunks)
+    defp expected(:raise), do: ""
+  end
+
+  describe "with Bandit" do
+    # The function of the handler goes in the header `x-fun` of the
+    # request.
+    defp served(url, fun, init \\ []) do
+      headers = [{"x-fun", encode(fun)} | Keyword.get(init, :headers, [])]
+      await(Web.fetch(url, Keyword.put(init, :headers, headers)))
+    end
+
+    defp body_text(response), do: await(Response.text(response))
+
+    defp body_term(response),
+      do:
+        response
+        |> Response.bytes()
+        |> await()
+        |> Uint8Array.to_binary()
+        |> :erlang.binary_to_term()
+
+    defp set_env(key, value) do
+      previous = Application.get_env(:web, key)
+      Application.put_env(:web, key, value)
+
+      on_exit(fn ->
+        if previous == nil,
+          do: Application.delete_env(:web, key),
+          else: Application.put_env(:web, key, previous)
+      end)
+    end
+
+    # HTTP/2 for each request, and trust in the certificate authority of
+    # the test server. The pools start again after each change.
+    defp use_http2 do
+      on_exit(&restart_pools/0)
+      set_env(:tls_options, cacertfile: Path.join(@ssl_directory, "test_ca.pem"))
+      set_env(:http_protocols, [:http2])
+      restart_pools()
+    end
+
+    defp restart_pools do
+      :ok = Supervisor.terminate_child(Web.Supervisor, Web.Dispatcher.HTTP)
+      {:ok, _pid} = Supervisor.restart_child(Web.Supervisor, Web.Dispatcher.HTTP)
+    end
+
+    defp stream_of(chunks) do
+      ReadableStream.new(%{
+        start: fn controller ->
+          Enum.each(chunks, &ReadableStreamDefaultController.enqueue(controller, &1))
+          ReadableStreamDefaultController.close(controller)
+        end
+      })
+    end
+
+    test "HTTP/1.1: a response of bytes, of a stream, and of the body of the request", %{
+      base: base
+    } do
+      response =
+        served(base <> "/a?b=1", fn request, info ->
+          Response.new("#{request.method} #{Request.url(request)} #{info.remote_address}",
+            headers: [{"set-cookie", "a=1"}, {"set-cookie", "b=2"}]
+          )
+        end)
+
+      assert response.status == 200
+      assert Headers.get_set_cookie(response.headers) == ["a=1", "b=2"]
+      assert body_text(response) =~ ~r"^GET http://localhost:\d+/a\?b=1 127\.0\.0\.1:\d+$"
+
+      stream = served(base, fn _request, _info -> Response.new(stream_of(["a", "b"])) end)
+      assert body_text(stream) == "ab"
+
+      body = :binary.copy("0123456789", 200_000)
+
+      echo =
+        served(base, fn request, _info -> Response.new(request.body) end,
+          method: "POST",
+          body: stream_of([body, body]),
+          duplex: "half"
+        )
+
+      assert body_text(echo) == body <> body
+    end
+
+    test "HTTP/1.1: each exchange of a connection leaves no message in its process", %{base: base} do
+      fun = fn _request, _info ->
+        [c | _callers] = Process.get(:"$callers")
+        Response.new(:erlang.term_to_binary(c))
+      end
+
+      first = base |> served(fun) |> body_term()
+      second = base |> served(fun) |> body_term()
+
+      assert first == second
+      {:messages, messages} = Process.info(first, :messages)
+      refute Enum.any?(messages, &(is_tuple(&1) and tuple_size(&1) > 1 and exchange_tag?(&1)))
+    end
+
+    test "HTTP/2: a response of a stream, of the body of the request, and the ALPN protocol",
+         %{tls_base: tls_base} do
+      use_http2()
+
+      response =
+        served(tls_base, fn request, info ->
+          Response.new(stream_of([info.alpn, " ", request.method]))
+        end)
+
+      assert body_text(response) == "h2 GET"
+
+      body = :binary.copy("0123456789", 100_000)
+
+      echo =
+        served(tls_base, fn request, _info -> Response.new(request.body) end,
+          method: "PUT",
+          body: stream_of([body, "end"]),
+          duplex: "half"
+        )
+
+      assert body_text(echo) == body <> "end"
+    end
+
+    @tag :capture_log
+    test "a failure before the head gives the status 500, and the server logs it", %{base: base} do
+      log =
+        capture_log(fn ->
+          response = served(base, fn _request, _info -> raise "handler failure" end)
+          assert {response.status, body_text(response)} == {500, ""}
+        end)
+
+      assert log =~ "handler failure"
+    end
+
+    # Bandit closes the HTTP/1.1 connection. Bandit 1.15 does not reset an
+    # HTTP/2 stream after a failure of a plug: the client waits until the
+    # connection closes. Thus this test uses only HTTP/1.1.
+    @tag :capture_log
+    test "a failure after the head gives a body with no end", %{base: base} do
+      fun = fn _request, _info ->
+        Response.new(
+          ReadableStream.new(%{
+            start: fn controller -> ReadableStreamDefaultController.enqueue(controller, "a") end,
+            pull: fn controller ->
+              ReadableStreamDefaultController.error(controller, RuntimeError.exception("cut"))
+            end
+          })
+        )
+      end
+
+      response = served(base, fun)
+      assert response.status == 200
+      assert %TypeError{} = catch_exit(body_text(response))
+    end
+
+    test "a client that goes away aborts the signal, and cancels the stream body",
+         %{port: port, tracked: tracked} do
+      test = self()
+
+      fun = fn request, _info ->
+        watch_signal(request, test)
+
+        Response.new(
+          ReadableStream.new(%{
+            pull: fn controller ->
+              ReadableStreamDefaultController.enqueue(controller, :binary.copy("x", 65_536))
+            end,
+            cancel: fn _reason -> send(test, :cancel) end
+          })
+        )
+      end
+
+      {:ok, socket} = :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false])
+
+      :ok =
+        :gen_tcp.send(socket, [
+          "GET / HTTP/1.1\r\nhost: localhost\r\nx-fun: ",
+          encode(fun),
+          "\r\n\r\n"
+        ])
+
+      {:ok, "HTTP/1.1 200" <> _} = :gen_tcp.recv(socket, 0)
+      :ok = :gen_tcp.close(socket)
+
+      assert_receive :aborted, 5_000
+      assert_receive :cancel, 5_000
+      stopped(tracked)
+    end
+
+    test "the setting read_body_options gives the options of each read", %{base: base} do
+      set_env(:read_body_options, length: 4, read_length: 4)
+
+      fun = fn request, _info ->
+        sizes =
+          request.body
+          |> Enum.map(&Uint8Array.byte_length/1)
+          |> Enum.map_join(",", &Integer.to_string/1)
+
+        Response.new(sizes)
+      end
+
+      response = served(base, fun, method: "POST", body: "0123456789")
+      assert body_text(response) == "4,4,2"
+    end
+  end
+end

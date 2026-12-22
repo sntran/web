@@ -174,7 +174,7 @@ defmodule Web.MixProject do
       # An HTTP server for the tests, and for the benchmark of the HTTP
       # clients in `bench/`.
       {:bandit, "~> 1.5", only: [:dev, :test]},
-      {:plug, "~> 1.16", only: [:dev, :test]},
+      {:plug, "~> 1.16", optional: true},
       # The benchmark `bench/http_clients.exs` compares `Web.fetch/2` with
       # Req. Req is not a dependency of the package.
       {:req, "~> 0.5", only: :dev},

@@ -120,8 +120,9 @@ connections of an origin, and the reads of a socket.
 - Write the specification before or with the code.
 - Give the specification the constant `Bug`. The value `"none"` is the
   design. Each other value removes one rule of the design. In
-  `test/tla/model_check_test.exs`, a test for each value makes sure that a
-  property finds it. Thus a property that cannot fail is found.
+  `test/tla/model_check/`, a test for each value makes sure that a
+  property finds it. Thus a property that cannot fail is found. The tag
+  `:model_check` selects these tests: `mix test --only model_check`.
 - Add a conformance test in `test/tla/`: it does random operations on the
   real code and on the specification at the same time, and compares the
   two states after each step. Use `Web.Test.SpecModel`.

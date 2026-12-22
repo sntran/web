@@ -356,10 +356,11 @@ defmodule Web.Dispatcher.HTTPProcessTest do
     end
 
     test "continues for its stream after the stop of the process that called fetch" do
+      # The server sends the rest of the body when the test lets it.
       port =
         HTTPServer.start_link([
           "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\ndata",
-          {:sleep, 200},
+          :gate,
           "more"
         ])
 
@@ -372,6 +373,8 @@ defmodule Web.Dispatcher.HTTPProcessTest do
       assert Web.Uint8Array.to_binary(chunk) == "data"
 
       Process.exit(task.pid, :kill)
+      assert_receive {:http_server_gate, ^port, server}, 5_000
+      send(server, :go)
       assert %{value: rest} = Web.await(Web.ReadableStreamDefaultReader.read(reader))
       assert Web.Uint8Array.to_binary(rest) == "more"
       assert_down(request)

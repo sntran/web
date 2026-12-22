@@ -7,6 +7,7 @@ defmodule Web.TransformStreamTest do
   import ExUnit.CaptureLog
 
   alias Web.ReadableStreamDefaultReader, as: Reader
+  alias Web.Test.Poll
   alias Web.Test.Rest
   alias Web.Test.Signals
   alias Web.Test.StreamEngine
@@ -41,15 +42,6 @@ defmodule Web.TransformStreamTest do
   # transform. Its transform runs in the worker of the writable side.
   defp enqueue_transformer,
     do: %{transform: fn chunk, controller -> Controller.enqueue(controller, chunk) end}
-
-  # Waits until the condition is true. The other processes run: the wait has
-  # no time limit, thus a busy machine does not make the test fail.
-  defp eventually(fun) do
-    unless fun.() do
-      Process.sleep(1)
-      eventually(fun)
-    end
-  end
 
   # The owner makes the stream, and then waits. The test stops it.
   defp owned_transform do
@@ -132,7 +124,7 @@ defmodule Web.TransformStreamTest do
         # The readable side stopped before the write.
         :stopped ->
           Process.exit(readable, :kill)
-          eventually(fn -> writable_slots(transform).transform.peer_ref == nil end)
+          Poll.eventually(fn -> writable_slots(transform).transform.peer_ref == nil end)
           Writer.write(writer, "second")
 
         # The readable side stops before it handles the enqueue.
@@ -140,7 +132,7 @@ defmodule Web.TransformStreamTest do
           :erlang.suspend_process(readable)
           write = Writer.write(writer, "second")
 
-          eventually(fn ->
+          Poll.eventually(fn ->
             {:messages, messages} = Process.info(readable, :messages)
             Enum.any?(messages, &match?({:"$gen_call", _from, {_tag, "second"}}, &1))
           end)
@@ -518,7 +510,7 @@ defmodule Web.TransformStreamTest do
       # It asks the writable side, which does not answer.
       :erlang.suspend_process(writable)
       Process.exit(owner, :kill)
-      eventually(fn -> slots(transform).transform.ending end)
+      Poll.eventually(fn -> slots(transform).transform.ending end)
 
       # The request names its sender, thus a priority message of the same
       # side cannot pass it.
@@ -528,7 +520,7 @@ defmodule Web.TransformStreamTest do
 
       # A request for a lock waits in the readable side.
       reader = Task.async(fn -> ReadableStream.get_reader(transform.readable) end)
-      eventually(fn -> length(slots(transform).transform.deferred) == 1 end)
+      Poll.eventually(fn -> length(slots(transform).transform.deferred) == 1 end)
       assert Task.yield(reader, 0) == nil
 
       # The writable side stops before its answer. The readable side ends by
@@ -551,7 +543,7 @@ defmodule Web.TransformStreamTest do
       :erlang.trace(readable, true, [:receive])
 
       writer = WritableStream.get_writer(transform.writable)
-      eventually(fn -> slots(transform).transform.peer_locked end)
+      Poll.eventually(fn -> slots(transform).transform.peer_locked end)
       read = Reader.read(ReadableStream.get_reader(transform.readable))
       assert await(Writer.write(writer, :chunk)) == :ok
       assert await(read) == %{value: :chunk, done: false}

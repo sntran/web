@@ -7,6 +7,7 @@ defmodule Web.Dispatcher.HTTPTest do
   alias Web.Dispatcher.HTTP
   alias Web.Internal.LazyStream
   alias Web.Request
+  alias Web.Test.Poll
 
   defmodule HTTPServer do
     # credo:disable-for-next-line
@@ -400,7 +401,7 @@ defmodule Web.Dispatcher.HTTPTest do
     assert_receive :http_body_started
     assert_receive {:http_server_gate, ^port, server}, 2000
     # The read of the task waits for the body.
-    eventually(fn -> read_waits?(resp) end)
+    Poll.eventually(fn -> read_waits?(resp) end)
     assert :ok = Web.AbortController.abort(controller, :timeout)
 
     # The time limits are large for a busy machine.
@@ -641,14 +642,6 @@ defmodule Web.Dispatcher.HTTPTest do
 
       _no_process ->
         false
-    end
-  end
-
-  defp eventually(fun, attempts \\ 200) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && eventually(fun, attempts - 1)
     end
   end
 

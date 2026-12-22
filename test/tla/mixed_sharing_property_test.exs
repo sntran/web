@@ -34,6 +34,7 @@ defmodule Web.TLA.MixedSharingPropertyTest do
   alias Web.Dispatcher.HTTP.Multiplex
   alias Web.Dispatcher.HTTP.Pool
   alias Web.Test.BanditServer
+  alias Web.Test.Poll
 
   # Bandit logs an error for a stream above its limit of requests.
   @moduletag capture_log: true
@@ -109,11 +110,11 @@ defmodule Web.TLA.MixedSharingPropertyTest do
       assert length(shared_processes()) <= 1
 
       # SlotsBack.
-      eventually(fn -> :sys.get_state(Pool.get(server.origin)).slots == %{} end)
+      Poll.eventually(fn -> :sys.get_state(Pool.get(server.origin)).slots == %{} end)
       assert :queue.is_empty(:sys.get_state(Pool.get(server.origin)).waiting)
 
       # NoOrphan.
-      eventually(fn -> server_connections(server) == owned_connections(server) end)
+      Poll.eventually(fn -> server_connections(server) == owned_connections(server) end)
 
       if not http2?, do: assert(shared_processes() == [])
       Supervisor.stop(server.pid)
@@ -147,7 +148,7 @@ defmodule Web.TLA.MixedSharingPropertyTest do
     promises =
       try do
         promises = for _index <- 1..count, do: Web.fetch(server.base)
-        if race?, do: eventually(fn -> start_calls(supervisor) == count end)
+        if race?, do: Poll.eventually(fn -> start_calls(supervisor) == count end)
         promises
       after
         if race?, do: true = :erlang.resume_process(supervisor)
@@ -175,17 +176,11 @@ defmodule Web.TLA.MixedSharingPropertyTest do
   # The calls of the requests in the queue of the supervisor, which does
   # not run. The queue can also have the exit signal of a shared connection:
   # the connection leaves the registry before its stop. Thus the test does
-  # not use the length of the queue.
+  # not use the length of the queue. The supervisor is suspended: a trace
+  # of its messages does not tell when a call comes, thus the test reads
+  # the queue.
   defp start_calls(pid) do
     {:messages, messages} = Process.info(pid, :messages)
     Enum.count(messages, &match?({:"$gen_call", _from, {:start_child, _child}}, &1))
-  end
-
-  defp eventually(fun, attempts \\ 400) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && eventually(fun, attempts - 1)
-    end
   end
 end

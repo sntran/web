@@ -19,6 +19,7 @@ defmodule Web.TLA.SocketCloseConformanceTest do
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultReader
   alias Web.Socket
+  alias Web.Test.Poll
   alias Web.Test.SpecModel
   alias Web.TypeError
   alias Web.WritableStream
@@ -189,7 +190,7 @@ defmodule Web.TLA.SocketCloseConformanceTest do
     # the promise. The handler marks it as handled: else a rejection of the
     # write gets a report when the promise stops.
     _handled = Promise.catch(write, fn _reason -> nil end)
-    eventually(fn -> length(:sys.get_state(system.socket.address).waiting) == 1 end)
+    Poll.eventually(fn -> length(:sys.get_state(system.socket.address).waiting) == 1 end)
     %{system | write: write}
   end
 
@@ -240,15 +241,17 @@ defmodule Web.TLA.SocketCloseConformanceTest do
   # The comparison
   # ---------------------------------------------------------------------------
 
+  # The steps of the processes and of the kernel take some time: the test
+  # examines the state again until it is the same.
   defp assert_same_state(model, system, command) do
     expected = expected(model)
-    eventually(fn -> observed(system) == expected end)
-  rescue
-    error in ExUnit.AssertionError ->
-      flunk(
+
+    Poll.eventually(fn -> observed(system) == expected end,
+      message: fn ->
         "after #{command}: the socket has #{inspect(observed(system))}, and the " <>
-          "specification has #{inspect(expected(model))}. #{Exception.message(error)}"
-      )
+          "specification has #{inspect(expected)}"
+      end
+    )
   end
 
   defp expected(model) do
@@ -319,15 +322,5 @@ defmodule Web.TLA.SocketCloseConformanceTest do
     send(peer.pid, {:eof?, self()})
     assert_receive {:eof, eof?}, 2_000
     eof?
-  end
-
-  # The steps of the processes and of the kernel take some time: the test
-  # examines the state again until it is the same.
-  defp eventually(fun, attempts \\ 400) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the state did not become the state of the specification")
-      true -> Process.sleep(5) && eventually(fun, attempts - 1)
-    end
   end
 end

@@ -11,6 +11,7 @@ defmodule Web.TLA.SocketReadPropertyTest do
 
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultReader
+  alias Web.Test.Poll
 
   # The high water mark of the readable side.
   @limit 65_536
@@ -50,7 +51,7 @@ defmodule Web.TLA.SocketReadPropertyTest do
       # server does not ask for more: the queue then has its largest size.
       if wait? do
         assert_receive {:peer_done, ^port}, 5_000
-        eventually(fn -> at_rest?(socket) end)
+        Poll.eventually(fn -> at_rest?(socket) end)
         assert_flow(socket)
       end
 
@@ -138,14 +139,6 @@ defmodule Web.TLA.SocketReadPropertyTest do
     state.active == false and state.pull == nil
   catch
     :exit, _reason -> true
-  end
-
-  defp eventually(fun, attempts \\ 400) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && eventually(fun, attempts - 1)
-    end
   end
 
   # A peer that sends the body in chunks at the message `:go`, with the

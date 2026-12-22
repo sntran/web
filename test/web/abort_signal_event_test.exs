@@ -8,6 +8,7 @@ defmodule Web.AbortSignalEventTest do
   alias Web.AbortSignal
   alias Web.Event
   alias Web.EventTarget
+  alias Web.Test.Poll
   alias Web.Test.Signals
   alias Web.Test.StreamEngine
 
@@ -331,12 +332,21 @@ defmodule Web.AbortSignalEventTest do
       listen(source, :source)
 
       # The source gets the abort before the stop of the dependent signal:
-      # it asks the dependent signal, which stopped, to abort.
+      # it asks the dependent signal, which stopped, to abort. The source is
+      # suspended: no message tells the test that a message is in its queue.
       :erlang.suspend_process(source.pid)
       aborter = spawn(fn -> AbortController.abort(controller) end)
-      await_queue(source.pid, 1)
+
+      Poll.eventually(fn -> queue_length(source.pid) == 1 end,
+        message: "the abort is not in the queue of the source"
+      )
+
       Process.exit(AbortSignal.__listener_pid__(dependent), :kill)
-      await_queue(source.pid, 2)
+
+      Poll.eventually(fn -> queue_length(source.pid) == 2 end,
+        message: "the stop of the dependent signal is not in the queue of the source"
+      )
+
       monitor = Signals.monitor(aborter)
       :erlang.resume_process(source.pid)
 
@@ -533,12 +543,9 @@ defmodule Web.AbortSignalEventTest do
     {pid, result}
   end
 
-  defp await_queue(pid, length, attempts \\ 200) do
-    cond do
-      Process.info(pid, :message_queue_len) == {:message_queue_len, length} -> :ok
-      attempts == 0 -> flunk("the queue of the process does not have #{length} messages")
-      true -> Process.sleep(5) && await_queue(pid, length, attempts - 1)
-    end
+  defp queue_length(pid) do
+    {:message_queue_len, length} = Process.info(pid, :message_queue_len)
+    length
   end
 
   # A process with the role of the process of a source signal.

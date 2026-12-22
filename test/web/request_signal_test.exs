@@ -13,6 +13,7 @@ defmodule Web.RequestSignalTest do
   alias Web.Event
   alias Web.EventTarget
   alias Web.Request
+  alias Web.Test.Poll
   alias Web.Test.Signals
 
   @url "https://example.com/"
@@ -435,7 +436,12 @@ defmodule Web.RequestSignalTest do
         {:run, self(), fn -> EventTarget.add_event_listener(signal, "abort", abort_listener) end}
       )
 
-      wait_until(fn -> Process.info(pid, :message_queue_len) == {:message_queue_len, 1} end)
+      # The process is suspended: no message tells the test that the
+      # request of the copy is in its queue.
+      Poll.eventually(fn -> Process.info(pid, :message_queue_len) == {:message_queue_len, 1} end,
+        message: "the request of the copy is not in the queue of the process"
+      )
+
       Process.exit(pid, :kill)
       assert_receive {:ran, ^second, ^signal}
 
@@ -460,8 +466,14 @@ defmodule Web.RequestSignalTest do
 
       assert_receive {:kept, pid}
       assert Map.has_key?(:sys.get_state(pid).keepers, keeper)
-      Process.exit(keeper, :kill)
-      wait_until(fn -> :sys.get_state(pid).keepers == %{} end)
+
+      # The process removes the keeper when it gets the DOWN message of its
+      # monitor.
+      Signals.after_message(pid, &match?({:DOWN, _ref, :process, ^keeper, _reason}, &1), fn ->
+        Process.exit(keeper, :kill)
+      end)
+
+      assert :sys.get_state(pid).keepers == %{}
     end
   end
 
@@ -563,14 +575,6 @@ defmodule Web.RequestSignalTest do
       assert process_of(signal) == nil
       assert AbortSignal.onabort(signal) == nil
       assert AbortSignal.aborted?(signal)
-    end
-  end
-
-  defp wait_until(fun, attempts \\ 200) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && wait_until(fun, attempts - 1)
     end
   end
 end

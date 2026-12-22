@@ -15,6 +15,8 @@ defmodule Web.TLA.CountingGovernorConformanceTest do
   alias Web.CountingGovernor
   alias Web.GovernorToken
   alias Web.Promise
+  alias Web.Test.Poll
+  alias Web.Test.Signals
   alias Web.Test.SpecModel
 
   @procs ["a", "b", "c"]
@@ -84,11 +86,25 @@ defmodule Web.TLA.CountingGovernorConformanceTest do
   defp status(state), do: %{holder: state.holder, token: state.token && state.token.ref}
 
   # The governor knows the acquisition after this function: the promise of
-  # the acquisition sends it to the governor.
+  # the acquisition sends it to the governor. A trace of the message tells
+  # when the governor handled it. Then the acquisition waits in the queue,
+  # or the governor sent its token to the promise.
   defp client_command("Checkout", governor, state) do
-    acquisition = AbortableGovernor.acquire_abortable(governor)
-    eventually(fn -> known?(governor, acquisition.promise) end)
-    take_token(%{state | holder: "waiting", acquisition: acquisition})
+    client = self()
+
+    acquisition =
+      Signals.after_message(
+        governor.pid,
+        &match?({:"$gen_cast", {:acquire, _pid, _ref, ^client, _flag}}, &1),
+        fn -> AbortableGovernor.acquire_abortable(governor) end
+      )
+
+    if waits?(governor) do
+      %{state | holder: "waiting", acquisition: acquisition}
+    else
+      {:fulfilled, token} = Promise.wait(acquisition.promise)
+      %{state | holder: "slot", acquisition: acquisition, token: token}
+    end
   end
 
   defp client_command("Release", _governor, state) do
@@ -107,13 +123,9 @@ defmodule Web.TLA.CountingGovernorConformanceTest do
 
   defp client_command(:status, _governor, state), do: take_token(state)
 
-  # The client is the holder of the acquisition that waits.
-  defp known?(governor, promise) do
-    governor_state = :sys.get_state(governor.pid)
-
-    Enum.any?(Map.values(governor_state.waiting), &(&1.holder == self())) or
-      Promise.peek(promise) != :pending
-  end
+  # The client is the holder of an acquisition that waits.
+  defp waits?(governor),
+    do: Enum.any?(Map.values(:sys.get_state(governor.pid).waiting), &(&1.holder == self()))
 
   # A client that waits has its token when its promise is fulfilled.
   defp take_token(%{holder: "waiting", acquisition: acquisition} = state) do
@@ -133,14 +145,6 @@ defmodule Web.TLA.CountingGovernorConformanceTest do
       {:client, ^pid, result} -> result
     after
       2_000 -> flunk("the client #{name} gave no answer")
-    end
-  end
-
-  defp eventually(fun, attempts \\ 200) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && eventually(fun, attempts - 1)
     end
   end
 
@@ -178,14 +182,20 @@ defmodule Web.TLA.CountingGovernorConformanceTest do
   # ---------------------------------------------------------------------------
 
   # A grant, and the stop of a holder or of a waiter, come to the clients
-  # after some time: the comparison waits for them.
-  defp assert_same_state(model, system, attempts \\ 200) do
+  # after some time: the comparison waits for them. At the time limit, the
+  # message tells the last difference.
+  defp assert_same_state(model, system) do
+    Poll.eventually(fn -> difference(model, system) == nil end,
+      message: fn -> difference(model, system) end
+    )
+  end
+
+  # The message of the first assertion of the comparison that fails, or nil.
+  defp difference(model, system) do
     compare(model, system)
+    nil
   rescue
-    error in ExUnit.AssertionError ->
-      if attempts == 0, do: reraise(error, __STACKTRACE__)
-      Process.sleep(5)
-      assert_same_state(model, system, attempts - 1)
+    error in ExUnit.AssertionError -> Exception.message(error)
   end
 
   defp compare(model, system) do

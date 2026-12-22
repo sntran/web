@@ -16,6 +16,7 @@ defmodule Web.BroadcastChannelTest do
   alias Web.DOMException
   alias Web.Internal.StructuredData
   alias Web.MessageEvent
+  alias Web.Test.Poll
 
   defmodule SpyAdapter do
     @behaviour Web.BroadcastChannel.Adapter
@@ -93,12 +94,9 @@ defmodule Web.BroadcastChannelTest do
     fn event -> send(test, {tag, event.data}) end
   end
 
-  defp eventually(fun, attempts \\ 200) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && eventually(fun, attempts - 1)
-    end
+  defp assert_down(pid) do
+    monitor = Process.monitor(pid)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}, 5_000
   end
 
   defp listener_pid(%BroadcastChannel{address: pid}), do: :sys.get_state(pid).target.listener
@@ -118,6 +116,41 @@ defmodule Web.BroadcastChannelTest do
   end
 
   defp members(name), do: :pg.get_members(Web.BroadcastChannel, name)
+
+  # Waits until `match` gives true for the members of the group `name`. A
+  # monitor of the group sends a message for each join and for each leave,
+  # also on the other nodes. Thus no poll is necessary.
+  defp await_members(name, match) do
+    {ref, members} = :pg.monitor(Web.BroadcastChannel, name)
+
+    try do
+      await_members(ref, name, members, match)
+    after
+      :pg.demonitor(Web.BroadcastChannel, ref)
+      flush_members(ref)
+    end
+  end
+
+  defp await_members(ref, name, members, match) do
+    if match.(members) do
+      members
+    else
+      receive do
+        {^ref, :join, ^name, pids} -> await_members(ref, name, members ++ pids, match)
+        {^ref, :leave, ^name, pids} -> await_members(ref, name, members -- pids, match)
+      after
+        5_000 -> flunk("the group has the members #{inspect(members)} after 5000 ms")
+      end
+    end
+  end
+
+  defp flush_members(ref) do
+    receive do
+      {^ref, _change, _name, _pids} -> flush_members(ref)
+    after
+      0 -> :ok
+    end
+  end
 
   defp dom_exception(name, fun) do
     exception = assert_raise DOMException, fun
@@ -464,7 +497,7 @@ defmodule Web.BroadcastChannelTest do
       assert_receive :closed
       refute_receive {:second_callback, 3}, 50
 
-      eventually(fn -> not Process.alive?(second.address) end)
+      assert_down(second.address)
     end
   end
 
@@ -508,10 +541,15 @@ defmodule Web.BroadcastChannelTest do
       assert_receive {:got, 1}
       listener = listener_pid(receiver)
 
-      eventually(fn ->
-        {:messages, messages} = Process.info(listener, :messages)
-        Enum.count(messages, &match?({:"$gen_cast", {:task, _gate, _task}}, &1)) == 19
-      end)
+      # The listener process waits in the callback: no message tells the
+      # test that the other messages are in its mailbox.
+      Poll.eventually(
+        fn ->
+          {:messages, messages} = Process.info(listener, :messages)
+          Enum.count(messages, &match?({:"$gen_cast", {:task, _gate, _task}}, &1)) == 19
+        end,
+        message: "the mailbox of the listener process does not have the 19 other messages"
+      )
 
       send(listener, :continue)
       assert_receive :closed
@@ -553,11 +591,7 @@ defmodule Web.BroadcastChannelTest do
       assert members(name) == [server]
 
       BroadcastChannel.close(channel)
-
-      eventually(fn ->
-        not Process.alive?(server) and not Process.alive?(listener) and not Process.alive?(store)
-      end)
-
+      Enum.each([server, listener, store], &assert_down/1)
       assert members(name) == []
     end
 
@@ -575,8 +609,8 @@ defmodule Web.BroadcastChannelTest do
 
       Process.exit(holder, :kill)
 
-      eventually(fn -> not Process.alive?(channel.address) end)
-      eventually(fn -> members(name) == [] end)
+      assert_down(channel.address)
+      await_members(name, &(&1 == []))
     end
 
     test "a server that is killed leaves its group", %{name: name} do
@@ -584,7 +618,7 @@ defmodule Web.BroadcastChannelTest do
       receiver = listen(name, :got)
 
       Process.exit(receiver.address, :kill)
-      eventually(fn -> members(name) == [sender.address] end)
+      await_members(name, &(&1 == [sender.address]))
 
       assert :ok = BroadcastChannel.post_message(sender, "nobody")
       refute_receive {:got, _data}, 30
@@ -830,7 +864,7 @@ defmodule Web.BroadcastChannelTest do
       remote_holder = Web.TestCluster.start_channel(node, name, self())
 
       assert_receive :remote_ready, 5_000
-      eventually(fn -> length(members(name)) == 2 end)
+      await_members(name, &(length(&1) == 2))
 
       buffer = ArrayBuffer.new("bytes")
       BroadcastChannel.post_message(local, %{"buffer" => buffer, key: :value})
@@ -844,7 +878,7 @@ defmodule Web.BroadcastChannelTest do
 
       # The channel of a node that stops leaves the group.
       Process.exit(remote_holder, :kill)
-      eventually(fn -> members(name) == [local.address] end)
+      await_members(name, &(&1 == [local.address]))
     end
   end
 end

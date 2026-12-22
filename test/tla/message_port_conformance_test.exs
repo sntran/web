@@ -11,6 +11,7 @@ defmodule Web.TLA.MessagePortConformanceTest do
 
   alias Web.MessageChannel
   alias Web.MessagePort
+  alias Web.Test.Poll
   alias Web.Test.SpecModel
 
   @max_messages 6
@@ -168,7 +169,7 @@ defmodule Web.TLA.MessagePortConformanceTest do
   # events from the mailbox.
   defp settle(system) do
     sync(system.a.address)
-    wait_for_idle(system.b.address, 400)
+    wait_for_idle(system.b.address)
     sync(system.a.address)
     sync_listener(system.a.address)
     sync_listener(system.b.address)
@@ -182,22 +183,14 @@ defmodule Web.TLA.MessagePortConformanceTest do
 
   # The server of port b has nothing to do when the listener process has no
   # item.
-  defp wait_for_idle(server, attempts) do
-    case state(server) do
-      nil ->
-        :ok
-
-      %{in_flight: nil} ->
-        :ok
-
-      _busy when attempts > 0 ->
-        Process.sleep(1)
-        wait_for_idle(server, attempts - 1)
-
-      state ->
-        flunk("the port did not become idle: #{inspect(state)}")
-    end
+  defp wait_for_idle(server) do
+    Poll.eventually(fn -> idle?(state(server)) end,
+      message: fn -> "the port did not become idle: #{inspect(state(server))}" end
+    )
   end
+
+  defp idle?(nil), do: true
+  defp idle?(%{in_flight: in_flight}), do: in_flight == nil
 
   defp sync(server), do: state(server)
 

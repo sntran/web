@@ -132,10 +132,21 @@ defmodule Web.TLA.AbortStepsConformanceTest do
   defp prepare(:dep_expire, model, system) do
     if SpecModel.enabled?(model, "DepExpire") do
       dep = Process.get({__MODULE__, :dep})
-      monitor = Process.monitor(dep.pid)
-      Process.exit(Process.get({__MODULE__, :maker}), :kill)
-      assert_receive {:DOWN, ^monitor, :process, _pid, _reason}, 2_000
-      eventually(fn -> Signals.dependents(system.signal.pid) == [] end)
+      dep_pid = dep.pid
+      monitor = Process.monitor(dep_pid)
+
+      # The signal removes the dependent signal when it gets the DOWN
+      # message of its monitor.
+      Signals.after_message(
+        system.signal.pid,
+        &match?({:DOWN, _ref, :process, ^dep_pid, _reason}, &1),
+        fn ->
+          Process.exit(Process.get({__MODULE__, :maker}), :kill)
+          assert_receive {:DOWN, ^monitor, :process, _pid, _reason}, 2_000
+        end
+      )
+
+      assert Signals.dependents(system.signal.pid) == []
       Process.delete({__MODULE__, :dep})
       SpecModel.step!(model, "DepExpire")
     else
@@ -287,13 +298,5 @@ defmodule Web.TLA.AbortStepsConformanceTest do
   defp assert_down(pid) do
     monitor = Process.monitor(pid)
     assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}, 2_000
-  end
-
-  defp eventually(fun, attempts \\ 200) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition did not become true")
-      true -> Process.sleep(5) && eventually(fun, attempts - 1)
-    end
   end
 end

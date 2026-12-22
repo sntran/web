@@ -10,6 +10,7 @@ defmodule Web.GovernorTest do
   alias Web.Governor
   alias Web.GovernorToken
   alias Web.Promise
+  alias Web.Test.Poll
 
   doctest Web.Governor
   doctest Web.GovernorToken
@@ -63,8 +64,10 @@ defmodule Web.GovernorTest do
     assert token.governor == governor
     assert governor_state(governor).in_use == 1
 
+    # The release is a cast from this process. The call of governor_state/1
+    # comes after it, thus the governor handled it.
     assert :ok = GovernorToken.release(token)
-    eventually(fn -> governor_state(governor).in_use == 0 end)
+    assert governor_state(governor).in_use == 0
   end
 
   describe "the life of a governor from new/1" do
@@ -247,7 +250,7 @@ defmodule Web.GovernorTest do
       # A waiter gets its token after a release, also with a name.
       token = await(Governor.acquire(governor))
       waiting = Governor.acquire(governor)
-      eventually(fn -> queue_length(governor) == 1 end)
+      Poll.eventually(fn -> queue_length(governor) == 1 end)
       assert :ok = GovernorToken.release(token)
       assert %GovernorToken{} = second = await(waiting)
       assert :ok = GovernorToken.release(second)
@@ -255,7 +258,11 @@ defmodule Web.GovernorTest do
       # The supervisor starts the governor again after a failure.
       first_pid = Process.whereis(name)
       Process.exit(first_pid, :kill)
-      eventually(fn -> is_pid(Process.whereis(name)) and Process.whereis(name) != first_pid end)
+
+      Poll.eventually(fn ->
+        is_pid(Process.whereis(name)) and Process.whereis(name) != first_pid
+      end)
+
       assert await(Governor.with(governor, fn -> :again end)) == :again
     end
 
@@ -294,9 +301,9 @@ defmodule Web.GovernorTest do
     token = await(Governor.acquire(governor))
 
     _second = start_holder(governor, :second)
-    eventually(fn -> queue_length(governor) == 1 end)
+    Poll.eventually(fn -> queue_length(governor) == 1 end)
     _third = start_holder(governor, :third)
-    eventually(fn -> queue_length(governor) == 2 end)
+    Poll.eventually(fn -> queue_length(governor) == 2 end)
 
     assert governor_state(governor).in_use == 1
     assert :ok = GovernorToken.release(token)
@@ -314,7 +321,7 @@ defmodule Web.GovernorTest do
     token = await(Governor.acquire(governor))
 
     for index <- 1..2, do: start_holder(governor, index)
-    eventually(fn -> queue_length(governor) == 2 end)
+    Poll.eventually(fn -> queue_length(governor) == 2 end)
 
     assert :ok = GovernorToken.release(token)
     assert :ok = GovernorToken.release(token)
@@ -330,21 +337,21 @@ defmodule Web.GovernorTest do
     assert second_index != first_index
 
     assert :ok = GovernorToken.release(second)
-    eventually(fn -> governor_state(governor).in_use == 0 end)
+    assert governor_state(governor).in_use == 0
   end
 
   test "Governor.with/2 releases the token on success" do
     governor = CountingGovernor.new(1)
 
     assert :ok = await(Governor.with(governor, fn -> :ok end))
-    eventually(fn -> governor_state(governor).in_use == 0 end)
+    Poll.eventually(fn -> governor_state(governor).in_use == 0 end)
   end
 
   test "Governor.with/2 adopts nested promises and releases on rejection" do
     governor = CountingGovernor.new(1)
 
     assert :boom == catch_exit(await(Governor.with(governor, fn -> Promise.reject(:boom) end)))
-    eventually(fn -> governor_state(governor).in_use == 0 end)
+    Poll.eventually(fn -> governor_state(governor).in_use == 0 end)
   end
 
   test "Governor.with/2 releases on exception" do
@@ -352,7 +359,7 @@ defmodule Web.GovernorTest do
     result = catch_exit(await(Governor.with(governor, fn -> raise "broken" end)))
 
     assert %RuntimeError{message: "broken"} = result
-    eventually(fn -> governor_state(governor).in_use == 0 end)
+    Poll.eventually(fn -> governor_state(governor).in_use == 0 end)
   end
 
   test "Governor.with/2 calls the function with no argument, as with(fn) of the proposal" do
@@ -378,12 +385,12 @@ defmodule Web.GovernorTest do
       end
 
     assert result == :done
-    eventually(fn -> governor_state(governor).in_use == 0 end)
+    assert governor_state(governor).in_use == 0
 
     token = await(Governor.acquire(governor))
     assert :ok = Web.Symbol.Protocol.symbol(token, :async_dispose, [])
     assert :unsupported = Web.Symbol.Protocol.symbol(token, :iterator, [])
-    eventually(fn -> governor_state(governor).in_use == 0 end)
+    assert governor_state(governor).in_use == 0
   end
 
   test "Governor.wrap/2 forwards arguments and returns a promise" do
@@ -536,7 +543,7 @@ defmodule Web.GovernorTest do
       assert await(Iterator.next(iterator)) == %{value: :b, done: false}
       assert_received {:step, :b, 1}
       assert await(Iterator.next(iterator)) == %{value: nil, done: true}
-      eventually(fn -> governor_state(governor).in_use == 0 end)
+      Poll.eventually(fn -> governor_state(governor).in_use == 0 end)
     end
 
     test "a step waits for a token of the governor" do
@@ -545,7 +552,7 @@ defmodule Web.GovernorTest do
       iterator = Governor.wrap_iterator(governor, watched([:a], governor))
 
       next = Iterator.next(iterator)
-      eventually(fn -> queue_length(governor) == 1 end)
+      Poll.eventually(fn -> queue_length(governor) == 1 end)
       assert Promise.peek(next) == :pending
       refute_received {:step, _value, _in_use}
 
@@ -574,7 +581,7 @@ defmodule Web.GovernorTest do
       second_next = Iterator.next(second)
 
       assert_receive {:started, started, step}
-      eventually(fn -> queue_length(governor) == 1 end)
+      Poll.eventually(fn -> queue_length(governor) == 1 end)
       refute_received {:started, _other, _step}
 
       send(step, :go)
@@ -612,7 +619,7 @@ defmodule Web.GovernorTest do
       assert await(Iterator.return(iterator, :enough)) == %{value: nil, done: true}
 
       # The return of the source releases its lock.
-      eventually(fn -> not ReadableStream.locked?(source) end)
+      Poll.eventually(fn -> not ReadableStream.locked?(source) end)
 
       ended = Governor.wrap_iterator(governor, ReadableStream.values(ReadableStream.from([:x])))
       assert await(Iterator.next(ended)) == %{value: :x, done: false}
@@ -687,7 +694,7 @@ defmodule Web.GovernorTest do
                await(Governor.with(governor, fn -> Promise.reject(:settled_rejection) end))
              )
 
-    eventually(fn -> governor_state(governor).in_use == 0 end)
+    Poll.eventually(fn -> governor_state(governor).in_use == 0 end)
   end
 
   test "Governor.with/2 limits pending promises to the capacity" do
@@ -717,7 +724,7 @@ defmodule Web.GovernorTest do
 
     assert length(results) == 8
     assert :counters.get(counter, 2) == 2
-    eventually(fn -> governor_state(governor).in_use == 0 end)
+    Poll.eventually(fn -> governor_state(governor).in_use == 0 end)
   end
 
   test "acquire_abortable/1 is best-effort after grant" do
@@ -729,7 +736,7 @@ defmodule Web.GovernorTest do
     assert governor_state(governor).in_use == 1
 
     assert :ok = GovernorToken.release(token)
-    eventually(fn -> governor_state(governor).in_use == 0 end)
+    assert governor_state(governor).in_use == 0
   end
 
   test "queued work preserves async context values" do
@@ -746,7 +753,7 @@ defmodule Web.GovernorTest do
       end)
 
     # The work of the task waits in the queue of the governor.
-    eventually(fn -> queue_length(governor) == 1 end)
+    Poll.eventually(fn -> queue_length(governor) == 1 end)
     assert :ok = GovernorToken.release(token)
     assert Task.await(task, 500) == "req-42"
   end
@@ -781,14 +788,14 @@ defmodule Web.GovernorTest do
         Process.sleep(:infinity)
       end)
 
-    eventually(fn -> map_size(governor_state(governor).waiting) == 1 end)
+    Poll.eventually(fn -> map_size(governor_state(governor).waiting) == 1 end)
 
     Process.exit(waiter, :kill)
-    eventually(fn -> map_size(governor_state(governor).waiting) == 0 end)
+    Poll.eventually(fn -> map_size(governor_state(governor).waiting) == 0 end)
     assert queue_length(governor) == 0
 
     assert :ok = GovernorToken.release(token)
-    eventually(fn -> governor_state(governor).in_use == 0 end)
+    assert governor_state(governor).in_use == 0
   end
 
   test "an acquisition that was aborted before it came to the governor is rejected" do
@@ -890,7 +897,7 @@ defmodule Web.GovernorTest do
       assert :ok = GovernorToken.release(token)
     end
 
-    eventually(fn -> governor_state(governor) == before end)
+    Poll.eventually(fn -> governor_state(governor) == before end)
   end
 
   test "release and abort are harmless after the governor process stops" do
@@ -919,7 +926,7 @@ defmodule Web.GovernorTest do
     _token = await(Governor.acquire(governor))
 
     waiting = Governor.acquire(governor)
-    eventually(fn -> queue_length(governor) == 1 end)
+    Poll.eventually(fn -> queue_length(governor) == 1 end)
     Process.exit(governor.pid, :kill)
 
     assert %Web.TypeError{} = catch_exit(await(waiting))
@@ -942,7 +949,7 @@ defmodule Web.GovernorTest do
         governor = CountingGovernor.new(1)
         in_stopped_process(fn -> await(Governor.acquire(governor)) end, exit_reason)
 
-        eventually(fn -> governor_state(governor).in_use == 0 end)
+        Poll.eventually(fn -> governor_state(governor).in_use == 0 end)
         assert governor_state(governor).active_tokens == %{}
         assert governor_state(governor).holder_monitors == %{}
 
@@ -958,7 +965,7 @@ defmodule Web.GovernorTest do
       assert_receive {:acquired, :first, _token}, 500
 
       _second = start_holder(governor, :second)
-      eventually(fn -> queue_length(governor) == 1 end)
+      Poll.eventually(fn -> queue_length(governor) == 1 end)
 
       Process.unlink(first)
       Process.exit(first, :kill)
@@ -992,7 +999,7 @@ defmodule Web.GovernorTest do
       assert governor_state(governor).in_use == 1
 
       assert :ok = GovernorToken.release(token)
-      eventually(fn -> governor_state(governor).in_use == 0 end)
+      assert governor_state(governor).in_use == 0
     end
 
     test "can release a token after the governor took it back, with no effect" do
@@ -1001,7 +1008,7 @@ defmodule Web.GovernorTest do
 
       in_stopped_process(fn -> send(parent, {:token, await(Governor.acquire(governor))}) end)
       assert_receive {:token, stale}
-      eventually(fn -> governor_state(governor).in_use == 0 end)
+      Poll.eventually(fn -> governor_state(governor).in_use == 0 end)
 
       current = await(Governor.acquire(governor))
       assert :ok = GovernorToken.release(stale)
@@ -1033,8 +1040,9 @@ defmodule Web.GovernorTest do
 
       # The work stopped with its owner, and the governor has its capacity.
       assert_receive {:work, work}
-      eventually(fn -> not Process.alive?(work) end)
-      eventually(fn -> governor_state(governor).in_use == 0 end)
+      monitor = Process.monitor(work)
+      assert_receive {:DOWN, ^monitor, :process, ^work, _reason}, 5_000
+      Poll.eventually(fn -> governor_state(governor).in_use == 0 end)
       assert await(Governor.with(governor, fn -> :next end)) == :next
     end
 
@@ -1060,12 +1068,12 @@ defmodule Web.GovernorTest do
 
       # The process of with/2 waits for the work. If it releases the token
       # too early, it sends the release before this wait.
-      eventually(fn -> Process.info(holder, :status) == {:status, :waiting} end)
+      Poll.eventually(fn -> Process.info(holder, :status) == {:status, :waiting} end)
       assert governor_state(governor).in_use == 1
 
       send(work, :finish)
       assert await(slow) == :slow
-      eventually(fn -> governor_state(governor).in_use == 0 end)
+      Poll.eventually(fn -> governor_state(governor).in_use == 0 end)
     end
   end
 
@@ -1096,8 +1104,10 @@ defmodule Web.GovernorTest do
 
   # Returns the state of the governor when `count` acquisitions wait.
   defp await_waiters(governor, count) do
-    state = governor_state(governor)
-    if map_size(state.waiting) == count, do: state, else: await_waiters(governor, count)
+    Poll.eventually(fn ->
+      state = governor_state(governor)
+      map_size(state.waiting) == count && state
+    end)
   end
 
   # The reductions of `count` removals of waiters (`:abort` or `:stop`) from
@@ -1182,7 +1192,7 @@ defmodule Web.GovernorTest do
   defp finish_two_at_a_time(governor, count) do
     first = assert_job_started()
     second = assert_job_started()
-    eventually(fn -> queue_length(governor) == count - 2 end)
+    Poll.eventually(fn -> queue_length(governor) == count - 2 end)
 
     {oldest, newest} =
       Enum.reduce(3..count//1, {first, second}, fn _index, {oldest, newest} ->
@@ -1197,22 +1207,5 @@ defmodule Web.GovernorTest do
   defp assert_job_started do
     assert_receive {:job_started, pid}, 1_000
     pid
-  end
-
-  # A busy machine can stop the processes for some hundred milliseconds,
-  # thus the limit is 1 s.
-  defp eventually(fun, attempts \\ 100)
-
-  defp eventually(fun, 0) do
-    assert fun.()
-  end
-
-  defp eventually(fun, attempts) do
-    if fun.() do
-      :ok
-    else
-      Process.sleep(10)
-      eventually(fun, attempts - 1)
-    end
   end
 end

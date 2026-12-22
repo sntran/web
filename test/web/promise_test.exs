@@ -6,6 +6,7 @@ defmodule Web.PromiseTest do
 
   alias Web.AsyncContext.Variable
   alias Web.Promise
+  alias Web.Test.Poll
   alias Web.TypeError
 
   doctest Web.Promise
@@ -200,11 +201,20 @@ defmodule Web.PromiseTest do
 
     test "a different process can settle the promise at a later time" do
       {promise, resolve, _reject} = Promise.with_resolvers()
+      test = self()
 
-      # The sleep is part of the scenario: the settle comes after the start
-      # of the await.
-      spawn(fn ->
-        Process.sleep(10)
+      # The settle comes after the start of the await: the process settles
+      # the promise when the test waits in `Promise.wait/1`. The link gives
+      # a failure of the poll to the test.
+      spawn_link(fn ->
+        Poll.eventually(
+          fn ->
+            Process.info(test, [:current_function, :status]) ==
+              [current_function: {Promise, :wait, 1}, status: :waiting]
+          end,
+          message: "the test does not wait for the promise"
+        )
+
         resolve.(:later)
       end)
 

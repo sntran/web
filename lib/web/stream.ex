@@ -369,8 +369,7 @@ defmodule Web.Stream do
   # chunks uses it: a promise for each chunk is one process for each chunk,
   # and that process keeps the chunk for the linger time of a promise.
   def request(pid, message, gone) when is_pid(pid) do
-    monitor = Process.monitor(pid)
-    send(pid, {:"$gen_call", {self(), monitor}, message})
+    monitor = send_request(pid, message)
 
     receive do
       {^monitor, reply} ->
@@ -380,6 +379,18 @@ defmodule Web.Stream do
       {:DOWN, ^monitor, :process, _pid, _reason} ->
         gone
     end
+  end
+
+  @doc false
+  # The first half of `request/3`: sends `message` to the stream as a call,
+  # and does not wait. Returns the monitor of the stream. The reply is the
+  # message `{monitor, reply}`. When the stream stops first, the message is
+  # the `DOWN` of the monitor. Thus a process can wait for the reply and for
+  # its other messages at the same time.
+  def send_request(pid, message) when is_pid(pid) do
+    monitor = Process.monitor(pid)
+    send(pid, {:"$gen_call", {self(), monitor}, message})
+    monitor
   end
 
   @doc false

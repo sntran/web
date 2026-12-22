@@ -22,7 +22,7 @@ defmodule Web do
   `use Web` imports the functions of this module, and adds an alias for
   each module of the API, for example `Request` for `Web.Request`.
   `Web.SyntaxError` has no alias: the alias would hide the `SyntaxError` of
-  Elixir.
+  Elixir. `use Web` also makes the module a handler: see "Handlers".
 
       defmodule MyApp.Status do
         use Web
@@ -32,6 +32,76 @@ defmodule Web do
           response.status
         end
       end
+
+  ## Handlers
+
+  A handler is a module with the behaviour `Web`, as the default export of
+  a module of a WinterTC runtime. Its callbacks are optional:
+
+    * `c:fetch/2` gets each HTTP request, and gives a `Web.Response`;
+    * `c:connect/2` gets each TCP connection, as a `Web.Socket`.
+
+  The second argument is the `SocketInfo` of the connection, a map with the
+  keys `:remote_address`, `:local_address`, and `:alpn`, as `opened` of
+  `Web.Socket`.
+
+      defmodule MyApp do
+        use Web
+
+        @impl Web
+        def fetch(request, _info) do
+          pattern = URLPattern.new(%{pathname: "/hello/:name"})
+
+          case URLPattern.exec(pattern, Request.url(request)) do
+            nil -> Response.new("Not Found", status: 404)
+            match -> Response.json(%{hello: match.pathname.groups["name"]})
+          end
+        end
+      end
+
+  `use Web` imports `fetch/2` of this module. A module that has its own
+  `fetch/2` calls the function of this module as `Web.fetch/2`. The
+  functions `fetch/1` and `connect/1` stay imported.
+
+  ### HTTP
+
+  `Web` is a `Plug` when the application has the package `plug`: the
+  options of the plug are the handler. Thus a Phoenix application, or a
+  server of Plug such as Bandit, can send its requests to a handler:
+
+      # A Phoenix router.
+      forward "/api", Web, MyApp
+
+      # Bandit, with no Phoenix.
+      children = [{Bandit, plug: {Web, MyApp}, port: 4000}]
+
+  Each request runs in a new process. The request has:
+
+    * the URL of `Plug.Conn.request_url/1`, also under `forward`;
+    * the headers of the conn, with the guard "immutable";
+    * a body that is a byte stream, or `nil` for a request with no body. A
+      read of the stream reads the conn, with the options of
+      `Plug.Conn.read_body/2` of the setting `:read_body_options` (the
+      default is `[length: 65_536, read_length: 65_536]`). The body can come
+      before the plug `Plug.Parsers`, which reads it;
+    * a signal that aborts when the response is not complete: the client
+      went away, the handler failed, or the process of the conn stopped.
+      Plug tells the plug that the client went away only at a read or a
+      write of the conn.
+
+  `c:fetch/2` gives a `Web.Response`, or a `Web.Promise` of it. A body of
+  known bytes goes with the head. A stream body goes in chunks, one chunk
+  after the other: the next read of the stream comes after the write of
+  the chunk. The forbidden methods of the Fetch Standard, `CONNECT`,
+  `TRACE`, and `TRACK`, get the status 405, with no call of the handler.
+
+  A failure of the handler is a failure of the plug: the plug raises the
+  error, and the server sends a response of status 500, or
+  `Plug.ErrorHandler` sends its response. An error of the kind `:error`
+  comes in a `Plug.Conn.WrapperError`, as in `Plug.Router`. After the head,
+  a failure also raises: the server must not end the body, thus the client
+  does not get a body that looks complete. For example, Bandit closes the
+  HTTP/1.1 connection.
 
   ## Examples
 
@@ -51,8 +121,35 @@ defmodule Web do
   alias Web.Internal.Timer
   alias Web.TypeError
 
+  @typedoc """
+  The `SocketInfo` of a connection, as `opened` of `Web.Socket`. A member
+  that the library cannot get is `nil`.
+  """
+  @type socket_info :: %{
+          remote_address: String.t() | nil,
+          local_address: String.t() | nil,
+          alpn: String.t() | nil
+        }
+
+  @doc """
+  Gives the response to an HTTP request, as the handler `fetch` of a
+  WinterTC runtime. See "Handlers".
+  """
+  @callback fetch(request :: Web.Request.t(), info :: socket_info()) ::
+              Web.Response.t() | Web.Promise.t()
+
+  @doc """
+  Gets a TCP connection, as the handler `connect` of a WinterTC runtime.
+  See "Handlers".
+  """
+  @callback connect(socket :: Web.Socket.t(), info :: socket_info()) :: term()
+
+  @optional_callbacks fetch: 2, connect: 2
+
   defmacro __using__(_opts) do
     quote do
+      @behaviour Web
+
       import Web,
         only: [
           connect: 1,
@@ -156,6 +253,30 @@ defmodule Web do
 
       :ok
     end
+  end
+
+  if Code.ensure_loaded?(Plug.Conn) do
+    @behaviour Plug
+
+    @doc """
+    Returns the handler of the plug, as `c:Plug.init/1`. See "Handlers".
+    """
+    @spec init(module()) :: module()
+    def init(handler) when is_atom(handler), do: handler
+
+    def init(handler) do
+      raise ArgumentError,
+            "The handler of the plug Web must be a module, got: #{inspect(handler)}"
+    end
+
+    @doc """
+    Sends the request of `conn` to the callback `c:fetch/2` of `handler`,
+    and sends its response, as `c:Plug.call/2`. Returns the conn, halted.
+    See "Handlers".
+    """
+    @spec call(Plug.Conn.t(), module()) :: Plug.Conn.t()
+    def call(%Plug.Conn{} = conn, handler) when is_atom(handler),
+      do: Web.Internal.PlugExchange.run(conn, handler)
   end
 
   @doc """

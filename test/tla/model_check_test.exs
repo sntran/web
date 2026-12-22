@@ -1490,6 +1490,48 @@ defmodule Web.TLA.ModelCheckTest do
     end
   end
 
+  describe "ServerExchange" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("ServerExchange"))
+    end
+
+    test "a failure that does not abort the signal is found" do
+      assert_violates(
+        SpecModel.check("ServerExchange", bug("no_abort_on_failure")),
+        "AbortWhenIncomplete"
+      )
+    end
+
+    test "a read that waits after the stop of the handler is found" do
+      assert_violates(SpecModel.check("ServerExchange", bug("read_waits")), "ReadAnswered")
+    end
+
+    test "a conn that does not serve reads during the body of the response is found" do
+      assert_violates(
+        SpecModel.check("ServerExchange", bug("no_reads_while_streaming")),
+        "ReadAnswered"
+      )
+    end
+
+    test "a failure after the head that ends the body is found" do
+      assert_violates(SpecModel.check("ServerExchange", bug("end_on_failure")), "CompleteFromEnd")
+    end
+
+    test "an abort after the end of the response is found" do
+      assert_violates(
+        SpecModel.check("ServerExchange", bug("abort_after_end")),
+        "NoAbortAfterComplete"
+      )
+    end
+
+    test "a failed read before the head that ends the exchange is found" do
+      assert_violates(
+        SpecModel.check("ServerExchange", bug("end_on_read_failure")),
+        "ReadAnswered"
+      )
+    end
+  end
+
   describe "Http2Settings" do
     # One length of the time limit: the acknowledgement comes before the
     # limit.

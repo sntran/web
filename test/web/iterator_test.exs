@@ -10,6 +10,7 @@ defmodule Web.IteratorTest do
   alias Web.Iterator
   alias Web.Promise
   alias Web.RangeError
+  alias Web.Test.Poll
   alias Web.Test.ScriptedIterator, as: Script
   alias Web.Test.Signals
   alias Web.TypeError
@@ -57,16 +58,6 @@ defmodule Web.IteratorTest do
   catch
     :error, %ArgumentError{} = error -> {:error, error}
     kind, reason -> {kind, reason}
-  end
-
-  # Examines the condition until it is true, for a state of a different
-  # process that no message tells.
-  defp eventually(fun, attempts \\ 500) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition is not true")
-      true -> Process.sleep(2) && eventually(fun, attempts - 1)
-    end
   end
 
   defp assert_down(pid) do
@@ -225,7 +216,10 @@ defmodule Web.IteratorTest do
 
       # The second call waits in the mailbox of the helper, during the step
       # of the first call.
-      eventually(fn -> Process.info(helper, :message_queue_len) == {:message_queue_len, 1} end)
+      Poll.eventually(fn ->
+        Process.info(helper, :message_queue_len) == {:message_queue_len, 1}
+      end)
+
       refute_received {:mapping, 2, _helper}
 
       send(helper, :go)

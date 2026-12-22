@@ -10,6 +10,7 @@ defmodule Web.AsyncIteratorTest do
   alias Web.RangeError
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultController, as: Controller
+  alias Web.Test.Poll
   alias Web.Test.ScriptedIterator, as: Script
   alias Web.Test.Signals
   alias Web.TypeError
@@ -91,16 +92,6 @@ defmodule Web.AsyncIteratorTest do
   end
 
   defp token(governor), do: %Web.GovernorToken{governor: governor, ref: make_ref()}
-
-  # Examines the condition until it is true, for a state of a different
-  # process that no message tells.
-  defp eventually(fun, attempts \\ 500) do
-    cond do
-      fun.() -> :ok
-      attempts == 0 -> flunk("the condition is not true")
-      true -> Process.sleep(2) && eventually(fun, attempts - 1)
-    end
-  end
 
   # A governor whose acquire raises.
   defmodule FailingGovernor do
@@ -1776,11 +1767,11 @@ defmodule Web.AsyncIteratorTest do
       # The method acquires its next permit through a promise of
       # `Web.Governor.acquire/1`, a process that is not linked to the method:
       # the test waits until the governor has the acquisition.
-      eventually(fn -> map_size(:sys.get_state(governor.pid).waiting) == 1 end)
+      Poll.eventually(fn -> map_size(:sys.get_state(governor.pid).waiting) == 1 end)
 
       Script.finish(read)
       assert await(promise) == []
-      eventually(fn -> match?(%{in_use: 1, waiting: %{}}, :sys.get_state(governor.pid)) end)
+      Poll.eventually(fn -> match?(%{in_use: 1, waiting: %{}}, :sys.get_state(governor.pid)) end)
       Web.GovernorToken.release(held)
 
       # A governor that can abort: the method aborts the acquisition that it

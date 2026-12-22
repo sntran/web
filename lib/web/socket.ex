@@ -40,7 +40,8 @@ defmodule Web.Socket do
     * `close/2` closes the socket;
     * the peer closes the connection, and the socket does not have the
       option `allow_half_open: true`. The readable side gets the end of the
-      data, and the writable side closes.
+      data, and the writable side closes. A write in flight gets the result
+      of its send first: when its bytes are at the peer, it fulfils.
 
   The socket sees the close of the peer when the readable side reads: the
   stream reads while it has space, also with no reader. A readable side that
@@ -691,14 +692,16 @@ defmodule Web.Socket do
 
   # The peer closed the connection: the readable side gets the end of the
   # data. With `allowHalfOpen: false`, the writable side and the socket
-  # close too, and `closed` fulfils.
+  # close too, and `closed` fulfils. A write in flight gets the result of
+  # its send: the bytes of the write can be at the peer already. The close
+  # of the transport ends a send that waits. See `tla/SocketClose.tla`.
   defp peer_closed(state, true) do
     {:noreply, end_reading(state)}
   end
 
   defp peer_closed(state, false) do
     next_state = end_reading(state)
-    Web.Stream.terminate(next_state.writable_pid, :close, nil)
+    Web.Stream.close_after_write(next_state.writable_pid)
 
     final_state =
       next_state

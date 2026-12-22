@@ -1481,6 +1481,13 @@ defmodule Web.TLA.ModelCheckTest do
     test "a write during the connect that reads its error from closed is found" do
       assert_violates(SpecModel.check("SocketClose", bug("write_reads_closed")), "WriteError")
     end
+
+    test "a close by the peer that rejects the write in flight is found" do
+      assert_violates(
+        SpecModel.check("SocketClose", bug("close_rejects_flight")),
+        "FlightResult"
+      )
+    end
   end
 
   describe "Http2Settings" do

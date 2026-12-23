@@ -421,6 +421,17 @@ defmodule Web.Internal.LazyStreamTest do
       assert Enum.map(taken, &Uint8Array.to_binary/1) == ["taken"]
       assert ReadableStream.disturbed?(taken)
 
+      # An enumeration of the source of `ReadableStream.from/1` starts no
+      # process. It has the lock until its end.
+      {:ok, agent} = :erpc.call(node, Agent, :start, [ReadableStream, :from, [["a", "b"]]])
+      enumerated = :erpc.call(node, Agent, :get, [agent, Function, :identity, []])
+      assert node(enumerated.lazy.ref) == node
+
+      assert Enum.map(enumerated, &{&1, ReadableStream.locked?(enumerated)}) ==
+               [{"a", true}, {"b", true}]
+
+      assert LazyStream.state(enumerated.lazy) == :consumed
+
       # The process of a stream read starts on the node of the array.
       read = start.("read")
       reader = ReadableStream.get_reader(read)

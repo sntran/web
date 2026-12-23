@@ -33,6 +33,11 @@ All notable changes to this project are documented in this file.
   event, as the promise of `respondWith()`. It continues when the client is
   gone, and the plug then cancels the body of the late response. Before, the
   promise stopped, and a write to that body could wait with no end.
+- The signal of a request of the plug `Web` has no process until a listener,
+  a `fetch`, or a different operation waits for its abort. A read of the
+  signal reads a flag. Before, each request started a process, which stayed
+  for the linger time (5 s). After a complete response, the signal never
+  reads as aborted. `tla/SignalFlag.tla` is the design.
 - `Web` is a `Plug` when the application has the package `plug`, which is
   now an optional dependency: `{Bandit, plug: {Web, MyApp}}`, or
   `forward "/api", Web, MyApp` in Phoenix. The request has the full URL,

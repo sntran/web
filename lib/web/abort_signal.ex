@@ -195,6 +195,9 @@ defmodule Web.AbortSignal do
   A lazy signal depends on its sources: the signals with a process that
   the signals of the steps depend on. A lazy signal in the list of
   `any/1` gives its own sources, thus a source is never a lazy signal.
+  The source of a request that the plug `Web` serves has no process until
+  a use of the signal needs one: a read of the signal reads a flag. After
+  the exchange, the state of that signal does not change any more.
 
     * `aborted?/1`, `reason/1`, and `throw_if_aborted/1` read the sources.
       The signal is aborted when a source is aborted, with the reason of
@@ -239,8 +242,8 @@ defmodule Web.AbortSignal do
   listener reads the signal after the add: see "The lifetime" in
   `Web.EventTarget`.
 
-  The specifications are `tla/LazySignal.tla`, `tla/LazyAny.tla`, and
-  `tla/ListenerSignal.tla`.
+  The specifications are `tla/LazySignal.tla`, `tla/LazyAny.tla`,
+  `tla/SignalFlag.tla`, and `tla/ListenerSignal.tla`.
 
       iex> controller = Web.AbortController.new()
       iex> request = Web.Request.new("https://example.com", signal: controller.signal)
@@ -281,6 +284,7 @@ defmodule Web.AbortSignal do
   alias Web.Internal.EventTarget.Dispatch
   alias Web.Internal.EventTarget.Listeners
   alias Web.Internal.EventTarget.Store
+  alias Web.Internal.SignalFlag
 
   @handoff_linger 5_000
   # The largest safe integer of ECMAScript, and the largest time of a
@@ -293,11 +297,12 @@ defmodule Web.AbortSignal do
   @registry Web.StreamRegistry
 
   # The field `lazy` is `nil` for a signal with a process, or for an aborted
-  # signal with no process. For the lazy signal of a request, it is
-  # `{sequence, source}`: the source is the signal that this signal depends
-  # on (`nil` when no abort can reach the signal), and the sequence tells
-  # the time when the signal was made. The source keeps its dependent
-  # signals in that sequence.
+  # signal with no process. For a lazy signal, it is `{sequence, sources}`:
+  # the sources are the signals that this signal depends on (`[]` when no
+  # abort can reach the signal), and the sequence tells the time when the
+  # signal was made. A source keeps its dependent signals in that sequence.
+  # For the source of a request that the plug `Web` serves, it is `:flag`:
+  # see `Web.Internal.SignalFlag`.
   defstruct aborted: false, reason: nil, pid: nil, ref: nil, lazy: nil
 
   @typedoc """
@@ -309,7 +314,7 @@ defmodule Web.AbortSignal do
           reason: any(),
           pid: pid() | nil,
           ref: reference() | nil,
-          lazy: nil | {integer(), t() | nil}
+          lazy: nil | :flag | {integer(), [t()]}
         }
 
   @typedoc false
@@ -493,8 +498,8 @@ defmodule Web.AbortSignal do
   end
 
   # A new lazy signal that depends on the sources: see "Lazy signals". Each
-  # source is a signal with a process, and is in the list one time. The
-  # sequence tells the time when the signal was made.
+  # source is a signal with a process or a flag, and is in the list one
+  # time. The sequence tells the time when the signal was made.
   defp lazy([]), do: %__MODULE__{ref: make_ref(), lazy: {0, []}}
 
   defp lazy(sources) do
@@ -508,6 +513,40 @@ defmodule Web.AbortSignal do
   defp sources_of(%__MODULE__{lazy: {_sequence, sources}}), do: sources
   defp sources_of(%__MODULE__{pid: pid} = signal) when is_pid(pid), do: [signal]
   defp sources_of(%__MODULE__{}), do: []
+
+  @doc false
+  # The signal, with a signal with a process in the place of each source
+  # with a flag (see `Web.Internal.SignalFlag`). For an operation that uses
+  # the processes of the sources: the start of the process of a lazy
+  # signal, and the lock manager. When such a source aborted, the result is
+  # an aborted signal. A source that can abort no more is not in the result.
+  @spec __with_processes__(t() | nil) :: t() | nil
+  def __with_processes__(%__MODULE__{lazy: {sequence, sources}} = signal) do
+    sources
+    |> Enum.reduce_while([], fn source, sources ->
+      case source_with_process(source) do
+        nil -> {:cont, sources}
+        %{aborted: true} = aborted -> {:halt, aborted}
+        source -> {:cont, [source | sources]}
+      end
+    end)
+    |> case do
+      %__MODULE__{} = aborted -> aborted
+      sources -> %{signal | lazy: {sequence, Enum.reverse(sources)}}
+    end
+  end
+
+  def __with_processes__(signal), do: signal
+
+  # With no signal from the owner of the flag, the flag does not change any
+  # more. Thus the read comes after the answer.
+  defp source_with_process(%__MODULE__{lazy: :flag} = source) do
+    with nil <- SignalFlag.signal(source),
+         {:aborted, reason} <- read_state(source),
+         do: abort(reason)
+  end
+
+  defp source_with_process(source), do: source
 
   # Returns `:ok`, or `{:aborted, reason}` for a source that aborted.
   defp add_dependent(source, request) do
@@ -576,7 +615,7 @@ defmodule Web.AbortSignal do
     state = %{state | keepers: %{keeper => {Process.monitor(keeper), 0}}}
     handle = %{signal | pid: self()}
 
-    case follow(sources, {:add_dependent, handle, key, sequence}) do
+    case follow(__with_processes__(signal), {:add_dependent, handle, key, sequence}) do
       :ok -> {:ok, %{state | sources: sources}}
       {:aborted, reason} -> {:stop, {:shutdown, {:aborted, reason}}}
     end
@@ -632,7 +671,9 @@ defmodule Web.AbortSignal do
   # With the same sequence for each process, a process waits only for a
   # source after each source that waits for it: thus no two processes wait
   # for each other. See the bug "unsorted_adds" of `tla/LazyAny.tla`.
-  defp follow(sources, request) do
+  defp follow(%__MODULE__{aborted: true, reason: reason}, _request), do: {:aborted, reason}
+
+  defp follow(%__MODULE__{lazy: {_sequence, sources}}, request) do
     sources
     |> Enum.sort_by(& &1.pid)
     |> Enum.reduce_while(:ok, fn source, :ok ->
@@ -987,6 +1028,15 @@ defmodule Web.AbortSignal do
     __with_process__(signal, {:error, :aborted}, &subscribe(%{signal | pid: &1, lazy: nil}))
   end
 
+  # The source with a flag: the subscription goes to its signal with a
+  # process.
+  def subscribe(%__MODULE__{lazy: :flag, ref: ref} = source) do
+    case source_with_process(source) do
+      nil -> {:ok, %{type: :token, token: ref}}
+      signal -> subscribe(signal)
+    end
+  end
+
   # The signal gives a token: the unsubscribe must have it.
   def subscribe(%__MODULE__{pid: pid, ref: ref}) when is_pid(pid) and is_reference(ref) do
     case GenServer.call(pid, :subscribe) do
@@ -1035,9 +1085,9 @@ defmodule Web.AbortSignal do
   def check!(%__MODULE__{lazy: {_sequence, []}}), do: :ok
   def check!(%__MODULE__{lazy: {_sequence, [source]}}), do: check!(source)
 
-  # A lazy signal with more sources: the read of its sources, with no
-  # process.
-  def check!(%__MODULE__{lazy: {_sequence, _sources}} = signal) do
+  # A lazy signal with more sources, and a source with a flag: the read of
+  # the state, with no process.
+  def check!(%__MODULE__{lazy: lazy} = signal) when lazy != nil do
     case any_abort_result(signal) do
       {:aborted, reason} -> throw({:abort, reason})
       nil -> :ok
@@ -1709,7 +1759,12 @@ defmodule Web.AbortSignal do
   # not abort. A source with no reason in the store has the order `{0, 0}`,
   # and a source with a reason has `{1, order}`: thus it comes first. The
   # look at the process comes before the look in the store: a process puts
-  # its reason in the store before it stops.
+  # its reason in the store before it stops. A flag has its order.
+  defp abort_order(%__MODULE__{lazy: :flag, ref: ref} = source, _look)
+       when node(ref) == node() do
+    with {order, reason} <- SignalFlag.entry(source), do: {{1, order}, reason}
+  end
+
   defp abort_order(%__MODULE__{ref: ref, pid: pid}, _look) when node(pid) == node() do
     alive? = Process.alive?(pid)
 
@@ -1739,7 +1794,17 @@ defmodule Web.AbortSignal do
   # process is alive, and that has no row, did not abort. A signal whose
   # process stopped is aborted: no process can abort it now, and its reason
   # is the default reason after the linger time. The specification is the
-  # action `Read` of `tla/AbortSignal.tla`.
+  # action `Read` of `tla/AbortSignal.tla`. For a source with a flag, the
+  # read is the read of the flag.
+  defp read_state(%__MODULE__{lazy: :flag, ref: ref} = source) do
+    aborted? =
+      if node(ref) == node(),
+        do: SignalFlag.entry(source) != nil,
+        else: SignalFlag.aborted_there?(source)
+
+    if aborted?, do: {:aborted, default_reason()}
+  end
+
   defp read_state(%__MODULE__{ref: ref, pid: pid} = signal) when node(pid) == node() do
     if Reasons.member?(ref, pid) or not Process.alive?(pid),
       do: {:aborted, receive_signal_reason(signal)}
@@ -1768,7 +1833,8 @@ defmodule Web.AbortSignal do
   # For a signal on this node, the read is the read of `read_state/1`: the
   # row of the signal in the store of the reasons (`Reasons.member?/2`, an
   # `:ets.member/2`) and the life of its process (`Process.alive?/1` on a
-  # pid of this node). Neither sends a message. The read does not get the
+  # pid of this node). For a source with a flag, it is the read of the flag.
+  # None of these sends a message. The read does not get the
   # reason, thus it does not call `receive_signal_reason/1`. It does not
   # call `subscribe/1`, `:erpc`, or `GenServer.call/3`. A lazy signal reads
   # each of its sources in the same way: a source is never a lazy signal.
@@ -1790,6 +1856,9 @@ defmodule Web.AbortSignal do
       true -> false
     end
   end
+
+  def __aborted_here__(%__MODULE__{lazy: :flag, ref: ref} = source) when node(ref) == node(),
+    do: SignalFlag.entry(source) != nil
 
   def __aborted_here__(%__MODULE__{pid: pid, ref: ref}) when is_pid(pid) and node(pid) == node(),
     do: Reasons.member?(ref, pid) or not Process.alive?(pid)

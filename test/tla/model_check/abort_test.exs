@@ -116,6 +116,42 @@ defmodule Web.TLA.ModelCheck.AbortTest do
     end
   end
 
+  describe "SignalFlag" do
+    defp signal_flag_bug(name), do: SpecModel.check("SignalFlag", bug(name))
+
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("SignalFlag"))
+    end
+
+    test "an exchange that starts the process of the signal with no use is found" do
+      assert_violates(signal_flag_bug("eager"), "LazyStart")
+    end
+
+    test "a user that does not see the stop of the watcher is found" do
+      assert_violates(signal_flag_bug("no_monitor"), "AskEnds")
+    end
+
+    test "a user that takes the stop of the watcher as an abort is found" do
+      assert_violates(signal_flag_bug("stop_is_abort"), "AbortIsRead")
+    end
+
+    test "a user that takes the stop of the watcher as the end with no abort is found" do
+      assert_violates(signal_flag_bug("stop_is_open"), "NeverIsRight")
+    end
+
+    test "a user that reads the flag before the answer of the watcher is found" do
+      assert_violates(signal_flag_bug("read_before_answer"), "NeverIsRight")
+    end
+
+    test "a watcher that starts the signal after the abort is found" do
+      assert_violates(signal_flag_bug("start_after_abort"), "AbortReachesUsers")
+    end
+
+    test "a watcher that sets the flag after the abort of the signal is found" do
+      assert_violates(signal_flag_bug("flag_last"), "NeverIsRight")
+    end
+  end
+
   describe "LazyAny (audit M-11)" do
     defp lazy_any_bug(name), do: SpecModel.check("LazyAny", bug(name))
 

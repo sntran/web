@@ -3999,6 +3999,13 @@ All notable changes to this project are documented in this file.
   bug value "check_only_when_idle" (audit L-3).
 
 ### Fixed
+- The acquisitions of a `Web.CountingGovernor` that one process starts get
+  their tokens in the sequence of the calls, as `acquire()` and `with()` do
+  in JavaScript: `Web.Governor.acquire/1`, `with/2`, `wrap/2`, and
+  `Web.AbortableGovernor.acquire_abortable/1`. Before, the process of each
+  promise sent its acquisition, and a later call could come first. An
+  acquisition of a governor whose name no process has rejects with
+  `Web.TypeError`. `tla/Acquisition.tla` is the design.
 - With the event loop of a host, the promise of `Web.fetch/2` settles in a
   task of that event loop, as the steps "processResponse" of the Fetch
   Standard specify. An abort after the call of `fetch` and before that task

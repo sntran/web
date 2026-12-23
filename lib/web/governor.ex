@@ -39,11 +39,27 @@ defmodule Web.Governor do
 
   The token is released after `fun` settles, also when the callback raises
   or returns a `Web.Promise` that rejects.
+
+  The acquisition starts before `with/2` returns. Thus the calls of one
+  process get their tokens in the sequence of the calls. The functions that
+  have a token run at the same time, each one in its own process.
+
+  ## Examples
+
+      iex> governor = Web.CountingGovernor.new(1)
+      iex> {:ok, log} = Agent.start_link(fn -> [] end)
+      iex> calls = for n <- 1..3, do: Web.Governor.with(governor, fn -> Agent.update(log, &[n | &1]) end)
+      iex> Web.await(Web.Promise.all(calls))
+      iex> Agent.get(log, &Enum.reverse/1)
+      [1, 2, 3]
   """
   @spec with(t(), (-> term())) :: Promise.t()
   def with(%_{} = governor, fun) when is_function(fun, 0) do
+    # An error of the governor rejects the promise of `with/2`.
+    acquisition = Promise.try(fn -> acquire(governor) end)
+
     Promise.new(fn resolve, reject ->
-      case await_settled(acquire(governor)) do
+      case await_settled(acquisition) do
         {:ok, token} ->
           try do
             fun.()

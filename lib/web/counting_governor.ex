@@ -6,7 +6,8 @@ defmodule Web.CountingGovernor do
 
   The field `capacity` is the number of tokens. An acquisition gets a
   token when a token is free. Else it waits in a queue, and gets the token
-  of the next release, in the sequence of the acquisitions. An
+  of the next release, in the sequence of the acquisitions. The
+  acquisitions of one process are in the sequence of its calls. An
   acquisition, a release, an abort, and the stop of a waiter cost constant
   time, also with a long queue. The governor ignores a message that it
   does not know.
@@ -376,28 +377,54 @@ defmodule Web.CountingGovernor do
   # token. A process is its own owner, unless it is the process of a promise
   # or of a stream callback: such a process stops after its work, and its
   # owner continues.
-  defp promise_for_waiter(%__MODULE__{pid: pid} = governor, waiter_ref, flag) do
+  #
+  # The caller sends the acquisition itself, before it gets the promise.
+  # Thus the governor gets the acquisitions of one process in the sequence
+  # of the calls, as `acquire()` does in JavaScript. The processes of the
+  # promises have no such sequence. See `tla/Acquisition.tla`.
+  #
+  # The name of a governor is resolved one time: the message and the monitor
+  # of the waiter are for the same process, also when a supervisor starts a
+  # new governor with that name now.
+  defp promise_for_waiter(%__MODULE__{pid: server} = governor, waiter_ref, flag) do
     holder = Promise.owner()
+    {promise, resolve, reject} = Promise.with_resolvers()
 
-    Promise.new(fn resolve, reject ->
-      monitor = Process.monitor(pid)
+    settle = fn
+      {:granted, token_ref} -> resolve.(%GovernorToken{governor: governor, ref: token_ref})
+      {:rejected, reason} -> reject.(reason)
+      :released -> :ok
+    end
 
-      # The message goes to the governor only if the governor is alive. The
-      # monitor tells this process if the governor stopped.
-      GenServer.cast(pid, {:acquire, self(), waiter_ref, holder, flag})
+    case GenServer.whereis(server) do
+      nil ->
+        settle.({:rejected, not_available()})
 
-      receive do
-        {:governor_granted, ^waiter_ref, token_ref} ->
-          resolve.(%GovernorToken{governor: governor, ref: token_ref})
+      pid ->
+        waiter = spawn(fn -> pid |> wait_for_token(waiter_ref, promise.pid) |> settle.() end)
+        GenServer.cast(pid, {:acquire, waiter, waiter_ref, holder, flag})
+    end
 
-        {:governor_rejected, ^waiter_ref, reason} ->
-          reject.(reason)
-
-        {:DOWN, ^monitor, :process, _pid, _reason} ->
-          reject.(Web.TypeError.exception("The governor is not available. Its process stopped."))
-      end
-    end)
+    promise
   end
+
+  # The wait ends also when the governor stops, and when the process of the
+  # promise stops: it stops with the owner. The governor then removes the
+  # waiter, or takes the token back from the holder.
+  defp wait_for_token(pid, waiter_ref, promise) do
+    governor_monitor = Process.monitor(pid)
+    promise_monitor = Process.monitor(promise)
+
+    receive do
+      {:governor_granted, ^waiter_ref, token_ref} -> {:granted, token_ref}
+      {:governor_rejected, ^waiter_ref, reason} -> {:rejected, reason}
+      {:DOWN, ^governor_monitor, :process, _pid, _reason} -> {:rejected, not_available()}
+      {:DOWN, ^promise_monitor, :process, _pid, _reason} -> :released
+    end
+  end
+
+  defp not_available,
+    do: Web.TypeError.exception("The governor is not available. Its process stopped.")
 
   defp abort_waiter(%__MODULE__{pid: pid}, waiter_ref, flag) do
     :atomics.put(flag, 1, 1)

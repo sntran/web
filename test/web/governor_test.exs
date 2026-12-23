@@ -1,5 +1,6 @@
 defmodule Web.GovernorTest do
   use ExUnit.Case, async: false
+  use ExUnitProperties
 
   import Web, only: [await: 1, using: 2]
   import Web.Test.Dynamic, only: [dynamic: 1]
@@ -675,6 +676,127 @@ defmodule Web.GovernorTest do
              catch_exit(await(Governor.with(governor, fn -> :ok end)))
 
     assert message =~ "The governor is not available"
+  end
+
+  # `with(fn)` is an async function of the proposal: an error of
+  # `acquire()` rejects its promise.
+  test "Governor.with/2 rejects when the governor raises, and does not call the function" do
+    defmodule RaisingGovernor do
+      defstruct []
+      def acquire(_governor), do: raise(ArgumentError, "no token")
+    end
+
+    test = self()
+    promise = Governor.with(struct!(RaisingGovernor), fn -> send(test, :called) end)
+    assert catch_exit(await(promise)) == %ArgumentError{message: "no token"}
+    refute_received :called
+  end
+
+  describe "the sequence of the calls of one process" do
+    defp acquisitions(pid) do
+      {:messages, messages} = Process.info(pid, :messages)
+      for {:"$gen_cast", {:acquire, waiter, _ref, _holder, _flag}} <- messages, do: waiter
+    end
+
+    # The governor does not read its mailbox: an acquisition that a call
+    # sent is there when the call returns.
+    test "is the sequence of the acquisitions in the mailbox of the governor" do
+      governor = CountingGovernor.new(1)
+      :sys.suspend(governor.pid)
+
+      calls = [
+        fn -> Governor.acquire(governor) end,
+        fn -> AbortableGovernor.acquire_abortable(governor).promise end,
+        fn -> Governor.with(governor, fn -> :ok end) end,
+        Governor.wrap(governor, fn -> :ok end)
+      ]
+
+      for index <- 1..80 do
+        assert %Promise{} = Enum.at(calls, rem(index, 4)).()
+        assert length(acquisitions(governor.pid)) == index
+      end
+
+      waiters = acquisitions(governor.pid)
+      :sys.resume(governor.pid)
+
+      # The first call has the token, and the others wait in their sequence.
+      state = governor_state(governor)
+      queue = state.queue |> :queue.to_list() |> Enum.map(&state.waiting[&1].pid)
+      assert queue == tl(waiters)
+    end
+
+    property "is the sequence of the work, with one token" do
+      check all(calls <- list_of(member_of([:with, :wrap, :acquire]), max_length: 12)) do
+        governor = CountingGovernor.new(1)
+        {:ok, log} = Agent.start_link(fn -> [] end)
+
+        calls
+        |> Enum.with_index(&run_call(&1, governor, log, &2))
+        |> Promise.all()
+        |> await()
+
+        assert Agent.get(log, &Enum.reverse/1) == Enum.to_list(0..(length(calls) - 1)//1)
+      end
+    end
+
+    defp write(log, index), do: Agent.update(log, &[index | &1])
+
+    defp run_call(:with, governor, log, index),
+      do: Governor.with(governor, fn -> write(log, index) end)
+
+    defp run_call(:wrap, governor, log, index),
+      do: Governor.wrap(governor, &write(log, &1)).(index)
+
+    defp run_call(:acquire, governor, log, index) do
+      governor
+      |> Governor.acquire()
+      |> Promise.then(fn token ->
+        write(log, index)
+        GovernorToken.release(token)
+      end)
+    end
+  end
+
+  test "a waiter stops with its owner when a different process keeps the token" do
+    governor = CountingGovernor.new(1)
+    token = await(Governor.acquire(governor))
+    test = self()
+
+    owner =
+      spawn(fn ->
+        send(test, {:promises, for(_index <- 1..3, do: Governor.acquire(governor))})
+        Process.sleep(:infinity)
+      end)
+
+    assert_receive {:promises, promises}
+    Poll.eventually(fn -> queue_length(governor) == 3 end)
+    waiters = for {_ref, waiter} <- governor_state(governor).waiting, do: waiter.pid
+    refs = for pid <- waiters ++ Enum.map(promises, & &1.pid), do: Process.monitor(pid)
+
+    Process.exit(owner, :kill)
+    for ref <- refs, do: assert_receive({:DOWN, ^ref, :process, _pid, :normal}, 2_000)
+    Poll.eventually(fn -> governor_state(governor).waiting == %{} end)
+    assert GovernorToken.release(token) == :ok
+  end
+
+  test "an acquisition of a governor with a name rejects when no process has the name" do
+    name = :"#{__MODULE__}.NoGovernor"
+    {:ok, pid} = CountingGovernor.start_link(capacity: 1, name: name)
+    governor = CountingGovernor.get(name)
+    assert %GovernorToken{} = await(Governor.acquire(governor))
+    GenServer.stop(pid)
+
+    assert %Web.TypeError{message: message} = catch_exit(await(Governor.acquire(governor)))
+    assert message =~ "The governor is not available"
+  end
+
+  test "a governor can have a name of a registry" do
+    registry = :"#{__MODULE__}.Registry"
+    start_supervised!({Registry, keys: :unique, name: registry})
+    name = {:via, Registry, {registry, :limit}}
+    start_supervised!({CountingGovernor, capacity: 1, name: name})
+    governor = CountingGovernor.get(name)
+    assert await(Governor.with(governor, fn -> :done end)) == :done
   end
 
   test "Governor.with/2 gives the rejection of a promise that the callback returns" do

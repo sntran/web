@@ -33,7 +33,7 @@ defmodule Web.URLPattern.Canonical do
   def protocol(value) do
     case URL.parse(value <> "://dummy.invalid/") do
       %URL{protocol: protocol} -> String.replace_suffix(protocol, ":", "")
-      nil -> invalid("protocol")
+      nil -> invalid("protocol", value)
     end
   end
 
@@ -50,9 +50,9 @@ defmodule Web.URLPattern.Canonical do
 
   def hostname(value) do
     case value |> Encoding.strip_tab_newline() |> host_buffer(false, []) do
-      {:ok, ""} -> invalid("hostname")
+      {:ok, ""} -> invalid("hostname", value)
       {:ok, buffer} -> host(buffer)
-      :error -> invalid("hostname")
+      :error -> invalid("hostname", value)
     end
   end
 
@@ -78,7 +78,7 @@ defmodule Web.URLPattern.Canonical do
   defp host(buffer) do
     case IP.parse_host(buffer, "https:") do
       {:ok, host} -> if String.contains?(host, ":"), do: "[" <> host <> "]", else: host
-      :error -> invalid("hostname")
+      :error -> invalid("hostname", buffer)
     end
   end
 
@@ -89,7 +89,7 @@ defmodule Web.URLPattern.Canonical do
     for <<char <- value>>, into: "" do
       if char in ?0..?9 or char in ?a..?f or char in ?A..?F or char in ~c"[]:",
         do: <<downcase(char)>>,
-        else: invalid("hostname")
+        else: invalid("hostname", value)
     end
   end
 
@@ -106,13 +106,13 @@ defmodule Web.URLPattern.Canonical do
   def port(value, scheme) do
     case value |> Encoding.strip_tab_newline() |> Ascii.split_digits() do
       {"", _rest} ->
-        invalid("port")
+        invalid("port", value)
 
       {digits, _rest} ->
         number = Ascii.bounded_integer(digits, 10, 5)
 
         cond do
-          number == :overflow or number > 65_535 -> invalid("port")
+          number == :overflow or number > 65_535 -> invalid("port", value)
           number == default_port(scheme || "") -> ""
           true -> Integer.to_string(number)
         end
@@ -212,6 +212,6 @@ defmodule Web.URLPattern.Canonical do
 
   defp finish(acc), do: acc |> Enum.reverse() |> IO.iodata_to_binary()
 
-  defp invalid(component),
-    do: raise(Web.TypeError, "The #{component} of the pattern is not valid.")
+  defp invalid(component, value),
+    do: raise(Web.TypeError, "The #{component} #{inspect(value)} is not valid.")
 end

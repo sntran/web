@@ -283,7 +283,12 @@ defmodule Web.URLPattern.ConstructorString do
   # "Compute protocol matches a special scheme flag".
   defp compute_special(parser) do
     component =
-      Compiler.compile(component_string(parser), &Canonical.protocol/1, @default_options)
+      Compiler.compile(
+        component_string(parser),
+        &Canonical.protocol/1,
+        @default_options,
+        :protocol
+      )
 
     if Enum.any?(~w(ftp file http https ws wss), &(Compiler.match(component, &1) != nil)),
       do: %{parser | special?: true},

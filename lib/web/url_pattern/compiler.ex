@@ -28,15 +28,26 @@ defmodule Web.URLPattern.Compiler do
 
   @doc false
   # "Compile a component". Raises `Web.TypeError` for a pattern string that
-  # is not valid, and for a regular expression that is not valid.
-  @spec compile(String.t(), (String.t() -> String.t()), Parser.options()) :: component()
-  def compile(input, encode, options) do
-    parts = Parser.parse(input, options, encode)
+  # is not valid, and for a regular expression that is not valid. The
+  # message names the component.
+  @spec compile(String.t(), (String.t() -> String.t()), Parser.options(), atom() | nil) ::
+          component()
+  def compile(input, encode, options, component \\ nil) do
+    parts = Parser.parse(input, options, encode, component)
     {source, names} = regexp_and_names(parts, options)
+
+    regex =
+      case RegExp.compile(source, options.ignore_case) do
+        {:ok, regex} ->
+          regex
+
+        {:error, _position, reason} ->
+          raise Web.TypeError, regexp_error(input, component, parts, options, reason)
+      end
 
     %{
       pattern: pattern_string(parts, options),
-      regex: RegExp.compile!(source, options.ignore_case),
+      regex: regex,
       names: names,
       optional: for(part <- parts, part.type != :fixed_text, do: direct_optional?(part)),
       has_regexp_groups: Enum.any?(parts, &(&1.type == :regexp)),
@@ -74,6 +85,33 @@ defmodule Web.URLPattern.Compiler do
 
   defp groups([{name, _optional?} | names], [], input, acc),
     do: groups(names, [], input, Map.put(acc, name, nil))
+
+  # The source of the regular expression of a component has the regular
+  # expression of each group, thus the place of an error in it does not
+  # help. The message tells the group with the error, and the place in the
+  # regular expression of the group. An error that is in no group alone,
+  # such as a group name in two groups, has the reason only.
+  defp regexp_error(input, component, parts, options, reason) do
+    describe = Parser.describe(input, component)
+
+    case Enum.find_value(parts, &part_error(&1, options.ignore_case)) do
+      {%{value: value, name: name}, position, reason} ->
+        "The regular expression #{inspect(value)} of the group #{inspect(name)} in the " <>
+          "#{describe} is not valid#{Parser.place(value, position)}: #{reason}."
+
+      nil ->
+        "A regular expression in the #{describe} is not valid: #{reason}."
+    end
+  end
+
+  defp part_error(%{type: :regexp, value: value} = part, ignore_case) do
+    case RegExp.part_error(value, ignore_case) do
+      nil -> nil
+      {position, reason} -> {part, position, reason}
+    end
+  end
+
+  defp part_error(_part, _ignore_case), do: nil
 
   # The form "(value)?" of "generate a regular expression and name list".
   defp direct_optional?(part),

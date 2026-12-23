@@ -27,7 +27,8 @@ defmodule Web.URLPattern.RegExp do
   #     because the newline setting of PCRE2 finds a line feed only.
   #
   # Each error raises `Web.TypeError`: the Standard catches the exception of
-  # RegExpCreate and throws a `TypeError`.
+  # RegExpCreate and throws a `TypeError`. The message tells the reason and
+  # the place: the character of the error, from 1, in code points.
   #
   # The match
   #
@@ -52,7 +53,7 @@ defmodule Web.URLPattern.RegExp do
 
   import Bitwise
 
-  alias Web.URLPattern.PikeVM
+  alias Web.URLPattern.{Parser, PikeVM}
 
   @line_terminators [{?\n, ?\n}, {?\r, ?\r}, {0x2028, 0x2029}]
   @line_terminator_text "\\x{A}\\x{D}\\x{2028}\\x{2029}"
@@ -148,24 +149,68 @@ defmodule Web.URLPattern.RegExp do
   # flag `v`, and the flag `i` when `ignore_case` is true.
   @spec compile!(String.t(), boolean()) :: t()
   def compile!(source, ignore_case) do
-    {text, tree, state} = parse!(source, ignore_case)
+    case compile(source, ignore_case) do
+      {:ok, regex} -> regex
+      {:error, position, reason} -> raise Web.TypeError, message(source, position, reason)
+    end
+  end
+
+  @doc false
+  # Compiles as `compile!/2`, and returns `{:ok, regex}` or `{:error,
+  # position, reason}`. The position is the index of the code point of the
+  # error in the source text, or `nil`.
+  @spec compile(String.t(), boolean()) ::
+          {:ok, t()} | {:error, non_neg_integer() | nil, String.t()}
+  def compile(source, ignore_case) do
+    with {:ok, {text, tree, state}} <- parse(source, ignore_case, true),
+         {:ok, pcre} <- pcre(text, ignore_case) do
+      program = if state.backtrack, do: nil, else: PikeVM.compile(tree, state.groups)
+
+      {:ok,
+       %{
+         pcre: pcre,
+         program: program,
+         fast: program != nil and program.safe,
+         groups: state.groups
+       }}
+    end
+  end
+
+  # PCRE2 refuses some expressions that ECMAScript permits, for example a
+  # lookbehind with no maximum length.
+  defp pcre(text, ignore_case) do
     options = [:unicode, :dollar_endonly] ++ if(ignore_case, do: [:caseless], else: [])
 
-    pcre =
-      case :re.compile(text, options) do
-        {:ok, regex} -> regex
-        {:error, _reason} -> invalid()
-      end
-
-    program = if state.backtrack, do: nil, else: PikeVM.compile(tree, state.groups)
-
-    %{
-      pcre: pcre,
-      program: program,
-      fast: program != nil and program.safe,
-      groups: state.groups
-    }
+    case :re.compile(text, options) do
+      {:ok, pcre} -> {:ok, pcre}
+      {:error, {reason, _position}} -> {:error, nil, "PCRE2 refuses it (#{reason})"}
+    end
   end
+
+  @doc false
+  # The error of the source text of a part of a pattern, as `{position,
+  # reason}`, or `nil`. It does not examine the references to the groups:
+  # the regular expression of a part can refer to a group of another part.
+  # Thus PCRE2 examines only a part with no reference.
+  @spec part_error(String.t(), boolean()) :: {non_neg_integer() | nil, String.t()} | nil
+  def part_error(source, ignore_case) do
+    with {:ok, {text, _tree, state}} <- parse(source, ignore_case, false),
+         true <- state.backreferences == [] and state.named_references == [],
+         {:ok, _pcre} <- pcre(text, ignore_case) do
+      nil
+    else
+      false -> nil
+      {:error, position, reason} -> {position, reason}
+    end
+  end
+
+  @doc false
+  # The message of an error of a regular expression.
+  @spec message(String.t(), non_neg_integer() | nil, String.t()) :: String.t()
+  def message(source, position, reason),
+    do:
+      "The regular expression #{inspect(source)} is not valid" <>
+        "#{Parser.place(source, position)}: #{reason}."
 
   @doc false
   # "RegExpBuiltinExec" from the index 0: returns the start and the length
@@ -204,11 +249,13 @@ defmodule Web.URLPattern.RegExp do
   # Returns the PCRE2 source text of an ECMAScript regular expression.
   @spec translate!(String.t()) :: String.t()
   def translate!(source) when is_binary(source) do
-    {text, _tree, _state} = parse!(source, false)
-    text
+    case parse(source, false, true) do
+      {:ok, {text, _tree, _state}} -> text
+      {:error, position, reason} -> raise Web.TypeError, message(source, position, reason)
+    end
   end
 
-  defp parse!(source, ignore_case) do
+  defp parse(source, ignore_case, references?) do
     state = %{
       groups: 0,
       names: MapSet.new(),
@@ -221,15 +268,34 @@ defmodule Web.URLPattern.RegExp do
     }
 
     {output, tree, _rest, state} = disjunction(source, state, 0)
-
-    if Enum.any?(state.backreferences, &(&1 > state.groups)) or
-         Enum.any?(state.named_references, &(not MapSet.member?(state.names, &1))),
-       do: invalid()
-
-    {IO.iodata_to_binary(output), tree, state}
+    if references?, do: check_references(state)
+    {:ok, {IO.iodata_to_binary(output), tree, state}}
+  catch
+    {__MODULE__, left, reason} -> {:error, position(source, left), reason}
   end
 
-  defp invalid, do: raise(Web.TypeError, "The regular expression is not valid.")
+  # A backreference needs its group: `\2` needs two groups, and `\k<name>`
+  # needs a group with the name. A reference is `{number_or_name, left}`.
+  defp check_references(state) do
+    case Enum.find(state.backreferences, fn {number, _left} -> number > state.groups end) do
+      nil -> :ok
+      {_number, left} -> invalid(left, "the expression has no group for this backreference")
+    end
+
+    case Enum.find(state.named_references, &(not MapSet.member?(state.names, elem(&1, 0)))) do
+      nil -> :ok
+      {name, left} -> invalid(left, "the expression has no group with the name #{inspect(name)}")
+    end
+  end
+
+  # An error at a place of the source text. The place is the text after it,
+  # or the size of that text in bytes: `left`. The error is a throw, which
+  # `parse/3` catches. Each error of `parse/3` has a place.
+  defp invalid(rest, reason) when is_binary(rest), do: invalid(byte_size(rest), reason)
+  defp invalid(left, reason), do: throw({__MODULE__, left, reason})
+
+  defp position(source, left),
+    do: source |> binary_part(0, byte_size(source) - left) |> String.to_charlist() |> length()
 
   # ---------------------------------------------------------------------------
   # The tree
@@ -256,24 +322,26 @@ defmodule Web.URLPattern.RegExp do
   defp disjunction(<<>>, output, alternatives, nodes, state, 0),
     do: {output, alternation(alternatives, nodes), <<>>, state}
 
-  defp disjunction(<<>>, _output, _alternatives, _nodes, _state, _depth), do: invalid()
+  defp disjunction(<<>>, _output, _alternatives, _nodes, _state, _depth),
+    do: invalid(<<>>, ~s|a "(" has no ")"|)
 
   defp disjunction(<<?), rest::binary>>, output, alternatives, nodes, state, depth)
        when depth > 0,
        do: {output, alternation(alternatives, nodes), rest, state}
 
-  defp disjunction(<<?), _rest::binary>>, _output, _alternatives, _nodes, _state, 0),
-    do: invalid()
+  defp disjunction(<<?), _rest::binary>> = source, _output, _alternatives, _nodes, _state, 0),
+    do: invalid(source, ~s|a ")" has no "("|)
 
   defp disjunction(<<?|, rest::binary>>, output, alternatives, nodes, state, depth),
     do: disjunction(rest, [output, ?|], [Enum.reverse(nodes) | alternatives], [], state, depth)
 
   defp disjunction(source, output, alternatives, nodes, state, depth) do
     first_group = state.groups + 1
-    {kind, term, node, rest, state} = term(source, state)
-    {quantifier, bounds, rest} = quantifier(rest)
+    {kind, term, node, after_term, state} = term(source, state)
+    {quantifier, bounds, rest} = quantifier(after_term)
 
-    if quantifier != "" and kind != :atom, do: invalid()
+    if quantifier != "" and kind != :atom,
+      do: invalid(after_term, "an assertion cannot have a quantifier")
 
     node =
       case bounds do
@@ -315,17 +383,21 @@ defmodule Web.URLPattern.RegExp do
   defp term(<<"(?<!", rest::binary>>, state), do: lookaround("(?<!", rest, state)
   defp term(<<"(?:", rest::binary>>, state), do: group("(?:", rest, state, nil)
 
-  defp term(<<"(?<", rest::binary>>, state) do
-    case :binary.split(rest, ">") do
+  defp term(<<"(?<", source::binary>>, state) do
+    case :binary.split(source, ">") do
       [name, rest] ->
-        if not group_name?(name) or MapSet.member?(state.names, name), do: invalid()
+        if not group_name?(name),
+          do: invalid(source, "the group name #{inspect(name)} is not valid")
+
+        if MapSet.member?(state.names, name),
+          do: invalid(source, "the expression has the group name #{inspect(name)} two times")
 
         index = state.groups + 1
         state = %{state | groups: index, names: MapSet.put(state.names, name)}
         group(["(?<", name, ">"], rest, state, index)
 
       [_no_end] ->
-        invalid()
+        invalid(source, ~s|the group name has no ">"|)
     end
   end
 
@@ -350,10 +422,19 @@ defmodule Web.URLPattern.RegExp do
   end
 
   defp term(<<?\\, rest::binary>>, state), do: atom_escape(rest, state)
-  defp term(<<char, _rest::binary>>, _state) when char in @syntax_characters, do: invalid()
+
+  defp term(<<char, _rest::binary>> = source, _state) when char in @syntax_characters,
+    do: invalid(source, syntax_reason(char))
 
   defp term(<<code_point::utf8, rest::binary>>, state),
     do: atom(literal(code_point), {false, [{code_point, code_point}]}, rest, state)
+
+  # A syntax character that is not in its place.
+  defp syntax_reason(char) when char in ~c"*+?{",
+    do:
+      ~s|the quantifier "#{<<char>>}" has no atom before it: use "\\#{<<char>>}" for the character|
+
+  defp syntax_reason(char), do: ~s|the character "#{<<char>>}" needs a "\\" before it|
 
   defp atom(text, set, rest, state), do: {:atom, text, char_node(text, set, state), rest, state}
 
@@ -395,7 +476,7 @@ defmodule Web.URLPattern.RegExp do
       {kind, output, node, rest, inner} = group(["(?", flags, ":"], body, inner, nil)
       {kind, output, node, rest, restore_flags(inner, state)}
     else
-      _other -> invalid()
+      _other -> invalid(rest, "the modifiers of the group are not valid")
     end
   end
 
@@ -436,6 +517,8 @@ defmodule Web.URLPattern.RegExp do
   defp quantifier(<<??, rest::binary>>), do: lazy("?", {0, 1}, rest)
 
   defp quantifier(<<?{, rest::binary>>) do
+    left = byte_size(rest) + 1
+
     case Regex.run(~r/\A(\d+)(?:(,)(\d*))?\}/, rest) do
       [whole, min | more] ->
         max =
@@ -447,28 +530,31 @@ defmodule Web.URLPattern.RegExp do
 
         lazy(
           <<?{, whole::binary>>,
-          {bound!(min), max && bound!(max)},
+          {bound!(min, left), max && bound!(max, left)},
           binary_part(rest, byte_size(whole), byte_size(rest) - byte_size(whole))
         )
 
       nil ->
-        invalid()
+        invalid(left, ~s|the "{" is not a quantifier: use "\\{" for the character|)
     end
   end
 
   defp quantifier(rest), do: {"", nil, rest}
 
-  defp lazy(_text, {min, max}, _rest) when max != nil and max < min, do: invalid()
+  defp lazy(text, {min, max}, rest) when max != nil and max < min,
+    do:
+      invalid(byte_size(text) + byte_size(rest), "the numbers of the quantifier are not in order")
+
   defp lazy(text, {min, max}, <<??, rest::binary>>), do: {text <> "?", {min, max, false}, rest}
   defp lazy(text, {min, max}, rest), do: {text, {min, max, true}, rest}
 
   # A bound of a quantifier. PCRE2 refuses a bound of more than 65,535, thus
   # the conversion stops after 5 digits that are not leading zeros.
-  defp bound!(digits) do
+  defp bound!(digits, left) do
     case trim_zeros(digits) do
       "" -> 0
       digits when byte_size(digits) <= 5 -> String.to_integer(digits)
-      _more -> invalid()
+      _more -> invalid(left, "a number of the quantifier is too large")
     end
   end
 
@@ -499,16 +585,19 @@ defmodule Web.URLPattern.RegExp do
     atom(escape, nil, rest, state)
   end
 
-  defp atom_escape(<<?k, ?<, rest::binary>>, state) do
-    case :binary.split(rest, ">") do
+  defp atom_escape(<<?k, ?<, source::binary>>, state) do
+    left = byte_size(source) + 3
+
+    case :binary.split(source, ">") do
       [name, rest] ->
-        if not group_name?(name), do: invalid()
+        if not group_name?(name),
+          do: invalid(source, "the group name #{inspect(name)} is not valid")
 
         {:atom, ["\\k<", name, ">"], :backtrack, rest,
-         %{state | named_references: [name | state.named_references], backtrack: true}}
+         %{state | named_references: [{name, left} | state.named_references], backtrack: true}}
 
       [_no_end] ->
-        invalid()
+        invalid(left, ~s|the "\\k<" has no ">"|)
     end
   end
 
@@ -520,7 +609,11 @@ defmodule Web.URLPattern.RegExp do
     number = if byte_size(digits) <= 9, do: String.to_integer(digits), else: 1_000_000_000
 
     {:atom, ["\\g{", digits, "}"], :backtrack, rest,
-     %{state | backreferences: [number | state.backreferences], backtrack: true}}
+     %{
+       state
+       | backreferences: [{number, byte_size(source) + 1} | state.backreferences],
+         backtrack: true
+     }}
   end
 
   defp atom_escape(source, state) do
@@ -546,37 +639,46 @@ defmodule Web.URLPattern.RegExp do
        when letter in ?a..?z or letter in ?A..?Z,
        do: {rem(letter, 32), rest}
 
-  defp character_escape(<<?0, digit, _rest::binary>>, _class?) when digit in ?0..?9, do: invalid()
+  defp character_escape(<<?0, digit, _rest::binary>> = source, _class?) when digit in ?0..?9,
+    do: invalid(byte_size(source) + 1, ~s|the escape "\\0" cannot have a digit after it|)
+
   defp character_escape(<<?0, rest::binary>>, _class?), do: {0, rest}
 
-  defp character_escape(<<?x, high, low, rest::binary>>, _class?) do
-    if hex?(high) and hex?(low), do: {String.to_integer(<<high, low>>, 16), rest}, else: invalid()
+  defp character_escape(<<?x, high, low, rest::binary>> = source, _class?) do
+    if hex?(high) and hex?(low),
+      do: {String.to_integer(<<high, low>>, 16), rest},
+      else: invalid(byte_size(source) + 1, ~s|the escape "\\x" needs two hex digits|)
   end
 
   # The value of `\u{...}` is 0x10FFFF at most: 6 hex digits after the
   # leading zeros. The conversion stops there.
-  defp character_escape(<<?u, ?{, rest::binary>>, _class?) do
+  defp character_escape(<<?u, ?{, rest::binary>> = source, _class?) do
+    left = byte_size(source) + 1
+    reason = ~s|the escape "\\u{...}" needs hex digits of a code point, 10FFFF or less, and a "}"|
+
     case :binary.split(rest, "}") do
       [hex, rest] when hex != "" ->
-        if not Enum.all?(String.to_charlist(hex), &hex?/1), do: invalid()
+        if not Enum.all?(String.to_charlist(hex), &hex?/1), do: invalid(left, reason)
 
         code_point =
           case trim_zeros(hex) do
             "" -> 0
             hex when byte_size(hex) <= 6 -> String.to_integer(hex, 16)
-            _more -> invalid()
+            _more -> invalid(left, reason)
           end
 
-        if code_point > 0x10FFFF, do: invalid()
+        if code_point > 0x10FFFF, do: invalid(left, reason)
         surrogate_or(code_point, rest)
 
       _other ->
-        invalid()
+        invalid(left, reason)
     end
   end
 
-  defp character_escape(<<?u, a, b, c, d, rest::binary>>, _class?) do
-    if not Enum.all?([a, b, c, d], &hex?/1), do: invalid()
+  defp character_escape(<<?u, a, b, c, d, rest::binary>> = source, _class?) do
+    if not Enum.all?([a, b, c, d], &hex?/1),
+      do: invalid(byte_size(source) + 1, ~s|the escape "\\u" needs four hex digits|)
+
     lead = String.to_integer(<<a, b, c, d>>, 16)
 
     with true <- lead in 0xD800..0xDBFF,
@@ -597,25 +699,36 @@ defmodule Web.URLPattern.RegExp do
     do: {char, rest}
 
   defp character_escape(<<?b, rest::binary>>, true), do: {?\b, rest}
-  defp character_escape(_source, _class?), do: invalid()
+
+  defp character_escape(source, _class?),
+    do: invalid(byte_size(source) + 1, escape_reason(source))
+
+  defp escape_reason(<<>>), do: ~s|the "\\" has no character after it|
+
+  defp escape_reason(<<code_point::utf8, _rest::binary>>),
+    do: ~s|the escape "\\#{<<code_point::utf8>>}" is not valid|
 
   defp surrogate_or(code_point, rest) when code_point in 0xD800..0xDFFF, do: {:surrogate, rest}
   defp surrogate_or(code_point, rest), do: {code_point, rest}
 
   # `\p{...}` and `\P{...}`. ECMAScript writes the general categories with
   # long names, and with "General_Category=" or "gc=" before them.
-  defp property(char, rest) do
-    case :binary.split(rest, "}") do
+  defp property(char, source) do
+    left = byte_size(source) + 3
+
+    case :binary.split(source, "}") do
       [name, rest] when name != "" ->
-        if not Regex.match?(~r/\A[A-Za-z0-9_]+(=[A-Za-z0-9_]+)?\z/, name), do: invalid()
-        {[?\\, char, ?{, property_name(name), ?}], rest}
+        if not Regex.match?(~r/\A[A-Za-z0-9_]+(=[A-Za-z0-9_]+)?\z/, name),
+          do: invalid(left, "the property #{inspect(name)} is not valid")
+
+        {[?\\, char, ?{, property_name(name, left), ?}], rest}
 
       _other ->
-        invalid()
+        invalid(left, ~s|the escape "\\#{<<char>>}{" needs a name and a "}"|)
     end
   end
 
-  defp property_name(name) do
+  defp property_name(name, left) do
     case String.split(name, "=") do
       [category] ->
         Map.get(@general_categories, category, category)
@@ -630,7 +743,7 @@ defmodule Web.URLPattern.RegExp do
         "scx=" <> value
 
       _other ->
-        invalid()
+        invalid(left, "the property #{inspect(name)} is not valid")
     end
   end
 
@@ -655,10 +768,10 @@ defmodule Web.URLPattern.RegExp do
 
     case rest do
       <<"&&", rest::binary>> ->
-        class_operation(rest, negated?, :intersection, "&&", [operand!(first)])
+        class_operation(rest, negated?, :intersection, "&&", [operand!(first, source)])
 
       <<"--", rest::binary>> ->
-        class_operation(rest, negated?, :subtraction, "--", [operand!(first)])
+        class_operation(rest, negated?, :subtraction, "--", [operand!(first, source)])
 
       _union ->
         class_union(rest, negated?, [first])
@@ -668,13 +781,22 @@ defmodule Web.URLPattern.RegExp do
   defp class_union(<<?], rest::binary>>, negated?, items),
     do: {{:class, negated?, :union, Enum.reverse(items)}, rest}
 
-  defp class_union(<<"&&", _rest::binary>>, _negated?, _items), do: invalid()
-  defp class_union(<<"--", _rest::binary>>, _negated?, _items), do: invalid()
+  defp class_union(<<operator::binary-size(2), _rest::binary>> = source, _negated?, _items)
+       when operator in ["&&", "--"],
+       do:
+         invalid(
+           source,
+           ~s|a class cannot have "#{operator}" after two or more items: | <>
+             ~s|put the items in a class, as in "[[ab]#{operator}c]"|
+         )
 
   defp class_union(source, negated?, items) do
     {item, rest} = class_item(source, true)
     class_union(rest, negated?, [item | items])
   end
+
+  defp class_operation(<<?], _rest::binary>> = source, _negated?, _operator, token, _operands),
+    do: invalid(source, ~s|the "#{token}" has no operand after it|)
 
   defp class_operation(source, negated?, operator, token, operands) do
     {item, rest} = class_item(source, false)
@@ -688,13 +810,19 @@ defmodule Web.URLPattern.RegExp do
         class_operation(rest, negated?, operator, token, operands)
 
       _other ->
-        invalid()
+        invalid(rest, ~s|a class with "#{token}" needs "#{token}" or "]" after each operand|)
     end
   end
 
   # A range is not an operand of `&&` or `--`.
-  defp operand!({:range, low, high}) when low != high, do: invalid()
-  defp operand!(item), do: item
+  defp operand!({:range, low, high}, source) when low != high,
+    do:
+      invalid(
+        source,
+        ~s|a range cannot be an operand of "&&" or "--": put it in a class, as in "[[a-z]--b]"|
+      )
+
+  defp operand!(item, _source), do: item
 
   # One item of a class: a range or a character when `range?` is true, a
   # class, or an escape.
@@ -702,8 +830,11 @@ defmodule Web.URLPattern.RegExp do
 
   defp class_item(<<?\\, ?q, ?{, rest::binary>>, _range?) do
     case :binary.split(rest, "}") do
-      [body, rest] -> {{:strings, class_strings(body)}, rest}
-      [_no_end] -> invalid()
+      [body, after_body] ->
+        {{:strings, class_strings(body, byte_size(after_body) + 1)}, after_body}
+
+      [_no_end] ->
+        invalid(byte_size(rest) + 3, ~s|the "\\q{" has no "}"|)
     end
   end
 
@@ -728,48 +859,79 @@ defmodule Web.URLPattern.RegExp do
       <<?-, next, _more::binary>> when range? and next not in [?-, ?]] ->
         <<?-, after_dash::binary>> = rest
         {high, rest} = class_character(after_dash)
-        range(low, high, rest)
+        range(low, high, rest, source)
 
       _single ->
-        range(low, low, rest)
+        range(low, low, rest, source)
     end
   end
 
-  defp range(:surrogate, :surrogate, rest), do: {{:class, false, :union, []}, rest}
-  defp range(low, high, _rest) when not is_integer(low) or not is_integer(high), do: invalid()
-  defp range(low, high, _rest) when low > high, do: invalid()
-  defp range(low, high, rest), do: {{:range, low, high}, rest}
+  defp range(:surrogate, :surrogate, rest, _source), do: {{:class, false, :union, []}, rest}
+
+  defp range(low, high, _rest, source) when not is_integer(low) or not is_integer(high),
+    do: invalid(source, "a range of a class cannot have a lone surrogate")
+
+  defp range(low, high, _rest, source) when low > high,
+    do: invalid(source, "the characters of the range are not in order")
+
+  defp range(low, high, rest, _source), do: {{:range, low, high}, rest}
 
   defp ranges(pairs), do: Enum.map(pairs, fn {low, high} -> {:range, low, high} end)
 
   # "ClassSetCharacter".
   defp class_character(<<?\\, rest::binary>>), do: character_escape(rest, true)
 
-  defp class_character(<<char, char, _rest::binary>>) when char in @class_double_punctuators,
-    do: invalid()
+  defp class_character(<<char, char, _rest::binary>> = source)
+       when char in @class_double_punctuators,
+       do:
+         invalid(
+           source,
+           ~s|the characters "#{<<char, char>>}" are reserved in a class: use "\\#{<<char>>}"|
+         )
 
-  defp class_character(<<char, _rest::binary>>) when char in @class_syntax_characters,
-    do: invalid()
+  defp class_character(<<char, _rest::binary>> = source) when char in @class_syntax_characters,
+    do: invalid(source, ~s|a "#{<<char>>}" in a class needs a "\\" before it|)
 
   defp class_character(<<code_point::utf8, rest::binary>>), do: {code_point, rest}
-  defp class_character(_source), do: invalid()
+  defp class_character(<<>>), do: invalid(<<>>, ~s|a "[" has no "]"|)
 
   # The strings of `\q{...}`, with the longest strings first, as ECMAScript
   # tries them.
-  defp class_strings(body) do
+  #
+  # Each string is a part of the source text: `after_string` is the size of
+  # the source text after the string, for the place of an error. `tail` is
+  # the size of the source text after the body.
+  defp class_strings(body, tail) do
     body
     |> :binary.split("|", [:global])
-    |> Enum.map(&class_string(&1, []))
+    |> Enum.map_reduce(byte_size(body) + tail, fn string, left ->
+      after_string = left - byte_size(string)
+      {class_string(string, [], after_string), after_string - 1}
+    end)
+    |> elem(0)
     |> Enum.sort_by(&(-length(&1)))
   end
 
-  defp class_string(<<>>, acc), do: Enum.reverse(acc)
+  defp class_string(<<>>, acc, _after_string), do: Enum.reverse(acc)
 
-  defp class_string(source, acc) do
-    case class_character(source) do
-      {:surrogate, _rest} -> invalid()
-      {code_point, rest} -> class_string(rest, [code_point | acc])
+  defp class_string(source, acc, after_string) do
+    case string_character(source, after_string) do
+      {:surrogate, _rest} ->
+        invalid(
+          byte_size(source) + after_string,
+          "a string of a class cannot have a lone surrogate"
+        )
+
+      {code_point, rest} ->
+        class_string(rest, [code_point | acc], after_string)
     end
+  end
+
+  # A character of a string: the place of an error is in the source text.
+  defp string_character(source, after_string) do
+    class_character(source)
+  catch
+    {__MODULE__, left, reason} -> invalid(left + after_string, reason)
   end
 
   # True when each string of the class has one code point: the class then

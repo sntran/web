@@ -97,7 +97,9 @@ defmodule Web.URLPattern do
             search: "*",
             hash: "*",
             # The component of the Standard for each component name: the
-            # regular expression, the group name list, and the part list.
+            # regular expression, the group name list, and the part list. A
+            # component with the pattern string "*" is not in this map: see
+            # `compile/4`.
             compiled: %{},
             ignore_case: false
 
@@ -286,8 +288,7 @@ defmodule Web.URLPattern do
   # The steps of "create a URL pattern" after the processed init: the
   # component of each pattern string.
   defp compile_components(processed, ignore_case) do
-    protocol =
-      Compiler.compile(processed.protocol, &Canonical.protocol/1, @default_options, :protocol)
+    protocol = compile(processed.protocol, &Canonical.protocol/1, @default_options, :protocol)
 
     hostname =
       if ipv6_pattern?(processed.hostname),
@@ -303,7 +304,7 @@ defmodule Web.URLPattern do
         do: compile(processed.pathname, &Canonical.pathname/1, path_options, :pathname),
         else: compile(processed.pathname, &Canonical.opaque_pathname/1, options, :pathname)
 
-    compiled = %{
+    components = %{
       protocol: protocol,
       username: compile(processed.username, &Canonical.userinfo/1, @default_options, :username),
       password: compile(processed.password, &Canonical.userinfo/1, @default_options, :password),
@@ -314,11 +315,21 @@ defmodule Web.URLPattern do
       hash: compile(processed.hash, &Canonical.hash/1, options, :hash)
     }
 
+    compiled = Map.reject(components, fn {_key, component} -> component == nil end)
+
     struct(
       %__MODULE__{compiled: compiled, ignore_case: ignore_case},
       Map.new(compiled, fn {key, component} -> {key, component.pattern} end)
     )
   end
+
+  # Most components of most patterns are "*". Such a component matches each
+  # input, and its only group is "0" with all the input: it needs no regular
+  # expression. Its result is `nil`, and the fields of the struct have "*" as
+  # their default. The regular expression of the Standard is `^(.*)$`, and
+  # `.` does not match a line terminator. But the value of a component of a
+  # URL has no line terminator: the URL parser removes it or encodes it.
+  defp compile("*", _encode, _options, _component), do: nil
 
   defp compile(pattern, encode, options, component),
     do: Compiler.compile(pattern, encode, options, component)
@@ -347,6 +358,8 @@ defmodule Web.URLPattern do
   defp ipv6_pattern?(_input), do: false
 
   # "Protocol component matches a special scheme".
+  defp special_protocol?(nil), do: true
+
   defp special_protocol?(protocol),
     do: Enum.any?(~w(ftp file http https ws wss), &(Compiler.match(protocol, &1) != nil))
 
@@ -477,10 +490,17 @@ defmodule Web.URLPattern do
     Enum.reduce_while(@components, %{inputs: inputs}, fn key, result ->
       input = Map.fetch!(values, key)
 
-      case Compiler.match(Map.fetch!(pattern.compiled, key), input) do
+      case match_component(pattern.compiled, key, input) do
         nil -> {:halt, nil}
         groups -> {:cont, Map.put(result, key, %{input: input, groups: groups})}
       end
     end)
+  end
+
+  defp match_component(compiled, key, input) do
+    case compiled do
+      %{^key => component} -> Compiler.match(component, input)
+      _any_input -> %{"0" => input}
+    end
   end
 end

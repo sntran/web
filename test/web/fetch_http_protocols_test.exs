@@ -107,15 +107,15 @@ defmodule Web.FetchHTTPProtocolsTest do
 
   # "If httpRequest's header list does not contain `User-Agent`, then user
   # agents should append (`User-Agent`, default `User-Agent` value)". The
-  # default value is the name and the version of the package, with the
-  # versions of Elixir and Erlang/OTP in a comment (RFC 9110, section
-  # 10.1.5). `navigator.userAgent` has the same value.
+  # default value is the name and the version of the package (RFC 9110,
+  # section 10.1.5), with no versions of Elixir and Erlang/OTP.
+  # `navigator.userAgent` has the same value.
   describe "the header User-Agent" do
     for protocols <- [[:http1], [:http2]] do
       test "has the default value of the library with #{inspect(protocols)}", %{base: base} do
         use_protocols(unquote(protocols))
         version = Mix.Project.config()[:version]
-        default = "web/#{version} (Elixir #{System.version()}; OTP #{System.otp_release()})"
+        default = "web/#{version}"
 
         response = await(fetch(base <> "/"))
         assert Headers.get(response.headers, "x-user-agent") == default

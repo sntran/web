@@ -2314,6 +2314,11 @@ All notable changes to this project are documented in this file.
   are for the versions before this removal.
 
 ### Security
+- The default `User-Agent` of `Web.fetch/2` and `navigator.userAgent`
+  is only the name and the version of the package, for example
+  "web/0.5.0". Before, it also told the versions of Elixir and
+  Erlang/OTP: a request to a server on the Internet gave them to an
+  attacker. The setting `:user_agent` gives another value.
 
 - The key material of a `Web.CryptoKey` never goes to `inspect`, to a
   log, or to the message of an exception. The verification of an HMAC

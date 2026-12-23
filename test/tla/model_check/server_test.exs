@@ -59,6 +59,10 @@ defmodule Web.TLA.ModelCheck.ServerTest do
       assert_violates(check_exchange(bug("pass_after_failed_read")), "NextGetsConn")
     end
 
+    test "a watcher that gets the handler process after its first promise is found" do
+      assert_violates(check_exchange(bug("late_watch")), "NoRefusal")
+    end
+
     test "a conn that goes to the next plug after a read of the body is found" do
       assert_violates(check_exchange(bug("pass_after_read")), "NextGetsConn")
     end

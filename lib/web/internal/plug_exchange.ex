@@ -34,9 +34,10 @@ if Code.ensure_loaded?(Plug.Conn) do
     # is active until then. C does not wait for the promises: the server can
     # use it for the next request. See `Web.Internal.Lifetime`.
     #
-    # C starts W and H. No process waits for the start of another process.
-    # The three processes have no links. Each one monitors the others that
-    # it needs.
+    # C starts H, which waits, and then W, which knows H from its start.
+    # Then C tells H to call the handler. Thus W knows H before the handler
+    # uses the event or the signal. The three processes have no links. Each
+    # one monitors the others that it needs.
 
     alias Plug.Conn
     alias Plug.Conn.WrapperError
@@ -137,11 +138,10 @@ if Code.ensure_loaded?(Plug.Conn) do
       c = self()
       context = {[c | Process.get(:"$callers", [])], Logger.metadata()}
       flag = SignalFlag.new()
-      w = spawn(fn -> watch(c, exchange, flag, context) end)
-      signal = SignalFlag.source(w, flag)
-      h = spawn(fn -> handle(c, w, exchange, handler, init, signal, context) end)
+      h = spawn(fn -> handle(c, exchange, handler, init, flag, context) end)
       h_monitor = Process.monitor(h)
-      send(w, {exchange, :watch, h})
+      w = spawn(fn -> watch(c, h, exchange, flag, context) end)
+      send(h, {exchange, :start, w})
 
       %{
         conn: conn,
@@ -448,27 +448,22 @@ if Code.ensure_loaded?(Plug.Conn) do
     # W
     # -------------------------------------------------------------------------
 
-    # W monitors C first. C sends H before it sends each other message to W,
-    # and the stop of C comes after its messages: thus W gets H, or C
-    # stopped before it sent it. In that case, H stops when it sees the stop
-    # of C and of W, and W does not know H.
-    #
     # W is the owner of the signal of the request: see
     # `Web.Internal.SignalFlag`. Most handlers do not use that signal: then
     # it has no process.
     #
-    # The state of H: `:unknown`, `:running`, `:idle` (it did all its work),
-    # `:stopping` (W told it to stop), or `:stopped`.
-    defp watch(c, exchange, flag, context) do
+    # The state of H: `:running`, `:idle` (it did all its work), `:stopping`
+    # (W told it to stop), or `:stopped`.
+    defp watch(c, h, exchange, flag, context) do
       watch_loop(%{
         exchange: exchange,
         context: context,
         flag: flag,
         signal: SignalFlag.owner(flag),
         c_monitor: Process.monitor(c),
-        h: nil,
-        h_monitor: nil,
-        h_state: :unknown,
+        h: h,
+        h_monitor: Process.monitor(h),
+        h_state: :running,
         # TRUE after the end of the exchange, or the stop of C.
         ended: false,
         aborted: false,
@@ -489,7 +484,7 @@ if Code.ensure_loaded?(Plug.Conn) do
         %{h_state: :idle, promises: promises} ->
           if promises == %{}, do: stop_handler(w), else: watch_next(w)
 
-        %{h_state: state} when state in [:unknown, :stopped] ->
+        %{h_state: :stopped} ->
           :ok
 
         _running_or_stopping ->
@@ -508,9 +503,6 @@ if Code.ensure_loaded?(Plug.Conn) do
       %{listeners: listeners, promises: promises, flag: flag} = w
 
       receive do
-        {^exchange, :watch, h} ->
-          watch_loop(%{w | h: h, h_monitor: Process.monitor(h), h_state: :running})
-
         # A use of the signal that needs a process. No abort comes after the
         # end of the exchange.
         {^flag, :signal, reply} ->
@@ -611,9 +603,22 @@ if Code.ensure_loaded?(Plug.Conn) do
     # H
     # -------------------------------------------------------------------------
 
-    defp handle(c, w, exchange, handler, init, signal, context) do
-      put_context(context)
-      s = %{exchange: exchange, w: w, c_monitor: Process.monitor(c)}
+    # When C stops before it starts H, the handler gets no call.
+    defp handle(c, exchange, handler, init, flag, context) do
+      c_monitor = Process.monitor(c)
+
+      receive do
+        {^exchange, :start, w} ->
+          put_context(context)
+          s = %{exchange: exchange, w: w, c_monitor: c_monitor}
+          handle(handler, init, SignalFlag.source(w, flag), s)
+
+        {:DOWN, ^c_monitor, :process, _pid, _reason} ->
+          :ok
+      end
+    end
+
+    defp handle(handler, init, signal, %{w: w, exchange: exchange} = s) do
       event = ExtendableEvent.__create__("fetch", init.info, {w, exchange})
 
       outcome =

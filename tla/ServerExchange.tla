@@ -22,6 +22,10 @@
 (* abort listeners ended, and each promise settled. The event is active     *)
 (* until then. C does not wait for the promises.                            *)
 (*                                                                          *)
+(* The start: C starts H, which waits. C then starts W, which knows H from  *)
+(* its start. Then C tells H to call the handler. Thus W knows H before the *)
+(* handler can use the event: the model starts at that time.                *)
+(*                                                                          *)
 (* The code that uses the event is the handler, the source of the stream    *)
 (* body, an abort listener, and the code of a lifetime promise.             *)
 (*                                                                          *)
@@ -78,12 +82,13 @@ VARIABLES
     listeners,  \* the abort listeners: "none", "running", or "done"
     told,       \* TRUE after W told H to stop
     refused,    \* TRUE after W refused a promise of code that uses the event
+    known,      \* TRUE when W knows H
     outcome     \* the outcome of the handler: "none" (not yet), "given" (a
                 \* failure, `nil`, or a body of bytes), or its stream body:
                 \* "open", "ended", or "canceled"
 
 \* The variables of the event.
-event == <<killed, calls, pending, listeners, told, refused, outcome>>
+event == <<killed, calls, pending, listeners, told, refused, known, outcome>>
 
 vars == <<c, alive, h, w, wEnd, signal, client, heads, clientEnd, reqLeft,
           read, resKind, resFails, resLeft, inflight, cancel, msg, endSent, event>>
@@ -118,6 +123,7 @@ Init ==
     /\ listeners = "none"
     /\ told = FALSE
     /\ refused = FALSE
+    /\ known = (Bug /= "late_watch")
     /\ outcome = "none"
 
 -----------------------------------------------------------------------------
@@ -231,7 +237,7 @@ Respond ==
     /\ msg' = "head"
     /\ UNCHANGED <<c, alive, w, wEnd, signal, client, heads, clientEnd, reqLeft,
                    read, resLeft, inflight, cancel, endSent>>
-    /\ UNCHANGED <<killed, calls, pending, listeners, told, refused>>
+    /\ UNCHANGED <<killed, calls, pending, listeners, told, refused, known>>
 
 \* The bug "stop_with_conn": H does not wait for the promise of the handler
 \* after the stop of C.
@@ -253,7 +259,7 @@ Pass ==
     /\ outcome' = "given"
     /\ UNCHANGED <<c, alive, w, wEnd, signal, client, heads, clientEnd, reqLeft,
                    read, resKind, resFails, resLeft, inflight, cancel, endSent>>
-    /\ UNCHANGED <<killed, calls, pending, listeners, told, refused>>
+    /\ UNCHANGED <<killed, calls, pending, listeners, told, refused, known>>
 
 \* `fetch/2` raises, or its promise rejects.
 Raise ==
@@ -264,7 +270,7 @@ Raise ==
     /\ outcome' = "given"
     /\ UNCHANGED <<c, alive, w, wEnd, signal, client, heads, clientEnd, reqLeft,
                    read, resKind, resFails, resLeft, inflight, cancel, endSent>>
-    /\ UNCHANGED <<killed, calls, pending, listeners, told, refused>>
+    /\ UNCHANGED <<killed, calls, pending, listeners, told, refused, known>>
 
 \* H stops before its end, for example when a process kills it. Its
 \* messages stay in the mailbox of C, before the message of its stop.
@@ -276,7 +282,7 @@ StopH ==
     /\ pending' = 0
     /\ UNCHANGED <<c, alive, w, wEnd, signal, client, heads, clientEnd, reqLeft,
                    read, resKind, resFails, resLeft, inflight, cancel, msg, endSent,
-                   calls, listeners, told, refused, outcome>>
+                   calls, listeners, told, refused, known, outcome>>
 
 \* The pump sends the next chunk of the stream body.
 PumpChunk ==
@@ -307,7 +313,7 @@ PumpEnd ==
     /\ outcome' = "ended"
     /\ UNCHANGED <<c, alive, w, wEnd, signal, client, heads, clientEnd, reqLeft,
                    read, resKind, resFails, resLeft, inflight, cancel>>
-    /\ UNCHANGED <<killed, calls, pending, listeners, told, refused>>
+    /\ UNCHANGED <<killed, calls, pending, listeners, told, refused, known>>
 
 \* C told H to stop the stream body, or C stopped: the pump cancels the
 \* stream body, and stops. A read of the source of the stream body does not
@@ -319,7 +325,7 @@ PumpStops ==
     /\ outcome' = "canceled"
     /\ UNCHANGED <<c, alive, w, wEnd, signal, client, heads, clientEnd, reqLeft,
                    read, resKind, resFails, resLeft, inflight, cancel, msg, endSent>>
-    /\ UNCHANGED <<killed, calls, pending, listeners, told, refused>>
+    /\ UNCHANGED <<killed, calls, pending, listeners, told, refused, known>>
 
 \* The exchange ended, or C stopped: H tells W that it is idle. With the bug
 \* "stop_at_end", H stops.
@@ -347,12 +353,21 @@ WaitUntil ==
     /\ calls < Promises
     /\ (h \in {"handler", "pump"} \/ pending > 0 \/ listeners = "running")
     /\ calls' = calls + 1
-    /\ IF w = "watch" /\ h /= "stopped" /\ ~told
+    /\ IF w = "watch" /\ known /\ h /= "stopped" /\ ~told
        THEN pending' = pending + 1 /\ UNCHANGED refused
        ELSE refused' = (refused \/ ~killed) /\ UNCHANGED pending
     /\ UNCHANGED <<c, alive, h, w, wEnd, signal, client, heads, clientEnd, reqLeft, read,
                    resKind, resFails, resLeft, inflight, cancel, msg, endSent, killed,
-                   listeners, told, outcome>>
+                   listeners, told, known, outcome>>
+
+\* The bug "late_watch": C starts W before H, and gives H to W in a message.
+\* A promise of the handler can come to W before that message.
+LearnH ==
+    /\ ~known
+    /\ known' = TRUE
+    /\ UNCHANGED <<c, alive, h, w, wEnd, signal, client, heads, clientEnd, reqLeft, read,
+                   resKind, resFails, resLeft, inflight, cancel, msg, endSent, killed,
+                   calls, pending, listeners, told, refused, outcome>>
 
 \* A lifetime promise fulfils, rejects, or stops. A promise that reads the
 \* body of the request does not settle before the answer.
@@ -361,7 +376,7 @@ Settle ==
     /\ pending' = pending - 1
     /\ UNCHANGED <<c, alive, h, w, wEnd, signal, client, heads, clientEnd, reqLeft, read,
                    resKind, resFails, resLeft, inflight, cancel, msg, endSent, killed,
-                   calls, listeners, told, refused, outcome>>
+                   calls, listeners, told, refused, known, outcome>>
 
 \* The new process runs the abort listeners. They are code of the user.
 StartListeners ==
@@ -371,14 +386,14 @@ StartListeners ==
     /\ listeners' = "running"
     /\ UNCHANGED <<c, alive, h, w, wEnd, signal, client, heads, clientEnd, reqLeft, read,
                    resKind, resFails, resLeft, inflight, cancel, msg, endSent, killed,
-                   calls, pending, told, refused, outcome>>
+                   calls, pending, told, refused, known, outcome>>
 
 EndListeners ==
     /\ listeners = "running"
     /\ listeners' = "done"
     /\ UNCHANGED <<c, alive, h, w, wEnd, signal, client, heads, clientEnd, reqLeft, read,
                    resKind, resFails, resLeft, inflight, cancel, msg, endSent, killed,
-                   calls, pending, told, refused, outcome>>
+                   calls, pending, told, refused, known, outcome>>
 
 -----------------------------------------------------------------------------
 \* C
@@ -570,7 +585,7 @@ TellStop ==
     /\ told' = TRUE
     /\ UNCHANGED <<c, alive, h, w, wEnd, signal, client, heads, clientEnd, reqLeft, read,
                    resKind, resFails, resLeft, inflight, cancel, msg, endSent, killed,
-                   calls, pending, listeners, refused, outcome>>
+                   calls, pending, listeners, refused, known, outcome>>
 
 \* W stops after H, when the exchange ended.
 EndW ==
@@ -593,7 +608,7 @@ Next ==
     \/ ClientLeaves \/ StopC
     \/ AskRead \/ ServeRead \/ ReadFails \/ ReadGone \/ ReadEnds
     \/ Respond \/ GiveUp \/ Pass \/ Raise \/ StopH \/ PumpChunk \/ PumpEnd \/ PumpStops \/ EndH \/ StopIdle
-    \/ WaitUntil \/ Settle \/ StartListeners \/ EndListeners
+    \/ WaitUntil \/ LearnH \/ Settle \/ StartListeners \/ EndListeners
     \/ TakeHead \/ TakeNext \/ TakeFailure \/ DownBeforeHead \/ TakeChunk \/ TakeEnd \/ TakeError
     \/ DownWhileStreaming
     \/ WatchAbort \/ TellStop \/ EndW
@@ -645,6 +660,7 @@ TypeOK ==
     /\ listeners \in {"none", "running", "done"}
     /\ told \in BOOLEAN
     /\ refused \in BOOLEAN
+    /\ known \in BOOLEAN
     /\ outcome \in {"none", "given", "open", "ended", "canceled"}
 
 \* C sends one head at most.

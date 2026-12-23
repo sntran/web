@@ -735,6 +735,88 @@ defmodule Web.ServerPlugTest do
     end
   end
 
+  describe "a handler that gives nil" do
+    # A pipeline: the handler, and then a plug that sends the body that it
+    # reads.
+    defmodule Pipeline do
+      use Plug.Builder
+
+      plug(Web, Web.ServerPlugTest.Handler)
+      plug(:page)
+
+      def page(conn, _options) do
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        Plug.Conn.send_resp(conn, 200, "page:" <> body)
+      end
+    end
+
+    test "sends nothing, and gives the conn, with no abort", %{tracked: tracked} do
+      test = self()
+
+      for result <- [nil, Promise.resolve(nil), :later] do
+        fun = fn request, _event ->
+          watch_signal(request, test)
+          if result == :later, do: Promise.new(fn resolve, _ -> resolve.(nil) end), else: result
+        end
+
+        conn = call(conn(:get, "/", fun))
+        assert {conn.halted, conn.state, conn.status} == {false, :unset, nil}
+        await_exchange_stop(tracked)
+      end
+
+      refute_received :aborted
+      refute_received {PlugAdapter, :head, _status}
+      assert_end(tracked)
+    end
+
+    test "gives the request to the next plug, with its body", %{tracked: tracked} do
+      conn = conn(:post, "/", fn _request, _event -> nil end, body: "abc")
+      assert Pipeline.call(conn, []).resp_body == "page:abc"
+
+      conn = conn(:post, "/", fn _request, _event -> Response.new("handler") end, body: "abc")
+      assert Pipeline.call(conn, []).resp_body == "handler"
+      assert_end(tracked)
+    end
+
+    test "after a read: the next plug gets the part of the body that no read took",
+         %{tracked: tracked} do
+      set_env(:read_body_options, length: 2, read_length: 2)
+      test = self()
+
+      fun = fn request, _event ->
+        reader = ReadableStream.get_reader(request.body)
+        %{value: chunk} = await(ReadableStreamDefaultReader.read(reader))
+        send(test, {:read, Uint8Array.to_binary(chunk)})
+        nil
+      end
+
+      # The stream of the body reads one more part than the reader asks for.
+      assert "page:" <> rest =
+               Pipeline.call(conn(:post, "/", fun, body: "abcdefgh"), []).resp_body
+
+      assert_received {:read, "ab"}
+      assert String.ends_with?("cdefgh", rest)
+      assert rest != ""
+      assert_end(tracked)
+    end
+
+    test "after a read that failed raises the error of the read", %{tracked: tracked} do
+      test = self()
+
+      fun = fn request, _event ->
+        watch_signal(request, test)
+        assert %TypeError{} = catch_exit(await(Request.text(request)))
+        nil
+      end
+
+      conn = conn(:post, "/", fun, body: "abc", reads: [{:error, :closed}])
+      error = assert_raise Plug.Conn.WrapperError, fn -> Pipeline.call(conn, []) end
+      assert %Plug.BadRequestError{} = error.reason
+      assert_receive :aborted
+      assert_end(tracked)
+    end
+  end
+
   describe "a failure of the handler" do
     test "is a failure of the plug, and the signal aborts", %{tracked: tracked} do
       test = self()
@@ -743,7 +825,7 @@ defmodule Web.ServerPlugTest do
         {fn -> raise "boom" end, %RuntimeError{message: "boom"}},
         {fn -> Promise.reject(RuntimeError.exception("no")) end, %RuntimeError{message: "no"}},
         {fn -> :not_a_response end,
-         %TypeError{message: "The handler must give a Web.Response, got: :not_a_response."}},
+         %TypeError{message: "The handler must give a Web.Response or nil, got: :not_a_response."}},
         {fn -> Response.error() end, %TypeError{message: "The handler gave a network error."}}
       ]
 
@@ -1282,7 +1364,8 @@ defmodule Web.ServerPlugTest do
                 tuple({constant(:bytes), binary(max_length: 4)}),
                 tuple({constant(:stream), list_of(binary(max_length: 3), max_length: 4)}),
                 tuple({constant(:stream_error), list_of(binary(max_length: 3), max_length: 3)}),
-                constant(:raise)
+                constant(:raise),
+                constant(nil)
               ]),
             read <- member_of([:none, :all, :fails]),
             gone <-
@@ -1309,6 +1392,7 @@ defmodule Web.ServerPlugTest do
           {:stream, chunks} -> Response.new(ReadableStream.new(bytes_source(chunks)))
           {:stream_error, chunks} -> Response.new(ReadableStream.new(failing_source(chunks)))
           :raise -> raise "handler"
+          nil -> nil
         end
       end
     end
@@ -1358,7 +1442,9 @@ defmodule Web.ServerPlugTest do
     # The response is complete when the conn has all the body, and the end.
     defp complete?(body, read, gone, written) do
       case body do
-        _body when read == :fails or gone == :head -> false
+        _body when read == :fails -> false
+        nil -> true
+        _body when gone == :head -> false
         {:bytes, _data} -> true
         {:stream, chunks} -> written == Enum.join(chunks)
         _other -> false
@@ -1390,6 +1476,7 @@ defmodule Web.ServerPlugTest do
           case body do
             {:bytes, data} -> assert elem(result, 1).resp_body == data
             {:stream, chunks} -> assert written == Enum.join(chunks)
+            nil -> assert %{state: :unset, halted: false} = elem(result, 1)
           end
         else
           assert_receive :aborted, 5_000
@@ -1426,7 +1513,7 @@ defmodule Web.ServerPlugTest do
 
         # One head, when the handler gives a response, and the conn takes
         # the head.
-        if read == :fails or body == :raise or gone == :head do
+        if read == :fails or body in [:raise, nil] or gone == :head do
           refute_received {PlugAdapter, :head, _status}
         else
           assert_received {PlugAdapter, :head, 200}
@@ -1439,7 +1526,7 @@ defmodule Web.ServerPlugTest do
 
     defp expected({:bytes, _data}), do: ""
     defp expected({kind, chunks}) when kind in [:stream, :stream_error], do: Enum.join(chunks)
-    defp expected(:raise), do: ""
+    defp expected(body) when body in [:raise, nil], do: ""
   end
 
   describe "with Bandit" do
@@ -1576,6 +1663,15 @@ defmodule Web.ServerPlugTest do
         end)
 
       assert log =~ "handler failure"
+    end
+
+    test "a handler that gives nil, with no next plug, gives the status 500", %{base: base} do
+      log =
+        capture_log(fn ->
+          assert served(base, fn _request, _event -> nil end).status == 500
+        end)
+
+      assert log =~ "Plug.Conn.NotSentError"
     end
 
     test "HTTP/1.0 with no host, and a host that the URL parser refuses, get the status 400",

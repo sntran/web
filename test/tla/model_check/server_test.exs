@@ -51,6 +51,14 @@ defmodule Web.TLA.ModelCheck.ServerTest do
       assert_violates(check_exchange(bug("end_on_read_failure")), "HandlerFirst")
     end
 
+    test "an abort of a request that goes to the next plug is found" do
+      assert_violates(check_exchange(bug("pass_aborts")), "NextGetsConn")
+    end
+
+    test "a conn that goes to the next plug after a failed read is found" do
+      assert_violates(check_exchange(bug("pass_after_failed_read")), "NextGetsConn")
+    end
+
     test "a read of a lifetime promise that waits for the stop of the handler is found" do
       assert_violates(
         check_exchange(bug("read_waits_for_handler")),

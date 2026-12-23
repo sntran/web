@@ -978,6 +978,12 @@ All notable changes to this project are documented in this file.
   `Web.TypeError`.
 
 ### Changed
+- A `Web.URLPattern` can be a module attribute, and a value that a macro
+  puts in code. The compiled regular expressions of Erlang/OTP 28 and
+  later have a reference, which code cannot keep: the code makes the
+  pattern again from the pattern string of each component, one time, and
+  keeps it in `:persistent_term`. `Web.URLPattern.new/2` also works when
+  the application does not run, as at the compile time of a module.
 - A reader that holds the lock of an ended stream keeps the stream until
   that reader gets the end: `done`, or the error. Before, the stream
   stopped after the linger time also with a lock, and a slow reader, such

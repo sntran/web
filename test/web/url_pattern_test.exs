@@ -41,6 +41,15 @@ defmodule Web.URLPatternTest do
         pattern = build(arguments)
         assert_components(pattern, expected || %{}, test_case["exactly_empty_components"] || [])
         assert_match(pattern, test_case)
+
+        # The code of a module attribute makes the pattern again from the
+        # pattern string of each component: see `URLPattern.__escape__/1`.
+        {loaded, _binding} = Code.eval_quoted(Macro.escape(pattern))
+
+        assert Map.take(loaded, [:ignore_case | @components]) ==
+                 Map.take(pattern, [:ignore_case | @components])
+
+        assert_match(loaded, test_case)
     end
   end
 

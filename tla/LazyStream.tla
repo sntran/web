@@ -71,6 +71,17 @@
 (* gives its bytes to the stream process only at the first pull, which     *)
 (* comes with the first read.                                              *)
 (*                                                                         *)
+(* A stream of ReadableStream.from/1 with an enumerable has the same rules *)
+(* for its source: the stream process takes the first element only at its  *)
+(* first pull. An enumeration of that stream ("enumerate") takes the       *)
+(* source with a claim, and runs it in the process of the copy, for a      *)
+(* time. The claim sets "locked": the stream is locked while the copy      *)
+(* reads it, as for a reader of the Streams Standard. At the end, the copy *)
+(* sets "consumed": the stream is closed, and has no lock. No other step   *)
+(* changes "locked" (LockedWhileRun), thus the end needs no compare. A     *)
+(* copy that stops while it reads leaves "locked". A body function also    *)
+(* runs the source, and keeps the lock: that is the claim "locked".        *)
+(*                                                                         *)
 (* The constant Bug is "none" for the design. Each other value removes one *)
 (* rule of the design. The value "today" is the code before this model:    *)
 (* the copy starts the stream process itself, a copy that finds "starting" *)
@@ -80,12 +91,15 @@
 (* kills. The value "rollback_no_reap" removes the stop of a stream        *)
 (* process with no use after the step "readable" of a starter, and the     *)
 (* value "state_takes_over" is a look at the state that continues a start  *)
-(* that stopped, as the code before this rule.                             *)
+(* that stopped, as the code before this rule. The value                   *)
+(* "enumeration_keeps_lock" has no end step for an enumeration, and the    *)
+(* value "enumeration_consumed_at_claim" sets "consumed" at the claim, as  *)
+(* for the bytes in memory.                                                *)
 EXTENDS Naturals
 
 CONSTANTS
     Copies,  \* the processes that have a copy of the struct
-    Ops,     \* the operations of the copies: Claims, "read", and "state"
+    Ops,     \* the operations of the copies: Claims, "enumerate", "read", and "state"
     Kills,   \* the number of starters that a process can kill
     StreamKills, \* the number of stream processes that a process can kill
     Bug      \* "none", or the name of a rule to remove
@@ -94,21 +108,25 @@ None == "none"
 
 Claims == {"consumed", "canceled", "locked"}
 
+\* The operations that take the source with a claim.
+Takes == Claims \cup {"enumerate"}
+
 Starting == {"starting", "starting_closed"}
 
 Cells == {"readable", "consumed", "canceled", "locked", "process", "taken"} \cup Starting
 
 Results == {None, "ok", "readable", "consumed", "canceled", "locked", "process",
-            "bytes", "closed", "failed", "released", "gone"}
+            "bytes", "closed", "failed", "released", "gone", "enumerated"}
 
 \* The steps of a copy: no operation yet, an operation to do, a wait for the
 \* end of a starter, a wait for a new cell (the bug "today"), a stream
 \* process to lock and read, a lock and a read with no chunk yet, a stream
 \* process that stopped before the read, the compare-exchange of a claim,
 \* the look in the registry after that claim, the second step of a claim
-\* that found a stream process that stopped, the end, and the stop. Each
-\* copy does one operation: a different operation is a different copy.
-Active == {"ask", "wait", "poll", "lock", "read", "stale", "set", "reap", "release"}
+\* that found a stream process that stopped, the run of the source by an
+\* enumeration, the end, and the stop. Each copy does one operation: a
+\* different operation is a different copy.
+Active == {"ask", "wait", "poll", "lock", "read", "stale", "set", "reap", "release", "run"}
 
 CopySteps == Active \cup {"idle", "done", "stopped"}
 
@@ -269,7 +287,7 @@ Eval(c) ==
           /\ UNCHANGED <<cell, given, spent>>
        \/ \* A claim. The copy looks in the registry, and then it changes the
           \* cell with a compare-exchange in a second step.
-          /\ cell \notin Starting /\ op[c] \in Claims
+          /\ cell \notin Starting /\ op[c] \in Takes
           /\ CASE cell = "readable" ->
                     /\ cpc' = [cpc EXCEPT ![c] = "set"]
                     /\ rd' = [rd EXCEPT ![c] = cell]
@@ -302,12 +320,18 @@ Eval(c) ==
           /\ End(c, Looked)
           /\ UNCHANGED <<cell, given, spent, starterVars, streamVars>>
 
+\* The cell after the claim of the operation o. An enumeration locks the
+\* stream while it runs the source.
+ClaimCell(o) == CASE o # "enumerate" -> o
+                  [] Bug = "enumeration_consumed_at_claim" -> "consumed"
+                  [] OTHER -> "locked"
+
 \* The compare-exchange of a claim, from the cell that the claim found. A
 \* cell that changed gives a new try. The bug "read_then_set" sets the cell
 \* with no compare. Then the claim looks in the registry.
 SetFrom(c) ==
     /\ IF cell = rd[c] \/ Bug = "read_then_set"
-       THEN /\ cell' = op[c]
+       THEN /\ cell' = ClaimCell(op[c])
             /\ given' = IF op[c] = "canceled" THEN given ELSE given + 1
             /\ spent' = TRUE
             /\ cpc' = [cpc EXCEPT ![c] = "reap"]
@@ -344,15 +368,27 @@ Release(c) ==
               /\ UNCHANGED <<cell, given, spent, op, result, starterVars, streamVars>>
 
 \* The claim that took the bytes stops a stream process that the registry
-\* has: the cell does not give it, thus it has no use.
+\* has: the cell does not give it, thus it has no use. An enumeration then
+\* runs the source.
 Reap(c) ==
     /\ cpc[c] = "reap"
-    /\ IF Reaps
-       THEN StopStream /\ cpc' = StaleOf([cpc EXCEPT ![c] = "done"])
-       ELSE cpc' = [cpc EXCEPT ![c] = "done"] /\ UNCHANGED <<live, skind, sowner, pulled, held>>
-    /\ result' = [result EXCEPT ![c] = "ok"]
-    /\ op' = [op EXCEPT ![c] = None]
+    /\ LET next == IF op[c] = "enumerate" THEN "run" ELSE "done"
+       IN IF Reaps
+          THEN StopStream /\ cpc' = StaleOf([cpc EXCEPT ![c] = next])
+          ELSE cpc' = [cpc EXCEPT ![c] = next] /\ UNCHANGED <<live, skind, sowner, pulled, held>>
+    /\ IF op[c] = "enumerate"
+       THEN UNCHANGED <<result, op>>
+       ELSE result' = [result EXCEPT ![c] = "ok"] /\ op' = [op EXCEPT ![c] = None]
     /\ UNCHANGED <<cell, given, spent, busy, seen, rd, starterVars, orphan, killed, crashed>>
+
+\* The enumeration ends: the source gave its last element, a halt stopped
+\* it, or it failed. The copy sets "consumed". The bug
+\* "enumeration_keeps_lock" has no such step.
+Finish(c) ==
+    /\ cpc[c] = "run"
+    /\ cell' = IF Bug = "enumeration_keeps_lock" THEN cell ELSE "consumed"
+    /\ End(c, "enumerated")
+    /\ UNCHANGED <<given, spent, starterVars, streamVars>>
 
 \* The copy gets the end of the starter that it waits for: the monitor of
 \* its own starter, and then the monitor of the starter that had the key.
@@ -610,7 +646,7 @@ StreamKill ==
 Next ==
     \/ \E c \in Copies :
         \/ \E o \in Ops : Begin(c, o)
-        \/ Eval(c) \/ ClaimSet(c) \/ Release(c) \/ Reap(c) \/ Wake(c) \/ Poll(c)
+        \/ Eval(c) \/ ClaimSet(c) \/ Release(c) \/ Reap(c) \/ Finish(c) \/ Wake(c) \/ Poll(c)
         \/ Timeout(c) \/ Lock(c) \/ Read(c) \/ Drop(c) \/ CopyStop(c)
         \/ Register(c) \/ Decide(c) \/ New(c) \/ Check(c) \/ Rollback(c) \/ StarterReap(c)
         \/ \E continues \in BOOLEAN : StarterStop(c, continues)
@@ -620,7 +656,7 @@ Next ==
 \* The steps of copy c and of its starter. At each time, one of them at
 \* most can do a step: the copy waits during the work of its starter.
 Proc(c) ==
-    \/ Eval(c) \/ ClaimSet(c) \/ Release(c) \/ Reap(c) \/ Wake(c) \/ Poll(c) \/ Lock(c)
+    \/ Eval(c) \/ ClaimSet(c) \/ Release(c) \/ Reap(c) \/ Finish(c) \/ Wake(c) \/ Poll(c) \/ Lock(c)
     \/ Read(c) \/ Register(c) \/ Decide(c) \/ New(c) \/ Check(c) \/ Rollback(c) \/ StarterReap(c)
 
 \* A copy and a starter that can do a step do it. No process must stop.
@@ -670,6 +706,14 @@ NoCrash == ~crashed
 
 \* A look at the state starts no starter: it changes nothing.
 StateHasNoEffect == \A c \in Copies : op[c] = "state" => sp[c] = None
+
+\* The stream is locked while a copy runs its source: a different copy
+\* cannot read it, and finds the lock, as in the Streams Standard.
+LockedWhileRun == \A c \in Copies : cpc[c] = "run" => cell = "locked"
+
+\* An enumeration that ended leaves no lock: the stream is closed, as after
+\* the end of an async iterator of the Streams Standard.
+EnumerationUnlocks == \A c \in Copies : result[c] = "enumerated" => cell # "locked"
 
 \* Each operation of a copy that continues ends: no copy waits forever.
 ReadEnds == \A c \in Copies : cpc[c] \in Active ~> cpc[c] \in {"done", "stopped"}

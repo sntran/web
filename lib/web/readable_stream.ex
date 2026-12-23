@@ -332,6 +332,20 @@ defmodule Web.ReadableStream do
       `ReadableStream` is an enumerable: the new stream reads it, and holds
       its lock.
 
+  The stream of an enumerable has no process until a read needs one. An
+  enumeration of the stream (`Enum`), and a body function such as
+  `Web.Response.text/1`, read all of it in one process: they run the
+  enumerable in that process, with no stream process. The stream is
+  locked during that read, and closed after it. A halt of the enumeration
+  stops the enumerable, as a cancel does. Each other read, such as
+  `get_reader/2`, a pipe, or `tee/1`, starts the stream process, which
+  runs the enumerable. Thus the code of the enumerable can run in the
+  process of the read or in a process of the stream: it must not use
+  `self()` or the process dictionary. When a process stops during its
+  enumeration of the stream, the stream stays locked. A stream that the
+  dispatcher of a `fetch` with a signal makes has its process at once: the
+  abort of the request puts the stream in the errored state.
+
   Raises `Web.TypeError` for each other value. For a stream of bytes, use
   the body of a response (`Web.Response.new(binary).body`) or
   `Web.Blob.stream/1`.
@@ -357,7 +371,14 @@ defmodule Web.ReadableStream do
   """
   def from(%Web.AsyncIterator{} = iterator), do: from_iterator(iterator)
   def from(%Web.ReadableStreamAsyncIterator{} = iterator), do: from_iterator(iterator)
-  def from(enumerable), do: from_enumerable(enumerable, [])
+
+  # A stream with no process: see `Web.Internal.LazyStream`.
+  def from(enumerable) do
+    case Enumerable.impl_for(enumerable) && LazyStream.enumerable(enumerable) do
+      %LazyStream{} = lazy -> %__MODULE__{lazy: lazy}
+      _not_enumerable_or_signal -> from_enumerable(enumerable, [])
+    end
+  end
 
   # ReadableStreamFromIterable of the Streams Standard, with the steps "get
   # the next value" and "close" of an async iterator of WebIDL. The stream
@@ -519,7 +540,8 @@ defmodule Web.ReadableStream do
   # Thus the enumerable advances only for a read, one element for each
   # read, and an enumerable with side effects runs them at the same times
   # as in the Standard. The option `:high_water_mark` changes the limit.
-  def from_enumerable(enumerable, opts) when is_list(opts) do
+  # `internal` has the internal options of `__new__/3`.
+  def from_enumerable(enumerable, opts, internal \\ []) when is_list(opts) do
     if Enumerable.impl_for(enumerable) do
       enumerator = start_enumerator(enumerable)
 
@@ -530,7 +552,7 @@ defmodule Web.ReadableStream do
         opts
         |> Keyword.put_new(:high_water_mark, 0)
         |> Keyword.put(:cancel_on_reader_exit, true),
-        direct_pull: {:process, enumerator}
+        Keyword.put(internal, :direct_pull, {:process, enumerator})
       )
     else
       raise TypeError, "Cannot make a ReadableStream from #{inspect(enumerable)}"
@@ -1438,6 +1460,21 @@ defimpl Enumerable, for: Web.ReadableStream do
   # the stream pulls as for one read after the other, as the Streams
   # Standard specifies. Thus an enumeration that takes few chunks, such as
   # `Enum.take/2`, takes no chunk that it does not use.
+  # A stream of `ReadableStream.from/1` with no process: the enumeration
+  # runs the enumerable in this process. See `reduce_direct/4`.
+  def reduce(
+        %Web.ReadableStream{controller_pid: nil, lazy: %{source: {:enumerable, _source}} = lazy} =
+          stream,
+        {mode, _acc} = acc,
+        fun
+      )
+      when mode in [:cont, :suspend] do
+    case Web.Internal.LazyStream.take_enumerable(lazy) do
+      {:ok, enumerable} -> reduce_direct(lazy, enumerable, acc, fun)
+      _process_readable_used_or_gone -> reduce_process(stream, acc, fun)
+    end
+  end
+
   # A stream of bytes with no process gives its chunk with no process. A
   # halt before the chunk is a cancel.
   def reduce(%Web.ReadableStream{controller_pid: nil, lazy: lazy} = stream, acc, fun) do
@@ -1458,6 +1495,73 @@ defimpl Enumerable, for: Web.ReadableStream do
   end
 
   def reduce(stream, acc, fun), do: reduce_process(stream, acc, fun)
+
+  # The enumeration reads the enumerable of the stream in this process, one
+  # element for each chunk, with no change. The stream is locked until the
+  # end: the last element, a halt, or a failure. A halt stops the
+  # enumerable, as the cancel of a stream with a process does, and a
+  # failure of the enumerable in its stop has no effect, as there. A
+  # failure of the enumerable before a halt is the error of the stream, as
+  # with a process: an exception for a raise, and the value for a throw or
+  # an exit. A failure of `fun` stays as it is: the tag tells the two
+  # apart. The key `tag` of the process dictionary has the accumulator of a
+  # halt of `fun`, for the time of the stop.
+  defp reduce_direct(lazy, enumerable, acc, fun) do
+    tag = make_ref()
+
+    tagged = fn element, acc ->
+      try do
+        with {:halt, acc} = halt <- fun.(element, acc) do
+          Process.put(tag, acc)
+          halt
+        end
+      catch
+        kind, reason -> throw({tag, kind, reason, __STACKTRACE__})
+      end
+    end
+
+    run_direct(lazy, tag, &Enumerable.reduce(enumerable, &1, tagged), acc)
+  end
+
+  defp run_direct(lazy, tag, step, acc) do
+    case step.(acc) do
+      {:suspended, acc, continuation} ->
+        {:suspended, acc, &run_direct(lazy, tag, continuation, &1)}
+
+      done_or_halted ->
+        end_direct(lazy, tag)
+        done_or_halted
+    end
+  catch
+    :throw, {^tag, kind, reason, stacktrace} ->
+      end_direct(lazy, tag)
+      :erlang.raise(kind, reason, stacktrace)
+
+    kind, reason ->
+      halted = halted_acc(tag, acc)
+      end_direct(lazy, tag)
+
+      case halted do
+        {:halted, acc} -> {:halted, acc}
+        nil -> raise_stream_error(Exception.normalize(kind, reason, __STACKTRACE__))
+      end
+  end
+
+  # The accumulator of a halt: of `fun`, or of the caller of a suspended
+  # enumeration. Else `nil`.
+  defp halted_acc(_tag, {:halt, acc}), do: {:halted, acc}
+
+  defp halted_acc(tag, _acc) do
+    case Process.get(tag, tag) do
+      ^tag -> nil
+      acc -> {:halted, acc}
+    end
+  end
+
+  defp end_direct(lazy, tag) do
+    _acc = Process.delete(tag)
+    :ok = Web.Internal.LazyStream.end_enumeration(lazy)
+  end
 
   defp reduce_process(stream, acc, fun) do
     reader = Web.ReadableStream.get_reader(stream)

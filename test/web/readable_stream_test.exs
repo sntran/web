@@ -493,7 +493,7 @@ defmodule Web.ReadableStreamTest do
     end
 
     test "from/1 enumerable cancellation and nil-source cancel paths do not crash" do
-      stream = ReadableStream.from(1..10)
+      stream = ReadableStream.__with_process__(ReadableStream.from(1..10))
       assert :ok = Web.Promise.await(ReadableStream.__cancel__(stream.controller_pid, :stop_now))
 
       {:ok, nil_pid} = ReadableStream.start_link(source: nil)

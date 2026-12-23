@@ -182,6 +182,32 @@ defmodule Web.TLA.ModelCheck.StreamTest do
       assert_holds(lazy_check([{@all_ops, ~s(Ops = {"consumed", "read", "state"})}]))
     end
 
+    test "the design with an enumeration has all its properties" do
+      assert_holds(lazy_check([{@all_ops, ~s(Ops = {"enumerate", "locked", "read"})}]))
+    end
+
+    test "the design with an enumeration and a kill of a stream process has all its properties" do
+      assert_holds(lazy_check([{@all_ops, ~s(Ops = {"enumerate", "read"})} | @stream_kill]))
+    end
+
+    test "an enumeration that does not end its lock is found" do
+      enumerate_or_read = {@all_ops, ~s(Ops = {"enumerate", "read"})}
+
+      assert_violates(
+        lazy_bug("enumeration_keeps_lock", [enumerate_or_read]),
+        "EnumerationUnlocks"
+      )
+    end
+
+    test "an enumeration that closes the stream at its claim is found" do
+      enumerate_or_read = {@all_ops, ~s(Ops = {"enumerate", "read"})}
+
+      assert_violates(
+        lazy_bug("enumeration_consumed_at_claim", [enumerate_or_read]),
+        "LockedWhileRun"
+      )
+    end
+
     test "the code before the specification gives gone after a stop of the copy that starts" do
       assert_violates(lazy_bug("today"), "NoGoneWhileBytes")
     end

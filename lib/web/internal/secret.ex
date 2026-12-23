@@ -215,9 +215,10 @@ defmodule Web.Internal.Secret do
     do: %{response | url: url_text(url), body: body(response.body)}
 
   # A stream with no process can have all the bytes of a body in its
-  # struct. A stream with a process has them in the process.
+  # struct, or the enumerable of `ReadableStream.from/1`. A stream with a
+  # process has them in the process.
   defp body(%Web.ReadableStream{lazy: %LazyStream{source: {kind, _bytes}} = lazy} = stream)
-       when kind in [:bytes, :chunk, :view],
+       when kind in [:bytes, :chunk, :view, :enumerable],
        do: %{stream | lazy: %{lazy | source: {kind, @hidden}}}
 
   defp body(body), do: body

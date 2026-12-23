@@ -170,7 +170,7 @@ defmodule Web.StreamPullRulesTest do
 
     test "does not advance the enumerable before a read" do
       counter = :counters.new(1, [])
-      stream = ReadableStream.from(counting_enumerable(counter))
+      stream = ReadableStream.__with_process__(ReadableStream.from(counting_enumerable(counter)))
 
       settle(stream)
       assert :counters.get(counter, 1) == 0

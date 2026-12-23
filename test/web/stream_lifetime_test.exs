@@ -48,7 +48,7 @@ defmodule Web.StreamLifetimeTest do
 
   describe "a readable stream" do
     test "stops after the linger time when it is read to the end" do
-      stream = ReadableStream.from(["a", "b"])
+      stream = ReadableStream.__with_process__(ReadableStream.from(["a", "b"]))
       assert Enum.to_list(stream) == ["a", "b"]
 
       assert Process.alive?(stream.controller_pid)
@@ -62,7 +62,7 @@ defmodule Web.StreamLifetimeTest do
     end
 
     test "gives safe results after it stopped" do
-      stream = ReadableStream.from(["a"])
+      stream = ReadableStream.__with_process__(ReadableStream.from(["a"]))
       assert Enum.to_list(stream) == ["a"]
       assert_down(stream.controller_pid)
 
@@ -122,7 +122,7 @@ defmodule Web.StreamLifetimeTest do
           fn _count -> send(parent, :enumerable_closed) end
         )
 
-      stream = ReadableStream.from(enumerable)
+      stream = ReadableStream.__with_process__(ReadableStream.from(enumerable))
 
       assert Enum.take(stream, 3) == [0, 1, 2]
       assert_receive :enumerable_closed
@@ -442,7 +442,7 @@ defmodule Web.StreamLifetimeTest do
     end
 
     test "rejects when the readable stream stopped" do
-      source = ReadableStream.from(["a"])
+      source = ReadableStream.__with_process__(ReadableStream.from(["a"]))
       assert Enum.to_list(source) == ["a"]
       assert_down(source.controller_pid)
 

@@ -273,7 +273,7 @@ defmodule Web.StreamWorkerTest do
 
       # The stream has the high water mark 0: the enumerable starts at the
       # first read.
-      stream = ReadableStream.from(enumerable)
+      stream = ReadableStream.__with_process__(ReadableStream.from(enumerable))
       reader = ReadableStream.get_reader(stream)
       assert {:ok, %{value: 1}} = ReadableStreamDefaultReader.read_now(reader)
       assert_receive {:enumerator, enumerator}

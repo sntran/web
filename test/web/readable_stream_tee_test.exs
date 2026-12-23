@@ -177,7 +177,7 @@ defmodule Web.ReadableStreamTeeTest do
     end
 
     test "raises for a stream that stopped" do
-      stream = ReadableStream.from([])
+      stream = ReadableStream.__with_process__(ReadableStream.from([]))
       assert Enum.to_list(stream) == []
       assert_down(stream.controller_pid)
 
@@ -287,7 +287,7 @@ defmodule Web.ReadableStreamTeeTest do
     end
 
     test "that a tee completed ignores the messages that come later" do
-      stream = ReadableStream.from(["a"])
+      stream = ReadableStream.__with_process__(ReadableStream.from(["a"]))
       [left, right] = ReadableStream.tee(stream)
       tee = tee_process(stream)
 
@@ -464,7 +464,7 @@ defmodule Web.ReadableStreamTeeTest do
     end
 
     test "stop when the stream ends" do
-      stream = ReadableStream.from(["a", "b"])
+      stream = ReadableStream.__with_process__(ReadableStream.from(["a", "b"]))
       [left, right] = ReadableStream.tee(stream)
       tee = tee_process(stream)
       assert is_pid(tee)
@@ -572,7 +572,7 @@ defmodule Web.ReadableStreamTeeTest do
     end
 
     test "stop when the process that calls tee/1 stops before the branches exist" do
-      stream = ReadableStream.from(["a"])
+      stream = ReadableStream.__with_process__(ReadableStream.from(["a"]))
       test = self()
 
       caller =

@@ -76,7 +76,7 @@ defmodule Web.StreamRulesTest do
 
   describe "a stream process that stopped" do
     test "needs no terminal event, and a second stop has no effect" do
-      stream = ReadableStream.from([1])
+      stream = ReadableStream.__with_process__(ReadableStream.from([1]))
       pid = stream.controller_pid
 
       assert :ok = Web.Stream.stop(pid)
@@ -246,15 +246,27 @@ defmodule Web.StreamRulesTest do
 
     # The stream has the high water mark 0: the enumerable starts at the
     # first read. The read runs in a task, and the test controls the
-    # enumerator.
+    # enumerator. The task reads with a reader: a stream read starts the
+    # stream process, and its enumerator. An enumeration of a stream with
+    # no process runs the enumerable in the task: see
+    # `test/web/readable_stream_from_direct_test.exs`.
     defp read_all_later(stream) do
       Task.async(fn ->
+        reader = ReadableStream.get_reader(stream)
+
         try do
-          {:ok, Enum.to_list(stream)}
-        rescue
-          error -> {:raised, error}
+          {:ok, read_chunks(reader)}
+        catch
+          :exit, error -> {:raised, error}
         end
       end)
+    end
+
+    defp read_chunks(reader) do
+      case await(ReadableStreamDefaultReader.read(reader)) do
+        %{done: true} -> []
+        %{value: chunk} -> [chunk | read_chunks(reader)]
+      end
     end
 
     test "has the error of an enumerator that is killed" do
@@ -264,7 +276,9 @@ defmodule Web.StreamRulesTest do
       # The pull of the stream waits for the enumerator.
       Process.exit(enumerator, :kill)
 
-      assert {:raised, %TypeError{cause: :killed}} = Task.await(read)
+      # The read rejects with the error of the stream: the reason of the
+      # stop of the enumerator.
+      assert Task.await(read) == {:raised, :killed}
     end
 
     test "ends when its enumerator stopped" do
@@ -398,7 +412,7 @@ defmodule Web.StreamRulesTest do
 
     test "that no process awaits ends with no error report when its destination fails" do
       test = self()
-      source = ReadableStream.from(["a", "b"])
+      source = ReadableStream.__with_process__(ReadableStream.from(["a", "b"]))
 
       sink =
         WritableStream.new(%{

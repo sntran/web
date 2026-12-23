@@ -110,6 +110,16 @@ defmodule Web.ExtendableEventTest do
     pid
   end
 
+  # Stops the process of the conn, and then settles the promise of the
+  # handler.
+  defp finish_after_stop(c, name) do
+    ref = Process.monitor(c)
+    assert_receive {:work, ^name, pid}
+    Process.exit(c, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^c, :killed}
+    send(pid, {:do, fn resolve, _reject -> resolve.(nil) end})
+  end
+
   defp inactive?(event) do
     ExtendableEvent.wait_until(event, Promise.resolve(1))
     false
@@ -192,7 +202,7 @@ defmodule Web.ExtendableEventTest do
       fun = fn request, event ->
         send(test, {:signal, request.signal})
         ExtendableEvent.wait_until(event, work(test, :first))
-        Promise.new(fn _resolve, _reject -> :ok end)
+        Promise.then(work(test, :response), fn _value -> Response.new("late") end)
       end
 
       c = call_async(conn(fun))
@@ -205,6 +215,7 @@ defmodule Web.ExtendableEventTest do
       assert Process.alive?(pid)
       send(pid, {:do, fn resolve, _reject -> resolve.(send(test, :worked)) end})
       assert_receive :worked
+      finish(:response)
       Processes.assert_stopped(tracked)
     end
 
@@ -407,13 +418,11 @@ defmodule Web.ExtendableEventTest do
           end
         end)
 
-        send(test, :ready)
-        Promise.new(fn _resolve, _reject -> :ok end)
+        work(test, :response)
       end
 
       c = call_async(conn(fun))
-      assert_receive :ready
-      Process.exit(c, :kill)
+      finish_after_stop(c, :response)
       assert_receive {:listener, listener}
       send(listener, :add)
       finish(:first, fn resolve, _reject -> resolve.(send(test, :worked)) end)
@@ -470,14 +479,13 @@ defmodule Web.ExtendableEventTest do
 
       fun = fn request, event ->
         ExtendableEvent.wait_until(event, read(test, request))
-
-        Promise.new(fn _resolve, _reject -> :ok end)
+        work(test, :response)
       end
 
       # The process of the conn stops during the read.
       c = call_async(conn(fun, body: "abc", reads: [:pause]))
       assert_receive {PlugAdapter, :paused, ^c}
-      Process.exit(c, :kill)
+      finish_after_stop(c, :response)
       assert_receive {:read, {:rejected, %TypeError{}}}
       Processes.assert_stopped(tracked)
     end
@@ -573,9 +581,10 @@ defmodule Web.ExtendableEventTest do
               list_of(tuple({member_of([:fulfil, :reject, :raise, :handled]), boolean()}),
                 max_length: 4
               ),
-            order <- member_of([:in_order, :reverse])
+            order <- member_of([:in_order, :reverse]),
+            late <- member_of([:first, :last])
           ) do
-        {exchange, works, order}
+        {exchange, works, order, late}
       end
     end
 
@@ -591,7 +600,7 @@ defmodule Web.ExtendableEventTest do
       end
     end
 
-    defp respond(exchange, test) do
+    defp respond(exchange, run, test) do
       case exchange do
         :bytes ->
           Response.new("bytes")
@@ -612,17 +621,30 @@ defmodule Web.ExtendableEventTest do
         :raise ->
           raise "handler"
 
+        # A late response, with a stream body.
         :gone ->
-          send(test, :ready)
-          Promise.new(fn _resolve, _reject -> :ok end)
+          source = %{cancel: fn _reason -> send(test, {:canceled, run}) end}
+
+          Promise.then(work(test, {run, :late}), fn _value ->
+            Response.new(ReadableStream.new(source))
+          end)
       end
+    end
+
+    # The promise of the handler keeps the event, and the plug cancels the
+    # body of its response.
+    defp finish_late(run, handler, event) do
+      assert Process.alive?(handler)
+      refute inactive?(event)
+      finish({run, :late})
+      assert_receive {:canceled, ^run}
     end
 
     property "the event is active until the last promise settles, and each unhandled " <>
                "rejection has one report" do
       test = self()
 
-      check all({exchange, works, order} <- event_case(), max_runs: 60) do
+      check all({exchange, works, order, late} <- event_case(), max_runs: 60) do
         run = make_ref()
         works = Enum.with_index(works)
 
@@ -635,7 +657,7 @@ defmodule Web.ExtendableEventTest do
             if outcome == :handled, do: Promise.catch(promise, fn _reason -> :ok end)
           end
 
-          respond(exchange, test)
+          respond(exchange, run, test)
         end
 
         # The process of the capture starts first: it is not a process of the
@@ -646,14 +668,16 @@ defmodule Web.ExtendableEventTest do
           assert_receive {:event, ^run, handler, event}
 
           if exchange == :gone do
-            assert_receive :ready
+            ref = Process.monitor(c)
             Process.exit(c, :kill)
+            assert_receive {:DOWN, ^ref, :process, ^c, :killed}
           else
             assert_receive {:called, ^c, result}
             assert outcome(result) == exchange
           end
 
           works = if order == :reverse, do: Enum.reverse(works), else: works
+          if {exchange, late} == {:gone, :first}, do: finish_late(run, handler, event)
 
           for {{outcome, more?}, index} <- works do
             assert Process.alive?(handler)
@@ -664,6 +688,7 @@ defmodule Web.ExtendableEventTest do
             if more?, do: finish({:more, name})
           end
 
+          if {exchange, late} == {:gone, :last}, do: finish_late(run, handler, event)
           Processes.assert_stopped(tracked)
           assert inactive?(event)
         end)

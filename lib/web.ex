@@ -85,6 +85,13 @@ defmodule Web do
       # Bandit, with no Phoenix.
       children = [{Bandit, plug: {Web, MyApp}, port: 4000}]
 
+  A handler can also be a function with the arguments of `c:fetch/2`. Thus a
+  controller of Phoenix can send a `Web.Response`:
+
+      def show(conn, _params) do
+        Web.call(conn, fn _request, _event -> Web.Response.new("Hello") end)
+      end
+
   Each request runs in a new process. The request has:
 
     * the URL of `Plug.Conn.request_url/1`, also under `forward`;
@@ -99,7 +106,9 @@ defmodule Web do
       no process until a stream read needs one: a body function, such as
       `Web.Request.text/1`, reads the conn in the process of its promise.
       A reader, a pipe, and `Web.ReadableStream.tee/1` start the process.
-      The body can come before the plug `Plug.Parsers`, which reads it;
+      The plug `Plug.Parsers` reads the body of a form: after it, for
+      example in a controller of Phoenix, the body of the request has no
+      bytes, and `conn.body_params` has the fields;
     * a signal that aborts when the response is not complete: the client
       went away, the handler failed, or the process of the conn stopped.
       Plug tells the plug that the client went away only at a read or a
@@ -111,9 +120,13 @@ defmodule Web do
   the chunk.
 
   The process of the request stops after the response, and the promises of
-  the handler stop with it. For work that must continue, give its promise to
-  `Web.ExtendableEvent.wait_until/2`, as `event.waitUntil(promise)` of a
-  Service Worker and `ctx.waitUntil(promise)` of Cloudflare Workers:
+  the handler stop with it. When the client goes away before the response,
+  the process stays until the promise that `c:fetch/2` gave settles, as the
+  promise of `respondWith()` in a Service Worker, and then cancels the body
+  of the late response. Use `request.signal` to stop such work. For work
+  that must continue, give its promise to `Web.ExtendableEvent.wait_until/2`,
+  as `event.waitUntil(promise)` of a Service Worker and
+  `ctx.waitUntil(promise)` of Cloudflare Workers:
 
       defmodule MyApp.Visits do
         use Web
@@ -150,9 +163,14 @@ defmodule Web do
       plug Web, MyApp.Hello
       plug MyAppWeb.Router
 
-  The next plug cannot read the part of the body of the request that the
-  handler read. A stream can read one part more than its reader takes. Thus
-  read the body only for a request that the handler takes.
+  Read the body only for a request that the handler takes. The next plug
+  cannot read the bytes that the handler read: a `nil` after a read of bytes
+  is a failure of the handler.
+
+  A handler is not a guard for the next plug. The URL Standard and Plug read
+  some paths in a different way: for `/%61dmin`, `//admin`, and `/admin/`,
+  the path of the URL has the same text, and a router of Plug finds the
+  route `/admin`. Put a check of the access in the pipeline of the router.
 
   When there is no next plug, for example under `forward` or with
   `{Bandit, plug: {Web, MyApp}}`, no plug sends a response: the server raises
@@ -167,6 +185,12 @@ defmodule Web do
     * A request with no host (HTTP/1.0 permits it), or with a host that
       changes the URL or that the URL parser refuses, such as `1.2.3.999`,
       gets the status 400. The client is at fault.
+    * A request with a path or a query that the URL parser changes gets the
+      status 400: `/x/../admin` or `/x/%2e%2e/admin`, for which the parser
+      gives `/admin`, and a path with a `\\` or a `#`. Plug keeps these
+      paths. Thus a plug before the handler, for example a check of
+      `/admin`, and the next plug never see a different path. The usual
+      clients resolve such a path before they send it.
 
   A failure of the handler is a failure of the plug: the plug raises the
   error, and the server sends a response of status 500, or
@@ -396,24 +420,36 @@ defmodule Web do
     alias Web.Internal.PlugExchange
 
     @doc """
-    Returns the handler of the plug, as `c:Plug.init/1`. See "Handlers".
+    Returns the handler of the plug, as `c:Plug.init/1`: a module with the
+    callback `c:fetch/2`, or a function with the same arguments. See
+    "Handlers".
     """
-    @spec init(module()) :: module()
-    def init(handler) when is_atom(handler), do: handler
+    @spec init(handler) :: handler
+          when handler:
+                 module()
+                 | (Web.Request.t(), Web.ExtendableEvent.t() ->
+                      Web.Response.t() | nil | Web.Promise.t())
+    def init(handler) when is_atom(handler) or is_function(handler, 2), do: handler
 
     def init(handler) do
       raise ArgumentError,
-            "The handler of the plug Web must be a module, got: #{inspect(handler)}"
+            "The handler of the plug Web must be a module, or a function with 2 arguments, " <>
+              "got: #{inspect(handler)}"
     end
 
     @doc """
-    Sends the request of `conn` to the callback `c:fetch/2` of `handler`,
-    and sends its response, as `c:Plug.call/2`. Returns the conn, halted.
-    When the handler gives `nil`, sends nothing, and returns the conn for
-    the next plug. See "Handlers".
+    Sends the request of `conn` to the callback `c:fetch/2` of `handler`, or
+    to the function `handler`, and sends its response, as `c:Plug.call/2`.
+    Returns the conn, halted. When the handler gives `nil`, sends nothing,
+    and returns the conn for the next plug. See "Handlers".
     """
-    @spec call(Plug.Conn.t(), module()) :: Plug.Conn.t()
-    def call(%Plug.Conn{} = conn, handler) when is_atom(handler),
+    @spec call(
+            Plug.Conn.t(),
+            module()
+            | (Web.Request.t(), Web.ExtendableEvent.t() ->
+                 Web.Response.t() | nil | Web.Promise.t())
+          ) :: Plug.Conn.t()
+    def call(%Plug.Conn{} = conn, handler) when is_atom(handler) or is_function(handler, 2),
       do: PlugExchange.run(conn, handler)
   end
 

@@ -76,10 +76,13 @@ VARIABLES
     pending,    \* the number of lifetime promises that did not settle
     listeners,  \* the abort listeners: "none", "running", or "done"
     told,       \* TRUE after W told H to stop
-    refused     \* TRUE after W refused a promise of code that uses the event
+    refused,    \* TRUE after W refused a promise of code that uses the event
+    outcome     \* the outcome of the handler: "none" (not yet), "given" (a
+                \* failure, `nil`, or a body of bytes), or its stream body:
+                \* "open", "ended", or "canceled"
 
 \* The variables of the event.
-event == <<killed, calls, pending, listeners, told, refused>>
+event == <<killed, calls, pending, listeners, told, refused, outcome>>
 
 vars == <<c, alive, h, w, wEnd, signal, client, heads, clientEnd, reqLeft,
           read, resKind, resFails, resLeft, inflight, cancel, msg, endSent, event>>
@@ -114,6 +117,7 @@ Init ==
     /\ listeners = "none"
     /\ told = FALSE
     /\ refused = FALSE
+    /\ outcome = "none"
 
 -----------------------------------------------------------------------------
 \* The client and the server
@@ -208,18 +212,36 @@ ReadEnds ==
 -----------------------------------------------------------------------------
 \* H
 
-\* `fetch/2` gives a response. Its body has all its bytes, or is a stream
-\* that can error at its end.
+\* `fetch/2` gives a response, or its promise fulfils with it. Its body has
+\* all its bytes, or is a stream that can error at its end. This also occurs
+\* after the stop of C: the promise is a lifetime promise of the event, and
+\* the pump then cancels the late stream body. With the bug "drop_late", H
+\* does not cancel it.
 Respond ==
     /\ h = "handler"
     /\ read /= "h"
     /\ \E kind \in {"bytes", "stream"}, fails \in BOOLEAN :
           /\ resKind' = kind
           /\ resFails' = (kind = "stream" /\ fails)
-          /\ h' = IF kind = "stream" THEN "pump" ELSE "wait"
+          /\ h' = IF kind = "stream" /\ (alive \/ Bug /= "drop_late")
+                  THEN "pump"
+                  ELSE "wait"
+          /\ outcome' = IF kind = "stream" THEN "open" ELSE "given"
     /\ msg' = "head"
     /\ UNCHANGED <<c, alive, w, wEnd, signal, client, heads, clientEnd, reqLeft,
-                   read, resLeft, inflight, cancel, endSent, event>>
+                   read, resLeft, inflight, cancel, endSent>>
+    /\ UNCHANGED <<killed, calls, pending, listeners, told, refused>>
+
+\* The bug "stop_with_conn": H does not wait for the promise of the handler
+\* after the stop of C.
+GiveUp ==
+    /\ Bug = "stop_with_conn"
+    /\ h = "handler"
+    /\ read /= "h"
+    /\ ~alive
+    /\ h' = "wait"
+    /\ UNCHANGED <<c, alive, w, wEnd, signal, client, heads, clientEnd, reqLeft,
+                   read, resKind, resFails, resLeft, inflight, cancel, msg, endSent, event>>
 
 \* `fetch/2` gives `nil`: the next plug gets the conn.
 Pass ==
@@ -227,8 +249,10 @@ Pass ==
     /\ read /= "h"
     /\ h' = "wait"
     /\ msg' = "next"
+    /\ outcome' = "given"
     /\ UNCHANGED <<c, alive, w, wEnd, signal, client, heads, clientEnd, reqLeft,
-                   read, resKind, resFails, resLeft, inflight, cancel, endSent, event>>
+                   read, resKind, resFails, resLeft, inflight, cancel, endSent>>
+    /\ UNCHANGED <<killed, calls, pending, listeners, told, refused>>
 
 \* `fetch/2` raises, or its promise rejects.
 Raise ==
@@ -236,8 +260,10 @@ Raise ==
     /\ read /= "h"
     /\ h' = "wait"
     /\ msg' = "failure"
+    /\ outcome' = "given"
     /\ UNCHANGED <<c, alive, w, wEnd, signal, client, heads, clientEnd, reqLeft,
-                   read, resKind, resFails, resLeft, inflight, cancel, endSent, event>>
+                   read, resKind, resFails, resLeft, inflight, cancel, endSent>>
+    /\ UNCHANGED <<killed, calls, pending, listeners, told, refused>>
 
 \* H stops before its end, for example when a process kills it. Its
 \* messages stay in the mailbox of C, before the message of its stop.
@@ -249,7 +275,7 @@ StopH ==
     /\ pending' = 0
     /\ UNCHANGED <<c, alive, w, wEnd, signal, client, heads, clientEnd, reqLeft,
                    read, resKind, resFails, resLeft, inflight, cancel, msg, endSent,
-                   calls, listeners, told, refused>>
+                   calls, listeners, told, refused, outcome>>
 
 \* The pump sends the next chunk of the stream body.
 PumpChunk ==
@@ -277,8 +303,10 @@ PumpEnd ==
     /\ msg' = IF resFails THEN "error" ELSE "end"
     /\ endSent' = ~resFails
     /\ h' = "wait"
+    /\ outcome' = "ended"
     /\ UNCHANGED <<c, alive, w, wEnd, signal, client, heads, clientEnd, reqLeft,
-                   read, resKind, resFails, resLeft, inflight, cancel, event>>
+                   read, resKind, resFails, resLeft, inflight, cancel>>
+    /\ UNCHANGED <<killed, calls, pending, listeners, told, refused>>
 
 \* C told H to stop the stream body, or C stopped: the pump cancels the
 \* stream body, and stops. A read of the source of the stream body does not
@@ -287,8 +315,10 @@ PumpStops ==
     /\ h = "pump"
     /\ (cancel \/ ~alive)
     /\ h' = "wait"
+    /\ outcome' = "canceled"
     /\ UNCHANGED <<c, alive, w, wEnd, signal, client, heads, clientEnd, reqLeft,
-                   read, resKind, resFails, resLeft, inflight, cancel, msg, endSent, event>>
+                   read, resKind, resFails, resLeft, inflight, cancel, msg, endSent>>
+    /\ UNCHANGED <<killed, calls, pending, listeners, told, refused>>
 
 \* The exchange ended, or C stopped: H tells W that it is idle. With the bug
 \* "stop_at_end", H stops.
@@ -321,7 +351,7 @@ WaitUntil ==
        ELSE refused' = (refused \/ ~killed) /\ UNCHANGED pending
     /\ UNCHANGED <<c, alive, h, w, wEnd, signal, client, heads, clientEnd, reqLeft, read,
                    resKind, resFails, resLeft, inflight, cancel, msg, endSent, killed,
-                   listeners, told>>
+                   listeners, told, outcome>>
 
 \* A lifetime promise fulfils, rejects, or stops. A promise that reads the
 \* body of the request does not settle before the answer.
@@ -330,7 +360,7 @@ Settle ==
     /\ pending' = pending - 1
     /\ UNCHANGED <<c, alive, h, w, wEnd, signal, client, heads, clientEnd, reqLeft, read,
                    resKind, resFails, resLeft, inflight, cancel, msg, endSent, killed,
-                   calls, listeners, told, refused>>
+                   calls, listeners, told, refused, outcome>>
 
 \* The new process runs the abort listeners. They are code of the user.
 StartListeners ==
@@ -340,14 +370,14 @@ StartListeners ==
     /\ listeners' = "running"
     /\ UNCHANGED <<c, alive, h, w, wEnd, signal, client, heads, clientEnd, reqLeft, read,
                    resKind, resFails, resLeft, inflight, cancel, msg, endSent, killed,
-                   calls, pending, told, refused>>
+                   calls, pending, told, refused, outcome>>
 
 EndListeners ==
     /\ listeners = "running"
     /\ listeners' = "done"
     /\ UNCHANGED <<c, alive, h, w, wEnd, signal, client, heads, clientEnd, reqLeft, read,
                    resKind, resFails, resLeft, inflight, cancel, msg, endSent, killed,
-                   calls, pending, told, refused>>
+                   calls, pending, told, refused, outcome>>
 
 -----------------------------------------------------------------------------
 \* C
@@ -392,24 +422,25 @@ TakeHead ==
                    inflight, endSent, event>>
 
 \* The handler gave no response: C sends nothing, and the next plug gets the
-\* conn. After the failure of a read, C raises the error of the read. With
-\* the bug "pass_aborts", C aborts the signal. With the bug
-\* "pass_after_failed_read", the next plug gets a conn with no client.
+\* conn. After the failure of a read, C raises the error of the read. After a
+\* read, the next plug cannot get the complete body: a failure of the
+\* handler. With the bug "pass_aborts", C aborts the signal. With the bug
+\* "pass_after_failed_read", the next plug gets a conn with no client. With
+\* the bug "pass_after_read", it gets a part of the body.
 TakeNext ==
     /\ alive
     /\ c \in {"waiting", "gone"}
     /\ msg = "next"
     /\ msg' = "none"
-    /\ wEnd' = TRUE
-    /\ IF c = "waiting" \/ Bug = "pass_after_failed_read"
+    /\ IF /\ c = "waiting" \/ Bug = "pass_after_failed_read"
+          /\ reqLeft = ReqChunks \/ Bug = "pass_after_read"
        THEN /\ c' = "next"
+            /\ wEnd' = TRUE
             /\ signal' = IF Bug = "pass_aborts" THEN "aborted" ELSE signal
-            /\ UNCHANGED cancel
-       ELSE /\ c' = "failed"
-            /\ signal' = Aborted
-            /\ cancel' = TRUE
-    /\ UNCHANGED <<alive, h, w, client, heads, clientEnd, reqLeft, read, resKind,
-                   resFails, resLeft, inflight, endSent, event>>
+            /\ UNCHANGED <<cancel, heads, clientEnd>>
+       ELSE Fail
+    /\ UNCHANGED <<alive, h, w, client, reqLeft, read, resKind, resFails, resLeft,
+                   inflight, endSent, event>>
 
 \* The handler failed before the head.
 TakeFailure ==
@@ -538,7 +569,7 @@ TellStop ==
     /\ told' = TRUE
     /\ UNCHANGED <<c, alive, h, w, wEnd, signal, client, heads, clientEnd, reqLeft, read,
                    resKind, resFails, resLeft, inflight, cancel, msg, endSent, killed,
-                   calls, pending, listeners, refused>>
+                   calls, pending, listeners, refused, outcome>>
 
 \* W stops after H, when the exchange ended.
 EndW ==
@@ -560,7 +591,7 @@ Done == Finished /\ UNCHANGED vars
 Next ==
     \/ ClientLeaves \/ StopC
     \/ AskRead \/ ServeRead \/ ReadFails \/ ReadGone \/ ReadEnds
-    \/ Respond \/ Pass \/ Raise \/ StopH \/ PumpChunk \/ PumpEnd \/ PumpStops \/ EndH \/ StopIdle
+    \/ Respond \/ GiveUp \/ Pass \/ Raise \/ StopH \/ PumpChunk \/ PumpEnd \/ PumpStops \/ EndH \/ StopIdle
     \/ WaitUntil \/ Settle \/ StartListeners \/ EndListeners
     \/ TakeHead \/ TakeNext \/ TakeFailure \/ DownBeforeHead \/ TakeChunk \/ TakeEnd \/ TakeError
     \/ DownWhileStreaming
@@ -613,6 +644,7 @@ TypeOK ==
     /\ listeners \in {"none", "running", "done"}
     /\ told \in BOOLEAN
     /\ refused \in BOOLEAN
+    /\ outcome \in {"none", "given", "open", "ended", "canceled"}
 
 \* C sends one head at most.
 OneHead == heads <= 1
@@ -636,8 +668,13 @@ AbortWhenIncomplete ==
 \* server stops C.
 HandlerFirst == c \in {"done", "next", "failed"} => h /= "handler"
 
-\* The next plug gets a conn with no response, and the signal is open.
-NextGetsConn == c = "next" => (heads = 0 /\ signal = "open")
+\* The next plug gets a conn with no response and the complete body, and the
+\* signal is open.
+NextGetsConn == c = "next" => (heads = 0 /\ signal = "open" /\ reqLeft = ReqChunks)
+
+\* H waits for the outcome of the handler, also after the stop of C, and no
+\* stream body stays open: a write to it would wait with no end.
+OutcomeTaken == h = "idle" => outcome \notin {"none", "open"}
 
 \* Each read of the body of the request gets an answer: a chunk, the end, or
 \* an error. C reads also while it sends the response, and a read after the

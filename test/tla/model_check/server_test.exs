@@ -59,6 +59,18 @@ defmodule Web.TLA.ModelCheck.ServerTest do
       assert_violates(check_exchange(bug("pass_after_failed_read")), "NextGetsConn")
     end
 
+    test "a conn that goes to the next plug after a read of the body is found" do
+      assert_violates(check_exchange(bug("pass_after_read")), "NextGetsConn")
+    end
+
+    test "a handler process that does not wait for the promise of the handler is found" do
+      assert_violates(check_exchange(bug("stop_with_conn")), "OutcomeTaken")
+    end
+
+    test "a late stream body that no process cancels is found" do
+      assert_violates(check_exchange(bug("drop_late")), "OutcomeTaken")
+    end
+
     test "a read of a lifetime promise that waits for the stop of the handler is found" do
       assert_violates(
         check_exchange(bug("read_waits_for_handler")),

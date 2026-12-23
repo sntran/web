@@ -52,6 +52,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     alias Web.ReadableStreamDefaultReader
     alias Web.TypeError
     alias Web.URL
+    alias Web.URL.Encoding
 
     # The forbidden methods of the Fetch Standard: a request cannot have
     # them.
@@ -73,7 +74,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     Returns the conn, halted, with its response sent. When the handler gives
     `nil`, returns the conn for the next plug.
     """
-    def run(%Conn{} = conn, handler) when is_atom(handler) do
+    def run(%Conn{} = conn, handler) when is_atom(handler) or is_function(handler, 2) do
       if String.upcase(conn.method) in @forbidden_methods do
         refuse(conn, 501)
       else
@@ -94,6 +95,11 @@ if Code.ensure_loaded?(Plug.Conn) do
     # request with no field `Host`), that has a character of `@host_ends`,
     # or that the URL parser refuses, gives `nil`. An IPv6 address of
     # `Plug.Test` has no brackets.
+    #
+    # The URL parser also changes some paths: it takes the segments `..` and
+    # `%2e%2e` away, a `\\` is a `/`, and a `#` ends the path. Plug does not.
+    # Such a request gives `nil`: a plug before or after this one, for
+    # example a check of `/admin`, must see the same path as the handler.
     defp request_url(%Conn{host: host} = conn) do
       if host != "" and not String.contains?(host, @host_ends) do
         host =
@@ -101,9 +107,24 @@ if Code.ensure_loaded?(Plug.Conn) do
             do: "[#{host}]",
             else: host
 
-        URL.parse(Conn.request_url(%{conn | host: host}))
+        url = URL.parse(Conn.request_url(%{conn | host: host}))
+        if url && same_target?(conn, url), do: url
       end
     end
+
+    # TRUE when the URL has the path and the query of the conn. The URL
+    # parser can percent-encode a character: that does not change them. A
+    # `#` in the path or in the query starts the fragment, and changes them.
+    defp same_target?(conn, url) do
+      query = if conn.query_string == "", do: "", else: "?" <> conn.query_string
+
+      same_text?(conn.request_path, URL.pathname(url)) and same_text?(query, URL.search(url))
+    end
+
+    defp same_text?(text, text), do: true
+
+    defp same_text?(text, url_text),
+      do: Encoding.percent_decode(text) == Encoding.percent_decode(url_text)
 
     # -------------------------------------------------------------------------
     # C
@@ -127,7 +148,10 @@ if Code.ensure_loaded?(Plug.Conn) do
         h: h,
         h_monitor: h_monitor,
         phase: :head,
-        gone: nil
+        # The error of a read that failed, or `nil`.
+        gone: nil,
+        # TRUE after a read took bytes of the body of the request.
+        read?: false
       }
       |> loop()
       |> finish()
@@ -186,11 +210,21 @@ if Code.ensure_loaded?(Plug.Conn) do
       {:stream, conn} -> loop(%{s | conn: conn, phase: :body})
     end
 
-    # The handler gave no response: the conn goes to the next plug, with the
-    # part of the body that no read took. After the failure of a read, there
-    # is no client.
+    # The handler gave no response: the conn goes to the next plug. After the
+    # failure of a read, there is no client. After a read, the next plug
+    # cannot get the complete body: this is an error, as for a `fetch` of a
+    # request with a used body. With no error, the next plug would get a body
+    # that looks complete.
     defp take_next(%{gone: {kind, reason, stacktrace}} = s),
       do: {:raise, s, kind, reason, stacktrace}
+
+    defp take_next(%{read?: true} = s) do
+      message =
+        "The handler gave nil after a read of the body of the request: " <>
+          "the next plug cannot read the body."
+
+      {:raise, s, :error, %TypeError{message: message}, []}
+    end
 
     defp take_next(s), do: {:next, s}
 
@@ -237,11 +271,11 @@ if Code.ensure_loaded?(Plug.Conn) do
       case Conn.read_body(s.conn, read_body_options()) do
         {:ok, data, conn} ->
           answer(reply, {:ok, data})
-          %{s | conn: conn}
+          %{s | conn: conn, read?: s.read? or data != ""}
 
         {:more, data, conn} ->
           answer(reply, {:more, data})
-          %{s | conn: conn}
+          %{s | conn: conn, read?: s.read? or data != ""}
 
         {:error, :timeout} ->
           read_failed(s, reply, :error, %Plug.TimeoutError{}, [])
@@ -565,16 +599,19 @@ if Code.ensure_loaded?(Plug.Conn) do
       outcome =
         try do
           request = request(init, signal, s)
-          {:fulfilled, handler.fetch(request, event)}
+          {:fulfilled, call(handler, request, event)}
         catch
           kind, reason -> {:failure, kind, reason, __STACKTRACE__}
         end
 
-      outcome |> settle(s) |> respond(s)
+      outcome |> settle() |> respond(s)
       # H did all its work, and the exchange ended. It stays until W tells it
       # to stop, because it owns the promises of the event.
       Lifetime.finish({w, exchange})
     end
+
+    defp call(handler, request, event) when is_atom(handler), do: handler.fetch(request, event)
+    defp call(handler, request, event), do: handler.(request, event)
 
     defp request(init, signal, s) do
       body = if init.body?, do: request_body(s)
@@ -637,26 +674,24 @@ if Code.ensure_loaded?(Plug.Conn) do
     defp error_text(reason) when is_exception(reason), do: Exception.message(reason)
     defp error_text(reason), do: inspect(reason)
 
-    # The outcome of the handler. A promise gives its outcome. When C stops
-    # first, H does not wait for the promise.
-    defp settle({:fulfilled, %Web.Promise{state: {status, _value} = outcome}}, _s)
+    # The outcome of the handler. A promise gives its outcome. The promise is
+    # a lifetime promise of the event, as the promise of `respondWith()` in
+    # the Service Workers Standard: H also waits for it after the stop of C,
+    # and then cancels the body of the late response (see `pump/2`).
+    defp settle({:fulfilled, %Web.Promise{state: {status, _value} = outcome}})
          when status in [:fulfilled, :rejected],
          do: outcome
 
-    defp settle({:fulfilled, %Web.Promise{pid: pid} = promise}, s) when is_pid(pid) do
+    defp settle({:fulfilled, %Web.Promise{pid: pid} = promise}) when is_pid(pid) do
       ref = Web.Promise.__subscribe__(promise)
-      c_monitor = s.c_monitor
 
       receive do
         {:web_promise, ^ref, outcome} -> outcome
         {:DOWN, ^ref, :process, _pid, _reason} -> Web.Promise.wait(promise)
-        {:DOWN, ^c_monitor, :process, _pid, _reason} -> :gone
       end
     end
 
-    defp settle(outcome, _s), do: outcome
-
-    defp respond(:gone, _s), do: :ok
+    defp settle(outcome), do: outcome
 
     defp respond({:failure, kind, reason, stacktrace}, s) do
       send(s.exchange, {s.exchange, :failure, kind, reason, stacktrace})

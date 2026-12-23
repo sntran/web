@@ -247,13 +247,47 @@ defmodule Web.ServerPlugTest do
   end
 
   describe "the plug" do
-    test "init/1 gives the handler, and refuses a value that is not a module" do
+    test "init/1 gives the handler, and refuses a value that is not a handler" do
       assert Web.init(Handler) == Handler
+      assert Web.init(&Handler.fetch/2) == (&Handler.fetch/2)
 
       # `Process.get/2` hides the value from the type checker, which finds
       # that this call can only raise.
-      options = Process.get(:no_key, handler: Handler)
-      assert_raise ArgumentError, ~r/must be a module/, fn -> Web.init(options) end
+      for value <- [[handler: Handler], fn _request -> nil end] do
+        options = Process.get(:no_key, value)
+
+        assert_raise ArgumentError, ~r/must be a module, or a function/, fn ->
+          Web.init(options)
+        end
+      end
+    end
+
+    # A controller of Phoenix gets the conn after `Plug.Parsers`.
+    test "a function is a handler, also after Plug.Parsers", %{tracked: tracked} do
+      conn = conn(:post, "/hello", nil, body: "a=1")
+      conn = put_headers(conn, [{"content-type", "application/x-www-form-urlencoded"}])
+      conn = Plug.Parsers.call(conn, Plug.Parsers.init(parsers: [:urlencoded]))
+
+      conn =
+        Web.call(conn, fn request, event ->
+          assert event.type == "fetch"
+          assert await(Request.text(request)) == ""
+          Response.new("#{conn.body_params["a"]} #{URL.pathname(URL.parse(request.url))}")
+        end)
+
+      assert {conn.status, conn.resp_body, conn.halted} == {200, "1 /hello", true}
+      assert_end(tracked)
+    end
+
+    defmodule FunctionPipeline do
+      use Plug.Builder
+      plug(Web, &Handler.fetch/2)
+    end
+
+    test "a pipeline takes a function of a module", %{tracked: tracked} do
+      conn = conn(:get, "/", fn _request, _event -> Response.new("function") end)
+      assert FunctionPipeline.call(conn, []).resp_body == "function"
+      assert_end(tracked)
     end
 
     test "use Web gives the behaviour Web" do
@@ -348,6 +382,91 @@ defmodule Web.ServerPlugTest do
 
       assert log == ""
       refute_received :called
+    end
+
+    # A check of the path in a plug before the handler, and the route of the
+    # next plug, use the path of the conn.
+    test "a path or a query that the URL parser changes gets the status 400, with no call of the handler" do
+      test = self()
+      fun = fn _request, _info -> send(test, :called) end
+
+      targets = [
+        {"/x/../admin", ""},
+        {"/x/%2e%2E/admin", ""},
+        {"/x/.%2e/admin", ""},
+        {"/./admin", ""},
+        {"/admin/.", ""},
+        {"/admin/..", ""},
+        {"/x\\..\\admin", ""},
+        {"/admin\\x", ""},
+        {"/ad\tmin", ""},
+        {"/admin ", ""},
+        {"/admin#x", ""},
+        {"/admin?x", ""},
+        {"*", ""},
+        {"/admin", "a=1#b"},
+        {"/admin", "a=\n1"}
+      ]
+
+      log =
+        capture_log(fn ->
+          for {path, query} <- targets do
+            conn = :get |> conn("/", fun) |> Map.merge(%{request_path: path, query_string: query})
+            conn = call(conn)
+            assert {path, conn.status, conn.halted} == {path, 400, true}
+          end
+        end)
+
+      assert log == ""
+      refute_received :called
+    end
+
+    test "a path and a query that the URL parser only percent-encodes go to the handler" do
+      test = self()
+      fun = fn request, _info -> tell(test, {:url, Request.url(request)}) end
+
+      targets = [
+        {"/%61dmin", "", "/%61dmin"},
+        {"//admin//x/", "", "//admin//x/"},
+        {"/..x/x../...", "", "/..x/x../..."},
+        {"/%2e%2ex/%2F..", "", "/%2e%2ex/%2F.."},
+        {"/%zz%", "", "/%zz%"},
+        {"/é \"x", "", "/%C3%A9%20%22x"},
+        {"/a", "q=../\\'\"é", "/a?q=../\\%27%22%C3%A9"},
+        {"/a", "/../b", "/a?/../b"}
+      ]
+
+      for {path, query, target} <- targets do
+        conn = :get |> conn("/", fun) |> Map.merge(%{request_path: path, query_string: query})
+        assert call(conn).status == 200
+        assert_received {:url, url}
+        assert url == "http://www.example.com" <> target
+      end
+    end
+
+    property "the handler gets the path of the conn, or no call" do
+      test = self()
+      fun = fn request, _info -> tell(test, {:path, URL.pathname(URL.parse(request.url))}) end
+
+      part =
+        member_of(["/", ".", "..", "%2e", "%2E", "a", "%61", "%2f", "\\", "#", "é", " ", "%"])
+
+      check all(parts <- list_of(part, max_length: 6), max_runs: 200) do
+        path = "/" <> Enum.join(parts)
+        conn = :get |> conn("/", fun) |> Map.put(:request_path, path) |> call()
+
+        dots? = path |> String.split("/") |> Enum.any?(&(&1 =~ ~r/\A(\.|%2e){1,2}\z/i))
+
+        if dots? or path =~ ~r/[\\#]| \z/ do
+          assert conn.status == 400
+          refute_received {:path, _path}
+        else
+          assert conn.status == 200
+          assert_received {:path, url_path}
+          encoded = path |> String.replace("é", "%C3%A9") |> String.replace(" ", "%20")
+          assert url_path == encoded
+        end
+      end
     end
   end
 
@@ -778,25 +897,36 @@ defmodule Web.ServerPlugTest do
       assert_end(tracked)
     end
 
-    test "after a read: the next plug gets the part of the body that no read took",
-         %{tracked: tracked} do
+    test "after a read of a part of the body is a failure", %{tracked: tracked} do
       set_env(:read_body_options, length: 2, read_length: 2)
       test = self()
 
       fun = fn request, _event ->
+        watch_signal(request, test)
         reader = ReadableStream.get_reader(request.body)
         %{value: chunk} = await(ReadableStreamDefaultReader.read(reader))
         send(test, {:read, Uint8Array.to_binary(chunk)})
         nil
       end
 
-      # The stream of the body reads one more part than the reader asks for.
-      assert "page:" <> rest =
-               Pipeline.call(conn(:post, "/", fun, body: "abcdefgh"), []).resp_body
-
+      conn = conn(:post, "/", fun, body: "abcdefgh")
+      error = assert_raise Plug.Conn.WrapperError, fn -> Pipeline.call(conn, []) end
+      assert %TypeError{message: message} = error.reason
+      assert message =~ "gave nil after a read of the body"
       assert_received {:read, "ab"}
-      assert String.ends_with?("cdefgh", rest)
-      assert rest != ""
+      assert_receive :aborted
+      refute_received {PlugAdapter, :head, _status}
+      assert_end(tracked)
+    end
+
+    test "after a read of an empty body gives the conn", %{tracked: tracked} do
+      fun = fn request, _event ->
+        assert await(Request.text(request)) == ""
+        nil
+      end
+
+      conn = conn(:post, "/", fun, headers: [{"transfer-encoding", "chunked"}])
+      assert Pipeline.call(conn, []).resp_body == "page:"
       assert_end(tracked)
     end
 
@@ -889,17 +1019,92 @@ defmodule Web.ServerPlugTest do
       stopped(tracked)
     end
 
-    test "of the conn during a promise stops the handler process", %{tracked: tracked} do
+    # The promise is a lifetime promise of the event, as the promise of
+    # `respondWith()`: the handler process waits for it.
+    test "of the conn during a promise: the handler process waits for the promise, " <>
+           "and cancels a late stream body",
+         %{tracked: tracked} do
       test = self()
 
-      fun = fn _request, _info ->
-        send(test, {:handler, self()})
-        Promise.new(fn _resolve, _reject -> :ok end)
+      fun = fn request, _info ->
+        watch_signal(request, test)
+        {promise, resolve, _reject} = Promise.with_resolvers()
+        send(test, {:handler, self(), resolve})
+        promise
+      end
+
+      stream = fn ->
+        Response.new(
+          ReadableStream.new(%{cancel: fn reason -> send(test, {:cancel, reason}) end})
+        )
+      end
+
+      for late <- [stream, fn -> Response.new("late") end, fn -> nil end, fn -> :no_response end] do
+        c = call_async(conn(:get, "/", fun))
+        assert_receive {:handler, h, resolve}
+        Process.exit(c, :kill)
+        assert_receive :aborted
+        assert Process.alive?(h)
+        resolve.(late.())
+        if late == stream, do: assert_receive({:cancel, %DOMException{name: "AbortError"}})
+        await_exchange_stop(tracked)
+      end
+
+      stopped(tracked)
+    end
+
+    test "of the conn: a write to the stream of a late response fails", %{tracked: tracked} do
+      test = self()
+
+      fun = fn _request, event ->
+        %{readable: readable, writable: writable} = TransformStream.new()
+        {promise, resolve, _reject} = Promise.with_resolvers()
+
+        # The pump can read a chunk before it sees the stop of the conn.
+        written =
+          Promise.new(fn _resolve, _reject ->
+            writer = WritableStream.get_writer(writable)
+            write = fn -> await(WritableStreamDefaultWriter.write(writer, "late")) end
+            write |> Stream.repeatedly() |> Stream.run()
+          end)
+
+        result = Promise.catch(written, fn reason -> send(test, {:write_failed, reason}) end)
+        ExtendableEvent.wait_until(event, result)
+        send(test, {:respond, fn -> resolve.(Response.new(readable)) end})
+        promise
       end
 
       c = call_async(conn(:get, "/", fun))
-      assert_receive {:handler, _h}
+      assert_receive {:respond, respond}
+      ref = Process.monitor(c)
       Process.exit(c, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^c, :killed}
+      respond.()
+      assert_receive {:write_failed, %DOMException{name: "AbortError"}}
+      stopped(tracked)
+    end
+
+    test "of the conn: a late rejection has no report", %{tracked: tracked} do
+      test = self()
+
+      fun = fn _request, _event ->
+        {promise, _resolve, reject} = Promise.with_resolvers()
+        send(test, {:reject, reject})
+        promise
+      end
+
+      log =
+        capture_log(fn ->
+          c = call_async(conn(:get, "/", fun))
+          assert_receive {:reject, reject}
+          ref = Process.monitor(c)
+          Process.exit(c, :kill)
+          assert_receive {:DOWN, ^ref, :process, ^c, :killed}
+          reject.(RuntimeError.exception("late"))
+          await_exchange_stop(tracked)
+        end)
+
+      assert log == ""
       stopped(tracked)
     end
 
@@ -1443,7 +1648,8 @@ defmodule Web.ServerPlugTest do
     defp complete?(body, read, gone, written) do
       case body do
         _body when read == :fails -> false
-        nil -> true
+        # The next plug gets the conn only with the complete body.
+        nil -> read == :none
         _body when gone == :head -> false
         {:bytes, _data} -> true
         {:stream, chunks} -> written == Enum.join(chunks)
@@ -1487,6 +1693,9 @@ defmodule Web.ServerPlugTest do
 
             {:raise, _read, _gone, {:raised, error}} ->
               assert %RuntimeError{message: "handler"} = error.reason
+
+            {nil, :all, _gone, {:raised, error}} ->
+              assert %TypeError{message: "The handler gave nil after a read" <> _} = error.reason
 
             {_body, _read, :head, {:raised, error}} ->
               assert %RuntimeError{message: "closed"} = error.reason

@@ -24,8 +24,7 @@ defmodule Web.URLSearchParams do
   import Kernel, except: [to_string: 1]
 
   alias Web.Internal.Iterable
-
-  defguardp hex?(char) when char in ?0..?9 or char in ?a..?f or char in ?A..?F
+  alias Web.URL.Encoding
 
   defguardp form_safe?(char)
             when char in ?a..?z or char in ?A..?Z or char in ?0..?9 or char in [?*, ?-, ?., ?_]
@@ -436,21 +435,11 @@ defmodule Web.URLSearchParams do
   # without BOM: each sequence of bytes that is not valid UTF-8 becomes
   # U+FFFD. A byte order mark stays.
   defp form_decode(bytes) do
-    bytes |> :binary.replace("+", " ", [:global]) |> percent_decode() |> replace_invalid()
+    bytes
+    |> :binary.replace("+", " ", [:global])
+    |> Encoding.percent_decode()
+    |> replace_invalid()
   end
-
-  # A "%" that has no two hexadecimal digits after it stays.
-  defp percent_decode(bytes) do
-    if :binary.match(bytes, "%") == :nomatch, do: bytes, else: percent_decode(bytes, <<>>)
-  end
-
-  defp percent_decode(<<?%, high, low, rest::binary>>, acc) when hex?(high) and hex?(low),
-    do: percent_decode(rest, <<acc::binary, String.to_integer(<<high, low>>, 16)>>)
-
-  defp percent_decode(<<byte, rest::binary>>, acc),
-    do: percent_decode(rest, <<acc::binary, byte>>)
-
-  defp percent_decode(<<>>, acc), do: acc
 
   # The serializer of `application/x-www-form-urlencoded`, with the
   # percent-encode set of the same name.

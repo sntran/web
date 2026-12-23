@@ -1041,6 +1041,9 @@ All notable changes to this project are documented in this file.
   pattern with a `pathname` only costs 33 microseconds (before: 178), and a
   pattern of the cache 1.7 microseconds (before: 10). The process of the
   cache does not copy a pattern when a read uses it.
+- `Web.TextDecoder` decodes the single-byte encodings and UTF-16 7 to 40
+  times faster: 1 MiB of German text in windows-1252 takes 5 ms (before:
+  147 ms), and in UTF-16 6 to 10 ms (before: 270 to 340 ms).
 - A reader that holds the lock of an ended stream keeps the stream until
   that reader gets the end: `done`, or the error. Before, the stream
   stopped after the linger time also with a lock, and a slow reader, such

@@ -26,18 +26,18 @@ defmodule Web.Encoding do
              {label, name}
            end)
 
-  # For each single-byte encoding, a tuple with 256 entries: the UTF-8 form
-  # of the code point of each byte, or `nil` for a byte with no code point.
+  # For each single-byte encoding, its index: a tuple with 128 entries. The
+  # entry of a pointer is its code point, or `nil`.
   @single_byte (for [name | entries] <- data_lines.(@indexes_file), into: %{} do
                   128 = length(entries)
 
-                  upper =
+                  code_points =
                     Enum.map(entries, fn
                       "-" -> nil
-                      hex -> <<String.to_integer(hex, 16)::utf8>>
+                      hex -> String.to_integer(hex, 16)
                     end)
 
-                  {name, List.to_tuple(Enum.map(0..127, &<<&1>>) ++ upper)}
+                  {name, List.to_tuple(code_points)}
                 end)
 
   @single_byte_names Map.keys(@single_byte)
@@ -75,11 +75,12 @@ defmodule Web.Encoding do
   def kind(name) when name in @multi_byte_names, do: :multi_byte
 
   @doc """
-  Returns the table of a single-byte encoding: a tuple with 256 entries.
-  The entry of a byte is the UTF-8 form of its code point, or `nil`.
+  Returns the index of a single-byte encoding: a tuple with 128 entries.
+  The entry of a pointer (the byte minus 0x80) is its code point, or `nil`.
+  An ASCII byte is its own code point in each encoding.
   """
-  @spec single_byte_table(String.t()) :: tuple()
-  def single_byte_table(name), do: Map.fetch!(@single_byte, name)
+  @spec single_byte_index(String.t()) :: tuple()
+  def single_byte_index(name), do: Map.fetch!(@single_byte, name)
 
   # ASCII whitespace of the Infra Standard: tab, line feed, form feed,
   # carriage return, and space.

@@ -50,6 +50,14 @@ defmodule Web.TLA.ModelCheck.PromiseTest do
     test "a promise that stops at an exit signal of a different process is found" do
       assert_violates(SpecModel.check("Promise", bug("stop_at_stray_exit")), "KeptWhilePending")
     end
+
+    test "a watcher that handles the promise is found" do
+      assert_violates(SpecModel.check("Promise", bug("watch_handles")), "ReportsUnhandled")
+    end
+
+    test "a settlement that does not tell the watcher is found" do
+      assert_violates(SpecModel.check("Promise", bug("watcher_not_told")), "WatcherTold")
+    end
   end
 
   describe "Promise with the setting :unawaited_promise_timeout (audit L-30)" do

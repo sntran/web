@@ -43,11 +43,14 @@ defmodule Web do
     * `c:fetch/2` gets each HTTP request, and gives a `Web.Response`;
     * `c:connect/2` gets each TCP connection, as a `Web.Socket`.
 
-  The second argument is the `SocketInfo` of the connection, a map with the
-  keys `:remote_address`, `:local_address`, and `:alpn`, as `opened` of
+  The second argument has the `SocketInfo` of the connection: the keys
+  `:remote_address`, `:local_address`, and `:alpn`, as `opened` of
   `Web.Socket`. For HTTP, `:remote_address` is `conn.remote_ip`: a plug
   before `Web` can set it from the header of a proxy. When that address is
   not the address of the peer, it has no port.
+
+  For `c:fetch/2`, the second argument is a `Web.ExtendableEvent`, with the
+  same keys. For `c:connect/2`, it is a map.
 
       defmodule MyApp do
         use Web
@@ -55,7 +58,7 @@ defmodule Web do
         @hello URLPattern.new(%{pathname: "/hello/:name"})
 
         @impl Web
-        def fetch(request, _info) do
+        def fetch(request, _event) do
           case URLPattern.exec(@hello, Request.url(request)) do
             nil -> Response.new("Not Found", status: 404)
             match -> Response.json(%{hello: match.pathname.groups["name"]})
@@ -103,6 +106,27 @@ defmodule Web do
   known bytes goes with the head. A stream body goes in chunks, one chunk
   after the other: the next read of the stream comes after the write of
   the chunk.
+
+  The process of the request stops after the response, and the promises of
+  the handler stop with it. For work that must continue, give its promise to
+  `Web.ExtendableEvent.wait_until/2`, as `event.waitUntil(promise)` of a
+  Service Worker and `ctx.waitUntil(promise)` of Cloudflare Workers:
+
+      defmodule MyApp.Visits do
+        use Web
+
+        @impl Web
+        def fetch(request, event) do
+          visit = Web.fetch("https://log.example/", method: "POST", body: Request.url(request))
+          ExtendableEvent.wait_until(event, visit)
+          Response.new("Hello")
+        end
+      end
+
+  The response does not wait for the promise. The work continues also when
+  the client goes away: see "The lifetime of the work" in
+  `Web.ExtendableEvent`. A read of the body of the request fails after the
+  end of the response, thus the work must read it before.
 
   Some requests get a response with no call of the handler, and with no
   entry in the log:
@@ -207,9 +231,11 @@ defmodule Web do
 
   @doc """
   Gives the response to an HTTP request, as the handler `fetch` of a
-  WinterTC runtime. See "Handlers".
+  WinterTC runtime. The event has the `SocketInfo` of the connection, and
+  `Web.ExtendableEvent.wait_until/2` keeps it active for work after the
+  response. See "Handlers".
   """
-  @callback fetch(request :: Web.Request.t(), info :: socket_info()) ::
+  @callback fetch(request :: Web.Request.t(), event :: Web.ExtendableEvent.t()) ::
               Web.Response.t() | Web.Promise.t()
 
   @doc """
@@ -279,6 +305,7 @@ defmodule Web do
       alias Web.Event
       alias Web.EventSource
       alias Web.EventTarget
+      alias Web.ExtendableEvent
       alias Web.File
       alias Web.FormData
       alias Web.Governor

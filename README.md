@@ -1185,7 +1185,8 @@ of the connection to the proxy.
 A handler is a module with the behaviour `Web`, as the default export of a
 module of a WinterTC runtime. `fetch/2` gets each HTTP request, and gives a
 `Response`. `connect/2` gets each TCP connection, as a `Socket`. The second
-argument is the `SocketInfo` of the connection.
+argument has the `SocketInfo` of the connection. For `fetch/2`, it is a
+`Web.ExtendableEvent`.
 
 ```elixir
 defmodule MyApp do
@@ -1224,6 +1225,19 @@ with backpressure. A failure of the handler is a failure of the plug: the
 server sends the status 500, or the response of `Plug.ErrorHandler`. After
 the head, a failure gives a response with no end. See `Web` for the
 details.
+
+The promises of a handler stop after the response. For work that must
+continue, also when the client is gone, give its promise to `wait_until/2`,
+as `event.waitUntil(promise)` of a Service Worker and `ctx.waitUntil(promise)`
+of Cloudflare Workers. The response does not wait for it:
+
+```elixir
+def fetch(request, event) do
+  visit = Web.fetch("https://log.example/", method: "POST", body: Request.url(request))
+  ExtendableEvent.wait_until(event, visit)
+  Response.new("Hello")
+end
+```
 
 | Setting | Default | Use |
 |---|---|---|

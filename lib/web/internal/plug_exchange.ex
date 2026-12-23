@@ -16,12 +16,22 @@ if Code.ensure_loaded?(Plug.Conn) do
     #     have no effect.
     #   * W, the watcher. It owns the signal of the request, and it has its
     #     controller. When C stops before the end of the exchange, or when C
-    #     tells it, W aborts the signal. The abort listeners run in W.
+    #     tells it, W aborts the signal. The abort listeners run in a new
+    #     process: W runs no code of the user, thus it answers each message
+    #     at once.
     #   * H, the handler process. It makes the request, and calls `fetch/2`.
     #     It owns the streams and the promises of the handler. It sends the
     #     head of the response to C. For a stream body, it reads the chunks,
     #     and sends each chunk to C. It waits for the acknowledgement of C
     #     before the next chunk.
+    #
+    # W is also the keeper of the event of the handler: it has the promises
+    # of `Web.ExtendableEvent.wait_until/2`. The promises stop with their
+    # owner H. Thus H does not stop at the end of the exchange: it tells W
+    # that it is idle, and W tells it to stop. W does this when the exchange
+    # ended, the abort listeners ended, and each promise settled. The event
+    # is active until then. C does not wait for the promises: the server can
+    # use it for the next request.
     #
     # C starts W and H, and makes the controller of the signal with W as its
     # owner. Thus no process waits for the start of another process. The
@@ -32,6 +42,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     alias Plug.Conn.WrapperError
     alias Web.AbortController
     alias Web.DOMException
+    alias Web.ExtendableEvent
     alias Web.Internal.Address
     alias Web.Internal.Bytes
     alias Web.Internal.LazyStream
@@ -103,7 +114,7 @@ if Code.ensure_loaded?(Plug.Conn) do
       context = {[c | Process.get(:"$callers", [])], Logger.metadata()}
       w = spawn(fn -> watch(c, exchange, context) end)
       controller = Web.Promise.with_owner(w, &AbortController.new/0)
-      h = spawn(fn -> handle(c, exchange, handler, init, controller.signal, context) end)
+      h = spawn(fn -> handle(c, w, exchange, handler, init, controller.signal, context) end)
       h_monitor = Process.monitor(h)
       send(w, {exchange, :watch, controller, h})
 
@@ -258,9 +269,8 @@ if Code.ensure_loaded?(Plug.Conn) do
     # The end of the exchange: C tells W and H, removes its alias and its
     # monitor, and takes the messages of the exchange from its mailbox: the
     # server can use the process of C for the next request of the
-    # connection. A read in the mailbox gets no answer: H stops at the end,
-    # and the read then fails. When the response is not complete, W aborts
-    # the signal.
+    # connection. A read in the mailbox gets its answer from W. When the
+    # response is not complete, W aborts the signal.
     defp finish({:return, s, abort?}) do
       end_exchange(s, abort?)
       Conn.halt(s.conn)
@@ -386,66 +396,183 @@ if Code.ensure_loaded?(Plug.Conn) do
     # W monitors C first. C sends the controller and H before it sends each
     # other message to W, and the stop of C comes after its messages: thus
     # W gets the controller, or C stopped before it sent it. In that case, H
-    # stops when it sees the stop of C, and W does not know H.
-    defp watch(c, exchange, {callers, metadata}) do
-      Process.put(:"$callers", callers)
-      Logger.metadata(metadata)
-
+    # stops when it sees the stop of C and of W, and W does not know H.
+    #
+    # The state of H: `:unknown`, `:running`, `:idle` (it did all its work),
+    # `:stopping` (W told it to stop), or `:stopped`.
+    defp watch(c, exchange, context) do
       watch_loop(%{
         exchange: exchange,
+        context: context,
         controller: nil,
         c_monitor: Process.monitor(c),
+        h: nil,
         h_monitor: nil,
+        h_state: :unknown,
+        # TRUE after the end of the exchange, or the stop of C.
         ended: false,
-        h: :unknown
+        aborted: false,
+        # The monitor of the process that runs the abort listeners.
+        listeners: nil,
+        # The references of the promises of the event that did not settle,
+        # as the keys.
+        promises: %{},
+        # The last read of the body of the request, or `nil`.
+        read: nil
       })
     end
 
-    # W stops when the exchange ended, and H stopped.
-    defp watch_loop(%{ended: true, h: h}) when h != :running, do: :ok
+    # W stops after H, when the exchange ended and no abort listener runs.
+    # An H that a process stopped has no promises: they stopped with it.
+    defp watch_loop(%{ended: true, listeners: nil} = w) do
+      case w do
+        %{h_state: :idle, promises: promises} ->
+          if promises == %{}, do: stop_handler(w), else: watch_next(w)
 
-    defp watch_loop(%{exchange: exchange, c_monitor: c_monitor, h_monitor: h_monitor} = w) do
+        %{h_state: state} when state in [:unknown, :stopped] ->
+          :ok
+
+        _running_or_stopping ->
+          watch_next(w)
+      end
+    end
+
+    defp watch_loop(w), do: watch_next(w)
+
+    defp stop_handler(w) do
+      send(w.h, {w.exchange, :stop})
+      watch_next(%{w | h_state: :stopping})
+    end
+
+    defp watch_next(%{exchange: exchange, c_monitor: c_monitor, h_monitor: h_monitor} = w) do
+      %{listeners: listeners, promises: promises} = w
+
       receive do
         {^exchange, :watch, controller, h} ->
-          watch_loop(%{w | controller: controller, h_monitor: Process.monitor(h), h: :running})
+          monitor = Process.monitor(h)
+          watch_loop(%{w | controller: controller, h: h, h_monitor: monitor, h_state: :running})
 
         {^exchange, :abort} ->
-          AbortController.abort(w.controller)
-          watch_loop(w)
+          w |> abort() |> watch_loop()
 
         {^exchange, :ended, abort?} ->
-          if abort?, do: AbortController.abort(w.controller)
           Process.demonitor(c_monitor, [:flush])
-          watch_loop(%{w | ended: true})
+          w = if abort?, do: abort(w), else: w
+          w |> ended() |> watch_loop()
+
+        {^exchange, :add, reply, promise} ->
+          w |> add_promise(reply, promise) |> watch_loop()
+
+        {^exchange, :idle} ->
+          watch_loop(%{w | h_state: :idle})
+
+        {^exchange, :read, reply} ->
+          w |> watch_read(reply) |> watch_loop()
+
+        {:web_promise, ref, :settled} ->
+          watch_loop(%{w | promises: Map.delete(promises, ref)})
 
         # C stopped before the end of the exchange.
         {:DOWN, ^c_monitor, :process, _pid, _reason} ->
-          if w.controller, do: AbortController.abort(w.controller)
-          watch_loop(%{w | ended: true})
+          w = if w.controller, do: abort(w), else: w
+          w |> ended() |> watch_loop()
 
         {:DOWN, ^h_monitor, :process, _pid, _reason} ->
-          watch_loop(%{w | h: :stopped})
+          watch_loop(%{w | h_state: :stopped})
+
+        {:DOWN, ^listeners, :process, _pid, _reason} ->
+          watch_loop(%{w | listeners: nil})
+
+        # A promise stopped, for example with its owner.
+        {:DOWN, ref, :process, _pid, _reason} ->
+          watch_loop(%{w | promises: Map.delete(promises, ref)})
       end
+    end
+
+    # The end of the exchange, or the stop of C: C answers no read any more.
+    # The body has one read at a time: W keeps the last read, and answers it
+    # now. When C answered it before, the answer of W has no effect.
+    defp ended(w) do
+      if w.read, do: answer(w.read, {:error, :closed})
+      %{w | ended: true, read: nil}
+    end
+
+    defp watch_read(%{ended: true} = w, reply) do
+      answer(reply, {:error, :closed})
+      w
+    end
+
+    defp watch_read(w, reply), do: %{w | read: reply}
+
+    # The abort listeners run in a new process, with the context of C. The
+    # promises that they make belong to H, as the promises of the handler:
+    # thus a listener can give them to the event.
+    defp abort(%{aborted: true} = w), do: w
+
+    defp abort(%{controller: controller, context: context, h: h} = w) do
+      {_pid, monitor} =
+        spawn_monitor(fn ->
+          put_context(context)
+          Web.Promise.put_owner(h)
+          AbortController.abort(controller)
+        end)
+
+      %{w | aborted: true, listeners: monitor}
+    end
+
+    # The steps "add lifetime promise to event": see
+    # `Web.ExtendableEvent.wait_until/2`. The event is active until W tells H
+    # to stop. A promise with no process is settled.
+    defp add_promise(%{h_state: state} = w, reply, promise) when state in [:running, :idle] do
+      send(reply, {reply, true})
+
+      case promise do
+        %Web.Promise{pid: nil} -> w
+        promise -> put_in(w.promises[Web.Promise.__watch__(promise)], true)
+      end
+    end
+
+    defp add_promise(w, reply, _promise) do
+      send(reply, {reply, false})
+      w
+    end
+
+    defp put_context({callers, metadata}) do
+      Process.put(:"$callers", callers)
+      Logger.metadata(metadata)
     end
 
     # -------------------------------------------------------------------------
     # H
     # -------------------------------------------------------------------------
 
-    defp handle(c, exchange, handler, init, signal, {callers, metadata}) do
-      Process.put(:"$callers", callers)
-      Logger.metadata(metadata)
-      s = %{exchange: exchange, c: c, h: self(), c_monitor: Process.monitor(c)}
+    defp handle(c, w, exchange, handler, init, signal, context) do
+      put_context(context)
+      s = %{exchange: exchange, w: w, c_monitor: Process.monitor(c)}
+      event = ExtendableEvent.__create__("fetch", init.info, {w, exchange})
 
       outcome =
         try do
           request = request(init, signal, s)
-          {:fulfilled, handler.fetch(request, init.info)}
+          {:fulfilled, handler.fetch(request, event)}
         catch
           kind, reason -> {:failure, kind, reason, __STACKTRACE__}
         end
 
       outcome |> settle(s) |> respond(s)
+      idle(w, exchange)
+    end
+
+    # H did all its work, and the exchange ended. It stays until W tells it
+    # to stop, because it owns the promises of the event.
+    defp idle(w, exchange) do
+      w_monitor = Process.monitor(w)
+      send(w, {exchange, :idle})
+
+      receive do
+        {^exchange, :stop} -> :ok
+        {:DOWN, ^w_monitor, :process, _pid, _reason} -> :ok
+      end
     end
 
     defp request(init, signal, s) do
@@ -460,8 +587,8 @@ if Code.ensure_loaded?(Plug.Conn) do
     # specifies. It has no process until a stream read needs one: a body
     # function, such as `Web.Request.text/1`, reads the parts in its own
     # process, with no stream process. Each read of a part asks C for the
-    # next part of the body, and waits for the answer, or for the stop of C
-    # or H. C reads only for a read of the stream. See
+    # next part of the body, and waits for the answer, or for the end of the
+    # exchange. C reads only for a read of the stream. See
     # `Web.Internal.LazyStream`.
     defp request_body(s) do
       ReadableStream.__byte_enumerable__(
@@ -493,30 +620,24 @@ if Code.ensure_loaded?(Plug.Conn) do
       end
     end
 
-    defp read_part(%{exchange: exchange} = s) do
-      c_monitor = Process.monitor(s.c)
-      h_monitor = Process.monitor(s.h)
-      reply = :erlang.alias([:reply])
+    # The read goes to C, which answers it, and to W, which answers it at the
+    # end of the exchange. The first answer removes the alias.
+    defp read_part(%{exchange: exchange, w: w}) do
+      reply = Process.monitor(w, alias: :reply_demonitor)
+      send(w, {exchange, :read, reply})
       send(exchange, {exchange, :read, reply})
 
-      answer =
-        receive do
-          {^reply, answer} -> answer
-          {:DOWN, ^c_monitor, :process, _pid, _reason} -> {:error, :closed}
-          {:DOWN, ^h_monitor, :process, _pid, _reason} -> {:error, :closed}
-        end
-
-      :erlang.unalias(reply)
-      Process.demonitor(c_monitor, [:flush])
-      Process.demonitor(h_monitor, [:flush])
-      answer
+      receive do
+        {^reply, answer} -> answer
+        {:DOWN, ^reply, :process, _pid, _reason} -> {:error, :closed}
+      end
     end
 
     defp error_text(reason) when is_exception(reason), do: Exception.message(reason)
     defp error_text(reason), do: inspect(reason)
 
     # The outcome of the handler. A promise gives its outcome. When C stops
-    # first, H stops.
+    # first, H does not wait for the promise.
     defp settle({:fulfilled, %Web.Promise{state: {status, _value} = outcome}}, _s)
          when status in [:fulfilled, :rejected],
          do: outcome
@@ -635,7 +756,7 @@ if Code.ensure_loaded?(Plug.Conn) do
           wait_ack(reader, s)
 
         {:error, error} ->
-          ReadableStreamDefaultReader.cancel(reader, error)
+          cancel(reader, error)
           stream_error(error, s)
       end
     end
@@ -693,13 +814,14 @@ if Code.ensure_loaded?(Plug.Conn) do
       end
     end
 
-    defp cancel(reader) do
-      _promise = ReadableStreamDefaultReader.cancel(reader, DOMException.abort_error())
-      :ok
-    end
+    defp cancel(reader), do: cancel(reader, DOMException.abort_error())
 
-    # H waits for the end of the exchange, and stops. Its objects stay until
-    # C sent the response.
+    # The pump does not need the outcome: a rejection has no report.
+    defp cancel(reader, reason),
+      do: reader |> ReadableStreamDefaultReader.cancel(reason) |> Web.Promise.__forget__()
+
+    # H waits for the end of the exchange. Its objects stay until C sent the
+    # response.
     defp wait_end(%{exchange: exchange, c_monitor: c_monitor}) do
       receive do
         {^exchange, :ended} -> :ok

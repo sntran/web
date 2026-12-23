@@ -40,7 +40,7 @@ defmodule Web.URLPattern do
 
       @hello URLPattern.new(%{pathname: "/hello/:name"})
 
-      def fetch(request, _info) do
+      def fetch(request, _event) do
         case URLPattern.exec(@hello, Request.url(request)) do
           nil -> Response.new("Not Found", status: 404)
           match -> Response.json(%{hello: match.pathname.groups["name"]})

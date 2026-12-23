@@ -26,6 +26,7 @@ defmodule Web.TLA.PromiseConformanceTest do
       {3, tuple({constant(:settle), member_of(["fulfilled", "rejected"])})},
       {6, tuple({constant(:await), member_of(@clients)})},
       {1, constant(:mark_handled)},
+      {1, constant(:watch)},
       {1, constant(:owner_stop)},
       {1, tuple({constant(:stray_exit), member_of([:normal, :stray])})},
       {1, constant(:pause)}
@@ -40,6 +41,7 @@ defmodule Web.TLA.PromiseConformanceTest do
       {3, tuple({constant(:settle), member_of(["fulfilled", "rejected"])})},
       {6, tuple({constant(:await), member_of(@clients)})},
       {1, constant(:mark_handled)},
+      {1, constant(:watch)},
       {1, constant(:owner_stop)},
       {1, tuple({constant(:stray_exit), member_of([:normal, :stray])})},
       {2, constant(:unawaited_time)},
@@ -203,6 +205,19 @@ defmodule Web.TLA.PromiseConformanceTest do
     if SpecModel.enabled?(model, "MarkHandled"),
       do: SpecModel.step!(model, "MarkHandled"),
       else: model
+  end
+
+  # The test process waits for the settlement, as the keeper of an event
+  # (`Web.ExtendableEvent`). The peek comes after the message of the watch.
+  # The comparison of the states reads the answer.
+  defp run(:watch, model, system) do
+    if SpecModel.enabled?(model, "Watch") do
+      Process.put({:watch, system.run}, Promise.__watch__(system.promise))
+      _status = Promise.peek(system.promise)
+      SpecModel.step!(model, "Watch")
+    else
+      model
+    end
   end
 
   defp run(:owner_stop, model, system) do
@@ -378,11 +393,34 @@ defmodule Web.TLA.PromiseConformanceTest do
     run = system.run
     refute_received {:seen, ^run, _client, _result}
 
+    assert_watcher(state["watcher"], Process.get({:watch, run}), run)
+
     # The reports of the promise: a report comes before the stop of the
     # process of the promise.
     count = Process.get({:reports, run}, 0) + receive_reports(system.promise.pid, 0)
     Process.put({:reports, run}, count)
     assert count == state["reports"], "#{count} reports, in #{inspect(state)}"
+  end
+
+  # The watcher gets one answer: the settlement, or the stop of the promise.
+  defp assert_watcher("none", nil, _run), do: :ok
+
+  defp assert_watcher("waits", ref, _run) do
+    refute_received {:web_promise, ^ref, _settled}
+    refute_received {:DOWN, ^ref, :process, _pid, _reason}
+  end
+
+  defp assert_watcher("told", :told, _run), do: :ok
+
+  defp assert_watcher("told", ref, run) do
+    receive do
+      {:web_promise, ^ref, answer} -> assert answer == :settled
+      {:DOWN, ^ref, :process, _pid, _reason} -> :ok
+    after
+      1_000 -> flunk("the watcher got no answer")
+    end
+
+    Process.put({:watch, run}, :told)
   end
 
   defp receive_reports(pid, count) do

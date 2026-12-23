@@ -12,7 +12,17 @@
 (*     each chunk to C. It waits for the acknowledgement of C before the    *)
 (*     next chunk.                                                          *)
 (*   * W, the watcher. It has the controller of the signal of the request.  *)
-(*     When C stops before the end of the exchange, W aborts the signal.    *)
+(*     When C stops before the end of the exchange, W aborts the signal. A  *)
+(*     new process runs the abort listeners: W answers at each time.        *)
+(*                                                                          *)
+(* W also has the lifetime promises of the event of the handler: the        *)
+(* promises of `Web.ExtendableEvent.wait_until/2`. They stop with their     *)
+(* owner H. Thus H stops only when W tells it: the exchange ended, the      *)
+(* abort listeners ended, and each promise settled. The event is active     *)
+(* until then. C does not wait for the promises.                            *)
+(*                                                                          *)
+(* The code that uses the event is the handler, the source of the stream    *)
+(* body, an abort listener, and the code of a lifetime promise.             *)
 (*                                                                          *)
 (* The handler and the pump of the response can read the body of the        *)
 (* request at each time, also while C sends the response: a response body   *)
@@ -26,6 +36,7 @@ EXTENDS Naturals
 CONSTANTS
     ReqChunks,  \* the number of chunks of the body of the request
     ResChunks,  \* the number of chunks of a stream body of the response
+    Promises,   \* the largest number of calls of `wait_until/2`
     Bug         \* "none", or the name of a rule to remove
 
 VARIABLES
@@ -35,7 +46,9 @@ VARIABLES
                 \* (the server stopped it during the exchange)
     alive,      \* FALSE after the process of C stopped
     h,          \* H: "handler" (the code of the handler runs), "pump" (it
-                \* sends the stream body), "wait" (for the end), or "stopped"
+                \* sends the stream body), "wait" (for the end), "idle" (the
+                \* exchange ended: it waits for W), or "stopped"
+    killed,     \* TRUE after a process killed H
     w,          \* W: "watch", or "stopped"
     wEnd,       \* TRUE after C told W the end of the exchange
     signal,     \* the signal of the request: "open", or "aborted"
@@ -45,7 +58,9 @@ VARIABLES
                 \* body), "complete", "cut" (a body with no end), or "error"
                 \* (the response of the server to a failure of the handler)
     reqLeft,    \* the chunks of the body of the request that C did not read
-    readAsk,    \* TRUE while a read of the body of the request waits for C
+    read,       \* the read of the body of the request that waits for C:
+                \* "none", "h" (the handler or the stream body reads), or
+                \* "promise" (a lifetime promise reads)
     resKind,    \* the body of the response: "none", "bytes", or "stream"
     resFails,   \* TRUE when the stream body of the response errors at its end
     resLeft,    \* the chunks of the stream body that H did not send
@@ -54,10 +69,18 @@ VARIABLES
     msg,        \* the last message of H to C that C did not take: "none",
                 \* "head", "failure" (the handler failed), "end", or "error"
                 \* (the stream body errored)
-    endSent     \* TRUE after H sent the end of the stream body
+    endSent,    \* TRUE after H sent the end of the stream body
+    calls,      \* the number of calls of `wait_until/2`
+    pending,    \* the number of lifetime promises that did not settle
+    listeners,  \* the abort listeners: "none", "running", or "done"
+    told,       \* TRUE after W told H to stop
+    refused     \* TRUE after W refused a promise of code that uses the event
+
+\* The variables of the event.
+event == <<killed, calls, pending, listeners, told, refused>>
 
 vars == <<c, alive, h, w, wEnd, signal, client, heads, clientEnd, reqLeft,
-          readAsk, resKind, resFails, resLeft, inflight, cancel, msg, endSent>>
+          read, resKind, resFails, resLeft, inflight, cancel, msg, endSent, event>>
 
 Ends == {"done", "failed", "stopped"}
 
@@ -75,7 +98,7 @@ Init ==
     /\ heads = 0
     /\ clientEnd = "none"
     /\ reqLeft = ReqChunks
-    /\ readAsk = FALSE
+    /\ read = "none"
     /\ resKind = "none"
     /\ resFails = FALSE
     /\ resLeft = ResChunks
@@ -83,6 +106,12 @@ Init ==
     /\ cancel = FALSE
     /\ msg = "none"
     /\ endSent = FALSE
+    /\ killed = FALSE
+    /\ calls = 0
+    /\ pending = 0
+    /\ listeners = "none"
+    /\ told = FALSE
+    /\ refused = FALSE
 
 -----------------------------------------------------------------------------
 \* The client and the server
@@ -92,42 +121,43 @@ ClientLeaves ==
     /\ client = "here"
     /\ c \in {"waiting", "streaming"}
     /\ client' = "gone"
-    /\ UNCHANGED <<c, alive, h, w, wEnd, signal, heads, clientEnd, reqLeft, readAsk,
-                   resKind, resFails, resLeft, inflight, cancel, msg, endSent>>
+    /\ UNCHANGED <<c, alive, h, w, wEnd, signal, heads, clientEnd, reqLeft, read,
+                   resKind, resFails, resLeft, inflight, cancel, msg, endSent, event>>
 
 \* The server stops the process of C, during the exchange or after it.
 StopC ==
     /\ alive
     /\ alive' = FALSE
     /\ c' = IF c \in {"waiting", "streaming", "gone"} THEN "stopped" ELSE c
-    /\ UNCHANGED <<h, w, wEnd, signal, client, heads, clientEnd, reqLeft, readAsk,
-                   resKind, resFails, resLeft, inflight, cancel, msg, endSent>>
+    /\ UNCHANGED <<h, w, wEnd, signal, client, heads, clientEnd, reqLeft, read,
+                   resKind, resFails, resLeft, inflight, cancel, msg, endSent, event>>
 
 -----------------------------------------------------------------------------
 \* The body of the request
 
-\* The handler, or the source of the stream body, reads the body of the
-\* request: the process of the stream sends the read to C.
+\* The handler, the source of the stream body, or a lifetime promise reads
+\* the body of the request: the process of the stream sends the read to C
+\* and to W.
 AskRead ==
-    /\ h \in {"handler", "pump"}
-    /\ ~readAsk
+    /\ read = "none"
     /\ reqLeft > 0
-    /\ readAsk' = TRUE
+    /\ \/ h \in {"handler", "pump"} /\ read' = "h"
+       \/ pending > 0 /\ read' = "promise"
     /\ UNCHANGED <<c, alive, h, w, wEnd, signal, client, heads, clientEnd, reqLeft,
-                   resKind, resFails, resLeft, inflight, cancel, msg, endSent>>
+                   resKind, resFails, resLeft, inflight, cancel, msg, endSent, event>>
 
 \* C reads a chunk for the read, also while it sends the response. With the
 \* bug, C reads only before the head.
 ServeRead ==
-    /\ readAsk
+    /\ read /= "none"
     /\ alive
     /\ IF Bug = "no_reads_while_streaming" THEN c = "waiting"
        ELSE c \in {"waiting", "streaming"}
     /\ client = "here"
-    /\ readAsk' = FALSE
+    /\ read' = "none"
     /\ reqLeft' = reqLeft - 1
     /\ UNCHANGED <<c, alive, h, w, wEnd, signal, client, heads, clientEnd,
-                   resKind, resFails, resLeft, inflight, cancel, msg, endSent>>
+                   resKind, resFails, resLeft, inflight, cancel, msg, endSent, event>>
 
 \* The read of C fails: the client is gone. C answers the read with an
 \* error, and aborts the signal. During the response, C tells H to stop the
@@ -136,11 +166,11 @@ ServeRead ==
 \* code, and answers each read with an error. With the bug
 \* "end_on_read_failure", C also ends the exchange before the head.
 ReadFails ==
-    /\ readAsk
+    /\ read /= "none"
     /\ alive
     /\ c \in {"waiting", "streaming"}
     /\ client = "gone"
-    /\ readAsk' = FALSE
+    /\ read' = "none"
     /\ signal' = Aborted
     /\ IF c = "streaming" \/ Bug = "end_on_read_failure"
        THEN /\ c' = "failed"
@@ -149,27 +179,29 @@ ReadFails ==
        ELSE /\ c' = "gone"
             /\ UNCHANGED <<cancel, wEnd>>
     /\ UNCHANGED <<alive, h, w, client, heads, clientEnd, reqLeft,
-                   resKind, resFails, resLeft, inflight, msg, endSent>>
+                   resKind, resFails, resLeft, inflight, msg, endSent, event>>
 
 \* After the failure of a read, C answers each read with an error.
 ReadGone ==
-    /\ readAsk
+    /\ read /= "none"
     /\ alive
     /\ c = "gone"
-    /\ readAsk' = FALSE
+    /\ read' = "none"
     /\ UNCHANGED <<c, alive, h, w, wEnd, signal, client, heads, clientEnd, reqLeft,
-                   resKind, resFails, resLeft, inflight, cancel, msg, endSent>>
+                   resKind, resFails, resLeft, inflight, cancel, msg, endSent, event>>
 
-\* A read that C does not take, after the end of the exchange: it ends with
-\* an error when H or C stopped. With the bug "read_waits", it waits with
-\* no end.
+\* A read that C does not take, after the end of the exchange: W answers it
+\* with an error. With the bug "read_waits", it waits with no end. With the
+\* bug "read_waits_for_handler", it waits for the stop of H, and H can wait
+\* for the promise that reads.
 ReadEnds ==
-    /\ readAsk
-    /\ (h = "stopped" \/ ~alive)
+    /\ read /= "none"
+    /\ (wEnd \/ ~alive)
     /\ Bug /= "read_waits"
-    /\ readAsk' = FALSE
+    /\ Bug = "read_waits_for_handler" => (h = "stopped" \/ ~alive)
+    /\ read' = "none"
     /\ UNCHANGED <<c, alive, h, w, wEnd, signal, client, heads, clientEnd, reqLeft,
-                   resKind, resFails, resLeft, inflight, cancel, msg, endSent>>
+                   resKind, resFails, resLeft, inflight, cancel, msg, endSent, event>>
 
 -----------------------------------------------------------------------------
 \* H
@@ -178,36 +210,40 @@ ReadEnds ==
 \* that can error at its end.
 Respond ==
     /\ h = "handler"
-    /\ ~readAsk
+    /\ read /= "h"
     /\ \E kind \in {"bytes", "stream"}, fails \in BOOLEAN :
           /\ resKind' = kind
           /\ resFails' = (kind = "stream" /\ fails)
           /\ h' = IF kind = "stream" THEN "pump" ELSE "wait"
     /\ msg' = "head"
     /\ UNCHANGED <<c, alive, w, wEnd, signal, client, heads, clientEnd, reqLeft,
-                   readAsk, resLeft, inflight, cancel, endSent>>
+                   read, resLeft, inflight, cancel, endSent, event>>
 
 \* `fetch/2` raises, or its promise rejects.
 Raise ==
     /\ h = "handler"
-    /\ ~readAsk
+    /\ read /= "h"
     /\ h' = "wait"
     /\ msg' = "failure"
     /\ UNCHANGED <<c, alive, w, wEnd, signal, client, heads, clientEnd, reqLeft,
-                   readAsk, resKind, resFails, resLeft, inflight, cancel, endSent>>
+                   read, resKind, resFails, resLeft, inflight, cancel, endSent, event>>
 
 \* H stops before its end, for example when a process kills it. Its
 \* messages stay in the mailbox of C, before the message of its stop.
+\* The promises stop with their owner H.
 StopH ==
-    /\ h \in {"handler", "pump"}
+    /\ h \in {"handler", "pump", "idle"}
     /\ h' = "stopped"
+    /\ killed' = TRUE
+    /\ pending' = 0
     /\ UNCHANGED <<c, alive, w, wEnd, signal, client, heads, clientEnd, reqLeft,
-                   readAsk, resKind, resFails, resLeft, inflight, cancel, msg, endSent>>
+                   read, resKind, resFails, resLeft, inflight, cancel, msg, endSent,
+                   calls, listeners, told, refused>>
 
 \* The pump sends the next chunk of the stream body.
 PumpChunk ==
     /\ h = "pump"
-    /\ ~readAsk
+    /\ read /= "h"
     /\ ~inflight
     /\ ~cancel
     /\ alive
@@ -216,12 +252,12 @@ PumpChunk ==
     /\ inflight' = TRUE
     /\ resLeft' = resLeft - 1
     /\ UNCHANGED <<c, alive, h, w, wEnd, signal, client, heads, clientEnd, reqLeft,
-                   readAsk, resKind, resFails, cancel, msg, endSent>>
+                   read, resKind, resFails, cancel, msg, endSent, event>>
 
 \* The stream body ends, or errors.
 PumpEnd ==
     /\ h = "pump"
-    /\ ~readAsk
+    /\ read /= "h"
     /\ ~inflight
     /\ ~cancel
     /\ alive
@@ -231,7 +267,7 @@ PumpEnd ==
     /\ endSent' = ~resFails
     /\ h' = "wait"
     /\ UNCHANGED <<c, alive, w, wEnd, signal, client, heads, clientEnd, reqLeft,
-                   readAsk, resKind, resFails, resLeft, inflight, cancel>>
+                   read, resKind, resFails, resLeft, inflight, cancel, event>>
 
 \* C told H to stop the stream body, or C stopped: the pump cancels the
 \* stream body, and stops. A read of the source of the stream body does not
@@ -241,15 +277,66 @@ PumpStops ==
     /\ (cancel \/ ~alive)
     /\ h' = "wait"
     /\ UNCHANGED <<c, alive, w, wEnd, signal, client, heads, clientEnd, reqLeft,
-                   readAsk, resKind, resFails, resLeft, inflight, cancel, msg, endSent>>
+                   read, resKind, resFails, resLeft, inflight, cancel, msg, endSent, event>>
 
-\* H stops at the end of the exchange, or when C stopped.
+\* The exchange ended, or C stopped: H tells W that it is idle. With the bug
+\* "stop_at_end", H stops.
 EndH ==
     /\ h = "wait"
     /\ (c \in Ends \/ ~alive)
+    /\ h' = IF Bug = "stop_at_end" THEN "stopped" ELSE "idle"
+    /\ UNCHANGED <<c, alive, w, wEnd, signal, client, heads, clientEnd, reqLeft,
+                   read, resKind, resFails, resLeft, inflight, cancel, msg, endSent, event>>
+
+\* W told H to stop, or W stopped.
+StopIdle ==
+    /\ h = "idle"
+    /\ (told \/ w = "stopped")
     /\ h' = "stopped"
     /\ UNCHANGED <<c, alive, w, wEnd, signal, client, heads, clientEnd, reqLeft,
-                   readAsk, resKind, resFails, resLeft, inflight, cancel, msg, endSent>>
+                   read, resKind, resFails, resLeft, inflight, cancel, msg, endSent, event>>
+
+-----------------------------------------------------------------------------
+\* The event
+
+\* Code that uses the event calls `wait_until/2`. W takes the promise while
+\* the event is active: until it tells H to stop.
+WaitUntil ==
+    /\ calls < Promises
+    /\ (h \in {"handler", "pump"} \/ pending > 0 \/ listeners = "running")
+    /\ calls' = calls + 1
+    /\ IF w = "watch" /\ h /= "stopped" /\ ~told
+       THEN pending' = pending + 1 /\ UNCHANGED refused
+       ELSE refused' = (refused \/ ~killed) /\ UNCHANGED pending
+    /\ UNCHANGED <<c, alive, h, w, wEnd, signal, client, heads, clientEnd, reqLeft, read,
+                   resKind, resFails, resLeft, inflight, cancel, msg, endSent, killed,
+                   listeners, told>>
+
+\* A lifetime promise fulfils, rejects, or stops. A promise that reads the
+\* body of the request does not settle before the answer.
+Settle ==
+    /\ pending > (IF read = "promise" THEN 1 ELSE 0)
+    /\ pending' = pending - 1
+    /\ UNCHANGED <<c, alive, h, w, wEnd, signal, client, heads, clientEnd, reqLeft, read,
+                   resKind, resFails, resLeft, inflight, cancel, msg, endSent, killed,
+                   calls, listeners, told, refused>>
+
+\* The new process runs the abort listeners. They are code of the user.
+StartListeners ==
+    /\ w = "watch"
+    /\ signal = "aborted"
+    /\ listeners = "none"
+    /\ listeners' = "running"
+    /\ UNCHANGED <<c, alive, h, w, wEnd, signal, client, heads, clientEnd, reqLeft, read,
+                   resKind, resFails, resLeft, inflight, cancel, msg, endSent, killed,
+                   calls, pending, told, refused>>
+
+EndListeners ==
+    /\ listeners = "running"
+    /\ listeners' = "done"
+    /\ UNCHANGED <<c, alive, h, w, wEnd, signal, client, heads, clientEnd, reqLeft, read,
+                   resKind, resFails, resLeft, inflight, cancel, msg, endSent, killed,
+                   calls, pending, told, refused>>
 
 -----------------------------------------------------------------------------
 \* C
@@ -268,9 +355,11 @@ Fail ==
        ELSE UNCHANGED <<heads, clientEnd>>
 
 \* C takes the head of the response. A body of bytes goes with the head, and
-\* ends the exchange. After the failure of a read, C sends nothing.
+\* ends the exchange. After the failure of a read, C sends nothing. With the
+\* bug "response_waits", C waits for the lifetime promises.
 TakeHead ==
     /\ alive
+    /\ Bug = "response_waits" => pending = 0
     /\ c \in {"waiting", "gone"}
     /\ msg = "head"
     /\ msg' = "none"
@@ -288,8 +377,8 @@ TakeHead ==
             /\ cancel' = TRUE
             /\ wEnd' = TRUE
             /\ UNCHANGED <<heads, clientEnd>>
-    /\ UNCHANGED <<alive, h, w, client, reqLeft, readAsk, resKind, resFails, resLeft,
-                   inflight, endSent>>
+    /\ UNCHANGED <<alive, h, w, client, reqLeft, read, resKind, resFails, resLeft,
+                   inflight, endSent, event>>
 
 \* The handler failed before the head.
 TakeFailure ==
@@ -298,8 +387,8 @@ TakeFailure ==
     /\ msg = "failure"
     /\ msg' = "none"
     /\ Fail
-    /\ UNCHANGED <<alive, h, w, client, reqLeft, readAsk, resKind, resFails, resLeft,
-                   inflight, endSent>>
+    /\ UNCHANGED <<alive, h, w, client, reqLeft, read, resKind, resFails, resLeft,
+                   inflight, endSent, event>>
 
 \* H stopped before the head.
 DownBeforeHead ==
@@ -308,8 +397,8 @@ DownBeforeHead ==
     /\ h = "stopped"
     /\ msg = "none"
     /\ Fail
-    /\ UNCHANGED <<alive, h, w, client, reqLeft, readAsk, resKind, resFails, resLeft,
-                   inflight, msg, endSent>>
+    /\ UNCHANGED <<alive, h, w, client, reqLeft, read, resKind, resFails, resLeft,
+                   inflight, msg, endSent, event>>
 
 \* C sends a chunk, and acknowledges it. When the client is gone, the send
 \* fails.
@@ -326,8 +415,8 @@ TakeChunk ==
             /\ cancel' = TRUE
             /\ wEnd' = TRUE
             /\ UNCHANGED clientEnd
-    /\ UNCHANGED <<alive, h, w, client, heads, reqLeft, readAsk, resKind, resFails,
-                   resLeft, msg, endSent>>
+    /\ UNCHANGED <<alive, h, w, client, heads, reqLeft, read, resKind, resFails,
+                   resLeft, msg, endSent, event>>
 
 \* The stream body ended: C sends the end of the body.
 TakeEnd ==
@@ -344,8 +433,8 @@ TakeEnd ==
             /\ signal' = Aborted
             /\ cancel' = TRUE
             /\ UNCHANGED clientEnd
-    /\ UNCHANGED <<alive, h, w, client, heads, reqLeft, readAsk, resKind, resFails,
-                   resLeft, inflight, endSent>>
+    /\ UNCHANGED <<alive, h, w, client, heads, reqLeft, read, resKind, resFails,
+                   resLeft, inflight, endSent, event>>
 
 \* The response has no end: the client gets a body that is cut (HTTP/1.1:
 \* no last chunk, and the connection closes; HTTP/2: a reset of the
@@ -368,8 +457,8 @@ TakeError ==
     /\ msg' = "none"
     /\ wEnd' = TRUE
     /\ CutBody
-    /\ UNCHANGED <<alive, h, w, client, heads, reqLeft, readAsk, resKind, resFails,
-                   resLeft, inflight, cancel, endSent>>
+    /\ UNCHANGED <<alive, h, w, client, heads, reqLeft, read, resKind, resFails,
+                   resLeft, inflight, cancel, endSent, event>>
 
 \* H stopped during the stream body.
 DownWhileStreaming ==
@@ -380,8 +469,8 @@ DownWhileStreaming ==
     /\ ~inflight
     /\ wEnd' = TRUE
     /\ CutBody
-    /\ UNCHANGED <<alive, h, w, client, heads, reqLeft, readAsk, resKind, resFails,
-                   resLeft, inflight, cancel, msg, endSent>>
+    /\ UNCHANGED <<alive, h, w, client, heads, reqLeft, read, resKind, resFails,
+                   resLeft, inflight, cancel, msg, endSent, event>>
 
 -----------------------------------------------------------------------------
 \* W
@@ -394,17 +483,41 @@ WatchAbort ==
     /\ signal = "open"
     /\ (~wEnd \/ Bug = "abort_after_end")
     /\ signal' = "aborted"
-    /\ UNCHANGED <<c, alive, h, w, wEnd, client, heads, clientEnd, reqLeft, readAsk,
-                   resKind, resFails, resLeft, inflight, cancel, msg, endSent>>
+    /\ UNCHANGED <<c, alive, h, w, wEnd, client, heads, clientEnd, reqLeft, read,
+                   resKind, resFails, resLeft, inflight, cancel, msg, endSent, event>>
 
-\* W stops after H, when C ended the exchange, or after its abort.
+\* W knows that the exchange ended: C told it, or C stopped, and W aborted
+\* the signal.
+Ended == wEnd \/ (~alive /\ signal = "aborted")
+
+ListenersEnded == signal = "aborted" => listeners = "done"
+
+\* W tells H to stop: the event is not active any more. The bug
+\* "stop_before_end" does not wait for the end of the exchange, and the bug
+\* "stop_before_listeners" does not wait for the abort listeners. With the
+\* bug "no_stop", W does not tell H.
+TellStop ==
+    /\ w = "watch"
+    /\ h = "idle"
+    /\ ~told
+    /\ pending = 0
+    /\ Ended \/ Bug = "stop_before_end"
+    /\ ListenersEnded \/ Bug \in {"stop_before_end", "stop_before_listeners"}
+    /\ Bug /= "no_stop"
+    /\ told' = TRUE
+    /\ UNCHANGED <<c, alive, h, w, wEnd, signal, client, heads, clientEnd, reqLeft, read,
+                   resKind, resFails, resLeft, inflight, cancel, msg, endSent, killed,
+                   calls, pending, listeners, refused>>
+
+\* W stops after H, when the exchange ended.
 EndW ==
     /\ w = "watch"
     /\ h = "stopped"
-    /\ (wEnd \/ (~alive /\ signal = "aborted"))
+    /\ Ended
+    /\ ListenersEnded
     /\ w' = "stopped"
-    /\ UNCHANGED <<c, alive, h, wEnd, signal, client, heads, clientEnd, reqLeft, readAsk,
-                   resKind, resFails, resLeft, inflight, cancel, msg, endSent>>
+    /\ UNCHANGED <<c, alive, h, wEnd, signal, client, heads, clientEnd, reqLeft, read,
+                   resKind, resFails, resLeft, inflight, cancel, msg, endSent, event>>
 
 -----------------------------------------------------------------------------
 
@@ -416,27 +529,29 @@ Done == Finished /\ UNCHANGED vars
 Next ==
     \/ ClientLeaves \/ StopC
     \/ AskRead \/ ServeRead \/ ReadFails \/ ReadGone \/ ReadEnds
-    \/ Respond \/ Raise \/ StopH \/ PumpChunk \/ PumpEnd \/ PumpStops \/ EndH
+    \/ Respond \/ Raise \/ StopH \/ PumpChunk \/ PumpEnd \/ PumpStops \/ EndH \/ StopIdle
+    \/ WaitUntil \/ Settle \/ StartListeners \/ EndListeners
     \/ TakeHead \/ TakeFailure \/ DownBeforeHead \/ TakeChunk \/ TakeEnd \/ TakeError
     \/ DownWhileStreaming
-    \/ WatchAbort \/ EndW
+    \/ WatchAbort \/ TellStop \/ EndW
     \/ Done
 
 Spec == Init /\ [][Next]_vars
 
 \* The steps of the library occur when they stay possible. The steps of the
-\* client, of the server, and of the code of the handler (its response, and
-\* the chunks of its stream) have no such rule: a handler can wait with no
-\* end.
+\* client, of the server, and of the code of the user (the response and the
+\* chunks of the handler, a lifetime promise, and an abort listener) have no
+\* such rule: that code can wait with no end.
 FairSpec ==
     /\ Spec
     /\ WF_vars(ServeRead) /\ WF_vars(ReadFails) /\ WF_vars(ReadGone)
     /\ WF_vars(ReadEnds)
-    /\ WF_vars(PumpStops) /\ WF_vars(EndH)
+    /\ WF_vars(PumpStops) /\ WF_vars(EndH) /\ WF_vars(StopIdle)
     /\ WF_vars(TakeHead) /\ WF_vars(TakeFailure) /\ WF_vars(DownBeforeHead)
     /\ WF_vars(TakeChunk) /\ WF_vars(TakeEnd) /\ WF_vars(TakeError)
     /\ WF_vars(DownWhileStreaming)
-    /\ WF_vars(WatchAbort) /\ WF_vars(EndW)
+    /\ WF_vars(WatchAbort) /\ WF_vars(TellStop) /\ WF_vars(EndW)
+    /\ WF_vars(StartListeners)
 
 -----------------------------------------------------------------------------
 \* Properties
@@ -444,7 +559,7 @@ FairSpec ==
 TypeOK ==
     /\ c \in {"waiting", "streaming", "gone", "done", "failed", "stopped"}
     /\ alive \in BOOLEAN
-    /\ h \in {"handler", "pump", "wait", "stopped"}
+    /\ h \in {"handler", "pump", "wait", "idle", "stopped"}
     /\ w \in {"watch", "stopped"}
     /\ wEnd \in BOOLEAN
     /\ signal \in {"open", "aborted"}
@@ -452,7 +567,7 @@ TypeOK ==
     /\ heads \in 0..2
     /\ clientEnd \in {"none", "partial", "complete", "cut", "error"}
     /\ reqLeft \in 0..ReqChunks
-    /\ readAsk \in BOOLEAN
+    /\ read \in {"none", "h", "promise"}
     /\ resKind \in {"none", "bytes", "stream"}
     /\ resFails \in BOOLEAN
     /\ resLeft \in 0..ResChunks
@@ -460,6 +575,12 @@ TypeOK ==
     /\ cancel \in BOOLEAN
     /\ msg \in {"none", "head", "failure", "end", "error"}
     /\ endSent \in BOOLEAN
+    /\ killed \in BOOLEAN
+    /\ calls \in 0..Promises
+    /\ pending \in 0..Promises
+    /\ listeners \in {"none", "running", "done"}
+    /\ told \in BOOLEAN
+    /\ refused \in BOOLEAN
 
 \* C sends one head at most.
 OneHead == heads <= 1
@@ -477,12 +598,28 @@ NoAbortAfterComplete == signal = "aborted" => clientEnd /= "complete"
 \* At the end, the signal is aborted when the response is not complete.
 AbortWhenIncomplete == Finished => (signal = "aborted" \/ clientEnd = "complete")
 
+\* C does not end the exchange while the code of the handler runs, unless the
+\* server stops C.
+HandlerFirst == c \in {"done", "failed"} => h /= "handler"
+
 \* Each read of the body of the request gets an answer: a chunk, the end, or
 \* an error. C reads also while it sends the response, and a read after the
 \* end of the exchange ends with an error.
-ReadAnswered == readAsk ~> ~readAsk
+ReadAnswered == (read /= "none") ~> (read = "none")
 
-\* When the code of the handler and its stream body ended, the exchange ends,
-\* and the three processes stop.
-EndsAfterHandler == (h = "wait") ~> Finished
+\* H does not stop before the lifetime promises: they stop with it.
+PromisesKept == (h = "stopped" /\ ~killed) => pending = 0
+
+\* The event is active for the code that uses it, unless a process killed H.
+NoRefusal == ~refused
+
+\* When the code of the handler and its stream body ended, the exchange ends.
+\* It does not wait for the lifetime promises.
+ExchangeEnds == (h = "wait") ~> (c \in Ends)
+
+\* When the lifetime promises settled, and the abort listeners ended, the
+\* processes stop. An abort listener that runs can add a promise.
+StopsAfterPromises ==
+    (h = "idle" /\ pending = 0 /\ listeners /= "running") ~>
+        (Finished \/ pending > 0 \/ listeners = "running")
 =============================================================================

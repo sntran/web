@@ -191,8 +191,8 @@ defmodule Web.TLSCertificatesTest do
         assert Web.await(Web.Response.text(response)) == version
         :ok
 
-      {:rejected, %Web.TypeError{cause: reason}} ->
-        alert(reason)
+      {:rejected, %Web.TypeError{message: "fetch failed" <> text, cause: reason}} ->
+        alert(reason, text)
     end
   end
 
@@ -203,19 +203,42 @@ defmodule Web.TLSCertificatesTest do
         :ok
 
       # "connection failed", or "TLS handshake failed" for `start_tls/1`.
-      {:rejected, %Web.TypeError{message: "SocketError: " <> _text, cause: reason}} ->
-        alert(reason)
+      {:rejected, %Web.TypeError{message: "SocketError: " <> text, cause: reason}} ->
+        alert(reason, text)
     end
   end
 
-  defp alert({:tls_alert, {alert, _text}}), do: alert
+  # The alert of the cause, and the message after "fetch failed" or
+  # "SocketError: ".
+  defp alert({:tls_alert, {alert, _text}}, message), do: {alert, message}
+
+  # The result is `:ok`, or the alert, with the problem of the
+  # certificate at the end of the message.
+  defp assert_result({alert, message}, certificate, expected) do
+    assert alert == expected
+    assert String.ends_with?(message, ": " <> text(certificate, alert))
+  end
+
+  defp assert_result(result, _certificate, expected), do: assert(result == expected)
+
+  # The end of the message: the problem of the certificate of the server.
+  defp text(_certificate, :certificate_expired), do: "the certificate of the server is expired"
+
+  defp text(_certificate, :unknown_ca),
+    do: "the certificate of the server is not from a trusted certificate authority"
+
+  defp text(:self_signed, :bad_certificate), do: "the certificate of the server is self-signed"
+
+  defp text(_certificate, :bad_certificate),
+    do: "the certificate of the server is not for the host name"
 
   for {certificate_name, certificate, host, trust, expected} <- @cases,
       {client_name, client} <- @clients do
     test "#{certificate_name}: #{client_name}", context do
       set_env(:tls_options, context.trust[unquote(trust)])
       port = context.ports[unquote(certificate)]
-      assert connect(unquote(client), unquote(host), port) == unquote(expected)
+      result = connect(unquote(client), unquote(host), port)
+      assert_result(result, unquote(certificate), unquote(expected))
     end
   end
 end

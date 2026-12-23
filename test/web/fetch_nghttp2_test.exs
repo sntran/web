@@ -344,8 +344,9 @@ defmodule Web.FetchNghttp2Test do
       test "rejects when the server resets the stream before the response head", %{base: base} do
         for {code, name} <- [{2, :internal_error}, {11, :enhance_your_calm}] do
           error = catch_exit(get(base <> "/reset?code=#{code}"))
-          assert %TypeError{message: "fetch failed", cause: cause} = error
+          assert %TypeError{message: message, cause: cause} = error
           assert cause == {:http2, {:server_closed_request, name}}
+          assert message == "fetch failed: the server reset the HTTP/2 stream (#{name})"
         end
       end
 
@@ -358,8 +359,11 @@ defmodule Web.FetchNghttp2Test do
            %{base: base} do
         id = unique()
         error = catch_exit(get(base <> "/reset?code=7&id=#{id}"))
-        assert %TypeError{message: "fetch failed", cause: cause} = error
-        assert cause == {:http2, {:server_closed_request, :refused_stream}}
+
+        assert %TypeError{message: "fetch failed: the server refused the HTTP/2 stream"} =
+                 error
+
+        assert error.cause == {:http2, {:server_closed_request, :refused_stream}}
         assert text(get(base <> "/count?id=#{id}")) == "3"
       end
 

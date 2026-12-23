@@ -978,6 +978,13 @@ All notable changes to this project are documented in this file.
   `Web.TypeError`.
 
 ### Changed
+- The message of a network error of `Web.fetch/2` and of `Web.connect/2`
+  tells the failure, for example "fetch failed: the host refused the
+  connection", or "fetch failed: the certificate of the server is not
+  from a trusted certificate authority". Before, the message was only
+  "fetch failed" (as in undici) or "SocketError: connection failed", and
+  only the field `cause` had the reason. The field `cause` does not
+  change.
 - A promise keeps the stacktrace of an exception in its executor, or in a
   callback of `then/3`, `catch/2`, `finally/2`, or `try/2`. A rejection
   that passes through a chained promise, a resolve with the promise,

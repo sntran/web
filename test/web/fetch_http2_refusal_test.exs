@@ -25,6 +25,7 @@ defmodule Web.FetchHTTP2RefusalTest do
   alias Web.Dispatcher.HTTP.HTTP2.Frame
   alias Web.Dispatcher.HTTP.Multiplex
   alias Web.Dispatcher.HTTP.Pool
+  alias Web.Internal.NetworkError
   alias Web.Test.Signals
 
   @moduletag capture_log: true
@@ -174,10 +175,10 @@ defmodule Web.FetchHTTP2RefusalTest do
 
   defp text(url, options \\ []), do: await(Response.text(await(fetch(url, options))))
 
+  # The message tells the cause: see `Web.NetworkErrorTest`.
   defp cause(url, options \\ []) do
-    assert %TypeError{message: "fetch failed", cause: cause} =
-             catch_exit(await(fetch(url, options)))
-
+    assert %TypeError{message: message, cause: cause} = catch_exit(await(fetch(url, options)))
+    assert message == "fetch failed: " <> NetworkError.text(cause)
     cause
   end
 

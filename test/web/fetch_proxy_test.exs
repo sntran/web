@@ -581,8 +581,10 @@ defmodule Web.FetchProxyTest do
 
       socket = Web.connect("localhost:#{tls_port}")
 
-      assert {%TypeError{message: "SocketError: connection failed"}, {:proxy, :headers_timeout}} =
-               failure(socket.opened)
+      assert {%TypeError{message: "SocketError: connection failed: " <> text},
+              {:proxy, :headers_timeout}} = failure(socket.opened)
+
+      assert text == "the proxy did not answer in time"
 
       assert TestProxy.heads(proxy) == [
                connect_head("localhost:#{tls_port}"),
@@ -629,8 +631,10 @@ defmodule Web.FetchProxyTest do
       set_env(:proxy, TestProxy.start(refuse: true).url)
       socket = Web.connect("localhost:7")
 
-      assert {%TypeError{message: "SocketError: connection failed"}, {:proxy, {:status, 403}}} =
-               failure(socket.opened)
+      assert {%TypeError{message: "SocketError: connection failed: " <> text},
+              {:proxy, {:status, 403}}} = failure(socket.opened)
+
+      assert text == "the proxy answered with the status 403"
     end
 
     test "does not show the password of the proxy", %{tls_port: tls_port} do

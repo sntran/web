@@ -56,7 +56,9 @@ defmodule Web.Socket do
 
   A `SocketError` is a `Web.TypeError` with a message that starts with
   `"SocketError: "`. Its field `cause` has the reason of Erlang/OTP, for
-  example `:econnrefused`. When the connection fails, the promises
+  example `:econnrefused`. The message tells a failure of the network
+  also, for example `"SocketError: connection failed: the host refused
+  the connection"`. When the connection fails, the promises
   `opened` (if it is pending) and `closed` reject with the `SocketError`,
   the readable side is cancelled with it, and the writable side is aborted
   with it.
@@ -153,6 +155,7 @@ defmodule Web.Socket do
   alias Web.Internal.Address
   alias Web.Internal.Bytes
   alias Web.Internal.MessageTarget
+  alias Web.Internal.NetworkError
   alias Web.Promise
   alias Web.ReadableStream
   alias Web.Socket.Proxy
@@ -814,7 +817,15 @@ defmodule Web.Socket do
     {:stop, :normal, final_state}
   end
 
+  # The message tells a reason of the network also: see
+  # `Web.Internal.NetworkError`.
   defp socket_error(message, cause) do
+    message =
+      case NetworkError.text(cause) do
+        nil -> message
+        text -> message <> ": " <> text
+      end
+
     TypeError.exception(message: "SocketError: " <> message, cause: cause)
   end
 

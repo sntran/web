@@ -221,8 +221,12 @@ defmodule Web.FetchHTTPProtocolsTest do
     @tag :capture_log
     test "is refused when the certificate authority of the server is not known", context do
       error = catch_exit(await(fetch(context.tls_base <> "/")))
-      assert %TypeError{message: "fetch failed", cause: cause} = error
+      assert %TypeError{message: message, cause: cause} = error
       assert inspect(cause) =~ "Unknown CA"
+
+      assert message ==
+               "fetch failed: the certificate of the server is not from a trusted " <>
+                 "certificate authority"
     end
 
     test "uses the certificate authority of the setting :tls_options", context do
@@ -250,7 +254,11 @@ defmodule Web.FetchHTTPProtocolsTest do
 
       # The certificate is for the name `localhost`.
       url = String.replace(context.tls_base, "localhost", "127.0.0.1") <> "/"
-      assert %TypeError{message: "fetch failed"} = catch_exit(await(fetch(url)))
+
+      assert %TypeError{
+               message: "fetch failed: the certificate of the server is not for the host name"
+             } =
+               catch_exit(await(fetch(url)))
     end
 
     test "refuses a setting that is not a keyword list" do

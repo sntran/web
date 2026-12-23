@@ -31,7 +31,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     # that it is idle, and W tells it to stop. W does this when the exchange
     # ended, the abort listeners ended, and each promise settled. The event
     # is active until then. C does not wait for the promises: the server can
-    # use it for the next request.
+    # use it for the next request. See `Web.Internal.Lifetime`.
     #
     # C starts W and H, and makes the controller of the signal with W as its
     # owner. Thus no process waits for the start of another process. The
@@ -46,6 +46,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     alias Web.Internal.Address
     alias Web.Internal.Bytes
     alias Web.Internal.LazyStream
+    alias Web.Internal.Lifetime
     alias Web.Internal.Secret
     alias Web.ReadableStream
     alias Web.ReadableStreamDefaultReader
@@ -538,20 +539,12 @@ if Code.ensure_loaded?(Plug.Conn) do
       %{w | aborted: true, listeners: monitor}
     end
 
-    # The steps "add lifetime promise to event": see
-    # `Web.ExtendableEvent.wait_until/2`. The event is active until W tells H
-    # to stop. A promise with no process is settled.
-    defp add_promise(%{h_state: state} = w, reply, promise) when state in [:running, :idle] do
-      send(reply, {reply, true})
-
-      case promise do
-        %Web.Promise{pid: nil} -> w
-        promise -> put_in(w.promises[Web.Promise.__watch__(promise)], true)
-      end
-    end
+    # The event is active until W tells H to stop.
+    defp add_promise(%{h_state: state} = w, reply, promise) when state in [:running, :idle],
+      do: %{w | promises: Lifetime.add(w.promises, reply, promise)}
 
     defp add_promise(w, reply, _promise) do
-      send(reply, {reply, false})
+      Lifetime.refuse(reply)
       w
     end
 
@@ -578,19 +571,9 @@ if Code.ensure_loaded?(Plug.Conn) do
         end
 
       outcome |> settle(s) |> respond(s)
-      idle(w, exchange)
-    end
-
-    # H did all its work, and the exchange ended. It stays until W tells it
-    # to stop, because it owns the promises of the event.
-    defp idle(w, exchange) do
-      w_monitor = Process.monitor(w)
-      send(w, {exchange, :idle})
-
-      receive do
-        {^exchange, :stop} -> :ok
-        {:DOWN, ^w_monitor, :process, _pid, _reason} -> :ok
-      end
+      # H did all its work, and the exchange ended. It stays until W tells it
+      # to stop, because it owns the promises of the event.
+      Lifetime.finish({w, exchange})
     end
 
     defp request(init, signal, s) do

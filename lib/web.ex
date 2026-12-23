@@ -50,8 +50,10 @@ defmodule Web do
   before `Web` can set it from the header of a proxy. When that address is
   not the address of the peer, it has no port.
 
-  For `c:fetch/2`, the second argument is a `Web.ExtendableEvent`, with the
-  same keys. For `c:connect/2`, it is a map.
+  The second argument is a `Web.ExtendableEvent`. The promises of a handler
+  stop after the response, or after the close of the socket. For work that
+  must continue, give its promise to `Web.ExtendableEvent.wait_until/2`: see
+  "The lifetime of the work" in `Web.ExtendableEvent`.
 
       defmodule MyApp do
         use Web
@@ -193,7 +195,7 @@ defmodule Web do
         use Web
 
         @impl Web
-        def connect(socket, _info) do
+        def connect(socket, _event) do
           ReadableStream.pipe_to(socket.readable, socket.writable)
         end
       end
@@ -201,8 +203,12 @@ defmodule Web do
   A failure of `c:connect/2`, or a rejection of the promise that it gives,
   goes to the report of an exception (see `report_error/1`), and closes the
   socket, as `Web.Socket.close/2` with no reason. A failure after the close
-  of the socket has no report. The stop of the listener closes each
-  connection.
+  of the socket has no report.
+
+  The process of the connection stops after the close of the socket, and the
+  promises of the handler stop with it. The work of a promise of
+  `Web.ExtendableEvent.wait_until/2` continues. The stop of the listener
+  closes each connection, and stops this work.
 
   The options:
 
@@ -247,16 +253,6 @@ defmodule Web do
   alias Web.Internal.Timer
   alias Web.TypeError
 
-  @typedoc """
-  The `SocketInfo` of a connection, as `opened` of `Web.Socket`. A member
-  that the library cannot get is `nil`.
-  """
-  @type socket_info :: %{
-          remote_address: String.t() | nil,
-          local_address: String.t() | nil,
-          alpn: String.t() | nil
-        }
-
   @doc """
   Gives the response to an HTTP request, as the handler `fetch` of a
   WinterTC runtime. With `nil`, the request goes to the next plug. The event
@@ -268,10 +264,12 @@ defmodule Web do
               Web.Response.t() | nil | Web.Promise.t()
 
   @doc """
-  Gets a TCP connection, as the handler `connect` of a WinterTC runtime.
-  See "Handlers".
+  Gets a TCP connection, as the handler `connect` of a WinterTC runtime. The
+  event has the `SocketInfo` of the connection, and
+  `Web.ExtendableEvent.wait_until/2` keeps it active for work after the close
+  of the socket. See "Handlers".
   """
-  @callback connect(socket :: Web.Socket.t(), info :: socket_info()) :: term()
+  @callback connect(socket :: Web.Socket.t(), event :: Web.ExtendableEvent.t()) :: term()
 
   @optional_callbacks fetch: 2, connect: 2
 

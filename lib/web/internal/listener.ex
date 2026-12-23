@@ -288,11 +288,15 @@ defmodule Web.Internal.Listener.Connection do
   # acceptor, makes a `Web.Socket` with it, and calls `connect/2` of the
   # handler after `opened`. Then it waits for `closed`, or for a failure of
   # the handler: a failure goes to the report of an exception. The process
-  # then stops, and the socket closes: this process holds it. See
+  # then closes the socket, and waits for the promises of the event of the
+  # handler: see `Web.Internal.Lifetime`. The socket also closes when this
+  # process stops, because this process holds it. See
   # `tla/ServerListener.tla`.
 
   use Task, restart: :temporary
 
+  alias Web.ExtendableEvent
+  alias Web.Internal.Lifetime
   alias Web.Internal.Report
   alias Web.Promise
 
@@ -326,9 +330,12 @@ defmodule Web.Internal.Listener.Connection do
   end
 
   defp call(handler, socket, info) do
+    keeper = Lifetime.start()
+    event = ExtendableEvent.__create__("connect", info, keeper)
+
     result =
       try do
-        {:returned, handler.connect(socket, info)}
+        {:returned, handler.connect(socket, event)}
       catch
         kind, reason -> {:failure, kind, reason, __STACKTRACE__}
       end
@@ -340,6 +347,11 @@ defmodule Web.Internal.Listener.Connection do
       :closed ->
         :ok
     end
+
+    # The promises of the event can keep this process: the socket does not
+    # wait for its stop.
+    _closed = Web.Socket.close(socket)
+    Lifetime.finish(keeper)
   end
 
   # Waits for `closed`, and for the promise of the handler. When `closed`

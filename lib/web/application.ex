@@ -126,8 +126,9 @@ defmodule Web.Application do
   @doc false
   # The default `User-Agent` value of `Web.fetch/2`, and the value of
   # `navigator.userAgent`: the setting `:user_agent`, or the name and the
-  # version of the package, with the versions of Elixir and Erlang/OTP in a
-  # comment, for example "web/0.5.0 (Elixir 1.20.5; OTP 29)". A read of
+  # version of the package, for example "web/0.5.0". The value does not
+  # tell the versions of Elixir and Erlang/OTP: a request to a server on
+  # the Internet must not give them to an attacker. A read of
   # `:persistent_term` does not copy the value.
   @spec user_agent() :: String.t()
   def user_agent, do: :persistent_term.get(@user_agent_key)
@@ -135,8 +136,7 @@ defmodule Web.Application do
   defp configured_user_agent do
     case Application.get_env(:web, :user_agent) do
       nil ->
-        "web/#{Application.spec(:web, :vsn)} " <>
-          "(Elixir #{System.version()}; OTP #{System.otp_release()})"
+        "web/#{Application.spec(:web, :vsn)}"
 
       value ->
         if Ascii.user_agent?(value) do

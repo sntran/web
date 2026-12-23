@@ -649,9 +649,10 @@ HTTP/1.1 (RFC 9112) and for HTTP/2 (RFC 9113, with the header compression of
 RFC 7541): the library has no dependency for HTTP. Its sockets come from the
 TCP and TLS client of `Web.connect/2`: the library has one client for
 `connect` and for `fetch`. A request with no header
-`User-Agent` gets the name and the version of the package, with the versions
-of Elixir and Erlang/OTP in a comment, as RFC 9110 gives for the header: for
-example `web/0.5.0 (Elixir 1.20.5; OTP 29)`. `navigator.userAgent`
+`User-Agent` gets the name and the version of the package, as RFC 9110 gives
+for the header: for example `web/0.5.0`. The value does not tell the versions
+of Elixir and Erlang/OTP: a request to a server on the Internet must not give
+them to an attacker. `navigator.userAgent`
 (`Web.Navigator.user_agent/0`) has the same value. The setting
 `config :web, user_agent: "MyApp/1.0"` gives another value. The application
 reads the setting at its start, and does not start with a value that does

@@ -27,10 +27,10 @@ defmodule Web.Navigator do
   `navigator.userAgent`: the value of the header `User-Agent` that
   `Web.fetch/2` sends when the request has no such header.
 
-  The value is the name and the version of the package, with the versions
-  of Elixir and Erlang/OTP in a comment, as RFC 9110 gives for the header
-  `User-Agent`: for example `"web/0.5.0 (Elixir 1.20.5; OTP 29)"`. The
-  setting `config :web, user_agent: "MyApp/1.0"` gives another value. The
+  The value is the name and the version of the package, as RFC 9110 gives
+  for the header `User-Agent`: for example `"web/0.5.0"`. It does not tell
+  the versions of Elixir and Erlang/OTP: a request to a server on the
+  Internet must not give them to an attacker. The setting `config :web, user_agent: "MyApp/1.0"` gives another value. The
   application reads the setting at its start, and stops with an
   `ArgumentError` for a value that does not follow the grammar of RFC 9110.
   """

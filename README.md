@@ -2316,6 +2316,7 @@ easy to make and hard to find with an example test:
 | -------------------- | ---------------------------------------------------------- |
 | `Promise.tla`        | One promise: it settles one time, it stops, and a rejection that no code handled is reported one time, when it stops. |
 | `StreamLifetime.tla` | When a stream process stops, and when it must stay.        |
+| `ReleasedLock.tla`   | The promises of a reader or a writer after the release of its lock: each request gives the same promise while that promise is alive, and the stream keeps no entry for it after its stop. |
 | `TransformStream.tla` | The backpressure of the two sides, and one finish of the transformer. |
 | `PipeAbort.tla`      | The sink `abort` of a pipe starts before the cancel of the source. |
 | `AbortPromise.tla`   | The aborts of a writable stream: the aborts while one is pending give its promise, and the stream stops each promise that it does not use. |
@@ -2330,13 +2331,16 @@ easy to make and hard to find with an example test:
 | `AbortTimeouts.tla`  | The timeouts of one process abort one at a time, in their sequence. |
 | `EventTarget.tla`    | The listener steps of each event target, a dispatch, the owners of a listener, and the lifetime of a target of `EventTarget.new()`. |
 | `FormDataParser.tla` | The live parser of a multipart form: each call gets an answer and does not wait for the reader of a file, each file keeps its bytes, a file part ends, and a file stream starts only for a caller of the file and stops when the iteration goes past it. |
+| `TextDecoderState.tla` | The state process of a `Web.TextDecoder`: a decoder has a process only while its state is not the initial state. |
 | `AbortSignal.tla`    | Subscriptions, the abort message, and the stop of a signal. |
 | `LazySignal.tla`     | The signal of a request: no process until a listener needs one, one process for all the copies, and the listener of each copy runs at the abort. |
+| `LazyAny.tla`        | A signal of `AbortSignal.any/1` with no process: it has the reason of the source that aborted first. |
 | `ListenerSignal.tla` | The abort algorithm of a listener with a signal: it stays only while the listener is on a live target, the abort removes the listener (also when the process that adds it stops in the add, for a signal on the node of the target), the process of a target never waits for a signal, and only the token of the algorithm removes the listener. |
 | `ResponseBody.tla`   | The body that a request holds: all its chunks, or an error, and no read of the body after the stop of the process of a read of all the bytes. |
 | `ConnectionPool.tla` | The connections of an origin, and the slots of a counting governor: the limit, the queue, the stops, the idle time, a request that comes after the stop of its pool, the time limit of a wait, and a pool that stops with a failure. |
 | `RequestRetry.tla`  | The new attempts of a request after the failure of an idle connection: a request with a method that is not idempotent goes to the server one time at most, one new attempt at most, and a failure only when a new attempt is not safe or is over the limit. |
 | `RequestFraming.tla` | A request body from a stream with a `Content-Length` of the caller: no byte after the length, a request that fails closes its connection, a connection in the pool is at the end of a request, `Connection: close` is not used again, and each request ends. |
+| `HeadersTimeout.tla` | The time limit of the head of a response, with the receive timeout: the request examines the limits before each wait, also with messages in its mailbox. |
 | `SocketFlow.tla`     | A request reads its socket one message at a time, at the limit. |
 | `DecoderWork.tla`    | The work of the content decoder of a request: one quantity of work for each message, also for the pulls of one message that each give output, one message `decode` at most in the mailbox, no read of the socket while the decoder has work, and an abort that waits for two messages at most. The work counts the steps of the decoder, not only the bytes of the input. While no reader waits, the work with no output has a limit, and the decode ends or waits for a read. |
 | `SocketClose.tla`    | The close of a socket, the half close, and `startTls()`, as the Sockets API specifies. |
@@ -2347,6 +2351,8 @@ easy to make and hard to find with an example test:
 | `Http2Tunnel.tla`    | The tunnels of the extended `CONNECT` on the shared HTTP/2 connection: the setting, the windows in the two directions, the half closes, the cancel, the stop of the owner, GOAWAY, and the connection errors. |
 | `WebSocketTunnel.tla` | The transport of a WebSocket handshake: the choice of HTTP/1.1 or a tunnel by the setting, the change to HTTP/1.1 when the server does not permit the extended `CONNECT`, one new attempt for a tunnel that the server did not process, and one time limit for all the attempts. |
 | `WebSocketAuth.tla`  | The authentication fetch of a WebSocket handshake on HTTP/1.1: the request with `Authorization` goes on the connection of the 401 only when the 401 is persistent and its body is complete and small, and goes on a new connection one time when the server closes the kept connection before it answers. |
+| `ServerExchange.tla` | One request of the plug `Web`: the response, the reads of the body, the abort of the signal, the next plug, and the work of `wait_until/2` after the response. |
+| `ServerListener.tla` | One connection of the listener of `connect/2`: the owner of the transport, the call of the handler, a failure, the work of `wait_until/2` after the close, and the stop of the listener. |
 | `Http2Settings.tla`  | The SETTINGS rules of an HTTP/2 connection: the time limit for the acknowledgement with no timer, the first value of SETTINGS_NO_RFC7540_PRIORITIES, and PRIORITY_UPDATE as an error. |
 | `MessagePort.tla`    | The port message queue, the start, the transfer, the close, and the answers of other processes to the server of a port. |
 | `EventLoop.tla`      | The events of a `WebSocket` and an `EventSource` as tasks of the event loop of a host: one task at a time, in their sequence, each listener gets each event, and no event after the stop of the holder or of the event loop. |

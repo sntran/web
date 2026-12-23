@@ -36,7 +36,6 @@ if Code.ensure_loaded?(Plug.Conn) do
     alias Web.Internal.Bytes
     alias Web.Internal.LazyStream
     alias Web.Internal.Secret
-    alias Web.ReadableByteStreamController
     alias Web.ReadableStream
     alias Web.ReadableStreamDefaultReader
     alias Web.TypeError
@@ -457,17 +456,44 @@ if Code.ensure_loaded?(Plug.Conn) do
       %{request | headers: Web.Headers.__immutable__(request.headers)}
     end
 
-    # The body of the request: a byte stream. Its pull asks C for the next
-    # part of the body, and waits for the answer, or for the stop of C or H.
-    # The high water mark is 0: C reads only for a read of the stream.
+    # The body of the request: a byte stream, as the Fetch Standard
+    # specifies. It has no process until a stream read needs one: a body
+    # function, such as `Web.Request.text/1`, reads the parts in its own
+    # process, with no stream process. Each read of a part asks C for the
+    # next part of the body, and waits for the answer, or for the stop of C
+    # or H. C reads only for a read of the stream. See
+    # `Web.Internal.LazyStream`.
     defp request_body(s) do
-      ReadableStream.new(
-        %{type: "bytes", pull: fn controller -> pull(controller, s) end},
-        high_water_mark: 0
+      ReadableStream.__byte_enumerable__(
+        Stream.resource(fn -> :more end, &next_part(&1, s), fn _state -> :ok end)
       )
     end
 
-    defp pull(controller, %{exchange: exchange} = s) do
+    # A part with no bytes gives no chunk: the read asks again, because the
+    # reader waits for a chunk. After the end of the body, or after a
+    # failure, the stream does not read again.
+    defp next_part(:ended, _s), do: {:halt, :ended}
+
+    defp next_part(:more, s) do
+      case read_part(s) do
+        {:more, ""} ->
+          next_part(:more, s)
+
+        {:more, data} ->
+          {[data], :more}
+
+        {:ok, ""} ->
+          {:halt, :ended}
+
+        {:ok, data} ->
+          {[data], :ended}
+
+        {:error, reason} ->
+          raise TypeError, "The body of the request is not complete: #{error_text(reason)}"
+      end
+    end
+
+    defp read_part(%{exchange: exchange} = s) do
       c_monitor = Process.monitor(s.c)
       h_monitor = Process.monitor(s.h)
       reply = :erlang.alias([:reply])
@@ -483,23 +509,7 @@ if Code.ensure_loaded?(Plug.Conn) do
       :erlang.unalias(reply)
       Process.demonitor(c_monitor, [:flush])
       Process.demonitor(h_monitor, [:flush])
-      pulled(answer, controller, s)
-    end
-
-    # A part with no bytes gives no chunk: the pull asks again, because the
-    # read waits for a chunk.
-    defp pulled({:more, ""}, controller, s), do: pull(controller, s)
-
-    defp pulled({:more, data}, controller, _s),
-      do: ReadableByteStreamController.enqueue(controller, data)
-
-    defp pulled({:ok, data}, controller, _s) do
-      if data != "", do: ReadableByteStreamController.enqueue(controller, data)
-      ReadableByteStreamController.close(controller)
-    end
-
-    defp pulled({:error, reason}, _controller, _s) do
-      raise TypeError, "The body of the request is not complete: #{error_text(reason)}"
+      answer
     end
 
     defp error_text(reason) when is_exception(reason), do: Exception.message(reason)

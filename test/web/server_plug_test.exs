@@ -12,6 +12,8 @@ defmodule Web.ServerPlugTest do
 
   import ExUnit.CaptureLog
 
+  alias Web.Dispatcher.HTTP.Pool
+  alias Web.Internal.LazyStream
   alias Web.Test.BanditServer
   alias Web.Test.PlugAdapter
   alias Web.Test.Poll
@@ -496,6 +498,40 @@ defmodule Web.ServerPlugTest do
       assert_received {:body, "ghi"}
     end
 
+    # The Fetch Standard sets up the body "with byte reading support".
+    test "is a byte stream: a BYOB reader reads it" do
+      test = self()
+
+      fun = fn request, _info ->
+        reader = ReadableStream.get_reader(request.body, mode: "byob")
+        view = Uint8Array.new(ArrayBuffer.new(2))
+        %{done: false, value: value} = await(ReadableStreamBYOBReader.read(reader, view))
+        tell(test, {:read, Uint8Array.to_binary(value)})
+      end
+
+      call(conn(:post, "/", fun, body: "abc"))
+      assert_received {:read, "ab"}
+    end
+
+    # The body has no process until a stream read needs one: a body function
+    # reads the conn in the process of its promise.
+    test "has no stream process for a body function", %{tracked: tracked} do
+      test = self()
+
+      fun = fn request, _info ->
+        text = await(Request.text(request))
+
+        tell(
+          test,
+          {:read, text, request.body.controller_pid, LazyStream.state(request.body.lazy)}
+        )
+      end
+
+      call(conn(:post, "/", fun, body: "abc"))
+      assert_received {:read, "abc", nil, :locked}
+      assert_end(tracked)
+    end
+
     test "has a body in parts, one part for each read" do
       test = self()
 
@@ -939,6 +975,8 @@ defmodule Web.ServerPlugTest do
       assert_end(tracked)
     end
 
+    # The pull reads the body of the request after the head: it waits for
+    # the test, which sees the head.
     test "that fails during the response stops the response", %{tracked: tracked} do
       test = self()
 
@@ -948,6 +986,12 @@ defmodule Web.ServerPlugTest do
         Response.new(
           ReadableStream.new(%{
             pull: fn controller ->
+              send(test, {:pull, self()})
+
+              receive do
+                :go -> :ok
+              end
+
               text = await(Request.text(request))
               ReadableStreamDefaultController.enqueue(controller, text)
             end,
@@ -956,11 +1000,11 @@ defmodule Web.ServerPlugTest do
         )
       end
 
-      error =
-        assert_raise Plug.Conn.WrapperError, fn ->
-          call(conn(:post, "/", fun, body: "abc", reads: [{:more, "a"}, {:error, :closed}]))
-        end
-
+      c = call_async(conn(:post, "/", fun, body: "abc", reads: [{:more, "a"}, {:error, :closed}]))
+      assert_receive {PlugAdapter, :head, 200}
+      assert_receive {:pull, pull}
+      send(pull, :go)
+      assert_receive {:called, ^c, {:raised, %Plug.Conn.WrapperError{} = error}}
       assert %Plug.BadRequestError{} = error.reason
       assert error.conn.state == :chunked
       assert_receive :aborted
@@ -1470,13 +1514,20 @@ defmodule Web.ServerPlugTest do
       assert body_text(echo) == body <> body
     end
 
-    test "HTTP/1.1: each exchange of a connection leaves no message in its process", %{base: base} do
+    # The process of a request gives its connection back to the pool after
+    # it settles the promise of the body. The second request waits for that:
+    # then it gets the connection of the first request, the connection that
+    # came back last.
+    test "HTTP/1.1: each exchange of a connection leaves no message in its process",
+         %{base: base, port: port} do
       fun = fn _request, _info ->
         [c | _callers] = Process.get(:"$callers")
         Response.new(:erlang.term_to_binary(c))
       end
 
       first = base |> served(fun) |> body_term()
+      pool = Pool.get({:http, "localhost", port})
+      Poll.eventually(fn -> map_size(:sys.get_state(pool).slots) == 0 end)
       second = base |> served(fun) |> body_term()
 
       assert first == second

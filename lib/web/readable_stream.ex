@@ -380,6 +380,19 @@ defmodule Web.ReadableStream do
     end
   end
 
+  @doc false
+  # A byte stream of an enumerable of binaries that are not empty, with no
+  # process until a stream read needs one: the body of a request of the
+  # plug `Web`. A body function, such as `Web.Request.text/1`, runs the
+  # enumerable in its own process. See `Web.Internal.LazyStream`.
+  @spec __byte_enumerable__(Enumerable.t()) :: t()
+  def __byte_enumerable__(enumerable) do
+    case LazyStream.byte_enumerable(enumerable) do
+      %LazyStream{} = lazy -> %__MODULE__{lazy: lazy}
+      nil -> from_enumerable(enumerable, [], bytes: true)
+    end
+  end
+
   # ReadableStreamFromIterable of the Streams Standard, with the steps "get
   # the next value" and "close" of an async iterator of WebIDL. The stream
   # has the high water mark 0: it calls `next` only for a read. As for an
@@ -540,15 +553,19 @@ defmodule Web.ReadableStream do
   # Thus the enumerable advances only for a read, one element for each
   # read, and an enumerable with side effects runs them at the same times
   # as in the Standard. The option `:high_water_mark` changes the limit.
-  # `internal` has the internal options of `__new__/3`.
+  # `internal` has the internal options of `__new__/3`, and the option
+  # `:bytes`: the stream is a byte stream of an enumerable of binaries that
+  # are not empty. See `Web.Internal.LazyStream`.
   def from_enumerable(enumerable, opts, internal \\ []) when is_list(opts) do
     if Enumerable.impl_for(enumerable) do
-      enumerator = start_enumerator(enumerable)
+      {bytes?, internal} = Keyword.pop(internal, :bytes, false)
+      enumerator = start_enumerator(enumerable, bytes?)
+      source = %{cancel: fn _reason -> send(enumerator, :stop) end}
 
       # The stream asks the enumerator for each chunk directly, and the
       # enumerator answers the stream: see `enumerator_loop/1`.
       __new__(
-        %{cancel: fn _reason -> send(enumerator, :stop) end},
+        if(bytes?, do: Map.put(source, :type, "bytes"), else: source),
         opts
         |> Keyword.put_new(:high_water_mark, 0)
         |> Keyword.put(:cancel_on_reader_exit, true),
@@ -726,8 +743,10 @@ defmodule Web.ReadableStream do
   # or puts it in the errored state. These messages come from one process,
   # thus the stream gets them in their sequence. A pull costs two messages
   # between the stream and the enumerator, and no other process.
-  defp start_enumerator(enumerable) do
-    spawn(fn -> enumerator_loop(%{enumerable: {:initial, enumerable}, stream: nil}) end)
+  defp start_enumerator(enumerable, bytes?) do
+    spawn(fn ->
+      enumerator_loop(%{enumerable: {:initial, enumerable}, stream: nil, bytes?: bytes?})
+    end)
   end
 
   defp enumerator_loop(state) do
@@ -735,7 +754,7 @@ defmodule Web.ReadableStream do
       {:web_stream_pull, ref, stream} ->
         state = watch_stream(state, stream)
 
-        case produce_chunk(state.enumerable, stream) do
+        case produce_chunk(state, stream) do
           {:more, enumerable} ->
             Web.Stream.__send_info__(stream, {ref, :pulled})
             enumerator_loop(%{state | enumerable: enumerable})
@@ -765,14 +784,16 @@ defmodule Web.ReadableStream do
   # A pull asked for the chunk: in the Streams Standard, the pull calls the
   # iterator before a cancel can come. Thus a cancel that comes after the
   # request stops the enumerable after this chunk: see `enumerator_loop/1`.
-  defp produce_chunk(enumerable, stream) do
+  defp produce_chunk(%{enumerable: enumerable, bytes?: bytes?}, stream) do
     case safe_enumerator_next(enumerable) do
       {:chunk, chunk, next} ->
-        enqueue(stream, chunk)
+        enqueue(stream, if(bytes?, do: Web.Uint8Array.from(chunk), else: chunk))
         {:more, next}
 
+      # The close of a byte stream also ends a read of a BYOB reader that
+      # waits.
       :done ->
-        close(stream)
+        if bytes?, do: LazyStream.__close__(stream), else: close(stream)
         :ended
 
       # The stream gets the error as the error of a pull: an exception for a
@@ -1463,12 +1484,12 @@ defimpl Enumerable, for: Web.ReadableStream do
   # A stream of `ReadableStream.from/1` with no process: the enumeration
   # runs the enumerable in this process. See `reduce_direct/4`.
   def reduce(
-        %Web.ReadableStream{controller_pid: nil, lazy: %{source: {:enumerable, _source}} = lazy} =
+        %Web.ReadableStream{controller_pid: nil, lazy: %{source: {kind, _source}} = lazy} =
           stream,
         {mode, _acc} = acc,
         fun
       )
-      when mode in [:cont, :suspend] do
+      when kind in [:enumerable, :byte_enumerable] and mode in [:cont, :suspend] do
     case Web.Internal.LazyStream.take_enumerable(lazy) do
       {:ok, enumerable} -> reduce_direct(lazy, enumerable, acc, fun)
       _process_readable_used_or_gone -> reduce_process(stream, acc, fun)

@@ -218,7 +218,7 @@ defmodule Web.Internal.Secret do
   # struct, or the enumerable of `ReadableStream.from/1`. A stream with a
   # process has them in the process.
   defp body(%Web.ReadableStream{lazy: %LazyStream{source: {kind, _bytes}} = lazy} = stream)
-       when kind in [:bytes, :chunk, :view, :enumerable],
+       when kind in [:bytes, :chunk, :view, :enumerable, :byte_enumerable],
        do: %{stream | lazy: %{lazy | source: {kind, @hidden}}}
 
   defp body(body), do: body

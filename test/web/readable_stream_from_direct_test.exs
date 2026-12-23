@@ -339,6 +339,82 @@ defmodule Web.ReadableStreamFromDirectTest do
     end
   end
 
+  # The body of a request of the plug `Web`: a byte stream, as the Fetch
+  # Standard specifies, with no process until a stream read needs one.
+  describe "a byte stream of an enumerable" do
+    test "an enumeration gives each chunk as a Uint8Array, with no stream process" do
+      stream = ReadableStream.__byte_enumerable__(reporting(["ab", "c"]))
+      test = self()
+
+      chunks = Enum.to_list(stream)
+      assert Enum.all?(chunks, &match?(%Uint8Array{}, &1))
+      assert Enum.map(chunks, &Uint8Array.to_binary/1) == ["ab", "c"]
+      assert_received {:element, ^test, "ab"}
+      assert stream.controller_pid == nil
+      assert LazyStream.__stream__(stream.lazy) == nil
+    end
+
+    test "a body function reads the enumerable in the process of the promise" do
+      response = Response.new(ReadableStream.__byte_enumerable__(reporting(["ab", "c"])))
+
+      assert await(Response.text(response)) == "abc"
+      assert_received {:element, pid, "ab"}
+      refute pid == self()
+      assert response.body.controller_pid == nil
+      assert LazyStream.__stream__(response.body.lazy) == nil
+    end
+
+    test "a BYOB reader starts a byte stream process, which runs the enumerable" do
+      stream = ReadableStream.__byte_enumerable__(reporting(["abc"]))
+      reader = ReadableStream.get_reader(stream, mode: "byob")
+
+      assert %{done: false, value: view} =
+               await(ReadableStreamBYOBReader.read(reader, Uint8Array.new(ArrayBuffer.new(2))))
+
+      assert Uint8Array.to_binary(view) == "ab"
+      assert_received {:element, pid, "abc"}
+      refute pid == self()
+
+      assert %{done: false, value: view} =
+               await(ReadableStreamBYOBReader.read(reader, Uint8Array.new(ArrayBuffer.new(2))))
+
+      assert Uint8Array.to_binary(view) == "c"
+
+      # The read waits for the end of the enumerable: the close ends it.
+      assert %{done: true, value: view} =
+               await(ReadableStreamBYOBReader.read(reader, Uint8Array.new(ArrayBuffer.new(2))))
+
+      assert Uint8Array.byte_length(view) == 0
+    end
+
+    test "a default reader of the stream process gets each chunk as a Uint8Array" do
+      reader = ReadableStream.get_reader(ReadableStream.__byte_enumerable__(["ab"]))
+
+      assert %{done: false, value: %Uint8Array{} = chunk} =
+               await(ReadableStreamDefaultReader.read(reader))
+
+      assert Uint8Array.to_binary(chunk) == "ab"
+      assert %{done: true} = await(ReadableStreamDefaultReader.read(reader))
+    end
+
+    test "with an ambient signal, the stream process starts at once, as a byte stream" do
+      controller = AbortController.new()
+
+      stream =
+        Web.AsyncContext.with_signal(controller.signal, fn ->
+          ReadableStream.__byte_enumerable__(["a"])
+        end)
+
+      assert is_pid(stream.controller_pid)
+      reader = ReadableStream.get_reader(stream, mode: "byob")
+
+      assert %{done: false, value: view} =
+               await(ReadableStreamBYOBReader.read(reader, Uint8Array.new(ArrayBuffer.new(1))))
+
+      assert Uint8Array.to_binary(view) == "a"
+    end
+  end
+
   describe "the property" do
     # A stream with no process and a stream with a process give the same
     # elements and the same errors. The enumerable starts one time at

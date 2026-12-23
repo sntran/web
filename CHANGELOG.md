@@ -23,7 +23,9 @@ All notable changes to this project are documented in this file.
   400: the handler gets no call, and the log gets no entry. The
   `:remote_address` of the info is `conn.remote_ip`, the fields `Cookie`
   are one field with "; " between the values, and a conn of `Plug.Test`
-  with a body and no `Content-Length` gives its body.
+  with a body and no `Content-Length` gives its body. The body of the
+  request has no process until a stream read needs one: a body function
+  reads the conn in the process of its promise, with no stream process.
   `tla/ServerExchange.tla` is the design.
 - `Web.child_spec/1`: a TCP or TLS listener for `connect/2`, on `:gen_tcp`
   and `:ssl` only, with the options `:handler`, `:port`, `:hostname`,

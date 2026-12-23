@@ -29,6 +29,13 @@ defmodule Web.Internal.LazyStream do
   #     function) runs the enumerable in that process: see
   #     `take_enumerable/1`. The stream has no signal: with an ambient
   #     signal, `ReadableStream.from/1` starts the stream process at once.
+  #   * `{:byte_enumerable, enumerable}`: an enumerable of binaries that
+  #     are not empty, for a body that this library reads from a source,
+  #     such as the body of a request of the plug `Web`. It is the same as
+  #     `{:enumerable, enumerable}`, but the stream is a byte stream, as
+  #     the Fetch Standard specifies for a body: its stream process is a
+  #     byte stream, and an enumeration gives each chunk as a
+  #     `Web.Uint8Array`.
   #
   # The four problems of a stream with no process, and their solutions:
   #
@@ -68,6 +75,7 @@ defmodule Web.Internal.LazyStream do
           | {:error, term()}
           | {:held, pid()}
           | {:enumerable, Enumerable.t()}
+          | {:byte_enumerable, Enumerable.t()}
   @type t :: %__MODULE__{
           ref: :atomics.atomics_ref(),
           source: source(),
@@ -129,6 +137,16 @@ defmodule Web.Internal.LazyStream do
   @spec enumerable(Enumerable.t()) :: t() | nil
   def enumerable(enumerable) do
     if abort_signal(ambient_signal()) == nil, do: new({:enumerable, enumerable}, nil)
+  end
+
+  @doc """
+  Makes a byte stream with no process for an enumerable of binaries that
+  are not empty: see the source `{:byte_enumerable, enumerable}`. Returns
+  `nil` when the caller has an ambient abort signal, as `enumerable/1`.
+  """
+  @spec byte_enumerable(Enumerable.t()) :: t() | nil
+  def byte_enumerable(enumerable) do
+    if abort_signal(ambient_signal()) == nil, do: new({:byte_enumerable, enumerable}, nil)
   end
 
   # A request can have a signal in a different form, which cannot abort a
@@ -639,6 +657,13 @@ defmodule Web.Internal.LazyStream do
     Web.ReadableStream.from_enumerable(enumerable, [owner: owner], registry_key: lazy.ref)
   end
 
+  defp start_stream(%{source: {:byte_enumerable, enumerable}} = lazy, :readable, owner) do
+    Web.ReadableStream.from_enumerable(enumerable, [owner: owner],
+      registry_key: lazy.ref,
+      bytes: true
+    )
+  end
+
   # A read used the bytes, or a cancel came: the new process is a closed
   # stream that a read used. It closes itself at its first pull, which
   # comes at once: no step of the starter is necessary.
@@ -682,7 +707,9 @@ defmodule Web.Internal.LazyStream do
   # The body of a request or a response is a byte stream: the Fetch
   # Standard sets it up "with byte reading support". Thus a BYOB reader can
   # read it. A stream of `ReadableStream.from/1` is a default stream.
-  defp stream_type(%{source: {:bytes, _binary}}), do: %{type: "bytes"}
+  defp stream_type(%{source: {kind, _source}}) when kind in [:bytes, :byte_enumerable],
+    do: %{type: "bytes"}
+
   defp stream_type(_lazy), do: %{}
 
   @doc false
@@ -705,7 +732,8 @@ defmodule Web.Internal.LazyStream do
 
   Returns `{:ok, binary}`, `{:error, reason}` for an abort or a failure of
   the body, `:held` for a source `{:held, pid}`, `{:enumerable,
-  enumerable}` for a source of `ReadableStream.from/1`, `:used` for a
+  enumerable}` for a source of `ReadableStream.from/1` or a source
+  `{:byte_enumerable, enumerable}`, `:used` for a
   stream that a read used, `:locked`, or `{:process, pid}` when the stream
   has a process. After `:held`, `take_held/1` gives the bytes. The caller
   reads the enumerable, and keeps the lock.
@@ -747,10 +775,13 @@ defmodule Web.Internal.LazyStream do
   end
 
   defp take_source(%{source: {:enumerable, _enumerable} = source}), do: source
+  defp take_source(%{source: {:byte_enumerable, enumerable}}), do: {:enumerable, enumerable}
 
   @doc """
   Takes the source `{:enumerable, enumerable}` for an enumeration in the
-  calling process, with no process. The stream goes to the state
+  calling process, with no process. The source `{:byte_enumerable,
+  enumerable}` gives each chunk as a `Web.Uint8Array`, as the stream
+  process of a byte stream does. The stream goes to the state
   `:locked` before the function returns: the stream is locked while the
   caller reads it, as for a reader of the Streams Standard. The caller
   calls `end_enumeration/1` at the end. Returns `{:ok, enumerable}`, or
@@ -761,6 +792,13 @@ defmodule Web.Internal.LazyStream do
   def take_enumerable(%__MODULE__{source: {:enumerable, enumerable}} = lazy) do
     case claim(lazy, :locked) do
       :ok -> {:ok, enumerable}
+      state -> state
+    end
+  end
+
+  def take_enumerable(%__MODULE__{source: {:byte_enumerable, enumerable}} = lazy) do
+    case claim(lazy, :locked) do
+      :ok -> {:ok, Stream.map(enumerable, &Web.Uint8Array.from/1)}
       state -> state
     end
   end

@@ -136,6 +136,15 @@ defmodule Web.TLA.LazyStreamConformanceTest do
     end
   end
 
+  # The byte stream of an enumerable, as the body of a request of the plug
+  # `Web`, has the same steps. Its chunks are `Web.Uint8Array` structs.
+  property "the copies of a byte stream of an enumerable do each operation as the specification permits" do
+    check all(commands <- list_of(enumerable_command(), max_length: 8), max_runs: 100) do
+      lazy = LazyStream.new({:byte_enumerable, ["hello"]}, nil)
+      run_commands(commands, lazy, node(), @enumerable_config)
+    end
+  end
+
   describe "with the array on a second node" do
     @describetag :cluster
 
@@ -233,9 +242,12 @@ defmodule Web.TLA.LazyStreamConformanceTest do
         {:ok, enumerable} = result
         chunks = Enum.to_list(enumerable)
         :ok = LazyStream.end_enumeration(lazy)
-        send(test, {:result, self(), {:enumerated, Enum.join(chunks)}})
+        send(test, {:result, self(), {:enumerated, Enum.map_join(chunks, &chunk_binary/1)}})
     end
   end
+
+  defp chunk_binary(%Uint8Array{} = chunk), do: Uint8Array.to_binary(chunk)
+  defp chunk_binary(chunk) when is_binary(chunk), do: chunk
 
   defp read_held(lazy, pid) do
     stream = %ReadableStream{lazy: lazy}
@@ -473,6 +485,7 @@ defmodule Web.TLA.LazyStreamConformanceTest do
   defp results(:read, {:raised, "ReadableStream is already locked"}), do: ["locked", "closed"]
   defp results(:read, {:raised, _not_available}), do: ["released", "failed"]
   defp results(:enumerate, {:ok, ["hello"]}), do: ["run"]
+  defp results(:enumerate, {:ok, %Stream{}}), do: ["run"]
   defp results(:enumerate, {:enumerated, "hello"}), do: ["enumerated"]
   defp results(_operation, {:process, pid}) when is_pid(pid), do: ["process"]
 

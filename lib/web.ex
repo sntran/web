@@ -89,8 +89,11 @@ defmodule Web do
       has a body only when the conn has bytes, as the conn of `Plug.Test`.
       A read of the stream reads the conn, with the options of
       `Plug.Conn.read_body/2` of the setting `:read_body_options` (the
-      default is `[length: 65_536, read_length: 65_536]`). The body can come
-      before the plug `Plug.Parsers`, which reads it;
+      default is `[length: 65_536, read_length: 65_536]`). The stream has
+      no process until a stream read needs one: a body function, such as
+      `Web.Request.text/1`, reads the conn in the process of its promise.
+      A reader, a pipe, and `Web.ReadableStream.tee/1` start the process.
+      The body can come before the plug `Plug.Parsers`, which reads it;
     * a signal that aborts when the response is not complete: the client
       went away, the handler failed, or the process of the conn stopped.
       Plug tells the plug that the client went away only at a read or a

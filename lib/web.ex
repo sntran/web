@@ -45,7 +45,9 @@ defmodule Web do
 
   The second argument is the `SocketInfo` of the connection, a map with the
   keys `:remote_address`, `:local_address`, and `:alpn`, as `opened` of
-  `Web.Socket`.
+  `Web.Socket`. For HTTP, `:remote_address` is `conn.remote_ip`: a plug
+  before `Web` can set it from the header of a proxy. When that address is
+  not the address of the peer, it has no port.
 
       defmodule MyApp do
         use Web
@@ -80,9 +82,12 @@ defmodule Web do
   Each request runs in a new process. The request has:
 
     * the URL of `Plug.Conn.request_url/1`, also under `forward`;
-    * the headers of the conn, with the guard "immutable";
-    * a body that is a byte stream, or `nil` for a request with no body. A
-      read of the stream reads the conn, with the options of
+    * the headers of the conn, with the guard "immutable". The fields
+      `Cookie` are one field, with "; " between the values, as in HTTP/2;
+    * a body that is a byte stream, or `nil` for a request with no body. An
+      HTTP/1 request with no `Content-Length` and no `Transfer-Encoding`
+      has a body only when the conn has bytes, as the conn of `Plug.Test`.
+      A read of the stream reads the conn, with the options of
       `Plug.Conn.read_body/2` of the setting `:read_body_options` (the
       default is `[length: 65_536, read_length: 65_536]`). The body can come
       before the plug `Plug.Parsers`, which reads it;
@@ -94,8 +99,17 @@ defmodule Web do
   `c:fetch/2` gives a `Web.Response`, or a `Web.Promise` of it. A body of
   known bytes goes with the head. A stream body goes in chunks, one chunk
   after the other: the next read of the stream comes after the write of
-  the chunk. The forbidden methods of the Fetch Standard, `CONNECT`,
-  `TRACE`, and `TRACK`, get the status 405, with no call of the handler.
+  the chunk.
+
+  Some requests get a response with no call of the handler, and with no
+  entry in the log:
+
+    * The forbidden methods of the Fetch Standard, `CONNECT`, `TRACE`, and
+      `TRACK`, get the status 501. A status 405 must name the methods of
+      the resource, and only the handler knows them.
+    * A request with no host (HTTP/1.0 permits it), or with a host that
+      changes the URL or that the URL parser refuses, such as `1.2.3.999`,
+      gets the status 400. The client is at fault.
 
   A failure of the handler is a failure of the plug: the plug raises the
   error, and the server sends a response of status 500, or

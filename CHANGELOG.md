@@ -17,7 +17,13 @@ All notable changes to this project are documented in this file.
   that aborts when the response is not complete. A stream body of the
   response goes in chunks. A failure of the handler is a failure of the
   plug, and after the head the response has no end. The setting
-  `:read_body_options` gives the options of each read of the conn.
+  `:read_body_options` gives the options of each read of the conn. A
+  forbidden method gets the status 501, and a request with no host, or
+  with a host that changes the URL or that the URL parser refuses, gets
+  400: the handler gets no call, and the log gets no entry. The
+  `:remote_address` of the info is `conn.remote_ip`, the fields `Cookie`
+  are one field with "; " between the values, and a conn of `Plug.Test`
+  with a body and no `Content-Length` gives its body.
   `tla/ServerExchange.tla` is the design.
 - `Web.child_spec/1`: a TCP or TLS listener for `connect/2`, on `:gen_tcp`
   and `:ssl` only, with the options `:handler`, `:port`, `:hostname`,

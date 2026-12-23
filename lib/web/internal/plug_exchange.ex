@@ -40,10 +40,16 @@ if Code.ensure_loaded?(Plug.Conn) do
     alias Web.ReadableStream
     alias Web.ReadableStreamDefaultReader
     alias Web.TypeError
+    alias Web.URL
 
     # The forbidden methods of the Fetch Standard: a request cannot have
     # them.
     @forbidden_methods ["CONNECT", "TRACE", "TRACK"]
+
+    # The characters that end the host in a URL, or that the URL parser
+    # removes. A host of the conn with one of them gives a URL with a
+    # different host, path, or query than the conn.
+    @host_ends ["/", "?", "#", "@", "\\", " ", "\t", "\n", "\r"]
 
     # The pump takes the chunks of the stream body in its queue, up to this
     # number, and sends them to C in one message.
@@ -57,9 +63,33 @@ if Code.ensure_loaded?(Plug.Conn) do
     """
     def run(%Conn{} = conn, handler) when is_atom(handler) do
       if String.upcase(conn.method) in @forbidden_methods do
-        conn |> Conn.send_resp(405, "") |> Conn.halt()
+        refuse(conn, 501)
       else
-        start(conn, handler)
+        case request_url(conn) do
+          nil -> refuse(conn, 400)
+          url -> start(conn, handler, url)
+        end
+      end
+    end
+
+    # A response with no call of the handler. A forbidden method gets 501,
+    # not 405: a 405 must name the methods of the resource (RFC 9110,
+    # section 15.5.6), and only the handler knows them.
+    defp refuse(conn, status), do: conn |> Conn.send_resp(status, "") |> Conn.halt()
+
+    # The URL of the request, or `nil` when the client is at fault. The host
+    # of the conn comes from the client: a host that is empty (an HTTP/1.0
+    # request with no field `Host`), that has a character of `@host_ends`,
+    # or that the URL parser refuses, gives `nil`. An IPv6 address of
+    # `Plug.Test` has no brackets.
+    defp request_url(%Conn{host: host} = conn) do
+      if host != "" and not String.contains?(host, @host_ends) do
+        host =
+          if String.contains?(host, ":") and not String.starts_with?(host, "["),
+            do: "[#{host}]",
+            else: host
+
+        URL.parse(Conn.request_url(%{conn | host: host}))
       end
     end
 
@@ -67,9 +97,9 @@ if Code.ensure_loaded?(Plug.Conn) do
     # C
     # -------------------------------------------------------------------------
 
-    defp start(conn, handler) do
+    defp start(conn, handler, url) do
       exchange = :erlang.alias([:explicit_unalias])
-      init = request_init(conn)
+      {init, conn} = request_init(conn, url)
       c = self()
       context = {[c | Process.get(:"$callers", [])], Logger.metadata()}
       w = spawn(fn -> watch(c, exchange, context) end)
@@ -263,26 +293,57 @@ if Code.ensure_loaded?(Plug.Conn) do
     # The request
     # -------------------------------------------------------------------------
 
-    defp request_init(conn) do
-      %{
+    defp request_init(conn, url) do
+      {body?, conn} = body?(conn)
+
+      init = %{
         method: conn.method,
-        url: Conn.request_url(conn),
-        headers: conn.req_headers,
-        body?: body?(conn),
+        url: url,
+        headers: request_headers(conn.req_headers),
+        body?: body?,
         info: socket_info(conn)
       }
+
+      {init, conn}
+    end
+
+    # The fields `Cookie` become one field, with "; " between the values, as
+    # HTTP/2 does (RFC 9113, section 8.2.3). `Web.Headers` puts ", " between
+    # the values of a name, and ", " can be in the value of a cookie.
+    defp request_headers(headers) do
+      case for {"cookie", value} <- headers, do: value do
+        [_first, _second | _rest] = cookies ->
+          Enum.reject(headers, &match?({"cookie", _value}, &1)) ++
+            [{"cookie", Enum.join(cookies, "; ")}]
+
+        _one_or_none ->
+          headers
+      end
     end
 
     # A request of the method GET or HEAD has no body, as in the Fetch
     # Standard. An HTTP/1 request has a body only with the header
-    # `content-length` or `transfer-encoding`.
+    # `content-length` or `transfer-encoding` (RFC 9112, section 6.3). A
+    # conn of HTTP/1 with no such header can have a body all the same, as
+    # the conn of `Plug.Test`: a read of no bytes tells it. That read does
+    # not wait, because the server has no body to wait for. Returns the
+    # result and the conn.
     defp body?(conn) do
       cond do
-        String.upcase(conn.method) in ["GET", "HEAD"] -> false
-        Conn.get_req_header(conn, "content-length") == ["0"] -> false
-        Conn.get_req_header(conn, "content-length") != [] -> true
-        Conn.get_req_header(conn, "transfer-encoding") != [] -> true
-        true -> Conn.get_http_protocol(conn) not in [:"HTTP/1.0", :"HTTP/1.1"]
+        String.upcase(conn.method) in ["GET", "HEAD"] -> {false, conn}
+        Conn.get_req_header(conn, "content-length") == ["0"] -> {false, conn}
+        Conn.get_req_header(conn, "content-length") != [] -> {true, conn}
+        Conn.get_req_header(conn, "transfer-encoding") != [] -> {true, conn}
+        Conn.get_http_protocol(conn) in [:"HTTP/1.0", :"HTTP/1.1"] -> unframed_body?(conn)
+        true -> {true, conn}
+      end
+    end
+
+    defp unframed_body?(conn) do
+      case Conn.read_body(conn, length: 0) do
+        {:more, _data, conn} -> {true, conn}
+        {:ok, _data, conn} -> {false, conn}
+        {:error, _reason} -> {false, conn}
       end
     end
 
@@ -290,11 +351,22 @@ if Code.ensure_loaded?(Plug.Conn) do
     # with TLS. Plug does not give the protocol of the ALPN of HTTP/1.1.
     defp socket_info(conn) do
       %{
-        remote_address: format(Conn.get_peer_data(conn)),
+        remote_address: remote_address(conn.remote_ip, Conn.get_peer_data(conn)),
         local_address: format(Conn.get_sock_data(conn)),
         alpn: alpn(conn)
       }
     end
+
+    # The address of the client is `conn.remote_ip`: a plug before this one
+    # can set it, for example from the header `Forwarded` of a proxy. When
+    # it is not the address of the peer, the port of the client is not
+    # known, and the address has no port.
+    defp remote_address(ip, %{address: ip} = peer), do: format(peer)
+
+    defp remote_address(ip, _peer) when is_tuple(ip) and tuple_size(ip) in [4, 8],
+      do: ip |> :inet.ntoa() |> List.to_string()
+
+    defp remote_address(_ip, peer), do: format(peer)
 
     defp format(%{address: address, port: port})
          when is_tuple(address) and tuple_size(address) in [4, 8],

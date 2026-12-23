@@ -317,14 +317,33 @@ defmodule Web.ServerPlugTest do
       assert_end(tracked)
     end
 
-    test "a forbidden method gets the status 405, with no call of the handler" do
+    test "a forbidden method gets the status 501, with no call of the handler" do
       test = self()
 
       for method <- ["CONNECT", "TRACE", "TRACK", "track"] do
         conn = method |> conn("/", fn _request, _info -> send(test, :called) end) |> call()
-        assert {conn.status, conn.halted} == {405, true}
+        assert {conn.status, conn.halted} == {501, true}
       end
 
+      refute_received :called
+    end
+
+    # Bandit refuses most of these hosts, but not `1.2.3.999`, and HTTP/1.0
+    # permits no host. Other servers can give each of them.
+    test "a host that is empty or that changes the URL gets the status 400, with no call of the handler" do
+      test = self()
+      fun = fn _request, _info -> send(test, :called) end
+      hosts = ["", "1.2.3.999", "a@b", "a/b", "a?b", "a#b", "a\\b", "a b", "a\tb", "a:b", "[::1"]
+
+      log =
+        capture_log(fn ->
+          for host <- hosts do
+            conn = :get |> conn("/a", fun) |> Map.put(:host, host) |> call()
+            assert {host, conn.status, conn.halted} == {host, 400, true}
+          end
+        end)
+
+      assert log == ""
       refute_received :called
     end
   end
@@ -361,6 +380,44 @@ defmodule Web.ServerPlugTest do
       assert_end(tracked)
     end
 
+    test "has the brackets of an IPv6 host" do
+      test = self()
+      fun = fn request, _info -> tell(test, {:url, Request.url(request)}) end
+
+      # The host of `Plug.Test` has no brackets, and the host of Bandit has
+      # them.
+      call(conn(:get, "http://[::1]:4000/a", fun))
+      call(:get |> conn("/b", fun) |> Map.put(:host, "[::1]"))
+
+      assert_received {:url, "http://[::1]:4000/a"}
+      assert_received {:url, "http://[::1]/b"}
+    end
+
+    test "has the address of conn.remote_ip, with no port when it is not the peer" do
+      test = self()
+      fun = fn _request, info -> tell(test, {:remote, info.remote_address}) end
+
+      for ip <- [{203, 0, 113, 5}, {8193, 3512, 0, 0, 0, 0, 0, 1}, nil] do
+        call(:get |> conn("/", fun) |> Map.put(:remote_ip, ip))
+      end
+
+      assert_received {:remote, "203.0.113.5"}
+      assert_received {:remote, "2001:db8::1"}
+      assert_received {:remote, "127.0.0.1:111317"}
+    end
+
+    test "has one field Cookie, with \"; \" between the values" do
+      test = self()
+      fun = fn request, _info -> tell(test, {:cookie, Headers.get(request.headers, "cookie")}) end
+      cookies = [{"cookie", "a=1, 2"}, {"cookie", "b=3"}]
+
+      call(:get |> conn("/", fun) |> Map.update!(:req_headers, &(&1 ++ cookies)))
+      call(conn(:get, "/", fun, headers: [{"cookie", "c=4"}]))
+
+      assert_received {:cookie, "a=1, 2; b=3"}
+      assert_received {:cookie, "c=4"}
+    end
+
     test "has the full URL under forward" do
       test = self()
 
@@ -394,8 +451,22 @@ defmodule Web.ServerPlugTest do
       call(conn(:head, "/", fun))
       call(conn(:post, "/", fun, body: ""))
       call(conn(:post, "/", fun))
+      call(conn(:post, "/", fun, reads: [{:error, :closed}]))
 
-      for _ <- 1..4, do: assert_received({:body, nil})
+      for _ <- 1..5, do: assert_received({:body, nil})
+    end
+
+    # `Plug.Test` gives no `content-length`. Phoenix.ConnTest also.
+    test "of HTTP/1 with no length has the body that the conn has" do
+      test = self()
+      fun = fn request, _info -> tell(test, {:body, await(Request.text(request))}) end
+
+      :post
+      |> Plug.Test.conn("/", "abc")
+      |> Plug.Conn.put_req_header("x-fun", encode(fun))
+      |> call()
+
+      assert_received {:body, "abc"}
     end
 
     test "has a body with a length, with transfer-encoding, and with HTTP/2" do
@@ -1073,14 +1144,20 @@ defmodule Web.ServerPlugTest do
   describe "the info" do
     test "has nil for an address that is not an IP address" do
       test = self()
+      fun = fn _request, info -> tell(test, info) end
+      peer_data = %{address: {:local, "/tmp/socket"}, port: 0, ssl_cert: nil}
 
+      :get |> conn("/", fun, peer_data: peer_data) |> Map.put(:remote_ip, nil) |> call()
+      assert_received %{remote_address: nil, local_address: "127.0.0.1:111318"}
+
+      # A proxy in front of a socket of the file system: a plug sets
+      # `conn.remote_ip` from its header.
       :get
-      |> conn("/", fn _request, info -> tell(test, info) end,
-        peer_data: %{address: {:local, "/tmp/socket"}, port: 0, ssl_cert: nil}
-      )
+      |> conn("/", fun, peer_data: peer_data)
+      |> Map.put(:remote_ip, {203, 0, 113, 5})
       |> call()
 
-      assert_received %{remote_address: nil, local_address: "127.0.0.1:111318"}
+      assert_received %{remote_address: "203.0.113.5"}
     end
   end
 
@@ -1413,6 +1490,26 @@ defmodule Web.ServerPlugTest do
         end)
 
       assert log =~ "handler failure"
+    end
+
+    test "HTTP/1.0 with no host, and a host that the URL parser refuses, get the status 400",
+         %{port: port} do
+      test = self()
+      fun = fn _request, _info -> send(test, :called) end
+
+      log =
+        capture_log(fn ->
+          for head <- ["GET /a HTTP/1.0\r\n", "GET /a HTTP/1.1\r\nhost: 1.2.3.999\r\n"] do
+            {:ok, socket} = :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false])
+            :ok = :gen_tcp.send(socket, [head, "x-fun: ", encode(fun), "\r\n\r\n"])
+            {:ok, response} = :gen_tcp.recv(socket, 0)
+            assert response =~ ~r/^HTTP\/1\.[01] 400 /
+            :ok = :gen_tcp.close(socket)
+          end
+        end)
+
+      assert log == ""
+      refute_received :called
     end
 
     # Bandit closes the HTTP/1.1 connection. Bandit 1.15 does not reset an

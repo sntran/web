@@ -195,6 +195,7 @@ Enum.map(responses, & &1.status)
 # => [200, 200, 200]
 ```
 
+The calls of one process get their tokens in the sequence of the calls.
 `Governor.wrap/2` gives a function that holds a token for each call, and
 `Governor.wrap_iterator/2` gives a `Web.AsyncIterator` that holds a token
 for each step of an iterator, as `wrapIterator(it)`: see
@@ -2342,6 +2343,7 @@ easy to make and hard to find with an example test:
 | `ListenerSignal.tla` | The abort algorithm of a listener with a signal: it stays only while the listener is on a live target, the abort removes the listener (also when the process that adds it stops in the add, for a signal on the node of the target), the process of a target never waits for a signal, and only the token of the algorithm removes the listener. |
 | `ResponseBody.tla`   | The body that a request holds: all its chunks, or an error, and no read of the body after the stop of the process of a read of all the bytes. |
 | `ConnectionPool.tla` | The connections of an origin, and the slots of a counting governor: the limit, the queue, the stops, the idle time, a request that comes after the stop of its pool, the time limit of a wait, and a pool that stops with a failure. |
+| `Acquisition.tla`    | An acquisition of a counting governor, from its call to its promise: the tokens go to the calls of one process in the sequence of the calls, each promise settles when the governor stops, and no waiter stays after its owner. |
 | `RequestRetry.tla`  | The new attempts of a request after the failure of an idle connection: a request with a method that is not idempotent goes to the server one time at most, one new attempt at most, and a failure only when a new attempt is not safe or is over the limit. |
 | `RequestFraming.tla` | A request body from a stream with a `Content-Length` of the caller: no byte after the length, a request that fails closes its connection, a connection in the pool is at the end of a request, `Connection: close` is not used again, and each request ends. |
 | `HeadersTimeout.tla` | The time limit of the head of a response, with the receive timeout: the request examines the limits before each wait, also with messages in its mailbox. |

@@ -119,6 +119,39 @@ defmodule Web.TLA.ModelCheck.PromiseTest do
     end
   end
 
+  describe "Acquisition" do
+    # Two calls show each fault.
+    defp acquisition_bug(name),
+      do: SpecModel.check("Acquisition", [{"Calls = 3", "Calls = 2"}, bug(name)])
+
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("Acquisition"))
+    end
+
+    test "a waiter that sends its acquisition itself is found" do
+      assert_violates(acquisition_bug("waiter_sends"), "InSequence")
+    end
+
+    test "a waiter that does not see the stop of the governor is found" do
+      assert_violates(acquisition_bug("no_governor_monitor"), "EachSettles")
+    end
+
+    test "a waiter that does not see the stop of its promise is found" do
+      assert_violates(acquisition_bug("no_promise_monitor"), "WaitersStop")
+    end
+
+    test "a waiter that monitors a different governor than the governor of its message is found" do
+      result =
+        SpecModel.check("Acquisition", [
+          {"Calls = 3", "Calls = 2"},
+          {"EachSettles WaitersStop NoLostToken", "NoLostToken"},
+          bug("two_lookups")
+        ])
+
+      assert_violates(result, "NoLostToken")
+    end
+  end
+
   describe "Disposal" do
     test "the design has all its properties" do
       assert_holds(SpecModel.check("Disposal"))

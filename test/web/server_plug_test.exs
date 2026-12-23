@@ -1359,6 +1359,129 @@ defmodule Web.ServerPlugTest do
     end
   end
 
+  # The scheduler interrupts a process after 4000 reductions. The process of
+  # the conn uses a part of them before the call: thus the interruption comes
+  # at a known point of the call. Other processes use the schedulers, and
+  # the process has a low priority: thus the test can suspend it at that
+  # point.
+  describe "the start of the exchange" do
+    @reductions 4_000
+    @points 3_400..(@reductions - 1)
+
+    # The processes that use the schedulers stop before the checks of the
+    # processes of the test.
+    defp with_busy_schedulers(fun) do
+      busy = for _index <- 1..(2 * System.schedulers_online()), do: spawn_monitor(&spin/0)
+      result = fun.()
+
+      for {pid, ref} <- busy do
+        Process.exit(pid, :kill)
+        assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 5_000
+      end
+
+      result
+    end
+
+    defp spin, do: spin()
+
+    # A process of the conn that waits at the point `point` of the call.
+    defp suspended_call(conn, fun, point) do
+      test = self()
+
+      c =
+        spawn(fn ->
+          Process.flag(:priority, :low)
+          :erlang.yield()
+          send(test, {:calls, self()})
+          :erlang.bump_reductions(point)
+          Web.call(conn, fun)
+        end)
+
+      assert_receive {:calls, ^c}
+      try do: :erlang.suspend_process(c), catch: (:error, :badarg -> false)
+      c
+    end
+
+    # The reference tells the calls apart: the handler of an earlier call can
+    # run late.
+    defp start_handler(test, ref) do
+      fn _request, event ->
+        send(test, {:active, ref, ExtendableEvent.wait_until(event, Promise.resolve(:done))})
+        Response.new("")
+      end
+    end
+
+    test "with an interruption at each point: the event takes the first promise",
+         %{tracked: tracked} do
+      conn = Plug.Test.conn(:get, "/")
+
+      with_busy_schedulers(fn ->
+        for point <- @points do
+          ref = make_ref()
+          c = suspended_call(conn, start_handler(self(), ref), point)
+          # The other processes can do their work now.
+          :erlang.yield()
+          if Process.alive?(c), do: :erlang.resume_process(c)
+          assert_receive {:active, ^ref, :ok}, 5_000
+        end
+      end)
+
+      stopped(tracked)
+    end
+
+    test "with a stop of the process of the conn at each point: each process stops, and " <>
+           "a handler that did not start gets no call",
+         %{tracked: tracked} do
+      conn = Plug.Test.conn(:get, "/")
+
+      # The state of the handler process at the stop.
+      states =
+        with_busy_schedulers(fn ->
+          fn -> Enum.map(@points, &stop_at(conn, &1)) end
+          |> Stream.repeatedly()
+          |> Stream.take(20)
+          |> Enum.find(&(:waits in &1))
+        end)
+
+      assert states != nil
+      stopped(tracked)
+    end
+
+    defp stop_at(conn, point) do
+      call = make_ref()
+      c = suspended_call(conn, start_handler(self(), call), point)
+      state = with {:monitors, [process: h]} <- Process.info(c, :monitors), do: handler_state(h)
+      Process.exit(c, :kill)
+
+      case state do
+        {:waits, h} ->
+          ref = Process.monitor(h)
+          assert_receive {:DOWN, ^ref, :process, ^h, _reason}
+          refute_received {:active, ^call, _result}
+          :waits
+
+        _other ->
+          :other
+      end
+    end
+
+    # The handler process waits for the message of its start. One read gives
+    # its state at one moment.
+    defp handler_state(h) do
+      case Process.info(h, [:status, :current_function, :messages]) do
+        [
+          status: :waiting,
+          current_function: {Web.Internal.PlugExchange, :handle, 6},
+          messages: []
+        ] ->
+          {:waits, h}
+
+        _other ->
+          nil
+      end
+    end
+  end
+
   # The signal has a process only for a use that needs one. See
   # `tla/SignalFlag.tla`.
   describe "the signal of the request" do

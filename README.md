@@ -1143,8 +1143,8 @@ The look-up times are for the name of the proxy: the proxy looks up the
 name of the host.
 
 A failure before the tunnel is open rejects with `Web.TypeError` ("fetch
-failed", or "SocketError: connection failed" for `Web.connect/2`). The
-field `cause` is `{:proxy, reason}`:
+failed: the proxy ...", or "SocketError: connection failed: the proxy ..."
+for `Web.connect/2`). The field `cause` is `{:proxy, reason}`:
 
 | Cause | Problem |
 | --- | --- |

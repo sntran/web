@@ -528,7 +528,7 @@ defmodule Web.SocketTest do
 
     tls_socket = Socket.__start_tls__(socket, verify: :verify_none)
 
-    assert %TypeError{message: "SocketError: TLS handshake failed"} =
+    assert %TypeError{message: "SocketError: TLS handshake failed: the connection closed"} =
              error = catch_exit(await(tls_socket.opened))
 
     assert catch_exit(await(tls_socket.closed)) == error
@@ -577,9 +577,11 @@ defmodule Web.SocketTest do
       port
     end
 
+    # The message tells the problem of the certificate: see
+    # `Web.TLSCertificatesTest`.
     defp tls_alert(socket) do
       assert %TypeError{
-               message: "SocketError: connection failed",
+               message: "SocketError: connection failed: the certificate of the server " <> _,
                cause: {:tls_alert, {alert, _}}
              } =
                catch_exit(await(socket.opened))
@@ -869,8 +871,10 @@ defmodule Web.SocketTest do
     assert_opened_remote(tcp_error_socket, "localhost:0")
     send(tcp_error_socket.address, {:tcp_error, tcp_error_handle, :econnreset})
 
-    assert %TypeError{message: "SocketError: connection failed", cause: :econnreset} =
-             catch_exit(await(tcp_error_socket.closed))
+    assert %TypeError{
+             message: "SocketError: connection failed: the peer reset the connection",
+             cause: :econnreset
+           } = catch_exit(await(tcp_error_socket.closed))
 
     assert_stopped(tcp_error_socket)
 
@@ -897,8 +901,10 @@ defmodule Web.SocketTest do
     assert_opened_remote(ssl_error_socket, "localhost:0")
     send(ssl_error_socket.address, {:ssl_error, ssl_error_handle, :closed})
 
-    assert %TypeError{message: "SocketError: connection failed", cause: :closed} =
-             catch_exit(await(ssl_error_socket.closed))
+    assert %TypeError{
+             message: "SocketError: connection failed: the connection closed",
+             cause: :closed
+           } = catch_exit(await(ssl_error_socket.closed))
 
     assert_stopped(ssl_error_socket)
 
@@ -1018,7 +1024,8 @@ defmodule Web.SocketTest do
     writer = Web.WritableStream.get_writer(socket.writable)
 
     error = catch_exit(await(WritableStreamDefaultWriter.write(writer, "data")))
-    assert %TypeError{message: "SocketError: connection failed", cause: reason} = error
+    # The message tells the reason: see `Web.NetworkErrorTest`.
+    assert %TypeError{message: "SocketError: connection failed" <> _text, cause: reason} = error
     assert reason in [:closed, :einval]
     assert catch_exit(await(socket.closed)) == error
     assert catch_exit(await(WritableStreamDefaultWriter.write(writer, "late"))) == error

@@ -783,7 +783,8 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       :erlang.port_close(port_of(promise.pid))
       send(source, {gate, :go})
 
-      assert %TypeError{message: "fetch failed"} = catch_exit(await(promise))
+      assert %TypeError{message: "fetch failed: the connection closed"} =
+               catch_exit(await(promise))
     end
 
     test "sends a header value with bytes over 0x7E with no change", context do

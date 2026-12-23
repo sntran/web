@@ -254,8 +254,11 @@ defmodule Web.FetchTimeoutTest do
       {:ok, port} = :inet.port(listener)
       :ok = :gen_tcp.close(listener)
 
-      assert {:rejected, %Web.TypeError{message: "fetch failed", cause: :econnrefused}} =
-               Promise.wait(fetch("http://localhost:#{port}/"))
+      assert {:rejected,
+              %Web.TypeError{
+                message: "fetch failed: the host refused the connection",
+                cause: :econnrefused
+              }} = Promise.wait(fetch("http://localhost:#{port}/"))
     end
   end
 

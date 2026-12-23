@@ -189,6 +189,7 @@ defmodule Web do
   alias Web.Internal.Integrity
   alias Web.Internal.LazyStream
   alias Web.Internal.Listener
+  alias Web.Internal.NetworkError
   alias Web.Internal.Report
   alias Web.Internal.StructuredData
   alias Web.Internal.Timer
@@ -899,7 +900,10 @@ defmodule Web do
       function then makes no connection.
     - The reason of the signal, when the signal aborts the request.
     - `Web.TypeError` with the failure in the field `cause`, for each
-      network failure. An error of the socket has the reason of
+      network failure. The message tells the failure also, for example
+      `"fetch failed: the host refused the connection"`, or `"fetch
+      failed: the certificate of the server is not from a trusted
+      certificate authority"`. An error of the socket has the reason of
       Erlang/OTP: for example `:econnrefused`, `:timeout`, `:closed`, or
       `{:tls_alert, {alert, text}}`. The end of the time limit of the
       response head is `:headers_timeout`, and the end of the wait for a
@@ -1120,7 +1124,13 @@ defmodule Web do
   defp fetch_error_detail(:too_many_content_codings),
     do: ": the response has more content codings than the setting max_content_codings"
 
-  defp fetch_error_detail(_reason), do: ""
+  # A reason of the network: see `Web.Internal.NetworkError`.
+  defp fetch_error_detail(reason) do
+    case NetworkError.text(reason) do
+      nil -> ""
+      text -> ": " <> text
+    end
+  end
 
   # The streams that the dispatcher makes get the source of the signal of the
   # request as their ambient signal: an abort puts them in the errored

@@ -43,11 +43,16 @@ VARIABLES
     flag,         \* the field "handled" of the process
     late,         \* TRUE after a rejection that came after the stop of the owner
     reports,      \* the count of the reports of the promise
+    watcher,      \* a process that needs only the settlement: "none",
+                  \* "waits", or "told" (of the settlement, or of the stop)
     cause         \* "none" while alive, else the cause of the stop
 
-vars == <<status, alive, owner_alive, waiting, seen, delivered, handled, flag, late, reports, cause>>
+vars == <<status, alive, owner_alive, waiting, seen, delivered, handled, flag, late, reports, watcher, cause>>
 
 Outcomes == {"fulfilled", "rejected"}
+
+\* The watcher after the settlement or the stop of the promise.
+Told == IF watcher = "waits" THEN "told" ELSE watcher
 
 Init ==
     /\ status = "pending"
@@ -60,6 +65,7 @@ Init ==
     /\ flag = FALSE
     /\ late = FALSE
     /\ reports = 0
+    /\ watcher = "none"
     /\ cause = "none"
 
 \* The executor, or a different process, settles the promise. Each client
@@ -77,6 +83,7 @@ Settle(o) ==
     /\ reports' = IF Bug = "report_at_reject" /\ o = "rejected" /\ waiting = {}
                      THEN reports + 1
                      ELSE reports
+    /\ watcher' = IF Bug = "watcher_not_told" THEN watcher ELSE Told
     /\ UNCHANGED <<alive, owner_alive, handled, cause>>
 
 \* A settlement after the first one has no effect. A settlement of a promise
@@ -85,7 +92,7 @@ SettleAgain(o) ==
     /\ \/ status # "pending"
        \/ ~alive
     /\ IF Bug = "settle_two_times" /\ alive
-          THEN status' = o /\ UNCHANGED <<alive, owner_alive, waiting, seen, delivered, handled, flag, late, reports, cause>>
+          THEN status' = o /\ UNCHANGED <<alive, owner_alive, waiting, seen, delivered, handled, flag, late, reports, watcher, cause>>
           ELSE UNCHANGED vars
 
 \* Client c awaits the promise. An await of a promise that is alive
@@ -94,20 +101,20 @@ Await(c) ==
     /\ c \notin waiting
     /\ \/ /\ ~alive
           /\ seen' = [seen EXCEPT ![c] = "released"]
-          /\ UNCHANGED <<status, alive, owner_alive, waiting, delivered, handled, flag, late, reports, cause>>
+          /\ UNCHANGED <<status, alive, owner_alive, waiting, delivered, handled, flag, late, reports, watcher, cause>>
        \/ /\ alive
           /\ status = "pending"
           /\ waiting' = waiting \cup {c}
           /\ handled' = TRUE
           /\ flag' = TRUE
-          /\ UNCHANGED <<status, alive, owner_alive, seen, delivered, late, reports, cause>>
+          /\ UNCHANGED <<status, alive, owner_alive, seen, delivered, late, reports, watcher, cause>>
        \/ /\ alive
           /\ status \in Outcomes
           /\ seen' = [seen EXCEPT ![c] = status]
           /\ delivered' = TRUE
           /\ handled' = TRUE
           /\ flag' = (flag \/ Bug # "await_not_handled")
-          /\ UNCHANGED <<status, alive, owner_alive, waiting, late, reports, cause>>
+          /\ UNCHANGED <<status, alive, owner_alive, waiting, late, reports, watcher, cause>>
 
 \* A combinator with an outcome that it knows at once (Web.Promise.race/1
 \* with a settled input, for example) does not wait for the promise. It
@@ -116,7 +123,16 @@ MarkHandled ==
     /\ alive
     /\ handled' = TRUE
     /\ flag' = (flag \/ Bug # "no_mark")
-    /\ UNCHANGED <<status, alive, owner_alive, waiting, seen, delivered, late, reports, cause>>
+    /\ UNCHANGED <<status, alive, owner_alive, waiting, seen, delivered, late, reports, watcher, cause>>
+
+\* A process waits for the settlement, and does not get the outcome: the
+\* keeper of an event with the lifetime promises (`Web.ExtendableEvent`).
+\* This does not handle the promise, and it does not start the linger time.
+Watch ==
+    /\ watcher = "none"
+    /\ watcher' = IF alive /\ status = "pending" THEN "waits" ELSE "told"
+    /\ flag' = (flag \/ Bug = "watch_handles")
+    /\ UNCHANGED <<status, alive, owner_alive, waiting, seen, delivered, handled, late, reports, cause>>
 
 \* The promise stops. A rejection that the field "handled" does not mark has
 \* one report.
@@ -129,7 +145,7 @@ Report ==
 OwnerStop ==
     /\ owner_alive
     /\ owner_alive' = FALSE
-    /\ UNCHANGED <<status, alive, waiting, seen, delivered, handled, flag, late, reports, cause>>
+    /\ UNCHANGED <<status, alive, waiting, seen, delivered, handled, flag, late, reports, watcher, cause>>
 
 \* The promise gets the message DOWN of its owner, and stops. Each client
 \* that waits sees that the promise stopped.
@@ -143,6 +159,7 @@ OwnerDown ==
           ELSE /\ seen' = [c \in Clients |-> IF c \in waiting THEN "released" ELSE seen[c]]
                /\ waiting' = {}
     /\ Report
+    /\ watcher' = Told
     /\ UNCHANGED <<status, owner_alive, delivered, handled, flag, late>>
 
 \* A process that is not the executor sends an exit signal that the
@@ -159,6 +176,7 @@ StrayExit ==
                /\ seen' = [c \in Clients |-> IF c \in waiting THEN "released" ELSE seen[c]]
                /\ waiting' = {}
                /\ Report
+               /\ watcher' = Told
                /\ UNCHANGED <<status, owner_alive, delivered, handled, flag, late>>
           ELSE UNCHANGED vars
 
@@ -170,6 +188,7 @@ Expire ==
     /\ alive' = FALSE
     /\ cause' = "linger"
     /\ Report
+    /\ watcher' = Told
     /\ UNCHANGED <<status, owner_alive, waiting, seen, delivered, handled, flag, late>>
 
 \* The time of the setting :unawaited_promise_timeout after the settlement is
@@ -188,12 +207,14 @@ UnawaitedExpire ==
     /\ seen' = [c \in Clients |-> IF c \in waiting THEN "released" ELSE seen[c]]
     /\ waiting' = {}
     /\ IF Bug = "unawaited_no_report" THEN UNCHANGED reports ELSE Report
+    /\ watcher' = Told
     /\ UNCHANGED <<status, owner_alive, delivered, handled, flag, late>>
 
 Next ==
     \/ \E o \in Outcomes : Settle(o) \/ SettleAgain(o)
     \/ \E c \in Clients : Await(c)
     \/ MarkHandled
+    \/ Watch
     \/ OwnerStop
     \/ OwnerDown
     \/ StrayExit
@@ -212,6 +233,7 @@ TypeOK ==
     /\ alive \in BOOLEAN
     /\ owner_alive \in BOOLEAN
     /\ waiting \subseteq Clients
+    /\ watcher \in {"none", "waits", "told"}
     /\ seen \in [Clients -> {"none", "released"} \cup Outcomes]
     /\ delivered \in BOOLEAN
     /\ handled \in BOOLEAN
@@ -264,7 +286,12 @@ NoLeak == delivered ~> ~alive
 \* A rejection after the stop of the owner has no report.
 NoFalseReport == reports > 0 => (status = "rejected" /\ ~alive /\ ~handled /\ ~late)
 
+\* A watcher waits only for a promise that is pending. Thus it gets each
+\* settlement, and each stop.
+WatcherTold == watcher = "waits" => (alive /\ status = "pending")
+
 \* A rejected promise that no code handled has its report when it stops.
+\* A watcher does not handle the promise.
 ReportsUnhandled == (status = "rejected" /\ ~alive /\ ~handled /\ ~late) => reports > 0
 
 \* A promise has one report at most.

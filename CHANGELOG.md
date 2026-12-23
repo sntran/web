@@ -8,8 +8,17 @@ All notable changes to this project are documented in this file.
 
 - Handlers: `use Web` adds the behaviour `Web`, with the optional
   callbacks `fetch/2` for HTTP and `connect/2` for TCP, as the handlers
-  `fetch` and `connect` of a WinterTC runtime. The second argument is the
+  `fetch` and `connect` of a WinterTC runtime. The second argument has the
   `SocketInfo` of the connection.
+- `Web.ExtendableEvent`, the second argument of `fetch/2` of a handler, as
+  `ExtendableEvent` of the Service Workers Standard. The work of a promise
+  of `Web.ExtendableEvent.wait_until/2` continues after the response, also
+  when the client is gone, as `event.waitUntil()` and `ctx.waitUntil()` of
+  Cloudflare Workers. The response does not wait for it. A rejection that
+  no code handled has its report. An abort listener that the handler adds to
+  the signal of the request now always runs, and it can call
+  `wait_until/2`. A read of the body of the request fails after the end of
+  the response. `tla/ServerExchange.tla` has the design.
 - `Web` is a `Plug` when the application has the package `plug`, which is
   now an optional dependency: `{Bandit, plug: {Web, MyApp}}`, or
   `forward "/api", Web, MyApp` in Phoenix. The request has the full URL,

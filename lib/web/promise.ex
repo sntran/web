@@ -317,6 +317,20 @@ defmodule Web.Promise do
   @spec __subscribe__(t()) :: reference()
   def __subscribe__(%__MODULE__{pid: pid}) when is_pid(pid), do: subscribe(pid)
 
+  @doc false
+  # Asks a promise with a process to tell its settlement, and does not wait.
+  # The calling process gets `{:web_promise, ref, :settled}`, or
+  # `{:DOWN, ref, :process, pid, reason}` when the promise stopped first.
+  # The process does not get the outcome, thus it does not handle the
+  # promise: a rejection that no code handled has its report. See the step
+  # Watch of `tla/Promise.tla`.
+  @spec __watch__(t()) :: reference()
+  def __watch__(%__MODULE__{pid: pid}) when is_pid(pid) do
+    ref = Process.monitor(pid, alias: :reply_demonitor)
+    send(pid, {:subscribe, ref, :settled})
+    ref
+  end
+
   # ---------------------------------------------------------------------------
   # Chaining
   # ---------------------------------------------------------------------------
@@ -790,6 +804,9 @@ defmodule Web.Promise do
       stack: nil,
       adopt_ref: nil,
       waiters: [],
+      # The references of `__watch__/1`: they get the settlement, and not
+      # the outcome.
+      watchers: [],
       # TRUE after the first delivery of the outcome.
       delivered?: false,
       # A delivery of the outcome, or a waiter, handles the promise.
@@ -847,6 +864,9 @@ defmodule Web.Promise do
 
       {:subscribe, ref, :stack} when is_reference(ref) ->
         cell |> handle_subscribe({:stack, ref}) |> cell_loop()
+
+      {:subscribe, ref, :settled} when is_reference(ref) ->
+        cell |> handle_watch(ref) |> cell_loop()
 
       {:peek, ref} when is_reference(ref) ->
         send(ref, {:web_promise, ref, public_status(cell.status)})
@@ -920,7 +940,8 @@ defmodule Web.Promise do
   defp settle(cell, outcome, stack) do
     stack = if match?({:rejected, _}, outcome), do: stack
     Enum.each(cell.waiters, &deliver(&1, outcome, stack))
-    settled = %{cell | status: outcome, stack: stack, adopt_ref: nil, waiters: []}
+    Enum.each(cell.watchers, &tell_settled/1)
+    settled = %{cell | status: outcome, stack: stack, adopt_ref: nil, waiters: [], watchers: []}
     settled = %{settled | handled?: handled?(cell, outcome)}
 
     if cell.waiters == [],
@@ -941,6 +962,17 @@ defmodule Web.Promise do
   end
 
   defp handle_subscribe(cell, ref), do: %{cell | waiters: [ref | cell.waiters], handled?: true}
+
+  # A watcher does not handle the promise, and it does not start the linger
+  # time.
+  defp handle_watch(%{status: {_, _}} = cell, ref) do
+    tell_settled(ref)
+    cell
+  end
+
+  defp handle_watch(cell, ref), do: %{cell | watchers: [ref | cell.watchers]}
+
+  defp tell_settled(ref), do: send(ref, {:web_promise, ref, :settled})
 
   defp handle_executor_exit(%{owner_down?: true} = cell, _reason) do
     stop_cell(%{cell | executor: nil})

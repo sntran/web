@@ -61,8 +61,8 @@ defmodule Web.ServerPlugTest do
   end
 
   # The observer adds a listener to the signal of a request. A listener
-  # stays only while the process that added it is alive, thus the handler
-  # process cannot add it: the abort can come after its stop. The observer
+  # stays only while the process that added it is alive, and it runs also
+  # when a process killed the handler process. The observer
   # starts before the test tracks its processes: it is not a process of the
   # exchange.
   setup do
@@ -156,8 +156,8 @@ defmodule Web.ServerPlugTest do
     end)
   end
 
-  # The listener of the observer runs in the process that aborts: the
-  # watcher of the exchange. The test gets `:aborted`.
+  # The listener of the observer runs in the process that aborts: a process
+  # that the watcher of the exchange starts. The test gets `:aborted`.
   defp watch_signal(request, test) do
     send(@observer, {:watch, request.signal, test, self()})
 
@@ -166,8 +166,9 @@ defmodule Web.ServerPlugTest do
     end
   end
 
-  # The processes of the exchange: the watcher, the handler process, and a
-  # process that waits for a read of the conn.
+  # The processes of the exchange: the watcher, the handler process, the
+  # process of the abort listeners, and a process that waits for a read of
+  # the conn.
   defp exchange_processes(tracked) do
     Enum.filter(Processes.list(tracked), fn pid ->
       case Process.info(pid, :current_stacktrace) do
@@ -1089,7 +1090,7 @@ defmodule Web.ServerPlugTest do
       Logger.reset_metadata()
     end
 
-    test "a listener of the signal runs in the watcher, with the callers and the metadata " <>
+    test "a listener of the signal runs with the callers and the metadata " <>
            "of the logger of the conn process",
          %{tracked: tracked} do
       test = self()

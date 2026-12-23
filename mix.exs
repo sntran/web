@@ -100,6 +100,7 @@ defmodule Web.MixProject do
           Web.CloseEvent,
           Web.ErrorEvent,
           Web.PromiseRejectionEvent,
+          Web.ExtendableEvent,
           Web.AbortController,
           Web.AbortSignal
         ],

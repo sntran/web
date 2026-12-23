@@ -3,6 +3,16 @@ defmodule Web.TLA.ModelCheck.ServerTest do
   # `Web.Test.ModelCheckCase`.
   use Web.Test.ModelCheckCase, async: true
 
+  # The checks with a bug use one chunk in each direction: the properties
+  # find each bug with them, and the check takes a third of the time.
+  defp check_exchange(bug) do
+    SpecModel.check("ServerExchange", [
+      bug,
+      {"ReqChunks = 2", "ReqChunks = 1"},
+      {"ResChunks = 2", "ResChunks = 1"}
+    ])
+  end
+
   describe "ServerExchange" do
     test "the design has all its properties" do
       assert_holds(SpecModel.check("ServerExchange"))
@@ -10,38 +20,62 @@ defmodule Web.TLA.ModelCheck.ServerTest do
 
     test "a failure that does not abort the signal is found" do
       assert_violates(
-        SpecModel.check("ServerExchange", bug("no_abort_on_failure")),
+        check_exchange(bug("no_abort_on_failure")),
         "AbortWhenIncomplete"
       )
     end
 
     test "a read that waits after the stop of the handler is found" do
-      assert_violates(SpecModel.check("ServerExchange", bug("read_waits")), "ReadAnswered")
+      assert_violates(check_exchange(bug("read_waits")), "ReadAnswered")
     end
 
     test "a conn that does not serve reads during the body of the response is found" do
       assert_violates(
-        SpecModel.check("ServerExchange", bug("no_reads_while_streaming")),
+        check_exchange(bug("no_reads_while_streaming")),
         "ReadAnswered"
       )
     end
 
     test "a failure after the head that ends the body is found" do
-      assert_violates(SpecModel.check("ServerExchange", bug("end_on_failure")), "CompleteFromEnd")
+      assert_violates(check_exchange(bug("end_on_failure")), "CompleteFromEnd")
     end
 
     test "an abort after the end of the response is found" do
       assert_violates(
-        SpecModel.check("ServerExchange", bug("abort_after_end")),
+        check_exchange(bug("abort_after_end")),
         "NoAbortAfterComplete"
       )
     end
 
     test "a failed read before the head that ends the exchange is found" do
+      assert_violates(check_exchange(bug("end_on_read_failure")), "HandlerFirst")
+    end
+
+    test "a read of a lifetime promise that waits for the stop of the handler is found" do
       assert_violates(
-        SpecModel.check("ServerExchange", bug("end_on_read_failure")),
+        check_exchange(bug("read_waits_for_handler")),
         "ReadAnswered"
       )
+    end
+
+    test "a handler process that stops before the lifetime promises is found" do
+      assert_violates(check_exchange(bug("stop_at_end")), "PromisesKept")
+    end
+
+    test "an event that ends before the exchange is found" do
+      assert_violates(check_exchange(bug("stop_before_end")), "NoRefusal")
+    end
+
+    test "an event that ends before the abort listeners is found" do
+      assert_violates(check_exchange(bug("stop_before_listeners")), "NoRefusal")
+    end
+
+    test "a response that waits for the lifetime promises is found" do
+      assert_violates(check_exchange(bug("response_waits")), "ExchangeEnds")
+    end
+
+    test "a handler process that stays after the lifetime promises is found" do
+      assert_violates(check_exchange(bug("no_stop")), "StopsAfterPromises")
     end
   end
 

@@ -8,8 +8,9 @@ defmodule Web.Internal.PromiseCell do
   # process between them.
   #
   # The functions speak the protocol of the cell of `Web.Promise`: an await
-  # sends `{:subscribe, ref}`, an inspect sends `{:peek, ref}`, and a
-  # combinator that does not wait sends `:web_promise_handled`. They keep
+  # sends `{:subscribe, ref}`, an inspect sends `{:peek, ref}`, a combinator
+  # that does not wait sends `:web_promise_handled`, and a process that
+  # needs only the settlement sends `{:subscribe, ref, :settled}`. They keep
   # the state in the process dictionary of the process, thus each receive of
   # the process can give its messages to `handle/1`.
   #
@@ -56,6 +57,9 @@ defmodule Web.Internal.PromiseCell do
       token: make_ref(),
       status: :pending,
       waiters: [],
+      # The references that get the settlement, and not the outcome: see
+      # `Web.Promise.__watch__/1`.
+      watchers: [],
       expiry_started?: false,
       # A delivery of the outcome, or a waiter, handles the promise.
       handled?: false,
@@ -84,7 +88,9 @@ defmodule Web.Internal.PromiseCell do
     case Process.get(@key) do
       %{status: :pending, waiters: waiters} = cell ->
         for ref <- waiters, do: deliver(ref, outcome)
-        cell = %{cell | status: outcome, waiters: [], handled?: handled?(cell, outcome)}
+        for ref <- cell.watchers, do: deliver(ref, :settled)
+        cell = %{cell | status: outcome, waiters: [], watchers: []}
+        cell = %{cell | handled?: handled?(cell, outcome)}
         Process.put(@key, start_expiry(cell, waiters != []))
         :ok
 
@@ -134,6 +140,10 @@ defmodule Web.Internal.PromiseCell do
       # process has no stack, thus the answer is the same.
       {:subscribe, ref, :stack} when is_reference(ref) ->
         subscribe(cell, ref)
+        :handled
+
+      {:subscribe, ref, :settled} when is_reference(ref) ->
+        watch(cell, ref)
         :handled
 
       {:peek, ref} when is_reference(ref) ->
@@ -231,6 +241,13 @@ defmodule Web.Internal.PromiseCell do
     deliver(ref, cell.status)
     Process.put(@key, start_expiry(%{cell | handled?: true}, true))
   end
+
+  # A watcher does not handle the promise, and it does not start the linger
+  # time.
+  defp watch(%{status: :pending} = cell, ref),
+    do: Process.put(@key, %{cell | watchers: [ref | cell.watchers]})
+
+  defp watch(_cell, ref), do: deliver(ref, :settled)
 
   # A rejection after the stop of the owner has no report, as in
   # `Web.Promise`.

@@ -1216,7 +1216,9 @@ children = [
 ```
 
 In a Phoenix router, `forward "/api", Web, MyApp` sends the requests of a
-path to the handler. The request has the full URL, the headers with the
+path to the handler. A handler can also be a function: in a controller of
+Phoenix, `Web.call(conn, fn request, event -> ... end)` sends a `Response`.
+The request has the full URL, the headers with the
 guard "immutable", and a body that reads the conn when the handler reads
 it. Its signal aborts when the response is not complete: the client went
 away, or the handler failed. A stream body of the response goes in chunks,
@@ -1240,8 +1242,10 @@ end
 
 A handler that gives `nil` sends the request to the next plug, as a Service
 Worker that does not call `respondWith()`. Thus a handler and a page of
-Phoenix can have the same path: put `plug Web, MyApp` before the router. The
-next plug cannot read the part of the body that the handler read.
+Phoenix can have the same path: put `plug Web, MyApp` before the router.
+Read the body only for a request that the handler takes: a `nil` after a
+read of bytes is a failure. A handler is not a guard for the next plug: put
+a check of the access in the pipeline of the router.
 
 | Setting | Default | Use |
 |---|---|---|

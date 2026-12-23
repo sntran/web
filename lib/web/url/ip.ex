@@ -102,7 +102,7 @@ defmodule Web.URL.IP do
   # valid UTF-8 decodes to U+FFFD, which the domain to ASCII does not
   # accept: thus such a sequence is a failure.
   defp parse_domain_host(input) do
-    domain = percent_decode(input)
+    domain = Encoding.percent_decode(input)
 
     with true <- String.valid?(domain),
          {:ok, ascii} <- Punycode.to_ascii(domain) do
@@ -128,24 +128,6 @@ defmodule Web.URL.IP do
     do: member?.(char) or has_byte?(rest, member?)
 
   defp has_byte?(<<>>, _member?), do: false
-
-  # The percent-decode of the URL Standard: "%" and two hex digits is one
-  # byte. Each other byte stays.
-  defp percent_decode(input) do
-    if :binary.match(input, "%") == :nomatch,
-      do: input,
-      else: percent_decode(input, [])
-  end
-
-  defp percent_decode(<<?%, high, low, rest::binary>>, acc) when hex?(high) and hex?(low),
-    do: percent_decode(rest, [acc, hex_value(high) <<< 4 ||| hex_value(low)])
-
-  defp percent_decode(<<byte, rest::binary>>, acc), do: percent_decode(rest, [acc, byte])
-  defp percent_decode(<<>>, acc), do: IO.iodata_to_binary(acc)
-
-  defp hex_value(char) when char in ?0..?9, do: char - ?0
-  defp hex_value(char) when char in ?a..?f, do: char - ?a + 10
-  defp hex_value(char), do: char - ?A + 10
 
   # The IPv6 parser. A zone identifier ("%") is not in the syntax of the URL
   # Standard, thus only hex digits, ":", and "." go to the parser of

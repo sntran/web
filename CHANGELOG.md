@@ -24,7 +24,15 @@ All notable changes to this project are documented in this file.
 - `fetch/2` of a handler can give `nil`, or a promise of `nil`: the plug
   `Web` sends nothing, and the conn goes to the next plug, as the request of
   a `fetch` event of a Service Worker with no call of `respondWith()`.
-  Before, `nil` was a failure of the handler.
+  Before, `nil` was a failure of the handler. A `nil` after a read of bytes
+  of the body is a failure: the next plug cannot get the complete body.
+- The handler of the plug `Web` can be a function with the arguments of
+  `fetch/2`, for example in a controller of Phoenix:
+  `Web.call(conn, fn request, event -> ... end)`.
+- The promise that `fetch/2` of a handler gives is a lifetime promise of the
+  event, as the promise of `respondWith()`. It continues when the client is
+  gone, and the plug then cancels the body of the late response. Before, the
+  promise stopped, and a write to that body could wait with no end.
 - `Web` is a `Plug` when the application has the package `plug`, which is
   now an optional dependency: `{Bandit, plug: {Web, MyApp}}`, or
   `forward "/api", Web, MyApp` in Phoenix. The request has the full URL,
@@ -35,7 +43,9 @@ All notable changes to this project are documented in this file.
   `:read_body_options` gives the options of each read of the conn. A
   forbidden method gets the status 501, and a request with no host, or
   with a host that changes the URL or that the URL parser refuses, gets
-  400: the handler gets no call, and the log gets no entry. The
+  400: the handler gets no call, and the log gets no entry. A path or a
+  query that the URL parser changes, such as `/x/../admin`, also gets 400:
+  a guard for `/admin` before the plug would see a different path. The
   `:remote_address` of the info is `conn.remote_ip`, the fields `Cookie`
   are one field with "; " between the values, and a conn of `Plug.Test`
   with a body and no `Content-Length` gives its body. The body of the

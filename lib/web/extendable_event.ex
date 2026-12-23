@@ -44,7 +44,9 @@ defmodule Web.ExtendableEvent do
 
   For `c:Web.fetch/2`, the process stays until each of these is complete:
 
-    * the code of the handler, and its response with the body;
+    * the code of the handler, the promise that it gives, and its response
+      with the body. After the client went away, the process also waits for
+      that promise, as for the promise of `respondWith()` in the Standard;
     * the listeners of the abort of `request.signal`;
     * each promise of `wait_until/2`. A rejection is also an end.
 

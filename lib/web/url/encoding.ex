@@ -5,6 +5,8 @@ defmodule Web.URL.Encoding do
 
   alias Web.Internal.Ascii
 
+  defguardp hex?(char) when char in ?0..?9 or char in ?a..?f or char in ?A..?F
+
   # Removes the C0 control characters and the spaces at the start and at the
   # end. Raises `Web.TypeError` for a value that is not valid UTF-8.
   @spec trim_c0_whitespace(term()) :: String.t()
@@ -162,6 +164,26 @@ defmodule Web.URL.Encoding do
   # "%" and two upper-case hex digits for each byte of the UTF-8 encoding.
   defp percent_encode_codepoint(char),
     do: for(<<(byte <- <<char::utf8>>)>>, do: [?%, hex_digit(byte >>> 4), hex_digit(byte &&& 15)])
+
+  # The percent-decode of the URL Standard: "%" and two hexadecimal digits is
+  # one byte. Each other byte stays, also a "%" with no two such digits
+  # after it.
+  @spec percent_decode(binary()) :: binary()
+  def percent_decode(bytes) do
+    if :binary.match(bytes, "%") == :nomatch, do: bytes, else: percent_decode(bytes, <<>>)
+  end
+
+  defp percent_decode(<<?%, high, low, rest::binary>>, acc) when hex?(high) and hex?(low),
+    do: percent_decode(rest, <<acc::binary, hex_value(high) <<< 4 ||| hex_value(low)>>)
+
+  defp percent_decode(<<byte, rest::binary>>, acc),
+    do: percent_decode(rest, <<acc::binary, byte>>)
+
+  defp percent_decode(<<>>, acc), do: acc
+
+  defp hex_value(char) when char in ?0..?9, do: char - ?0
+  defp hex_value(char) when char in ?a..?f, do: char - ?a + 10
+  defp hex_value(char), do: char - ?A + 10
 
   defp hex_digit(value) when value < 10, do: ?0 + value
   defp hex_digit(value), do: ?A + value - 10

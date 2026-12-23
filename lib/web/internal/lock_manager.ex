@@ -67,12 +67,13 @@ defmodule Web.Internal.LockManager do
   # ## The signal
   #
   # The calling process does the check of an aborted signal: an aborted
-  # signal rejects the promise at once, and makes no request. The lock
-  # manager then subscribes to the signal of a request that waits, with no
-  # wait for the process of the signal: it sends the subscription with
-  # `:gen_server.send_request/4`, monitors the process of the signal, and
-  # puts the request in its queue at once. A lazy signal has no process: the
-  # lock manager subscribes to each of its sources in the same way, and
+  # signal rejects the promise at once, and makes no request. It also gets
+  # the process of each source with a flag: see `Web.Internal.SignalFlag`.
+  # The lock manager then subscribes to the signal of a request that waits,
+  # with no wait for the process of the signal: it sends the subscription
+  # with `:gen_server.send_request/4`, monitors the process of the signal,
+  # and puts the request in its queue at once. A lazy signal has no process:
+  # the lock manager subscribes to each of its sources in the same way, and
   # starts no process. A node-wide process does not wait
   # for a process that a caller gave it: a signal that does not answer stops
   # only its own request. The answer of the signal comes later as a

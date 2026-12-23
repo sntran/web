@@ -1359,6 +1359,132 @@ defmodule Web.ServerPlugTest do
     end
   end
 
+  # The signal has a process only for a use that needs one. See
+  # `tla/SignalFlag.tla`.
+  describe "the signal of the request" do
+    defp signal_processes(tracked) do
+      Enum.filter(Processes.list(tracked), fn pid ->
+        case Process.info(pid, :dictionary) do
+          {:dictionary, dictionary} -> dictionary[:"$initial_call"] == {AbortSignal, :init, 1}
+          nil -> false
+        end
+      end)
+    end
+
+    test "has no process for a handler that only reads it, or that does not use it",
+         %{tracked: tracked} do
+      test = self()
+
+      read = fn request, _event ->
+        refute AbortSignal.aborted?(request.signal)
+        assert AbortSignal.throw_if_aborted(request.signal) == :ok
+        assert await(Request.text(request)) == "abc"
+        assert signal_processes(tracked) == []
+        tell(test, {:signal, request.signal})
+      end
+
+      for fun <- [read, fn request, _event -> tell(test, {:signal, request.signal}) end] do
+        assert call(conn(:post, "/", fun, body: "abc")).status == 200
+        assert signal_processes(tracked) == []
+        assert_received {:signal, signal}
+
+        # No abort comes after a complete response, also after the stop of
+        # the watcher.
+        for _time <- [:before_stop, :after_stop] do
+          refute AbortSignal.aborted?(signal)
+          assert AbortSignal.reason(signal) == nil
+          await_exchange_stop(tracked)
+        end
+
+        assert {:ok, %{type: :token}} = AbortSignal.subscribe(signal)
+      end
+
+      assert signal_processes(tracked) == []
+      assert_end(tracked)
+    end
+
+    test "is aborted for each later read, with no process, when no code waits for the abort",
+         %{tracked: tracked} do
+      test = self()
+
+      failed_read = fn request, _event ->
+        assert %TypeError{} = catch_exit(await(Request.text(request)))
+        # The process of the conn tells the watcher after its answer.
+        Poll.eventually(fn -> AbortSignal.aborted?(request.signal) end)
+        assert AbortSignal.subscribe(request.signal) == {:error, :aborted}
+        tell(test, {:signal, request.signal})
+      end
+
+      raised = fn request, _event ->
+        send(test, {:signal, request.signal})
+        raise "boom"
+      end
+
+      for fun <- [failed_read, raised] do
+        conn = conn(:post, "/", fun, body: "abc", reads: [{:error, :closed}])
+        assert_raise Plug.Conn.WrapperError, fn -> call(conn) end
+        assert_received {:signal, signal}
+        await_exchange_stop(tracked)
+        assert AbortSignal.aborted?(signal)
+        assert %DOMException{name: "AbortError"} = AbortSignal.reason(signal)
+        assert AbortSignal.subscribe(signal) == {:error, :aborted}
+        assert signal_processes(tracked) == []
+      end
+
+      assert_end(tracked)
+    end
+
+    test "stops a fetch and a wait for a lock of the handler when the client goes away",
+         %{tracked: tracked} do
+      test = self()
+      # The server accepts the connection, and gives no response.
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}, active: false])
+      {:ok, port} = :inet.port(listener)
+      name = "signal of a request #{inspect(make_ref())}"
+
+      uses = [
+        fn signal ->
+          response = fetch("http://127.0.0.1:#{port}/", signal: signal)
+          {:ok, _socket} = :gen_tcp.accept(listener, 5_000)
+          response
+        end,
+        fn signal -> LockManager.request(name, [signal: signal], fn _lock -> :not_called end) end
+      ]
+
+      # The test has the lock: the request of the handler waits.
+      {release, resolve, _reject} = Promise.with_resolvers()
+
+      held =
+        LockManager.request(name, fn _lock ->
+          send(test, :held)
+          release
+        end)
+
+      assert_receive :held
+
+      for use <- uses do
+        fun = fn request, _event ->
+          promise = use.(request.signal)
+          send(test, :waiting)
+          send(test, {:outcome, catch_exit(await(promise))})
+          Response.new("late")
+        end
+
+        c = call_async(conn(:get, "/", fun))
+        assert_receive :waiting, 5_000
+        assert [_pid] = signal_processes(tracked)
+        Process.exit(c, :kill)
+        assert_receive {:outcome, %DOMException{name: "AbortError"}}
+        await_exchange_stop(tracked)
+      end
+
+      resolve.(:done)
+      assert await(held) == :done
+      :gen_tcp.close(listener)
+      stopped(tracked)
+    end
+  end
+
   describe "the context" do
     test "the handler process has the callers and the metadata of the logger of the conn process",
          %{tracked: tracked} do

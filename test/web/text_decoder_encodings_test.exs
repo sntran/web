@@ -180,6 +180,30 @@ defmodule Web.TextDecoderEncodingsTest do
       assert decode("windows-1252", <<0xEF, 0xBB, 0xBF, ?a>>) == "ï»¿a"
     end
 
+    # The decoder takes some ASCII bytes at a time. The reference takes one
+    # byte at a time, as the Standard.
+    property "gives the code point of the index for each byte, as the Standard" do
+      check all(
+              label <- member_of(@single_byte),
+              parts <-
+                list_of(one_of([string(?\s..?~, max_length: 20), binary(max_length: 5)])),
+              fatal <- boolean()
+            ) do
+        bytes = IO.iodata_to_binary(parts)
+        index = Encoding.single_byte_index(label)
+
+        code_points =
+          for <<byte <- bytes>>, do: if(byte < 0x80, do: byte, else: elem(index, byte - 0x80))
+
+        if fatal and nil in code_points do
+          assert_raise Web.TypeError, fn -> decode(label, bytes, %{fatal: true}) end
+        else
+          assert decode(label, bytes, %{fatal: fatal}) ==
+                   code_points |> Enum.map(&(&1 || 0xFFFD)) |> List.to_string()
+        end
+      end
+    end
+
     property "gives one code point for each byte, and ASCII with no change" do
       check all(
               encoding <- member_of(@single_byte),
@@ -212,7 +236,62 @@ defmodule Web.TextDecoderEncodingsTest do
     end
   end
 
+  # The decoders add the text to one binary, which has free space after the
+  # text. The caller gets a binary with no free space.
+  test "the text keeps no more memory than its bytes" do
+    for {label, bytes} <- [
+          {"windows-1252", :binary.copy(<<0xE9>>, 5_000)},
+          {"windows-1252", :binary.copy("a", 5_000)},
+          {"utf-16le", utf16(String.duplicate("é", 5_000), :little)},
+          {"x-user-defined", :binary.copy(<<0xE9>>, 5_000)},
+          {"shift_jis", :binary.copy(<<0x93, 0xFA>>, 5_000)}
+        ] do
+      text = decode(label, bytes)
+      assert :binary.referenced_byte_size(text) == byte_size(text)
+    end
+  end
+
   describe "UTF-16" do
+    # The shared UTF-16 decoder of the Standard, one unit at a time.
+    defp units([lead, trail | units]) when lead in 0xD800..0xDBFF and trail in 0xDC00..0xDFFF,
+      do: [0x10000 + (lead - 0xD800) * 0x400 + (trail - 0xDC00) | units(units)]
+
+    defp units([unit | units]) when unit in 0xD800..0xDFFF, do: [:error | units(units)]
+    defp units([unit | units]), do: [unit | units(units)]
+    defp units([]), do: []
+
+    property "gives the code points of the Standard for each list of units" do
+      unit = one_of([integer(0..0xFFFF), integer(0xD800..0xDFFF), member_of([0xFFFE, 0xFFFF, 0])])
+
+      check all(
+              units <- list_of(unit),
+              odd? <- boolean(),
+              little? <- boolean(),
+              fatal <- boolean()
+            ) do
+        bytes =
+          for unit <- units,
+              into: "",
+              do: if(little?, do: <<unit::little-16>>, else: <<unit::16>>)
+
+        bytes = if odd?, do: bytes <> "a", else: bytes
+        label = if little?, do: "utf-16le", else: "utf-16be"
+        options = %{fatal: fatal, ignore_bom: true}
+
+        # At the end of the data, a lead surrogate and one more byte are one
+        # error.
+        ends_with_lead? = units != [] and List.last(units) in 0xD800..0xDBFF
+        expected = units(units) ++ if(odd? and not ends_with_lead?, do: [:error], else: [])
+
+        if fatal and :error in expected do
+          assert_raise Web.TypeError, fn -> decode(label, bytes, options) end
+        else
+          text = expected |> Enum.map(&if(&1 == :error, do: 0xFFFD, else: &1)) |> List.to_string()
+          assert decode(label, bytes, options) == text
+        end
+      end
+    end
+
     property "decodes each string, for the two byte orders" do
       check all(text <- string(:utf8), endian <- member_of([:little, :big])) do
         label = if endian == :little, do: "utf-16le", else: "utf-16be"

@@ -350,69 +350,75 @@ defmodule Web.TextDecoder do
   defp decode_bytes(kind, data, decoder, stream) when kind in [:utf16le, :utf16be] do
     endian = if kind == :utf16le, do: :little, else: :big
 
-    with {:ok, decoded, trailing} <- decode_utf16(data, endian, decoder.fatal, []),
+    with {:ok, decoded, trailing} <- decode_utf16(data, endian, decoder.fatal, ""),
          {:ok, decoded, trailing} <- flush_utf16(decoded, trailing, decoder.fatal, stream) do
       complete = binary_part(data, 0, byte_size(data) - byte_size(trailing))
-      {:ok, IO.iodata_to_binary(decoded), complete, trailing}
+      {:ok, :binary.copy(decoded), complete, trailing}
     end
   end
 
   defp decode_bytes(:user_defined, data, _decoder, _stream) do
     # Each byte above 0x7F is a code point of the Private Use Area.
     decoded = for <<byte <- data>>, into: "", do: <<user_defined(byte)::utf8>>
-    {:ok, decoded, data, ""}
+    {:ok, :binary.copy(decoded), data, ""}
   end
 
   defp decode_bytes(:single_byte, data, decoder, _stream) do
-    table = Encoding.single_byte_table(decoder.encoding)
+    index = Encoding.single_byte_index(decoder.encoding)
 
-    with {:ok, decoded} <- decode_single_byte(data, table, decoder, []) do
-      {:ok, decoded, data, ""}
+    case decode_single_byte(data, index, decoder.fatal, "") do
+      :error -> {:error, invalid_data(decoder.encoding)}
+      decoded -> {:ok, :binary.copy(decoded), data, ""}
     end
   end
 
   defp user_defined(byte) when byte < 0x80, do: byte
   defp user_defined(byte), do: 0xF780 + byte - 0x80
 
-  defp decode_single_byte(<<>>, _table, _decoder, acc) do
-    {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary()}
-  end
+  # The single-byte decoder of the Encoding Standard. An ASCII byte is its
+  # own code point: 7 such bytes go to the text at a time. An integer of 56
+  # bits is a small integer of the VM, and an integer of 64 bits is not.
+  #
+  # This decoder and the decoder of UTF-16 add the text to the end of one
+  # binary. The VM does this with no copy, because the binary has free space
+  # after the text. A list with one small binary for each character costs
+  # approximately 10 times more. The copy in `decode_bytes/4` removes the
+  # free space.
+  @not_ascii 0x80808080808080
 
-  defp decode_single_byte(<<byte, rest::binary>>, table, decoder, acc) do
-    case elem(table, byte) do
-      nil when decoder.fatal -> {:error, invalid_data(decoder.encoding)}
-      nil -> decode_single_byte(rest, table, decoder, [@replacement_char | acc])
-      text -> decode_single_byte(rest, table, decoder, [text | acc])
+  defp decode_single_byte(<<bytes::56, rest::binary>>, index, fatal, acc)
+       when band(bytes, @not_ascii) == 0,
+       do: decode_single_byte(rest, index, fatal, <<acc::binary, bytes::56>>)
+
+  defp decode_single_byte(<<byte, rest::binary>>, index, fatal, acc) when byte < 0x80,
+    do: decode_single_byte(rest, index, fatal, <<acc::binary, byte>>)
+
+  defp decode_single_byte(<<byte, rest::binary>>, index, fatal, acc) do
+    case elem(index, byte - 0x80) do
+      nil when fatal -> :error
+      nil -> decode_single_byte(rest, index, fatal, <<acc::binary, @replacement_char>>)
+      code_point -> decode_single_byte(rest, index, fatal, <<acc::binary, code_point::utf8>>)
     end
   end
 
-  # The shared UTF-16 decoder of the Encoding Standard. `trailing` gets a
-  # byte with no pair, and a lead surrogate with no trail surrogate.
+  defp decode_single_byte(<<>>, _index, _fatal, acc), do: acc
+
+  # The shared UTF-16 decoder of the Encoding Standard. The data that stays
+  # is a byte with no pair, or a lead surrogate with no complete unit after
+  # it. The segment `utf16` takes one unit, or a pair of surrogates, and
+  # does not match a surrogate with no pair.
+  defp decode_utf16(<<code_point::utf16-little, rest::binary>>, :little, fatal, acc),
+    do: decode_utf16(rest, :little, fatal, <<acc::binary, code_point::utf8>>)
+
+  defp decode_utf16(<<code_point::utf16-big, rest::binary>>, :big, fatal, acc),
+    do: decode_utf16(rest, :big, fatal, <<acc::binary, code_point::utf8>>)
+
   defp decode_utf16(data, endian, fatal, acc) do
     case utf16_unit(data, endian) do
-      :none ->
-        {:ok, acc, data}
-
-      {lead, rest} when lead in 0xD800..0xDBFF ->
-        case utf16_unit(rest, endian) do
-          :none ->
-            {:ok, acc, data}
-
-          {trail, rest} when trail in 0xDC00..0xDFFF ->
-            code_point = 0x10000 + ((lead - 0xD800) <<< 10) + (trail - 0xDC00)
-            decode_utf16(rest, endian, fatal, [acc, <<code_point::utf8>>])
-
-          # The lead surrogate is an error. The unit after it is decoded
-          # again as a new unit.
-          {_unit, _rest} ->
-            utf16_error(rest, endian, fatal, acc)
-        end
-
-      {trail, rest} when trail in 0xDC00..0xDFFF ->
-        utf16_error(rest, endian, fatal, acc)
-
-      {unit, rest} ->
-        decode_utf16(rest, endian, fatal, [acc, <<unit::utf8>>])
+      :none -> {:ok, acc, data}
+      {lead, rest} when lead < 0xDC00 and byte_size(rest) < 2 -> {:ok, acc, data}
+      # The surrogate is an error. The unit after it is decoded as a new unit.
+      {_surrogate, rest} -> utf16_error(rest, endian, fatal, acc)
     end
   end
 
@@ -423,7 +429,7 @@ defmodule Web.TextDecoder do
   defp utf16_error(_rest, endian, true, _acc), do: {:error, invalid_data(utf16_name(endian))}
 
   defp utf16_error(rest, endian, false, acc) do
-    decode_utf16(rest, endian, false, [acc, @replacement_char])
+    decode_utf16(rest, endian, false, <<acc::binary, @replacement_char>>)
   end
 
   defp utf16_name(:little), do: "utf-16le"
@@ -435,7 +441,7 @@ defmodule Web.TextDecoder do
   defp flush_utf16(_decoded, _trailing, true, false), do: {:error, invalid_data("utf-16")}
 
   defp flush_utf16(decoded, _trailing, false, false) do
-    {:ok, [decoded, @replacement_char], ""}
+    {:ok, <<decoded::binary, @replacement_char>>, ""}
   end
 
   defp invalid_data(encoding) do

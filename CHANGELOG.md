@@ -978,6 +978,13 @@ All notable changes to this project are documented in this file.
   `Web.TypeError`.
 
 ### Changed
+- The message of an error of a `Web.URLPattern` tells the component, the
+  group, the character of the error, and the reason, for example
+  `The regular expression "[^/]+" of the group "id" in the pathname
+  pattern "/books/:id([^/]+)" is not valid at character 3: a "/" in a
+  class needs a "\" before it.` Before, the message was only "The
+  regular expression is not valid." or "The pattern string is not
+  valid.". The message of a fixed text that is not valid tells the text.
 - A `Web.URLPattern` can be a module attribute, and a value that a macro
   puts in code. The compiled regular expressions of Erlang/OTP 28 and
   later have a reference, which code cannot keep: the code makes the

@@ -17,7 +17,9 @@ defmodule Web.URLPattern.Parser do
   #       suffix: String.t()}
   #
   # An options map has the items `:delimiter`, `:prefix`, and
-  # `:ignore_case`. Each error of the Standard raises `Web.TypeError`.
+  # `:ignore_case`. Each error of the Standard raises `Web.TypeError`. The
+  # message tells the reason and the place: the character of the error,
+  # from 1, in code points.
 
   @type token_type ::
           :open
@@ -54,9 +56,39 @@ defmodule Web.URLPattern.Parser do
   # or `:lenient`. With `:strict`, an error raises `Web.TypeError`.
   @spec tokenize(String.t(), :strict | :lenient) :: [token()]
   def tokenize(input, policy) when is_binary(input) do
+    tokens(input, policy)
+  catch
+    {__MODULE__, position, reason} ->
+      raise Web.TypeError, error_message(input, nil, position, reason)
+  end
+
+  # An error of the strict policy is a throw: `tokenize/2` and `parse/4`
+  # catch it, and raise `Web.TypeError`.
+  defp tokens(input, policy) do
     code_points = input |> String.to_charlist() |> List.to_tuple()
     tokenize(code_points, tuple_size(code_points), 0, policy, [])
   end
+
+  @doc false
+  # The name of a pattern string in a message: "pathname pattern \"/a\"".
+  @spec describe(String.t(), atom() | nil) :: String.t()
+  def describe(input, nil), do: "pattern string #{inspect(input)}"
+  def describe(input, component), do: "#{component} pattern #{inspect(input)}"
+
+  @doc false
+  # The place of an error in a message: " at character 3" (from 1, in
+  # code points), " at the end", or "" for an error with no place.
+  @spec place(String.t(), non_neg_integer() | nil) :: String.t()
+  def place(_text, nil), do: ""
+
+  def place(text, position) do
+    if position >= length(String.to_charlist(text)),
+      do: " at the end",
+      else: " at character #{position + 1}"
+  end
+
+  defp error_message(input, component, position, reason),
+    do: "The #{describe(input, component)} is not valid#{place(input, position)}: #{reason}."
 
   defp tokenize(_code_points, length, index, _policy, tokens) when index >= length,
     do: Enum.reverse([{:end, index, ""} | tokens])
@@ -94,7 +126,8 @@ defmodule Web.URLPattern.Parser do
 
   defp tokenize_escape(code_points, length, index, policy, tokens) do
     if index == length - 1 do
-      tokenizing_error(code_points, tokens, policy, index, index + 1, index)
+      error = {index, ~s|the "\\" has no character after it|}
+      tokenizing_error(code_points, tokens, policy, index, index + 1, index, error)
     else
       add(code_points, tokens, :escaped_char, index, index + 2, index + 1, 1)
     end
@@ -105,7 +138,8 @@ defmodule Web.URLPattern.Parser do
     name_end = name_end(code_points, length, name_start, name_start)
 
     if name_end <= name_start do
-      tokenizing_error(code_points, tokens, policy, index, name_start, index)
+      error = {index, ~s|the ":" has no name after it|}
+      tokenizing_error(code_points, tokens, policy, index, name_start, index, error)
     else
       add(code_points, tokens, :name, index, name_end, name_start, name_end - name_start)
     end
@@ -126,39 +160,53 @@ defmodule Web.URLPattern.Parser do
       {:ok, position} when position - start - 1 > 0 ->
         add(code_points, tokens, :regexp, index, position, start, position - start - 1)
 
-      _error_or_empty ->
-        tokenizing_error(code_points, tokens, policy, index, start, index)
+      {:ok, _empty} ->
+        error = {index, ~s|the regular expression in "()" is empty|}
+        tokenizing_error(code_points, tokens, policy, index, start, index, error)
+
+      {:error, error} ->
+        tokenizing_error(code_points, tokens, policy, index, start, index, error)
     end
   end
 
   # The steps of the loop for a "regexp" token. Returns `{:ok, position}`
-  # with the position after the last ")", or `:error`. Only ASCII code
-  # points can be in a regular expression, and a "(" in it must start a
-  # group with "(?".
+  # with the position after the last ")", or `{:error, {position,
+  # reason}}`. Only ASCII code points can be in a regular expression, and a
+  # "(" in it must start a group with "(?".
   defp regexp_end(code_points, length, position, start, depth) when position < length do
     char = elem(code_points, position)
     next = if position + 1 < length, do: elem(code_points, position + 1)
 
     case regexp_step(char, next, position == start, depth) do
-      :error -> :error
+      {:error, reason} -> {:error, {position, reason}}
       :done -> {:ok, position + 1}
       {skip, depth} -> regexp_end(code_points, length, position + skip, start, depth)
     end
   end
 
   # The end of the input with a depth that is not zero.
-  defp regexp_end(_code_points, _length, _position, _start, _depth), do: :error
+  defp regexp_end(_code_points, length, _position, start, _depth),
+    do: {:error, {length, ~s|the "(" at character #{start} has no ")"|}}
 
-  # Returns `:error`, `:done`, or the count of code points to skip and the
-  # new depth.
-  defp regexp_step(char, _next, _first?, _depth) when char > 0x7F, do: :error
-  defp regexp_step(??, _next, true, _depth), do: :error
-  defp regexp_step(?\\, next, _first?, _depth) when next == nil or next > 0x7F, do: :error
+  # Returns `{:error, reason}`, `:done`, or the count of code points to skip
+  # and the new depth.
+  defp regexp_step(char, _next, _first?, _depth) when char > 0x7F,
+    do: {:error, "a regular expression can have only ASCII characters"}
+
+  defp regexp_step(??, _next, true, _depth),
+    do: {:error, ~s|a regular expression cannot start with "?"|}
+
+  defp regexp_step(?\\, next, _first?, _depth) when next == nil or next > 0x7F,
+    do: {:error, ~s|a "\\" in a regular expression needs an ASCII character after it|}
+
   defp regexp_step(?\\, _next, _first?, depth), do: {2, depth}
   defp regexp_step(?), _next, _first?, 1), do: :done
   defp regexp_step(?), _next, _first?, depth), do: {1, depth - 1}
   defp regexp_step(?(, ??, _first?, depth), do: {1, depth + 1}
-  defp regexp_step(?(, _next, _first?, _depth), do: :error
+
+  defp regexp_step(?(, _next, _first?, _depth),
+    do: {:error, ~s|a "(" in a regular expression needs a "?" after it, as in "(?:"|}
+
   defp regexp_step(_char, _next, _first?, depth), do: {1, depth}
 
   # "Add a token": the token starts at the index of the tokenizer, and the
@@ -168,11 +216,11 @@ defmodule Web.URLPattern.Parser do
     {next, [{type, index, value} | tokens]}
   end
 
-  # "Process a tokenizing error".
-  defp tokenizing_error(_code_points, _tokens, :strict, _index, _next, _value_position),
-    do: raise(Web.TypeError, "The pattern string is not valid.")
+  # "Process a tokenizing error". The error is `{position, reason}`.
+  defp tokenizing_error(_code_points, _tokens, :strict, _index, _next, _value_position, error),
+    do: throw({__MODULE__, elem(error, 0), elem(error, 1)})
 
-  defp tokenizing_error(code_points, tokens, :lenient, index, next, value_position),
+  defp tokenizing_error(code_points, tokens, :lenient, index, next, value_position, _error),
     do:
       add(code_points, tokens, :invalid_char, index, next, value_position, next - value_position)
 
@@ -226,9 +274,10 @@ defmodule Web.URLPattern.Parser do
   # "Parse a pattern string": returns the part list. The encoding callback
   # validates and encodes each fixed text, and raises `Web.TypeError` for a
   # text that is not valid.
-  @spec parse(String.t(), options(), (String.t() -> String.t())) :: [part()]
-  def parse(input, options, encode) when is_binary(input) and is_function(encode, 1) do
-    tokens = input |> tokenize(:strict) |> List.to_tuple()
+  @spec parse(String.t(), options(), (String.t() -> String.t()), atom() | nil) :: [part()]
+  def parse(input, options, encode, component \\ nil)
+      when is_binary(input) and is_function(encode, 1) do
+    tokens = input |> tokens(:strict) |> List.to_tuple()
 
     state = %{
       tokens: tokens,
@@ -243,6 +292,9 @@ defmodule Web.URLPattern.Parser do
     }
 
     state |> parse_loop() |> Map.fetch!(:parts) |> Enum.reverse()
+  catch
+    {__MODULE__, position, reason} ->
+      raise Web.TypeError, error_message(input, component, position, reason)
   end
 
   @doc false
@@ -345,10 +397,27 @@ defmodule Web.URLPattern.Parser do
 
   defp consume_required(state, type) do
     case try_consume(state, type) do
-      {nil, _state} -> raise Web.TypeError, "The pattern string is not valid."
-      found -> found
+      {nil, _state} ->
+        {_type, index, _value} = token = elem(state.tokens, state.index)
+        throw({__MODULE__, index, required_reason(type, token)})
+
+      found ->
+        found
     end
   end
+
+  # The reason of an error at a token, when the parser needs a "}" or the
+  # end of the pattern. A modifier and a "}" are the only tokens that the
+  # loop does not take.
+  defp required_reason(:close, {:end, _index, _value}), do: ~s/a "{" has no "}"/
+
+  defp required_reason(:close, {_type, _index, value}),
+    do: ~s/a group in "{" and "}" cannot have #{inspect(value)} at this place/
+
+  defp required_reason(:end, {:close, _index, _value}), do: ~s/a "}" has no "{"/
+
+  defp required_reason(:end, {:other_modifier, _index, value}),
+    do: ~s/the modifier #{inspect(value)} has no group before it, as in "{text}#{value}"/
 
   defp consume_text(state, text) do
     case try_consume(state, :char) do
@@ -402,7 +471,7 @@ defmodule Web.URLPattern.Parser do
     # A set of the names: a search in the part list costs quadratic time
     # for a pattern with many groups.
     if MapSet.member?(state.names, name) do
-      raise Web.TypeError, "The pattern string has the group name #{inspect(name)} two times."
+      throw({__MODULE__, elem(name_token, 1), "it has the group name #{inspect(name)} two times"})
     end
 
     part = %{

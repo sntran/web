@@ -19,12 +19,19 @@ defmodule Web.URLPattern do
     * `{...}` groups text without a capture, for example `{/prefix}?`.
 
   The regular expressions have the syntax of ECMAScript with the flag `v`.
+  With this flag, the characters `( ) [ ] { } / - \\ |` in a class need a
+  `\\`: write `[^\\/]+`, not `[^/]+`.
 
   The pattern string of each component (for example `pattern.pathname`) is
   the canonical text that the Standard specifies: `/foo/(.*)` becomes
   `/foo/*`, and `{/bar}` becomes `/bar`.
 
   An error of a pattern raises `Web.TypeError`, as the Standard specifies.
+  The message tells the component, the group, the place (the character,
+  from 1), and the reason:
+
+      iex> Web.URLPattern.new(%{pathname: "/books/:id([^/]+)"})
+      ** (Web.TypeError) The regular expression "[^/]+" of the group "id" in the pathname pattern "/books/:id([^/]+)" is not valid at character 3: a "/" in a class needs a "\\" before it.
 
   A pattern can be a module attribute, and a value that a macro puts in
   code (`Macro.escape/1`). The code makes the pattern from the pattern
@@ -279,12 +286,13 @@ defmodule Web.URLPattern do
   # The steps of "create a URL pattern" after the processed init: the
   # component of each pattern string.
   defp compile_components(processed, ignore_case) do
-    protocol = Compiler.compile(processed.protocol, &Canonical.protocol/1, @default_options)
+    protocol =
+      Compiler.compile(processed.protocol, &Canonical.protocol/1, @default_options, :protocol)
 
     hostname =
       if ipv6_pattern?(processed.hostname),
-        do: Compiler.compile(processed.hostname, &Canonical.ipv6_hostname/1, @hostname_options),
-        else: Compiler.compile(processed.hostname, &Canonical.hostname/1, @hostname_options)
+        do: compile(processed.hostname, &Canonical.ipv6_hostname/1, @hostname_options, :hostname),
+        else: compile(processed.hostname, &Canonical.hostname/1, @hostname_options, :hostname)
 
     # Only the pathname, the search, and the hash ignore the case.
     options = %{@default_options | ignore_case: ignore_case}
@@ -292,18 +300,18 @@ defmodule Web.URLPattern do
 
     pathname =
       if special_protocol?(protocol),
-        do: Compiler.compile(processed.pathname, &Canonical.pathname/1, path_options),
-        else: Compiler.compile(processed.pathname, &Canonical.opaque_pathname/1, options)
+        do: compile(processed.pathname, &Canonical.pathname/1, path_options, :pathname),
+        else: compile(processed.pathname, &Canonical.opaque_pathname/1, options, :pathname)
 
     compiled = %{
       protocol: protocol,
-      username: Compiler.compile(processed.username, &Canonical.userinfo/1, @default_options),
-      password: Compiler.compile(processed.password, &Canonical.userinfo/1, @default_options),
+      username: compile(processed.username, &Canonical.userinfo/1, @default_options, :username),
+      password: compile(processed.password, &Canonical.userinfo/1, @default_options, :password),
       hostname: hostname,
-      port: Compiler.compile(processed.port, &Canonical.port/1, @default_options),
+      port: compile(processed.port, &Canonical.port/1, @default_options, :port),
       pathname: pathname,
-      search: Compiler.compile(processed.search, &Canonical.search/1, options),
-      hash: Compiler.compile(processed.hash, &Canonical.hash/1, options)
+      search: compile(processed.search, &Canonical.search/1, options, :search),
+      hash: compile(processed.hash, &Canonical.hash/1, options, :hash)
     }
 
     struct(
@@ -311,6 +319,9 @@ defmodule Web.URLPattern do
       Map.new(compiled, fn {key, component} -> {key, component.pattern} end)
     )
   end
+
+  defp compile(pattern, encode, options, component),
+    do: Compiler.compile(pattern, encode, options, component)
 
   defp create_init(input, base_url) when is_binary(input) do
     if not String.valid?(input),

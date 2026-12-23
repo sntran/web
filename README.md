@@ -1733,6 +1733,20 @@ A setter of `Web.URL` converts its value as Web IDL converts a value to a
 `URLPattern.new/2` raise `Web.TypeError` for a string that is not valid
 UTF-8, and a match of `Web.URLPattern` with such a string gives no match.
 
+The message of an error of a pattern tells the component, the group, the
+character, and the reason. The regular expressions of a pattern have the
+syntax of ECMAScript with the flag `v`, where a `/` in a class needs a
+`\`:
+
+```elixir
+URLPattern.new(%{pathname: "/books/:id([^/]+)"})
+# ** (Web.TypeError) The regular expression "[^/]+" of the group "id" in the
+#    pathname pattern "/books/:id([^/]+)" is not valid at character 3: a "/"
+#    in a class needs a "\" before it.
+
+URLPattern.new(%{pathname: "/books/:id([^\\/]+)"})
+```
+
 ```elixir
 use Web
 alias Web.URLPattern

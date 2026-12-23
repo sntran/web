@@ -967,7 +967,8 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
       pid = promise.pid
       :erlang.trace(pid, true, [:send, :receive])
       waiter = Task.async(fn -> await(promise) end)
-      assert_receive {:trace, ^pid, :receive, {:subscribe, _ref}}
+      # An await asks for the stack of a rejection also.
+      assert_receive {:trace, ^pid, :receive, {:subscribe, _ref, :stack}}
       send(server, :release)
       assert Task.await(waiter).status == 200
 

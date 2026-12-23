@@ -137,8 +137,8 @@ defmodule Web.Internal.Report do
   of `host` (`nil` with no host). The process of the promise calls this
   when it stops: see `Web.Promise`.
   """
-  @spec rejection(Web.Promise.t(), term(), EventLoop.host() | nil) :: :ok
-  def rejection(promise, reason, host) do
+  @spec rejection(Web.Promise.t(), term(), EventLoop.host() | nil, Exception.stacktrace()) :: :ok
+  def rejection(promise, reason, host, stacktrace \\ []) do
     event =
       PromiseRejectionEvent.__create__("unhandledrejection",
         cancelable: true,
@@ -152,9 +152,13 @@ defmodule Web.Internal.Report do
 
       _none ->
         text = "A promise rejected, and no code handled the rejection: " <> describe(reason)
-        log(text, event, {reason, []})
+        log(text <> stack_text(stacktrace), event, {reason, stacktrace})
     end
   end
+
+  # The stacktrace of an exception in an executor or in a callback.
+  defp stack_text([]), do: ""
+  defp stack_text(stacktrace), do: "\n" <> Exception.format_stacktrace(stacktrace)
 
   @doc false
   # The task of the steps "notify about rejected promises", in the process

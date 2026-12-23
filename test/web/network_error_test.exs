@@ -97,8 +97,10 @@ defmodule Web.NetworkErrorTest do
           do: assert(NetworkError.text(reason) == nil)
     end
 
+    # The size of the values grows with each run. With no limit, the last
+    # runs make very large values, and the property can take 30 s.
     property "is a text or nil for each term" do
-      check all(reason <- term(), max_runs: 500) do
+      check all(reason <- scale(term(), &min(&1, 20)), max_runs: 500) do
         text = NetworkError.text(reason)
         assert text == nil or String.valid?(text)
       end

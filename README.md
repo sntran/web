@@ -1185,8 +1185,7 @@ of the connection to the proxy.
 A handler is a module with the behaviour `Web`, as the default export of a
 module of a WinterTC runtime. `fetch/2` gets each HTTP request, and gives a
 `Response`. `connect/2` gets each TCP connection, as a `Socket`. The second
-argument has the `SocketInfo` of the connection. For `fetch/2`, it is a
-`Web.ExtendableEvent`.
+argument is a `Web.ExtendableEvent` with the `SocketInfo` of the connection.
 
 ```elixir
 defmodule MyApp do
@@ -1203,7 +1202,7 @@ defmodule MyApp do
   end
 
   @impl Web
-  def connect(socket, _info) do
+  def connect(socket, _event) do
     ReadableStream.pipe_to(socket.readable, socket.writable)
   end
 end
@@ -1251,7 +1250,9 @@ next plug cannot read the part of the body that the handler read.
 For `connect/2`, each connection runs in its own process. The handler gets
 the socket after the TLS handshake. The connection stays until the socket
 closes. A failure of the handler goes to the report of an exception, and
-closes the connection. The stop of the listener closes each connection.
+closes the connection. The work of `wait_until/2` continues after the close
+of the socket. The stop of the listener closes each connection, and stops
+this work.
 
 There is no WebSocket upgrade in a handler yet: each runtime has its own
 API for it (`WebSocketPair` of Cloudflare, `Deno.upgradeWebSocket`). Phoenix

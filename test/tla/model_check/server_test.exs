@@ -129,6 +129,34 @@ defmodule Web.TLA.ModelCheck.ServerTest do
       assert_violates(result, "ServerFollowsHolder")
     end
 
+    test "a connection that ends with a pending promise of waitUntil is found" do
+      assert_violates(
+        SpecModel.check("ServerListener", bug("end_with_work")),
+        "WorkContinues"
+      )
+    end
+
+    test "a promise that a stopped keeper takes is found" do
+      assert_violates(
+        SpecModel.check("ServerListener", bug("take_after_stop")),
+        "WorkContinues"
+      )
+    end
+
+    test "a close that waits for the promises of waitUntil is found" do
+      assert_violates(
+        SpecModel.check("ServerListener", bug("close_waits_for_work")),
+        "FailureCloses"
+      )
+    end
+
+    test "a keeper that stays after its owner is found" do
+      assert_violates(
+        SpecModel.check("ServerListener", bug("keeper_outside_owner"), deadlock: false),
+        "KeeperFollowsOwner"
+      )
+    end
+
     test "connections that stay after the stop of the listener are found" do
       assert_violates(
         SpecModel.check("ServerListener", bug("connections_outside_listener")),

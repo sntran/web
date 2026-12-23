@@ -10,15 +10,17 @@ All notable changes to this project are documented in this file.
   callbacks `fetch/2` for HTTP and `connect/2` for TCP, as the handlers
   `fetch` and `connect` of a WinterTC runtime. The second argument has the
   `SocketInfo` of the connection.
-- `Web.ExtendableEvent`, the second argument of `fetch/2` of a handler, as
-  `ExtendableEvent` of the Service Workers Standard. The work of a promise
-  of `Web.ExtendableEvent.wait_until/2` continues after the response, also
-  when the client is gone, as `event.waitUntil()` and `ctx.waitUntil()` of
-  Cloudflare Workers. The response does not wait for it. A rejection that
+- `Web.ExtendableEvent`, the second argument of `fetch/2` and of `connect/2`
+  of a handler, as `ExtendableEvent` of the Service Workers Standard. The
+  work of a promise of `Web.ExtendableEvent.wait_until/2` continues after the
+  response, or after the close of the socket, also when the client is gone,
+  as `event.waitUntil()` and `ctx.waitUntil()` of Cloudflare Workers. The
+  response and the close do not wait for it. A rejection that
   no code handled has its report. An abort listener that the handler adds to
   the signal of the request now always runs, and it can call
   `wait_until/2`. A read of the body of the request fails after the end of
-  the response. `tla/ServerExchange.tla` has the design.
+  the response. The stop of the listener stops the work of its connections.
+  `tla/ServerExchange.tla` and `tla/ServerListener.tla` have the design.
 - `fetch/2` of a handler can give `nil`, or a promise of `nil`: the plug
   `Web` sends nothing, and the conn goes to the next plug, as the request of
   a `fetch` event of a Service Worker with no call of `respondWith()`.

@@ -28,11 +28,12 @@ defmodule Web.ServerListenerTest do
     use Web
 
     @impl Web
-    def connect(socket, info) do
-      send(Web.ServerListenerTest.Test, {:connected, self(), socket, info})
+    def connect(socket, event) do
+      send(Web.ServerListenerTest.Test, {:connected, self(), socket, event})
 
       receive do
-        {:do, fun} -> fun.(socket)
+        {:do, fun} when is_function(fun, 1) -> fun.(socket)
+        {:do, fun} -> fun.(socket, event)
       end
     end
   end
@@ -75,10 +76,10 @@ defmodule Web.ServerListenerTest do
   # arguments of `connect/2`. The handler then runs `fun`. The promises of
   # the socket stop with the connection process: their holder.
   defp connected(fun) do
-    assert_receive {:connected, c, socket, info}, 5_000
+    assert_receive {:connected, c, socket, event}, 5_000
     monitor = Process.monitor(c)
     send(c, {:do, fun})
-    {{c, monitor}, socket, info}
+    {{c, monitor}, socket, event}
   end
 
   defp echo(socket), do: ReadableStream.pipe_to(socket.readable, socket.writable)
@@ -134,19 +135,16 @@ defmodule Web.ServerListenerTest do
   end
 
   describe "a TCP listener" do
-    test "calls connect/2 with the socket and its SocketInfo" do
+    test "calls connect/2 with the socket and an event with its SocketInfo" do
       {_listener, port} = listen()
       client = Web.connect("127.0.0.1:#{port}")
       client_info = await(client.opened)
-      {c, socket, info} = connected(&echo/1)
+      {c, socket, event} = connected(&echo/1)
 
       assert %Web.Socket{} = socket
-
-      assert info == %{
-               remote_address: client_info.local_address,
-               local_address: "127.0.0.1:#{port}",
-               alpn: nil
-             }
+      assert %ExtendableEvent{type: "connect", is_trusted: true, alpn: nil} = event
+      assert event.remote_address == client_info.local_address
+      assert event.local_address == "127.0.0.1:#{port}"
 
       write(client, "hello")
       assert read(client, 5) == "hello"
@@ -335,6 +333,224 @@ defmodule Web.ServerListenerTest do
         end)
 
       refute log =~ "no report"
+    end
+  end
+
+  describe "wait_until/2 of the event" do
+    test "the work continues after the close of the socket" do
+      {_listener, port} = listen()
+      client = Web.connect("127.0.0.1:#{port}")
+      {c, socket, _event} = connected(&give_work(&1, &2, [1]))
+      assert_receive {:work, 1, {_promise, resolve, _reject}}
+
+      Web.Socket.close(client)
+      await(socket.closed)
+      resolve.(:result)
+      assert_receive {:settled, 1, {:fulfilled, :result}}
+      assert assert_down(c) == :normal
+    end
+
+    test "the work can extend the event after the close of the socket" do
+      {_listener, port} = listen()
+      client = Web.connect("127.0.0.1:#{port}")
+      {c, socket, event} = connected(&give_work(&1, &2, [1, 2]))
+      assert_receive {:work, 1, {_promise, resolve_1, _reject}}
+      assert_receive {:work, 2, {_promise, resolve_2, _reject}}
+
+      Web.Socket.close(client)
+      await(socket.closed)
+      resolve_1.(:result)
+      assert_receive {:settled, 1, {:fulfilled, :result}}
+
+      # The promise of a different process.
+      {promise, resolve_3, _reject} = Promise.with_resolvers()
+      assert ExtendableEvent.wait_until(event, promise) == :ok
+      resolve_2.(:result)
+      assert_receive {:settled, 2, {:fulfilled, :result}}
+      assert ExtendableEvent.wait_until(event, :value) == :ok
+      resolve_3.(:result)
+      assert assert_down(c) == :normal
+
+      error = catch_error(ExtendableEvent.wait_until(event, :late))
+      assert %DOMException{name: "InvalidStateError"} = error
+    end
+
+    test "the stop of a promise is its end" do
+      {_listener, port} = listen()
+      client = Web.connect("127.0.0.1:#{port}")
+      {promise, _resolve, _reject} = Promise.with_resolvers()
+
+      {c, socket, _event} =
+        connected(fn _, event -> ExtendableEvent.wait_until(event, promise) end)
+
+      Web.Socket.close(client)
+      await(socket.closed)
+      kill(promise.pid)
+      assert assert_down(c) == :normal
+    end
+
+    test "a promise that the event did not get stops with the connection" do
+      {_listener, port} = listen()
+      client = Web.connect("127.0.0.1:#{port}")
+      test = self()
+
+      {c, _socket, _event} =
+        connected(fn _socket ->
+          {promise, _resolve, _reject} = Promise.with_resolvers()
+          send(test, {:promise, promise})
+          promise
+        end)
+
+      assert_receive {:promise, promise}
+      Web.Socket.close(client)
+      assert assert_down(c) == :normal
+      assert_down(promise.pid)
+    end
+
+    @tag :capture_log
+    test "a failure of the handler closes the socket before the end of the work" do
+      {_listener, port} = listen()
+      client = Web.connect("127.0.0.1:#{port}")
+
+      log =
+        capture_log(fn ->
+          {c, _socket, _event} =
+            connected(fn socket, event ->
+              give_work(socket, event, [1])
+              raise "connect failure"
+            end)
+
+          assert_receive {:work, 1, {_promise, resolve, _reject}}
+          assert read_all(client) == ""
+          resolve.(:result)
+          assert_receive {:settled, 1, {:fulfilled, :result}}
+          assert assert_down(c) == :normal
+        end)
+
+      assert log =~ "connect failure"
+    end
+
+    test "the stop of the listener stops the work" do
+      {_listener, port} = listen()
+      _client = Web.connect("127.0.0.1:#{port}")
+      {c, _socket, event} = connected(&give_work(&1, &2, [1]))
+      assert_receive {:work, 1, {promise, _resolve, _reject}}
+
+      :ok = stop_supervised({Web, {"127.0.0.1", 0}})
+      assert assert_down(c) == :shutdown
+      assert_down(promise.pid)
+      {keeper, _tag} = event.keeper
+      assert_down(keeper)
+    end
+
+    test "after a stop of the keeper, the connection ends with the socket" do
+      {_listener, port} = listen()
+      client = Web.connect("127.0.0.1:#{port}")
+      {c, _socket, event} = connected(&give_work(&1, &2, [1]))
+      assert_receive {:work, 1, _resolvers}
+      {keeper, _tag} = event.keeper
+      kill(keeper)
+
+      error = catch_error(ExtendableEvent.wait_until(event, :value))
+      assert %DOMException{name: "InvalidStateError"} = error
+      Web.Socket.close(client)
+      assert assert_down(c) == :normal
+    end
+
+    # Each promise settles before or after the close of the socket. The
+    # promises belong to the connection process: an outcome after the close
+    # shows that this process stayed. See the properties WorkContinues and
+    # ConnectionEnds of `tla/ServerListener.tla`.
+    @tag :capture_log
+    property "the connection ends after the close of the socket and the end of each work" do
+      tracked = Processes.track()
+      {listener, port} = listen()
+      known = MapSet.new(Processes.list(tracked))
+      {:parent, test_supervisor} = Process.info(listener, :parent)
+
+      check all(
+              works <-
+                list_of(
+                  {member_of([:fulfil, :reject, :stop]),
+                   member_of([:before_close, :after_close])},
+                  max_length: 4
+                ),
+              failure? <- boolean(),
+              max_runs: 60
+            ) do
+        in_process(fn -> work_case(Enum.with_index(works), failure?, port) end)
+      end
+
+      Processes.assert_stopped(%{tracked | known: MapSet.union(tracked.known, known)})
+      :ok = stop_supervised({Web, {"127.0.0.1", 0}})
+      Processes.assert_stopped(%{tracked | known: MapSet.put(tracked.known, test_supervisor)})
+    end
+  end
+
+  # Gives a promise to the event for each id, and tells the test process the
+  # functions that settle it. The test process gets the outcome.
+  defp give_work(_socket, event, ids) do
+    for id <- ids do
+      {promise, _resolve, _reject} = resolvers = Promise.with_resolvers()
+
+      work =
+        Promise.then(
+          promise,
+          &send(@test_name, {:settled, id, {:fulfilled, &1}}),
+          &send(@test_name, {:settled, id, {:rejected, &1}})
+        )
+
+      :ok = ExtendableEvent.wait_until(event, work)
+      send(@test_name, {:work, id, resolvers})
+    end
+
+    :ok
+  end
+
+  defp work_case(works, failure?, port) do
+    client = Web.connect("127.0.0.1:#{port}")
+
+    {{pid, _monitor} = c, socket, event} =
+      connected(fn socket, event ->
+        give_work(socket, event, Enum.map(works, &elem(&1, 1)))
+
+        receive do
+          :go -> if failure?, do: raise("failure"), else: :ok
+        end
+      end)
+
+    settle_works(works, :before_close)
+    send(pid, :go)
+
+    # A failure closes the socket. The close does not wait for the work.
+    if failure?,
+      do: assert(read_all(client) == ""),
+      else: Web.Socket.close(client)
+
+    if Enum.any?(works, &match?({{_outcome, :after_close}, _id}, &1)) do
+      assert await(socket.closed) == nil
+      assert ExtendableEvent.wait_until(event, :value) == :ok
+    end
+
+    settle_works(works, :after_close)
+    assert assert_down(c) == :normal
+    error = catch_error(ExtendableEvent.wait_until(event, :late))
+    assert %DOMException{name: "InvalidStateError"} = error
+  end
+
+  # The next promise settles after the outcome of the one before it.
+  defp settle_works(works, time) do
+    for {{outcome, ^time}, id} <- works do
+      assert_receive {:work, ^id, {promise, resolve, reject}}, 5_000
+
+      case outcome do
+        :fulfil -> resolve.(:result)
+        :reject -> reject.(:reason)
+        :stop -> kill(promise.pid)
+      end
+
+      status = if outcome == :fulfil, do: :fulfilled, else: :rejected
+      assert_receive {:settled, ^id, {^status, _value}}, 5_000
     end
   end
 

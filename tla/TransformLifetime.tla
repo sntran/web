@@ -138,7 +138,9 @@ Close ==
     /\ phase' = [phase EXCEPT !["writable"] = "complete", !["readable"] = "unread"]
     /\ UNCHANGED <<lock, copy, inbox, asking, running, live, expired>>
 
-\* The process that holds the reader lock reads the last chunks.
+\* The process that holds the reader lock reads the last chunks and the end.
+\* A stream stays until the reader that holds its lock gets the end
+\* (EndForReader of StreamLifetime.tla): only then is the side complete.
 ReadAll(p) ==
     /\ running["readable"] /\ lock["readable"] = p /\ phase["readable"] = "unread"
     /\ phase' = [phase EXCEPT !["readable"] = "complete"]

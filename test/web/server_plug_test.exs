@@ -975,25 +975,31 @@ defmodule Web.ServerPlugTest do
       assert_end(tracked)
     end
 
-    # The pull reads the body of the request after the head: it waits for
-    # the test, which sees the head.
+    # A process of the handler reads the body of the request after the head,
+    # while a pull of the body of the response waits. The failure of the
+    # read stops the response, and cancels the body of the response. (When
+    # the pull itself reads the body, the error of its read can error the
+    # stream before the cancel: then the Standard does not call `cancel`.)
     test "that fails during the response stops the response", %{tracked: tracked} do
       test = self()
 
       fun = fn request, _info ->
         watch_signal(request, test)
 
+        reader =
+          spawn(fn ->
+            receive do
+              :read -> send(test, {:read, catch_exit(await(Request.text(request)))})
+            end
+          end)
+
+        send(test, {:reader, reader})
+
         Response.new(
           ReadableStream.new(%{
-            pull: fn controller ->
-              send(test, {:pull, self()})
-
-              receive do
-                :go -> :ok
-              end
-
-              text = await(Request.text(request))
-              ReadableStreamDefaultController.enqueue(controller, text)
+            pull: fn _controller ->
+              send(test, :pull)
+              Promise.new(fn _resolve, _reject -> :ok end)
             end,
             cancel: fn _reason -> send(test, :cancel) end
           })
@@ -1001,9 +1007,11 @@ defmodule Web.ServerPlugTest do
       end
 
       c = call_async(conn(:post, "/", fun, body: "abc", reads: [{:more, "a"}, {:error, :closed}]))
+      assert_receive {:reader, reader}
       assert_receive {PlugAdapter, :head, 200}
-      assert_receive {:pull, pull}
-      send(pull, :go)
+      assert_receive :pull
+      send(reader, :read)
+      assert_receive {:read, %TypeError{message: "The body of the request is not complete" <> _}}
       assert_receive {:called, ^c, {:raised, %Plug.Conn.WrapperError{} = error}}
       assert %Plug.BadRequestError{} = error.reason
       assert error.conn.state == :chunked

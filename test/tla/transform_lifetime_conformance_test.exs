@@ -258,6 +258,11 @@ defmodule Web.TLA.TransformLifetimeConformanceTest do
       reader = Map.fetch!(system.handles, {proc, :readable})
       result = attempt(system, proc, fn -> await(Reader.read(reader)) end)
       assert result == %{value: :chunk, done: false}
+
+      # The reader also reads the end: the readable side stays until the
+      # reader that holds its lock gets the end.
+      result = attempt(system, proc, fn -> await(Reader.read(reader)) end)
+      assert result == %{value: nil, done: true}
       {[{"ReadAll", [to_string(proc)]}], system}
     else
       {[], system}

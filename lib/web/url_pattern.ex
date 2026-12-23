@@ -26,6 +26,20 @@ defmodule Web.URLPattern do
 
   An error of a pattern raises `Web.TypeError`, as the Standard specifies.
 
+  A pattern can be a module attribute, and a value that a macro puts in
+  code (`Macro.escape/1`). The code makes the pattern from the pattern
+  string of each component the first time, and then gives the same
+  pattern with no copy:
+
+      @hello URLPattern.new(%{pathname: "/hello/:name"})
+
+      def fetch(request, _info) do
+        case URLPattern.exec(@hello, Request.url(request)) do
+          nil -> Response.new("Not Found", status: 404)
+          match -> Response.json(%{hello: match.pathname.groups["name"]})
+        end
+      end
+
   ## The time of a match
 
   A match costs time that is linear in the length of the input. The
@@ -189,6 +203,45 @@ defmodule Web.URLPattern do
   def new(input, base_url, options) when is_binary(base_url) and is_map(options),
     do: construct(input, base_url, options)
 
+  @doc false
+  # The code of a pattern in a module attribute, or in a value that a macro
+  # puts in code. The compiled regular expressions of `:re` have a
+  # reference on Erlang/OTP 28 and later, and the code cannot keep a
+  # reference. Thus the code makes the pattern again from the pattern
+  # string of each component. These strings are processed: the code
+  # compiles them with no second processing, which can change them (a
+  # pattern `{http}` with the port 80 keeps its port, but the protocol
+  # `http` would clear it). The pattern strings that the Standard generates
+  # give the same parts again. See "Escaping values with references" in
+  # `Macro.escape/2`.
+  def __escape__(%__MODULE__{} = pattern) do
+    components = Map.new(@components, &{&1, Map.fetch!(pattern, &1)})
+
+    quote do
+      Web.URLPattern.__load__(unquote(Macro.escape(components)), unquote(pattern.ignore_case))
+    end
+  end
+
+  @doc false
+  # The pattern of `__escape__/1`. A module attribute is in the code of
+  # each function that uses it, thus this function runs at each call. The
+  # pattern is compiled one time, and stays in `:persistent_term`: a read
+  # does not copy it. The number of the patterns is the number of the
+  # module attributes, which is small.
+  @spec __load__(map(), boolean()) :: t()
+  def __load__(components, ignore_case) when is_map(components) and is_boolean(ignore_case) do
+    key = {__MODULE__, components, ignore_case}
+
+    case :persistent_term.get(key, nil) do
+      nil ->
+        :persistent_term.put(key, compile_components(components, ignore_case))
+        :persistent_term.get(key)
+
+      pattern ->
+        pattern
+    end
+  end
+
   # The compiled patterns are in a cache: a pattern of a route is compiled
   # one time.
   defp construct(input, base_url, options) when is_binary(input) or is_map(input) do
@@ -220,6 +273,12 @@ defmodule Web.URLPattern do
         do: %{processed | port: ""},
         else: processed
 
+    compile_components(processed, ignore_case)
+  end
+
+  # The steps of "create a URL pattern" after the processed init: the
+  # component of each pattern string.
+  defp compile_components(processed, ignore_case) do
     protocol = Compiler.compile(processed.protocol, &Canonical.protocol/1, @default_options)
 
     hostname =

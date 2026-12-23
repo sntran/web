@@ -52,11 +52,11 @@ defmodule Web do
       defmodule MyApp do
         use Web
 
+        @hello URLPattern.new(%{pathname: "/hello/:name"})
+
         @impl Web
         def fetch(request, _info) do
-          pattern = URLPattern.new(%{pathname: "/hello/:name"})
-
-          case URLPattern.exec(pattern, Request.url(request)) do
+          case URLPattern.exec(@hello, Request.url(request)) do
             nil -> Response.new("Not Found", status: 404)
             match -> Response.json(%{hello: match.pathname.groups["name"]})
           end

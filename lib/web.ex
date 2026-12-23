@@ -40,7 +40,8 @@ defmodule Web do
   A handler is a module with the behaviour `Web`, as the default export of
   a module of a WinterTC runtime. Its callbacks are optional:
 
-    * `c:fetch/2` gets each HTTP request, and gives a `Web.Response`;
+    * `c:fetch/2` gets each HTTP request, and gives a `Web.Response`, or
+      `nil` to send the request to the next plug;
     * `c:connect/2` gets each TCP connection, as a `Web.Socket`.
 
   The second argument has the `SocketInfo` of the connection: the keys
@@ -128,8 +129,35 @@ defmodule Web do
   `Web.ExtendableEvent`. A read of the body of the request fails after the
   end of the response, thus the work must read it before.
 
-  Some requests get a response with no call of the handler, and with no
-  entry in the log:
+  When `c:fetch/2` gives `nil`, or a promise of `nil`, the plug sends
+  nothing, and the conn goes to the next plug. This is the `fetch` event of a
+  Service Worker with no call of `respondWith()`: the request goes on to its
+  default handling. Thus a handler can take only some requests of a path:
+
+      defmodule MyApp.Hello do
+        use Web
+
+        @impl Web
+        def fetch(request, _event) do
+          if Headers.get(request.headers, "accept") == "text/plain",
+            do: Response.new("Hello")
+        end
+      end
+
+      # In a Phoenix endpoint, before the router.
+      plug Web, MyApp.Hello
+      plug MyAppWeb.Router
+
+  The next plug cannot read the part of the body of the request that the
+  handler read. A stream can read one part more than its reader takes. Thus
+  read the body only for a request that the handler takes.
+
+  When there is no next plug, for example under `forward` or with
+  `{Bandit, plug: {Web, MyApp}}`, no plug sends a response: the server raises
+  `Plug.Conn.NotSentError`.
+
+  Some requests get a response with no call of the handler, no call of the
+  next plug, and no entry in the log:
 
     * The forbidden methods of the Fetch Standard, `CONNECT`, `TRACE`, and
       `TRACK`, get the status 501. A status 405 must name the methods of
@@ -231,12 +259,13 @@ defmodule Web do
 
   @doc """
   Gives the response to an HTTP request, as the handler `fetch` of a
-  WinterTC runtime. The event has the `SocketInfo` of the connection, and
+  WinterTC runtime. With `nil`, the request goes to the next plug. The event
+  has the `SocketInfo` of the connection, and
   `Web.ExtendableEvent.wait_until/2` keeps it active for work after the
   response. See "Handlers".
   """
   @callback fetch(request :: Web.Request.t(), event :: Web.ExtendableEvent.t()) ::
-              Web.Response.t() | Web.Promise.t()
+              Web.Response.t() | nil | Web.Promise.t()
 
   @doc """
   Gets a TCP connection, as the handler `connect` of a WinterTC runtime.
@@ -382,7 +411,8 @@ defmodule Web do
     @doc """
     Sends the request of `conn` to the callback `c:fetch/2` of `handler`,
     and sends its response, as `c:Plug.call/2`. Returns the conn, halted.
-    See "Handlers".
+    When the handler gives `nil`, sends nothing, and returns the conn for
+    the next plug. See "Handlers".
     """
     @spec call(Plug.Conn.t(), module()) :: Plug.Conn.t()
     def call(%Plug.Conn{} = conn, handler) when is_atom(handler),

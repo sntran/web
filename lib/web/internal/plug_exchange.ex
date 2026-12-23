@@ -69,7 +69,8 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     @doc """
     Runs the exchange of `conn` with `handler`, in the process of the conn.
-    Returns the conn, with its response sent.
+    Returns the conn, halted, with its response sent. When the handler gives
+    `nil`, returns the conn for the next plug.
     """
     def run(%Conn{} = conn, handler) when is_atom(handler) do
       if String.upcase(conn.method) in @forbidden_methods do
@@ -133,8 +134,9 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     # The loop of C. C serves the reads of the body of the request in each
     # phase: the source of a stream body can read the body of the request.
-    # Returns `{:return, s, abort?}` when the conn has its response, or
-    # `{:raise, s, kind, reason, stacktrace}`.
+    # Returns `{:return, s, abort?}` when the conn has its response,
+    # `{:next, s}` when the next plug gets the conn, or `{:raise, s, kind,
+    # reason, stacktrace}`.
     defp loop(%{exchange: exchange, h_monitor: h_monitor} = s) do
       receive do
         {^exchange, :read, reply} ->
@@ -142,6 +144,9 @@ if Code.ensure_loaded?(Plug.Conn) do
 
         {^exchange, :head, status, headers, body} ->
           take_head(s, status, headers, body)
+
+        {^exchange, :next} ->
+          take_next(s)
 
         {^exchange, :failure, kind, reason, stacktrace} ->
           fail(s, kind, reason, stacktrace)
@@ -179,6 +184,14 @@ if Code.ensure_loaded?(Plug.Conn) do
       {:bytes, conn} -> {:return, %{s | conn: conn}, false}
       {:stream, conn} -> loop(%{s | conn: conn, phase: :body})
     end
+
+    # The handler gave no response: the conn goes to the next plug, with the
+    # part of the body that no read took. After the failure of a read, there
+    # is no client.
+    defp take_next(%{gone: {kind, reason, stacktrace}} = s),
+      do: {:raise, s, kind, reason, stacktrace}
+
+    defp take_next(s), do: {:next, s}
 
     defp write_head(conn, status, {:bytes, bytes}),
       do: {:bytes, Conn.send_resp(conn, status, bytes)}
@@ -274,6 +287,11 @@ if Code.ensure_loaded?(Plug.Conn) do
     defp finish({:return, s, abort?}) do
       end_exchange(s, abort?)
       Conn.halt(s.conn)
+    end
+
+    defp finish({:next, s}) do
+      end_exchange(s, false)
+      s.conn
     end
 
     defp finish({:raise, s, kind, reason, stacktrace}) do
@@ -664,6 +682,13 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     defp respond({:rejected, reason}, s), do: respond({:failure, kind(reason), reason, []}, s)
 
+    # As a listener of `fetch` in a Service Worker that does not call
+    # `respondWith()`: the request goes on to its default handling.
+    defp respond({:fulfilled, nil}, s) do
+      send(s.exchange, {s.exchange, :next})
+      wait_end(s)
+    end
+
     defp respond({:fulfilled, %Web.Response{type: "error"}}, s),
       do: respond_error("The handler gave a network error.", s)
 
@@ -683,7 +708,10 @@ if Code.ensure_loaded?(Plug.Conn) do
     end
 
     defp respond({:fulfilled, other}, s) do
-      respond_error("The handler must give a Web.Response, got: #{Secret.shown(other)}.", s)
+      respond_error(
+        "The handler must give a Web.Response or nil, got: #{Secret.shown(other)}.",
+        s
+      )
     end
 
     defp respond_error(message, s) do

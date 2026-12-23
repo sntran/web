@@ -19,6 +19,10 @@ All notable changes to this project are documented in this file.
   the signal of the request now always runs, and it can call
   `wait_until/2`. A read of the body of the request fails after the end of
   the response. `tla/ServerExchange.tla` has the design.
+- `fetch/2` of a handler can give `nil`, or a promise of `nil`: the plug
+  `Web` sends nothing, and the conn goes to the next plug, as the request of
+  a `fetch` event of a Service Worker with no call of `respondWith()`.
+  Before, `nil` was a failure of the handler.
 - `Web` is a `Plug` when the application has the package `plug`, which is
   now an optional dependency: `{Bandit, plug: {Web, MyApp}}`, or
   `forward "/api", Web, MyApp` in Phoenix. The request has the full URL,

@@ -568,7 +568,7 @@ defmodule Web.ExtendableEventTest do
     # and if the code of the promise adds one more promise.
     defp event_case do
       gen all(
-            exchange <- member_of([:bytes, :stream, :raise, :gone]),
+            exchange <- member_of([:bytes, :stream, :next, :raise, :gone]),
             works <-
               list_of(tuple({member_of([:fulfil, :reject, :raise, :handled]), boolean()}),
                 max_length: 4
@@ -605,6 +605,9 @@ defmodule Web.ExtendableEventTest do
               end
             })
           )
+
+        :next ->
+          nil
 
         :raise ->
           raise "handler"
@@ -675,6 +678,7 @@ defmodule Web.ExtendableEventTest do
 
     defp outcome({:ok, %Plug.Conn{resp_body: "bytes"}}), do: :bytes
     defp outcome({:ok, %Plug.Conn{resp_body: "stream"}}), do: :stream
+    defp outcome({:ok, %Plug.Conn{state: :unset, halted: false}}), do: :next
     defp outcome({:raised, %Plug.Conn.WrapperError{}}), do: :raise
   end
 

@@ -1239,6 +1239,11 @@ def fetch(request, event) do
 end
 ```
 
+A handler that gives `nil` sends the request to the next plug, as a Service
+Worker that does not call `respondWith()`. Thus a handler and a page of
+Phoenix can have the same path: put `plug Web, MyApp` before the router. The
+next plug cannot read the part of the body that the handler read.
+
 | Setting | Default | Use |
 |---|---|---|
 | `config :web, read_body_options: [...]` | `[length: 65_536, read_length: 65_536]` | The options of `Plug.Conn.read_body/2` for each read of the body of a request. |

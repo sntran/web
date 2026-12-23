@@ -119,6 +119,13 @@ defmodule Web.TLA.ModelCheck.StreamTest do
         "LockStopsOwnerRule"
       )
     end
+
+    test "a stop of a complete stream before its reader got the end is found" do
+      assert_violates(
+        SpecModel.check("StreamLifetime", bug("lock_ignored_at_end")),
+        "EndForReader"
+      )
+    end
   end
 
   describe "TransformLifetime" do

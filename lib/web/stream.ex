@@ -147,6 +147,9 @@ defmodule Web.Stream do
     reader_pid: nil,
     reader_ref: nil,
     reader_mode: nil,
+    # The process that holds the reader lock got the end of the stream:
+    # `done`, or the error. See "The lifetime of a stream".
+    end_read: false,
     # A pull was requested while a pull was in progress.
     pull_again: false,
     # The transformer called `terminate`: the stream closes after the write
@@ -1415,23 +1418,23 @@ defmodule Web.Stream do
        when map_size(sizing) > 0 and data.type in [:producer, :producer_consumer] do
     if state == :readable and is_reader_lock(lock, data) and :queue.is_empty(data.queue),
       do: {:keep_state, hold_read(data, from, read)},
-      else: handle_read_request(from, lock, state, data)
+      else: handle_read_request(from, lock, state, note_end_read(lock, state, data))
   end
 
   # Read a chunk
   defp handle_common({:call, from}, {:read, lock}, state, data)
        when data.type in [:producer, :producer_consumer] do
-    handle_read_request(from, lock, state, data)
+    handle_read_request(from, lock, state, note_end_read(lock, state, data))
   end
 
   defp handle_common({:call, from}, {:read_batch, lock, max}, state, data)
        when data.type in [:producer, :producer_consumer] do
-    handle_read_batch(from, lock, max, state, data)
+    handle_read_batch(from, lock, max, state, note_end_read(lock, state, data))
   end
 
   defp handle_common({:call, from}, {:byob_read, lock, view, min}, state, data)
        when data.type in [:producer, :producer_consumer] do
-    handle_byob_read_request(from, lock, view, min, state, data)
+    handle_byob_read_request(from, lock, view, min, state, note_end_read(lock, state, data))
   end
 
   # The release of the lock of one side. The two sides of a transform stream
@@ -2372,7 +2375,7 @@ defmodule Web.Stream do
 
   defp reader_request(from, {:read, lock}, state, data)
        when data.type in [:producer, :producer_consumer],
-       do: handle_read_request(from, lock, state, data)
+       do: handle_read_request(from, lock, state, note_end_read(lock, state, data))
 
   defp reader_request(from, message, state, data),
     do: handle_common({:call, from}, message, state, data)
@@ -4238,8 +4241,12 @@ defmodule Web.Stream do
   #     the destination stops, the pipe ends and cancels its source. Thus the
   #     life of a pipe follows the process that uses its destination.
   #   * When the stream is ended and all its chunks are read, it waits for
-  #     the linger time and stops. A lock has no effect, because the stream
-  #     has no more data for the process that holds the lock.
+  #     the linger time and stops. A process that holds the reader lock and
+  #     did not get the end (`done`, or the error) keeps the stream: after
+  #     the last chunk, a reader needs one more read, and that read can come
+  #     much later. For example, a server writes the last chunk to a slow
+  #     client before the next read. A cancel while a process holds the lock
+  #     is an end: the process that cancelled does not wait for the end.
   #
   # Each state function sends its result through `with_lifetime/3`, which
   # starts or cancels the timer.
@@ -4257,15 +4264,16 @@ defmodule Web.Stream do
         {new_data, settled?} = settle_closed_promise(next_state, new_data)
         settled? = settled? or synced?
         {new_data, closed_actions} = closed_waiter_actions(next_state, new_data)
-        timeout = lifetime_timeout(next_state, new_data)
+        end_data = note_end(next_state, data, new_data)
+        timeout = lifetime_timeout(next_state, end_data)
 
         cond do
-          timeout != new_data.lifetime_timer ->
-            {:next_state, next_state, %{new_data | lifetime_timer: timeout},
+          timeout != end_data.lifetime_timer ->
+            {:next_state, next_state, %{end_data | lifetime_timer: timeout},
              actions ++ closed_actions ++ [lifetime_action(timeout)]}
 
-          closed_actions != [] or settled? ->
-            {:next_state, next_state, new_data, actions ++ closed_actions}
+          closed_actions != [] or settled? or end_data.end_read != new_data.end_read ->
+            {:next_state, next_state, end_data, actions ++ closed_actions}
 
           true ->
             result
@@ -4680,6 +4688,46 @@ defmodule Web.Stream do
 
   defp transition({:stop, _reason, _new_data}, _state, _data), do: :stop
 
+  # A read of the process that holds the lock, when the stream is complete,
+  # gives the end: `done`, or the error.
+  defp note_end_read(lock, state, data) do
+    if is_reader_lock(lock, data) and complete?(state, data),
+      do: %{data | end_read: true},
+      else: data
+  end
+
+  defp complete?(:errored, _data), do: true
+  defp complete?(:closed, data), do: drained?(data)
+  defp complete?(_state, _data), do: false
+
+  # The other changes of `end_read` in an event: a new lock has not got the
+  # end. The reads that wait get the end when the stream closes or gets an
+  # error. A cancel while a process holds the lock is an end for it.
+  defp note_end(state, old, new) do
+    cond do
+      new.reader_pid != old.reader_pid ->
+        %{new | end_read: false}
+
+      new.end_read or is_nil(new.reader_pid) ->
+        new
+
+      got_end?(state, old, new) ->
+        %{new | end_read: true}
+
+      true ->
+        new
+    end
+  end
+
+  defp got_end?(state, old, new) do
+    (new.canceled and not old.canceled) or
+      (state in [:closed, :errored] and reads_wait?(old) and not reads_wait?(new))
+  end
+
+  defp reads_wait?(data) do
+    not :queue.is_empty(data.read_requests) or ByteStreamController.waiting?(data.bytes)
+  end
+
   defp lifetime_action(nil), do: {{:timeout, :lifetime}, :cancel}
   defp lifetime_action(timeout), do: {{:timeout, :lifetime}, timeout, :expired}
 
@@ -4696,15 +4744,17 @@ defmodule Web.Stream do
 
   defp lifetime_timeout(_state, data), do: unread_linger(data)
 
-  # The stream is ended and has no chunks. A lock does not keep it. A process
-  # that got the stream in a message can still get a reader in the linger
-  # time, and read the end of the stream.
+  # The stream is ended and has no chunks. A process that holds the reader
+  # lock and did not get the end keeps the stream. A process that got the
+  # stream in a message can still get a reader in the linger time, and read
+  # the end of the stream.
   #
   # A cancel keeps the reader lock, as in the Streams Standard. That lock does
   # not keep the stream: the process that cancelled does not wait for the
-  # end of the stream.
+  # end of the stream. See `note_end/3`.
   defp complete_linger(data) do
     cond do
+      is_pid(data.reader_pid) and not data.end_read -> nil
       not owner_down?(data) -> data.linger
       owner_failed?(data) and (data.canceled or not locked?(data)) -> 0
       # The linger time `:infinity` is not applicable after the owner stopped.

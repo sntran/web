@@ -30,9 +30,10 @@ VARIABLES
     lock,       \* the process that holds the reader lock, or "none"
     live,       \* the processes that are alive
     running,    \* TRUE while the process of the stream is alive
-    disturbed   \* TRUE after the first read or cancel
+    disturbed,  \* TRUE after the first read or cancel
+    gotEnd      \* TRUE when the process that holds the lock got the end
 
-vars == <<phase, queue, lock, live, running, disturbed>>
+vars == <<phase, queue, lock, live, running, disturbed, gotEnd>>
 
 Init ==
     /\ phase = "active"
@@ -41,6 +42,7 @@ Init ==
     /\ live = Procs
     /\ running = TRUE
     /\ disturbed = FALSE
+    /\ gotEnd = FALSE
 
 Ended == phase \in {"closed", "errored"}
 
@@ -52,17 +54,21 @@ Complete == Ended /\ (queue = 0 \/ phase = "errored")
 MayStop ==
     IF Bug = "errored_keeps_chunks" THEN Ended /\ queue = 0 ELSE Complete
 
+\* No process waits for the end of the stream: no process holds the lock, or
+\* the process that holds it got the end.
+EndDelivered == lock = "none" \/ gotEnd
+
 \* The source gives a chunk.
 Enqueue ==
     /\ running /\ phase = "active" /\ queue < MaxQueue
     /\ queue' = queue + 1
-    /\ UNCHANGED <<phase, lock, live, running, disturbed>>
+    /\ UNCHANGED <<phase, lock, live, running, disturbed, gotEnd>>
 
 \* The source closes the stream.
 Close ==
     /\ running /\ phase = "active"
     /\ phase' = "closed"
-    /\ UNCHANGED <<queue, lock, live, running, disturbed>>
+    /\ UNCHANGED <<queue, lock, live, running, disturbed, gotEnd>>
 
 \* The source puts the stream in the errored state. A process that holds the
 \* lock keeps it, as the Streams Standard specifies, but it cannot read. The
@@ -73,18 +79,20 @@ Fail ==
     /\ running /\ (phase = "active" \/ (phase = "closed" /\ queue > 0))
     /\ phase' = "errored"
     /\ queue' = IF Bug = "errored_keeps_chunks" THEN queue ELSE 0
-    /\ UNCHANGED <<lock, live, running, disturbed>>
+    /\ UNCHANGED <<lock, live, running, disturbed, gotEnd>>
 
-\* Process p takes the reader lock.
+\* Process p takes the reader lock. It did not get the end yet.
 Lock(p) ==
     /\ running /\ p \in live /\ lock = "none"
     /\ lock' = p
+    /\ gotEnd' = FALSE
     /\ UNCHANGED <<phase, queue, live, running, disturbed>>
 
 \* Process p releases the reader lock.
 Unlock(p) ==
     /\ running /\ lock = p
     /\ lock' = "none"
+    /\ gotEnd' = FALSE
     /\ UNCHANGED <<phase, queue, live, running, disturbed>>
 
 \* Process p reads one chunk.
@@ -92,15 +100,28 @@ Read(p) ==
     /\ running /\ lock = p /\ phase # "errored" /\ queue > 0
     /\ queue' = queue - 1
     /\ disturbed' = TRUE
-    /\ UNCHANGED <<phase, lock, live, running>>
+    /\ UNCHANGED <<phase, lock, live, running, gotEnd>>
+
+\* Process p reads a complete stream: the read gives done, or the error.
+\* After the last chunk, the reader needs this read. A reader can need much
+\* time between the two reads: for example, a server writes the last chunk
+\* to a slow client before the next read.
+ReadEnd(p) ==
+    /\ running /\ lock = p /\ Complete /\ ~gotEnd
+    /\ gotEnd' = TRUE
+    /\ disturbed' = TRUE
+    /\ UNCHANGED <<phase, queue, lock, live, running>>
 
 \* Process p cancels the stream. A halt of an enumeration is a cancel. A
-\* cancel does not release the lock, as the Streams Standard specifies.
+\* cancel does not release the lock, as the Streams Standard specifies. The
+\* process that cancelled does not wait for the end: a lock that it holds
+\* does not keep the stream.
 Cancel(p) ==
     /\ running /\ p \in live /\ lock \in {"none", p} /\ ~Ended
     /\ phase' = "closed"
     /\ queue' = 0
     /\ disturbed' = TRUE
+    /\ gotEnd' = (lock = p)
     /\ UNCHANGED <<lock, live, running>>
 
 \* Process p stops. A lock that it holds is released.
@@ -108,14 +129,18 @@ ProcStop(p) ==
     /\ p \in live
     /\ live' = live \ {p}
     /\ lock' = IF lock = p THEN "none" ELSE lock
+    /\ gotEnd' = IF lock = p THEN FALSE ELSE gotEnd
     /\ UNCHANGED <<phase, queue, running, disturbed>>
 
-\* The linger time of a complete stream is complete. A lock has no effect,
-\* because the stream has no more data for the process that holds it.
+\* The linger time of a complete stream is complete. A process that holds
+\* the lock and did not get the end keeps the stream: it can read the end
+\* after the linger time.
 StopComplete ==
     /\ running /\ MayStop
+    /\ EndDelivered \/ Bug = "lock_ignored_at_end"
     /\ running' = FALSE
     /\ lock' = "none"
+    /\ gotEnd' = FALSE
     /\ UNCHANGED <<phase, queue, live, disturbed>>
 
 \* The owner stopped, and no process took the lock in the linger time. The
@@ -130,7 +155,7 @@ OwnerDownExpire ==
     /\ queue' = 0
     /\ lock' = "none"
     /\ disturbed' = TRUE
-    /\ UNCHANGED <<live, running>>
+    /\ UNCHANGED <<live, running, gotEnd>>
 
 \* The option :unread_timeout: no process started to read the stream in the
 \* given time. A stream that has work goes to the errored state. A closed
@@ -142,11 +167,12 @@ UnreadExpire ==
           THEN phase' = "errored" /\ queue' = IF Bug = "errored_keeps_chunks" THEN queue ELSE 0
           ELSE queue' = 0 /\ UNCHANGED phase
     /\ disturbed' = TRUE
-    /\ UNCHANGED <<lock, live, running>>
+    /\ UNCHANGED <<lock, live, running, gotEnd>>
 
 Next ==
     \/ Enqueue \/ Close \/ Fail
-    \/ \E p \in Procs : Lock(p) \/ Unlock(p) \/ Read(p) \/ Cancel(p) \/ ProcStop(p)
+    \/ \E p \in Procs :
+          Lock(p) \/ Unlock(p) \/ Read(p) \/ ReadEnd(p) \/ Cancel(p) \/ ProcStop(p)
     \/ StopComplete \/ OwnerDownExpire \/ UnreadExpire
     \/ (~running /\ UNCHANGED vars)
 
@@ -167,6 +193,7 @@ TypeOK ==
     /\ live \subseteq Procs
     /\ running \in BOOLEAN
     /\ disturbed \in BOOLEAN
+    /\ gotEnd \in BOOLEAN
 
 \* Only a process that is alive holds the lock, and only on a stream that
 \* runs.
@@ -189,10 +216,16 @@ KeptForOwner ==
 \* A stream that stopped does not start again.
 StaysStopped == [][~running => ~running']_vars
 
-\* A complete stream stops. Thus a process that stays alive does not keep
-\* each stream that it read to the end, and an errored stream stops also
-\* with chunks in its queue.
-CompleteStops == Complete ~> ~running
+\* The stream does not stop while the process that holds the lock did not
+\* get the end. Thus a slow reader gets done, or the error, and not a stream
+\* that is gone.
+EndForReader == [][(running /\ ~running') => EndDelivered]_vars
+
+\* A complete stream stops when no process waits for its end, unless a
+\* process takes the lock again. Thus a process that stays alive does not
+\* keep each stream that it read to the end, and an errored stream stops
+\* also with chunks in its queue.
+CompleteStops == (Complete /\ EndDelivered) ~> (~running \/ ~EndDelivered)
 
 \* A stream does not continue after all the processes that can use it.
 NoOrphan == (live = {}) ~> ~running

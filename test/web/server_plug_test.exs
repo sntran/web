@@ -545,6 +545,32 @@ defmodule Web.ServerPlugTest do
   end
 
   describe "a stream body" do
+    # The linger time 0: a stream that no process keeps stops at once. The
+    # pause of the write of the last chunk is a slow client. Before, the
+    # stream stopped after the linger time, the next read failed, and the
+    # response had no end.
+    test "has its end after a slow write of its last chunk", %{tracked: tracked} do
+      Application.put_env(:web, :linger, 0)
+
+      fun = fn _request, _info ->
+        Response.new(
+          ReadableStream.new(%{
+            start: fn controller ->
+              ReadableStreamDefaultController.enqueue(controller, "a")
+              ReadableStreamDefaultController.close(controller)
+            end
+          })
+        )
+      end
+
+      c = call_async(conn(:get, "/", fun, chunks: [:pause]))
+      assert_receive {PlugAdapter, :paused, pid}
+      send(pid, {PlugAdapter, :go})
+      assert_receive {:called, ^c, {:ok, conn}}
+      assert {conn.status, conn.resp_body} == {200, "a"}
+      assert_end(tracked)
+    end
+
     test "goes in chunks: the chunks in the queue go as one chunk", %{tracked: tracked} do
       test = self()
 

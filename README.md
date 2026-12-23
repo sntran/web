@@ -494,9 +494,11 @@ the limit: when the queue is full, the stream does not pull from its
 source. This is the backpressure of the Streams Standard.
 
 A stream has an owner: the process that made it. A stream stops after it
-is ended and all its chunks are read. It also stops when its owner stops
-and no process has locked it. A halt, such as `Enum.take/2`, cancels the
-stream.
+is ended and all its chunks are read. A reader that holds the lock keeps
+it until that reader gets the end: `done`, or the error. Thus a slow
+reader, such as a server that writes the last chunk to a slow client,
+does not lose the end. A stream also stops when its owner stops and no
+process has locked it. A halt, such as `Enum.take/2`, cancels the stream.
 
 A stream of bytes in memory has no process until a stream read: the body of
 `Web.Response.new/1` for a binary, and the body of a small `fetch`

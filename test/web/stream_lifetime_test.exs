@@ -6,6 +6,7 @@ defmodule Web.StreamLifetimeTest do
 
   use Web
 
+  alias Web.Test.Poll
   alias Web.Test.Processes
   alias Web.Test.Signals
   alias Web.Test.StreamEngine
@@ -253,6 +254,76 @@ defmodule Web.StreamLifetimeTest do
 
       refute_down(creator, @linger)
       Process.exit(creator, :kill)
+    end
+  end
+
+  # The linger time 0: a stream that no process keeps stops at once. After
+  # the last chunk, a reader needs one more read, and a slow reader does it
+  # much later: for example, a server that writes the last chunk to a slow
+  # client before the next read. See `tla/StreamLifetime.tla`.
+  describe "a complete stream with a reader lock" do
+    setup do
+      Application.put_env(:web, :linger, 0)
+      :ok
+    end
+
+    defp gated_stream(test) do
+      ReadableStream.new(%{start: fn controller -> send(test, {:controller, controller}) end})
+    end
+
+    test "stays until the reader gets done" do
+      stream =
+        ReadableStream.new(%{
+          start: fn controller ->
+            ReadableStreamDefaultController.enqueue(controller, "a")
+            ReadableStreamDefaultController.close(controller)
+          end
+        })
+
+      reader = ReadableStream.get_reader(stream)
+      assert %{done: false, value: "a"} = await(ReadableStreamDefaultReader.read(reader))
+
+      # The stream does the timer step of a linger time 0 before the next
+      # call.
+      assert {:closed, %{end_read: false}} = :sys.get_state(stream.controller_pid)
+      assert %{done: true} = await(ReadableStreamDefaultReader.read(reader))
+      assert_down(stream.controller_pid)
+    end
+
+    test "stays until the reader gets the error" do
+      stream = gated_stream(self())
+      assert_receive {:controller, controller}
+      reader = ReadableStream.get_reader(stream)
+      ReadableStreamDefaultController.error(controller, :source_failure)
+
+      assert {:errored, %{end_read: false}} = :sys.get_state(stream.controller_pid)
+      assert catch_exit(await(ReadableStreamDefaultReader.read(reader))) == :source_failure
+      assert_down(stream.controller_pid)
+    end
+
+    test "stops when a read that waits gets done at the close" do
+      stream = gated_stream(self())
+      assert_receive {:controller, controller}
+      reader = ReadableStream.get_reader(stream)
+      read = ReadableStreamDefaultReader.read(reader)
+
+      Poll.eventually(fn ->
+        {_state, data} = :sys.get_state(stream.controller_pid)
+        not :queue.is_empty(data.read_requests)
+      end)
+
+      ReadableStreamDefaultController.close(controller)
+      assert %{done: true} = await(read)
+      assert_down(stream.controller_pid)
+    end
+
+    # A cancel keeps the lock, as in the Streams Standard, but the process
+    # that cancelled does not wait for the end.
+    test "stops after a cancel of the reader" do
+      stream = gated_stream(self())
+      reader = ReadableStream.get_reader(stream)
+      await(ReadableStreamDefaultReader.cancel(reader, :not_needed))
+      assert_down(stream.controller_pid)
     end
   end
 

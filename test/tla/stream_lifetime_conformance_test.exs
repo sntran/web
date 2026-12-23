@@ -24,6 +24,7 @@ defmodule Web.TLA.StreamLifetimeConformanceTest do
       {4, tuple({constant(:lock), proc})},
       {2, tuple({constant(:unlock), proc})},
       {5, tuple({constant(:read), proc})},
+      {3, tuple({constant(:read_end), proc})},
       {1, tuple({constant(:cancel), proc})},
       {1, tuple({constant(:proc_stop), proc})},
       {2, constant(:pause)}
@@ -181,6 +182,24 @@ defmodule Web.TLA.StreamLifetimeConformanceTest do
     end
   end
 
+  # A read of a complete stream gives the end: done, or the error.
+  defp run({:read_end, proc}, model, queue, system) do
+    if SpecModel.enabled?(model, "ReadEnd", [to_string(proc)]) do
+      expected =
+        if SpecModel.get(model, "phase") == "errored",
+          do: {:error, {:errored, :source_failure}},
+          else: :done
+
+      result = call(system, proc, fn -> StreamEngine.read(system.pid) end)
+
+      checked(result, expected, model, queue, system, fn ->
+        {SpecModel.step!(model, "ReadEnd", [to_string(proc)]), queue}
+      end)
+    else
+      {model, queue}
+    end
+  end
+
   defp run({:cancel, proc}, model, queue, system) do
     if SpecModel.enabled?(model, "Cancel", [to_string(proc)]) do
       cancel = fn -> Web.Stream.terminate_and_wait(system.pid, :cancel, :not_necessary) end
@@ -313,9 +332,8 @@ defmodule Web.TLA.StreamLifetimeConformanceTest do
   # model can give that stop. If they cannot, the owner rule came before the
   # operation, and the stop steps of that candidate can give the stop. For
   # example, the owner stops, its linger time ends, and the stream cancels.
-  # Then a different process takes the lock, and the stream stops after the
-  # linger time of a complete stream: a lock has no effect on that stop. On
-  # a busy machine, the two linger times can end before the look.
+  # Then the stream stops after the linger time of a complete stream. On a
+  # busy machine, the two linger times can end before the look.
   defp stopped(model, queue, candidates) do
     if SpecModel.get(stop_steps(model), "running") do
       case Enum.find(candidates, &(not SpecModel.get(stop_steps(&1), "running"))) do
@@ -346,6 +364,7 @@ defmodule Web.TLA.StreamLifetimeConformanceTest do
   defp action({:lock, proc}), do: {"Lock", [to_string(proc)]}
   defp action({:unlock, proc}), do: {"Unlock", [to_string(proc)]}
   defp action({:read, proc}), do: {"Read", [to_string(proc)]}
+  defp action({:read_end, proc}), do: {"ReadEnd", [to_string(proc)]}
   defp action({:cancel, proc}), do: {"Cancel", [to_string(proc)]}
   defp action({:proc_stop, proc}), do: {"ProcStop", [to_string(proc)]}
   defp action(:pause), do: nil
@@ -354,7 +373,7 @@ defmodule Web.TLA.StreamLifetimeConformanceTest do
     complete? =
       state["phase"] == "errored" or (state["phase"] == "closed" and state["queue"] == 0)
 
-    "owner" not in state["live"] and complete? and state["lock"] == "none"
+    "owner" not in state["live"] and complete? and (state["lock"] == "none" or state["gotEnd"])
   end
 
   # ---------------------------------------------------------------------------
@@ -379,6 +398,7 @@ defmodule Web.TLA.StreamLifetimeConformanceTest do
       assert phase(slots.state) == state["phase"]
       assert slots.disturbed == state["disturbed"]
       assert lock_name(slots.reader_pid, system) == state["lock"]
+      assert slots.end_read == state["gotEnd"]
 
       # An error discards the chunks, as the Streams Standard specifies.
       assert :queue.len(slots.queue) == state["queue"]
@@ -391,6 +411,7 @@ defmodule Web.TLA.StreamLifetimeConformanceTest do
     state["running"] and phase(slots.state) == state["phase"] and
       slots.disturbed == state["disturbed"] and
       lock_name(slots.reader_pid, system) == state["lock"] and
+      slots.end_read == state["gotEnd"] and
       :queue.len(slots.queue) == state["queue"]
   end
 

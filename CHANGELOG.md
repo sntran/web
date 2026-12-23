@@ -976,6 +976,12 @@ All notable changes to this project are documented in this file.
   `Web.TypeError`.
 
 ### Changed
+- A reader that holds the lock of an ended stream keeps the stream until
+  that reader gets the end: `done`, or the error. Before, the stream
+  stopped after the linger time also with a lock, and a slow reader, such
+  as the plug `Web` with a slow client, got an error and not the end. A
+  cancel is an end for the reader that cancelled. `tla/StreamLifetime.tla`
+  has the rule.
 - `Web.ReadableStream.from/1` with an enumerable makes no process until a
   read needs one. An enumeration of the stream (`Enum`), and a body
   function such as `Web.Response.text/1`, run the enumerable in the

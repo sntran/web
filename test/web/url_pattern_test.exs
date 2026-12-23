@@ -108,7 +108,8 @@ defmodule Web.URLPatternTest do
   # the component encodes each value of a group.
   defp generate(pattern, name, groups) do
     component = Enum.find(@components, &(Atom.to_string(&1) == name)) || raise ArgumentError
-    compiled = pattern.compiled[component]
+    # A component "*" has no parts: a wildcard cannot make the text.
+    compiled = pattern.compiled[component] || raise ArgumentError
 
     value =
       Enum.map_join(compiled.parts, fn
@@ -130,9 +131,12 @@ defmodule Web.URLPatternTest do
   # The pathname of a pattern with a special scheme has the encoding of a
   # path. Else it has the encoding of an opaque path.
   defp encode(pattern, :pathname, value) do
-    if Enum.any?(~w(ftp file http https ws wss), &Compiler.match(pattern.compiled.protocol, &1)),
-      do: Canonical.pathname(value),
-      else: Canonical.opaque_pathname(value)
+    protocol = pattern.compiled[:protocol]
+
+    if protocol == nil or
+         Enum.any?(~w(ftp file http https ws wss), &Compiler.match(protocol, &1)),
+       do: Canonical.pathname(value),
+       else: Canonical.opaque_pathname(value)
   end
 
   defp encode(_pattern, :hostname, value), do: Canonical.hostname(value)
@@ -364,6 +368,62 @@ defmodule Web.URLPatternTest do
   # ---------------------------------------------------------------------------
   # The functions of the library
   # ---------------------------------------------------------------------------
+
+  describe "a component \"*\"" do
+    test "has no regular expression in the pattern" do
+      assert URLPattern.new().compiled == %{}
+      assert URLPattern.new() == struct!(URLPattern)
+
+      pattern = URLPattern.new(%{pathname: "/users/:id", search: "*"})
+      assert Map.keys(pattern.compiled) == [:pathname]
+      assert Map.take(pattern, @components) == Map.put(all("*"), :pathname, "/users/:id")
+
+      # The two forms of the text give the same result.
+      url = "https://a:b@example.com:81/users/7?x=1#y"
+      same = URLPattern.new(%{pathname: "/users/:id", search: "(.*)"})
+      assert same.search == "*"
+      assert URLPattern.exec(pattern, url) == URLPattern.exec(same, url)
+      refute URLPattern.has_reg_exp_groups?(pattern)
+    end
+
+    test "of the protocol matches a special scheme: the pathname is a path" do
+      assert URLPattern.new(%{pathname: "/a/../b"}).pathname == "/b"
+      assert URLPattern.new(%{protocol: "data", pathname: "/a/../b"}).pathname == "/a/../b"
+    end
+
+    # The regular expression of the Standard is `^(.*)$`, and `.` does not
+    # match a line terminator.
+    property "gives the same result as the regular expression of the Standard" do
+      options = %{delimiter: "", prefix: "", ignore_case: false}
+      component = Compiler.compile("*", & &1, options)
+      assert component.pattern == "*"
+
+      text =
+        one_of([
+          string([?\n, ?\r, 0x2028, 0x2029, 0x85, ?a, ?/, ?:, ?., ?1, ?%, ??, ?#], max_length: 6),
+          string(:utf8, max_length: 6),
+          member_of(["https", "example.com", "80", "/a b", "x=1"])
+        ])
+
+      check all(
+              init <- map_of(member_of(@components), text, max_length: 4),
+              max_runs: 500
+            ) do
+        case URLPattern.exec(URLPattern.new(), init) do
+          nil ->
+            :ok
+
+          result ->
+            for name <- @components do
+              assert %{input: input, groups: groups} = result[name]
+              assert groups == Compiler.match(component, input)
+            end
+        end
+      end
+    end
+
+    defp all(value), do: Map.new(@components, &{&1, value})
+  end
 
   describe "the cache" do
     test "gives the same struct for the same pattern" do

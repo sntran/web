@@ -102,14 +102,15 @@ defmodule Web.URLPattern.Cache do
   def handle_cast({:touch, key}, state) do
     seq = state.seq + 1
 
-    case :ets.lookup(@table, key) do
-      [{^key, value, old_seq}] ->
-        :ets.delete(@order_table, old_seq)
-        :ets.insert(@table, {key, value, seq})
-        :ets.insert(@order_table, {seq, key})
-
-      [] ->
+    # The pattern stays in its table: this process does not copy it.
+    case :ets.lookup_element(@table, key, 3, nil) do
+      nil ->
         :ok
+
+      old_seq ->
+        :ets.delete(@order_table, old_seq)
+        :ets.update_element(@table, key, {3, seq})
+        :ets.insert(@order_table, {seq, key})
     end
 
     {:noreply, %{state | seq: seq}}

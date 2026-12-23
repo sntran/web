@@ -1036,6 +1036,11 @@ All notable changes to this project are documented in this file.
   pattern again from the pattern string of each component, one time, and
   keeps it in `:persistent_term`. `Web.URLPattern.new/2` also works when
   the application does not run, as at the compile time of a module.
+- A component `*` of a `Web.URLPattern` has no regular expression: it
+  matches each input. Most components of most patterns are `*`. A new
+  pattern with a `pathname` only costs 33 microseconds (before: 178), and a
+  pattern of the cache 1.7 microseconds (before: 10). The process of the
+  cache does not copy a pattern when a read uses it.
 - A reader that holds the lock of an ended stream keeps the stream until
   that reader gets the end: `done`, or the error. Before, the stream
   stopped after the linger time also with a lock, and a slow reader, such

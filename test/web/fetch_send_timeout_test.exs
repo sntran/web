@@ -17,6 +17,8 @@ defmodule Web.FetchSendTimeoutTest do
 
   alias Web.Dispatcher.HTTP.HTTP2.Frame
   alias Web.Dispatcher.HTTP.Multiplex
+  alias Web.Dispatcher.HTTP.Pool
+  alias Web.Test.Poll
 
   @preface "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
   @max_window 2_147_483_647
@@ -212,11 +214,16 @@ defmodule Web.FetchSendTimeoutTest do
          context do
       # The server answers before it reads the body. The connection goes
       # back to the pool, and its body waits in the queue of the socket.
+      # The request process gives the connection back after it settles the
+      # promise of the response: the test waits for the connection in the
+      # pool. Else the next request can get a new connection.
       promise = fetch(context.base <> "/first", method: "POST", body: large_body())
       server = accept(context)
       assert "POST /first HTTP/1.1\r\n" <> _fields = read_head(server)
       respond(server)
       assert await(promise).status == 200
+      pool = Pool.get({:http, "localhost", context.port})
+      Poll.eventually(fn -> length(:sys.get_state(pool).idle) == 1 end)
 
       # The next request uses the connection. Its head waits for the body.
       promise = fetch(context.base <> "/second")

@@ -96,6 +96,26 @@ defmodule Web.UnhandledRejectionTest do
       assert log =~ "no code handled the rejection: (RuntimeError) " <> reason.message
     end
 
+    test "an exception in an executor has its stacktrace in the log" do
+      message = "raised #{inspect(make_ref())}"
+
+      {owner, promise} =
+        start_owner(fn -> Promise.new(fn _resolve, _reject -> raise message end) end)
+
+      {:rejected, %RuntimeError{message: ^message} = reason} = settled(promise)
+
+      log =
+        capture_log(fn ->
+          :ok = stop_owner(owner, promise)
+          assert_received {:report, %PromiseRejectionEvent{reason: ^reason}, meta}
+          assert {^reason, [{__MODULE__, _function, _arity, location} | _]} = meta.crash_reason
+          assert location[:file] == ~c"test/web/unhandled_rejection_test.exs"
+        end)
+
+      assert log =~ "no code handled the rejection: (RuntimeError) " <> message
+      assert log =~ "test/web/unhandled_rejection_test.exs:"
+    end
+
     test "an await handles the promise, also after the rejection" do
       reason = {:awaited, make_ref()}
 
@@ -367,9 +387,11 @@ defmodule Web.UnhandledRejectionTest do
       assert {^executor, ^cell, {:settle, _token, {:fulfilled, :value}}} =
                List.keyfind(sent, executor, 0)
 
-      assert {^caller, ^cell, {:subscribe, subscription}} = List.keyfind(sent, caller, 0)
-      # The reply goes to the alias of the subscription of the caller.
-      assert {^cell, ^subscription, {:web_promise, ^subscription, {:fulfilled, :value}}} =
+      # An await asks for the stack of a rejection also.
+      assert {^caller, ^cell, {:subscribe, subscription, :stack}} = List.keyfind(sent, caller, 0)
+      # The reply goes to the alias of the subscription of the caller. A
+      # fulfilled outcome has no stack.
+      assert {^cell, ^subscription, {:web_promise, ^subscription, {:fulfilled, :value}, nil}} =
                List.keyfind(sent, cell, 0)
     end
   end

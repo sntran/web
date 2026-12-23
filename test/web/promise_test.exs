@@ -204,13 +204,13 @@ defmodule Web.PromiseTest do
       test = self()
 
       # The settle comes after the start of the await: the process settles
-      # the promise when the test waits in `Promise.wait/1`. The link gives
-      # a failure of the poll to the test.
+      # the promise when the test waits in the receive of the await. The
+      # link gives a failure of the poll to the test.
       spawn_link(fn ->
         Poll.eventually(
           fn ->
             Process.info(test, [:current_function, :status]) ==
-              [current_function: {Promise, :wait, 1}, status: :waiting]
+              [current_function: {Promise, :wait_stack, 1}, status: :waiting]
           end,
           message: "the test does not wait for the promise"
         )

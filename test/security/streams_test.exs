@@ -455,6 +455,8 @@ defmodule Web.Security.StreamsTest do
 
     test "a pending promise does not stop when a process that linked to it stops" do
       {promise, resolve, _reject} = Web.Promise.with_resolvers()
+      # The cell traps exit signals from its start.
+      started(promise)
 
       {linker, ref} =
         spawn_monitor(fn ->

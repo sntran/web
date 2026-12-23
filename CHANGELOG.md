@@ -978,6 +978,14 @@ All notable changes to this project are documented in this file.
   `Web.TypeError`.
 
 ### Changed
+- A promise keeps the stacktrace of an exception in its executor, or in a
+  callback of `then/3`, `catch/2`, `finally/2`, or `try/2`. A rejection
+  that passes through a chained promise, a resolve with the promise,
+  `all/1`, or `race/1` keeps it also. `Web.await/1` exits with the same
+  reason, and with the stacktrace of the exception and then the
+  stacktrace of the await: the report of a crash tells the place of the
+  exception. The report of a rejection that no code handled has the
+  stacktrace also.
 - The message of an error of a `Web.URLPattern` tells the component, the
   group, the character of the error, and the reason, for example
   `The regular expression "[^/]+" of the group "id" in the pathname

@@ -20,6 +20,21 @@ defmodule Web.Promise do
       `Web.AsyncContext` values of the caller.
     * A rejection is a state. The value `{:error, reason}` is a usual value.
 
+  ## The place of an exception
+
+  An exception in the executor, or in a callback of `then/3`, `catch/2`,
+  `finally/2`, or `try/2`, rejects the promise with the exception. In
+  ECMAScript, the error keeps its place in its `stack`. An exception of the
+  BEAM has no stacktrace, thus the promise keeps it. A rejection that passes
+  through a chained promise, a resolve with the promise, `all/1`, or
+  `race/1` keeps it also.
+
+  `Web.await/1` exits with the same reason, and with the stacktrace of the
+  exception and then the stacktrace of the await, as an async stack trace.
+  Thus the report of a crash tells the place of the exception. `catch_exit/1`
+  gives the same reason as before. The report of a rejection that no code
+  handled has the stacktrace also.
+
   ## Lifetime
 
   The BEAM does not collect a process when no one refers to it. Thus each
@@ -73,7 +88,8 @@ defmodule Web.Promise do
   When the promise stops with a rejection that no code handled, the library
   reports it, as the event `unhandledrejection` of the HTML Standard: see
   `Web.PromiseRejectionEvent`. The report goes to `Logger` at the level
-  `:error`.
+  `:error`, with the stacktrace of an exception: see "The place of an
+  exception".
 
   Thus a rejection that a long process does not handle has its report when
   the process stops. No code can handle the promise after the report, thus
@@ -90,7 +106,7 @@ defmodule Web.Promise do
   alias Web.Internal.Report
   alias Web.TypeError
 
-  defstruct [:pid, :state]
+  defstruct [:pid, :state, :stack]
 
   @typedoc "The outcome of a settled promise."
   @type outcome :: {:fulfilled, term()} | {:rejected, term()}
@@ -99,7 +115,11 @@ defmodule Web.Promise do
   A promise. The fields are private: a settled promise from `resolve/1` or
   `reject/1` has no process.
   """
-  @type t :: %__MODULE__{pid: pid() | nil, state: outcome() | nil}
+  @type t :: %__MODULE__{
+          pid: pid() | nil,
+          state: outcome() | nil,
+          stack: Exception.stacktrace() | nil
+        }
 
   @typedoc "A function `resolve` or `reject`: it settles the promise, and returns `:ok`."
   @type resolver :: (term() -> :ok)
@@ -220,7 +240,7 @@ defmodule Web.Promise do
   def unquote(:try)(fun, args \\ []) when is_function(fun, length(args)) do
     resolve(apply(fun, args))
   catch
-    _kind, reason -> reject(reason)
+    _kind, reason -> %__MODULE__{state: {:rejected, reason}, stack: __STACKTRACE__}
   end
 
   # ---------------------------------------------------------------------------
@@ -231,12 +251,28 @@ defmodule Web.Promise do
   # Waits for the promise and returns its value. If the promise rejects, the
   # calling process exits with the reason. A caller of the library uses
   # `Web.await/1`.
+  #
+  # The stack of a rejection: an exception in an executor, or in a callback
+  # of `then/3`, `catch/2`, `finally/2`, or `try/2`, rejects with the
+  # exception, and the promise keeps the stacktrace of the exception. The
+  # exit has the same reason, with the stacktrace of the exception and then
+  # the stacktrace of the await, as an async stack trace of ECMAScript.
   @spec await(t()) :: term()
   def await(%__MODULE__{} = promise) do
-    case wait(promise) do
-      {:fulfilled, value} -> value
-      {:rejected, reason} -> exit(reason)
+    case wait_stack(promise) do
+      {{:fulfilled, value}, _stack} -> value
+      {{:rejected, reason}, nil} -> exit(reason)
+      {{:rejected, reason}, stack} -> :erlang.raise(:exit, reason, stack ++ await_stack())
     end
+  end
+
+  # The frames of `await/1` and of its caller.
+  defp await_stack do
+    {:current_stacktrace, frames} = Process.info(self(), :current_stacktrace)
+
+    Enum.drop_while(frames, fn {module, function, _arity, _location} ->
+      module == Process or function == :await_stack
+    end)
   end
 
   @doc false
@@ -253,6 +289,22 @@ defmodule Web.Promise do
     receive do
       {:web_promise, ^ref, outcome} -> outcome
       {:DOWN, ^ref, :process, _pid, _reason} -> {:rejected, released_error()}
+    end
+  end
+
+  # `wait/1` with the stack of a rejection, or `nil`: `{outcome, stack}`.
+  # A promise of `Web.Internal.PromiseCell` gives no stack.
+  defp wait_stack(%__MODULE__{state: {status, _} = outcome, stack: stack})
+       when status in [:fulfilled, :rejected],
+       do: {outcome, stack}
+
+  defp wait_stack(%__MODULE__{pid: pid}) when is_pid(pid) do
+    ref = subscribe(pid, :stack)
+
+    receive do
+      {:web_promise, ^ref, outcome, stack} -> {outcome, stack}
+      {:web_promise, ^ref, outcome} -> {outcome, nil}
+      {:DOWN, ^ref, :process, _pid, _reason} -> {{:rejected, released_error()}, nil}
     end
   end
 
@@ -305,21 +357,23 @@ defmodule Web.Promise do
 
       {upstream, on_fulfilled, on_rejected} ->
         new(fn resolve, reject ->
-          upstream |> wait() |> react(on_fulfilled, on_rejected, resolve, reject)
+          upstream |> wait_stack() |> react(on_fulfilled, on_rejected, resolve, reject)
         end)
     end
   end
 
   # The steps "PerformPromiseThen": a callback that is `undefined` passes
-  # the outcome on.
-  defp react({:fulfilled, value}, nil, _on_rejected, resolve, _reject), do: resolve.(value)
+  # the outcome on, with the stack of a rejection.
+  defp react({{:fulfilled, value}, _stack}, nil, _on_rejected, resolve, _reject),
+    do: resolve.(value)
 
-  defp react({:fulfilled, value}, on_fulfilled, _on_rejected, resolve, _reject),
+  defp react({{:fulfilled, value}, _stack}, on_fulfilled, _on_rejected, resolve, _reject),
     do: resolve.(on_fulfilled.(value))
 
-  defp react({:rejected, reason}, _on_fulfilled, nil, _resolve, reject), do: reject.(reason)
+  defp react({{:rejected, _reason}, _stack} = rejected, _on_fulfilled, nil, resolve, reject),
+    do: settle_with(rejected, resolve, reject)
 
-  defp react({:rejected, reason}, _on_fulfilled, on_rejected, resolve, _reject),
+  defp react({{:rejected, reason}, _stack}, _on_fulfilled, on_rejected, resolve, _reject),
     do: resolve.(on_rejected.(reason))
 
   @doc """
@@ -367,11 +421,11 @@ defmodule Web.Promise do
     upstream = resolve(promise)
 
     new(fn resolve, reject ->
-      outcome = wait(upstream)
+      outcome = wait_stack(upstream)
 
-      case wait(resolve(on_finally.())) do
-        {:rejected, reason} -> reject.(reason)
-        {:fulfilled, _} -> settle_with(outcome, resolve, reject)
+      case wait_stack(resolve(on_finally.())) do
+        {{:rejected, _reason}, _stack} = rejected -> settle_with(rejected, resolve, reject)
+        {{:fulfilled, _}, _stack} -> settle_with(outcome, resolve, reject)
       end
     end)
   end
@@ -592,9 +646,10 @@ defmodule Web.Promise do
         mark_handled(promises)
         resolve(value)
 
-      {:rejected, reason} ->
+      {:rejected, _reason} = rejected ->
         mark_handled(promises)
-        reject(reason)
+        stack = Enum.find_value(promises, &(&1.state == rejected and &1.stack))
+        %__MODULE__{state: rejected, stack: stack}
 
       :pending when promises == [] ->
         # An empty input to `race/1`: the promise does not settle.
@@ -634,7 +689,7 @@ defmodule Web.Promise do
     |> Enum.with_index()
     |> Enum.reduce({%{}, %{}}, fn
       {{%__MODULE__{pid: pid}, :pending}, index}, {waiting, results} ->
-        {Map.put(waiting, subscribe(pid), index), Map.put(results, index, :pending)}
+        {Map.put(waiting, subscribe(pid, :stack), index), Map.put(results, index, :pending)}
 
       {{_promise, outcome}, index}, {waiting, results} ->
         {waiting, Map.put(results, index, outcome)}
@@ -656,23 +711,29 @@ defmodule Web.Promise do
   # references: the loop ignores the message.
   defp combine_loop({waiting, results}, decide) do
     receive do
+      {:web_promise, ref, outcome, stack} when is_map_key(waiting, ref) ->
+        combine_step({waiting, results}, decide, ref, {outcome, stack})
+
       {:web_promise, ref, outcome} when is_map_key(waiting, ref) ->
-        combine_step({waiting, results}, decide, ref, outcome)
+        combine_step({waiting, results}, decide, ref, {outcome, nil})
 
       {:DOWN, ref, :process, _pid, _reason} when is_map_key(waiting, ref) ->
-        combine_step({waiting, results}, decide, ref, {:rejected, released_error()})
+        combine_step({waiting, results}, decide, ref, {{:rejected, released_error()}, nil})
 
       _other ->
         combine_loop({waiting, results}, decide)
     end
   end
 
-  defp combine_step({waiting, results}, decide, ref, outcome) do
+  # An early end of one step is the outcome of the step: the first
+  # rejection of `all/1`, the first fulfilment of `any/1`, and the outcome
+  # of `race/1`. It keeps the stack of the outcome.
+  defp combine_step({waiting, results}, decide, ref, {outcome, stack}) do
     {index, waiting} = Map.pop!(waiting, ref)
 
     case decide.([outcome, :pending]) do
       :pending -> combine_loop({waiting, Map.put(results, index, outcome)}, decide)
-      early_end -> early_end
+      ^outcome -> {outcome, stack}
     end
   end
 
@@ -725,6 +786,8 @@ defmodule Web.Promise do
       owner_down?: false,
       executor: nil,
       status: :pending,
+      # The stacktrace of a rejection from an exception, or `nil`.
+      stack: nil,
       adopt_ref: nil,
       waiters: [],
       # TRUE after the first delivery of the outcome.
@@ -756,7 +819,9 @@ defmodule Web.Promise do
         try do
           executor.(resolve, reject)
         catch
-          _kind, reason -> reject.(reason)
+          _kind, reason ->
+            send(cell_pid, {:settle, token, {:rejected, reason}, __STACKTRACE__})
+            :ok
         end
       end)
     end)
@@ -772,10 +837,16 @@ defmodule Web.Promise do
   defp cell_loop(cell) do
     receive do
       {:settle, token, outcome} when token == cell.token ->
-        cell |> handle_settle(outcome) |> cell_loop()
+        cell |> handle_settle(outcome, nil) |> cell_loop()
+
+      {:settle, token, outcome, stack} when token == cell.token ->
+        cell |> handle_settle(outcome, stack) |> cell_loop()
 
       {:subscribe, ref} when is_reference(ref) ->
         cell |> handle_subscribe(ref) |> cell_loop()
+
+      {:subscribe, ref, :stack} when is_reference(ref) ->
+        cell |> handle_subscribe({:stack, ref}) |> cell_loop()
 
       {:peek, ref} when is_reference(ref) ->
         send(ref, {:web_promise, ref, public_status(cell.status)})
@@ -785,10 +856,13 @@ defmodule Web.Promise do
         cell_loop(%{cell | handled?: true})
 
       {:web_promise, ref, outcome} when ref == cell.adopt_ref ->
-        cell |> settle(outcome) |> cell_loop()
+        cell |> settle(outcome, nil) |> cell_loop()
+
+      {:web_promise, ref, outcome, stack} when ref == cell.adopt_ref ->
+        cell |> settle(outcome, stack) |> cell_loop()
 
       {:DOWN, ref, :process, _pid, _reason} when ref == cell.adopt_ref ->
-        cell |> settle({:rejected, released_error()}) |> cell_loop()
+        cell |> settle({:rejected, released_error()}, nil) |> cell_loop()
 
       {:DOWN, ref, :process, _pid, _reason} when ref == cell.owner_ref ->
         if cell.detached? and is_pid(cell.executor) do
@@ -821,28 +895,32 @@ defmodule Web.Promise do
     end
   end
 
-  # A resolve with a promise: take the outcome of that promise.
-  defp handle_settle(%{status: :pending} = cell, {:fulfilled, %__MODULE__{} = inner}) do
+  # A resolve with a promise: take the outcome of that promise, with its
+  # stack.
+  defp handle_settle(%{status: :pending} = cell, {:fulfilled, %__MODULE__{} = inner}, _stack) do
     cond do
       inner.pid == self() ->
-        settle(cell, {:rejected, %TypeError{message: "A promise cannot resolve to itself."}})
+        error = %TypeError{message: "A promise cannot resolve to itself."}
+        settle(cell, {:rejected, error}, nil)
 
       is_pid(inner.pid) ->
-        %{cell | status: :adopting, adopt_ref: subscribe(inner.pid)}
+        %{cell | status: :adopting, adopt_ref: subscribe(inner.pid, :stack)}
 
       true ->
-        settle(cell, inner.state)
+        settle(cell, inner.state, inner.stack)
     end
   end
 
-  defp handle_settle(%{status: :pending} = cell, outcome), do: settle(cell, outcome)
-  defp handle_settle(cell, _outcome), do: cell
+  defp handle_settle(%{status: :pending} = cell, outcome, stack), do: settle(cell, outcome, stack)
+  defp handle_settle(cell, _outcome, _stack), do: cell
 
   # The first delivery starts the linger time. A settlement with no delivery
-  # starts the time of the setting `:unawaited_promise_timeout`.
-  defp settle(cell, outcome) do
-    Enum.each(cell.waiters, &deliver(&1, outcome))
-    settled = %{cell | status: outcome, adopt_ref: nil, waiters: []}
+  # starts the time of the setting `:unawaited_promise_timeout`. Only a
+  # rejection keeps a stack.
+  defp settle(cell, outcome, stack) do
+    stack = if match?({:rejected, _}, outcome), do: stack
+    Enum.each(cell.waiters, &deliver(&1, outcome, stack))
+    settled = %{cell | status: outcome, stack: stack, adopt_ref: nil, waiters: []}
     settled = %{settled | handled?: handled?(cell, outcome)}
 
     if cell.waiters == [],
@@ -858,7 +936,7 @@ defmodule Web.Promise do
   defp handled?(_cell, _fulfilled), do: false
 
   defp handle_subscribe(%{status: {_, _} = outcome} = cell, ref) do
-    deliver(ref, outcome)
+    deliver(ref, outcome, cell.stack)
     start_linger_time(%{cell | handled?: true})
   end
 
@@ -869,12 +947,14 @@ defmodule Web.Promise do
   end
 
   defp handle_executor_exit(%{status: :pending} = cell, reason) when reason != :normal do
-    settle(%{cell | executor: nil}, {:rejected, reason})
+    settle(%{cell | executor: nil}, {:rejected, reason}, nil)
   end
 
   defp handle_executor_exit(cell, _reason), do: %{cell | executor: nil}
 
-  defp deliver(ref, outcome), do: send(ref, {:web_promise, ref, outcome})
+  # A waiter of `{:subscribe, ref, :stack}` gets the stack also.
+  defp deliver({:stack, ref}, outcome, stack), do: send(ref, {:web_promise, ref, outcome, stack})
+  defp deliver(ref, outcome, _stack), do: send(ref, {:web_promise, ref, outcome})
 
   defp start_linger_time(%{delivered?: true} = cell), do: cell
 
@@ -898,8 +978,8 @@ defmodule Web.Promise do
   # stop of the promise: after the stop, no code can handle it. A handled
   # promise has no other step, and a promise with no rejection also. See
   # `tla/Promise.tla`.
-  defp report_unhandled(%{status: {:rejected, reason}, handled?: false, host: host}),
-    do: Report.rejection(%__MODULE__{pid: self()}, reason, host)
+  defp report_unhandled(%{status: {:rejected, reason}, handled?: false} = cell),
+    do: Report.rejection(%__MODULE__{pid: self()}, reason, cell.host, cell.stack || [])
 
   defp report_unhandled(_cell), do: :ok
 
@@ -915,6 +995,24 @@ defmodule Web.Promise do
     send(pid, {:subscribe, ref})
     ref
   end
+
+  # A subscription that gets the stack of a rejection also: the answer is
+  # `{:web_promise, ref, outcome, stack}`. A promise of
+  # `Web.Internal.PromiseCell` answers with no stack.
+  defp subscribe(pid, :stack) do
+    ref = Process.monitor(pid, alias: :reply_demonitor)
+    send(pid, {:subscribe, ref, :stack})
+    ref
+  end
+
+  # In an executor: settles with an outcome, or with `{outcome, stack}`. A
+  # rejection with a stack raises the reason again with the stack, thus the
+  # catch of the executor keeps the stack.
+  defp settle_with({{:rejected, reason}, stack}, _resolve, _reject) when is_list(stack),
+    do: :erlang.raise(:throw, reason, stack)
+
+  defp settle_with({outcome, _no_stack}, resolve, reject) when is_tuple(outcome),
+    do: settle_with(outcome, resolve, reject)
 
   defp settle_with({:fulfilled, value}, resolve, _reject), do: resolve.(value)
   defp settle_with({:rejected, reason}, _resolve, reject), do: reject.(reason)

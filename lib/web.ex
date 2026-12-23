@@ -385,6 +385,11 @@ defmodule Web do
   If the promise rejects, the calling process exits with the reason. A
   value that is not a promise is returned with no change, as in ECMAScript.
 
+  When an exception in an executor or in a callback rejected the promise,
+  the exit has the stacktrace of the exception, and then the stacktrace of
+  the await: see "The place of an exception" in `Web.Promise`. The reason
+  is the same.
+
   ## Examples
 
       iex> Web.await(Web.Promise.resolve("success"))

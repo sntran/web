@@ -130,6 +130,12 @@ defmodule Web.Internal.PromiseCell do
         subscribe(cell, ref)
         :handled
 
+      # A subscription for the stack of a rejection: an outcome of this
+      # process has no stack, thus the answer is the same.
+      {:subscribe, ref, :stack} when is_reference(ref) ->
+        subscribe(cell, ref)
+        :handled
+
       {:peek, ref} when is_reference(ref) ->
         deliver(ref, public_status(cell.status))
         :handled

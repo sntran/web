@@ -550,12 +550,14 @@ defmodule Web.EventLoopTest do
       start_body(conn)
       queued(request)
 
-      # Message 2 and the abort wait in the mailbox, in this sequence.
+      # Message 2 and the abort wait in the mailbox, in this sequence. A part
+      # of the body can come at each time.
       :erlang.suspend_process(request)
       ref = EventLoop.run(request)
       :ok = Web.AbortController.abort(controller, :stop)
-      Poll.eventually(fn -> length(mailbox(request)) >= 2 end)
-      assert [{:web_run_task, ^ref}, {:abort, _signal, :stop} | _rest] = mailbox(request)
+      steps = fn -> Enum.filter(mailbox(request), &(elem(&1, 0) in [:web_run_task, :abort])) end
+      Poll.eventually(fn -> length(steps.()) == 2 end)
+      assert [{:web_run_task, ^ref}, {:abort, _signal, :stop}] = steps.()
       :erlang.resume_process(request)
 
       assert_receive {:web_task_done, ^ref, 0}

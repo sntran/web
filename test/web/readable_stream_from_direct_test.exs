@@ -312,6 +312,15 @@ defmodule Web.ReadableStreamFromDirectTest do
       assert_receive :stopped
     end
 
+    # "Read all bytes" of the Streams Standard does not cancel the stream at
+    # a chunk that is not bytes: the stream process keeps its enumerable.
+    test "a chunk that is not bytes from a stream process rejects with TypeError" do
+      response = Response.new(ReadableStream.from_enumerable(["a", 1, "b"], []))
+
+      assert %TypeError{message: "Body stream chunk must be binary, Uint8Array, or iodata"} =
+               catch_exit(await(Response.text(response)))
+    end
+
     test "a failure of the enumerable rejects with the error of the stream, as with a process" do
       for kind <- [:raise, :throw, :exit, :throw_abort] do
         source = failing(["a", "b"], {kind, 1})

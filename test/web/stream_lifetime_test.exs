@@ -312,13 +312,17 @@ defmodule Web.StreamLifetimeTest do
   end
 
   describe "from/1" do
+    # An enumeration reads a stream with no process in the process of the
+    # enumeration. The stream process reads the same enumerables.
     test "accepts an enumerable that halts itself" do
-      assert Enum.to_list(ReadableStream.from(Stream.take([1, 2, 3], 2))) == [1, 2]
-      assert Enum.to_list(ReadableStream.from(Stream.take([1, 2, 3], 0))) == []
-      assert Enum.to_list(ReadableStream.from(Stream.take_while([1, 2, 3], &(&1 < 3)))) == [1, 2]
+      for from <- [&ReadableStream.from/1, &ReadableStream.from_enumerable(&1, [])] do
+        assert Enum.to_list(from.(Stream.take([1, 2, 3], 2))) == [1, 2]
+        assert Enum.to_list(from.(Stream.take([1, 2, 3], 0))) == []
+        assert Enum.to_list(from.(Stream.take_while([1, 2, 3], &(&1 < 3)))) == [1, 2]
 
-      infinite = Stream.repeatedly(fn -> "x" end)
-      assert Enum.to_list(ReadableStream.from(Stream.take(infinite, 3))) == ["x", "x", "x"]
+        infinite = Stream.repeatedly(fn -> "x" end)
+        assert Enum.to_list(from.(Stream.take(infinite, 3))) == ["x", "x", "x"]
+      end
     end
 
     test "accepts the chunks nil and :done" do

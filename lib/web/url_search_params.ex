@@ -6,7 +6,13 @@ defmodule Web.URLSearchParams do
   new struct. The pairs keep their sequence.
 
   The struct is an `Enumerable` of `{name, value}` tuples, as the iterable
-  of the Standard. Thus `Enum.to_list/1` gives the pairs.
+  of the Standard. Thus `Enum.to_list/1` gives the pairs. The struct is also
+  a `Collectable`: `Enum.into/2` adds each `{name, value}` tuple or
+  `[name, value]` list at the end, with the steps of `append/3`.
+
+      iex> params = Web.URLSearchParams.new("a=1")
+      iex> Enum.into([{"b", 2}, ["a", "3"]], params) |> Web.URLSearchParams.to_string()
+      "a=1&b=2&a=3"
 
   A name or a value becomes a string, as Web IDL converts a value to a
   `USVString`: `nil` is the JavaScript `null`, thus the text `"null"`. The
@@ -106,6 +112,12 @@ defmodule Web.URLSearchParams do
   def append(%__MODULE__{} = params, name, value) do
     update(params, [{usv_string(name), usv_string(value)} | params.pairs])
   end
+
+  @doc false
+  # The step of the `Collectable` for one item.
+  @spec __append_pair__(t(), term()) :: t()
+  def __append_pair__(%__MODULE__{} = params, item),
+    do: update(params, [pair!(item) | params.pairs])
 
   @doc """
   Deletes each pair that has the given name, as `delete(name, value)`.
@@ -469,6 +481,17 @@ defimpl Enumerable, for: Web.URLSearchParams do
   end
 
   def slice(_params), do: {:error, __MODULE__}
+end
+
+defimpl Collectable, for: Web.URLSearchParams do
+  def into(%Web.URLSearchParams{} = params) do
+    {params,
+     fn
+       params, {:cont, item} -> Web.URLSearchParams.__append_pair__(params, item)
+       params, :done -> params
+       _params, :halt -> :ok
+     end}
+  end
 end
 
 defimpl String.Chars, for: Web.URLSearchParams do

@@ -1874,7 +1874,16 @@ The time of `FormData.append/4`, `URLSearchParams.append/3`, and
 `Headers.append/3` does not grow with the number of entries: a loop of n
 calls, and `Enum.into/2` of n entries, cost time that is linear in n.
 `URLSearchParams.new/1` and `Headers.new/1` also take many pairs in linear
-time.
+time. `Enum.into/2` appends each pair, thus a name can get more than one
+value:
+
+```elixir
+use Web
+
+headers = Enum.into(%{"X-Id" => 7}, Headers.new([{"accept", "text/html"}]))
+Enum.to_list(headers)
+# => [{"accept", "text/html"}, {"x-id", "7"}]
+```
 
 The value of a field is the UTF-8 decode of its bytes, as the Fetch Standard
 specifies: the bytes that are not UTF-8 become U+FFFD, and a `charset` of

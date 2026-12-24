@@ -248,6 +248,58 @@ defmodule Web.URLSearchParamsTest do
     assert copy == params
   end
 
+  describe "the Collectable of the pairs" do
+    property "gives the pairs of an append of each pair in its sequence" do
+      pair =
+        tuple({member_of(["a", "b", nil]), one_of([string(:printable), integer(), binary()])})
+
+      check all(
+              start <- list_of(pair, max_length: 10),
+              pairs <- list_of({pair, boolean()}, max_length: 20)
+            ) do
+        start = URLSearchParams.new(start)
+        tuples = Enum.map(pairs, &elem(&1, 0))
+
+        items =
+          Enum.map(pairs, fn {pair, list?} -> if list?, do: Tuple.to_list(pair), else: pair end)
+
+        assert Enum.into(items, start) ==
+                 Enum.reduce(tuples, start, fn {name, value}, params ->
+                   URLSearchParams.append(params, name, value)
+                 end)
+
+        assert Enum.into(tuples, URLSearchParams.new()) == URLSearchParams.new(tuples)
+      end
+    end
+
+    test "changes the query of a URL as append/3" do
+      url = Web.URL.new("http://a/?x=1")
+      params = Enum.into(%{"y" => 2}, Web.URL.search_params(url))
+      assert url |> Web.URL.search(params) |> Web.URL.href() == "http://a/?x=1&y=2"
+
+      # With no item, the pairs do not change, and the URL keeps the text of
+      # its query. With an item, the serializer writes the query again.
+      url = Web.URL.new("http://a/?x=%7e")
+
+      for {items, href} <- [{[], "http://a/?x=%7e"}, {[y: 2], "http://a/?x=%7E&y=2"}] do
+        params = Enum.into(items, Web.URL.search_params(url))
+        assert Web.URL.href(%{url | search_params: params}) == href
+      end
+    end
+
+    test "raises Web.TypeError for an item that is not a pair, and the error of the source" do
+      for item <- [:a, "ab", ["a"], ["a", "b", "c"], {"a"}] do
+        assert_raise Web.TypeError, ~r/must have two items/, fn ->
+          Enum.into([item], URLSearchParams.new())
+        end
+      end
+
+      assert_raise RuntimeError, "stop", fn ->
+        [1] |> Stream.map(fn _item -> raise "stop" end) |> Enum.into(URLSearchParams.new())
+      end
+    end
+  end
+
   test "has/3 and delete/3 compare the value when it is not nil" do
     params = URLSearchParams.new("a=b&a=c&a=b&b=b")
 

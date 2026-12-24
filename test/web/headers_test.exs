@@ -66,6 +66,95 @@ defmodule Web.HeadersTest do
         Headers.new([{"a", "1"}, {"d", "x\ny"}, {"b c", "2"}])
       end
     end
+
+    # `HeadersInit` is a record or a sequence of sequences: each iterable of
+    # pairs is valid.
+    test "takes each enumerable of tuples or of lists of two items" do
+      pairs = [{"a", "1"}, ["b", 2], {"A", "3"}]
+
+      for source <- [
+            pairs,
+            Stream.map(pairs, & &1),
+            Stream.unfold(pairs, fn
+              [pair | rest] -> {pair, rest}
+              [] -> nil
+            end),
+            Web.Iterator.from(pairs),
+            Web.URLSearchParams.new(pairs) |> Enum.map(&Tuple.to_list/1)
+          ] do
+        assert source |> Headers.new() |> Enum.to_list() == [{"a", "1, 3"}, {"b", "2"}]
+      end
+
+      form = Enum.into([{"a", "1"}, {"b", "2"}], Web.FormData.new())
+      assert form |> Headers.new() |> Enum.to_list() == [{"a", "1"}, {"b", "2"}]
+      assert Headers.new([]) == Headers.new()
+    end
+
+    test "raises Web.TypeError for a value that is not an enumerable" do
+      for source <- [nil, 1, :a, {"a", "1"}, fn -> 1 end, &{&1, "1"}, Web.URL.new("http://a/")] do
+        assert_raise Web.TypeError, ~r/Headers must be .* an enumerable of pairs/, fn ->
+          Headers.new(source)
+        end
+      end
+    end
+  end
+
+  describe "the Collectable of the headers" do
+    property "gives the headers of an append of each pair in its sequence" do
+      check all(
+              start <- list_of(header_pair(), max_length: 10),
+              pairs <- list_of({header_pair(), boolean()}, max_length: 20)
+            ) do
+        start = Headers.new(start)
+        tuples = Enum.map(pairs, &elem(&1, 0))
+
+        items =
+          Enum.map(pairs, fn {pair, list?} -> if list?, do: Tuple.to_list(pair), else: pair end)
+
+        assert Enum.into(items, start) == Enum.reduce(tuples, start, &append/2)
+        assert Enum.into(tuples, Headers.new()) == Headers.new(tuples)
+      end
+    end
+
+    test "takes a map, headers, and the pairs of a comprehension" do
+      headers = Enum.into(%{"A" => 1}, Headers.new([{"a", "0"}]))
+      assert Headers.get(headers, "a") == "0, 1"
+
+      source = Headers.new([{"set-cookie", "a=1"}, {"set-cookie", "b=2"}])
+      assert Enum.into(source, Headers.new()) == source
+
+      headers = for {name, value} <- [{"A", 1}, {"b", 2}], into: Headers.new(), do: {name, value}
+      assert Enum.to_list(headers) == [{"a", "1"}, {"b", "2"}]
+    end
+
+    test "raises Web.TypeError for an item that is not valid, with no secret value" do
+      for item <- [:a, "secret", ["cookie"], ["cookie", "secret", 1], {"secret"}] do
+        for fun <- [&Enum.into([&1], Headers.new()), &Headers.new([&1])] do
+          error = assert_raise Web.TypeError, fn -> fun.(item) end
+          assert error.message =~ "Each header must be a pair of a name and a value, got:"
+          refute error.message =~ "secret"
+        end
+      end
+
+      assert_raise Web.TypeError, ~r/Invalid header name/, fn ->
+        Enum.into([{"b c", "1"}], Headers.new())
+      end
+    end
+
+    test "keeps the guard of the headers" do
+      headers = Web.Response.error().headers
+      assert Enum.into([], headers) == headers
+
+      assert_raise Web.TypeError, "The headers are immutable.", fn ->
+        Enum.into([{"a", "1"}], headers)
+      end
+    end
+
+    test "gives the error of the source" do
+      assert_raise RuntimeError, "stop", fn ->
+        [1] |> Stream.map(fn _item -> raise "stop" end) |> Enum.into(Headers.new())
+      end
+    end
   end
 
   describe "the headers of a response of the HTTP client" do

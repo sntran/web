@@ -1,0 +1,31 @@
+{
+  "harness": "OK",
+  "failures": {
+    "cross-origin redirect 301 in follow redirect and no-cors mode": "scope: a library has no document, thus no origin and no header Origin",
+    "cross-origin redirect 301 in manual redirect and cors mode": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "cross-origin redirect 301 in manual redirect and no-cors mode": "scope: a library has no document, thus no origin and no header Origin",
+    "cross-origin redirect 302 in follow redirect and no-cors mode": "scope: a library has no document, thus no origin and no header Origin",
+    "cross-origin redirect 302 in manual redirect and cors mode": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "cross-origin redirect 302 in manual redirect and no-cors mode": "scope: a library has no document, thus no origin and no header Origin",
+    "cross-origin redirect 303 in follow redirect and no-cors mode": "scope: a library has no document, thus no origin and no header Origin",
+    "cross-origin redirect 303 in manual redirect and cors mode": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "cross-origin redirect 303 in manual redirect and no-cors mode": "scope: a library has no document, thus no origin and no header Origin",
+    "cross-origin redirect 307 in follow redirect and no-cors mode": "scope: a library has no document, thus no origin and no header Origin",
+    "cross-origin redirect 307 in manual redirect and cors mode": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "cross-origin redirect 307 in manual redirect and no-cors mode": "scope: a library has no document, thus no origin and no header Origin",
+    "cross-origin redirect 308 in follow redirect and no-cors mode": "scope: a library has no document, thus no origin and no header Origin",
+    "cross-origin redirect 308 in manual redirect and cors mode": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "cross-origin redirect 308 in manual redirect and no-cors mode": "scope: a library has no document, thus no origin and no header Origin",
+    "manual redirect with a CORS error should be rejected": "scope: a server runtime does no CORS check",
+    "same-origin redirect 301 in manual redirect and cors mode": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "same-origin redirect 301 in manual redirect and no-cors mode": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "same-origin redirect 302 in manual redirect and cors mode": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "same-origin redirect 302 in manual redirect and no-cors mode": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "same-origin redirect 303 in manual redirect and cors mode": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "same-origin redirect 303 in manual redirect and no-cors mode": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "same-origin redirect 307 in manual redirect and cors mode": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "same-origin redirect 307 in manual redirect and no-cors mode": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "same-origin redirect 308 in manual redirect and cors mode": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "same-origin redirect 308 in manual redirect and no-cors mode": "scope: a server runtime gives the response of a manual redirect, not an opaque response"
+  }
+}

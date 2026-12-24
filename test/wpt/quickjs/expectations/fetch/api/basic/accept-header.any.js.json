@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Request through fetch should have a 'accept-language' header": "standard: the Standard adds no header Accept-Language"
+  }
+}

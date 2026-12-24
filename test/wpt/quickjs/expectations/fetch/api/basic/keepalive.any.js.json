@@ -1,0 +1,12 @@
+{
+  "harness": "OK",
+  "failures": {
+    "[keepalive] simple GET request on 'load' [no payload]; setting up": "scope: a server runtime has no other window",
+    "[keepalive] simple GET request on 'pagehide' [no payload]; setting up": "scope: a server runtime has no other window",
+    "[keepalive] simple GET request on 'unload' [no payload]; setting up": "scope: a server runtime has no other window",
+    "[keepalive] simple POST request on 'load' [no payload]; setting up": "scope: a server runtime has no other window",
+    "[keepalive] simple POST request on 'pagehide' [no payload]; setting up": "scope: a server runtime has no other window",
+    "[keepalive] simple POST request on 'unload' [no payload]; setting up": "scope: a server runtime has no other window",
+    "simple keepalive test for web workers;": "scope: a server runtime has no other window"
+  }
+}

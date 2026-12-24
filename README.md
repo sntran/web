@@ -29,7 +29,7 @@ The library is made for the BEAM:
   pool of connections. The only dependencies at run time are `castore` and
   `idna`.
 * **Tests from the browsers**: the tests run the JavaScript files of
-  web-platform-tests in QuickJS against the library: 52869 of 58006 tests
+  web-platform-tests in QuickJS against the library: 53295 of 58757 tests
   pass. See [Testing & Compliance](#-testing--compliance).
 * **Specifications of the concurrency**: TLA+ specifications model the
   concurrent parts, and property tests compare the code with them.
@@ -661,17 +661,18 @@ The HTTP client of `fetch` is in the library. It has its own connection for
 HTTP/1.1 (RFC 9112) and for HTTP/2 (RFC 9113, with the header compression of
 RFC 7541): the library has no dependency for HTTP. Its sockets come from the
 TCP and TLS client of `Web.connect/2`: the library has one client for
-`connect` and for `fetch`. A request with no header
-`User-Agent` gets the name and the version of the package, as RFC 9110 gives
-for the header: for example `web/0.5.0`. The value does not tell the versions
-of Elixir and Erlang/OTP: a request to a server on the Internet must not give
-them to an attacker. `navigator.userAgent`
-(`Web.Navigator.user_agent/0`) has the same value. The setting
-`config :web, user_agent: "MyApp/1.0"` gives another value. The application
-reads the setting at its start, and does not start with a value that does
-not follow the grammar of RFC 9110. A TLS connection that offers HTTP/2
-(ALPN `h2`) offers the default cipher suites of Erlang/OTP, without the
-suites that RFC 9113 prohibits for HTTP/2.
+`connect` and for `fetch`. A request with no header `User-Agent` gets the
+name and the version of the package, as RFC 9110 gives for the header: for
+example `web/0.5.0`. The value does not tell the versions of Elixir and
+Erlang/OTP: a request to a server on the Internet must not give them to an
+attacker. `navigator.userAgent` (`Web.Navigator.user_agent/0`) has the same
+value. The setting `config :web, user_agent: "MyApp/1.0"` gives another
+value. The application reads the setting at its start, and does not start
+with a value that does not follow the grammar of RFC 9110. A request with no
+header `Accept` gets the value `*/*`, and a `POST` or a `PUT` with no body
+gets `Content-Length: 0`, as the Fetch Standard specifies. A TLS connection
+that offers HTTP/2 (ALPN `h2`) offers the default cipher suites of
+Erlang/OTP, without the suites that RFC 9113 prohibits for HTTP/2.
 
 Each origin (a scheme, a host, and a port) has a pool of 25 connections. A
 request waits for a free connection. Its signal stops the wait, and the
@@ -1753,7 +1754,7 @@ Each `fetch/2` of an `http:` or `https:` URL adds a
 of the process that calls `fetch/2`, as the Resource Timing Standard
 specifies. The entry comes at the end of the body, or at the network error,
 and the entries of a process go away with the process. A fetch of a
-different scheme (`data:`, `blob:`, and `about:`) adds no entry.
+different scheme (`data:` and `blob:`) adds no entry.
 
 ```elixir
 use Web
@@ -2225,30 +2226,33 @@ script adds after the constructor gets the events of a fetch that fails at
 once, and an abort after the call of `fetch` rejects its promise.
 
 A file with `META: variant` lines runs one time for each variant that the
-server can run, with the variant as the query of the page: `?default` on
-the port `ws`, and `?wss` on the port `wss`, with the authority of the test
+server can run, with the variant as the query of the page: `?default` on the
+port `ws`, and `?wss` on the port `wss`, with the authority of the test
 certificate in the setting `:tls_options`. The variants `?wpt_flags=h2` and
 `?wpt_flags=websocket-h3` do not run: the server has no HTTP/2 port and no
 HTTP/3 port. The host names of WPT (`web-platform.test` and
 `not-web-platform.test`, with the subdomains `www`, `www1`, `www2`, and two
-IDN subdomains) resolve to 127.0.0.1: the test support adds them to the
-host table of `inet_db`, and puts the lookup in that table first. A file
-with `META: pac` runs with a proxy. QuickJS runs the proxy auto-config
-(PAC) file of the test for each host name of WPT, and the hosts that get
-"DIRECT" are the `no_proxy` list. For the time of the run, the setting
-`:proxy` sends the `http:` and `ws:` URLs of each other host to the first
-HTTP port of the server. The server is a proxy, as `wptserve` is: it serves
-a request in the absolute form, and it answers `CONNECT` with the status
-200 and then reads the next requests of the connection.
+IDN subdomains) resolve to 127.0.0.1: the test support adds them to the host
+table of `inet_db`, and puts the lookup in that table first. It also adds
+them to the variable `no_proxy` of the VM: a proxy in the environment
+variables of the machine gets no request of a run. A file with `META: pac`
+runs with a proxy. QuickJS runs the proxy auto-config (PAC) file of the test
+for each host name of WPT, and the hosts that get "DIRECT" are the
+`no_proxy` list. For the time of the run, the setting `:proxy` sends the
+`http:` and `ws:` URLs of each other host to the first HTTP port of the
+server. The server is a proxy, as `wptserve` is: it serves a request in the
+absolute form, and it answers `CONNECT` with the status 200 and then reads
+the next requests of the connection.
 
-The server has two HTTP ports, two WebSocket ports (`ws`, and `wss` with
-TLS and a certificate that the runner makes), and an HTTPS port that closes
-each connection: it has no HTTPS and no HTTP/2. It gives the files of WPT
-with their `.headers` files, does the substitutions of a `.sub.` file and
-the pipes of the query (`sub`, `status`, `header`, `slice`, `trickle`, and
-`gzip`), and has the Python handlers that the tests use, written again in
-Elixir, with the stash of `wptserve`. The watchdog of the runner times out
-a test only when the server also has no request in progress.
+The server has two HTTP ports, two WebSocket ports (`ws`, and `wss` with TLS
+and a certificate that the runner makes), and an HTTPS port that closes each
+connection: it has no HTTPS and no HTTP/2. It gives the files of WPT with
+their `.headers` files, does the substitutions of a `.sub.` file and the
+pipes of the query (`sub`, `status`, `header`, `slice`, `trickle`, and
+`gzip`), gives an `.asis` file as the whole response, and has the Python
+handlers that the tests use, written again in Elixir, with the stash of
+`wptserve`. The watchdog of the runner times out a test only when the server
+also has no request in progress.
 
 For a file that loads `idlharness.js`, the global object of the runner is a
 dedicated worker. For a `.window.js` file, the global object is a window:
@@ -2268,7 +2272,8 @@ callback is a task of the event loop of the run.
 | `URLPattern` | 373 | 373 | 0 | 0 | 0 | 0 |
 | The streams, the readers, the writers, and the strategies | 1226 | 1188 | 20 | 1 | 0 | 17 |
 | `CompressionStream` and `DecompressionStream` | 318 | 310 | 0 | 0 | 0 | 8 |
-| `Request`, `Response`, the body, and `data:` URLs | 934 | 842 | 6 | 6 | 3 | 77 |
+| `Request`, `Response`, the body, and `data:` URLs | 930 | 838 | 6 | 6 | 3 | 77 |
+| `fetch` and its redirects | 755 | 430 | 2 | 7 | 8 | 308 |
 | `CacheStorage` and `Cache` | 151 | 142 | 4 | 0 | 0 | 5 |
 | `Blob`, `File`, and `FormData` | 647 | 508 | 0 | 0 | 0 | 139 |
 | `AbortController`, `AbortSignal`, `Event`, and `EventTarget` | 76 | 76 | 0 | 0 | 0 | 0 |
@@ -2285,22 +2290,23 @@ callback is a task of the event loop of the run.
 | `navigator.locks`: `LockManager` and `Lock` | 134 | 112 | 7 | 0 | 0 | 15 |
 | `crypto`, `Crypto`, `SubtleCrypto`, and `CryptoKey` | 35487 | 31141 | 14 | 4329 | 0 | 3 |
 
-52869 of 58006 tests pass. The tests that are not in the scope of the
+53295 of 58757 tests pass. The tests that are not in the scope of the
 library use `XMLHttpRequest` or `FileReader`, a typed array other than
 `Uint8Array` or a `DataView`, the guard of the forbidden headers of a
 browser, an HTTP cache, the `FileList` of HTML, the shared memory of
 JavaScript, the conversion of JavaScript of a value to a string, the origin
-of a document and the header `Origin`, the CORS check, Local Network Access
-(`targetAddressSpace`), the mixed content check of a secure context, a
-cookie store, a canvas or an image of HTML, `Notification`, IndexedDB,
-user activation, the members of `navigator` for a browser, other
-windows, the back/forward cache, storage buckets, or a string of code as the
-handler of a timer. The library will not have them: `Web.fetch/2` and the
-functions of `Web.Blob` replace `XMLHttpRequest` and `FileReader`, and a
-server runtime, such as Node.js and Deno, sends each header that the caller
-gives. A library has no document, thus a blob URL has an opaque origin:
-`blob:null/<UUID>`. A view of the library is a `Web.Uint8Array`: the view of
-a byte stream, of a chunk of a body, and of
+of a document and the header `Origin`, the URL of a document in the header
+`Referer`, the opaque response of a manual redirect, the CORS check, media
+elements, Local Network Access (`targetAddressSpace`), the mixed content
+check of a secure context, a cookie store, a canvas or an image of HTML,
+`Notification`, IndexedDB, user activation, the members of `navigator` for a
+browser, other windows, the back/forward cache, storage buckets, or a string
+of code as the handler of a timer. The library will not have them:
+`Web.fetch/2` and the functions of `Web.Blob` replace `XMLHttpRequest` and
+`FileReader`, and a server runtime, such as Node.js and Deno, sends each
+header that the caller gives. A library has no document, thus a blob URL has
+an opaque origin: `blob:null/<UUID>`. A view of the library is a
+`Web.Uint8Array`: the view of a byte stream, of a chunk of a body, and of
 `Web.Crypto.get_random_values/1` (33 tests).
 
 A structure of the library is a value, and an object of JavaScript is a
@@ -2350,6 +2356,17 @@ The differences of the library are:
   sequence of the text (1 test).
 * `TextEncoderStream` converts a chunk with `String.Chars`, not with the
   rules of JavaScript: `nil` becomes `""`, not `"undefined"`.
+* The option `:referrer` of `fetch` and of `Web.Request.new/2` has no effect
+  on the request: `fetch` sends no header `Referer` that the caller does not
+  give (3 tests).
+* The names of the header fields of a request go in lower case. The Fetch
+  Standard keeps the case of the caller for HTTP/1.1 (2 tests). A name of a
+  header field is not case-sensitive (RFC 9110).
+* `fetch` gives a response with the status 421 to the caller. The Standard
+  sends the request again one time, on a new connection (1 test).
+* A redirect to a location that is not UTF-8 is a network error. The Standard
+  does not specify this case, but a tentative test expects the
+  percent-encoding of each such byte (1 test).
 * `ByteLengthQueuingStrategy` gives the byte length of a binary of
   Elixir, and the runner gives a JavaScript string as a binary:
   `size("potato")` is 6, where the Standard gives `undefined`. A JavaScript
@@ -2390,6 +2407,13 @@ One test of `fetch/api/abort/general.any.js` expects the abort reason from
 a second read of an aborted body. The first read disturbs the body, thus
 "consume body" of the Fetch Standard rejects the second read with
 `TypeError`.
+
+Some tests of `fetch` do not agree with the Standards. Six tests have a
+response with no empty line after its headers, which is not complete (RFC
+9112, section 8). One test expects the header `Accept-Language`, which the
+Fetch Standard adds only for a test tool of a browser. One test expects no
+type for a blob URL of a blob with the type `"invalid"`, but the Standard
+gives each type of a blob.
 
 The pinned commit of WPT has two tests of `TextDecoder` that the current
 Encoding Standard changed: after a fatal error, `decode()` starts a new

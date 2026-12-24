@@ -66,14 +66,25 @@ defmodule Web.Test.QuickJS.WPT do
   end
 
   # The name of a test can have a URL of the server of the run, whose port
-  # changes from run to run: the list has `<port>` in its place.
+  # changes from run to run: the list has `<port>` in its place. Two tests
+  # can have names that differ only in the port: the second one, in the
+  # sequence of the tests, gets " (2)" after its name.
   defp stable_names(run) do
-    stable = &Regex.replace(~r/(\.test):\d+/, &1, "\\1:<port>")
+    {names, _counts} =
+      Enum.map_reduce(run.order, %{}, fn name, counts ->
+        stable = Regex.replace(~r/(\.test):\d+/, name, "\\1:<port>")
+        counts = Map.update(counts, stable, 1, &(&1 + 1))
+
+        case counts[stable] do
+          1 -> {{name, stable}, counts}
+          count -> {{name, "#{stable} (#{count})"}, counts}
+        end
+      end)
 
     %{
       run
-      | order: Enum.map(run.order, stable),
-        results: Map.new(run.results, fn {name, result} -> {stable.(name), result} end)
+      | order: Enum.map(names, &elem(&1, 1)),
+        results: Map.new(names, fn {name, stable} -> {stable, run.results[name]} end)
     }
   end
 
@@ -221,6 +232,7 @@ defmodule Web.Test.QuickJS.WPT do
       microtask_causes() ++
       file_api_dom_causes() ++
       timer_causes() ++
+      fetch_causes() ++
       server_causes() ++
       performance_causes() ++
       event_source_causes() ++
@@ -594,6 +606,72 @@ defmodule Web.Test.QuickJS.WPT do
        "measure entries' detail and start/end are customizable", nil_detail},
       {:test, "user-timing/structured-serialize-detail.any.js",
        ~r/the detail is not provided, just return a null value/, nil_detail}
+    ]
+  end
+
+  # The rules of the files of `fetch/api/basic/` and `fetch/api/redirect/`.
+  defp fetch_causes do
+    basic = "fetch/api/basic/"
+    redirect = "fetch/api/redirect/"
+    no_origin = "scope: a library has no document, thus no origin and no header Origin"
+    no_client = "scope: a library has no document, thus no URL for the header Referer"
+    no_referer = "library: the option referrer does not give the header Referer"
+    no_https = "runner: the server of the run has no HTTPS port"
+    no_window = "scope: a server runtime has no other window"
+
+    # The library has no origin, thus each response is a "basic" response.
+    # Node.js and Deno also give the redirect response as it comes.
+    manual =
+      "scope: a server runtime gives the response of a manual redirect, not an opaque response"
+
+    [
+      # The Standard adds `Accept-Language` only for a language that a test
+      # tool of a browser gives (WebDriver BiDi).
+      {:test, basic <> "accept-header.any.js",
+       "Request through fetch should have a 'accept-language' header",
+       "standard: the Standard adds no header Accept-Language"},
+      {:path, basic <> "conditional-get.any.js", "scope: the library has no HTTP cache"},
+      # The head of these responses ends with the close of the connection,
+      # with no empty line. RFC 9112 (section 8): such a response is not
+      # complete. `llhttp` of Node.js also refuses it.
+      {:path, basic <> "header-value-combining.any.js",
+       "standard: RFC 9112 makes a response with no empty line after its headers incomplete"},
+      {:test, basic <> "integrity.sub.any.js", ~r/opaque/, no_https},
+      {:test, basic <> "mode-no-cors.sub.any.js", ~r/^Fetch https:/, no_https},
+      {:path, basic <> "mode-no-cors.sub.any.js", no_origin},
+      {:path, basic <> "mode-same-origin.any.js", no_origin},
+      {:path, basic <> "keepalive.any.js", no_window},
+      {:path, basic <> "mediasource.window.js", "scope: the library has no media elements"},
+      {:test, basic <> "referrer.any.js", ~r/should be stripped$/, no_referer},
+      {:path, basic <> "referrer.any.js", no_client},
+      {:test, basic <> "request-referrer.any.js", "url referrer", no_referer},
+      {:path, basic <> "request-referrer.any.js", no_client},
+      {:path, basic <> "request-forbidden-headers.any.js", @no_guard},
+      {:path, basic <> "request-headers-case.any.js",
+       "library: the names of the header fields of a request are in lower case"},
+      {:path, basic <> "request-headers.any.js", no_origin},
+      {:path, basic <> "request-upload-421.any.js",
+       "library: fetch does not send a request again after the status 421"},
+      # "scheme fetch" gives the type of the blob as it is: "invalid". The
+      # File API permits this type, although it is not a MIME type.
+      {:test, basic <> "scheme-blob.sub.any.js",
+       "Fetching URL.createObjectURL(invalid_type_blob) is OK",
+       "standard: the Standard gives each type of a blob in the header Content-Type"},
+      {:path, redirect <> "redirect-back-to-original-origin.any.js", no_origin},
+      {:path, redirect <> "redirect-keepalive", no_window},
+      # The test is tentative: the Standard does not tell how to read a
+      # location that is not UTF-8 (whatwg/fetch#883).
+      {:path, redirect <> "redirect-location-escape.tentative.any.js",
+       "library: a redirect to a location that is not UTF-8 is a network error"},
+      {:path, redirect <> "redirect-empty-location.any.js", manual},
+      {:path, redirect <> "redirect-location.any.js", manual},
+      {:test, redirect <> "redirect-mode.any.js",
+       "manual redirect with a CORS error should be rejected",
+       "scope: a server runtime does no CORS check"},
+      {:test, redirect <> "redirect-mode.any.js", ~r/^cross-origin .* no-cors mode$/, no_origin},
+      {:path, redirect <> "redirect-mode.any.js", manual},
+      {:path, redirect <> "redirect-origin.any.js", no_origin},
+      {:path, redirect <> "redirect-referrer", no_client}
     ]
   end
 

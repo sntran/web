@@ -1,0 +1,7 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Fetch /fetch/api/basic/../resources/redirect.py?location=http://www1.web-platform.test:<port>/fetch/api/resources/top.txt with same-origin mode": "scope: a library has no document, thus no origin and no header Origin",
+    "Fetch http://www1.web-platform.test:<port>/fetch/api/resources/top.txt with same-origin mode": "scope: a library has no document, thus no origin and no header Origin"
+  }
+}

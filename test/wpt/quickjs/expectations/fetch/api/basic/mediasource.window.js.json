@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Cannot fetch blob: URL from a MediaSource": "scope: the library has no media elements"
+  }
+}

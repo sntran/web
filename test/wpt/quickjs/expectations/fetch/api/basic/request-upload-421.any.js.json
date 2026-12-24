@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Fetch with POST with text body on 421 response should be retried once on new connection.": "library: fetch does not send a request again after the status 421"
+  }
+}

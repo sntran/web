@@ -162,6 +162,10 @@ All notable changes to this project are documented in this file.
   the old behaviors as values of `Bug`.
 - The WPT files `fetch/api/abort/general.any.js` and
   `fetch/api/abort/request.any.js` run in the runner.
+- The WPT files of `fetch/api/basic/` and `fetch/api/redirect/` run in the
+  runner, without the three files that need HTTP/2: 426 more tests pass.
+  The server of the runner gives an `.asis` file as the whole response, and
+  its hosts are in the variable `no_proxy`.
 - The members of the Standards that were missing:
   - `for_each/2` of `Web.Headers`, `Web.URLSearchParams`, and
     `Web.FormData`, and `keys/1`, `values/1`, and `entries/1` where they

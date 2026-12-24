@@ -191,6 +191,70 @@ defmodule Web.Internal.Brotli.Dictionary do
 
   def word(_length, _word_id), do: :error
 
+  # The index of the words for the encoder: a hash table of the first 4 bytes
+  # of each word. An entry has 16 bits: the length of the word (5 bits), and
+  # its index (11 bits). The entries of a hash are together, and `@heads` has
+  # the number of the first entry of each hash.
+  @hash_bits 13
+  @hash_factor 0x2F0A_3C5B
+
+  entries =
+    for length <- 4..24, index <- 0..((1 <<< elem(@ndbits, length)) - 1) do
+      <<key::32-little, _rest::binary>> =
+        binary_part(@bytes, elem(@doffset, length) + index * length, length)
+
+      {(key * @hash_factor &&& 0xFFFF_FFFF) >>> (32 - @hash_bits), length, index}
+    end
+
+  sorted = Enum.sort(entries)
+  counts = Enum.frequencies_by(sorted, &elem(&1, 0))
+
+  @entries for {_hash, length, index} <- sorted, into: <<>>, do: <<length::5, index::11>>
+  @heads 0..(1 <<< @hash_bits)
+         |> Enum.scan(0, fn hash, sum -> sum + Map.get(counts, hash - 1, 0) end)
+         |> then(&for head <- &1, into: <<>>, do: <<head::16>>)
+
+  # The transforms that cut 0 to 9 bytes at the end of a word.
+  @cuts for cut <- 0..9,
+            transform = if(cut == 0, do: :identity, else: {:omit_last, cut}),
+            do: Enum.find_index(Tuple.to_list(@transforms), &(&1 == {"", transform, ""}))
+  @cut_transforms List.to_tuple(@cuts)
+
+  @doc """
+  The words for the bytes of `buffer` from `position` to `stop`, for an
+  encoder. Each one is `{matched, length, word_id}`: the first `matched` bytes
+  are the word of `word(length, word_id)`. The words are the words of the
+  dictionary with 0 to 9 bytes cut at the end, as in the reference encoder at
+  its medium levels. `key` is the first 4 bytes, as a little-endian integer.
+  """
+  @spec matches(binary(), non_neg_integer(), non_neg_integer(), non_neg_integer()) ::
+          [{pos_integer(), pos_integer(), non_neg_integer()}]
+  def matches(buffer, position, stop, key) do
+    skip = 2 * ((key * @hash_factor &&& 0xFFFF_FFFF) >>> (32 - @hash_bits))
+    <<_skip::binary-size(^skip), first::16, next::16, _rest::binary>> = @heads
+    matches(first, next, buffer, position, stop - position, [])
+  end
+
+  defp matches(next, next, _buffer, _position, _size, acc), do: acc
+
+  defp matches(entry, next, buffer, position, size, acc) do
+    skip = 2 * entry
+    <<_skip::binary-size(^skip), length::5, index::11, _rest::binary>> = @entries
+    word = binary_part(@bytes, elem(@doffset, length) + index * length, length)
+    data = binary_part(buffer, position, min(length, size))
+    matched = :binary.longest_common_prefix([word, data])
+
+    acc =
+      if matched >= 4 and length - matched <= 9 do
+        transform_id = elem(@cut_transforms, length - matched)
+        [{matched, length, (transform_id <<< elem(@ndbits, length)) + index} | acc]
+      else
+        acc
+      end
+
+    matches(entry + 1, next, buffer, position, size, acc)
+  end
+
   defp apply_transform(:identity, word), do: word
   defp apply_transform(:ferment_first, word), do: ferment(word, <<>>, :first)
   defp apply_transform(:ferment_all, word), do: ferment(word, <<>>, :all)

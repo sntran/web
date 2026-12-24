@@ -160,8 +160,8 @@ defmodule Web.Internal.BrotliTest do
     Enum.reverse([rest | chunks])
   end
 
-  defp encode(chunks) do
-    {outputs, encoder} = Enum.map_reduce(chunks, Encoder.new(), &Encoder.push(&2, &1))
+  defp encode(chunks, encoder \\ Encoder.new()) do
+    {outputs, encoder} = Enum.map_reduce(chunks, encoder, &Encoder.push(&2, &1))
     IO.iodata_to_binary([outputs, Encoder.finish(encoder)])
   end
 
@@ -233,6 +233,32 @@ defmodule Web.Internal.BrotliTest do
       assert Dictionary.word(4, 436) == "zh:\xE5"
       assert Dictionary.word(4, 44 <<< 10 ||| 436) == "ZH:\xE5"
       assert Dictionary.word(4, 44 <<< 10 ||| 683) == "KM\xC2\x92"
+    end
+
+    property "finds each word, also with 1 to 9 bytes less at the end" do
+      check all(
+              length <- integer(4..24),
+              index <- integer(0..31),
+              cut <- integer(0..min(9, length - 4)),
+              before <- binary(max_length: 5),
+              rest <- binary(max_length: 30)
+            ) do
+        word = length |> Dictionary.word(index) |> binary_part(0, length - cut)
+        <<key::32-little, _::binary>> = word
+        position = byte_size(before)
+        buffer = before <> word <> rest
+
+        # The data can stop at the end of the word, or after more bytes.
+        for stop <- [position + byte_size(word), byte_size(buffer)] do
+          matches = Dictionary.matches(buffer, position, stop, key)
+          assert Enum.any?(matches, fn {matched, _, _} -> matched >= length - cut end)
+
+          for {matched, length, word_id} <- matches do
+            assert position + matched <= stop
+            assert Dictionary.word(length, word_id) == binary_part(buffer, position, matched)
+          end
+        end
+      end
     end
 
     test "has no word for a length out of 4 to 24, or for a transform after 120" do
@@ -754,11 +780,38 @@ defmodule Web.Internal.BrotliTest do
                   max_length: 5
                 ),
               sizes <- list_of(integer(1..70_000), max_length: 5),
+              level <- integer(0..11),
               max_runs: 100
             ) do
         data = IO.iodata_to_binary(parts)
-        encoded = encode(split(data, sizes))
+        encoded = encode(split(data, sizes), Encoder.new(level))
         assert decode([encoded]) == {{:end, 0}, data}
+      end
+    end
+
+    # Words with a prefix and a suffix of the transforms, and parts of words:
+    # an encoder that uses the static dictionary finds many of them.
+    property "makes a valid stream from words of the static dictionary" do
+      word =
+        gen all(
+              length <- integer(4..24),
+              id <- integer(0..200_000),
+              cut <- integer(0..12)
+            ) do
+          case Dictionary.word(length, id) do
+            :error -> " "
+            word -> binary_part(word, 0, max(byte_size(word) - cut, 0))
+          end
+        end
+
+      check all(
+              words <-
+                list_of(one_of([word, member_of([" ", ". ", "=\"", "1984"])]), max_length: 80),
+              level <- integer(0..11),
+              max_runs: 200
+            ) do
+        data = IO.iodata_to_binary(words)
+        assert decode([encode([data], Encoder.new(level))]) == {{:end, 0}, data}
       end
     end
 
@@ -821,6 +874,243 @@ defmodule Web.Internal.BrotliTest do
 
       random = :crypto.strong_rand_bytes(200_000)
       assert byte_size(encode([random])) < 200_000 + 100
+    end
+
+    # -------------------------------------------------------------------------
+    # The levels
+    # -------------------------------------------------------------------------
+
+    defp size(data, level), do: byte_size(checked([data], level))
+
+    # Encodes, and makes sure that the decoder gives the input.
+    defp checked(chunks, level) do
+      encoded = encode(chunks, Encoder.new(level))
+      assert decode([encoded]) == {{:end, 0}, IO.iodata_to_binary(chunks)}
+      encoded
+    end
+
+    # Bytes that look random, and are the same in each run.
+    defp noise(size, seed) do
+      for index <- 1..ceil(size / 32), into: <<>> do
+        :crypto.hash(:sha256, <<seed::32, index::32>>)
+      end
+      |> binary_part(0, size)
+    end
+
+    test "gives a smaller output for text at a higher level" do
+      text = File.read!("README.md")
+      sizes = for level <- [0, 2, 3, 4, 5, 7, 9], do: size(text, level)
+      assert sizes == sizes |> Enum.uniq() |> Enum.sort(:desc)
+      assert List.last(sizes) < 0.85 * hd(sizes)
+
+      # The default level is better than the default level of gzip.
+      assert size(text, 5) < byte_size(:zlib.gzip(text))
+    end
+
+    test "has the default level 5" do
+      data = File.read!("README.md")
+      assert encode([data]) == encode([data], Encoder.new(5))
+      assert encode([data]) != encode([data], Encoder.new(4))
+      assert encode([data]) != encode([data], Encoder.new(6))
+    end
+
+    test "has the window of its level" do
+      # WBITS of section 9.1: the bit 1, and the bits of WBITS - 17.
+      windows =
+        for level <- 0..11 do
+          <<_rest::4, bits::3, 1::1, _::binary>> = checked(["data"], level)
+          bits + 17
+        end
+
+      assert windows == [18, 18, 18, 18, 18, 19, 20, 20, 21, 22, 22, 22]
+
+      # The end repeats the start. The window contains the start or not.
+      start = noise(20_000, 2)
+
+      for {level, window} <- [{0, 18}, {4, 18}, {5, 19}, {6, 20}] do
+        for {distance, copied?} <- [{(1 <<< window) - 16, true}, {(1 <<< window) - 15, false}] do
+          data = start <> noise(distance - 20_000, 3) <> start
+          copied = byte_size(data) - size(data, level)
+          assert if(copied?, do: copied > 19_000, else: copied < 0)
+        end
+      end
+    end
+
+    test "finds an old copy in a long stream, after the buffer drops old data" do
+      # The buffer of the level 0 drops data after 512 KiB: the copies after
+      # that have the correct distance.
+      parts = for seed <- 1..15, do: noise(65_536, seed)
+      data = IO.iodata_to_binary(for part <- parts, do: [part, binary_part(part, 0, 30_000)])
+
+      for level <- [0, 4] do
+        encoded = checked(split(data, [100_000, 1, 400_000, 65_536]), level)
+        # The header of the prefix codes of a block has some hundred bytes.
+        assert byte_size(encoded) < 15 * 65_536 + 22 * 700
+      end
+    end
+
+    test "keeps two windows and a block at most" do
+      encoder =
+        for seed <- 1..12, reduce: Encoder.new(0) do
+          encoder ->
+            {_output, encoder} = Encoder.push(encoder, noise(100_000, seed))
+            assert byte_size(encoder.buffer) <= 2 * (1 <<< 18) + 65_536
+            encoder
+        end
+
+      # The buffer has at least one window.
+      assert byte_size(encoder.buffer) >= (1 <<< 18) - 16
+    end
+
+    test "searches more candidates at a higher level" do
+      # The long parts come again. For each of their positions, a newer copy
+      # has 8 bytes only.
+      longs = for i <- 1..10, do: noise(100, 100 + i)
+
+      short =
+        for long <- longs, offset <- 0..92//4 do
+          [binary_part(long, offset, 8), noise(3, 1_000 + offset)]
+        end
+
+      data = IO.iodata_to_binary([longs, short, longs])
+      assert size(data, 3) < size(data, 1) - 300
+    end
+
+    test "keeps the position before each position of a small stream" do
+      # The newer copies are more than 4096 bytes before the last part: a
+      # table of 4096 positions would lose the older ones.
+      longs = for i <- 1..5, do: noise(100, 100 + i)
+
+      short =
+        for long <- longs, offset <- 0..92//4 do
+          [binary_part(long, offset, 8), noise(3, 1_000 + offset)]
+        end
+
+      data = IO.iodata_to_binary([longs, short, noise(4_200, 12), longs])
+      assert size(data, 9) < 5_300
+    end
+
+    test "takes a longer copy at the next position from the level 3" do
+      # At each part of the end, a copy of 5 bytes starts one position before
+      # a copy of 60 bytes.
+      longs = for i <- 1..40, do: noise(60, 100 + i)
+
+      old =
+        for long <- longs, do: [long, noise(3, 300), "x", binary_part(long, 0, 4), noise(7, 301)]
+
+      new = for long <- longs, do: ["x", long]
+      data = IO.iodata_to_binary([old, noise(100, 6), new])
+      assert size(data, 3) < size(data, 2) - 40
+    end
+
+    test "takes no short copy that has more bits than its literals" do
+      # A digit has 3.3 bits: a copy of 4 to 6 digits with a large distance
+      # does not save bits.
+      data = for <<byte <- noise(60_000, 14)>>, into: "", do: <<?0 + rem(byte, 10)>>
+      assert size(data, 5) < 1.1 * 60_000 * :math.log2(10) / 8
+    end
+
+    test "takes a copy of 3 bytes with the last distance" do
+      # The hash has 4 bytes: only the last distance gives the 3 bytes.
+      data = for <<byte <- noise(2_000, 15)>>, into: "", do: <<"abc", byte>>
+      assert size(data, 1) < 2_900
+    end
+
+    test "uses the last four distances, and the distances near the last two" do
+      # Each copy has a literal before it. The distances repeat: thus a copy
+      # needs few bits for its distance.
+      # The level 9 looks at each position, also in random data.
+      base = noise(20_000, 7)
+
+      size = fn distances ->
+        distances
+        |> Stream.cycle()
+        |> Enum.take(200)
+        |> Enum.with_index()
+        |> Enum.reduce(base, fn {distance, index}, data ->
+          data <> <<index>> <> binary_part(data, byte_size(data) + 1 - distance, 12)
+        end)
+        |> size(9)
+      end
+
+      # Each copy has a source of its own.
+      one = size.([4_000])
+      two = size.([4_000, 8_000])
+      three = size.([4_000, 8_000, 12_000])
+      four = size.([4_000, 8_000, 12_000, 16_000])
+      near = size.([4_000, 4_002, 3_999, 4_001, 3_998])
+      five = size.([4_000, 7_000, 10_000, 13_000, 16_000])
+
+      for size <- [two, three, four, near] do
+        assert size < one + 100
+        assert size < five - 200
+      end
+    end
+
+    test "uses a prefix code for each class of the last byte from the level 4" do
+      # The last byte tells the set of the next byte.
+      data =
+        for <<a, b, c, d <- noise(4_000, 9)>>, into: "" do
+          <<?0 + rem(a, 10), ?a + rem(b, 26), ?A + rem(c, 26), Enum.at(~c" ,.-", rem(d, 4))>>
+        end
+
+      # The entropy is 3.3, 4.7, 4.7, and 2 bits for each 4 bytes.
+      assert size(data, 4) < 1_000 * 14.7 / 8 + 200
+      assert size(data, 3) > 1_000 * 20 / 8
+    end
+
+    test "uses one prefix code when the last byte tells nothing" do
+      # The header of a code has a cost: the classes join.
+      data = for <<byte <- noise(3_000, 10)>>, into: "", do: <<?a + rem(byte, 16)>>
+      # The header of a second code has 40 bytes or more.
+      assert size(data, 4) <= size(data, 3) + 20
+    end
+
+    test "uses the words of the static dictionary from the level 4" do
+      # Words of the dictionary, one time each, in a text with no repeat.
+      words = for id <- 3..400//7, do: Dictionary.word(10, id)
+      cut = for id <- 3..400//7, do: 11 |> Dictionary.word(id + 1_000) |> binary_part(0, 9)
+      data = Enum.join(words ++ cut, "|")
+
+      assert size(data, 4) < 0.6 * size(data, 3)
+
+      # The words come after the largest distance, which is the size of the
+      # window when the stream is longer.
+      assert size(noise(5 * 65_536, 13) <> data, 4) < 5 * 65_536 + 0.6 * size(data, 3)
+    end
+
+    test "uses small tables for a small stream" do
+      # A stream of one block tells its size before the search starts. The
+      # counters of the prefix codes have approximately 5,000 values.
+      assert Enum.sum(table_sizes([noise(1_000, 11)], 11)) < 10_000
+      assert Enum.max(table_sizes([noise(70_000, 11)], 11)) == 1 <<< 22
+    end
+
+    # The sizes of the tables that an encoder makes.
+    defp table_sizes(chunks, level) do
+      session = :trace.session_create(:tables, self(), [])
+      1 = :trace.function(session, {:atomics, :new, 2}, true, [])
+
+      {pid, ref} =
+        spawn_monitor(fn ->
+          receive do: (:start -> encode(chunks, Encoder.new(level)))
+        end)
+
+      1 = :trace.process(session, pid, true, [:call])
+      send(pid, :start)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 5_000
+      delivered = :trace.delivered(session, :all)
+      assert_receive {:trace_delivered, :all, ^delivered}, 5_000
+      :trace.session_destroy(session)
+      collect_sizes(pid)
+    end
+
+    defp collect_sizes(pid) do
+      receive do
+        {:trace, ^pid, :call, {:atomics, :new, [size, _options]}} -> [size | collect_sizes(pid)]
+      after
+        0 -> []
+      end
     end
 
     property "gives each insert length and copy length its code of section 5" do

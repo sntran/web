@@ -851,9 +851,8 @@ change before they are in the Standard:
   `zstd`. The limit of `fetch` is the limit of HTTP: 8 MiB (RFC 9659).
 - The option `:level` of `CompressionStream.new/2` (issue 22):
   `CompressionStream.new("zstd", level: 19)`. The levels are 0 to 9 for
-  `"gzip"`, `"deflate"`, and `"deflate-raw"`, and 1 to 22 for `"zstd"`. The
-  encoder of `"brotli"` has one level: it takes the levels 0 to 11, and they
-  have no effect. A level that the format does not have raises
+  `"gzip"`, `"deflate"`, and `"deflate-raw"`, 1 to 22 for `"zstd"`, and 0 to
+  11 for `"brotli"`. A level that the format does not have raises
   `Web.RangeError`. The levels 20 to 22 of `"zstd"` have a window of 32 to
   128 MiB: do not use them for a body with `Content-Encoding: zstd`.
 

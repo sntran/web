@@ -219,15 +219,17 @@ defmodule Web.Internal.ContentDecoder do
   @doc """
   Makes the decoder of a format of the Compression Standard, for
   `Web.DecompressionStream`: `"brotli"`, `"gzip"`, `"deflate"` (the zlib
-  format only), or `"deflate-raw"`. The decoder is strict, as the Standard
-  specifies: data after the end of the compressed data, and an empty input,
-  raise.
+  format only), `"deflate-raw"`, or `"zstd"`. The decoder is strict, as the
+  Standard specifies: data after the end of the compressed data, and an
+  empty input, raise. Zstandard data is one or more frames (RFC 8878, section
+  3): thus a frame after a frame is not data after the end.
   """
   @spec format(String.t()) :: [map()]
   def format("brotli"), do: [brotli_stage("brotli", true, :infinity)]
   def format("gzip"), do: [zlib_stage("gzip", 31, true)]
   def format("deflate"), do: [zlib_stage("deflate", 15, true)]
   def format("deflate-raw"), do: [zlib_stage("deflate-raw", -15, true)]
+  def format("zstd"), do: [%{stage("zstd") | strict?: true}]
 
   # Each stage has the queue of its input, and `ended?` when its input has
   # no more chunks.
@@ -248,6 +250,8 @@ defmodule Web.Internal.ContentDecoder do
       coding: "zstd",
       kind: :zstd,
       context: context,
+      strict?: false,
+      fed?: false,
       frame: {:magic, <<>>},
       remaining: <<>>,
       input: :queue.new(),
@@ -608,10 +612,12 @@ defmodule Web.Internal.ContentDecoder do
   defp pull_stage(%{kind: :zstd, remaining: <<>>} = stage) do
     case next_input(stage) do
       {:ok, data, stage} ->
-        decompress(%{stage | frame: track(stage.frame, data)}, data)
+        decompress(%{stage | frame: track(stage.frame, data), fed?: true}, data)
 
-      # The data must end at the end of a frame.
-      :empty when stage.ended? and stage.frame == {:magic, <<>>} ->
+      # The data must end at the end of a frame. A stage that got no data is
+      # an empty body. A strict stage needs data.
+      :empty
+      when stage.ended? and stage.frame == {:magic, <<>>} and (stage.fed? or not stage.strict?) ->
         {:done, out} = :zstd.finish(stage.context, <<>>)
         {:piece, IO.iodata_to_binary(out), %{stage | done?: true}}
 

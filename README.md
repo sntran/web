@@ -2082,8 +2082,8 @@ Navigator.user_agent()
 `Web.Crypto` is the global `crypto` of the Web Cryptography API:
 `get_random_values/1` and `random_uuid/1` use the random generator of
 OpenSSL. `random_uuid(version: 7)` gives a UUID of version 7, whose first bits
-are the time: the values sort by their time, for example as the keys of a
-table. Version 7 is a proposal for the API (issue 561). The functions of
+are the time: the values of a node sort by the sequence of their calls, also
+in one millisecond, for example as the keys of a table. Version 7 is a proposal for the API (issue 561). The functions of
 `Web.SubtleCrypto` are the operations of `crypto.subtle`. Each operation runs
 in the calling process, with `:crypto` and `:public_key` of Erlang/OTP, and
 returns a settled `Web.Promise`: the promise has no process. A `Web.CryptoKey`
@@ -2495,6 +2495,7 @@ easy to make and hard to find with an example test:
 | `WebSocket.tla`      | The life of a `WebSocket` and of a `WebSocketStream`: the ready state, one close frame from each side, no frame after the close frame, the closing timers, `bufferedAmount`, the events, the backpressure of the readable side, one pong in the writer with a pong for the last ping, the stop of the holder, and a send of a process with no handle. |
 | `Disposal.tla`       | The blocks of `using`: each resource is released one time. |
 | `Console.tla`        | The groups, the timers, and the counters of the console.   |
+| `UUIDTime.tla`       | The time of the UUIDs of version 7: each call gets a time that is larger than all the times before it, in all the processes of the node. |
 | `Performance.tla`    | The marks and the measures of a process.                   |
 | `PerformanceObserver.tla` | The timeline of a global object and its observer: the entries of the callback in the same timeline, a read that sees each earlier write of its process, the copy of the global object, an entry that comes to the observer from a buffered `observe` or from its queue step but not from the two, one task at a time, `take_records`, `disconnect`, and the stop of the global object. |
 | `ResourceTiming.tla` | The "resource" entries of a global object: the buffer and the secondary buffer, no entry in the buffer while an entry waits in the secondary buffer, one event `resourcetimingbufferfull` at a time while its listeners make space, the dropped entries count, and an observer that gets each entry. |

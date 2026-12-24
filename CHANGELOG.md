@@ -1047,8 +1047,10 @@ All notable changes to this project are documented in this file.
   WPT tests of `service-workers/cache-storage/` pass.
 - The option `:version` of `Web.Crypto.random_uuid/1`:
   `random_uuid(version: 7)` gives a UUID of version 7 (RFC 9562), whose first
-  48 bits are the time. It is a proposal for the Web Cryptography API (issue
-  561), which has the name `randomUUIDv7()` at this time.
+  48 bits are the time. Each value of a node is larger than all the values
+  before it, also in the same millisecond (section 6.2 of the RFC, method
+  3). It is a proposal for the Web Cryptography API (issue 561), which has
+  the name `randomUUIDv7()` at this time. `tla/UUIDTime.tla` is the design.
 
 ### Changed
 - The message of a network error of `Web.fetch/2` and of `Web.connect/2`

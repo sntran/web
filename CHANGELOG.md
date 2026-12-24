@@ -4027,6 +4027,11 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- `then/3`, `catch/2`, `finally/2`, and the combinators of `Web.Promise`
+  handle a promise in the call, as ECMAScript specifies. Before, the
+  process of the new promise did it a short time later. When the owner
+  stopped before that time, the library reported a rejection that the code
+  handled.
 - Before the start of the application `:web`, for example in a module
   attribute, the methods of `Web.SubtleCrypto`, `Web.Navigator.user_agent/0`,
   `Web.TextDecoder.decode/3`, and the read of a body in memory work. Before,

@@ -161,6 +161,43 @@ defmodule Web.UnhandledRejectionTest do
       refute_received {:report, %PromiseRejectionEvent{reason: ^reason}, _meta}
     end
 
+    # ECMAScript sets [[PromiseIsHandled]] in the call. The owner stops
+    # directly after the call: the process of the new promise often did not
+    # subscribe at that time.
+    test "each chained promise and each combinator handles the promise in the call" do
+      identity = & &1
+      {pending, _resolve, _reject} = Promise.with_resolvers()
+
+      for chain <- [
+            &Promise.then(&1, identity),
+            &Promise.then(&1, identity, identity),
+            &Promise.catch(&1, identity),
+            &Promise.finally(&1, fn -> :ok end),
+            &Promise.finally(&1, nil),
+            &Promise.all([pending, &1]),
+            &Promise.all_settled([&1]),
+            &Promise.any([pending, &1]),
+            &Promise.race([&1, pending])
+          ],
+          _repeat <- 1..5 do
+        reason = {:chained_at_once, make_ref()}
+        test = self()
+
+        spawn(fn ->
+          promise = rejected(reason)
+          {:rejected, ^reason} = settled(promise)
+          send(test, {:made, promise, self()})
+          receive do: (:chain -> chain.(promise))
+        end)
+
+        assert_receive {:made, %Promise{pid: pid}, owner}
+        monitor = Signals.monitor(pid)
+        send(owner, :chain)
+        assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}
+        refute_received {:report, %PromiseRejectionEvent{promise: %{pid: ^pid}}, _meta}
+      end
+    end
+
     test "a combinator that does not wait for the promise handles it" do
       reason = {:raced, make_ref()}
 

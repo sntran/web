@@ -246,7 +246,7 @@ defmodule Web.Internal.EventSource do
   defp request(state) do
     {:ok,
      Web.Request.new(state.url,
-       headers: [{"accept", "text/event-stream"}],
+       headers: [{"Accept", "text/event-stream"}],
        mode: "cors",
        credentials: if(state.with_credentials, do: "include", else: "same-origin"),
        cache: "no-store"
@@ -577,7 +577,7 @@ defmodule Web.Internal.EventSource do
   defp put_last_event_id(%{request: request, last_event_id: id} = state) do
     %{
       state
-      | request: %{request | headers: Web.Headers.set(request.headers, "last-event-id", id)}
+      | request: %{request | headers: Web.Headers.set(request.headers, "Last-Event-ID", id)}
     }
   end
 

@@ -8,6 +8,7 @@ defmodule Web.FetchRulesTest do
 
   alias Web.Test.EchoServer
   alias Web.Test.Processes
+  alias Web.Test.RequestServer
 
   @linger 100
 
@@ -382,6 +383,40 @@ defmodule Web.FetchRulesTest do
 
     test "must be a valid URL", %{port: port} do
       promise = fetch(redirect(port, 302, "http://[not-valid"))
+      assert %TypeError{cause: :redirect_invalid_location} = catch_exit(await(promise))
+    end
+
+    # The Standard does not specify a location that is not UTF-8
+    # (whatwg/fetch#883). The rule is the rule of the browsers and of
+    # `redirect-location-escape.tentative.any.js` of WPT: each byte that is
+    # not ASCII gets its percent-encoding.
+    test "can have bytes that are not UTF-8" do
+      for {location, target} <- [
+            {"/a?%E2%98%83%e2%98%83", "/a?%E2%98%83%e2%98%83"},
+            {"/a?\xE2\x98\x83", "/a?%E2%98%83"},
+            {"/a?\xE2\x98\x83%e2%98%83", "/a?%E2%98%83%e2%98%83"},
+            {"/a?%\xE2\x98\x83", "/a?%%E2%98%83"},
+            {"/a?\xFF", "/a?%FF"},
+            {"/\xE9t\xE9 %/\xE2\x98\x83", "/%E9t%E9%20%/%E2%98%83"},
+            {"b\x80#\xFF", "/b%80"}
+          ] do
+        answer = fn
+          "/" -> "HTTP/1.1 302 Found\r\nlocation: #{location}\r\ncontent-length: 0\r\n\r\n"
+          _target -> "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"
+        end
+
+        origin = "http://127.0.0.1:#{RequestServer.start(answer)}"
+        response = await(fetch(origin <> "/"))
+        assert {response.url, response.redirected} == {origin <> target, true}
+        assert_receive {:request, _number, %{target: ^target}}, 5_000
+      end
+
+      # A host with such a byte is not valid.
+      answer = fn _target ->
+        "HTTP/1.1 302 Found\r\nlocation: http://a\xFF/\r\ncontent-length: 0\r\n\r\n"
+      end
+
+      promise = fetch("http://127.0.0.1:#{RequestServer.start(answer)}/")
       assert %TypeError{cause: :redirect_invalid_location} = catch_exit(await(promise))
     end
 

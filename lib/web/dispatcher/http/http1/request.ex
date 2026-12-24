@@ -4,14 +4,17 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Request do
   # The encoder of a request of HTTP/1.1 (RFC 9112, sections 3, 5, 6, and
   # 7): the request line, the header fields, and the framing of the body.
   #
-  # The names of the header fields go in lower case, and the header
-  # fields in this sequence:
+  # The names of the header fields go in the case of the header list, as
+  # the Fetch Standard specifies, and the header fields in this sequence:
   #
-  #   1. `content-length` (a body of known length) or `transfer-encoding`
+  #   1. `Content-Length` (a body of known length) or `Transfer-Encoding`
   #      (a body from a stream), when the header list does not have it,
-  #   2. `host`, when the header list does not have it,
-  #   3. `user-agent`, when the header list does not have it,
+  #   2. `Host`, when the header list does not have it,
+  #   3. `User-Agent`, when the header list does not have it,
   #   4. the header list, in its sequence.
+  #
+  # The functions below use each field as `{lower_name, name, value}`: a
+  # name is not case-sensitive (RFC 9110, section 5.1).
   #
   # The Fetch Standard permits each byte except NUL, CR, and LF in a
   # header value, and RFC 9110 (section 5.5) makes only these three bytes
@@ -44,12 +47,12 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Request do
           nil | iodata() | :stream
         ) :: {:ok, iodata(), framing()} | {:error, term()}
   def encode(method, target, headers, host, user_agent, body) do
-    headers = Enum.map(headers, fn {name, value} -> {Ascii.downcase(name), value} end)
+    headers = Enum.map(headers, fn {name, value} -> {Ascii.downcase(name), name, value} end)
 
     with :ok <- check_method(method),
          :ok <- check_target(target),
-         headers = put_new(headers, "user-agent", user_agent),
-         headers = put_new(headers, "host", host),
+         headers = put_new(headers, "user-agent", "User-Agent", user_agent),
+         headers = put_new(headers, "host", "Host", host),
          {:ok, headers, framing} <- framing(headers, body),
          {:ok, lines} <- lines(headers, HTTP1.pattern(), []) do
       {:ok, [method, ?\s, target, " HTTP/1.1\r\n", lines, "\r\n", content(body)], framing}
@@ -93,8 +96,10 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Request do
   defp check_target(<<>>, _target), do: :ok
   defp check_target(_rest, target), do: {:error, {:invalid_request_target, target}}
 
-  defp put_new(headers, name, value) do
-    if List.keymember?(headers, name, 0), do: headers, else: [{name, value} | headers]
+  defp put_new(headers, lower_name, name, value) do
+    if List.keymember?(headers, lower_name, 0),
+      do: headers,
+      else: [{lower_name, name, value} | headers]
   end
 
   # A body of known length has the header `Content-Length`. A body from a
@@ -115,16 +120,17 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Request do
         with {:ok, codings} <- transfer_codings(headers), do: stream_framing(headers, codings)
 
       true ->
-        {:ok, [{"transfer-encoding", "chunked"} | headers], :chunked}
+        {:ok, put_new(headers, "transfer-encoding", "Transfer-Encoding", "chunked"), :chunked}
     end
   end
 
   defp framing(headers, body) do
-    if List.keymember?(headers, "content-length", 0) or chunked_last?(headers),
-      do: {:ok, headers, :identity},
-      else:
-        {:ok, [{"content-length", Integer.to_string(IO.iodata_length(body))} | headers],
-         :identity}
+    if chunked_last?(headers) do
+      {:ok, headers, :identity}
+    else
+      length = Integer.to_string(IO.iodata_length(body))
+      {:ok, put_new(headers, "content-length", "Content-Length", length), :identity}
+    end
   end
 
   defp stream_framing(headers, codings) do
@@ -144,11 +150,11 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Request do
   # no coding gets the value `chunked`.
   defp put_chunked(headers) do
     reversed = Enum.reverse(headers)
-    {"transfer-encoding", value} = List.keyfind(reversed, "transfer-encoding", 0)
+    {lower_name, name, value} = List.keyfind(reversed, "transfer-encoding", 0)
     value = if codings(value, []) == {:ok, []}, do: "chunked", else: value <> ",chunked"
 
     reversed
-    |> List.keyreplace("transfer-encoding", 0, {"transfer-encoding", value})
+    |> List.keyreplace(lower_name, 0, {lower_name, name, value})
     |> Enum.reverse()
   end
 
@@ -161,8 +167,8 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Request do
   defp transfer_codings(headers) do
     value =
       headers
-      |> Enum.flat_map(fn {name, value} ->
-        if name == "transfer-encoding", do: [value], else: []
+      |> Enum.flat_map(fn {lower_name, _name, value} ->
+        if lower_name == "transfer-encoding", do: [value], else: []
       end)
       |> Enum.join(", ")
 
@@ -232,7 +238,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1.Request do
 
   # A name is a token (RFC 9110, section 5.1), and a value has no NUL, CR,
   # or LF.
-  defp lines([{name, value} | rest], pattern, acc) do
+  defp lines([{_lower_name, name, value} | rest], pattern, acc) do
     cond do
       not Ascii.token?(name) -> {:error, {:invalid_header_name, name}}
       :binary.match(value, pattern) != :nomatch -> {:error, {:invalid_header_value, name, value}}

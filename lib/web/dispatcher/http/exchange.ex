@@ -165,6 +165,9 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # `true` while the decoder has work and waits for a reader: see
   # `yield/2`.
   @waits {__MODULE__, :waits}
+  # `true` for the new attempt after the status 421: the request does not
+  # use an idle connection of the pool, see `use_idle/2`.
+  @new_connection {__MODULE__, :new_connection}
   # The limit of the response head: `{:ready, ms}` before the request is
   # on the network, `{:until, time}` while the process waits for the final
   # head, and `:off` after it, at the end of the request, or for the
@@ -221,14 +224,20 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   for a body that is not valid, or for a header field of the caller that
   `Web.Dispatcher.HTTP.Fields` refuses. Then the request makes no
   connection.
+
+  With `new_connection?`, the request goes on a new connection, as after the
+  status 421. A request that shares an HTTP/2 connection goes on a
+  connection that is not the one of the status 421: see
+  `Web.Dispatcher.HTTP.Multiplex`.
   """
-  @spec start(Web.Request.t()) :: :ok | {:error, term()}
-  def start(%Web.Request{} = request) do
+  @spec start(Web.Request.t(), boolean()) :: :ok | {:error, term()}
+  def start(%Web.Request{} = request, new_connection? \\ false) do
+    Process.put(@new_connection, new_connection?)
     body = request_body(request)
     headers = request_headers(request, body)
 
-    with {:ok, headers, framing} <- Fields.check(headers, body),
-         do: start(request, headers, body, framing)
+    with {:ok, fields, framing} <- headers |> Web.Headers.to_list() |> Fields.check(body),
+         do: start(request, Web.Headers.__fields__(headers, fields), body, framing)
   rescue
     error -> {:error, error}
   end
@@ -639,13 +648,15 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   # The pool gives an idle connection, or a slot for a new connection. The
   # time limit of the wait ends: a connect has its own limit, and the
-  # receive timeout starts when the request is on the network.
+  # receive timeout starts when the request is on the network. A request
+  # that needs a new connection closes the idle one, and connects in its
+  # slot: thus the origin never has more connections than its limit.
   defp handle({slot, grant}, %{phase: :checkout, slot: slot} = state) do
     Process.demonitor(state.monitor, [:flush])
     state = %{state | monitor: nil, deadline: :infinity}
 
     case grant do
-      {:conn, conn} -> send_request(conn, true, state)
+      {:conn, conn} -> use_idle(conn, state)
       :connect -> open(state)
     end
 
@@ -791,6 +802,15 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   end
 
   defp handle(_message, _state), do: :unknown
+
+  defp use_idle(conn, state) do
+    if Process.get(@new_connection) do
+      Conn.close(conn)
+      open(state)
+    else
+      send_request(conn, true, state)
+    end
+  end
 
   # A slot for a new connection. The origin can have a shared connection
   # now, for example after a wait in the queue of the pool: then the slot
@@ -1850,6 +1870,11 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # no length (411). The encoders of the two protocols add the length of a
   # body.
   #
+  # Then the referrer: "If httpRequest's referrer is a URL", append
+  # (`Referer`, referrerValue). In the Standard, the caller cannot give a
+  # `Referer`. Here a `Referer` of the caller stays, and no second one goes:
+  # RFC 9110 (section 10.1.3) permits one value.
+  #
   # Then the default `User-Agent` value: "If httpRequest's header list
   # does not contain `User-Agent`, then user agents should append
   # (`User-Agent`, default `User-Agent` value)". The step is here for
@@ -1869,31 +1894,33 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   defp request_headers(request, body) do
     headers =
       request.headers
-      |> put_new_header("accept", "*/*")
+      |> Web.Headers.__put_new__("Accept", "*/*")
       |> length_header(request.method, body)
-      |> put_new_header("user-agent", HTTP.user_agent())
+      |> referrer_header(request.referrer)
+      |> Web.Headers.__put_new__("User-Agent", HTTP.user_agent())
       |> cache_headers(request.cache)
       |> priority_header(request.options[:priority])
 
-    headers =
-      cond do
-        Web.Headers.__has_lower__(headers, "accept-encoding") ->
-          headers
+    cond do
+      Web.Headers.__has_lower__(headers, "accept-encoding") ->
+        headers
 
-        Web.Headers.__has_lower__(headers, "range") ->
-          Web.Headers.__set_lower__(headers, "accept-encoding", "identity")
+      Web.Headers.__has_lower__(headers, "range") ->
+        Web.Headers.__put_new__(headers, "Accept-Encoding", "identity")
 
-        true ->
-          Web.Headers.__set_lower__(headers, "accept-encoding", ContentDecoder.accept_encoding())
-      end
-
-    Web.Headers.to_list(headers)
+      true ->
+        Web.Headers.__put_new__(headers, "Accept-Encoding", ContentDecoder.accept_encoding())
+    end
   end
 
   defp length_header(headers, method, nil) when method in ["POST", "PUT"],
-    do: put_new_header(headers, "content-length", "0")
+    do: Web.Headers.__put_new__(headers, "Content-Length", "0")
 
   defp length_header(headers, _method, _body), do: headers
+
+  # The referrer is `""` for no referrer: see `Web.Internal.Referrer`.
+  defp referrer_header(headers, ""), do: headers
+  defp referrer_header(headers, url), do: Web.Headers.__put_new__(headers, "Referer", url)
 
   @conditional_headers ~w(if-modified-since if-none-match if-unmodified-since if-match if-range)
 
@@ -1912,15 +1939,15 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # (`Cache-Control`, `max-age=0`)." The flag "prevent no-cache
   # cache-control header modification" is not set for a request of `fetch`.
   defp cache_headers(headers, "no-cache"),
-    do: put_new_header(headers, "cache-control", "max-age=0")
+    do: Web.Headers.__put_new__(headers, "Cache-Control", "max-age=0")
 
   # "If httpRequest's cache mode is "no-store" or "reload"": append
   # (`Pragma`, `no-cache`) and (`Cache-Control`, `no-cache`), each one only
   # if the header list does not contain it.
   defp cache_headers(headers, cache) when cache in ["no-store", "reload"] do
     headers
-    |> put_new_header("pragma", "no-cache")
-    |> put_new_header("cache-control", "no-cache")
+    |> Web.Headers.__put_new__("Pragma", "no-cache")
+    |> Web.Headers.__put_new__("Cache-Control", "no-cache")
   end
 
   defp cache_headers(headers, _cache), do: headers
@@ -1932,13 +1959,11 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # default urgency is 3, thus "auto" sends no field. The field is an
   # end-to-end field (section 5): it goes on HTTP/1.1 and on HTTP/2. A
   # header `priority` of the request stays: the caller knows more.
-  defp priority_header(headers, "high"), do: put_new_header(headers, "priority", "u=1")
-  defp priority_header(headers, "low"), do: put_new_header(headers, "priority", "u=5")
-  defp priority_header(headers, _auto), do: headers
+  defp priority_header(headers, "high"),
+    do: Web.Headers.__put_new__(headers, "Priority", "u=1")
 
-  defp put_new_header(headers, name, value) do
-    if Web.Headers.__has_lower__(headers, name),
-      do: headers,
-      else: Web.Headers.__set_lower__(headers, name, value)
-  end
+  defp priority_header(headers, "low"),
+    do: Web.Headers.__put_new__(headers, "Priority", "u=5")
+
+  defp priority_header(headers, _auto), do: headers
 end

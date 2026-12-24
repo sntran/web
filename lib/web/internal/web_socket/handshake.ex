@@ -145,9 +145,9 @@ defmodule Web.Internal.WebSocket.Handshake do
   @spec headers([String.t()], String.t()) :: [{String.t(), String.t()}]
   def headers(protocols, key) do
     [
-      {"upgrade", "websocket"},
-      {"connection", "Upgrade"},
-      {"sec-websocket-key", key}
+      {"Upgrade", "websocket"},
+      {"Connection", "Upgrade"},
+      {"Sec-WebSocket-Key", key}
       | tunnel_headers(protocols, nil)
     ]
   end
@@ -161,19 +161,19 @@ defmodule Web.Internal.WebSocket.Handshake do
   """
   @spec tunnel_headers([String.t()], (-> String.t()) | nil) :: [{String.t(), String.t()}]
   def tunnel_headers(protocols, credentials) do
-    [{"sec-websocket-version", "13"}] ++
-      if(protocols == [], do: [], else: [{"sec-websocket-protocol", Enum.join(protocols, ", ")}]) ++
+    [{"Sec-WebSocket-Version", "13"}] ++
+      if(protocols == [], do: [], else: [{"Sec-WebSocket-Protocol", Enum.join(protocols, ", ")}]) ++
       [
-        {"sec-websocket-extensions", Deflate.offer()},
-        {"pragma", "no-cache"},
-        {"cache-control", "no-cache"}
+        {"Sec-WebSocket-Extensions", Deflate.offer()},
+        {"Pragma", "no-cache"},
+        {"Cache-Control", "no-cache"}
       ] ++ authorization(credentials)
   end
 
   # The function keeps the value out of the arguments: a crash report does
   # not show the password.
   defp authorization(nil), do: []
-  defp authorization(credentials), do: [{"authorization", credentials.()}]
+  defp authorization(credentials), do: [{"Authorization", credentials.()}]
 
   @doc "The target of the request: the path and the query of the URL."
   @spec path(Web.URL.t()) :: String.t()

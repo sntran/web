@@ -14,8 +14,9 @@ defmodule Web.Test.RequestServer do
   #     and more in the sequence of the connections,
   #   * `{:request, number, request}` for each complete request, with the
   #     keys `:port` (the port of the server), `:line`, `:target`, `:fields`
-  #     (names in lower case), and `:body`. A test that starts more than
-  #     one server can thus ignore the requests of a different server,
+  #     (names in lower case), `:names` (the names as they came), and
+  #     `:body`. A test that starts more than one server can thus ignore the
+  #     requests of a different server,
   #   * `{:closed, number}` when the client closes the connection, or sends
   #     bytes that are not a request.
   #
@@ -92,8 +93,11 @@ defmodule Web.Test.RequestServer do
             {String.downcase(name), String.trim(value)}
           end
 
+        names = for field <- lines, do: field |> String.split(":", parts: 2) |> hd()
+
         with {:ok, body, rest} <- body(fields, rest) do
-          {:ok, %{line: line, target: target, fields: fields, body: body}, rest}
+          request = %{line: line, target: target, fields: fields, names: names, body: body}
+          {:ok, request, rest}
         end
 
       [_incomplete] ->

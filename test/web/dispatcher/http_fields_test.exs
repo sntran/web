@@ -209,7 +209,7 @@ defmodule Web.Dispatcher.HTTP.FieldsTest do
 
     for line <- lines do
       [name, value] = String.split(line, ": ", parts: 2)
-      {name, value}
+      {String.downcase(name), value}
     end
   end
 

@@ -133,15 +133,15 @@ defmodule Web.FetchProxyTest do
                fetch_text(url, method: "POST", body: "body")
 
       # Each request has the credentials.
-      credentials = "proxy-authorization: Basic #{Base.encode64("user:pa ss")}\r\n"
+      credentials = "Proxy-Authorization: Basic #{Base.encode64("user:pa ss")}\r\n"
       assert [first, second] = TestProxy.heads(proxy)
       assert first =~ ~r"\AGET http://origin\.test:\d+/path\?query=1 HTTP/1\.1\r\n"
       assert second =~ ~r"\APOST http://origin\.test:\d+/path\?query=1 HTTP/1\.1\r\n"
-      assert first =~ "\r\nhost: #{authority}\r\n"
+      assert first =~ "\r\nHost: #{authority}\r\n"
 
       for head <- [first, second] do
         assert head =~ credentials
-        assert length(String.split(head, "proxy-authorization")) == 2
+        assert length(String.split(head, "Proxy-Authorization")) == 2
       end
 
       # A header `Proxy-Authorization` of the caller replaces the one of the
@@ -149,7 +149,7 @@ defmodule Web.FetchProxyTest do
       promise = fetch(url, headers: [{"Proxy-Authorization", "Basic d3Jvbmc="}])
       assert {_error, {:proxy, {:status, 407}}} = failure(promise)
       last = List.last(TestProxy.heads(proxy))
-      assert last =~ "\r\nproxy-authorization: Basic d3Jvbmc=\r\n"
+      assert last =~ "\r\nProxy-Authorization: Basic d3Jvbmc=\r\n"
       refute last =~ credentials
     end
 
@@ -162,14 +162,14 @@ defmodule Web.FetchProxyTest do
 
       {:ok, conn} = Conn.connect(:http, "origin.test", 80, options)
       {:ok, server} = :gen_tcp.accept(listener, 1_000)
-      credentials = "proxy-authorization: Basic #{Base.encode64("user:password")}\r\n"
+      credentials = "Proxy-Authorization: Basic #{Base.encode64("user:password")}\r\n"
 
       conn =
         Enum.reduce(["/a", "/b?c"], conn, fn target, conn ->
           {:ok, conn, ref} = Conn.request(conn, "GET", target, [], nil)
           head = head(server, "")
           assert head =~ ~r"\AGET http://origin\.test#{Regex.escape(target)} HTTP/1\.1\r\n"
-          assert head =~ "\r\nhost: origin.test\r\n"
+          assert head =~ "\r\nHost: origin.test\r\n"
           assert head =~ credentials
           :ok = :gen_tcp.send(server, "HTTP/1.1 204 No Content\r\n\r\n")
           assert {:ok, conn, [{:status, ^ref, 204} | _events]} = next(conn)

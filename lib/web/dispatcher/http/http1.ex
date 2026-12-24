@@ -135,7 +135,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1 do
     headers =
       if value == nil or Enum.any?(headers, &authorization?/1),
         do: headers,
-        else: headers ++ [{"proxy-authorization", value}]
+        else: headers ++ [{"Proxy-Authorization", value}]
 
     {"http://" <> host <> target, headers}
   end

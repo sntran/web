@@ -4070,6 +4070,25 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- The options `:referrer` and `:referrer_policy` of `Web.fetch/2` and
+  `Web.Request.new/2` give the header `Referer`, as the Fetch Standard and
+  Referrer Policy specify, also for each URL of a redirect and with the
+  header `Referrer-Policy` of a redirect. Before, they had no effect. The
+  header never has the credentials or the fragment of the URL.
+- `Web.fetch/2` sends a request again one time, on a new connection, after
+  the status 421 (Misdirected Request), as the Fetch Standard specifies.
+  Before, the caller got the 421. A body from a stream cannot go again: the
+  caller gets the 421. `tla/Misdirected.tla` is the design.
+- A request of `Web.fetch/2` on HTTP/1.1 has the names of its header fields
+  in the case of the caller, and the names of the library in the case of the
+  Standard, for example `Content-Type`. Before, each name was in lower case:
+  some old servers do not read such names. The values of one name go in
+  one field, as in the browsers. The requests of `Web.WebSocket`,
+  `Web.WebSocketStream`, and `Web.EventSource` have the case of the
+  Standard also.
+- `Web.fetch/2` follows a redirect to a `Location` that is not UTF-8: each
+  byte that is not ASCII gets its percent-encoding, as in the browsers.
+  Before, the fetch gave a network error.
 - The `url` of a response of `Web.fetch/2` has no fragment, as the Fetch
   Standard specifies: a fetch of `http://example.com/a#b` gives the URL
   `http://example.com/a`. Before, it had the fragment of the request, or of

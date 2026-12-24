@@ -128,6 +128,29 @@ defmodule Web.TLA.ModelCheck.StreamTest do
     end
   end
 
+  describe "StreamWorker" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("StreamWorker"))
+    end
+
+    test "a worker that stays for the life of its stream is found" do
+      assert_violates(SpecModel.check("StreamWorker", bug("no_stop")), "WorkerGoes")
+    end
+
+    test "a worker that stops while a cancel can still come is found" do
+      assert_violates(SpecModel.check("StreamWorker", bug("stop_at_close")), "CancelHasState")
+    end
+
+    test "a stop of a worker with a detached callback is found" do
+      assert_violates(SpecModel.check("StreamWorker", bug("ignore_detached")), "StopToIdle")
+      assert_violates(SpecModel.check("StreamWorker", bug("kill_detached")), "NotCut")
+    end
+
+    test "a stream that forgets the result of a detached callback is found" do
+      assert_violates(SpecModel.check("StreamWorker", bug("lost_result")), "WorkerGoes")
+    end
+  end
+
   describe "TransformLifetime" do
     test "the design has all its properties" do
       assert_holds(SpecModel.check("TransformLifetime"))

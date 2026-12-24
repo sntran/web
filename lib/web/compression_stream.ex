@@ -24,7 +24,7 @@ defmodule Web.CompressionStream do
 
   A zlib handle belongs to the process that opens it. The stream opens its
   handle in its worker process, which runs each callback, at the first
-  chunk. The handle closes when the stream stops.
+  chunk. The handle closes at the end of the stream.
 
   ## Example
 

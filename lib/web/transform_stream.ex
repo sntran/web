@@ -31,6 +31,36 @@ defmodule Web.TransformStream do
   then the function `cancel` runs. Only one of `flush` and `cancel` runs,
   also when a close, an abort, and a cancel come at the same time.
 
+  ## The state of a transformer
+
+  In JavaScript, a transformer keeps its state in variables. Here, all the
+  calls of `transform` and `flush` of a stream run in one process, the worker
+  of the writable side. Thus the two functions can keep a state in the
+  dictionary of that process, or use a handle that belongs to a process, for
+  example of `:zlib`:
+
+      iex> numbered = Web.TransformStream.new(%{
+      ...>   transform: fn line, controller ->
+      ...>     number = Process.get(:number, 0) + 1
+      ...>     Process.put(:number, number)
+      ...>     Web.TransformStreamDefaultController.enqueue(controller, "\#{number}: \#{line}")
+      ...>   end
+      ...> })
+      iex> ["one", "two"]
+      ...> |> Web.ReadableStream.from()
+      ...> |> Web.ReadableStream.pipe_through(numbered)
+      ...> |> Enum.to_list()
+      ["1: one", "2: two"]
+
+  The worker stops when no more callback can come: after `flush`, a cancel,
+  an abort, or an error. The state goes away at that time, as the variables
+  of a transformer that JavaScript collects as garbage. A process that is
+  linked to the worker stops too.
+
+  The function `start` runs in the process that makes the stream, and
+  `cancel` can run in a different process. Thus make the state at the first
+  call of `transform` or `flush`.
+
   ## Transfer
 
   A transform stream moves with `Web.structured_clone/2` and

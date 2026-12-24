@@ -2321,6 +2321,8 @@ easy to make and hard to find with an example test:
 | -------------------- | ---------------------------------------------------------- |
 | `Promise.tla`        | One promise: it settles one time, it stops, and a rejection that no code handled is reported one time, when it stops. |
 | `StreamLifetime.tla` | When a stream process stops, and when it must stay.        |
+| `StreamWorker.tla`   | The process of the callbacks of a stream: it stops after the last callback, a cancel of a closed stream with chunks finds the state of its source, and a callback that causes the error of its stream continues to its end. |
+| `StreamWorker.tla`   | The process of the callbacks of a stream: it stops after the last callback, a cancel of a closed stream with chunks finds the state of its source, and a callback that causes the error of its stream continues to its end. |
 | `ReleasedLock.tla`   | The promises of a reader or a writer after the release of its lock: each request gives the same promise while that promise is alive, and the stream keeps no entry for it after its stop. |
 | `TransformStream.tla` | The backpressure of the two sides, and one finish of the transformer. |
 | `PipeAbort.tla`      | The sink `abort` of a pipe starts before the cancel of the source. |

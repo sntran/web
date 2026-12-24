@@ -1693,10 +1693,10 @@ All notable changes to this project are documented in this file.
 - The process of a request does not set the socket again before it gives
   the connection back to the pool: the socket is passive already after the
   end of the response.
-- The callbacks of a stream run in one worker process for the life of the
-  stream. Before, each callback started a new task through one supervisor
-  of the application. The supervisor `Web.TaskSupervisor` is removed. A
-  promise and a pipe also start with no supervisor.
+- The callbacks of a stream run in one worker process, which stops after the
+  last callback. Before, each callback started a new task through one
+  supervisor of the application. The supervisor `Web.TaskSupervisor` is
+  removed. A promise and a pipe also start with no supervisor.
 - The pull of `Web.ReadableStream.from/1` goes from the stream process to
   the process of the enumerable, and back, with no worker between them. A
   source that is a process gets its message `{:pull, stream}` from the
@@ -4010,6 +4010,23 @@ All notable changes to this project are documented in this file.
   bug value "check_only_when_idle" (audit L-3).
 
 ### Fixed
+
+- The worker of a stream, which runs the callbacks, stops when no more
+  callback can come: after a cancel, an abort, an error, or a close whose
+  chunks are read. The stream also drops the functions of the user at that
+  time, and the garbage of its chunks a short time later. These are the
+  steps ClearAlgorithms of the Streams Standard: the state of a transformer
+  goes away, also when a process has the stream. Before, all that memory
+  stayed for the linger time (5 s). A pipe through two transform streams
+  leaves 21 KB for that time, where it left 161 KB and the state of its
+  transformers. The document of `Web.TransformStream` shows how a
+  transformer keeps a state. `tla/StreamWorker.tla` is the design.
+- A `pull` that closes its stream with chunks in the queue, and then fails,
+  puts the stream in the errored state, as
+  ReadableStreamDefaultControllerError specifies. Before, the stream gave
+  the chunks and `done`. The stop of the process of a callback after the
+  close of a stream with no chunks does not change that stream. Before, the
+  stream went to the errored state.
 - The acquisitions of a `Web.CountingGovernor` that one process starts get
   their tokens in the sequence of the calls, as `acquire()` and `with()` do
   in JavaScript: `Web.Governor.acquire/1`, `with/2`, `wrap/2`, and

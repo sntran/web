@@ -473,12 +473,28 @@ defmodule Web.CacheTest do
     end
 
     test "abort the other requests at the first error", %{cache: cache} do
-      origin = origin()
+      test = self()
+
+      # The error comes after the two other requests are at the server. An
+      # earlier error can abort a request before the client sends it.
+      hold = fn
+        "/404" ->
+          send(test, {:held, self()})
+          receive do: (:answer -> answer("/404"))
+
+        target ->
+          answer(target)
+      end
+
+      origin = "http://127.0.0.1:#{RequestServer.start(hold)}"
       promise = Cache.add_all(cache, [origin <> "/hang", origin <> "/silent", origin <> "/404"])
+      assert_receive {:request, hang, %{target: "/hang"}}, 5_000
+      assert_receive {:request, silent, %{target: "/silent"}}, 5_000
+      assert_receive {:held, server}, 5_000
+      send(server, :answer)
+
       assert %TypeError{message: message} = rejection(promise)
       assert message =~ "404"
-      assert_receive {:request, hang, %{target: "/hang"}}
-      assert_receive {:request, silent, %{target: "/silent"}}
       assert_receive {:closed, ^hang}, 5_000
       assert_receive {:closed, ^silent}, 5_000
     end

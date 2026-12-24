@@ -79,8 +79,9 @@ defmodule Web.ReadableStream do
 
   A stream of bytes that are all in memory, such as the body of
   `Web.Response.new/1` or of a small `fetch` response, has no process until
-  a stream read: `get_reader/1`, a pipe, or `Enum`. The body functions, such
-  as `Web.Response.text/1`, take its bytes with no process.
+  a stream read: `get_reader/1`, `pipe_to/3`, or `Enum`. The body functions,
+  such as `Web.Response.text/1`, take its bytes with no process, and
+  `pipe_through/3` gives them to the process of the transform.
   """
   @type t :: %__MODULE__{controller_pid: pid() | nil, lazy: LazyStream.t() | nil}
 
@@ -341,7 +342,9 @@ defmodule Web.ReadableStream do
   locked during that read, and closed after it. A halt of the enumeration
   stops the enumerable, as a cancel does. Each other read, such as
   `get_reader/2`, a pipe, or `tee/1`, starts the stream process, which
-  runs the enumerable. Thus the code of the enumerable can run in the
+  runs the enumerable. A list has no code to run, thus `pipe_through/3`
+  gives its elements to the process of the transform, with no stream
+  process. Thus the code of the enumerable can run in the
   process of the read or in a process of the stream: it must not use
   `self()` or the process dictionary. When a process stops during its
   enumeration of the stream, the stream stays locked. A stream that the
@@ -1265,7 +1268,26 @@ defmodule Web.ReadableStream do
   # Starts a pipe that no process awaits. A promise for such a pipe would
   # stay until its owner stops, thus this function makes no promise. Returns
   # `:ok` when the pipe has the two locks, or the error of the locks.
-  defp start_pipe(readable, writable, options) do
+  #
+  # A source with its chunks in memory needs no process for its stream and
+  # for the pipe: the process of the destination takes the chunks, and
+  # writes them itself. See "A pipe with no process" in `Web.Stream`. A
+  # source or a destination that does not permit that gets the usual pipe.
+  defp start_pipe(
+         %__MODULE__{lazy: %LazyStream{} = lazy} = readable,
+         %WritableStream{controller_pid: destination} = writable,
+         []
+       )
+       when is_pid(destination) and node(destination) == node() do
+    if LazyStream.in_memory?(lazy) and Web.Stream.pipe_from_memory(destination, lazy),
+      do: :ok,
+      else: start_pipe_process(readable, writable, [])
+  end
+
+  defp start_pipe(readable, writable, options),
+    do: start_pipe_process(readable, writable, options)
+
+  defp start_pipe_process(readable, writable, options) do
     snapshot = Snapshot.new()
     ignore = fn _outcome -> :ok end
     {ready, wait_for_locks} = pipe_lock_signal()
@@ -1309,12 +1331,11 @@ defmodule Web.ReadableStream do
       {:ok, reader, writer} ->
         # ReadableStreamPipeTo: "Set source.[[disturbed]] to true." The
         # source is disturbed when `pipe_to/3` returns, also when the pipe
-        # reads no chunk.
-        :ok = Web.Stream.call(reader.controller_pid, :disturb, :ok)
-        ready.(:ok)
+        # reads no chunk. The pipe releases its locks before its promise
+        # settles.
+        started = fn -> ready.(:ok) end
 
-        # The pipe releases its locks before its promise settles.
-        case ReadableStreamPipe.run(reader, writer.controller_pid, options) do
+        case ReadableStreamPipe.run(reader, writer.controller_pid, options, started) do
           :ok -> resolve.(:ok)
           {:error, reason} -> reject.(reason)
         end
@@ -1354,7 +1375,9 @@ defmodule Web.ReadableStream do
   with the fields `readable` and `writable`, for example a
   `Web.TransformStream`. The options are the options of `pipe_to/3`, as a
   keyword list or a map. The pipe from this stream to the writable side
-  runs in a different process.
+  runs in a different process. For a stream with all its chunks in memory,
+  such as the body of `Web.Response.new/1`, or `from/1` with a list, that is
+  the process of the transform, and no other process starts.
 
   Raises `Web.TypeError` if this stream or the writable side is locked, and
   for options that are not a keyword list or a map.

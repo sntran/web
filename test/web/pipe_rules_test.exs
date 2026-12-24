@@ -356,6 +356,33 @@ defmodule Web.PipeRulesTest do
       refute_received {:abort, _reason}
     end
 
+    # "If any chunks have been read but not yet written, write them to dest."
+    test "writes the chunk of a read in progress, and starts no other read" do
+      test = self()
+      {source, controller} = source(test)
+      {dest, _sink} = sink(test, %{high_water_mark: 3})
+      abort_controller = AbortController.new()
+
+      pipe = ReadableStream.pipe_to(source, dest, signal: abort_controller.signal)
+      pipe_pid = pipe_process(source)
+      assert :ok = Source.enqueue(controller, "a")
+      assert_receive {:write, worker, "a"}
+      waits_for_read(source)
+
+      assert :ok = AbortController.abort(abort_controller, :stop)
+      settled(source, pipe_pid)
+      assert :ok = Source.enqueue(controller, "b")
+      settled(source, pipe_pid)
+      assert :queue.is_empty(slots(source).read_requests)
+
+      send(worker, {:result, :ok})
+      assert_receive {:write, worker, "b"}
+      assert pending?(pipe)
+      send(worker, {:result, :ok})
+      assert rejection(pipe) == :stop
+      assert_received {:cancel, :stop}
+    end
+
     test "ignores the promise ready that fulfils while it waits for the writes" do
       test = self()
       {source, controller} = source(test)
@@ -714,6 +741,26 @@ defmodule Web.PipeRulesTest do
       assert rejection(pipe) == :boom
     end
 
+    test "the destination while the close of the source waits for the writes" do
+      test = self()
+      {source, controller} = source(test)
+      {dest, _sink} = sink(test)
+
+      pipe = ReadableStream.pipe_to(source, dest)
+      pipe_pid = pipe_process(source)
+      assert :ok = Source.enqueue(controller, "a")
+      assert_receive {:write, _worker, "a"}
+
+      assert :ok = Source.close(controller)
+      settled(source, pipe_pid)
+      assert pending?(pipe)
+
+      # A destination that stopped is closed: the pipe has no close to do.
+      Process.exit(dest.controller_pid, :kill)
+      assert await(pipe) == :ok
+      refute_received :close
+    end
+
     test "the destination while the abort of the signal waits for the writes" do
       test = self()
       {source, controller} = source(test)
@@ -772,6 +819,85 @@ defmodule Web.PipeRulesTest do
       Process.exit(source.controller_pid, :kill)
       assert %TypeError{} = error = rejection(pipe)
       assert_received {:abort, ^error}
+    end
+  end
+
+  describe "the start of a pipe" do
+    # Step "Set source.[[disturbed]] to true" of ReadableStreamPipeTo.
+    test "disturbs the source before `pipe_to/3` returns, also with no read" do
+      test = self()
+      {source, controller} = source(test)
+      # The destination has no space: the pipe reads no chunk.
+      {dest, _sink} = sink(test, %{high_water_mark: 0})
+      refute ReadableStream.disturbed?(source)
+      pipe = ReadableStream.pipe_to(source, dest)
+      assert ReadableStream.disturbed?(source)
+
+      Source.close(controller)
+      assert :ok = await(pipe)
+    end
+
+    # The close of the source comes before the close of the destination in
+    # the conditions of ReadableStreamPipeTo.
+    test "with a source and a destination that are closed fulfils" do
+      test = self()
+      {source, controller} = source(test)
+      Source.close(controller)
+      {dest, _sink} = sink(test)
+      assert :ok = await(WritableStream.close(dest))
+
+      assert :ok = await(ReadableStream.pipe_to(source, dest))
+    end
+
+    # WritableStreamCloseQueuedOrInFlight, for a destination that is erroring.
+    test "with a destination whose close waits for a write in flight cancels the source" do
+      test = self()
+      {source, _controller} = source(test)
+      {dest, sink} = sink(test)
+      writer = WritableStream.get_writer(dest)
+      _write = Writer.write(writer, "a")
+      assert_receive {:write, worker, "a"}
+      _close = Writer.close(writer)
+      assert :ok = Sink.error(sink, :dest_boom)
+      assert :ok = Writer.release_lock(writer)
+      assert %{state: :erroring} = slots(dest)
+
+      assert %TypeError{} = error = rejection(ReadableStream.pipe_to(source, dest))
+      assert_received {:cancel, ^error}
+      send(worker, {:result, :ok})
+    end
+
+    # The process of the pipe has the two locks, and a stream stops before
+    # its first answer.
+    test "with a stream that stopped is a pipe whose stream stopped" do
+      test = self()
+      {stopped, monitor} = spawn_monitor(fn -> :ok end)
+      assert_receive {:DOWN, ^monitor, :process, ^stopped, :normal}, 5_000
+
+      run = fn source, dest ->
+        fn ->
+          reader = if is_pid(source), do: reader(source), else: ReadableStream.get_reader(source)
+          _writer = if is_struct(dest), do: WritableStream.get_writer(dest, :pipe)
+          dest = if is_struct(dest), do: dest.controller_pid, else: dest
+          ReadableStreamPipe.run(reader, dest, [], fn -> send(test, :started) end)
+        end
+        |> Task.async()
+        |> Task.await()
+      end
+
+      {dest, _sink} = sink(test)
+      assert {:error, %TypeError{} = error} = run.(stopped, dest)
+      assert_received :started
+      assert_received {:abort, ^error}
+
+      {source, _controller} = source(test)
+      assert {:error, %TypeError{} = error} = run.(source, stopped)
+      assert_received :started
+      assert_received {:cancel, ^error}
+    end
+
+    defp reader(pid) do
+      %Web.ReadableStreamDefaultReader{controller_pid: pid, owner_pid: self(), lock: make_ref()}
     end
   end
 

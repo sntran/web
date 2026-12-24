@@ -141,8 +141,6 @@ defmodule Web.CompressionPBTTest do
   # readable high water mark 0: a write starts only when a read asks for a
   # chunk, and the output of a write goes to the queue at once.
   test "Backpressure Gating: the next write starts only when a read waits for a chunk" do
-    # Random data does not compress: zlib gives more than one output buffer
-    # for one deflate call of 100 KB.
     cs = CompressionStream.new("deflate-raw")
     writer = WritableStream.get_writer(cs.writable)
     reader = ReadableStream.get_reader(cs.readable)
@@ -152,26 +150,20 @@ defmodule Web.CompressionPBTTest do
     first = WritableStreamDefaultWriter.write(writer, :crypto.strong_rand_bytes(100_000))
     second = WritableStreamDefaultWriter.write(writer, :crypto.strong_rand_bytes(100_000))
 
-    # The first read starts the first write. The first buffer goes to the
-    # read, and the other buffers go to the queue: the write is complete.
+    # The first read starts the first write. Random data does not compress:
+    # zlib gives more than one output buffer for one deflate call of 100 KB.
+    # The read gets all the buffers as one chunk.
     assert :ok = await(first)
-    assert %{done: false, value: %Uint8Array{}} = await(first_read)
+    assert %{done: false, value: %Uint8Array{} = value} = await(first_read)
+    assert value.byte_length > 50_000
 
     # No read waits for a chunk, thus the second write does not start.
     slots = ReadableStream.__get_slots__(pid)
     assert slots.active_task == nil
+    assert :queue.is_empty(slots.queue)
     assert :queue.len(slots.queued_write_requests) == 1
     assert :queue.is_empty(slots.enqueue_waiters)
-    queued = :queue.len(slots.queue)
-    assert queued >= 1
-
-    # The reads take the chunks of the queue. They do not start the second
-    # write.
-    for _ <- 1..queued,
-        do: assert(%{done: false} = await(ReadableStreamDefaultReader.read(reader)))
-
     assert Web.Promise.peek(second) == :pending
-    assert ReadableStream.__get_slots__(pid).active_task == nil
 
     # A read that waits for a chunk starts the second write.
     next_read = ReadableStreamDefaultReader.read(reader)

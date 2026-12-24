@@ -853,7 +853,8 @@ defmodule Web.Internal.LazyStream do
 
   @doc """
   The end of an enumeration of `take_enumerable/1`: the last element, a
-  halt, or a failure. The state changes from `:locked` to `:consumed`:
+  halt, or a failure. It is also the end of a pipe of `take_for_pipe/1`.
+  The state changes from `:locked` to `:consumed`:
   the stream is closed, and has no lock, as after the end of an async
   iterator of the Streams Standard. No other step changes the state
   `:locked`, thus the change needs no compare. See `tla/LazyStream.tla`.
@@ -864,6 +865,42 @@ defmodule Web.Internal.LazyStream do
       :atomics.put(ref, 1, @consumed)
     else
       remote(lazy, :end_enumeration, [], :ok)
+    end
+  end
+
+  @doc """
+  Returns `true` for a stream whose chunks are all in the memory of this
+  node, and which no abort signal can error: a pipe can take the chunks
+  with `take_for_pipe/1`. An enumerable that is not a list can wait or
+  have code for its end, thus it is not such a source.
+  """
+  @spec in_memory?(t()) :: boolean()
+  def in_memory?(%__MODULE__{ref: ref, source: source, signal: nil}),
+    do: memory_source?(source) and local?(ref)
+
+  def in_memory?(%__MODULE__{}), do: false
+
+  defp memory_source?({kind, _bytes}) when kind in [:bytes, :chunk, :view], do: true
+
+  defp memory_source?({:enumerable, chunks}) when is_list(chunks),
+    do: not List.improper?(chunks)
+
+  defp memory_source?(_source), do: false
+
+  @doc """
+  Takes the chunks of a stream for which `in_memory?/1` is `true`, for a
+  pipe with no process: see "A pipe with no process" in `Web.Stream`. The
+  stream goes from the state `:readable` to the state `:locked`: the pipe
+  has the reader lock. At its end, the pipe calls `end_enumeration/1`: the
+  stream is closed, and has no lock. Returns `{:ok, chunks}`, or `:error`
+  for a stream in each other state. See `tla/MemoryPipe.tla`.
+  """
+  @spec take_for_pipe(t()) :: {:ok, [term()]} | :error
+  def take_for_pipe(%__MODULE__{ref: ref, source: source}) do
+    case {:atomics.compare_exchange(ref, 1, @readable, @locked), source} do
+      {:ok, {:enumerable, chunks}} -> {:ok, chunks}
+      {:ok, bytes} -> chunks(bytes)
+      {_other_state, _source} -> :error
     end
   end
 

@@ -516,8 +516,11 @@ process has locked it. A halt, such as `Enum.take/2`, cancels the stream.
 A stream of bytes in memory has no process until a stream read: the body of
 `Web.Response.new/1` for a binary, and the body of a small `fetch`
 response. The body functions, such as `Web.Response.text/1`, take its
-bytes with no process. `get_reader/1`, a pipe, and `Enum` start the stream
-process at that time.
+bytes with no process. `get_reader/1`, `pipe_to/3`, and `Enum` start the
+stream process at that time. `pipe_through/3` of such a body, or of
+`ReadableStream.from/1` with a list, starts no process: the process of the
+transform takes the chunks. Thus the compression of a small body is fast:
+see `BENCHMARKS.md`.
 
 Read or cancel each response body that comes slowly. A body that no
 process starts to read releases its connection after 300 seconds
@@ -2452,6 +2455,7 @@ easy to make and hard to find with an example test:
 | `EnqueueSize.tla`    | A read of a stream while its size function runs: the read waits until the size function ends, and the reads then go in their sequence. |
 | `PublicAbort.tla`    | The listeners of an abort run in the caller, in the sequence of the Standard. |
 | `PipeTo.tla`         | The loop of a pipe: the flow control, the propagation, the shutdown, and the locks. |
+| `MemoryPipe.tla`     | A pipe with a source in memory, which the process of the destination does itself: one reader of the source, the flow control, the close after the last chunk, and the end of the two locks. |
 | `PriorityMessages.tla` | A priority message goes before the messages of other senders, never before the messages of its sender. |
 | `TransformLifetime.tla` | A lock of one side of a transform stream keeps the two sides: a side ends only after a handshake with the other side. |
 | `LazyStream.tla`     | The copies of a body in memory share one state: the bytes go out one time, and a copy that stops does not take them. A look at the state changes nothing. |

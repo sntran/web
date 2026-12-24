@@ -128,6 +128,46 @@ defmodule Web.TLA.ModelCheck.StreamTest do
     end
   end
 
+  describe "MemoryPipe" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("MemoryPipe"))
+    end
+
+    test "the design with no chunk has all its properties" do
+      assert_holds(SpecModel.check("MemoryPipe", {"Count = 2", "Count = 0"}))
+    end
+
+    test "a pipe that takes the source with no compare is found" do
+      assert_violates(SpecModel.check("MemoryPipe", bug("no_claim")), "OneReader")
+    end
+
+    test "a step that does not examine the state again is found" do
+      assert_violates(SpecModel.check("MemoryPipe", bug("old_step")), "Final")
+
+      # With no check of the end, the write that ignores the backpressure.
+      assert_violates(
+        SpecModel.check("MemoryPipe", [bug("old_step"), {"    Final\n", ""}]),
+        "OneWrite"
+      )
+    end
+
+    test "a close before the last chunk is found" do
+      assert_violates(SpecModel.check("MemoryPipe", bug("early_close")), "CompleteClose")
+    end
+
+    test "a pipe that keeps the lock of its source is found" do
+      assert_violates(SpecModel.check("MemoryPipe", bug("keep_source")), "Locks")
+    end
+
+    test "a pipe that keeps the lock of its destination is found" do
+      assert_violates(SpecModel.check("MemoryPipe", bug("keep_writer")), "Locks")
+    end
+
+    test "a write whose end asks for no step is found" do
+      assert_violates(SpecModel.check("MemoryPipe", bug("no_step")), "PipeEnds")
+    end
+  end
+
   describe "StreamWorker" do
     test "the design has all its properties" do
       assert_holds(SpecModel.check("StreamWorker"))

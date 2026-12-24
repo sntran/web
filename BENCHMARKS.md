@@ -195,6 +195,27 @@ in a transform stream that the script makes.
 | `Web.CompressionStream` | 92.3 ms |
 | `:zlib` in a transform stream | 97.6 ms |
 
+### Small bodies and many files
+
+```shell
+mix run bench/small_compression.exs
+```
+
+The script compresses with gzip, and reads all the output. A table cell has
+the medians of two runs. "In memory" is `ReadableStream.from/1` with a list.
+"With a process" is a transform stream that a different process writes.
+
+| Input | `:zlib` | In memory | With a process |
+| --- | --- | --- | --- |
+| 96 bytes | 0.003–0.010 ms | 0.14–0.17 ms | 0.37–0.43 ms |
+| 33 KB | 0.67–0.71 ms | 0.92–0.94 ms | 1.12–1.17 ms |
+| 100 files of 33 KB | 71.7–72.6 ms | 75.2–75.4 ms | 88.6–91.4 ms |
+
+A stream costs messages, and not more work of the encoder. A source with a
+process sends each chunk through four processes, one chunk at a time: the
+high water marks of a compression stream are 1 and 0, as the Streams
+Standard specifies.
+
 ## Brotli
 
 The decoder of brotli is in Elixir (`Web.Internal.Brotli.Decoder`). The

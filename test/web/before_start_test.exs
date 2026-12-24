@@ -50,6 +50,12 @@ defmodule Web.BeforeStartTest do
         assert await(Response.json(response)) == %{"a" => 1}
         assert Enum.map(Response.new("text").body, &to_string/1) == ["text"]
         assert Enum.to_list(ReadableStream.from([1, 2])) == [1, 2]
+
+        assert [1, 2]
+               |> ReadableStream.from()
+               |> ReadableStream.pipe_through(TransformStream.new())
+               |> Enum.to_list() == [1, 2]
+
         assert await(fetch("data:,a")).status == 200
       end)
 
@@ -107,8 +113,10 @@ defmodule Web.BeforeStartTest do
         for operation <- [
               fn -> ReadableStream.get_reader(ReadableStream.from([1])) end,
               fn -> ReadableStream.tee(ReadableStream.from([1])) end,
+              # A source with code to run has a process. A list has none.
               fn ->
-                ReadableStream.pipe_through(ReadableStream.from([1]), TransformStream.new())
+                source = ReadableStream.from(Stream.map([1], & &1))
+                ReadableStream.pipe_through(source, TransformStream.new())
               end,
               fn -> TextDecoder.decode(TextDecoder.new(), <<0xC3>>, %{stream: true}) end,
               fn ->

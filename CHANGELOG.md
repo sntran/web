@@ -1109,6 +1109,20 @@ All notable changes to this project are documented in this file.
   enumerable must not use `self()`. A process that stops during its
   enumeration leaves the stream locked. `tla/LazyStream.tla` has the
   enumeration.
+- `Web.ReadableStream.pipe_through/3` starts no process for a source that
+  has its chunks in memory: a body of bytes, or `ReadableStream.from/1` with
+  a list. The process of the transform takes the chunks, and writes them
+  itself. Before, the source, its enumerable, and the pipe had a process
+  each. The gzip compression of a small body needs approximately 0.15 ms,
+  and needed 0.35 ms. `tla/MemoryPipe.tla` is the design.
+- A pipe starts and ends with fewer calls to its two streams: it sends its
+  first requests together, and the streams examine their states.
+- `Web.CompressionStream` gives the output of one chunk as one chunk, and
+  not in pieces of 8 KB. The Compression Standard permits one or more
+  pieces. Each piece did cost a read.
+- The callbacks `c:Web.Stream.write/3` and `c:Web.Stream.flush/2` of a
+  `:producer_consumer` can give one chunk for the readable side with their
+  result: `{:ok, state, output}`.
 - The QuickJS runner of WPT converts the WebIDL type
   `async_sequence<T>`, the argument of `ReadableStream.from()`. It calls
   the functions of a test with the `Reflect.apply` that it saves when it

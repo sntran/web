@@ -89,7 +89,6 @@ defmodule Web.CompressionStream do
   alias Web.Internal.Brotli.Encoder
   alias Web.Internal.Bytes
   alias Web.RangeError
-  alias Web.ReadableStreamDefaultController
   alias Web.TypeError
   alias Web.Uint8Array
 
@@ -230,20 +229,30 @@ defmodule Web.CompressionStream do
   # in the memory already. Thus the output does not wait for the reader, and
   # the write is complete when the output is in the queue. The next write
   # waits until a read asks for a chunk: see `@queuing`.
+  #
+  # The Standard permits "one or more non-empty pieces" for the output of a
+  # chunk. Here the output is one piece: the encoder gives pieces of
+  # approximately 8 KB, and each piece would cost a read. The piece goes to
+  # the stream with the result of the callback, with no more messages.
   @impl Web.Stream
-  def write(chunk, ctrl, state) do
+  def write(chunk, _ctrl, state) do
     bin = to_binary!(chunk, "CompressionStream")
     {chunks, encoder} = compress(encoder(state), bin)
-    enqueue_all(ctrl, chunks)
-    {:ok, %{state | encoder: encoder}}
+    output(chunks, %{state | encoder: encoder})
   end
 
-  # The last chunks do not wait for the reader, thus the close of the
+  # The last chunk does not wait for the reader, thus the close of the
   # writable side does not need a reader, as in the Streams Standard.
   @impl Web.Stream
-  def flush(ctrl, state) do
-    enqueue_all(ctrl, state |> encoder() |> compress_end())
-    {:ok, %{state | encoder: nil}}
+  def flush(_ctrl, state) do
+    state |> encoder() |> compress_end() |> output(%{state | encoder: nil})
+  end
+
+  defp output(chunks, state) do
+    case IO.iodata_to_binary(chunks) do
+      "" -> {:ok, state}
+      bytes -> {:ok, state, Uint8Array.from(bytes)}
+    end
   end
 
   # A cancel or an abort runs in the worker too: the handle closes at once.
@@ -327,10 +336,6 @@ defmodule Web.CompressionStream do
   # ---------------------------------------------------------------------------
   # Private helpers
   # ---------------------------------------------------------------------------
-
-  defp enqueue_all(ctrl, chunks) do
-    for c <- chunks, do: ReadableStreamDefaultController.enqueue(ctrl, Uint8Array.from(c))
-  end
 
   defp window_bits_for("gzip"), do: 31
   defp window_bits_for("deflate"), do: 15

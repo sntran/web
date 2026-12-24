@@ -56,12 +56,21 @@ defmodule Web.Stream do
               | {:ok, new_state :: term(), :pause}
               | {:ok, new_state :: term(), :hibernate}
 
-  @doc "Called by the engine to process an incoming write chunk."
+  @doc """
+  Called by the engine to process an incoming write chunk. A callback of a
+  `:producer_consumer` can give one chunk for the readable side with its
+  result: the stream puts it in the queue, and then the write is complete.
+  Thus the chunk needs no call of the controller.
+  """
   @callback write(chunk :: term(), ctrl :: term(), state :: term()) ::
-              {:ok, new_state :: term()}
+              {:ok, new_state :: term()} | {:ok, new_state :: term(), output :: term()}
 
-  @doc "Called by the engine just before the stream closes (flush/finalize)."
-  @callback flush(ctrl :: term(), state :: term()) :: {:ok, new_state :: term()}
+  @doc """
+  Called by the engine just before the stream closes (flush/finalize). The
+  callback can give the last chunk with its result, as `write/3`.
+  """
+  @callback flush(ctrl :: term(), state :: term()) ::
+              {:ok, new_state :: term()} | {:ok, new_state :: term(), output :: term()}
 
   @doc "Called by the engine when the stream terminates."
   @callback terminate(event :: term(), state :: term()) :: :ok
@@ -195,6 +204,9 @@ defmodule Web.Stream do
     cleared_writer_ref: nil,
     # A pipe holds the writer lock. Such a lock does not keep the stream.
     writer_is_pipe: false,
+    # The source of a pipe that this process does itself: see "A pipe with
+    # no process".
+    memory_pipe: nil,
     pending_write_request: nil,
     pending_close_request: nil,
     # The caller of an abort, until the abort callback of the sink is complete.
@@ -1649,6 +1661,19 @@ defmodule Web.Stream do
     )
   end
 
+  # See "A pipe with no process".
+  defp handle_common({:call, from}, {:pipe_from_memory, lazy}, state, data) do
+    with true <- memory_pipe_possible?(state, data),
+         {:ok, chunks} <- LazyStream.take_for_pipe(lazy) do
+      {:keep_state, start_memory_pipe(data, lazy, chunks), [{:reply, from, true}]}
+    else
+      _false_or_error -> {:keep_state_and_data, [{:reply, from, false}]}
+    end
+  end
+
+  defp handle_common(:internal, :memory_pipe_step, state, data),
+    do: memory_pipe_step(state, data)
+
   # Ready (backpressure signal for writers)
   defp handle_common({:call, from}, {:ready, pid}, state, data)
        when data.type in [:consumer, :producer_consumer] do
@@ -1783,6 +1808,25 @@ defmodule Web.Stream do
   # read: see `Web.ReadableStream.pipe_to/3`.
   defp handle_common({:call, from}, :disturb, _state, data) do
     {:keep_state, %{data | disturbed: true}, [{:reply, from, :ok}]}
+  end
+
+  # The state of the source of a pipe. A pipe disturbs its source at its
+  # start, also when it reads no chunk.
+  defp handle_common({:call, from}, {:pipe_state, :source}, state, data) do
+    {:keep_state, %{data | disturbed: true}, [{:reply, from, pipe_source_state(state, data)}]}
+  end
+
+  defp handle_common({:call, from}, {:pipe_state, :destination}, state, data) do
+    {:keep_state_and_data, [{:reply, from, pipe_destination_state(state, data)}]}
+  end
+
+  # WritableStreamDefaultWriterCloseWithErrorPropagation.
+  defp handle_common({:call, from}, {:pipe_close, pid}, state, data) do
+    case pipe_destination_state(state, data) do
+      {:errored, _reason} = errored -> {:keep_state_and_data, [{:reply, from, {:error, errored}}]}
+      :closing -> {:keep_state_and_data, [{:reply, from, :ok}]}
+      _open -> {:keep_state_and_data, [{:next_event, {:call, from}, {:close, pid}}]}
+    end
   end
 
   # The signal of the controller of a writable stream, as the attribute
@@ -3009,18 +3053,26 @@ defmodule Web.Stream do
   defp transform_ready?(%{type: :producer_consumer} = data), do: readable_wants_chunk?(data)
   defp transform_ready?(_data), do: true
 
-  # Starts a write that waited for the readable side. Each result of the
-  # states `writable` and `closing` goes through this function.
+  # Starts a write that waited for the readable side, or the next step of a
+  # pipe with no process. Each result of the states `writable` and `closing`
+  # goes through this function.
   defp start_held_write(result, state, data) do
     case transition(result, state, data) do
       {next_state, new_data, actions} when next_state in [:writable, :closing] ->
-        if held_write_can_start?(new_data) do
-          {request, new_data} = dequeue_write_request(new_data)
-          started = start_write_task(new_data, request)
+        cond do
+          held_write_can_start?(new_data) ->
+            {request, new_data} = dequeue_write_request(new_data)
+            started = start_write_task(new_data, request)
 
-          {:next_state, next_state, started, actions}
-        else
-          result
+            {:next_state, next_state, started,
+             actions ++ memory_pipe_actions(next_state, started)}
+
+          memory_pipe_ready?(next_state, new_data) ->
+            {:next_state, next_state, new_data,
+             actions ++ memory_pipe_actions(next_state, new_data)}
+
+          true ->
+            result
         end
 
       _other ->
@@ -3034,6 +3086,91 @@ defmodule Web.Stream do
   end
 
   defp held_write_can_start?(_data), do: false
+
+  # ---------------------------------------------------------------------------
+  # A pipe with no process
+  #
+  # `Web.ReadableStream.pipe_through/3` with a source that has all its
+  # chunks in memory (a body of bytes, or `ReadableStream.from/1` with a
+  # list). The usual pipe starts the stream process of the source, the
+  # process of its enumerable, and the process of the pipe, and they send
+  # approximately 40 messages for one small chunk. Here, the process of the
+  # destination takes the chunks with one call, and does the steps of the
+  # pipe itself:
+  #
+  #   * It takes the two locks in the call: the reader lock of the source is
+  #     the state "locked" of its cell (see `Web.Internal.LazyStream`), and
+  #     the writer lock has this process as its holder. It is the lock of a
+  #     pipe: it does not keep the stream.
+  #   * It writes the next chunk when the desired size of the destination is
+  #     above zero, as the usual pipe does after the promise `ready`. After
+  #     the last chunk it closes the destination.
+  #   * Such a source cannot fail. When the destination closes, or goes to
+  #     the errored state, the pipe ends: the source is closed (the usual
+  #     pipe cancels it), and the two locks are free.
+  #
+  # No process waits for such a pipe, thus its writes and its close have a
+  # caller that gets no reply: an alias that is not active.
+  #
+  # The pipe starts only for a destination that is writable and that has no
+  # lock. Each other destination gets the usual pipe, which knows each
+  # state. That is also true for a side of a transform stream that waits for
+  # the answer of "The lock rule of the two sides". See `tla/MemoryPipe.tla`.
+  # ---------------------------------------------------------------------------
+
+  @doc false
+  # Returns `true` when the process of the destination `pid` took the source,
+  # and `false` when the source and the destination have no change.
+  def pipe_from_memory(pid, lazy), do: call(pid, {:pipe_from_memory, lazy}, false)
+
+  defp memory_pipe_possible?(state, data) do
+    state == :writable and is_nil(data.writer_pid) and not match?(%{ending: true}, data.transform)
+  end
+
+  defp start_memory_pipe(data, lazy, chunks) do
+    %{
+      data
+      | memory_pipe: %{source: lazy, chunks: chunks, caller: {self(), [:alias | make_ref()]}},
+        writer_pid: self(),
+        writer_ref: make_ref(),
+        writer_is_pipe: true,
+        writer_ready: nil,
+        writer_closed: nil,
+        cleared_writer_ref: nil
+    }
+  end
+
+  defp memory_pipe_actions(state, data) do
+    if memory_pipe_ready?(state, data),
+      do: [{:next_event, :internal, :memory_pipe_step}],
+      else: []
+  end
+
+  defp memory_pipe_ready?(:writable, %{memory_pipe: %{}} = data), do: writable_ready?(data)
+
+  defp memory_pipe_ready?(_state, _data), do: false
+
+  # The next write, or the close. An event between the action and this step
+  # can change the state, thus the step examines it again.
+  defp memory_pipe_step(state, data) do
+    with true <- memory_pipe_ready?(state, data),
+         %{chunks: [chunk | chunks], caller: caller} = pipe <- data.memory_pipe do
+      data = %{data | memory_pipe: %{pipe | chunks: chunks}}
+      handle_write(caller, self(), chunk, state, data)
+    else
+      false -> :keep_state_and_data
+      %{chunks: [], caller: caller} -> handle_close(caller, self(), state, data)
+    end
+  end
+
+  # The end of the pipe. Returns the data, and `true` when the pipe ended.
+  defp end_memory_pipe(state, %{memory_pipe: %{source: lazy}} = data)
+       when state in [:closed, :errored] do
+    :ok = LazyStream.end_enumeration(lazy)
+    {clear_writer_lock(%{data | memory_pipe: nil}), true}
+  end
+
+  defp end_memory_pipe(_state, data), do: {data, false}
 
   # WritableStreamClose: the close fulfils the promise `ready`, and waits for
   # the writes before it.
@@ -3984,6 +4121,22 @@ defmodule Web.Stream do
     |> continue_after_consumer_completion(state, [])
   end
 
+  # The callback gave a chunk with its result: see `c:write/3`. The chunk
+  # goes to a read that waits, or in the queue, before the write or the
+  # flush is complete. A size of the chunk that is not valid is the error of
+  # the callback.
+  defp handle_task_result(
+         {:ok, impl_state, output},
+         state,
+         %{active_operation: {operation, _from}, type: :producer_consumer} = data
+       )
+       when operation in [:write, :flush] do
+    case enqueue_default(output, data) do
+      {:ok, data} -> handle_task_result({:ok, impl_state}, state, data)
+      {:error, _reason} = error -> handle_task_result(error, state, data)
+    end
+  end
+
   # Write task completed
   defp handle_task_result(
          {:ok, new_impl_state},
@@ -4035,6 +4188,30 @@ defmodule Web.Stream do
   end
 
   defp transformer_cancel_error(data, _result), do: data
+
+  # The state of a source for `Web.Internal.ReadableStreamPipe`. A stream that
+  # closed with chunks in its queue is still readable in the Standard, until a
+  # read takes the last chunk.
+  defp pipe_source_state(:errored, data), do: {:errored, data.error_reason}
+
+  defp pipe_source_state(:closed, data),
+    do: if(:queue.is_empty(data.queue), do: :closed, else: :readable)
+
+  defp pipe_source_state(_state, _data), do: :readable
+
+  # The state of a destination. The writable side of a transform stream is
+  # errored when its readable side was cancelled or terminated. The state
+  # `:closing` is WritableStreamCloseQueuedOrInFlight, or the state "closed".
+  defp pipe_destination_state(_state, %{writable_error: {:errored, _reason} = errored}),
+    do: errored
+
+  defp pipe_destination_state(:errored, data), do: {:errored, data.error_reason}
+  defp pipe_destination_state(state, _data) when state in [:closed, :closing], do: :closing
+
+  defp pipe_destination_state(_state, %{pending_close_request: request}) when request != nil,
+    do: :closing
+
+  defp pipe_destination_state(state, _data), do: state
 
   # The callers of an abort. The abort of a writable stream can have more
   # than one caller: see `writable_abort/4`.
@@ -4291,9 +4468,7 @@ defmodule Web.Stream do
         notify_peer_lock(data, new_data)
         notify_disturbed(data, new_data)
         clear_writable_size(next_state, new_data)
-        {new_data, synced?} = sync_writer_promises(next_state, new_data)
-        {new_data, settled?} = settle_closed_promise(next_state, new_data)
-        settled? = settled? or synced?
+        {new_data, settled?} = settle_locks(next_state, new_data)
         {new_data, closed_actions} = closed_waiter_actions(next_state, new_data)
         {new_data, clear_actions} = clear_callbacks(next_state, new_data)
         closed_actions = closed_actions ++ clear_actions
@@ -4315,6 +4490,15 @@ defmodule Web.Stream do
       :stop ->
         result
     end
+  end
+
+  # The changes of the locks and of their promises after an event. Returns
+  # the data, and `true` when it changed.
+  defp settle_locks(state, data) do
+    {data, synced?} = sync_writer_promises(state, data)
+    {data, settled?} = settle_closed_promise(state, data)
+    {data, ended?} = end_memory_pipe(state, data)
+    {data, synced? or settled? or ended?}
   end
 
   # ---------------------------------------------------------------------------

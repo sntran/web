@@ -57,9 +57,19 @@ defmodule Web.Internal.ReadableStreamPipe do
 
   @doc false
   # Pipes the stream of `reader` to `dest`. The calling process holds the
-  # lock of `reader` and the writer lock of `dest`. Returns `:ok` or
-  # `{:error, reason}` after the release of the two locks.
-  def run(%ReadableStreamDefaultReader{controller_pid: source, lock: lock}, dest, options)
+  # lock of `reader` and the writer lock of `dest`. Calls `started` when the
+  # source is disturbed. Returns `:ok` or `{:error, reason}` after the
+  # release of the two locks.
+  #
+  # The pipe sends its first requests to the two streams together, and then
+  # waits for the answers. Thus the start needs the time of one call, not of
+  # one call for each request.
+  def run(
+        %ReadableStreamDefaultReader{controller_pid: source, lock: lock},
+        dest,
+        options,
+        started
+      )
       when is_pid(source) and is_pid(dest) do
     state = %__MODULE__{
       source: source,
@@ -73,17 +83,24 @@ defmodule Web.Internal.ReadableStreamPipe do
       prevent_cancel: option(options, :prevent_cancel)
     }
 
+    source_state = request(source, {:pipe_state, :source})
+    dest_state = request(dest, {:pipe_state, :destination})
+    state = state |> watch_closed() |> next_read()
+
+    source_state = answer(source_state, state.source_monitor, :gone)
+    started.()
+
     case AbortSignal.subscribe(state.signal) do
       # The signal aborted before the pipe: only the abort applies.
       {:error, :aborted} ->
         state |> abort_algorithm(signal_reason(state.signal)) |> loop()
 
       {:ok, subscription} ->
+        dest_state = answer(dest_state, state.dest_monitor, :closing)
+
         state
         |> Map.put(:subscription, subscription)
-        |> watch_closed()
-        |> check_initial_states()
-        |> next_read()
+        |> check_initial_states(source_state, dest_state)
         |> loop()
     end
   end
@@ -109,56 +126,40 @@ defmodule Web.Internal.ReadableStreamPipe do
     tag
   end
 
-  # The states of the two streams when the pipe starts, in the sequence of
-  # the conditions of the Standard.
-  defp check_initial_states(state) do
-    source = slots(state.source)
-    dest = slots(state.dest)
+  # Waits for the answer to a request. A stream that stopped gives `gone`,
+  # and the loop gets the message of the stop.
+  defp answer(tag, monitor, gone) do
+    receive do
+      {^tag, reply} ->
+        reply
 
-    cond do
-      source_errored?(source) -> source_error(state, source.error_reason)
-      dest_errored?(dest) -> dest_error(state, dest_stored_error(dest))
-      source_closed?(source) -> source_close(state)
-      dest_closing?(dest) -> dest_close(state)
-      true -> state
+      {:DOWN, ^monitor, :process, _pid, _reason} = down ->
+        send(self(), down)
+        gone
     end
   end
 
-  # The slots of a stream, or `nil` for a stream that stopped.
-  defp slots(nil), do: nil
-  defp slots(pid), do: Web.Stream.call(pid, :get_slots, nil)
-
-  defp source_errored?(source), do: source != nil and source.state == :errored
-
-  # A stream that closed with chunks in its queue is still readable in the
-  # Standard, until a read takes the last chunk.
-  defp source_closed?(source),
-    do: source != nil and source.state == :closed and :queue.is_empty(source.queue)
-
-  # The writable side of a transform stream is errored when its readable side
-  # was cancelled or terminated.
-  defp dest_errored?(dest) do
-    dest != nil and (dest.state == :errored or match?({:errored, _reason}, dest.writable_error))
+  # The states of the two streams when the pipe starts, in the sequence of
+  # the conditions of the Standard. See `pipe_source_state/2` and
+  # `pipe_destination_state/2` of `Web.Stream`.
+  defp check_initial_states(state, source, dest) do
+    case {source, dest} do
+      {{:errored, reason}, _dest} -> source_error(state, reason)
+      {_source, {:errored, reason}} -> dest_error(state, reason)
+      {:closed, _dest} -> source_close(state)
+      {_source, :closing} -> dest_close(state)
+      _open -> state
+    end
   end
 
-  defp dest_stored_error(%{writable_error: {:errored, reason}}), do: reason
-  defp dest_stored_error(dest), do: dest.error_reason
-
-  # WritableStreamCloseQueuedOrInFlight, or the state "closed". A stream
-  # that stopped is a closed stream.
-  defp dest_closing?(nil), do: true
-
-  defp dest_closing?(dest) do
-    dest.state in [:closed, :closing] or not is_nil(dest.pending_close_request)
-  end
+  # The state of the source. A stream that stopped is `:gone`.
+  defp source_state(state), do: Web.Stream.call(state.source, {:pipe_state, :source}, :gone)
 
   # The destination is writable, with no close queued or in flight.
-  defp dest_writable?(state) do
-    case slots(state.dest) do
-      %{state: :writable, pending_close_request: nil} -> true
-      _other -> false
-    end
-  end
+  defp dest_writable?(%{dest: nil}), do: false
+
+  defp dest_writable?(%{dest: pid}),
+    do: Web.Stream.call(pid, {:pipe_state, :destination}, :gone) == :writable
 
   # ---------------------------------------------------------------------------
   # The loop
@@ -233,7 +234,7 @@ defmodule Web.Internal.ReadableStreamPipe do
   # tells if it has chunks: only the pipe reads them. A read in progress
   # gives the end of the stream, or a chunk that the queue had.
   defp handle_source_closed(%{read: nil} = state, :ok) do
-    if source_closed?(slots(state.source)), do: source_close(state), else: state
+    if source_state(state) == :closed, do: source_close(state), else: state
   end
 
   defp handle_source_closed(state, :ok), do: state
@@ -386,7 +387,7 @@ defmodule Web.Internal.ReadableStreamPipe do
   end
 
   defp start_actions(state, {:cancel_if_readable, reason}) do
-    if readable?(slots(state.source)), do: start_actions(state, {:cancel, reason}), else: []
+    if source_state(state) == :readable, do: start_actions(state, {:cancel, reason}), else: []
   end
 
   defp start_actions(%{dest: nil}, {:abort, _reason}), do: []
@@ -400,21 +401,13 @@ defmodule Web.Internal.ReadableStreamPipe do
     [{request, state.source_monitor, &Function.identity/1}]
   end
 
-  # WritableStreamDefaultWriterCloseWithErrorPropagation.
+  # WritableStreamDefaultWriterCloseWithErrorPropagation: the destination
+  # examines its state.
+  defp start_actions(%{dest: nil}, :close), do: []
+
   defp start_actions(state, :close) do
-    dest = slots(state.dest)
-
-    cond do
-      dest_errored?(dest) -> [{:settled, {:error, dest_stored_error(dest)}}]
-      dest_closing?(dest) -> []
-      true -> [{request(state.dest, {:close, self()}), state.dest_monitor, &close_result/1}]
-    end
+    [{request(state.dest, {:pipe_close, self()}), state.dest_monitor, &close_result/1}]
   end
-
-  # The source state "readable" of the Standard: a stream that closed with
-  # chunks in its queue is readable.
-  defp readable?(source),
-    do: source != nil and source.state != :errored and not source_closed?(source)
 
   defp close_result({:error, {:errored, reason}}), do: {:error, reason}
   defp close_result(_closed), do: :ok
@@ -445,8 +438,8 @@ defmodule Web.Internal.ReadableStreamPipe do
     Enum.find_value(actions, :ok, &error(result_of(&1, results)))
   end
 
-  # An action that has its result before the wait: a close of a destination
-  # that is errored, or an abort that a stream answered at once.
+  # An action that has its result before the wait: an abort that a stream
+  # answered at once.
   defp settled_results(actions) do
     for {{:settled, result}, index} <- Enum.with_index(actions), into: %{}, do: {index, result}
   end

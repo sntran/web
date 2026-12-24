@@ -97,6 +97,56 @@ defmodule Web.CryptoTest do
     end
   end
 
+  # `randomUUIDv7()` of issue 561 of the Web Cryptography API, as in Node.js.
+  describe "random_uuidv7/0" do
+    test "gives a version 7 UUID of RFC 9562 with the time of the call" do
+      for _index <- 1..200 do
+        before = System.system_time(:millisecond)
+        uuid = Crypto.random_uuidv7()
+        time = uuid_time(uuid)
+
+        assert uuid =~
+                 ~r/\A[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/
+
+        assert time in before..System.system_time(:millisecond)//1
+      end
+    end
+
+    test "gives values that sort by the time of the call" do
+      first = Crypto.random_uuidv7()
+      later = next_millisecond(uuid_time(first))
+
+      assert first < later
+    end
+
+    # Each of the 74 random bits has the two values in 200 calls: a bit that
+    # does not change has the probability 2^-199.
+    test "has 74 random bits" do
+      fields =
+        for _index <- 1..200 do
+          <<_time::48, 7::4, a::12, 2::2, b::62>> = uuid_bytes(Crypto.random_uuidv7())
+          <<value::74>> = <<a::12, b::62>>
+          value
+        end
+
+      assert Enum.reduce(fields, 0, &Bitwise.bor/2) == Bitwise.bsl(1, 74) - 1
+      assert Enum.reduce(fields, &Bitwise.band/2) == 0
+      assert length(Enum.uniq(fields)) == 200
+    end
+
+    defp uuid_bytes(uuid), do: uuid |> String.replace("-", "") |> Base.decode16!(case: :lower)
+
+    defp uuid_time(uuid) do
+      <<time::48, _random::80>> = uuid_bytes(uuid)
+      time
+    end
+
+    defp next_millisecond(time) do
+      uuid = Crypto.random_uuidv7()
+      if uuid_time(uuid) > time, do: uuid, else: next_millisecond(time)
+    end
+  end
+
   describe "subtle/0" do
     test "gives the struct of SubtleCrypto" do
       assert Crypto.subtle() == %Web.SubtleCrypto{}

@@ -1030,6 +1030,9 @@ All notable changes to this project are documented in this file.
   `"deflate"`, and `"deflate-raw"`, 1 to 22 for `"zstd"`, and 0 to 11, with
   no effect, for `"brotli"`. It is a proposal for the Compression Standard
   (issue 22).
+- `Web.Crypto.random_uuidv7/0` gives a UUID of version 7 (RFC 9562), as
+  `randomUUIDv7()` of the proposal for the Web Cryptography API (issue 561)
+  and of `node:crypto`.
 
 ### Changed
 - The message of a network error of `Web.fetch/2` and of `Web.connect/2`

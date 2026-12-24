@@ -744,12 +744,17 @@ defmodule Web.Uint8ArrayBase64Test do
       # A character of four bytes is two code units.
       assert set_hex(filled(1), "aa😀") == {%{read: 2, written: 1}, [170]}
       assert_raise Web.SyntaxError, fn -> set_hex(filled(1), "aa😀é") end
-      # Eight ASCII characters at a time.
-      assert set_hex(filled(1), "aa" <> String.duplicate("zz", 9)) ==
-               {%{read: 2, written: 1}, [170]}
+    end
 
-      assert_raise Web.SyntaxError, fn ->
-        set_hex(filled(1), "aa" <> String.duplicate("z", 17))
+    test "counts the code units for each place of a character in a group of ASCII" do
+      for length <- 0..20, place <- 0..length, {char, units} <- [{"", 0}, {"é", 1}, {"😀", 2}] do
+        rest = String.duplicate("z", place) <> char <> String.duplicate("z", length - place)
+
+        if rem(length + units, 2) == 0 do
+          assert set_hex(filled(1), "aa" <> rest) == {%{read: 2, written: 1}, [170]}
+        else
+          assert_raise Web.SyntaxError, fn -> set_hex(filled(1), "aa" <> rest) end
+        end
       end
     end
   end

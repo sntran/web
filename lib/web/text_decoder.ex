@@ -376,30 +376,34 @@ defmodule Web.TextDecoder do
   defp user_defined(byte), do: 0xF780 + byte - 0x80
 
   # The single-byte decoder of the Encoding Standard. An ASCII byte is its
-  # own code point: 7 such bytes go to the text at a time. An integer of 56
-  # bits is a small integer of the VM, and an integer of 64 bits is not.
+  # own code point: 6 such bytes go to the text at a time, as two integers of
+  # 24 bits. An integer of 24 bits is a small integer of each VM: a small
+  # integer has 60 bits in a VM with 64 bits, and only 28 bits in a VM with
+  # 32 bits, for example in WebAssembly. A larger integer costs a part of
+  # the heap for each read. The test of the first byte comes before the
+  # integers, thus a text with few ASCII bytes does not read them.
   #
   # This decoder and the decoder of UTF-16 add the text to the end of one
   # binary. The VM does this with no copy, because the binary has free space
   # after the text. A list with one small binary for each character costs
   # approximately 10 times more. The copy in `decode_bytes/4` removes the
   # free space.
-  @not_ascii 0x80808080808080
+  @not_ascii 0x808080
 
-  defp decode_single_byte(<<bytes::56, rest::binary>>, index, fatal, acc)
-       when band(bytes, @not_ascii) == 0,
-       do: decode_single_byte(rest, index, fatal, <<acc::binary, bytes::56>>)
-
-  defp decode_single_byte(<<byte, rest::binary>>, index, fatal, acc) when byte < 0x80,
-    do: decode_single_byte(rest, index, fatal, <<acc::binary, byte>>)
-
-  defp decode_single_byte(<<byte, rest::binary>>, index, fatal, acc) do
+  defp decode_single_byte(<<byte, rest::binary>>, index, fatal, acc) when byte >= 0x80 do
     case elem(index, byte - 0x80) do
       nil when fatal -> :error
       nil -> decode_single_byte(rest, index, fatal, <<acc::binary, @replacement_char>>)
       code_point -> decode_single_byte(rest, index, fatal, <<acc::binary, code_point::utf8>>)
     end
   end
+
+  defp decode_single_byte(<<a::24, b::24, rest::binary>>, index, fatal, acc)
+       when band(bor(a, b), @not_ascii) == 0,
+       do: decode_single_byte(rest, index, fatal, <<acc::binary, a::24, b::24>>)
+
+  defp decode_single_byte(<<byte, rest::binary>>, index, fatal, acc),
+    do: decode_single_byte(rest, index, fatal, <<acc::binary, byte>>)
 
   defp decode_single_byte(<<>>, _index, _fatal, acc), do: acc
 

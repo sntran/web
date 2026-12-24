@@ -1006,6 +1006,16 @@ All notable changes to this project are documented in this file.
 - `Web.ReadableStream.from/1` takes a `Web.ReadableStreamAsyncIterator`,
   as an async iterable of the Streams Standard. Before, it raised
   `Web.TypeError`.
+- `Web.Uint8Array.new/3` takes each form of the constructor of ECMAScript:
+  no argument, a length, a view, and an enumerable of numbers, for example
+  `Web.Crypto.get_random_values(Web.Uint8Array.new(12))`. Before, it took
+  only a `Web.ArrayBuffer`.
+- The URI functions of ECMAScript: `Web.encode_uri_component/1`,
+  `Web.decode_uri_component/1`, `Web.encode_uri/1`, and `Web.decode_uri/1`,
+  and the exception `Web.URIError`.
+- The options `:only` and `:except` of `use Web` select its aliases and its
+  imports. For example, `use Web, except: [File]` keeps the `File` of
+  Elixir.
 
 ### Changed
 - The message of a network error of `Web.fetch/2` and of `Web.connect/2`

@@ -140,6 +140,7 @@ defmodule Web.MixProject do
           Web.TypeError,
           Web.RangeError,
           Web.SyntaxError,
+          Web.URIError,
           Web.AggregateError,
           Web.SuppressedError
         ]

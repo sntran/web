@@ -41,7 +41,7 @@ The library is made for the BEAM:
   `WritableStream`, `TransformStream`, `TextEncoderStream`,
   `TextDecoderStream`, `CompressionStream`, and `DecompressionStream`.
 * **URLs and data**: `URL`, `URLSearchParams`, `URLPattern`,
-  `TextEncoder`, `TextDecoder`, `Blob`, `File`, `FormData`, and
+  `encode_uri_component/1` and the other URI functions, `TextEncoder`, `TextDecoder`, `Blob`, `File`, `FormData`, and
   `structured_clone/2` with transferable `ArrayBuffer`s, ports, and streams.
 * **Binary data**: `ArrayBuffer` with the resizable buffers of ECMAScript
   2024, and `Uint8Array` with the base64 and hex of ECMAScript 2026.
@@ -105,10 +105,15 @@ in snake_case, and the object is the first argument. For example,
 struct is a value: a function that changes an object returns a new struct.
 
 `use Web` imports `fetch/2`, `await/1`, `using/2`, `structured_clone/2`,
-`report_error/1`, `connect/2`, `atob/1`, `btoa/1`, and the timers. It also
-gives an alias to the modules of the interfaces, for example `URL` for
-`Web.URL`. `Web.SyntaxError` has no alias: the alias would hide the
-`SyntaxError` of Elixir.
+`report_error/1`, `connect/2`, `atob/1`, `btoa/1`, the timers, and the URI
+functions, for example `encode_uri_component/1`. It also gives an alias to
+the modules of the interfaces, for example `URL` for `Web.URL`.
+`Web.SyntaxError` has no alias: the alias would hide the `SyntaxError` of
+Elixir.
+
+The alias `File` hides the `File` of Elixir. `use Web, except: [File]`
+keeps the module of Elixir, and `use Web, only: [Response, fetch: 1]` gives
+only the names of the list.
 
 ```elixir
 defmodule GitHub do
@@ -913,7 +918,7 @@ stream =
   })
 
 reader = ReadableStream.get_reader(stream, mode: "byob")
-view = Uint8Array.new(ArrayBuffer.new(5))
+view = Uint8Array.new(5)
 
 %{value: value, done: false} = await(ReadableStreamBYOBReader.read(reader, view))
 to_string(value)
@@ -1753,6 +1758,17 @@ server gets it.
 `Web.URL` parses a URL as the URL Standard specifies, with IDNA for the
 host. `Web.URLSearchParams` keeps the sequence of its pairs.
 `Web.URLPattern` matches URLs, as the URL Pattern Standard specifies.
+`encode_uri_component/1`, `decode_uri_component/1`, `encode_uri/1`, and
+`decode_uri/1` are the URI functions of ECMAScript.
+
+```elixir
+use Web
+
+"/files/" <> encode_uri_component("a/b c.txt")
+# => "/files/a%2Fb%20c.txt"
+decode_uri_component("caf%C3%A9")
+# => "café"
+```
 
 A setter of `Web.URL` converts its value as Web IDL converts a value to a
 `USVString`: the bytes that are not UTF-8 become U+FFFD. `URL.new/2` and
@@ -1880,9 +1896,15 @@ A part header that is not UTF-8 also rejects it.
 buffer with no length tracks the length of the buffer. All the copies of a
 buffer on the node see its last resize. `btoa/1` and `atob/1` of the HTML
 Standard encode and decode base64 for a string of Latin-1 characters.
+`Uint8Array.new/3` takes a buffer, a length, a view, or an enumerable of
+numbers, as the constructor of ECMAScript.
 
 ```elixir
 use Web
+
+bytes = Uint8Array.new([72, 105])
+to_string(bytes)
+# => "Hi"
 
 bytes = Uint8Array.from_base64("SGVsbG8=")
 Uint8Array.to_hex(bytes)
@@ -2002,7 +2024,7 @@ use Web
 
 algorithm = %{name: "AES-GCM", length: 256}
 key = await(SubtleCrypto.generate_key(algorithm, false, ["encrypt", "decrypt"]))
-iv = Crypto.get_random_values(Uint8Array.new(ArrayBuffer.new(12)))
+iv = Crypto.get_random_values(Uint8Array.new(12))
 ciphertext = await(SubtleCrypto.encrypt(%{name: "AES-GCM", iv: iv}, key, "hello"))
 to_string(await(SubtleCrypto.decrypt(%{name: "AES-GCM", iv: iv}, key, ciphertext)))
 # => "hello"

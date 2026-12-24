@@ -12,7 +12,7 @@ use Web
 hex = fn buffer -> buffer |> Uint8Array.new() |> Uint8Array.to_hex() end
 
 # A new random IV of 12 bytes for AES-GCM.
-new_iv = fn -> Crypto.get_random_values(Uint8Array.new(ArrayBuffer.new(12))) end
+new_iv = fn -> Crypto.get_random_values(Uint8Array.new(12)) end
 
 # 1. Random values, and a digest.
 IO.puts("random UUID: #{Crypto.random_uuid()}")

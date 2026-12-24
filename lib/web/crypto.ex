@@ -8,7 +8,7 @@ defmodule Web.Crypto do
   `subtle/0` gives `%Web.SubtleCrypto{}`: the functions of
   `Web.SubtleCrypto` do the operations.
 
-      iex> view = Web.Crypto.get_random_values(Web.Uint8Array.new(Web.ArrayBuffer.new(16)))
+      iex> view = Web.Crypto.get_random_values(Web.Uint8Array.new(16))
       iex> view.byte_length
       16
       iex> uuid = Web.Crypto.random_uuid()

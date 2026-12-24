@@ -1856,7 +1856,8 @@ calls, and `Enum.into/2` of n entries, cost time that is linear in n.
 time.
 
 The value of a field is the UTF-8 decode of its bytes, as the Fetch Standard
-specifies: the bytes that are not UTF-8 become U+FFFD.
+specifies: the bytes that are not UTF-8 become U+FFFD, and a `charset` of
+the part has no effect.
 The entries do not change with the chunks of the body.
 
 The essence of the MIME type of the header `content-type` selects the

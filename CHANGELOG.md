@@ -942,7 +942,7 @@ All notable changes to this project are documented in this file.
   runner, the abort of `Web.AbortSignal.timeout/1` is a task: the tests of
   `AbortSignal.timeout()` give the same result in each run.
 - The Web Cryptography API: `Web.Crypto` (`get_random_values/1`,
-  `random_uuid/0`, and `subtle/0`), `Web.SubtleCrypto` (`encrypt/3`,
+  `random_uuid/1`, and `subtle/0`), `Web.SubtleCrypto` (`encrypt/3`,
   `decrypt/3`, `sign/3`, `verify/4`, `digest/2`, `generate_key/3`,
   `derive_key/5`, `derive_bits/2,3`, `import_key/5`, `export_key/2`,
   `wrap_key/4`, and `unwrap_key/7`), and `Web.CryptoKey`. The algorithms
@@ -1031,9 +1031,10 @@ All notable changes to this project are documented in this file.
 - The option `:level` of `Web.CompressionStream.new/2`: 0 to 9 for `"gzip"`,
   `"deflate"`, and `"deflate-raw"`, 1 to 22 for `"zstd"`, and 0 to 11 for
   `"brotli"`. It is a proposal for the Compression Standard (issue 22).
-- `Web.Crypto.random_uuidv7/0` gives a UUID of version 7 (RFC 9562), as
-  `randomUUIDv7()` of the proposal for the Web Cryptography API (issue 561)
-  and of `node:crypto`.
+- The option `:version` of `Web.Crypto.random_uuid/1`:
+  `random_uuid(version: 7)` gives a UUID of version 7 (RFC 9562), whose first
+  48 bits are the time. It is a proposal for the Web Cryptography API (issue
+  561), which has the name `randomUUIDv7()` at this time.
 
 ### Changed
 - The message of a network error of `Web.fetch/2` and of `Web.connect/2`

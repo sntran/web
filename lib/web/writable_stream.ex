@@ -4,8 +4,9 @@ defmodule Web.WritableStream do
 
   The stream is a process, as a `Web.ReadableStream` is. The process keeps
   the slots of the stream, and the functions of the underlying sink run in
-  the worker of the stream. A writer from `get_writer/1` has the lock: only
-  that writer can write to the stream.
+  the worker of the stream. This process stops after the last callback: after
+  `close`, `abort`, or an error. A writer from `get_writer/1` has the lock:
+  only that writer can write to the stream.
 
   ## Transfer
 

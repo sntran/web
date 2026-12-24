@@ -116,6 +116,9 @@ defmodule Web.Stream do
     :active_task,
     :task_ref,
     :active_operation,
+    # The reference of a callback that still runs, and whose result has no
+    # effect: see `fail_stream_for_caller/4`.
+    :detached_task,
     :async_context,
     # The callers that wait for the end of the function start: see
     # `run_start/4`.
@@ -2012,11 +2015,6 @@ defmodule Web.Stream do
     handle_terminate_request(:close, nil, state, data)
   end
 
-  # Cancel
-  defp handle_common(:cast, {:cancel, reason}, _state, data) do
-    handle_termination(:cancel, reason, data)
-  end
-
   defp handle_common(
          :cast,
          {:register_enqueue_waiter, waiter_pid, ref},
@@ -2090,17 +2088,17 @@ defmodule Web.Stream do
     Process.demonitor(ref, [:flush])
 
     cond do
+      ref == data.detached_task ->
+        {:keep_state, %{data | detached_task: nil}}
+
       ref != data.task_ref ->
         :keep_state_and_data
 
       data.active_operation == :abort ->
         handle_abort_task_result(result, data)
 
-      # A callback that continued after it closed the stream. Its result,
-      # also a failure, has no effect on a closed or errored stream, as in
-      # the Streams Standard.
       state in [:closed, :errored] ->
-        {:keep_state, data |> clear_active_operation() |> Map.put(:pulling, false)}
+        late_result(result, state, data)
 
       true ->
         handle_task_result(result, state, data)
@@ -2207,6 +2205,9 @@ defmodule Web.Stream do
       ref == data.task_ref ->
         task_down(reason, state, data)
 
+      ref == data.detached_task ->
+        {:keep_state, %{data | detached_task: nil}}
+
       true ->
         :keep_state_and_data
     end
@@ -2245,6 +2246,10 @@ defmodule Web.Stream do
     end
   end
 
+  # See "The end of the callbacks".
+  defp handle_common({:timeout, :rest}, :expired, _state, _data),
+    do: {:keep_state_and_data, [:hibernate]}
+
   # The lifetime timer: see `with_lifetime/3`.
   defp handle_common({:timeout, :lifetime}, :expired, state, data) do
     data = %{data | lifetime_timer: nil}
@@ -2274,7 +2279,27 @@ defmodule Web.Stream do
   end
 
   defp task_down(:normal, _state, _data), do: :keep_state_and_data
+
+  defp task_down(reason, state, data) when state in [:closed, :errored],
+    do: late_result({:error, reason}, state, data)
+
   defp task_down(reason, _state, data), do: fail_stream(reason, data)
+
+  # The result of a callback that continued after it closed the stream. A
+  # stream that closed with chunks in its queue is still readable in the
+  # Streams Standard: a failure of the callback puts it in the errored state
+  # (ReadableStreamDefaultControllerError). Each other result has no effect.
+  defp late_result(result, state, data) do
+    data = data |> clear_active_operation() |> Map.put(:pulling, false)
+
+    case result do
+      {:error, reason} ->
+        if final?(state, data), do: {:keep_state, data}, else: fail_stream(reason, data)
+
+      _result ->
+        {:keep_state, data}
+    end
+  end
 
   # `enqueue` of a controller. The size function of the user must run in the
   # process that enqueues, as in the Streams Standard: the function can
@@ -3482,11 +3507,8 @@ defmodule Web.Stream do
   # The writable side learns the readable side. The worker gets it for its
   # calls to the readable side.
   defp handle_transform({:call, from}, {:transform_peer, readable}, _state, data) do
-    data =
-      %{data | impl_state: Map.put(data.impl_state, :peer, readable)}
-      |> put_transform(peer: readable, peer_ref: Process.monitor(readable))
-
-    {:keep_state, data, [{:reply, from, :ok}]}
+    data = put_transform(data, peer: readable, peer_ref: Process.monitor(readable))
+    {:keep_state, put_callback_peer(data, readable), [{:reply, from, :ok}]}
   end
 
   defp handle_transform(:cast, {:transform_peer_locked, locked}, _state, data) do
@@ -3627,6 +3649,13 @@ defmodule Web.Stream do
     data = put_transform(data, finish: {:settled, result})
     {:next_state, next_state, data, actions ++ replies}
   end
+
+  # An ambient signal that aborted can end the writable side before it
+  # learns the readable side: then it has no more callback.
+  defp put_callback_peer(%{impl_state: :cleared} = data, _readable), do: data
+
+  defp put_callback_peer(data, readable),
+    do: %{data | impl_state: Map.put(data.impl_state, :peer, readable)}
 
   # TransformStreamDefaultSinkCloseAlgorithm.
   defp finish_steps(:flush, :ok, :errored, data),
@@ -4164,11 +4193,13 @@ defmodule Web.Stream do
 
   # An error that the callback that runs causes, for example with a size
   # that is not valid. The callback continues, as in the Streams Standard,
-  # and gets the reply. Its result has no effect.
+  # and gets the reply. Its result has no effect. The worker stops after it:
+  # see "The end of the callbacks".
   defp fail_stream_for_caller(reason, {caller, _tag}, data, actions) do
     case data.active_task do
-      %{pid: ^caller} when data.active_operation != :abort ->
-        fail_stream(reason, clear_active_operation(data), actions)
+      %{pid: ^caller, ref: ref} when data.active_operation != :abort ->
+        data = %{clear_active_operation(data) | detached_task: ref}
+        fail_stream(reason, data, actions)
 
       _other ->
         fail_stream(reason, data, actions)
@@ -4264,6 +4295,8 @@ defmodule Web.Stream do
         {new_data, settled?} = settle_closed_promise(next_state, new_data)
         settled? = settled? or synced?
         {new_data, closed_actions} = closed_waiter_actions(next_state, new_data)
+        {new_data, clear_actions} = clear_callbacks(next_state, new_data)
+        closed_actions = closed_actions ++ clear_actions
         end_data = note_end(next_state, data, new_data)
         timeout = lifetime_timeout(next_state, end_data)
 
@@ -4283,6 +4316,50 @@ defmodule Web.Stream do
         result
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # The end of the callbacks
+  #
+  # The Streams Standard clears the algorithms of a controller when "the
+  # stream is closed or errored and the algorithms will not be executed any
+  # more" (for example ReadableStreamDefaultControllerClearAlgorithms). It
+  # "permits the underlying source object to be garbage collected even if
+  # the ReadableStream itself is still referenced".
+  #
+  # Here, the state of a source, a sink, or a transformer is in the worker
+  # (its process dictionary, a zlib handle), and in the functions of the
+  # user. Thus the stream stops its worker and drops the functions at that
+  # time. The stream itself stays for its readers: see "Lifetime".
+  #
+  #   * A stream that is errored, or closed with an empty queue, calls no
+  #     callback. A closed stream with chunks in its queue is still readable
+  #     in the Standard: a cancel calls the callback of the source, in the
+  #     worker with the state of the source.
+  #   * The worker completes the callback that runs. This is also true for a
+  #     callback that has no more effect (`detached_task`).
+  #
+  # After the end of the callbacks, the stream process has only garbage of
+  # its chunks. It hibernates a short time later, thus the VM frees that
+  # memory. The time lets the readers get the end of the stream first.
+  #
+  # See `tla/StreamWorker.tla`.
+  # ---------------------------------------------------------------------------
+
+  @rest_time 100
+
+  # Returns the data, and the action that starts the timer of the
+  # hibernation when the stream has no more callback since this event.
+  defp clear_callbacks(state, %{active_task: nil, detached_task: nil, impl_state: impl} = data)
+       when state in [:closed, :errored] and impl != :cleared do
+    if final?(state, data) do
+      release_worker()
+      {%{data | impl_state: :cleared}, [{{:timeout, :rest}, @rest_time, :expired}]}
+    else
+      {data, []}
+    end
+  end
+
+  defp clear_callbacks(_state, data), do: {data, []}
 
   # ---------------------------------------------------------------------------
   # The promise `closed` of a reader
@@ -4735,7 +4812,9 @@ defmodule Web.Stream do
   # must stay.
   defp lifetime_timeout(state, data) when state in [:closed, :errored] do
     cond do
-      not is_nil(data.active_task) -> nil
+      # A callback that runs keeps the stream, also when its result has no
+      # effect.
+      not is_nil(data.active_task || data.detached_task) -> nil
       # No process can read the chunks of an errored stream.
       state == :errored or drained?(data) -> complete_linger(data)
       true -> unread_linger(data)
@@ -5273,8 +5352,8 @@ defmodule Web.Stream do
   # The worker
   #
   # The callbacks of a stream run in one worker process, one at a time. The
-  # worker stays for the life of the stream. Thus a callback costs two
-  # messages, and no new process.
+  # worker stays until the stream needs no more callback. Thus a callback
+  # costs two messages, and no new process.
   #
   # The stream monitors the worker for each callback, and the worker sends
   # `{ref, result}` with the reference of that monitor: the messages of a
@@ -5282,8 +5361,12 @@ defmodule Web.Stream do
   # message with that reference.
   #
   # The stream kills the worker to stop a callback that runs, for example at
-  # a cancel. The next callback starts a new worker. The worker stops when
-  # the stream stops.
+  # a cancel. The next callback starts a new worker.
+  #
+  # After the last callback, the stream tells the worker to stop: see "The
+  # end of the callbacks". The worker stops with the reason `:shutdown`: a
+  # process that a callback linked to the worker stops too, and writes no
+  # report. The worker also stops when the stream stops.
   # ---------------------------------------------------------------------------
 
   defp start_task(fun, snapshot) do
@@ -5328,9 +5411,19 @@ defmodule Web.Stream do
         send(stream, {ref, result})
         worker_loop(stream, monitor)
 
+      {:stop, ^stream} ->
+        exit(:shutdown)
+
       {:DOWN, ^monitor, :process, ^stream, _reason} ->
         :ok
     end
+  end
+
+  # The worker is idle, or it does not exist.
+  defp release_worker do
+    pid = Process.delete(@worker_key)
+    if pid, do: send(pid, {:stop, self()})
+    :ok
   end
 
   # Stops the callback that runs, and waits until the worker stopped. Thus

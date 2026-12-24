@@ -15,7 +15,7 @@ defmodule Web.DecompressionStream do
   that gives more than one chunk is complete only when the reads took its
   chunks. The decoder is the decoder of `Web.fetch/2`. It opens its zlib
   handle in the worker process of the stream, which runs each callback: the
-  handle belongs to that process, and closes when the stream stops.
+  handle belongs to that process, and closes at the end of the stream.
 
   Data that is not valid, and an end of the writable side before the end
   of the compressed data, error the stream with `Web.TypeError`, as the

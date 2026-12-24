@@ -760,27 +760,26 @@ defmodule Web.StreamLifetimeTest do
       assert WritableStream.__get_slots__(stream.controller_pid).state == :errored
     end
 
-    test "does not stop the stream when the owner stops and the cancel callback raises" do
+    test "does not stop the stream when the owner stops and the cancel callback fails" do
       test = self()
 
-      owner =
-        spawn(fn ->
-          send(
-            test,
-            {:stream, ReadableStream.new(%{cancel: fn _reason -> raise "no cancel" end})}
-          )
+      for fail <- [fn _reason -> raise "no cancel" end, fn _reason -> throw(:no_cancel) end] do
+        owner =
+          spawn(fn ->
+            send(test, {:stream, ReadableStream.new(%{cancel: fail})})
 
-          receive do
-            :stop -> :ok
-          end
-        end)
+            receive do
+              :stop -> :ok
+            end
+          end)
 
-      # The monitor comes before the stop of the owner: the stream can stop
-      # soon after its owner.
-      assert_receive {:stream, stream}
-      monitor = Signals.monitor(stream.controller_pid)
-      send(owner, :stop)
-      assert_receive {:DOWN, ^monitor, :process, _pid, :normal}, 2_000
+        # The monitor comes before the stop of the owner: the stream can stop
+        # soon after its owner.
+        assert_receive {:stream, stream}
+        monitor = Signals.monitor(stream.controller_pid)
+        send(owner, :stop)
+        assert_receive {:DOWN, ^monitor, :process, _pid, :normal}, 2_000
+      end
     end
 
     test "makes promises and streams that the stream owns" do

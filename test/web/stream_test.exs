@@ -911,11 +911,14 @@ defmodule Web.StreamTest do
         end)
 
       assert_receive {:write_task_started, sink_task_pid}
+      sink_monitor = Process.monitor(sink_task_pid)
       assert :ok = await(WritableStreamDefaultWriter.abort(writer, :abort_now))
 
       # The sink stopped its write. Then the abort callback of the sink ran.
       assert_received {:sink_abort, :abort_now}
-      assert Process.alive?(sink_task_pid)
+      # The stream did not kill the process of the sink: it stopped after
+      # its last callback.
+      assert_receive {:DOWN, ^sink_monitor, :process, _pid, :shutdown}, 1_000
       # The write rejects with the value that the sink threw.
       assert {:ok, :abort_now} = Task.yield(write_task, 1_000)
     end
@@ -1325,16 +1328,6 @@ defmodule Web.StreamTest do
 
       assert :ok = Web.Stream.control_call(stream.controller_pid, {:terminate, :close, nil})
       assert WritableStream.__get_slots__(stream.controller_pid).state == :closed
-    end
-
-    # --- stream.ex line 604: {:cancel, reason} cast ---
-
-    test ":cancel cast terminates the stream directly" do
-      {:ok, pid} = ReadableStream.start_link()
-      :gen_statem.cast(pid, {:cancel, :direct_cancel})
-      # This call comes after the cast from the same process. Thus the
-      # stream handled the cast when the call returns.
-      assert ReadableStream.__get_slots__(pid).state == :closed
     end
 
     # --- transform_stream.ex lines 63, 86: transform/flush returning a Promise ---

@@ -5,8 +5,10 @@ defmodule Web.ReadableStream do
   A stream is a process: the process keeps the queue and the state of the
   stream. The function `start` of the underlying source runs in the
   process that makes the stream. The functions `pull` and `cancel` run in
-  the worker of the stream. The stream has these behaviors of the
-  Standard:
+  the worker of the stream. This process stops when no more callback can
+  come: when the stream is errored, or it is closed and its chunks are read.
+  A cancel during a `pull` stops the `pull`, and a new worker runs `cancel`.
+  The stream has these behaviors of the Standard:
 
     * Backpressure: the stream pulls from its source when its queue is
       below the high water mark, or when a read waits.

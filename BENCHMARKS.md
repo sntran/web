@@ -75,10 +75,9 @@ The streams follow the pull rules of the Streams Standard:
     `TextDecoderStream`, the time does not change: the encode and the decode
     are most of it.
 
-Version 0.5.0 runs the callbacks of a stream in one worker process for the
-life of the stream. Before, each callback started a task through one
-supervisor: a readable stream read 2028 MiB each second, and a transform
-stream 841 MiB.
+Version 0.5.0 runs all the callbacks of a stream in one worker process.
+Before, each callback started a task through one supervisor: a readable
+stream read 2028 MiB each second, and a transform stream 841 MiB.
 
 The cost of each element, for one process that reads 20000 small elements:
 

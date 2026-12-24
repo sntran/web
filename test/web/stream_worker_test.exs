@@ -6,11 +6,17 @@ defmodule Web.StreamWorkerTest do
 
   import Web, only: [await: 1]
 
+  alias Web.AbortSignal
+  alias Web.AsyncContext
+  alias Web.Promise
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultController
   alias Web.ReadableStreamDefaultReader
   alias Web.Test.Poll
+  alias Web.TransformStream
+  alias Web.TransformStreamDefaultController, as: Controller
   alias Web.WritableStream
+  alias Web.WritableStreamDefaultController
   alias Web.WritableStreamDefaultWriter
 
   # A source that gives the integers from 1 to `count`, and tells the test
@@ -52,18 +58,6 @@ defmodule Web.StreamWorkerTest do
       assert [worker] = workers
       refute worker == stream.controller_pid
       refute worker == self()
-    end
-
-    test "stops when the stream stops" do
-      stream = ReadableStream.new(counting_source(self(), 3))
-      monitor = Process.monitor(stream.controller_pid)
-
-      assert Enum.to_list(stream) == [1, 2, 3]
-      assert [{worker, _index, _demand} | _pulls] = pulls()
-      worker_monitor = Process.monitor(worker)
-
-      assert_receive {:DOWN, ^monitor, :process, _pid, :normal}, 10_000
-      assert_receive {:DOWN, ^worker_monitor, :process, ^worker, _reason}, 5_000
     end
 
     test "is killed at a cancel while a pull waits, and a new worker runs the cancel" do
@@ -123,6 +117,335 @@ defmodule Web.StreamWorkerTest do
 
       assert catch_exit(await(write)) == :the_worker_stopped
       assert WritableStream.__get_slots__(sink.controller_pid).state == :errored
+    end
+  end
+
+  # The Streams Standard clears the algorithms of a stream that is closed or
+  # errored: their state can go away, also when a process has the stream.
+  describe "the end of the callbacks" do
+    # A callback that tells the test its process.
+    defp in_worker(test, fun) do
+      fn argument, controller ->
+        send(test, {:worker, self()})
+        fun.(argument, controller)
+      end
+    end
+
+    # The process of the first callback, with a monitor.
+    defp worker do
+      assert_receive {:worker, worker}, 1_000
+      {worker, Process.monitor(worker)}
+    end
+
+    defp transform(callbacks) do
+      transform = Map.get(callbacks, :transform, &Controller.enqueue(&2, &1))
+      stream = TransformStream.new(%{callbacks | transform: in_worker(self(), transform)})
+      reader = ReadableStream.get_reader(stream.readable)
+      writer = WritableStream.get_writer(stream.writable)
+      {stream, reader, writer, quiet(WritableStreamDefaultWriter.write(writer, "a"))}
+    end
+
+    # A rejection has no report: this promise handles it.
+    defp quiet(promise) do
+      Promise.then(promise, & &1, & &1)
+      promise
+    end
+
+    # The worker stopped, and the stream processes did not stop. The monitor
+    # can come after the stop: then the reason is `:noproc`.
+    defp assert_worker_stops({worker, monitor}, pids) do
+      assert_receive {:DOWN, ^monitor, :process, ^worker, reason}, 1_000
+      assert reason in [:shutdown, :noproc]
+      for pid <- pids, do: assert(Process.alive?(pid))
+    end
+
+    defp pids(stream), do: [stream.readable.controller_pid, stream.writable.controller_pid]
+
+    test "the worker of a transform stream stops after each end of the stream" do
+      ends = [
+        flush: fn _reader, writer -> WritableStreamDefaultWriter.close(writer) end,
+        cancel: fn reader, _writer -> ReadableStreamDefaultReader.cancel(reader, :stop) end,
+        abort: fn _reader, writer -> WritableStreamDefaultWriter.abort(writer, :stop) end
+      ]
+
+      for {_name, end_stream} <- ends do
+        {stream, reader, writer, write} = transform(%{transform: &Controller.enqueue(&2, &1)})
+        assert {:ok, %{value: "a"}} = ReadableStreamDefaultReader.read_now(reader)
+        assert :ok = await(write)
+        worker = worker()
+
+        assert :ok = await(end_stream.(reader, writer))
+        assert_worker_stops(worker, pids(stream))
+      end
+    end
+
+    test "the worker of a transform stream stops after an error and a terminate" do
+      failures = [
+        fn _chunk, _controller -> raise "the transform failed" end,
+        fn _chunk, controller -> Controller.error(controller, :failed) end,
+        fn _chunk, controller -> Controller.terminate(controller) end
+      ]
+
+      for transform <- failures do
+        {stream, reader, _writer, _write} = transform(%{transform: transform})
+        # The read starts the transform.
+        quiet(ReadableStreamDefaultReader.read(reader))
+        worker = worker()
+        assert_worker_stops(worker, pids(stream))
+      end
+    end
+
+    test "the worker of a sink stops after a close, an abort, and an error" do
+      ends = [
+        fn writer, _controller -> await(WritableStreamDefaultWriter.close(writer)) end,
+        fn writer, _controller -> await(WritableStreamDefaultWriter.abort(writer, :stop)) end,
+        fn _writer, controller -> WritableStreamDefaultController.error(controller, :failed) end
+      ]
+
+      for end_stream <- ends do
+        test = self()
+
+        write =
+          in_worker(test, fn _chunk, controller -> send(test, {:controller, controller}) end)
+
+        stream = WritableStream.new(%{write: write})
+        writer = WritableStream.get_writer(stream)
+        quiet(WritableStreamDefaultWriter.closed(writer))
+        assert _value = await(WritableStreamDefaultWriter.write(writer, "a"))
+        assert_received {:controller, controller}
+        worker = worker()
+
+        end_stream.(writer, controller)
+        assert_worker_stops(worker, [stream.controller_pid])
+      end
+    end
+
+    test "the worker of a closed source stays while a cancel can come" do
+      test = self()
+
+      new_stream = fn ->
+        ReadableStream.new(%{
+          pull: fn controller ->
+            Process.put(:state, :of_the_source)
+            send(test, {:worker, self()})
+            ReadableStreamDefaultController.enqueue(controller, "a")
+            ReadableStreamDefaultController.close(controller)
+          end,
+          cancel: fn _reason -> send(test, {:cancel, self(), Process.get(:state)}) end
+        })
+      end
+
+      # A cancel of a stream that closed with a chunk in its queue calls the
+      # source, which finds its state.
+      stream = new_stream.()
+      {pid, _monitor} = worker = worker()
+      await_pull(stream)
+      assert :ok = await(ReadableStream.cancel(stream, :stop))
+      assert_received {:cancel, ^pid, :of_the_source}
+      assert_worker_stops(worker, [stream.controller_pid])
+
+      # After the read of the last chunk, no cancel can come.
+      stream = new_stream.()
+      {pid, _monitor} = worker = worker()
+      reader = ReadableStream.get_reader(stream)
+      await_pull(stream)
+      assert Process.alive?(pid)
+
+      assert {:ok, %{value: "a"}} = ReadableStreamDefaultReader.read_now(reader)
+      assert_worker_stops(worker, [stream.controller_pid])
+      refute_received {:cancel, _pid, _state}
+    end
+
+    # Waits for the result of a `pull` that ends the stream. The end comes
+    # before that result, and a cancel stops a callback that has no result.
+    defp await_pull(stream) do
+      Poll.eventually(fn ->
+        slots = slots(stream)
+        slots.state in [:closed, :errored] and slots.active_task == nil
+      end)
+    end
+
+    # A stream with no linger time. The size of each chunk is an error.
+    defp no_linger_stream(source) do
+      opts = [source: source, size: fn _chunk -> -1 end, linger: 0]
+      {:ok, pid} = ReadableStream.start_link(opts)
+      %ReadableStream{controller_pid: pid}
+    end
+
+    test "a callback that causes the error of its stream continues, and then its worker stops" do
+      test = self()
+
+      source = %{
+        pull: fn controller ->
+          send(test, {:worker, self()})
+          error = catch_error(ReadableStreamDefaultController.enqueue(controller, "a"))
+          send(test, {:error, error})
+
+          # The callback gets each message of its process.
+          receive do
+            message -> send(test, {:message, message})
+          end
+        end
+      }
+
+      stream = no_linger_stream(source)
+      {pid, _monitor} = worker = worker()
+      assert_receive {:error, %Web.RangeError{}}
+
+      # This call comes after the error: the stream sent no message to the
+      # worker, and the callback keeps the stream, which has no linger time.
+      assert slots(stream).state == :errored
+      send(pid, :continue)
+      assert_receive {:message, :continue}
+      assert_worker_stops(worker, [])
+    end
+
+    test "a stream forgets a callback that stopped after the error that it caused" do
+      test = self()
+
+      source = %{
+        pull: fn controller ->
+          send(test, {:worker, self()})
+          catch_error(ReadableStreamDefaultController.enqueue(controller, "a"))
+          send(test, :failed)
+          receive do: (:never -> :ok)
+        end
+      }
+
+      stream = no_linger_stream(source)
+      monitor = Process.monitor(stream.controller_pid)
+      {pid, _monitor} = worker()
+      assert_receive :failed
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^monitor, :process, _pid, _reason}, 1_000
+    end
+
+    test "a promise that a callback did not await continues after the stop of the worker" do
+      test = self()
+
+      stream =
+        TransformStream.new(%{
+          transform: in_worker(test, &Controller.enqueue(&2, &1)),
+          flush: fn _controller ->
+            Promise.new(fn resolve, _reject ->
+              send(test, {:promise, self()})
+              receive do: (:continue -> resolve.(send(test, :complete)))
+            end)
+
+            :ok
+          end
+        })
+
+      assert ["a"] ==
+               ["a"]
+               |> ReadableStream.from()
+               |> ReadableStream.pipe_through(stream)
+               |> Enum.to_list()
+
+      assert_worker_stops(worker(), pids(stream))
+      assert_received {:promise, promise}
+      send(promise, :continue)
+      assert_receive :complete, 1_000
+    end
+
+    test "a process that a callback links to its process stops with the worker" do
+      test = self()
+
+      stream =
+        TransformStream.new(%{
+          transform: fn chunk, controller ->
+            {:ok, agent} = Agent.start_link(fn -> chunk end)
+            send(test, {:agent, agent})
+            Controller.enqueue(controller, chunk)
+          end
+        })
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          stream = ReadableStream.pipe_through(ReadableStream.from(["a"]), stream)
+          assert Enum.to_list(stream) == ["a"]
+          assert_receive {:agent, agent}
+          monitor = Process.monitor(agent)
+          assert_receive {:DOWN, ^monitor, :process, ^agent, reason}, 1_000
+          assert reason in [:shutdown, :noproc]
+        end)
+
+      assert log == ""
+    end
+
+    test "an ended stream keeps neither its functions nor its chunks" do
+      # Each binary has more than 64 bytes: a process has a reference to it.
+      data = :binary.copy("a", 100_000)
+
+      source = %{
+        pull: fn controller ->
+          ReadableStreamDefaultController.enqueue(controller, :binary.copy(data))
+          ReadableStreamDefaultController.close(controller)
+        end
+      }
+
+      stream = ReadableStream.new(source)
+      assert binaries(stream) != []
+      assert Enum.to_list(stream) == [data]
+
+      Poll.eventually(fn -> binaries(stream) == [] end)
+      assert Process.alive?(stream.controller_pid)
+      assert slots(stream).state == :closed
+    end
+
+    defp binaries(stream) do
+      {:binary, binaries} = Process.info(stream.controller_pid, :binary)
+      binaries
+    end
+
+    defp slots(stream), do: ReadableStream.__get_slots__(stream.controller_pid)
+
+    test "a transform stream with a signal that aborted before has no callback" do
+      reason = :aborted_before
+
+      stream =
+        AsyncContext.with_signal(AbortSignal.abort(reason), fn ->
+          TransformStream.new(%{transform: fn _chunk, _controller -> flunk("a callback ran") end})
+        end)
+
+      writer = WritableStream.get_writer(stream.writable)
+      assert catch_exit(await(WritableStreamDefaultWriter.write(writer, "a"))) == reason
+    end
+  end
+
+  # ReadableStreamDefaultControllerError has an effect on a stream that is
+  # readable in the Standard: also on a closed stream with chunks.
+  describe "a pull that fails after it closed the stream" do
+    defp failed_pull(fun) do
+      stream = ReadableStream.new(%{pull: fun})
+      await_pull(stream)
+      ReadableStreamDefaultReader.read_now(ReadableStream.get_reader(stream))
+    end
+
+    test "discards the chunks of the queue" do
+      assert {:error, %RuntimeError{message: "failed"}} =
+               failed_pull(fn controller ->
+                 ReadableStreamDefaultController.enqueue(controller, "a")
+                 ReadableStreamDefaultController.close(controller)
+                 raise "failed"
+               end)
+
+      assert {:error, :killed} =
+               failed_pull(fn controller ->
+                 ReadableStreamDefaultController.enqueue(controller, "a")
+                 ReadableStreamDefaultController.close(controller)
+                 Process.exit(self(), :kill)
+               end)
+    end
+
+    test "has no effect on a stream with no chunks" do
+      for fail <- [fn -> raise "failed" end, fn -> Process.exit(self(), :kill) end] do
+        assert {:ok, %{done: true}} =
+                 failed_pull(fn controller ->
+                   ReadableStreamDefaultController.close(controller)
+                   fail.()
+                 end)
+      end
     end
   end
 

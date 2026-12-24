@@ -881,6 +881,7 @@ defmodule Web do
       - `:headers` - a `Web.Headers`, a map, or a list of pairs.
       - `:body` - the body of the request: see `Web.Request.new/2`.
       - `:redirect` - `"follow"` (the default), `"error"`, or `"manual"`.
+      - `:referrer` and `:referrer_policy` - see "The referrer".
       - `:integrity` - the integrity metadata: see "Integrity".
       - `:signal` - a `Web.AbortSignal`. `nil` is `null`: the fetch does
         not follow the signal of an input request. Each other value gives a
@@ -914,6 +915,11 @@ defmodule Web do
   `*/*`, and a `POST` or a `PUT` with no body gets `Content-Length: 0`, as
   the Fetch Standard specifies.
 
+  On HTTP/1.1, each name goes in the case of the header list, for example
+  `X-Name` for `headers: %{"X-Name" => "1"}`: see `Web.Headers`. HTTP/2
+  permits only names in lower case. The values of one name go in one field,
+  with `", "` between them, and with `"; "` for `Cookie`.
+
   A server runtime has no guard for the forbidden request-header names of
   the Fetch Standard, as Node.js and Deno. But a header field that changes
   the framing of the request can make the server read a part of the body
@@ -937,6 +943,51 @@ defmodule Web do
       different origin removes it, with `Authorization`, `Cookie`, and
       `Proxy-Authorization`.
 
+  ## The referrer
+
+  The option `:referrer` is the URL of the page or of the document that
+  caused the request. `fetch` sends it in the header `Referer`, as Referrer
+  Policy (W3C) specifies. A library has no document, thus the default value,
+  `"about:client"`, sends no header.
+
+  The option `:referrer_policy` tells how much of the URL goes to the
+  server. The default is `"strict-origin-when-cross-origin"`:
+
+  | Policy | Same origin | Different origin | From `https:` to `http:` |
+  | ------ | ----------- | ---------------- | ------------------------ |
+  | `"no-referrer"` | - | - | - |
+  | `"no-referrer-when-downgrade"` | URL | URL | - |
+  | `"same-origin"` | URL | - | - |
+  | `"origin"` | origin | origin | origin |
+  | `"strict-origin"` | origin | origin | - |
+  | `"origin-when-cross-origin"` | URL | origin | origin |
+  | `"strict-origin-when-cross-origin"` | URL | origin | - |
+  | `"unsafe-url"` | URL | URL | URL |
+
+      # Sends "Referer: https://example.com/page?id=1".
+      Web.fetch("https://example.com/image", referrer: "https://example.com/page?id=1#top")
+
+      # Sends "Referer: https://example.com/".
+      Web.fetch("https://cdn.example/image", referrer: "https://example.com/page?id=1#top")
+
+  The header never has the user name, the password, or the fragment of the
+  URL. A URL of more than 4096 bytes gives its origin. Only an `http:` or
+  `https:` URL is a referrer. The policy applies again to each URL of a
+  redirect, and the header `Referrer-Policy` of a redirect sets the policy
+  of the next request.
+
+  The Fetch Standard forbids `Referer` in the option `:headers`. A server
+  runtime permits it: that value goes to the server as it is, also after a
+  redirect, and the two options then have no effect.
+
+  ## The status 421
+
+  A server gives the status 421 (Misdirected Request) when it cannot answer
+  a request of this connection. `fetch` then sends the request again one
+  time, on a new connection, as the Fetch Standard specifies. A second 421
+  goes to the caller. A body from a stream cannot go a second time, thus
+  the caller gets the first 421.
+
   ## Redirects
 
   With `redirect: "follow"`, `fetch` follows a redirect (the status 301,
@@ -954,6 +1005,9 @@ defmodule Web do
       fields or more is a network error with the cause
       `:redirect_invalid_location`, also when the fields have the same
       value.
+    - A location that is not UTF-8 gets the percent-encoding of each byte
+      that is not ASCII, as in the browsers. The Standard does not specify
+      this case.
     - A redirect to a different origin removes `Authorization`, `Cookie`,
       `Host`, and `Proxy-Authorization`. It keeps the other header fields
       of the caller, for example a key in `X-API-Key`, and the body of a

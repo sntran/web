@@ -586,9 +586,9 @@ defmodule Web.Internal.WebSocket.FrameTest do
       {:ok, bytes} = Handshake.request(url, ["x", "y"], "k")
       [line | fields] = bytes |> IO.iodata_to_binary() |> String.split("\r\n")
       assert line == "GET /p?q=1 HTTP/1.1"
-      assert "host: a.test:81" in Enum.map(fields, &String.downcase/1)
-      assert "sec-websocket-protocol: x, y" in fields
-      assert "sec-websocket-extensions: permessage-deflate; client_max_window_bits" in fields
+      assert "Host: a.test:81" in fields
+      assert "Sec-WebSocket-Protocol: x, y" in fields
+      assert "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits" in fields
       refute Enum.any?(fields, &String.starts_with?(String.downcase(&1), ["origin:", "cookie:"]))
       assert {:ok, _bytes} = Handshake.request(Handshake.url!("ws://a.test"), [], "k")
     end

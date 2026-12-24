@@ -658,9 +658,7 @@ defmodule Web.Body do
         headers
 
       inferred ->
-        if Web.Headers.__has_lower__(headers, "content-type"),
-          do: headers,
-          else: Web.Headers.__set_lower__(headers, "content-type", inferred)
+        Web.Headers.__put_new__(headers, "Content-Type", inferred)
     end
   end
 

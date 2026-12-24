@@ -615,7 +615,6 @@ defmodule Web.Test.QuickJS.WPT do
     redirect = "fetch/api/redirect/"
     no_origin = "scope: a library has no document, thus no origin and no header Origin"
     no_client = "scope: a library has no document, thus no URL for the header Referer"
-    no_referer = "library: the option referrer does not give the header Referer"
     no_https = "runner: the server of the run has no HTTPS port"
     no_window = "scope: a server runtime has no other window"
 
@@ -642,16 +641,10 @@ defmodule Web.Test.QuickJS.WPT do
       {:path, basic <> "mode-same-origin.any.js", no_origin},
       {:path, basic <> "keepalive.any.js", no_window},
       {:path, basic <> "mediasource.window.js", "scope: the library has no media elements"},
-      {:test, basic <> "referrer.any.js", ~r/should be stripped$/, no_referer},
       {:path, basic <> "referrer.any.js", no_client},
-      {:test, basic <> "request-referrer.any.js", "url referrer", no_referer},
       {:path, basic <> "request-referrer.any.js", no_client},
       {:path, basic <> "request-forbidden-headers.any.js", @no_guard},
-      {:path, basic <> "request-headers-case.any.js",
-       "library: the names of the header fields of a request are in lower case"},
       {:path, basic <> "request-headers.any.js", no_origin},
-      {:path, basic <> "request-upload-421.any.js",
-       "library: fetch does not send a request again after the status 421"},
       # "scheme fetch" gives the type of the blob as it is: "invalid". The
       # File API permits this type, although it is not a MIME type.
       {:test, basic <> "scheme-blob.sub.any.js",
@@ -659,10 +652,6 @@ defmodule Web.Test.QuickJS.WPT do
        "standard: the Standard gives each type of a blob in the header Content-Type"},
       {:path, redirect <> "redirect-back-to-original-origin.any.js", no_origin},
       {:path, redirect <> "redirect-keepalive", no_window},
-      # The test is tentative: the Standard does not tell how to read a
-      # location that is not UTF-8 (whatwg/fetch#883).
-      {:path, redirect <> "redirect-location-escape.tentative.any.js",
-       "library: a redirect to a location that is not UTF-8 is a network error"},
       {:path, redirect <> "redirect-empty-location.any.js", manual},
       {:path, redirect <> "redirect-location.any.js", manual},
       {:test, redirect <> "redirect-mode.any.js",

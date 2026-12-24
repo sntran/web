@@ -99,6 +99,81 @@ defmodule Web.TLA.ModelCheck.FetchTest do
     end
   end
 
+  describe "Misdirected" do
+    # The shared connection of HTTP/2 in place of the pool.
+    @shared_connection {"Shared = FALSE", "Shared = TRUE"}
+    @stream_body {"Streams = {}", "Streams = {2}"}
+    # More requests than the limit of the pool. The check of the properties
+    # of the full run needs much more time for so many states.
+    @no_liveness {"PROPERTIES\n    EachRequestEnds\n    LeftCloses\n", ""}
+    @three_requests [
+      @no_liveness,
+      {"Requests = {1, 2}", "Requests = {1, 2, 3}"},
+      {"MaxConns = 6", "MaxConns = 8"}
+    ]
+
+    test "the design has all its properties with the pool" do
+      assert_holds(SpecModel.check("Misdirected"))
+      assert_holds(SpecModel.check("Misdirected", [@stream_body]))
+
+      assert_holds(SpecModel.check("Misdirected", [{"Idle = 2", "Idle = 0"}]))
+      assert_holds(SpecModel.check("Misdirected", [{"Idle = 2", "Idle = 1"}]))
+      assert_holds(SpecModel.check("Misdirected", @three_requests))
+    end
+
+    test "the design has all its properties with the shared connection" do
+      assert_holds(SpecModel.check("Misdirected", [@shared_connection]))
+      assert_holds(SpecModel.check("Misdirected", [@shared_connection, @stream_body]))
+    end
+
+    test "a request that does not go again is found" do
+      assert_violates(SpecModel.check("Misdirected", bug("no_new_attempt")), "LastStatus")
+    end
+
+    test "a new attempt with no limit is found" do
+      assert_violates(SpecModel.check("Misdirected", bug("no_limit")), "OneMoreTime")
+
+      assert_violates(
+        SpecModel.check("Misdirected", [@shared_connection, bug("no_limit")]),
+        "OneMoreTime"
+      )
+    end
+
+    test "a body from a stream that goes again is found" do
+      assert_violates(
+        SpecModel.check("Misdirected", [@stream_body, bug("stream_again")]),
+        "StreamOneTime"
+      )
+    end
+
+    test "a new attempt on an idle connection is found" do
+      assert_violates(SpecModel.check("Misdirected", bug("reuse_idle")), "NewerConnection")
+    end
+
+    test "an idle connection that stays open when the new attempt connects is found" do
+      assert_violates(
+        SpecModel.check("Misdirected", [bug("keep_idle") | @three_requests]),
+        "PoolLimit"
+      )
+    end
+
+    # The process gives the status 421 before it leaves the registry: the new
+    # attempt finds the same connection.
+    test "a shared connection that leaves the registry too late is found" do
+      assert_violates(
+        SpecModel.check("Misdirected", [@shared_connection, bug("late_leave")]),
+        "NewerConnection"
+      )
+    end
+
+    test "a shared connection that does not stop after the status is found" do
+      assert_violates(
+        SpecModel.check("Misdirected", [@shared_connection, bug("no_stop")]),
+        "LeftCloses"
+      )
+    end
+  end
+
   describe "RequestRetry" do
     test "the design has all its properties" do
       assert_holds(SpecModel.check("RequestRetry"))

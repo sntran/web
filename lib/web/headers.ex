@@ -3,8 +3,15 @@ defmodule Web.Headers do
   A list of the headers of a request or a response, as `Headers` of the
   Fetch Standard.
 
-  A header name is not case-sensitive: the struct keeps each name in lower
-  case. A name can have more than one value.
+  A header name is not case-sensitive, and each function that gives a name
+  gives it in lower case. A name can have more than one value.
+
+  The header list keeps the case of the first name that `new/1`, `append/3`,
+  or `set/3` gets, as the Fetch Standard specifies. Only a request on
+  HTTP/1.1 shows it: `Web.fetch/2` with `headers: %{"X-Name" => "1"}` sends
+  `X-Name: 1`. HTTP/2 permits only names in lower case. A `Web.Headers` in
+  the option `:headers` is an iterable: it gives its names in lower case,
+  and the request sends them so.
 
   Each function validates its input as the Fetch Standard specifies:
 
@@ -88,15 +95,19 @@ defmodule Web.Headers do
   # The field `data` has the values of each name in the reverse sequence:
   # the last value is the head of the list. Thus `append/3` adds a value in
   # constant time, and each read reverses the list of the name.
-  defstruct data: %{}, guard: "none"
+  #
+  # The field `names` has the name in the case of its first `append/3` or
+  # `set/3`, for each name that is not in lower case.
+  defstruct data: %{}, names: %{}, guard: "none"
 
   @typedoc "A header name, in lower case."
   @type header_name :: String.t()
   @typedoc "A header value."
   @type header_value :: String.t()
-  @typedoc "The headers. The field `data` is private."
+  @typedoc "The headers. The fields `data` and `names` are private."
   @type t :: %__MODULE__{
           data: %{header_name() => [header_value()]},
+          names: %{header_name() => String.t()},
           guard: String.t()
         }
 
@@ -119,7 +130,9 @@ defmodule Web.Headers do
   """
   @spec new(t() | Enumerable.t()) :: t()
   def new(headers \\ %{})
-  def new(%__MODULE__{} = headers), do: %{headers | guard: "none"}
+  # `HeadersInit` has no `Headers` object: Web IDL reads the object as an
+  # iterable, whose names are in lower case.
+  def new(%__MODULE__{} = headers), do: %{headers | names: %{}, guard: "none"}
 
   # The steps "fill" of the Fetch Standard append each pair in its
   # sequence. Each value goes to the head of the list of its name, as
@@ -131,15 +144,18 @@ defmodule Web.Headers do
               "got: #{Secret.shown(headers)}"
     end
 
-    data =
-      Enum.reduce(headers, %{}, fn item, data ->
-        {name, value} = pair!(item)
-        name = normalize_name(name)
-        prepend(data, name, normalize_value(name, value))
-      end)
-
-    %__MODULE__{data: data}
+    Enum.reduce(headers, %__MODULE__{}, fn item, headers ->
+      {name, value} = pair!(item)
+      {lower_name, name} = names!(name)
+      add(headers, lower_name, name, normalize_value(lower_name, value))
+    end)
   end
+
+  @doc false
+  # A copy of the header list, with the names in their case and with the
+  # guard "none", for the constructor of `Web.Request` with an input request.
+  @spec __copy__(t()) :: t()
+  def __copy__(%__MODULE__{} = headers), do: %{headers | guard: "none"}
 
   # The protocol has an implementation for each function, but only a function
   # of arity 2 is an enumerable, for example the result of `Stream.unfold/2`.
@@ -187,6 +203,22 @@ defmodule Web.Headers do
     end
   end
 
+  # The step "append" of a header list: the name of the first field stays.
+  defp add(%__MODULE__{data: data} = headers, lower_name, name, value) do
+    case data do
+      %{^lower_name => values} ->
+        %{headers | data: %{data | lower_name => [value | values]}}
+
+      %{} ->
+        put_name(%{headers | data: Map.put(data, lower_name, [value])}, lower_name, name)
+    end
+  end
+
+  defp put_name(headers, name, name), do: headers
+
+  defp put_name(headers, lower_name, name),
+    do: %{headers | names: Map.put(headers.names, lower_name, name)}
+
   # The values of a name in their sequence.
   defp in_sequence(values), do: :lists.reverse(values)
 
@@ -197,7 +229,7 @@ defmodule Web.Headers do
   def __immutable__(%__MODULE__{} = headers), do: %{headers | guard: "immutable"}
 
   @doc false
-  # `has/2` and `set/3` for a name of this library, which is in lower case.
+  # `has/2` for a name of this library, which is in lower case.
   @spec __has_lower__(t(), String.t()) :: boolean()
   def __has_lower__(%__MODULE__{data: data}, lower_name), do: Map.has_key?(data, lower_name)
 
@@ -213,9 +245,16 @@ defmodule Web.Headers do
   end
 
   @doc false
-  @spec __set_lower__(t(), String.t(), String.t()) :: t()
-  def __set_lower__(%__MODULE__{data: data} = headers, lower_name, value) do
-    %{headers | data: Map.put(data, lower_name, [value])}
+  # The steps "if the header list does not contain name, then append (name,
+  # value)", for a name and a value of this library. The name has the case
+  # that the Standard gives it.
+  @spec __put_new__(t(), String.t(), String.t()) :: t()
+  def __put_new__(%__MODULE__{data: data} = headers, name, value) do
+    lower_name = Ascii.downcase(name)
+
+    if Map.has_key?(data, lower_name),
+      do: headers,
+      else: add(headers, lower_name, name, value)
   end
 
   @doc """
@@ -227,11 +266,11 @@ defmodule Web.Headers do
   The time of a call does not grow with the number of values of the name.
   """
   @spec append(t(), term(), term()) :: t()
-  def append(%__MODULE__{data: data} = headers, name, value) do
-    normalized_name = normalize_name(name)
-    normalized_value = normalize_value(normalized_name, value)
+  def append(%__MODULE__{} = headers, name, value) do
+    {lower_name, name} = names!(name)
+    value = normalize_value(lower_name, value)
     :ok = check_guard!(headers)
-    %{headers | data: prepend(data, normalized_name, normalized_value)}
+    add(headers, lower_name, name, value)
   end
 
   @doc """
@@ -241,10 +280,10 @@ defmodule Web.Headers do
   Raises `Web.TypeError` for headers with the guard `"immutable"`.
   """
   @spec delete(t(), term()) :: t()
-  def delete(%__MODULE__{data: data} = headers, name) do
-    normalized_name = normalize_name(name)
+  def delete(%__MODULE__{data: data, names: names} = headers, name) do
+    lower_name = normalize_name(name)
     :ok = check_guard!(headers)
-    %{headers | data: Map.delete(data, normalized_name)}
+    %{headers | data: Map.delete(data, lower_name), names: Map.delete(names, lower_name)}
   end
 
   @doc """
@@ -301,10 +340,14 @@ defmodule Web.Headers do
   """
   @spec set(t(), term(), term()) :: t()
   def set(%__MODULE__{data: data} = headers, name, value) do
-    normalized_name = normalize_name(name)
-    normalized_value = normalize_value(normalized_name, value)
+    {lower_name, name} = names!(name)
+    value = normalize_value(lower_name, value)
     :ok = check_guard!(headers)
-    %{headers | data: Map.put(data, normalized_name, [normalized_value])}
+
+    # The step "set" of a header list keeps the name of the first field.
+    if Map.has_key?(data, lower_name),
+      do: %{headers | data: %{data | lower_name => [value]}},
+      else: add(headers, lower_name, name, value)
   end
 
   # The steps of `append`, `delete`, and `set` of the Fetch Standard: the
@@ -318,7 +361,7 @@ defmodule Web.Headers do
 
   @doc false
   # The header list with one tuple for each value, and no join of the
-  # values. The HTTP client sends each tuple as a field.
+  # values. The names are in lower case. See `__fields__/2`.
   @spec to_list(t()) :: [{String.t(), String.t()}]
   def to_list(%__MODULE__{data: data}) do
     data
@@ -327,6 +370,29 @@ defmodule Web.Headers do
       values |> in_sequence() |> Enum.map(fn value -> {name, value} end)
     end)
   end
+
+  @doc false
+  # The header fields on the network, from the fields of `to_list/1`, which
+  # the HTTP client checked. The names have the case of the header list. The
+  # values of a name go in one field, as in the browsers and in the "get"
+  # of the Fetch Standard: RFC 9110 (section 5.3) gives the two forms the
+  # same meaning. The values of `Cookie` have "; " between them (RFC 9113,
+  # section 8.2.3), and each `Set-Cookie` is a field of its own.
+  @spec __fields__(t(), [{String.t(), String.t()}]) :: [{String.t(), String.t()}]
+  def __fields__(%__MODULE__{names: names}, fields), do: fields(fields, names)
+
+  defp fields([{name, _value}, {name, _next} | _rest] = fields, names)
+       when name != "set-cookie" do
+    {same, rest} = Enum.split_while(fields, &(elem(&1, 0) == name))
+    separator = if name == "cookie", do: "; ", else: ", "
+    value = Enum.map_join(same, separator, &elem(&1, 1))
+    [{Map.get(names, name, name), value} | fields(rest, names)]
+  end
+
+  defp fields([{name, value} | rest], names),
+    do: [{Map.get(names, name, name), value} | fields(rest, names)]
+
+  defp fields([], _names), do: []
 
   @doc """
   Returns the headers as an enumerable of `{name, value}` tuples, as
@@ -448,21 +514,23 @@ defmodule Web.Headers do
   # A header name is an HTTP token. The map keeps it in lower case. Web IDL
   # converts a name to a `ByteString`: `nil` is the JavaScript `null`, thus
   # the text "null", and a number is its text.
-  defp normalize_name(name) when is_binary(name) do
-    case Ascii.downcase_token(name) do
-      :error -> raise Web.TypeError, "Invalid header name: #{inspect(name)}"
-      lower -> lower
+  defp names!(name) do
+    text = name_text(name)
+    {lower_name(text), text}
+  end
+
+  defp normalize_name(name), do: name |> name_text() |> lower_name()
+
+  defp name_text(name) when is_binary(name), do: name
+  defp name_text(nil), do: "null"
+  defp name_text(name) when is_atom(name) or is_number(name), do: to_string(name)
+  defp name_text(name), do: raise(Web.TypeError, "Invalid header name: #{inspect(name)}")
+
+  defp lower_name(text) do
+    case Ascii.downcase_token(text) do
+      :error -> raise Web.TypeError, "Invalid header name: #{inspect(text)}"
+      lower_name -> lower_name
     end
-  end
-
-  defp normalize_name(nil), do: "null"
-
-  defp normalize_name(name) when is_atom(name) or is_number(name) do
-    name |> to_string() |> normalize_name()
-  end
-
-  defp normalize_name(name) do
-    raise Web.TypeError, "Invalid header name: #{inspect(name)}"
   end
 
   @http_whitespace [?\t, ?\n, ?\r, ?\s]

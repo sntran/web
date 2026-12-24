@@ -25,6 +25,7 @@ defmodule Web.Dispatcher.HTTP do
   alias Web.Dispatcher.HTTP.Exchange
   alias Web.Dispatcher.RequestProcess
   alias Web.Headers
+  alias Web.Internal.Referrer
   alias Web.Internal.ResourceTiming
 
   @max_redirects 20
@@ -149,21 +150,41 @@ defmodule Web.Dispatcher.HTTP do
 
   # Step 7 of "main fetch" of the Fetch Standard: a request to a bad port is
   # a network error. The check is for each URL of the request, thus also
-  # for the URL of a redirect.
+  # for the URL of a redirect. A later step determines the referrer, also
+  # for each URL.
   defp run_request(request, redirect_count, context) do
-    if bad_port?(request.url) do
-      reject(context, :bad_port)
-    else
-      case Exchange.start(request) do
-        :ok ->
-          head = await_head(context)
-          handle_head(head, request, redirect_count, context)
+    if bad_port?(request.url),
+      do: reject(context, :bad_port),
+      else: request |> Referrer.determine() |> send_request(redirect_count, context, false)
+  end
 
-        {:error, reason} ->
-          reject(context, reason)
-      end
+  # The steps "HTTP-network-or-cache fetch". `new_connection?` is the
+  # "isNewConnectionFetch" of the Fetch Standard. After the status 421
+  # (Misdirected Request), the request goes again one time, on a new
+  # connection. A body from a stream cannot go again: then the caller gets
+  # the response 421. See `tla/Misdirected.tla`.
+  defp send_request(request, redirect_count, context, new_connection?) do
+    case Exchange.start(request, new_connection?) do
+      :ok ->
+        head = await_head(context)
+
+        if not new_connection? and misdirected?(head) and repeatable?(request) do
+          :ok = Exchange.close()
+          request |> same_request() |> send_request(redirect_count, context, true)
+        else
+          handle_head(head, request, redirect_count, context)
+        end
+
+      {:error, reason} ->
+        reject(context, reason)
     end
   end
+
+  defp misdirected?({:head, _kind, 421, _headers, _location, _protocol}), do: true
+  defp misdirected?(_head), do: false
+
+  # "request's body is null, or request's body's source is non-null".
+  defp repeatable?(request), do: is_nil(request.body) or not is_nil(request.body_source)
 
   @doc false
   # "Should request be blocked due to a bad port": the URL of the request
@@ -228,7 +249,7 @@ defmodule Web.Dispatcher.HTTP do
     end
   end
 
-  defp handle_head({:head, :discard, status, _headers, location, _p}, request, count, context) do
+  defp handle_head({:head, :discard, status, headers, location, _p}, request, count, context) do
     case await_end(context) do
       :aborted ->
         abort_request(context)
@@ -239,7 +260,8 @@ defmodule Web.Dispatcher.HTTP do
         case follow_redirect(request, status, location, count) do
           {:ok, next_request} ->
             :ok = ResourceTiming.redirect()
-            run_request(next_request, count + 1, context)
+            policy = Referrer.policy_on_redirect(headers, request.referrer_policy)
+            run_request(%{next_request | referrer_policy: policy}, count + 1, context)
 
           {:error, reason} ->
             reject(context, reason)
@@ -336,7 +358,7 @@ defmodule Web.Dispatcher.HTTP do
   # `Web.Request` cannot have a URL with credentials. Thus the error applies
   # to each redirect, as for a request of `Web.fetch/2`.
   defp redirect_url(request_url, location) do
-    next_url = Web.URL.new(location, Web.URL.href(request_url))
+    next_url = Web.URL.new(location_text(location), Web.URL.href(request_url))
 
     cond do
       Web.URL.protocol(next_url) not in ["http:", "https:"] ->
@@ -352,6 +374,19 @@ defmodule Web.Dispatcher.HTTP do
     Web.TypeError -> {:error, :redirect_invalid_location}
   end
 
+  # The Fetch Standard does not tell how to decode a location that is not
+  # UTF-8 (whatwg/fetch#883). Here each byte that is not ASCII gets its
+  # percent-encoding, as in the browsers and in a tentative test of WPT. The
+  # URL parser gives a location in UTF-8 the same percent-encoding.
+  defp location_text(location) do
+    if String.valid?(location),
+      do: location,
+      else: for(<<byte <- location>>, into: "", do: escape(byte))
+  end
+
+  defp escape(byte) when byte < 0x80, do: <<byte>>
+  defp escape(byte), do: "%" <> Base.encode16(<<byte>>)
+
   defp redirect_request(request, status, next_url) do
     headers = redirect_headers(request, next_url)
 
@@ -360,7 +395,7 @@ defmodule Web.Dispatcher.HTTP do
       # stream cannot be sent a second time, thus a redirect that is not 303
       # is a network error, also when the method becomes GET (301 and 302
       # for POST).
-      status != 303 and request.body != nil and is_nil(request.body_source) ->
+      status != 303 and not repeatable?(request) ->
         {:error, :redirect_stream_body}
 
       method_becomes_get?(status, request.method) ->
@@ -393,16 +428,29 @@ defmodule Web.Dispatcher.HTTP do
     Enum.reduce(@request_body_headers, headers, &Web.Headers.delete(&2, &1))
   end
 
+  # The first attempt read the body: the body comes from its source again.
+  defp same_request(%{body: nil} = request), do: request
+
+  defp same_request(request),
+    do: next_request(request, request.url, request.method, request.headers, request.body_source)
+
   defp next_request(request, next_url, method, headers, body) do
     next =
       Web.Request.new(
         next_url,
         request.options
         |> Keyword.put(:method, method)
-        |> Keyword.put(:headers, headers)
         |> Keyword.put(:body, body)
+        |> Keyword.put(:referrer, request.referrer)
       )
 
-    %{next | dispatcher: request.dispatcher}
+    # The header list of the request stays, with the names in their case.
+    # The policy can come from a redirect.
+    %{
+      next
+      | headers: headers,
+        dispatcher: request.dispatcher,
+        referrer_policy: request.referrer_policy
+    }
   end
 end

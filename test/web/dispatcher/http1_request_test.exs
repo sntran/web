@@ -20,33 +20,33 @@ defmodule Web.Dispatcher.HTTP.HTTP1.RequestTest do
       headers = [{"Accept", "*/*"}, {"x-b", "1"}, {"X-A", "2"}, {"x-b", "3"}]
 
       assert encode("GET", "/a?b", headers, nil) ==
-               {"GET /a?b HTTP/1.1\r\nhost: example.com\r\nuser-agent: agent\r\n" <>
-                  "accept: */*\r\nx-b: 1\r\nx-a: 2\r\nx-b: 3\r\n\r\n", :identity}
+               {"GET /a?b HTTP/1.1\r\nHost: example.com\r\nUser-Agent: agent\r\n" <>
+                  "Accept: */*\r\nx-b: 1\r\nX-A: 2\r\nx-b: 3\r\n\r\n", :identity}
     end
 
     test "keeps the Host, the User-Agent, and the Content-Length of the header list" do
       headers = [{"User-Agent", "u"}, {"content-length", "1"}, {"HOST", "h"}]
 
       assert encode("POST", "/", headers, ["a", ?b]) ==
-               {"POST / HTTP/1.1\r\nuser-agent: u\r\ncontent-length: 1\r\nhost: h\r\n\r\nab",
+               {"POST / HTTP/1.1\r\nUser-Agent: u\r\ncontent-length: 1\r\nHOST: h\r\n\r\nab",
                 :identity}
     end
 
     test "gives the length of a body of known length" do
       assert encode("PUT", "/", [], ["ab", [?c, "de"]]) ==
-               {"PUT / HTTP/1.1\r\ncontent-length: 5\r\nhost: example.com\r\nuser-agent: agent\r\n\r\nabcde",
+               {"PUT / HTTP/1.1\r\nContent-Length: 5\r\nHost: example.com\r\nUser-Agent: agent\r\n\r\nabcde",
                 :identity}
 
-      assert {"PUT / HTTP/1.1\r\ncontent-length: 0\r\n" <> _rest, :identity} =
+      assert {"PUT / HTTP/1.1\r\nContent-Length: 0\r\n" <> _rest, :identity} =
                encode("PUT", "/", [], "")
     end
 
     test "gives the framing of a body from a stream" do
       start = "POST / HTTP/1.1\r\n"
-      defaults = "host: example.com\r\nuser-agent: agent\r\n"
+      defaults = "Host: example.com\r\nUser-Agent: agent\r\n"
 
       assert encode("POST", "/", [], :stream) ==
-               {start <> "transfer-encoding: chunked\r\n" <> defaults <> "\r\n", :chunked}
+               {start <> "Transfer-Encoding: chunked\r\n" <> defaults <> "\r\n", :chunked}
 
       assert encode("POST", "/", [{"content-length", "3"}], :stream) ==
                {start <> defaults <> "content-length: 3\r\n\r\n", :identity}
@@ -58,12 +58,12 @@ defmodule Web.Dispatcher.HTTP.HTTP1.RequestTest do
 
       # The fields of Transfer-Encoding are one list. The last field gets
       # the chunked coding last.
-      headers = [{"transfer-encoding", "gzip"}, {"x-a", "b"}, {"transfer-encoding", "br"}]
+      headers = [{"Transfer-Encoding", "gzip"}, {"x-a", "b"}, {"transfer-Encoding", "br"}]
 
       assert encode("POST", "/", headers, :stream) ==
                {start <>
                   defaults <>
-                  "transfer-encoding: gzip\r\nx-a: b\r\ntransfer-encoding: br,chunked\r\n\r\n",
+                  "Transfer-Encoding: gzip\r\nx-a: b\r\ntransfer-Encoding: br,chunked\r\n\r\n",
                 :chunked}
 
       headers = [{"transfer-encoding", "gzip"}, {"transfer-encoding", "chunked"}]
@@ -103,7 +103,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1.RequestTest do
     end
 
     test "gives no Content-Length to a body whose last transfer coding is chunked (RFC 9112, section 6.2)" do
-      start = "POST / HTTP/1.1\r\nhost: example.com\r\nuser-agent: agent\r\n"
+      start = "POST / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: agent\r\n"
       body = "3\r\nabc\r\n0\r\n\r\n"
 
       for value <- ["chunked", "gzip, Chunked"] do
@@ -115,8 +115,8 @@ defmodule Web.Dispatcher.HTTP.HTTP1.RequestTest do
       # last coding.
       for value <- ["gzip", "chunked, gzip", "a b"] do
         assert encode("POST", "/", [{"transfer-encoding", value}], "abc") ==
-                 {"POST / HTTP/1.1\r\ncontent-length: 3\r\nhost: example.com\r\n" <>
-                    "user-agent: agent\r\ntransfer-encoding: #{value}\r\n\r\nabc", :identity}
+                 {"POST / HTTP/1.1\r\nContent-Length: 3\r\nHost: example.com\r\n" <>
+                    "User-Agent: agent\r\ntransfer-encoding: #{value}\r\n\r\nabc", :identity}
       end
     end
 
@@ -144,7 +144,19 @@ defmodule Web.Dispatcher.HTTP.HTTP1.RequestTest do
     test "refuses a header value with NUL, CR, or LF" do
       for value <- ["a\0b", "a\rb", "a\nb", "\r\n"] do
         assert encode("GET", "/", [{"X-A", value}], nil) ==
-                 {:error, {:invalid_header_value, "x-a", value}}
+                 {:error, {:invalid_header_value, "X-A", value}}
+      end
+    end
+
+    # The Fetch Standard keeps the names of the header list on HTTP/1.1.
+    # The default fields go before the header list.
+    property "sends each name in its case" do
+      check all(headers <- list_of(header(), max_length: 6)) do
+        assert {bytes, :identity} = encode("GET", "/", headers, nil)
+        [_line | lines] = bytes |> String.trim_trailing("\r\n") |> String.split("\r\n")
+
+        assert Enum.take(lines, -length(headers)) ==
+                 for({name, value} <- headers, do: "#{name}: #{value}")
       end
     end
 
@@ -224,7 +236,9 @@ defmodule Web.Dispatcher.HTTP.HTTP1.RequestTest do
             send_all(Conn, conn, method, target, headers, argument, chunks)
           end)
 
-        # The default `User-Agent` value is the only difference.
+        # The default `User-Agent` value is the only difference: Mint sends
+        # its names in lower case, thus the names of the library go to lower
+        # case here.
         {mint_result, mint_bytes} = mint
 
         mint_bytes =
@@ -235,7 +249,8 @@ defmodule Web.Dispatcher.HTTP.HTTP1.RequestTest do
             global: false
           )
 
-        assert library == {mint_result, mint_bytes}
+        {library_result, library_bytes} = library
+        assert {library_result, lower_names(library_bytes)} == {mint_result, mint_bytes}
       end
 
       :gen_tcp.close(listener)
@@ -262,6 +277,26 @@ defmodule Web.Dispatcher.HTTP.HTTP1.RequestTest do
 
       {:error, conn, {:http1, reason}} ->
         {{:error, reason}, conn}
+    end
+  end
+
+  # The bytes of a request with the names of its fields in lower case.
+  defp lower_names(bytes) do
+    case String.split(bytes, "\r\n\r\n", parts: 2) do
+      [head, body] ->
+        [line | lines] = String.split(head, "\r\n")
+
+        lines =
+          for line <- lines do
+            [name, value] = String.split(line, ":", parts: 2)
+            String.downcase(name, :ascii) <> ":" <> value
+          end
+
+        Enum.join([line | lines], "\r\n") <> "\r\n\r\n" <> body
+
+      # The error of a request that is not sent.
+      [""] ->
+        ""
     end
   end
 

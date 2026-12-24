@@ -34,6 +34,13 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
   #     the error is `:refused`. For the two errors, the request goes again
   #     2 times at most: see `Web.Dispatcher.HTTP.HTTP2.unprocessed/1`, and
   #     `tla/SharedConnection.tla`.
+  #   * A connection that gave the status 421 (Misdirected Request) to a
+  #     request takes no new requests: the process leaves the registry
+  #     before the request gets the status. Thus the new attempt of the
+  #     request goes on a different connection, as the Fetch Standard
+  #     specifies. The other requests of the connection continue, and the
+  #     connection closes after them. See `misdirected/2` and
+  #     `tla/Misdirected.tla`.
   #   * A connection with no request and no tunnel (no stream, and no
   #     request in the queue) for the idle time closes: the setting
   #     `:pool_idle_timeout`, 4000 ms by default, as for a pool (see
@@ -700,11 +707,24 @@ defmodule Web.Dispatcher.HTTP.Multiplex do
         state
 
       events ->
+        state = misdirected(state, events)
         send(entry.pid, {entry.ref, :events, timed(state, entry, [{:received, time} | events])})
 
         if Enum.any?(events, &final?/1),
           do: remove(state, entry),
           else: put_entry(state, %{entry | sent?: true})
+    end
+  end
+
+  # The process leaves the registry before the request gets the status 421:
+  # see `leave/1`. The connection has no more use after its requests, thus it
+  # does not stay for the idle time.
+  defp misdirected(state, events) do
+    if {:status, 421} in events do
+      Registry.unregister(@registry, key(state.origin))
+      %{state | idle_timeout: 0}
+    else
+      state
     end
   end
 

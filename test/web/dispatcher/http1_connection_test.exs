@@ -72,8 +72,8 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       {:ok, conn, ref} = HTTP1.request(conn, "GET", "/a", [{"x-a", "\x01é\x7F"}], nil)
 
       assert head(server) ==
-               "GET /a HTTP/1.1\r\nhost: localhost:#{context.port}\r\n" <>
-                 "user-agent: #{Web.Dispatcher.HTTP.user_agent()}\r\nx-a: \x01é\x7F\r\n\r\n"
+               "GET /a HTTP/1.1\r\nHost: localhost:#{context.port}\r\n" <>
+                 "User-Agent: #{Web.Dispatcher.HTTP.user_agent()}\r\nx-a: \x01é\x7F\r\n\r\n"
 
       :ok = :gen_tcp.send(server, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
 
@@ -107,8 +107,8 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       assert conn.streaming == nil
 
       expected =
-        "POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\nhost: localhost:#{context.port}\r\n" <>
-          "user-agent: #{Web.Dispatcher.HTTP.user_agent()}\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+        "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nHost: localhost:#{context.port}\r\n" <>
+          "User-Agent: #{Web.Dispatcher.HTTP.user_agent()}\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
 
       assert bytes(server, byte_size(expected)) == expected
 
@@ -120,8 +120,8 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
       {:ok, _conn} = HTTP1.stream_request_body(conn, ref, :eof)
 
       expected =
-        "POST / HTTP/1.1\r\nhost: localhost:#{context.port}\r\n" <>
-          "user-agent: #{Web.Dispatcher.HTTP.user_agent()}\r\ncontent-length: 2\r\n\r\nxy"
+        "POST / HTTP/1.1\r\nHost: localhost:#{context.port}\r\n" <>
+          "User-Agent: #{Web.Dispatcher.HTTP.user_agent()}\r\ncontent-length: 2\r\n\r\nxy"
 
       assert bytes(server, byte_size(expected)) == expected
     end
@@ -395,7 +395,7 @@ defmodule Web.Dispatcher.HTTP.HTTP1ConnectionTest do
         {:ok, server} = :gen_tcp.accept(context.listener, 1_000)
         {:ok, conn} = HTTP1.initiate(:http, socket, hostname, port, mode: :passive)
         {:ok, _conn, _ref} = HTTP1.request(conn, "GET", "/", [], nil)
-        assert head(server) =~ "\r\nhost: #{host}\r\n"
+        assert head(server) =~ "\r\nHost: #{host}\r\n"
       end
     end
   end

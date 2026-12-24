@@ -676,7 +676,7 @@ defmodule Web.HeadersTest do
   # plain list of the Fetch Standard.
   describe "the header list as a plain list" do
     defp header_operation do
-      name = member_of(["a", "B", "set-cookie", "Authorization", "location"])
+      name = member_of(~w(a B b Cookie set-cookie Set-Cookie Authorization location))
       value = string(:alphanumeric, max_length: 6)
 
       one_of([
@@ -686,25 +686,34 @@ defmodule Web.HeadersTest do
       ])
     end
 
-    defp model_apply({:append, name, value}, list), do: list ++ [{String.downcase(name), value}]
+    # An item of the model is `{lower_name, name, value}`. The steps "append":
+    # "If list contains name, then set name to the first such header's name."
+    defp model_apply({:append, name, value}, list) do
+      lower = String.downcase(name)
+
+      case List.keyfind(list, lower, 0) do
+        {_lower, first, _value} -> list ++ [{lower, first, value}]
+        nil -> list ++ [{lower, name, value}]
+      end
+    end
 
     # "set": the first header with the name gets the value, and the others
     # go away. With no such header, the pair goes at the end.
     defp model_apply({:set, name, value}, list) do
-      name = String.downcase(name)
+      lower = String.downcase(name)
 
-      case Enum.split_while(list, &(elem(&1, 0) != name)) do
+      case Enum.split_while(list, &(elem(&1, 0) != lower)) do
         {before, []} ->
-          before ++ [{name, value}]
+          before ++ [{lower, name, value}]
 
-        {before, [_first | rest]} ->
-          before ++ [{name, value} | Enum.reject(rest, &(elem(&1, 0) == name))]
+        {before, [{_lower, first, _value} | rest]} ->
+          before ++ [{lower, first, value} | Enum.reject(rest, &(elem(&1, 0) == lower))]
       end
     end
 
     defp model_apply({:delete, name}, list) do
-      name = String.downcase(name)
-      Enum.reject(list, &(elem(&1, 0) == name))
+      lower = String.downcase(name)
+      Enum.reject(list, &(elem(&1, 0) == lower))
     end
 
     defp headers_apply({:append, name, value}, headers), do: Headers.append(headers, name, value)
@@ -712,6 +721,19 @@ defmodule Web.HeadersTest do
     defp headers_apply({:delete, name}, headers), do: Headers.delete(headers, name)
 
     defp model_values(list, name), do: for({^name, value} <- list, do: value)
+
+    defp model_fields(model) do
+      for {lower, name} <-
+            model |> Enum.map(&{elem(&1, 0), elem(&1, 1)}) |> Enum.uniq() |> Enum.sort(),
+          values = for({^lower, ^name, value} <- model, do: value),
+          value <-
+            if(lower == "set-cookie", do: values, else: [Enum.join(values, separator(lower))]) do
+        {name, value}
+      end
+    end
+
+    defp separator("cookie"), do: "; "
+    defp separator(_name), do: ", "
 
     # "sort and combine".
     defp model_entries(list) do
@@ -727,12 +749,15 @@ defmodule Web.HeadersTest do
 
     property "each operation gives the results of the plain list" do
       check all(operations <- list_of(header_operation(), max_length: 30), max_runs: 300) do
-        {headers, list} =
-          Enum.reduce(operations, {Headers.new(), []}, fn operation, {headers, list} ->
-            {headers_apply(operation, headers), model_apply(operation, list)}
+        {headers, model} =
+          Enum.reduce(operations, {Headers.new(), []}, fn operation, {headers, model} ->
+            {headers_apply(operation, headers), model_apply(operation, model)}
           end)
 
-        for name <- ["a", "b", "set-cookie", "authorization", "location", "x"] do
+        list = for {lower, _name, value} <- model, do: {lower, value}
+        names = for {_lower, name, value} <- model, do: {name, value}
+
+        for name <- ["a", "b", "cookie", "set-cookie", "authorization", "location", "x"] do
           values = model_values(list, name)
 
           assert Headers.get(headers, name) ==
@@ -752,12 +777,19 @@ defmodule Web.HeadersTest do
                  Enum.map(model_entries(list), &elem(&1, 1))
 
         assert Enum.count(headers) == length(model_entries(list))
-        assert Headers.new(list) == headers
-        assert Headers.new(headers) == headers
+
+        # The fields on the network: the names in the case of the header list,
+        # and one field for the values of a name. A `Headers` as the init is
+        # an iterable, whose names are in lower case.
+        assert Headers.__fields__(headers, Headers.to_list(headers)) == model_fields(model)
+
+        assert Headers.new(names) == headers
+        assert Headers.__copy__(headers) == headers
+        assert Headers.new(headers) == Headers.new(list)
 
         shown =
           for {name, value} <- model_entries(list) do
-            if name in ["authorization", "set-cookie"],
+            if name in ["authorization", "cookie", "set-cookie"],
               do: {name, "[REDACTED]"},
               else: {name, value}
           end

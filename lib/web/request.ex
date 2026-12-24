@@ -16,9 +16,12 @@ defmodule Web.Request do
   internal.
 
   A server runtime has no page and no CORS, as Node.js and Deno. Thus the
-  values of `mode`, `credentials`, `cache`, `referrer`, `referrer_policy`,
-  and `keepalive` do not change what `Web.fetch/2` sends. The constructor
-  examines them as the Standard specifies. `integrity` is the integrity
+  values of `mode`, `credentials`, and `keepalive` do not change what
+  `Web.fetch/2` sends. The constructor examines them as the Standard
+  specifies. The library has no HTTP cache: a value of `cache` can only add
+  the headers `Pragma` and `Cache-Control`. `referrer` and
+  `referrer_policy` give the header `Referer`: see "The referrer" in
+  `Web.fetch/2`. `integrity` is the integrity
   metadata: `Web.fetch/2` reads the full body of the response, and gives a
   network error when the body does not match it. See "Integrity" in
   `Web.fetch/2`.
@@ -102,6 +105,7 @@ defmodule Web.Request do
   use Web.Body
 
   alias Web.AsyncContext
+  alias Web.Internal.Referrer
   alias Web.Internal.Secret
 
   defstruct [
@@ -169,10 +173,6 @@ defmodule Web.Request do
   `:signal`, `:duplex`, `:priority`, and `:window`. A value that is a
   string can also be an atom. The constructor ignores each other key, as
   WebIDL specifies for a dictionary.
-
-  The request keeps the values of `:referrer` and `:referrer_policy`, but
-  `Web.fetch/2` does not make a header `Referer` from them. To send one, put
-  it in `:headers`.
 
   The function raises `Web.TypeError` for input that the Fetch Standard
   refuses:
@@ -354,18 +354,8 @@ defmodule Web.Request do
   # The steps of the constructor
   # ---------------------------------------------------------------------------
 
-  # The enumerations of WebIDL for the members of `RequestInit`.
-  @referrer_policies [
-    "",
-    "no-referrer",
-    "no-referrer-when-downgrade",
-    "same-origin",
-    "origin",
-    "strict-origin",
-    "origin-when-cross-origin",
-    "strict-origin-when-cross-origin",
-    "unsafe-url"
-  ]
+  # The enumerations of WebIDL for the members of `RequestInit`. For
+  # `ReferrerPolicy`, see `Web.Internal.Referrer.policies/0`.
   @modes ["navigate", "same-origin", "no-cors", "cors"]
   @credentials_modes ["omit", "same-origin", "include"]
   @cache_modes ["default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"]
@@ -385,7 +375,7 @@ defmodule Web.Request do
       request
       |> reset_for_init(init)
       |> put_referrer(init)
-      |> put_option(init, :referrer_policy, @referrer_policies)
+      |> put_option(init, :referrer_policy, ["" | Referrer.policies()])
       |> put_mode(init, fallback_mode)
       |> put_option(init, :credentials, @credentials_modes)
       |> put_cache(init)
@@ -400,7 +390,7 @@ defmodule Web.Request do
     headers =
       case Keyword.fetch(init, :headers) do
         {:ok, headers} when not is_nil(headers) -> Web.Headers.new(headers)
-        _no_headers -> Web.Headers.new(request.headers)
+        _no_headers -> Web.Headers.__copy__(request.headers)
       end
 
     input_body = input && input.body

@@ -57,11 +57,8 @@ defmodule Web.RequestTest do
     assert req.method == "POST"
     assert "data" = await(Web.Request.text(req))
 
-    assert req.headers ==
-             Web.Headers.new(%{
-               "x" => "y",
-               "content-type" => "text/plain;charset=UTF-8"
-             })
+    assert Enum.to_list(req.headers) ==
+             [{"content-type", "text/plain;charset=UTF-8"}, {"x", "y"}]
 
     # A key that `RequestInit` does not have changes no field.
     assert req.dispatcher == nil

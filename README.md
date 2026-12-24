@@ -29,7 +29,7 @@ The library is made for the BEAM:
   pool of connections. The only dependencies at run time are `castore` and
   `idna`.
 * **Tests from the browsers**: the tests run the JavaScript files of
-  web-platform-tests in QuickJS against the library: 53295 of 58757 tests
+  web-platform-tests in QuickJS against the library: 53302 of 58757 tests
   pass. See [Testing & Compliance](#-testing--compliance).
 * **Specifications of the concurrency**: TLA+ specifications model the
   concurrent parts, and property tests compare the code with them.
@@ -585,6 +585,18 @@ fields, or a value such as `a.com/x`, reject with `Web.TypeError`. A
 `Host` of the caller stays for the origin of the URL, and a redirect to a
 different origin removes it. A redirect to a URL with a user name or a
 password is a network error.
+
+On HTTP/1.1, the names of the header fields go in the case of the caller,
+and the names that the library adds in the case of the Standard. HTTP/2 has
+names in lower case only. The option `:referrer` gives the header `Referer`,
+with the default policy `"strict-origin-when-cross-origin"`: a request to a
+different origin gets only the origin of that URL. The option
+`:referrer_policy` and the header `Referrer-Policy` of a redirect change the
+policy. See "The referrer" in the documentation of `Web.fetch/2`.
+
+After the status 421 (Misdirected Request), `fetch` sends the request again
+one time, on a new connection, as the Fetch Standard specifies. A body from
+a stream cannot go again: the caller then gets the 421.
 
 `fetch` follows a redirect 20 times at most, as the Fetch Standard
 specifies. A redirect to a different origin removes `Authorization`,
@@ -2276,7 +2288,7 @@ callback is a task of the event loop of the run.
 | The streams, the readers, the writers, and the strategies | 1226 | 1188 | 20 | 1 | 0 | 17 |
 | `CompressionStream` and `DecompressionStream` | 318 | 310 | 0 | 0 | 0 | 8 |
 | `Request`, `Response`, the body, and `data:` URLs | 930 | 838 | 6 | 6 | 3 | 77 |
-| `fetch` and its redirects | 755 | 430 | 2 | 7 | 8 | 308 |
+| `fetch` and its redirects | 755 | 437 | 2 | 0 | 8 | 308 |
 | `CacheStorage` and `Cache` | 151 | 142 | 4 | 0 | 0 | 5 |
 | `Blob`, `File`, and `FormData` | 647 | 508 | 0 | 0 | 0 | 139 |
 | `AbortController`, `AbortSignal`, `Event`, and `EventTarget` | 76 | 76 | 0 | 0 | 0 | 0 |
@@ -2293,7 +2305,7 @@ callback is a task of the event loop of the run.
 | `navigator.locks`: `LockManager` and `Lock` | 134 | 112 | 7 | 0 | 0 | 15 |
 | `crypto`, `Crypto`, `SubtleCrypto`, and `CryptoKey` | 35487 | 31141 | 14 | 4329 | 0 | 3 |
 
-53295 of 58757 tests pass. The tests that are not in the scope of the
+53302 of 58757 tests pass. The tests that are not in the scope of the
 library use `XMLHttpRequest` or `FileReader`, a typed array other than
 `Uint8Array` or a `DataView`, the guard of the forbidden headers of a
 browser, an HTTP cache, the `FileList` of HTML, the shared memory of
@@ -2359,17 +2371,6 @@ The differences of the library are:
   sequence of the text (1 test).
 * `TextEncoderStream` converts a chunk with `String.Chars`, not with the
   rules of JavaScript: `nil` becomes `""`, not `"undefined"`.
-* The option `:referrer` of `fetch` and of `Web.Request.new/2` has no effect
-  on the request: `fetch` sends no header `Referer` that the caller does not
-  give (3 tests).
-* The names of the header fields of a request go in lower case. The Fetch
-  Standard keeps the case of the caller for HTTP/1.1 (2 tests). A name of a
-  header field is not case-sensitive (RFC 9110).
-* `fetch` gives a response with the status 421 to the caller. The Standard
-  sends the request again one time, on a new connection (1 test).
-* A redirect to a location that is not UTF-8 is a network error. The Standard
-  does not specify this case, but a tentative test expects the
-  percent-encoding of each such byte (1 test).
 * `ByteLengthQueuingStrategy` gives the byte length of a binary of
   Elixir, and the runner gives a JavaScript string as a binary:
   `size("potato")` is 6, where the Standard gives `undefined`. A JavaScript
@@ -2473,6 +2474,7 @@ easy to make and hard to find with an example test:
 | `ConnectionPool.tla` | The connections of an origin, and the slots of a counting governor: the limit, the queue, the stops, the idle time, a request that comes after the stop of its pool, the time limit of a wait, and a pool that stops with a failure. |
 | `Acquisition.tla`    | An acquisition of a counting governor, from its call to its promise: the tokens go to the calls of one process in the sequence of the calls, each promise settles when the governor stops, and no waiter stays after its owner. |
 | `RequestRetry.tla`  | The new attempts of a request after the failure of an idle connection: a request with a method that is not idempotent goes to the server one time at most, one new attempt at most, and a failure only when a new attempt is not safe or is over the limit. |
+| `Misdirected.tla`   | The new attempt of a request after the status 421: one time at most, on a new connection of the pool or on a newer shared HTTP/2 connection, not for a body from a stream, and a connection that gave the status to a request closes after its last request. |
 | `RequestFraming.tla` | A request body from a stream with a `Content-Length` of the caller: no byte after the length, a request that fails closes its connection, a connection in the pool is at the end of a request, `Connection: close` is not used again, and each request ends. |
 | `HeadersTimeout.tla` | The time limit of the head of a response, with the receive timeout: the request examines the limits before each wait, also with messages in its mailbox. |
 | `SocketFlow.tla`     | A request reads its socket one message at a time, at the limit. |

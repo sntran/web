@@ -123,26 +123,61 @@ defmodule Web.Uint8Array do
         }
 
   @doc """
-  Makes a view of `buffer` from the byte `offset`, as
-  `new Uint8Array(buffer, byteOffset, length)`. The view does not copy the
-  bytes.
+  Makes a view with no bytes, as `new Uint8Array()`.
+  """
+  @spec new() :: t()
+  def new, do: new(0)
 
-  With no length, the view goes to the end of the buffer. With no length, a
-  view of a resizable buffer tracks the length of the buffer: see "Views of
-  a resizable buffer" above.
+  @doc """
+  Makes a view, as the constructor `Uint8Array` of ECMAScript. The first
+  argument has one of these forms:
 
-  Raises `Web.TypeError` for a detached buffer, and `Web.RangeError` for an
-  offset or a length that is not a non-negative integer or that goes out of
-  the buffer.
+    * A `Web.ArrayBuffer`, as `new Uint8Array(buffer, byteOffset, length)`:
+      the view starts at the byte `offset` of the buffer, and does not copy
+      the bytes. With no length, the view goes to the end of the buffer.
+      With no length, a view of a resizable buffer tracks the length of the
+      buffer: see "Views of a resizable buffer" above.
+    * An integer, as `new Uint8Array(length)`: a new buffer with that
+      number of zero bytes.
+    * A `Web.Uint8Array`, as `new Uint8Array(typedArray)`: a new buffer
+      with a copy of the bytes of the view.
+    * A list or a different enumerable of numbers, as
+      `new Uint8Array(iterable)`: a new buffer with one byte for each
+      number. The conversion is ToUint8 of ECMAScript: a float loses its
+      fraction, and the byte is the number modulo 256.
+
+  Only a buffer uses `offset` and `length`.
+
+  Raises `Web.TypeError` for a detached buffer, for a view that is out of
+  bounds, and for each other value. ECMAScript converts some of these
+  values to a number, and this function does not: `new Uint8Array("hello")`
+  has no bytes there. For the bytes of a binary, use `from/1`.
+
+  Raises `Web.RangeError` for an offset or a length that is not a
+  non-negative integer, or that goes out of the buffer. A new buffer has
+  the limits of `Web.ArrayBuffer.new/1`.
 
   ## Examples
 
       iex> view = Web.Uint8Array.new(Web.ArrayBuffer.new("hello"), 1)
       iex> {view.byte_offset, to_string(view)}
       {1, "ello"}
+
+      iex> random = Web.Crypto.get_random_values(Web.Uint8Array.new(12))
+      iex> Web.Uint8Array.length(random)
+      12
+
+      iex> [1, 2, 255, 256, -1, 3.9] |> Web.Uint8Array.new() |> to_string()
+      <<1, 2, 255, 0, 255, 3>>
   """
-  @spec new(ArrayBuffer.t(), non_neg_integer(), non_neg_integer() | nil) :: t()
-  def new(%ArrayBuffer{} = buffer, offset \\ 0, length \\ nil) do
+  @spec new(
+          ArrayBuffer.t() | non_neg_integer() | t() | Enumerable.t(number()),
+          non_neg_integer(),
+          non_neg_integer() | nil
+        ) :: t()
+  def new(source, offset \\ 0, length \\ nil)
+
+  def new(%ArrayBuffer{} = buffer, offset, length) do
     ensure_attached!(buffer)
     max_length = ArrayBuffer.byte_length(buffer)
     validate_offset!(offset, max_length)
@@ -153,6 +188,39 @@ defmodule Web.Uint8Array do
         else: resolve_length(offset, length, max_length)
 
     build_view(buffer, offset, byte_length)
+  end
+
+  def new(length, _offset, _length) when is_integer(length),
+    do: length |> ArrayBuffer.new() |> new()
+
+  def new(%__MODULE__{} = view, _offset, _length), do: from(view)
+
+  def new(numbers, _offset, _length) when is_list(numbers),
+    do: numbers |> uint8s("") |> from()
+
+  def new(source, _offset, _length) do
+    if Enumerable.impl_for(source) do
+      source |> Enum.to_list() |> new()
+    else
+      raise TypeError,
+            "The source of a Uint8Array must be an ArrayBuffer, a length, a Uint8Array, or " <>
+              "an enumerable of numbers, got: #{inspect(source)}. For the bytes of a binary, " <>
+              "use Web.Uint8Array.from/1."
+    end
+  end
+
+  # ToUint8 of ECMAScript for each number: its integer part, modulo 256. The
+  # binary gets the last 8 bits of an integer.
+  defp uint8s([number | rest], acc) when is_integer(number),
+    do: uint8s(rest, <<acc::binary, number>>)
+
+  defp uint8s([number | rest], acc) when is_float(number),
+    do: uint8s(rest, <<acc::binary, trunc(number)>>)
+
+  defp uint8s([], acc), do: acc
+
+  defp uint8s([other | _rest], _acc) do
+    raise TypeError, "An element of a Uint8Array must be a number, got: #{inspect(other)}"
   end
 
   @doc """

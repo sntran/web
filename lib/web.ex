@@ -11,7 +11,9 @@ defmodule Web do
       timers `set_timeout/3`, `set_interval/3`, `clear_timeout/1`, and
       `clear_interval/1` of the HTML Standard;
     * `await/1` and `using/2`, for `await` and the declaration `using` of
-      ECMAScript.
+      ECMAScript;
+    * `encode_uri_component/1`, `decode_uri_component/1`, `encode_uri/1`, and
+      `decode_uri/1` of ECMAScript.
 
   The other APIs are in the modules of the library, for example
   `Web.Request`, `Web.ReadableStream`, and `Web.SubtleCrypto`. Each
@@ -25,6 +27,19 @@ defmodule Web do
   Elixir. In the body of a module, `use Web` also makes the module a
   handler: see "Handlers". `use Web` also works in a function, in IEx, and
   at the top of a script.
+
+  The alias `File` hides the `File` of Elixir. The options `:only` and
+  `:except` select the names, as those of `import/2`. Each item of the list
+  is the name of a module, or the name and the arity of a function:
+
+      # Each name, but `File` is the module of Elixir.
+      use Web, except: [File]
+
+      # Only these names.
+      use Web, only: [Request, Response, fetch: 1, await: 1]
+
+  A name that `use Web` does not have is an `ArgumentError`. The options do
+  not change the behaviour.
 
       defmodule MyApp.Status do
         use Web
@@ -271,10 +286,12 @@ defmodule Web do
   alias Web.Internal.Integrity
   alias Web.Internal.LazyStream
   alias Web.Internal.Listener
+  alias Web.Internal.Names
   alias Web.Internal.NetworkError
   alias Web.Internal.Report
   alias Web.Internal.StructuredData
   alias Web.Internal.Timer
+  alias Web.Internal.URICoding
   alias Web.TypeError
 
   @doc """
@@ -297,118 +314,25 @@ defmodule Web do
 
   @optional_callbacks fetch: 2, connect: 2
 
-  defmacro __using__(_opts) do
+  defmacro __using__(options) do
+    {modules, functions} = Names.select!(options)
+
     # Only the body of a module can have a behaviour: `use Web` also works
     # in a function, in IEx, and at the top of a script.
     behaviour =
       if __CALLER__.module != nil and __CALLER__.function == nil,
         do: quote(do: @behaviour(Web))
 
+    imports =
+      for {module, functions} <- functions,
+          do: quote(do: import(unquote(module), only: unquote(functions)))
+
+    aliases = for module <- modules, do: quote(do: alias(unquote(module)))
+
     quote do
       unquote(behaviour)
-
-      import Web,
-        only: [
-          connect: 1,
-          connect: 2,
-          fetch: 1,
-          fetch: 2,
-          await: 1,
-          using: 2,
-          atob: 1,
-          btoa: 1,
-          structured_clone: 1,
-          structured_clone: 2,
-          report_error: 1,
-          set_timeout: 1,
-          set_timeout: 2,
-          set_timeout: 3,
-          set_interval: 1,
-          set_interval: 2,
-          set_interval: 3,
-          clear_timeout: 1,
-          clear_interval: 1
-        ]
-
-      import Web.DSL, only: [new: 2]
-
-      alias Web.AbortableGovernor
-      alias Web.AbortController
-      alias Web.AbortSignal
-      alias Web.AggregateError
-      alias Web.ArrayBuffer
-      alias Web.AsyncContext
-      alias Web.AsyncIterator
-      alias Web.Blob
-      alias Web.BroadcastChannel
-      alias Web.ByteLengthQueuingStrategy
-      alias Web.CloseEvent
-      alias Web.CompressionStream
-      alias Web.Console
-      alias Web.CountingGovernor
-      alias Web.CountQueuingStrategy
-      alias Web.Crypto
-      alias Web.CryptoKey
-      alias Web.CustomEvent
-      alias Web.DecompressionStream
-      alias Web.DOMException
-      alias Web.ErrorEvent
-      alias Web.Event
-      alias Web.EventSource
-      alias Web.EventTarget
-      alias Web.ExtendableEvent
-      alias Web.File
-      alias Web.FormData
-      alias Web.Governor
-      alias Web.GovernorToken
-      alias Web.Headers
-      alias Web.Iterator
-      alias Web.Lock
-      alias Web.LockManager
-      alias Web.MessageChannel
-      alias Web.MessageEvent
-      alias Web.MessagePort
-      alias Web.Navigator
-      alias Web.Performance
-      alias Web.PerformanceObserver
-      alias Web.PerformanceObserverEntryList
-      alias Web.PerformanceResourceTiming
-      alias Web.PerformanceServerTiming
-      alias Web.Promise
-      alias Web.PromiseRejectionEvent
-      alias Web.QuotaExceededError
-      alias Web.RangeError
-      alias Web.ReadableByteStreamController
-      alias Web.ReadableStream
-      alias Web.ReadableStreamAsyncIterator
-      alias Web.ReadableStreamBYOBReader
-      alias Web.ReadableStreamBYOBRequest
-      alias Web.ReadableStreamDefaultController
-      alias Web.ReadableStreamDefaultReader
-      alias Web.Request
-      alias Web.Response
-      alias Web.Socket
-      alias Web.SubtleCrypto
-      alias Web.SuppressedError
-      alias Web.Symbol
-      alias Web.TextDecoder
-      alias Web.TextDecoderStream
-      alias Web.TextEncoder
-      alias Web.TextEncoderStream
-      alias Web.TransformStream
-      alias Web.TransformStreamDefaultController
-      alias Web.TypeError
-      alias Web.Uint8Array
-      alias Web.URL
-      alias Web.URLPattern
-      alias Web.URLSearchParams
-      alias Web.WebSocket
-      alias Web.WebSocketError
-      alias Web.WebSocketStream
-      alias Web.WritableStream
-      alias Web.WritableStreamDefaultController
-      alias Web.WritableStreamDefaultWriter
-
+      unquote_splicing(imports)
+      unquote_splicing(aliases)
       :ok
     end
   end
@@ -584,6 +508,80 @@ defmodule Web do
               )
     end
   end
+
+  @doc """
+  Encodes a part of a URI, as `encodeURIComponent(uriComponent)` of
+  ECMAScript.
+
+  The function writes each byte of the UTF-8 text as an escape, for example
+  `%2F`. The ASCII letters, the digits, and the characters `- _ . ! ~ * ' (
+  )` stay. Use it for a value that goes into a path or into a query:
+
+      iex> "/files/" <> Web.encode_uri_component("a/b c.txt")
+      "/files/a%2Fb%20c.txt"
+
+  The value can have each type that `to_string/1` accepts. `nil` gives
+  `"null"`, as `null` in ECMAScript. Raises `Web.URIError` for a binary that
+  is not valid UTF-8, as ECMAScript does for a surrogate with no pair.
+
+  ## Examples
+
+      iex> Web.encode_uri_component("café & crème")
+      "caf%C3%A9%20%26%20cr%C3%A8me"
+  """
+  @spec encode_uri_component(String.Chars.t()) :: String.t()
+  def encode_uri_component(value), do: value |> uri_text() |> URICoding.encode(:none)
+
+  @doc """
+  Encodes a complete URI, as `encodeURI(uri)` of ECMAScript.
+
+  As `encode_uri_component/1`, but the characters `; / ? : @ & = + $ , #`,
+  which separate the parts of a URI, also stay.
+
+  ## Examples
+
+      iex> Web.encode_uri("https://example.com/a b?q=é#top")
+      "https://example.com/a%20b?q=%C3%A9#top"
+  """
+  @spec encode_uri(String.Chars.t()) :: String.t()
+  def encode_uri(value), do: value |> uri_text() |> URICoding.encode(:reserved)
+
+  @doc """
+  Decodes a part of a URI, as `decodeURIComponent(encodedURIComponent)` of
+  ECMAScript.
+
+  Each escape becomes its byte, and each other character stays: a "+" does
+  not become a space. Raises `Web.URIError` when a "%" has no two hex digits
+  after it, and when the bytes of the escapes are not valid UTF-8.
+
+  ## Examples
+
+      iex> Web.decode_uri_component("a%2Fb%20caf%C3%A9+1")
+      "a/b café+1"
+
+      iex> Web.decode_uri_component("100%")
+      ** (Web.URIError) The text has an escape that is not valid percent-encoded UTF-8.
+  """
+  @spec decode_uri_component(String.Chars.t()) :: String.t()
+  def decode_uri_component(value), do: value |> uri_text() |> URICoding.decode(:none)
+
+  @doc """
+  Decodes a complete URI, as `decodeURI(encodedURI)` of ECMAScript.
+
+  As `decode_uri_component/1`, but the escapes of the characters `; / ? : @
+  & = + $ , #` stay: they do not separate the parts of the URI.
+
+  ## Examples
+
+      iex> Web.decode_uri("https://example.com/a%20b%2Fc")
+      "https://example.com/a b%2Fc"
+  """
+  @spec decode_uri(String.Chars.t()) :: String.t()
+  def decode_uri(value), do: value |> uri_text() |> URICoding.decode(:reserved)
+
+  # ToString of ECMAScript.
+  defp uri_text(nil), do: "null"
+  defp uri_text(value), do: to_string(value)
 
   @doc """
   Encodes a string as Base64, as `btoa(data)` of the HTML Standard.

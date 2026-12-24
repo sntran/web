@@ -3,6 +3,8 @@ defmodule WebTest do
   use ExUnitProperties
   import Web, only: [await: 1]
 
+  alias Web.Internal.Names
+
   doctest Web
   doctest Web.AbortController
   doctest Web.AbortSignal
@@ -136,6 +138,108 @@ defmodule WebTest do
 
     use Web
     assert await(Promise.resolve(1)) == 1
+  end
+
+  # The names that `use Web` gives are the documented API: a new module or a
+  # new function must be in the list.
+  test "use Web has an alias for each module, and imports each function" do
+    {modules, functions} = Names.select!([])
+    {:ok, all} = :application.get_key(:web, :modules)
+
+    documented =
+      for module <- all,
+          match?([_web, _name], Module.split(module)),
+          documented?(module),
+          do: module
+
+    assert Enum.sort(modules) == Enum.sort(documented -- [Web.SyntaxError])
+
+    {:docs_v1, _, _, _, _, _, docs} = Code.fetch_docs(Web)
+
+    documented =
+      for {{kind, name, arity}, _, _, doc, _} <- docs,
+          kind in [:function, :macro] and doc != :hidden,
+          do: {name, arity}
+
+    # The functions of a plug and of a supervisor have no place in a module
+    # that uses `Web`.
+    other = [call: 2, child_spec: 1, init: 1]
+    imports = Keyword.new(functions)
+    assert (documented -- other) -- imports[Web] == []
+    exports = Web.__info__(:functions) ++ Web.__info__(:macros)
+    assert imports[Web] -- exports == []
+    assert imports[Web.DSL] == [new: 2]
+  end
+
+  defp documented?(module) do
+    {:docs_v1, _, _, _, doc, _, _} = Code.fetch_docs(module)
+    doc != :hidden
+  end
+
+  describe "the options of use Web" do
+    defmodule ExceptFile do
+      use Web, except: [File, Web.Request, fetch: 1]
+
+      def names, do: {File, Request, Response}
+      def fetch(input), do: {:own, input}
+      def run, do: {fetch("a"), await(1)}
+    end
+
+    defmodule OnlySome do
+      use Web, only: [Response, Web.Headers, await: 1, new: 2]
+
+      def names, do: {File, Request, Response, Headers}
+      def run, do: await(new(Response, "a")).status
+    end
+
+    test ":except removes names, and :only gives no other name" do
+      assert ExceptFile.names() == {File, Request, Web.Response}
+      assert ExceptFile.run() == {{:own, "a"}, 1}
+      assert OnlySome.names() == {File, Request, Web.Response, Web.Headers}
+      assert OnlySome.run() == 200
+    end
+
+    test "do not change the behaviour" do
+      for module <- [ExceptFile, OnlySome] do
+        assert [Web] in Keyword.get_values(module.module_info(:attributes), :behaviour)
+      end
+    end
+
+    test "give no warning, and no function that is not in the list" do
+      code = """
+      defmodule WebTest.NoNames do
+        use Web, only: []
+        def run, do: fetch("data:,a")
+      end
+      """
+
+      {error, diagnostics} =
+        Code.with_diagnostics(fn ->
+          catch_error(Code.eval_string(code))
+        end)
+
+      assert %CompileError{} = error
+      assert Enum.map(diagnostics, & &1.severity) == [:error]
+      assert hd(diagnostics).message =~ "undefined function fetch/1"
+
+      code = "defmodule WebTest.Unused, do: use(Web, except: [File])"
+      assert {_module, []} = Code.with_diagnostics(fn -> Code.eval_string(code) end)
+    end
+
+    test "raise ArgumentError for a name and for a form that is not valid" do
+      for {options, message} <- [
+            {"only: [Nothing]", ~r/The option :only .* give: Nothing/},
+            {"except: [SyntaxError]", ~r/The option :except .* give: SyntaxError/},
+            {"only: [fetch: 9]", ~r/The option :only .* give: \{:fetch, 9\}/},
+            {"only: [:fetch]", ~r/The option :only .* give: :fetch/},
+            {"only: File", ~r/must be `only: names` or `except: names`/},
+            {"only: [File], except: [Blob]", ~r/must be `only: names` or `except: names`/},
+            {"other: [File]", ~r/must be `only: names` or `except: names`.*got: \[other:/},
+            {":all", ~r/must be `only: names` or `except: names`.*got: :all/}
+          ] do
+        assert_raise ArgumentError, message, fn -> Code.eval_string("use Web, #{options}") end
+      end
+    end
   end
 
   test "use Web aliases the public Web modules" do

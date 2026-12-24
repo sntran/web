@@ -3,8 +3,9 @@ defmodule Web.Crypto do
   Random values and the operations of the Web Cryptography API, as the
   global `crypto` and its interface `Crypto`.
 
-  `get_random_values/1` and `random_uuid/0` use the random generator of
-  OpenSSL (`:crypto.strong_rand_bytes/1`): the values are good for keys.
+  `get_random_values/1`, `random_uuid/0`, and `random_uuidv7/0` use the
+  random generator of OpenSSL (`:crypto.strong_rand_bytes/1`): the values of
+  `get_random_values/1` are good for keys.
   `subtle/0` gives `%Web.SubtleCrypto{}`: the functions of
   `Web.SubtleCrypto` do the operations.
 
@@ -97,10 +98,45 @@ defmodule Web.Crypto do
   """
   @spec random_uuid() :: String.t()
   def random_uuid do
-    <<a::48, _version::4, b::12, _variant::2, c::62>> = :crypto.strong_rand_bytes(16)
+    <<a::48, b::12, c::62, _unused::6>> = :crypto.strong_rand_bytes(16)
+    serialize(a, 4, b, c)
+  end
 
+  @doc """
+  Returns a new UUID of version 7 (RFC 9562), as `randomUUIDv7()`: 36
+  characters in lower case.
+
+  The first 48 bits are the time of the system in milliseconds since the Unix
+  epoch, and 74 bits are random. Thus the values sort by the time of their
+  calls, which is good for the key of a table of a database. The sequence of
+  two values of the same millisecond is random, and a change of the time of
+  the system changes the sequence. Each reader of the value sees its time: use
+  `random_uuid/0` when the time is private.
+
+  The Web Cryptography API does not have this function yet: it is a proposal
+  (issue 561 of the API), and Node.js has it in `node:crypto`. The name can
+  change with the proposal.
+
+  ## Examples
+
+      iex> uuid = Web.Crypto.random_uuidv7()
+      iex> {String.length(uuid), String.at(uuid, 14)}
+      {36, "7"}
+      iex> <<time::48, _random::80>> = uuid |> String.replace("-", "") |> Base.decode16!(case: :lower)
+      iex> abs(System.system_time(:millisecond) - time) < 60_000
+      true
+  """
+  @spec random_uuidv7() :: String.t()
+  def random_uuidv7 do
+    <<b::12, c::62, _unused::6>> = :crypto.strong_rand_bytes(10)
+    serialize(System.system_time(:millisecond), 7, b, c)
+  end
+
+  # The fields of RFC 9562: 48 bits, the version, 12 bits, the variant, and 62
+  # bits.
+  defp serialize(a, version, b, c) do
     <<p1::binary-8, p2::binary-4, p3::binary-4, p4::binary-4, p5::binary-12>> =
-      Base.encode16(<<a::48, 4::4, b::12, 2::2, c::62>>, case: :lower)
+      Base.encode16(<<a::48, version::4, b::12, 2::2, c::62>>, case: :lower)
 
     Enum.join([p1, p2, p3, p4, p5], "-")
   end

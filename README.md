@@ -2042,7 +2042,10 @@ Navigator.user_agent()
 
 `Web.Crypto` is the global `crypto` of the Web Cryptography API:
 `get_random_values/1` and `random_uuid/0` use the random generator of
-OpenSSL. The functions of `Web.SubtleCrypto` are the operations of
+OpenSSL. `random_uuidv7/0` gives a UUID of version 7, whose first bits are
+the time: the values sort by their time, for example as the keys of a table.
+It is a proposal for the API (issue 561), and its name can change. The
+functions of `Web.SubtleCrypto` are the operations of
 `crypto.subtle`. Each operation runs in the calling process, with `:crypto`
 and `:public_key` of Erlang/OTP, and returns a settled `Web.Promise`: the
 promise has no process. A `Web.CryptoKey` is a value. Its key material does

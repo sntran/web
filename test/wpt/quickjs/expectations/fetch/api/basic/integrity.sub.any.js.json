@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Empty string integrity for opaque response": "runner: the server of the run has no HTTPS port"
+  }
+}

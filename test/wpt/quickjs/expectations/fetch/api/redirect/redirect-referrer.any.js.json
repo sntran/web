@@ -1,0 +1,31 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Cross origin redirection, empty init, no-referrer-when-downgrade redirect header ": "scope: a library has no document, thus no URL for the header Referer",
+    "Cross origin redirection, empty init, origin redirect header ": "scope: a library has no document, thus no URL for the header Referer",
+    "Cross origin redirection, empty init, origin-when-cross-origin redirect header ": "scope: a library has no document, thus no URL for the header Referer",
+    "Cross origin redirection, empty init, strict-origin redirect header ": "scope: a library has no document, thus no URL for the header Referer",
+    "Cross origin redirection, empty init, strict-origin-when-cross-origin redirect header ": "scope: a library has no document, thus no URL for the header Referer",
+    "Cross origin redirection, empty init, unsafe-url redirect header ": "scope: a library has no document, thus no URL for the header Referer",
+    "Cross origin redirection, empty redirect header, no-referrer-when-downgrade init ": "scope: a library has no document, thus no URL for the header Referer",
+    "Cross origin redirection, empty redirect header, origin init ": "scope: a library has no document, thus no URL for the header Referer",
+    "Cross origin redirection, empty redirect header, origin-when-cross-origin init ": "scope: a library has no document, thus no URL for the header Referer",
+    "Cross origin redirection, empty redirect header, strict-origin init ": "scope: a library has no document, thus no URL for the header Referer",
+    "Cross origin redirection, empty redirect header, strict-origin-when-cross-origin init ": "scope: a library has no document, thus no URL for the header Referer",
+    "Cross origin redirection, empty redirect header, unsafe-url init ": "scope: a library has no document, thus no URL for the header Referer",
+    "Same origin redirection, empty init, no-referrer-when-downgrade redirect header ": "scope: a library has no document, thus no URL for the header Referer",
+    "Same origin redirection, empty init, origin redirect header ": "scope: a library has no document, thus no URL for the header Referer",
+    "Same origin redirection, empty init, origin-when-cross-origin redirect header ": "scope: a library has no document, thus no URL for the header Referer",
+    "Same origin redirection, empty init, same-origin redirect header ": "scope: a library has no document, thus no URL for the header Referer",
+    "Same origin redirection, empty init, strict-origin redirect header ": "scope: a library has no document, thus no URL for the header Referer",
+    "Same origin redirection, empty init, strict-origin-when-cross-origin redirect header ": "scope: a library has no document, thus no URL for the header Referer",
+    "Same origin redirection, empty init, unsafe-url redirect header ": "scope: a library has no document, thus no URL for the header Referer",
+    "Same origin redirection, empty redirect header, no-referrer-when-downgrade init ": "scope: a library has no document, thus no URL for the header Referer",
+    "Same origin redirection, empty redirect header, origin init ": "scope: a library has no document, thus no URL for the header Referer",
+    "Same origin redirection, empty redirect header, origin-when-cross-origin init ": "scope: a library has no document, thus no URL for the header Referer",
+    "Same origin redirection, empty redirect header, same-origin init ": "scope: a library has no document, thus no URL for the header Referer",
+    "Same origin redirection, empty redirect header, strict-origin init ": "scope: a library has no document, thus no URL for the header Referer",
+    "Same origin redirection, empty redirect header, strict-origin-when-cross-origin init ": "scope: a library has no document, thus no URL for the header Referer",
+    "Same origin redirection, empty redirect header, unsafe-url init ": "scope: a library has no document, thus no URL for the header Referer"
+  }
+}

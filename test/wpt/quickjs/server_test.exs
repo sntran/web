@@ -39,7 +39,8 @@ defmodule Web.WPT.QuickJS.ServerTest do
     "dir/file.js" => "x",
     "dir/file.js.headers" => "X-File: 2\nContent-Type: text/x-test\n",
     "dir/subbed.txt" => "y",
-    "dir/subbed.txt.sub.headers" => "X-Port: {{ports[http][0]}}\n"
+    "dir/subbed.txt.sub.headers" => "X-Port: {{ports[http][0]}}\n",
+    "dir/raw.asis" => "HTTP/1.1 280 HELLO\nfoo: 1\nfoo: 2\n"
   }
 
   defp start_server(files \\ @files) do
@@ -435,6 +436,15 @@ defmodule Web.WPT.QuickJS.ServerTest do
       assert parse(rest).body == "This is a test document\n"
     end
 
+    test "gives the bytes of an .asis file with no change, and closes the connection" do
+      server = start_server()
+
+      assert exchange(server, "GET /dir/raw.asis HTTP/1.1\r\n\r\n") ==
+               "HTTP/1.1 280 HELLO\nfoo: 1\nfoo: 2\n"
+
+      assert get(server, "/dir/none.asis").status_line == "HTTP/1.1 404 Not Found"
+    end
+
     test "closes each connection of an HTTPS port" do
       server = start_server()
       assert exchange(server, "GET / HTTP/1.1\r\n\r\n", hd(server.ports["https"])) == ""
@@ -476,6 +486,16 @@ defmodule Web.WPT.QuickJS.ServerTest do
       assert {:ok, [{127, 0, 0, 1} | _rest]} = :inet.getaddrs(~c"localhost", :inet)
       assert [:file | _rest] = :inet_db.res_option(:lookup)
       assert Server.origin(server) == "http://web-platform.test:#{hd(server.ports["http"])}"
+    end
+
+    # A machine can have a proxy in its environment variables: the requests to
+    # the server of a run must not go to it.
+    test "gives the hosts of WPT no proxy" do
+      _server = start_server()
+      hosts = "no_proxy" |> System.get_env() |> String.split(",")
+
+      assert Enum.count(hosts, &(&1 == "web-platform.test")) == 1
+      assert Enum.count(hosts, &(&1 == "not-web-platform.test")) == 1
     end
   end
 
@@ -580,6 +600,113 @@ defmodule Web.WPT.QuickJS.ServerTest do
 
       assert header(get(server, url), "location") =~ ~r/&count=2$/
       assert header(get(server, url <> "&simple"), "location") == "/a?b=1"
+    end
+
+    test "redirect-empty-location.py gives an empty location" do
+      server = start_server()
+      path = "/fetch/api/resources/redirect-empty-location.py"
+
+      assert get(server, path).status_line == "HTTP/1.1 302 Found"
+      response = get(server, path <> "?status=308")
+      assert response.status_line =~ "HTTP/1.1 308 "
+      assert header(response, "location") == ""
+    end
+
+    test "method.py gives the method, the entity headers, and the body" do
+      server = start_server()
+
+      response =
+        exchange(
+          server,
+          "PUT /fetch/api/resources/method.py?cors HTTP/1.1\r\nContent-Length: 2\r\n" <>
+            "Content-Language: en\r\nConnection: close\r\n\r\nab"
+        )
+        |> parse()
+
+      assert response.body == "ab"
+      assert header(response, "x-request-method") == "PUT"
+      assert header(response, "x-request-content-length") == "2"
+      assert header(response, "x-request-content-language") == "en"
+      assert header(response, "x-request-content-type") == "NO"
+      assert header(response, "access-control-allow-origin") == "*"
+
+      response = get(server, "/fetch/api/resources/method.py")
+      assert header(response, "x-request-method") == "GET"
+      assert header(response, "access-control-allow-origin") == nil
+    end
+
+    test "clean-stash.py takes the value of its own path" do
+      server = start_server()
+      key = "0f2a3c4d-5e6f-4a8b-9c0d-1e2f3a4b5c6d"
+      path = "/fetch/api/resources/clean-stash.py"
+      request = %Web.Test.QuickJS.Server.Request{path: path, server: server}
+      :ok = Server.stash_put(request, key, false)
+
+      assert get(server, "#{path}?token=#{key}").body == "1"
+      assert get(server, "#{path}?token=#{key}").body == "0"
+    end
+
+    test "fetch/api/resources/cache.py gives the status 304 for its tag" do
+      server = start_server()
+      response = get(server, "/fetch/api/resources/cache.py")
+      assert response.status_line == "HTTP/1.1 200 OK"
+      assert response.body == "lorem ipsum dolor sit amet"
+      assert header(response, "x-http-status") == nil
+
+      etag = header(response, "etag")
+      response = get(server, "/fetch/api/resources/cache.py", [{"If-None-Match", etag}])
+      assert response.status_line == "HTTP/1.1 304 Not Modified"
+      assert header(response, "x-http-status") == "304"
+    end
+
+    test "bad-chunk-encoding.py gives correct chunks, then bytes that are not a chunk" do
+      server = start_server()
+      response = get(server, "/fetch/api/resources/bad-chunk-encoding.py?ms=1&count=2")
+
+      assert header(response, "transfer-encoding") == "chunked"
+      assert response.body == "a\r\nTEST_CHUNK\r\na\r\nTEST_CHUNK\r\ngarbage"
+    end
+
+    test "echo-headers.py and parse-headers.py give header fields with no change" do
+      server = start_server()
+
+      assert get(server, "/xhr/resources/echo-headers.py", [{"X-aB", "1, 2"}]).body ==
+               "Host: web-platform.test:#{hd(server.ports["http"])}\nX-aB: 1, 2\n" <>
+                 "Connection: close\n\n"
+
+      response = get(server, "/xhr/resources/parse-headers.py?my-custom-header=x%00x")
+      assert header(response, "my-custom-header") == "x\0x"
+      response = get(server, "/xhr/resources/parse-headers.py")
+      assert header(response, "my-custom-header") == nil
+    end
+
+    test "network-partition-key.py counts the requests and the connections of a key" do
+      server = start_server()
+      dir = "/fetch/connection-pool/resources/"
+      query = "?dispatch=check_partition&uuid=0f2a3c4d-5e6f-4a8b-9c0d-1e2f3a4b5c6d"
+      url = dir <> "network-partition-key.py" <> query
+
+      assert get(server, url <> "&partition_id=a").body == "ok"
+
+      response = get(server, url <> "&partition_id=b&status=421&addcounter=true")
+      assert response.status_line == "HTTP/1.1 421 OK"
+
+      assert response.body ==
+               "ok. Request was sent 2 times. 2 connections were created."
+
+      # Two partitions on one connection.
+      requests =
+        for partition <- ["a", "b"],
+            do: "GET #{url}&partition_id=#{partition} HTTP/1.1\r\nOrigin: null\r\n"
+
+      response =
+        exchange(server, Enum.join(requests, "\r\n") <> "Connection: close\r\n\r\n")
+
+      assert response =~ "Access-Control-Allow-Origin: null"
+      assert String.ends_with?(response, "\r\n\r\nMultiple partition IDs used on a socket")
+
+      for path <- [dir <> "none.py", "/xhr/resources/none.py"],
+          do: assert(get(server, path).status_line == "HTTP/1.1 404 Not Found")
     end
 
     test "infinite-slow-response.py ends when the abort key is in the stash" do

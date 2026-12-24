@@ -1,0 +1,27 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Fetch with Chicken": "scope: a library has no document, thus no origin and no header Origin",
+    "Fetch with Chicken with body": "scope: a library has no document, thus no origin and no header Origin",
+    "Fetch with POST and mode \"no-cors\" needs an Origin header": "scope: a library has no document, thus no origin and no header Origin",
+    "Fetch with POST and mode \"same-origin\" needs an Origin header": "scope: a library has no document, thus no origin and no header Origin",
+    "Fetch with POST with ArrayBuffer body": "scope: a library has no document, thus no origin and no header Origin",
+    "Fetch with POST with Blob body": "scope: a library has no document, thus no origin and no header Origin",
+    "Fetch with POST with Blob body with mime type": "scope: a library has no document, thus no origin and no header Origin",
+    "Fetch with POST with DataView body": "scope: a library has no document, thus no origin and no header Origin",
+    "Fetch with POST with Float16Array body": "scope: a library has no document, thus no origin and no header Origin",
+    "Fetch with POST with Float32Array body": "scope: a library has no document, thus no origin and no header Origin",
+    "Fetch with POST with Float64Array body": "scope: a library has no document, thus no origin and no header Origin",
+    "Fetch with POST with FormData body": "scope: a library has no document, thus no origin and no header Origin",
+    "Fetch with POST with Int8Array body": "scope: a library has no document, thus no origin and no header Origin",
+    "Fetch with POST with URLSearchParams body": "scope: a library has no document, thus no origin and no header Origin",
+    "Fetch with POST with Uint8Array body": "scope: a library has no document, thus no origin and no header Origin",
+    "Fetch with POST with text body": "scope: a library has no document, thus no origin and no header Origin",
+    "Fetch with POST without body": "scope: a library has no document, thus no origin and no header Origin",
+    "Fetch with PUT and mode \"same-origin\" needs an Origin header": "scope: a library has no document, thus no origin and no header Origin",
+    "Fetch with PUT with body": "scope: a library has no document, thus no origin and no header Origin",
+    "Fetch with PUT without body": "scope: a library has no document, thus no origin and no header Origin",
+    "Fetch with TacO and mode \"cors\" needs an Origin header": "scope: a library has no document, thus no origin and no header Origin",
+    "Fetch with TacO and mode \"same-origin\" needs an Origin header": "scope: a library has no document, thus no origin and no header Origin"
+  }
+}

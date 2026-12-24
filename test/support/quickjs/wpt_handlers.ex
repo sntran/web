@@ -25,6 +25,11 @@ defmodule Web.Test.QuickJS.Handlers do
   def handle("service-workers/cache-storage/resources/" <> name, request, response),
     do: cache_storage(name, request, response)
 
+  def handle("xhr/resources/" <> name, request, response), do: xhr(name, request, response)
+
+  def handle("fetch/connection-pool/resources/" <> name, request, response),
+    do: connection_pool(name, request, response)
+
   def handle(path, %Request{} = request, %Response{} = response) do
     case path do
       "fetch/api/resources/" <> name -> fetch(name, request, response)
@@ -32,11 +37,15 @@ defmodule Web.Test.QuickJS.Handlers do
       "resource-timing/resources/" <> name -> resource_timing(name, request, response)
       "eventsource/resources/" <> name -> event_source(name, request, response)
       "common/redirect.py" -> common_redirect(request, response)
-      "xhr/resources/content-in-chunks.py" -> content_in_chunks(request, response)
       "websockets/resources/accept-handshake.py" -> accept_handshake(request, response)
       _other -> :not_found
     end
   end
+
+  defp xhr("content-in-chunks.py", request, response), do: content_in_chunks(request, response)
+  defp xhr("echo-headers.py", request, response), do: echo_headers(request, response)
+  defp xhr("parse-headers.py", request, response), do: parse_headers(request, response)
+  defp xhr(_name, _request, _response), do: :not_found
 
   # ---------------------------------------------------------------------------
   # service-workers/cache-storage/resources/
@@ -221,6 +230,84 @@ defmodule Web.Test.QuickJS.Handlers do
   # redirect.py: a redirect to `location`, with the count of the redirects
   # in the stash for `token`.
   defp fetch("redirect.py", request, response), do: redirect(request, response)
+
+  # redirect-empty-location.py: a redirect with the status of the query and
+  # an empty `Location`.
+  defp fetch("redirect-empty-location.py", request, response) do
+    status = request |> Request.first("status", "302") |> String.to_integer()
+    {response, {status, [{"Location", ""}], ""}}
+  end
+
+  # method.py: the method and the entity headers of the request, and its
+  # body.
+  defp fetch("method.py", request, response) do
+    cors =
+      if Request.has?(request, "cors"),
+        do: [
+          {"Access-Control-Allow-Origin", "*"},
+          {"Access-Control-Allow-Credentials", "true"},
+          {"Access-Control-Allow-Methods", "GET, POST, PUT, FOO"},
+          {"Access-Control-Allow-Headers", "x-test, x-foo"},
+          {"Access-Control-Expose-Headers", "x-request-method"}
+        ],
+        else: []
+
+    headers =
+      for name <- ~w(type length encoding language location),
+          do: {"x-request-content-" <> name, Request.header(request, "content-" <> name, "NO")}
+
+    {response, {cors ++ [{"x-request-method", request.method} | headers], request.body}}
+  end
+
+  # clean-stash.py: "1" when the stash had a value for `token`, or "0".
+  defp fetch("clean-stash.py", request, response) do
+    value = Server.stash_take(request, Request.first(request, "token"))
+    {response, if(value == nil, do: "0", else: "1")}
+  end
+
+  # cache.py: a text with an `ETag`, or the status 304 for a request with
+  # this tag in `If-None-Match`.
+  defp fetch("cache.py", request, response) do
+    etag = ~S("123abc")
+
+    if Request.header(request, "If-None-Match") == etag do
+      response = Response.set_header(response, "X-HTTP-STATUS", 304)
+      {Response.status(response, 304, "Not Modified"), ""}
+    else
+      response =
+        response
+        |> Response.status(200, "OK")
+        |> Response.set_header("ETag", etag)
+        |> Response.set_header("Content-Type", "text/plain")
+
+      {response, "lorem ipsum dolor sit amet"}
+    end
+  end
+
+  # bad-chunk-encoding.py: `count` correct chunks, then bytes that are not a
+  # chunk, with a delay of `ms` between them.
+  defp fetch("bad-chunk-encoding.py", request, response) do
+    delay = request |> Request.first("ms", "1000") |> number() |> round()
+    count = request |> Request.first("count", "50") |> String.to_integer()
+
+    Process.sleep(delay)
+
+    response =
+      response
+      |> Response.set_header("Transfer-Encoding", "chunked")
+      |> Response.write_status_headers()
+
+    Process.sleep(delay)
+
+    response =
+      Enum.reduce(1..count//1, response, fn _index, acc ->
+        {_ok, acc} = Response.write_content(acc, "a\r\nTEST_CHUNK\r\n")
+        Process.sleep(delay)
+        acc
+      end)
+
+    response |> Response.write_content("garbage") |> elem(1)
+  end
 
   defp fetch(_name, _request, _response), do: :not_found
 
@@ -493,6 +580,88 @@ defmodule Web.Test.QuickJS.Handlers do
 
   defp set_present(response, _name, nil), do: response
   defp set_present(response, name, value), do: Response.set_header(response, name, value)
+
+  # ---------------------------------------------------------------------------
+  # xhr/resources/
+  # ---------------------------------------------------------------------------
+
+  # echo-headers.py: the header lines of the request as the server got them,
+  # as `str(request.raw_headers)` of Python. The connection then closes.
+  defp echo_headers(request, response) do
+    lines = Enum.map(request.headers, fn {name, value} -> [name, ": ", value, "\n"] end)
+    content = IO.iodata_to_binary([lines, "\n"])
+
+    response =
+      response
+      |> Response.set_header("Content-Type", "text/plain")
+      |> Response.set_header("Content-Length", byte_size(content))
+      |> Response.set_header("Connection", "close")
+      |> Response.write_status_headers()
+
+    {_ok, response} = Response.write_raw(response, content)
+    %{response | close: true}
+  end
+
+  # parse-headers.py: the header `My-Custom-Header` with the bytes of the
+  # query.
+  defp parse_headers(request, response) do
+    case Request.first(request, "my-custom-header", nil) do
+      nil -> {response, ""}
+      value -> {Response.set_header(response, "My-Custom-Header", value), ""}
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # fetch/connection-pool/resources/
+  # ---------------------------------------------------------------------------
+
+  # network-partition-key.py: the server keeps the partition of each
+  # connection, and counts the requests and the connections of `uuid`. The
+  # handler has only the dispatch "check_partition", and it is not for two
+  # requests at the same time.
+  defp connection_pool("network-partition-key.py", request, response) do
+    "check_partition" = Request.first(request, "dispatch")
+    uuid = Request.first(request, "uuid")
+    partition = Request.first(request, "partition_id")
+    {:ok, connection} = :inet.peername(response.socket)
+
+    state =
+      Server.stash_take(request, uuid) || %{failed: false, requests: 0, connections: %{}}
+
+    known = Map.get(state.connections, connection, partition)
+
+    state = %{
+      failed: state.failed or known != partition,
+      requests: state.requests + 1,
+      connections: Map.put(state.connections, connection, partition)
+    }
+
+    :ok = Server.stash_put(request, uuid, state)
+
+    body =
+      cond do
+        state.failed ->
+          "Multiple partition IDs used on a socket"
+
+        Request.first(request, "addcounter", "") != "" ->
+          "ok. Request was sent #{state.requests} times. " <>
+            "#{map_size(state.connections)} connections were created."
+
+        true ->
+          "ok"
+      end
+
+    response =
+      response
+      |> Response.set_header("Cache-Control", "no-store")
+      |> set_present("Access-Control-Allow-Origin", Request.header(request, "Origin"))
+      |> Response.status(request |> Request.first("status", "200") |> String.to_integer(), "OK")
+      |> Response.set_header("Content-Type", "text/plain")
+
+    {response, body}
+  end
+
+  defp connection_pool(_name, _request, _response), do: :not_found
 
   # ---------------------------------------------------------------------------
   # resource-timing/resources/

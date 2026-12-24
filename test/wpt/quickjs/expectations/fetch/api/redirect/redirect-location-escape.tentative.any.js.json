@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Redirect to invalid UTF-8": "library: a redirect to a location that is not UTF-8 is a network error"
+  }
+}

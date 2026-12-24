@@ -1,0 +1,7 @@
+{
+  "harness": "OK",
+  "failures": {
+    "original => remote => original with mode: \"cors\"": "scope: a library has no document, thus no origin and no header Origin",
+    "original => remote => original with mode: \"no-cors\"": "scope: a library has no document, thus no origin and no header Origin"
+  }
+}

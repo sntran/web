@@ -20,7 +20,8 @@ defmodule Web.Test.QuickJS.Server do
   #     `websocket-h3-https` are the HTTPS port that closes each
   #     connection.
   #   * A path that ends with `.py` goes to the handler of that file in
-  #     Elixir: see `Web.Test.QuickJS.Handlers`. Each other path is a file
+  #     Elixir: see `Web.Test.QuickJS.Handlers`. A path that ends with
+  #     `.asis` is a file with the whole response. Each other path is a file
   #     of WPT at the pinned commit, from the cache of the tests
   #     (`Web.Platform.Test.tree_file/1`), with its `.headers` files, the
   #     substitution of a `.sub.` file, and the pipes of the query: see
@@ -213,15 +214,31 @@ defmodule Web.Test.QuickJS.Server do
   `:inet_db`, and puts the method `file` first in the lookup order. The
   method `file` also reads the hosts file of the system, as the native
   lookup does. One time for the VM: a second call changes nothing.
+
+  A machine can have a proxy in its environment variables, for example
+  `HTTPS_PROXY`. The library uses it, but the server of a run is on this
+  machine. Thus the function also adds the hosts of WPT to the variable
+  `no_proxy` of the VM.
   """
   def hosts! do
     names = Enum.map(host_names(), &String.to_charlist/1)
     :ok = :inet_db.add_host({127, 0, 0, 1}, names)
+    no_proxy!()
 
     case :inet_db.res_option(:lookup) do
       [:file | _rest] -> :ok
       lookup -> :ok = :inet_db.set_lookup([:file | lookup -- [:file]])
     end
+  end
+
+  # An entry of the list is also for each subdomain of its host.
+  defp no_proxy! do
+    list = System.get_env("no_proxy") || System.get_env("NO_PROXY") || ""
+    entries = String.split(list, ",", trim: true)
+    hosts = [@host, @alt_host]
+
+    unless hosts -- entries == [],
+      do: System.put_env("no_proxy", Enum.join(Enum.uniq(entries ++ hosts), ","))
   end
 
   # ---------------------------------------------------------------------------
@@ -599,6 +616,7 @@ defmodule Web.Test.QuickJS.Server do
     cond do
       String.contains?(path, "..") -> Response.set_error(response, 404)
       String.ends_with?(path, ".py") -> python(path, request, response)
+      String.ends_with?(path, ".asis") -> as_is(path, request, response)
       true -> file(path, request, response)
     end
   end
@@ -652,6 +670,19 @@ defmodule Web.Test.QuickJS.Server do
       headers: request.headers,
       file: request.server.read
     }
+  end
+
+  # `AsIsHandler` of `wptserve`: the bytes of the file are the whole response,
+  # with its status line and its headers. The connection then closes.
+  defp as_is(path, request, response) do
+    case request.server.read.(path) do
+      {:ok, bytes} ->
+        {_ok, response} = Response.write_raw(response, bytes)
+        %{response | close: true}
+
+      :error ->
+        Response.set_error(response, 404)
+    end
   end
 
   # A file of WPT, with the headers of its `.headers` files, and its pipes.

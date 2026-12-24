@@ -224,8 +224,8 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   """
   @spec start(Web.Request.t()) :: :ok | {:error, term()}
   def start(%Web.Request{} = request) do
-    headers = request_headers(request.headers, request.cache, request.options[:priority])
     body = request_body(request)
+    headers = request_headers(request, body)
 
     with {:ok, headers, framing} <- Fields.check(headers, body),
          do: start(request, headers, body, framing)
@@ -1836,10 +1836,21 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   # specifies.
   defp request_chunk(chunk), do: Bytes.to_binary!(chunk, "The request body")
 
-  # The headers that "HTTP-network-or-cache fetch" of the Fetch Standard
-  # adds to the request, in the sequence of its steps.
+  # The headers that the steps "fetch" and "HTTP-network-or-cache fetch" of
+  # the Fetch Standard add to the request, in their sequence.
   #
-  # First the default `User-Agent` value: "If httpRequest's header list
+  # First the header `Accept` of the steps "fetch": "If request's header list
+  # does not contain `Accept`, then: Let value be `*/*`". The Standard has a
+  # different value for some destinations, but the destination of each
+  # `Web.Request` is the empty string.
+  #
+  # Then the length of a request with no body: "If httpRequest's body is null
+  # and httpRequest's method is `POST` or `PUT`, then set
+  # contentLengthHeaderValue to `0`". Some servers refuse such a request with
+  # no length (411). The encoders of the two protocols add the length of a
+  # body.
+  #
+  # Then the default `User-Agent` value: "If httpRequest's header list
   # does not contain `User-Agent`, then user agents should append
   # (`User-Agent`, default `User-Agent` value)". The step is here for
   # HTTP/1.1 and HTTP/2: thus the two protocols send the same value.
@@ -1855,12 +1866,14 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   #
   # The priority of the request is not a step of "HTTP-network-or-cache
   # fetch": see `priority_header/2`.
-  defp request_headers(headers, cache, priority) do
+  defp request_headers(request, body) do
     headers =
-      headers
+      request.headers
+      |> put_new_header("accept", "*/*")
+      |> length_header(request.method, body)
       |> put_new_header("user-agent", HTTP.user_agent())
-      |> cache_headers(cache)
-      |> priority_header(priority)
+      |> cache_headers(request.cache)
+      |> priority_header(request.options[:priority])
 
     headers =
       cond do
@@ -1876,6 +1889,11 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
     Web.Headers.to_list(headers)
   end
+
+  defp length_header(headers, method, nil) when method in ["POST", "PUT"],
+    do: put_new_header(headers, "content-length", "0")
+
+  defp length_header(headers, _method, _body), do: headers
 
   @conditional_headers ~w(if-modified-since if-none-match if-unmodified-since if-match if-range)
 

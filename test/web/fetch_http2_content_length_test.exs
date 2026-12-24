@@ -173,8 +173,22 @@ defmodule Web.FetchHTTP2ContentLengthTest do
     end
   end
 
-  test "a request with no body has no `content-length` on HTTP/2", %{base: url} do
-    use_protocols([:http2])
-    assert answer(fetch(url), "") == {"HTTP/2", [], 0}
+  # "HTTP-network-or-cache fetch" of the Fetch Standard: only POST and PUT
+  # have the length 0.
+  test "a request with no body has a `content-length` only for POST and PUT", %{base: url} do
+    for {protocol, version} <- [http1: "HTTP/1.1", http2: "HTTP/2"] do
+      use_protocols([protocol])
+      assert answer(fetch(url), "") == {version, [], 0}
+
+      for method <- ["DELETE", "OPTIONS", "PATCH", "TEST"],
+          do: assert(answer(fetch(url, method: method), "") == {version, [], 0})
+
+      for method <- ["POST", "PUT", "post"] do
+        assert answer(fetch(url, method: method), "") == {version, ["0"], 0}
+
+        init = [method: method, headers: %{"Content-Length" => "0"}]
+        assert answer(fetch(url, init), "") == {version, ["0"], 0}
+      end
+    end
   end
 end

@@ -105,6 +105,39 @@ defmodule Web.FetchRulesTest do
     end
   end
 
+  # The steps "fetch" of the Fetch Standard.
+  describe "the header accept of the request" do
+    test "is */* when the request has no header accept", %{port: port} do
+      request = Request.new(url(port, "/echo"))
+
+      assert echo(await(Web.fetch(request))).headers["accept"] == "*/*"
+      assert Headers.get(request.headers, "accept") == nil
+
+      # Also after a redirect, with a body, and with other headers.
+      assert echo(await(Web.fetch(redirect(port, 307, "/echo")))).headers["accept"] == "*/*"
+
+      init = [method: "POST", body: "b", headers: %{"accept-language" => "en"}]
+      assert echo(await(Web.fetch(url(port, "/echo"), init))).headers["accept"] == "*/*"
+    end
+
+    test "keeps the value of the caller", %{port: port} do
+      for {name, value} <- [{"accept", "text/html"}, {"ACCEPT", "a/b, c/d"}, {"Accept", ""}] do
+        for url <- [url(port, "/echo"), redirect(port, 302, "/echo")] do
+          response = await(Web.fetch(url, headers: %{name => value}))
+          assert echo(response).headers["accept"] == value
+        end
+      end
+    end
+  end
+
+  # The length 0 goes with the method: a POST that becomes a GET has none.
+  test "a redirect of a POST with no body has the length of its new method", %{port: port} do
+    for {status, method, length} <- [{302, "GET", nil}, {303, "GET", nil}, {307, "POST", "0"}] do
+      echo = echo(await(Web.fetch(redirect(port, status, "/echo"), method: "POST")))
+      assert {echo.method, echo.headers["content-length"]} == {method, length}
+    end
+  end
+
   describe "a redirect changes the method" do
     test "301 and 302 change POST to GET and remove the body", %{port: port} do
       for status <- [301, 302] do

@@ -896,20 +896,23 @@ defmodule Web do
       range. The steps of the Standard apply also to a suffix length that
       is larger than the blob: `bytes=-15` of 10 bytes gives the last 5
       bytes and `Content-Range: bytes -5-9/10`.
-    - `about:` - `about:blank` gives the status 200, the header
-      `Content-Type: text/html;charset=utf-8`, and an empty body. Each
-      other `about:` URL gives a network error.
     - `data:` - the steps "data: URL processor" give the body and the header
       `Content-Type`: the MIME type of the URL, or
       `text/plain;charset=US-ASCII`. The body is percent-decoded, and a
       MIME type that ends with `;base64` gives the forgiving-base64 decode
       of the body. A URL with no `,` or with a body that is not valid
-      base64 gives a network error.
-    - `file:` and each other scheme, for example `tcp:` - a network error.
-      The fetch makes no connection. For a TCP connection with no HTTP, use
-      `connect/2`.
+      base64 gives a network error. The method `HEAD` gives a response with
+      no body.
+    - `about:`, `file:`, and each other scheme, for example `tcp:` - a
+      network error. The fetch makes no connection. The Standard has a
+      response for `about:blank`, but only for a navigation. For a TCP
+      connection with no HTTP, use `connect/2`.
 
   ## The header fields
+
+  A request of an `http:` or `https:` URL with no `Accept` gets the value
+  `*/*`, and a `POST` or a `PUT` with no body gets `Content-Length: 0`, as
+  the Fetch Standard specifies.
 
   A server runtime has no guard for the forbidden request-header names of
   the Fetch Standard, as Node.js and Deno. But a header field that changes
@@ -1219,7 +1222,6 @@ defmodule Web do
     do: ": the library cannot fetch a URL with the scheme #{inspect(scheme)}"
 
   defp fetch_error_detail(:bad_port), do: ": the port of the URL is a bad port"
-  defp fetch_error_detail(:about_url_not_blank), do: ": the only about: URL is about:blank"
   defp fetch_error_detail(:data_url_not_valid), do: ": the data: URL is not valid"
 
   defp fetch_error_detail(:timeout), do: ": the server did not answer in time"

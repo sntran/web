@@ -185,6 +185,7 @@ defmodule Web.FetchNghttp2Test do
                    ":authority" => ^authority,
                    "x-custom" => "value",
                    "authorization" => "Bearer secret",
+                   "accept" => "*/*",
                    "user-agent" => "web/" <> _version
                  } = fields
 

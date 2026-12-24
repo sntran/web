@@ -1,7 +1,6 @@
 defmodule Web.FetchSchemeTest do
   # The steps "scheme fetch" of the Fetch Standard for the schemes that need
-  # no network: `about:`, `data:`, and each scheme that the library does not
-  # fetch.
+  # no network: `data:`, and each scheme that the library does not fetch.
   use ExUnit.Case, async: true
   use ExUnitProperties
 
@@ -16,27 +15,6 @@ defmodule Web.FetchSchemeTest do
   defp network_error(promise) do
     assert %Web.TypeError{message: "fetch failed" <> detail} = catch_exit(await(promise))
     detail
-  end
-
-  describe "about:" do
-    test "about:blank gives an empty HTML response" do
-      for input <- ["about:blank", "about:blank#top", "about:blank?query", "ABOUT:blank"] do
-        response = await(fetch(input))
-
-        assert {response.status, response.status_text, response.ok} == {200, "OK", true}
-        assert Headers.get(response.headers, "content-type") == "text/html;charset=utf-8"
-        assert Enum.to_list(Headers.entries(response.headers)) |> length() == 1
-        assert response.type == "basic"
-        assert response.url == input |> String.downcase() |> String.split("#") |> hd()
-        assert body(response) == ""
-      end
-    end
-
-    test "each other about: URL gives a network error" do
-      for input <- ["about:config", "about:BLANK", "about:blank/", "about:"] do
-        assert network_error(fetch(input)) == ": the only about: URL is about:blank"
-      end
-    end
   end
 
   describe "data:" do
@@ -120,16 +98,36 @@ defmodule Web.FetchSchemeTest do
       assert body(response) == "X"
     end
 
+    # "If [...] request's method is `HEAD` [...], set internalResponse's body
+    # to null". The body does not match integrity metadata then: "If
+    # response's body is null, then run processBodyError".
+    test "the method HEAD gives a response with no body" do
+      response = await(fetch("data:text/plain,X", method: "HEAD"))
+
+      assert {response.status, response.status_text, response.body} == {200, "OK", nil}
+      assert Headers.get(response.headers, "content-type") == "text/plain"
+      assert body(response) == ""
+
+      integrity = "sha256-" <> Base.encode64(:crypto.hash(:sha256, "X"))
+      assert body(await(fetch("data:,X", integrity: integrity))) == "X"
+
+      assert network_error(fetch("data:,X", method: "HEAD", integrity: integrity)) ==
+               ": the response body does not match the integrity metadata"
+    end
+
     test "an aborted signal rejects with its reason" do
       signal = Web.AbortSignal.abort(:stop)
 
       assert catch_exit(await(fetch("data:,X", signal: signal))) == :stop
-      assert catch_exit(await(fetch("about:blank", signal: signal))) == :stop
+      assert catch_exit(await(fetch("file:///etc/hosts", signal: signal))) == :stop
     end
   end
 
   test "file: and each other scheme that the library does not fetch give a network error" do
     for {input, scheme} <- [
+          {"about:blank", "about:"},
+          {"about:blank#top", "about:"},
+          {"about:config", "about:"},
           {"file:///etc/hosts", "file:"},
           {"ftp://example.com/file", "ftp:"},
           {"ws://example.com/", "ws:"},

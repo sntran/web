@@ -1,23 +1,29 @@
 defmodule Web.Dispatcher.Scheme do
   @moduledoc false
 
-  # The dispatcher of `Web.fetch/2` for the schemes of the steps "scheme
-  # fetch" of the Fetch Standard that need no network:
+  # The dispatcher of `Web.fetch/2` for a scheme that needs no network and is
+  # not `blob:`:
   #
-  #   * `about:` - `about:blank` gives the status 200, the status text
-  #     `"OK"`, the header `Content-Type: text/html;charset=utf-8`, and an
-  #     empty body. Each other `about:` URL gives a network error.
-  #   * `data:` - the steps "data: URL processor" give the MIME type and the
-  #     body. The response has the status 200, the status text `"OK"`, and
-  #     the header `Content-Type` with the MIME type. A URL that the
-  #     processor refuses gives a network error.
+  #   * `data:` - the steps "data: URL processor" of the Fetch Standard give
+  #     the MIME type and the body. The response has the status 200, the
+  #     status text `"OK"`, and the header `Content-Type` with the MIME type.
+  #     A URL that the processor refuses gives a network error.
   #   * each other scheme that the library does not fetch, for example
   #     `file:`, gives a network error: "When in doubt, return a network
   #     error".
+  #   * `about:` also gives a network error, with `about:blank`. The steps
+  #     "scheme fetch" have a response for `about:blank`, but only a
+  #     navigation gets it. For the modes `"cors"` and `"same-origin"`, the
+  #     steps "main fetch" return a network error before "scheme fetch". For
+  #     the mode `"no-cors"`, they give an opaque response: the status 0, no
+  #     headers, and no body. The library has no origin, thus it has no
+  #     opaque responses. A network error tells the caller more, and it is
+  #     also the result of Node.js and Deno.
   #
   # A network error rejects the promise of `Web.fetch/2` with a
-  # `Web.TypeError`. The method and the body of the request have no effect.
-  # The URL of a response has no fragment.
+  # `Web.TypeError`. The method `HEAD` gives a response with no body. The
+  # other methods, and the body of the request, have no effect. The URL of a
+  # response has no fragment.
 
   @behaviour Web.Dispatcher
 
@@ -25,55 +31,48 @@ defmodule Web.Dispatcher.Scheme do
 
   @impl true
   @spec fetch(Web.Request.t()) :: {:ok, Web.Response.t()} | {:error, any()}
-  def fetch(%Web.Request{} = request), do: response(request.url)
+  def fetch(%Web.Request{} = request), do: response(request)
 
   @doc false
   # The promise of `Web.fetch/2`. The response is ready at once: the body is
-  # in the URL, or it is empty.
+  # in the URL.
   @spec __start__(Web.Request.t(), (term() -> term())) :: Web.Promise.t()
   def __start__(%Web.Request{} = request, rejection) when is_function(rejection, 1) do
-    case response(request.url) do
+    case response(request) do
       {:ok, response} -> Web.Promise.resolve(response)
       {:error, reason} -> Web.Promise.reject(rejection.(reason))
     end
   end
 
-  defp response(url) do
+  defp response(%Web.Request{url: url, method: method}) do
     case Web.URL.protocol(url) do
-      "about:" -> about_response(url)
-      "data:" -> data_response(url)
+      "data:" -> data_response(url, method)
       scheme -> {:error, {:scheme_not_supported, scheme}}
     end
   end
 
-  # "If request's current URL's path is the string "blank", then return a
-  # new response whose status message is `OK`, header list is
-  # « (`Content-Type`, `text/html;charset=utf-8`) », and body is the empty
-  # byte sequence as a body."
-  defp about_response(url) do
-    if Web.URL.pathname(url) == "blank" do
-      {:ok, ok_response(url, "text/html;charset=utf-8", "")}
-    else
-      {:error, :about_url_not_blank}
-    end
-  end
-
-  defp data_response(url) do
+  defp data_response(url, method) do
     case process_data_url(url) do
-      {:ok, mime_type, body} -> {:ok, ok_response(url, mime_type, body)}
-      :error -> {:error, :data_url_not_valid}
+      {:ok, mime_type, body} ->
+        {:ok,
+         Web.Response.__network__(
+           status: 200,
+           status_text: "OK",
+           headers: [{"content-type", mime_type}],
+           body: response_body(method, body),
+           url: serialize_without_fragment(url)
+         )}
+
+      :error ->
+        {:error, :data_url_not_valid}
     end
   end
 
-  defp ok_response(url, content_type, body) do
-    Web.Response.__network__(
-      status: 200,
-      status_text: "OK",
-      headers: [{"content-type", content_type}],
-      body: body,
-      url: serialize_without_fragment(url)
-    )
-  end
+  # The step of "main fetch" for each scheme: "If response is not a network
+  # error and [...] request's method is `HEAD` [...], set internalResponse's
+  # body to null".
+  defp response_body("HEAD", _body), do: nil
+  defp response_body(_method, body), do: body
 
   # The URL serializer with "exclude fragment" set to true.
   defp serialize_without_fragment(url), do: url |> Web.URL.hash("") |> Web.URL.href()

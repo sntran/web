@@ -170,6 +170,10 @@ defmodule Web.Request do
   string can also be an atom. The constructor ignores each other key, as
   WebIDL specifies for a dictionary.
 
+  The request keeps the values of `:referrer` and `:referrer_policy`, but
+  `Web.fetch/2` does not make a header `Referer` from them. To send one, put
+  it in `:headers`.
+
   The function raises `Web.TypeError` for input that the Fetch Standard
   refuses:
 

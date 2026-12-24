@@ -74,7 +74,7 @@ All notable changes to this project are documented in this file.
   the body. The entry also has the sizes of the body, the status, the
   minimized MIME type, the content coding, and the metrics of the header
   `Server-Timing` (`Web.PerformanceServerTiming`). A fetch of a different
-  scheme (`data:`, `blob:`, `about:`) adds no entry.
+  scheme (`data:` and `blob:`) adds no entry.
   `Web.PerformanceResourceTiming.to_json/1` and
   `Web.PerformanceServerTiming.to_json/1` give the JSON objects.
 - `Web.Performance.clear_resource_timings/0`,
@@ -1536,10 +1536,10 @@ All notable changes to this project are documented in this file.
     `pipe_to/3`, and `pipe_through/3`, and the signals of
     `Web.AbortSignal.any/1`, accept only a `Web.AbortSignal` (or `nil` for
     the option). Each other value gives a `Web.TypeError`.
-  - `Web.fetch/2` does "scheme fetch" of the Fetch Standard: `about:blank`
-    gives an empty HTML response, a `data:` URL goes through the "data: URL
-    processor", and `file:` and each scheme that the library does not know
-    give a network error. Before, such a URL went to the HTTP client.
+  - `Web.fetch/2` does "scheme fetch" of the Fetch Standard: a `data:` URL
+    goes through the "data: URL processor", and `about:`, `file:`, and each
+    scheme that the library does not know give a network error. Before, such
+    a URL went to the HTTP client.
   - A setter that gets `nil` takes the string `"null"`, as Web IDL converts
     `null`: `Web.URL.port(url, nil)` makes no change, and a name or a value
     `nil` of `Web.URLSearchParams`, `Web.Headers`, or `Web.FormData` is
@@ -2218,7 +2218,7 @@ All notable changes to this project are documented in this file.
   - A redirect to a different origin does not get the headers
     `authorization`, `cookie`, and `proxy-authorization`.
   - The location is relative to the URL of the request, and `Web.URL` reads
-    it. A location with no fragment gets the fragment of the request.
+    it.
   - A redirect that must send a stream body again rejects. A body from
     memory is sent again.
   - `Web.Response` has the field `redirected`.
@@ -4054,6 +4054,12 @@ All notable changes to this project are documented in this file.
   Standard specifies: a fetch of `http://example.com/a#b` gives the URL
   `http://example.com/a`. Before, it had the fragment of the request, or of
   the location of a redirect.
+- A request of `Web.fetch/2` with no header `Accept` gets the value `*/*`,
+  as the Fetch Standard specifies. Before, the server got no `Accept`: some
+  servers and firewalls refuse such a request.
+- A `POST` or a `PUT` of `Web.fetch/2` with no body sends
+  `Content-Length: 0`, as the Fetch Standard specifies. Before, it sent no
+  length: some servers answer such a request with the status 411.
 - `then/3`, `catch/2`, `finally/2`, and the combinators of `Web.Promise`
   handle a promise in the call, as ECMAScript specifies. Before, the
   process of the new promise did it a short time later. When the owner

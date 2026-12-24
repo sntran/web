@@ -45,7 +45,7 @@ defmodule Web.Performance do
       {entry.response_status, entry.encoded_body_size}
       #=> {200, 1256}
 
-  A fetch of a different scheme (`data:`, `blob:`, and `about:`) adds no
+  A fetch of a different scheme (`data:` and `blob:`) adds no
   entry, as the report timing steps of the Fetch Standard specify for a
   scheme that is not HTTP(S).
 

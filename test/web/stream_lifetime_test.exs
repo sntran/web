@@ -568,7 +568,7 @@ defmodule Web.StreamLifetimeTest do
         in_short_process(fn ->
           decoder = TextDecoder.new()
           "" = TextDecoder.decode(decoder, <<0xE2>>, %{stream: true})
-          {decoder, GenServer.whereis(TextDecoder.State.name(decoder.ref))}
+          {decoder, TextDecoder.State.whereis(decoder.ref)}
         end)
 
       assert_down(pid)

@@ -194,9 +194,10 @@ defmodule Web.Internal.Crypto.Algorithm do
   @doc """
   Keeps the registered names of each operation for `normalize!/2` and
   `supports?/2`, with no name of an algorithm that `:crypto` of this node
-  does not have. The application calls this function at its start: a
-  release can start on a node with a different OpenSSL from the node that
-  compiled it. A read of `:persistent_term` does not copy the value.
+  does not have. The application calls this function at its start, or the
+  first operation before that start calls it: a release can start on a node
+  with a different OpenSSL from the node that compiled it. A read of
+  `:persistent_term` does not copy the value.
 
   It also keeps the functions of `:crypto` that only some versions have:
   see `Web.Internal.Crypto.MLDSA.put_functions/0`.
@@ -210,11 +211,24 @@ defmodule Web.Internal.Crypto.Algorithm do
         {operation, Map.reject(names, fn {_key, {name, _type}} -> name in absent end)}
       end)
 
-    :persistent_term.put(@registry_key, names)
+    # The names come last: an operation that finds them also finds the
+    # functions.
     Crypto.MLDSA.put_functions()
+    :persistent_term.put(@registry_key, names)
   end
 
-  defp names, do: :persistent_term.get(@registry_key)
+  # Two processes can calculate the names at the same time: they put the
+  # same value.
+  defp names do
+    case :persistent_term.get(@registry_key, nil) do
+      nil ->
+        put_registry()
+        names()
+
+      names ->
+        names
+    end
+  end
 
   @doc """
   The steps "normalize an algorithm" for the operation `operation`.

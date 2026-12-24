@@ -81,8 +81,7 @@ defmodule Web.Internal.Crypto.MLDSA do
   @doc """
   Probes for each function of `:crypto` that Crypto 5.11 (Erlang/OTP
   29.2) adds for ML-DSA, and keeps the result for `functions/0`.
-  `Web.Internal.Crypto.Algorithm.put_registry/0` calls it when the
-  application starts. A probe calls the function: thus the result is also
+  `Web.Internal.Crypto.Algorithm.put_registry/0` calls it. A probe calls the function: thus the result is also
   correct for a build with a different OpenSSL, and for a later
   maintenance version of Erlang/OTP that gets the function.
   """

@@ -284,6 +284,7 @@ defmodule Web.AbortSignal do
   alias Web.Internal.EventTarget.Dispatch
   alias Web.Internal.EventTarget.Listeners
   alias Web.Internal.EventTarget.Store
+  alias Web.Internal.LazyStream
   alias Web.Internal.SignalFlag
 
   @handoff_linger 5_000
@@ -291,10 +292,6 @@ defmodule Web.AbortSignal do
   # timer here: the timers of Erlang/OTP refuse a time near 2^43 ms.
   @max_safe_integer 9_007_199_254_740_991
   @max_timer 4_398_046_511_104
-
-  # The processes of the lazy signals register themselves in the registry of
-  # the stream processes, with the key `{Web.AbortSignal, ref}`.
-  @registry Web.StreamRegistry
 
   # The field `lazy` is `nil` for a signal with a process, or for an aborted
   # signal with no process. For a lazy signal, it is `{sequence, sources}`:
@@ -781,10 +778,11 @@ defmodule Web.AbortSignal do
   # process can take the key between the look and the start: the start then
   # gives that process. Returns `:aborted` for a start that stopped because
   # it found a source aborted.
+  #
+  # The processes of the lazy signals register themselves in the registry of
+  # the stream processes, with the key `{Web.AbortSignal, ref}`.
   defp start_process(%__MODULE__{ref: ref} = signal, keeper) do
-    name = {:via, Registry, {@registry, {__MODULE__, ref}}}
-
-    case GenServer.start(__MODULE__, {:lazy, signal, keeper}, name: name) do
+    case LazyStream.start_server(__MODULE__, {:lazy, signal, keeper}, {__MODULE__, ref}) do
       {:ok, pid} ->
         {:ok, pid}
 
@@ -819,7 +817,7 @@ defmodule Web.AbortSignal do
   def __listener_pid__(%__MODULE__{pid: pid}), do: pid
 
   defp live_process(%__MODULE__{ref: ref}) do
-    case Registry.lookup(@registry, {__MODULE__, ref}) do
+    case LazyStream.lookup({__MODULE__, ref}) do
       [{pid, _value}] -> if Process.alive?(pid), do: pid
       [] -> nil
     end

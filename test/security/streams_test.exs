@@ -520,7 +520,7 @@ defmodule Web.Security.StreamsTest do
   # ---------------------------------------------------------------------------
 
   # The state process of a decoder, or nil.
-  defp decoder_pid(decoder), do: GenServer.whereis(TextDecoder.State.name(decoder.ref))
+  defp decoder_pid(decoder), do: TextDecoder.State.whereis(decoder.ref)
 
   # The input of one call of a concurrent caller: ASCII text with
   # `stream: true`, or the end of the data. The text of ASCII bytes is the

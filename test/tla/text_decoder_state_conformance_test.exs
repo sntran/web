@@ -102,7 +102,7 @@ defmodule Web.TLA.TextDecoderStateConformanceTest do
   defp decode(decoder, "empty"), do: TextDecoder.decode(decoder, "", %{stream: true})
   defp decode(decoder, "final"), do: TextDecoder.decode(decoder)
 
-  defp state_pid(system), do: GenServer.whereis(TextDecoder.State.name(system.decoder.ref))
+  defp state_pid(system), do: TextDecoder.State.whereis(system.decoder.ref)
 
   # ---------------------------------------------------------------------------
   # One operation, on the real decoder and on the specification

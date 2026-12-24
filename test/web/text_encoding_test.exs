@@ -18,7 +18,7 @@ defmodule Web.TextEncodingTest do
 
   # The state process of a decoder, or nil for a decoder in its initial
   # state: such a decoder has no process.
-  defp state_pid(decoder), do: GenServer.whereis(TextDecoder.State.name(decoder.ref))
+  defp state_pid(decoder), do: TextDecoder.State.whereis(decoder.ref)
 
   defp decoder_state(decoder) do
     case state_pid(decoder) do

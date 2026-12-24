@@ -129,11 +129,16 @@ defmodule Web.Application do
   # version of the package, for example "web/0.5.0". The value does not
   # tell the versions of Elixir and Erlang/OTP: a request to a server on
   # the Internet must not give them to an attacker. A read of
-  # `:persistent_term` does not copy the value.
+  # `:persistent_term` does not copy the value. Before the start of the
+  # application, the value is that of the configuration at that time.
   @spec user_agent() :: String.t()
-  def user_agent, do: :persistent_term.get(@user_agent_key)
+  def user_agent, do: :persistent_term.get(@user_agent_key, nil) || configured_user_agent()
 
   defp configured_user_agent do
+    # The settings and the version need a loaded application. This has no
+    # effect after the start.
+    _ = Application.load(:web)
+
     case Application.get_env(:web, :user_agent) do
       nil ->
         "web/#{Application.spec(:web, :vsn)}"

@@ -50,6 +50,24 @@ defmodule Web do
         end
       end
 
+  ## Before the start of the application
+
+  The library is the application `:web`, and its processes start with that
+  application. Before that time, for example in a module attribute that the
+  compiler calculates, these APIs work: `Web.URL`, `Web.URLPattern`,
+  `Web.Headers`, `Web.SubtleCrypto`, `Web.TextDecoder`, a `Web.Request` and
+  a `Web.Response` with a body in memory, and the functions of this module
+  that need no network. An operation that needs a process of the
+  application fails.
+
+      defmodule MyApp.Asset do
+        @source "body { margin: 0 }"
+        @hash Web.await(Web.SubtleCrypto.digest("SHA-256", @source))
+        @integrity "sha256-" <> Web.Uint8Array.to_base64(Web.Uint8Array.new(@hash))
+
+        def integrity, do: @integrity
+      end
+
   ## Handlers
 
   A handler is a module with the behaviour `Web`, as the default export of

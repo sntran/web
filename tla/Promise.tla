@@ -116,9 +116,12 @@ Await(c) ==
           /\ flag' = (flag \/ Bug # "await_not_handled")
           /\ UNCHANGED <<status, alive, owner_alive, waiting, late, reports, watcher, cause>>
 
-\* A combinator with an outcome that it knows at once (Web.Promise.race/1
-\* with a settled input, for example) does not wait for the promise. It
-\* sends the message that marks the promise as handled.
+\* A chained promise (Web.Promise.then/3) or a combinator handles the
+\* promise in the call: it sends the message that marks the promise. The
+\* process of the chained promise awaits the promise later (Await). It does
+\* not await when the owner stops before that time, or when a combinator
+\* knows its outcome at once (Web.Promise.race/1 with a settled input, for
+\* example).
 MarkHandled ==
     /\ alive
     /\ handled' = TRUE

@@ -80,9 +80,11 @@ defmodule Web.Promise do
 
   ## A rejection that no code handled
 
-  A promise is handled when a process awaits it, or when a chained
-  promise (`then/3`, `all/1`, a resolve with the promise, and so on) takes
-  its outcome. A rejected promise that is not handled keeps its outcome
+  A promise is handled when a process awaits it, and when code makes a
+  chained promise from it: a call of `then/3`, `finally/2`, `all/1`, and so
+  on handles the promise at once, as in ECMAScript. A resolve with the
+  promise handles it when the new promise takes its outcome. A rejected
+  promise that is not handled keeps its outcome
   until its owner stops (or until the time of the setting
   `:unawaited_promise_timeout`), thus code can handle it until that time.
   When the promise stops with a rejection that no code handled, the library
@@ -370,6 +372,8 @@ defmodule Web.Promise do
         fulfilled
 
       {upstream, on_fulfilled, on_rejected} ->
+        mark_handled([upstream])
+
         new(fn resolve, reject ->
           upstream |> wait_stack() |> react(on_fulfilled, on_rejected, resolve, reject)
         end)
@@ -433,6 +437,7 @@ defmodule Web.Promise do
 
   def finally(promise, on_finally) when is_function(on_finally, 0) do
     upstream = resolve(promise)
+    mark_handled([upstream])
 
     new(fn resolve, reject ->
       outcome = wait_stack(upstream)
@@ -654,14 +659,13 @@ defmodule Web.Promise do
   # `:pending` to continue.
   defp combine(promises, decide) do
     outcomes = Enum.map(promises, &settled_or_pending/1)
+    mark_handled(promises)
 
     case decide.(outcomes) do
       {:fulfilled, value} ->
-        mark_handled(promises)
         resolve(value)
 
       {:rejected, _reason} = rejected ->
-        mark_handled(promises)
         stack = Enum.find_value(promises, &(&1.state == rejected and &1.stack))
         %__MODULE__{state: rejected, stack: stack}
 
@@ -681,9 +685,12 @@ defmodule Web.Promise do
     end
   end
 
-  # The combinator knows its outcome at once, and does not wait for the
-  # promises with a process. The Standard handles each input: see
-  # "A rejection that no code handled".
+  # A chained promise and a combinator handle their inputs in the call, as
+  # the last step of PerformPromiseThen of ECMAScript. A combinator that
+  # knows its outcome at once does not wait for its inputs. The process of a
+  # chained promise subscribes later: the owner can stop before that time,
+  # and the input must not report a rejection that the code handled. The
+  # message comes to the input before the stop of the process that sends it.
   defp mark_handled(promises) do
     for %__MODULE__{pid: pid} when is_pid(pid) <- promises, do: send(pid, :web_promise_handled)
     :ok

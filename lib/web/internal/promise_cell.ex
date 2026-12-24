@@ -8,8 +8,8 @@ defmodule Web.Internal.PromiseCell do
   # process between them.
   #
   # The functions speak the protocol of the cell of `Web.Promise`: an await
-  # sends `{:subscribe, ref}`, an inspect sends `{:peek, ref}`, a combinator
-  # that does not wait sends `:web_promise_handled`, and a process that
+  # sends `{:subscribe, ref}`, an inspect sends `{:peek, ref}`, the call that
+  # makes a chained promise sends `:web_promise_handled`, and a process that
   # needs only the settlement sends `{:subscribe, ref, :settled}`. They keep
   # the state in the process dictionary of the process, thus each receive of
   # the process can give its messages to `handle/1`.

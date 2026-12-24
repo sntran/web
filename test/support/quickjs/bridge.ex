@@ -436,6 +436,7 @@ defmodule Web.Test.QuickJS.Bridge do
       secure: String.contains?(path, ".https."),
       scripts: Enum.map(scripts, &script(&1, server)),
       test: test,
+      testSource: test_source(path, server),
       dir: Path.dirname(path),
       page: page,
       window: window?,
@@ -593,6 +594,11 @@ defmodule Web.Test.QuickJS.Bridge do
     else
       WPT.tree_file!(path)
     end
+  end
+
+  # The text of a test file that the server changes, or `nil`.
+  defp test_source(path, server) do
+    if server != nil and String.contains?(path, ".sub."), do: script(path, server).source
   end
 
   # The page of a file of `@resource_pages` loads its scripts from the

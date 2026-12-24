@@ -62,6 +62,18 @@ defmodule Web.FetchRulesTest do
       assert target(url(port, "/target#part")) == {"/target", "localhost:#{port}"}
     end
 
+    test "gives a response whose URL has no fragment", %{port: port} do
+      for {request, response} <- [
+            {"/target", "/target"},
+            {"/target#", "/target"},
+            {"/target#part", "/target"},
+            {"/target?#part", "/target?"},
+            {"#part", "/"}
+          ] do
+        assert await(Web.fetch(url(port, request))).url == url(port, response)
+      end
+    end
+
     test "keeps the \"?\" of an empty query", %{port: port} do
       assert target(url(port, "/target?")) == {"/target?", "localhost:#{port}"}
       assert target(url(port, "/target?#")) == {"/target?", "localhost:#{port}"}
@@ -310,21 +322,12 @@ defmodule Web.FetchRulesTest do
       assert %{method: "GET"} = echo(response)
     end
 
-    test "gets the fragment of the request when it has none", %{port: port} do
-      response = await(fetch(redirect(port, 302, "/echo") <> "#section"))
-      assert response.url == url(port, "/echo#section")
-
-      response = await(fetch(redirect(port, 302, "/echo#other") <> "#section"))
-      assert response.url == url(port, "/echo#other")
-    end
-
-    test "keeps an empty fragment, as an empty fragment is not a missing fragment",
-         %{port: port} do
-      response = await(fetch(redirect(port, 302, "/echo#") <> "#section"))
-      assert response.url == url(port, "/echo#")
-
-      response = await(fetch(redirect(port, 302, "/echo") <> "#"))
-      assert response.url == url(port, "/echo#")
+    test "can have a fragment, which is not in the URL of the response", %{port: port} do
+      for location <- ["/echo", "/echo#", "/echo#other"], fragment <- ["", "#", "#section"] do
+        response = await(fetch(redirect(port, 302, location) <> fragment))
+        assert response.url == url(port, "/echo")
+        assert %{method: "GET"} = echo(response)
+      end
     end
 
     test "must have the scheme http or https", %{port: port} do

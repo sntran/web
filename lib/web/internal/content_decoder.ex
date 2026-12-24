@@ -29,8 +29,9 @@ defmodule Web.Internal.ContentDecoder do
   #     codings (5 by default, as curl) is a network error: see `new/1`.
   #     Each coding has a decoder, and each decoder takes memory.
   #   * The window of `zstd` is 8 MiB at most, as RFC 9659 (section 3)
-  #     specifies for HTTP. A frame with a larger window is not valid. The
-  #     default of the module `:zstd` is 128 MiB.
+  #     specifies for HTTP. A frame with a larger window is not valid. A
+  #     `Web.DecompressionStream` is not HTTP: its limit is 128 MiB, the
+  #     default of the library of zstd and of its program.
   #   * The sum of the windows of the `br` codings of a response is
   #     `Web.Application.max_brotli_windows/0` at most (32 MiB by default).
   #     The window of one brotli stream is 16 MiB at most (RFC 7932), thus
@@ -70,8 +71,10 @@ defmodule Web.Internal.ContentDecoder do
   # of a pull".
   @steps 16_384
 
-  # The window of zstd in HTTP, RFC 9659: 2^23 bytes (8 MiB).
-  @zstd_window_log_max 23
+  # The window of zstd in HTTP, RFC 9659: 2^23 bytes (8 MiB), and the limit
+  # of the library of zstd: 2^27 bytes (128 MiB).
+  @zstd_http_window_log_max 23
+  @zstd_window_log_max 27
 
   @codings ["gzip", "x-gzip", "deflate", "br", "zstd"]
 
@@ -229,7 +232,7 @@ defmodule Web.Internal.ContentDecoder do
   def format("gzip"), do: [zlib_stage("gzip", 31, true)]
   def format("deflate"), do: [zlib_stage("deflate", 15, true)]
   def format("deflate-raw"), do: [zlib_stage("deflate-raw", -15, true)]
-  def format("zstd"), do: [%{stage("zstd") | strict?: true}]
+  def format("zstd"), do: [zstd_stage(@zstd_window_log_max, true)]
 
   # Each stage has the queue of its input, and `ended?` when its input has
   # no more chunks.
@@ -240,17 +243,19 @@ defmodule Web.Internal.ContentDecoder do
     %{coding: "deflate", kind: :deflate, buffer: <<>>, input: :queue.new(), ended?: false}
   end
 
-  # The context refuses a frame with a window larger than 8 MiB: the
+  defp stage("zstd"), do: zstd_stage(@zstd_http_window_log_max, false)
+
+  # The context refuses a frame with a window larger than the limit: the
   # stream raises, and the stage gives "not valid". The parameter
   # `windowLogMax` is in the module `:zstd` of Erlang/OTP 28 and 29.
-  defp stage("zstd") do
-    {:ok, context} = :zstd.context(:decompress, %{windowLogMax: @zstd_window_log_max})
+  defp zstd_stage(window_log_max, strict?) do
+    {:ok, context} = :zstd.context(:decompress, %{windowLogMax: window_log_max})
 
     %{
       coding: "zstd",
       kind: :zstd,
       context: context,
-      strict?: false,
+      strict?: strict?,
       fed?: false,
       frame: {:magic, <<>>},
       remaining: <<>>,

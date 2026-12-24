@@ -38,15 +38,17 @@ defmodule Web.CompressionStream do
   The encoder of `"brotli"` is a simple encoder with one level: the option
   has no effect on its output.
 
-  The window of `"zstd"` is 8 MiB at most, also for the levels 20 to 22,
-  whose usual window is 32 to 128 MiB. RFC 9659 permits no larger window for
-  HTTP, and a decoder can refuse one. A high level of `"zstd"` has a cost:
-  `:zstd` compresses each block of 128 KiB in one call, and a scheduler of
-  the BEAM does no other work during the call. The call takes approximately
-  1 ms at the level 3, 8 ms at the level 9, 50 ms at the level 15, and
-  200 ms at the level 22. The encoder of the level 22 has 130 MiB of memory.
-  Thus use the levels above 9 only for data that you compress one time and
-  send many times.
+  The window of `"zstd"` is 8 MiB at most up to the level 19, and 32, 64,
+  and 128 MiB at the levels 20, 21, and 22. Do not use these three levels for
+  a body with the header `Content-Encoding: zstd`: RFC 9659 permits a window
+  of 8 MiB at most for HTTP, and a client refuses a larger one.
+
+  A high level of `"zstd"` has a cost. `:zstd` compresses each block of 128
+  KiB in one call, and a scheduler of the BEAM does no other work during the
+  call. The call takes approximately 1 ms at the level 3, 8 ms at the level
+  9, 50 ms at the level 15, and 400 ms at the level 22. The encoder of the
+  level 22 can have 700 MiB of memory. Thus use the levels above 9 only for
+  data that you compress one time and send many times.
 
   ## The handle of the encoder
 
@@ -111,14 +113,6 @@ defmodule Web.CompressionStream do
   # would hold a scheduler for the time of all its blocks.
   @zstd_slice 65_536
 
-  # From this level, the window of zstd is larger than 8 MiB. RFC 9659,
-  # section 3: "encoders MUST NOT generate frames requiring a Window_Size
-  # larger than 8 MB". `:zstd` does not make the tables of the level smaller
-  # with the window: thus their sizes are here too, as for a window of 2^23
-  # bytes.
-  @zstd_large_window_level 20
-  @zstd_window %{windowLog: 23, chainLog: 24, hashLog: 24}
-
   # The Compression Standard sets up the stream with the steps "set up a
   # TransformStream" of the Streams Standard. These steps give the writable
   # side the high water mark 1 and the readable side the high water mark 0.
@@ -141,8 +135,9 @@ defmodule Web.CompressionStream do
       of the format. See "The compression level".
 
   Raises `Web.TypeError` if `format` is not one of `"brotli"`, `"gzip"`,
-  `"deflate"`, `"deflate-raw"`, or `"zstd"`, and for a level that is not an
-  integer. Raises `Web.RangeError` for a level that the format does not have.
+  `"deflate"`, `"deflate-raw"`, or `"zstd"`. Raises `Web.RangeError` for a
+  level that is not an integer, and for a level that the format does not
+  have.
 
   ## Examples
 
@@ -182,8 +177,8 @@ defmodule Web.CompressionStream do
 
   # The option is a member of a dictionary: `nil` is a member that is not
   # there, and a member with a different name has no effect. The proposal
-  # does not specify the errors. They are the errors of ECMAScript for a
-  # number that is out of its range, and for a value that is not a number.
+  # does not specify the levels and the errors yet: they are the levels and
+  # the errors of Bun, which has the option.
   defp level!(format, options) when is_map(options) do
     first..last//1 = Map.fetch!(@levels, format)
 
@@ -191,13 +186,10 @@ defmodule Web.CompressionStream do
       level when level == nil or level in first..last//1 ->
         level
 
-      level when is_integer(level) ->
-        raise RangeError,
-              "The level of the format #{inspect(format)} must be from #{first} to #{last}, " <>
-                "got: #{level}"
-
       level ->
-        raise TypeError, "The level must be an integer, got: #{inspect(level)}"
+        raise RangeError,
+              "The level of the format #{inspect(format)} must be an integer from " <>
+                "#{first} to #{last}, got: #{inspect(level)}"
     end
   end
 
@@ -269,7 +261,8 @@ defmodule Web.CompressionStream do
   defp open("brotli", _level), do: {:brotli, Encoder.new()}
 
   defp open("zstd", level) do
-    {:ok, context} = :zstd.context(:compress, zstd_parameters(level))
+    # The level 0 of the library of zstd is its default level.
+    {:ok, context} = :zstd.context(:compress, %{compressionLevel: level || 0})
     {:zstd, context}
   end
 
@@ -279,13 +272,6 @@ defmodule Web.CompressionStream do
     :ok = :zlib.deflateInit(zlib, level, :deflated, window_bits_for(format), 8, :default)
     {:zlib, zlib}
   end
-
-  defp zstd_parameters(nil), do: %{}
-
-  defp zstd_parameters(level) when level < @zstd_large_window_level,
-    do: %{compressionLevel: level}
-
-  defp zstd_parameters(level), do: Map.put(@zstd_window, :compressionLevel, level)
 
   # A compression of bytes cannot fail. The encoders of brotli and zstd give
   # no output until they have a block, or until the end.

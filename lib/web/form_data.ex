@@ -88,8 +88,11 @@ defmodule Web.FormData do
 
   The value of a field is the UTF-8 decode without BOM of its bytes, as
   the Fetch Standard specifies: each sequence of bytes that is not valid
-  UTF-8 becomes U+FFFD, and a byte order mark stays as U+FEFF. The bytes
-  of a file stay as they are.
+  UTF-8 becomes U+FFFD, and a byte order mark stays as U+FEFF. This does
+  not change with the header `Content-Type` of the part or its parameter
+  `charset`: the Fetch Standard says that they have no effect. The bytes of
+  a file stay as they are, thus `Web.TextDecoder` can decode a file of a
+  different encoding.
   The entries do not change with the chunks of the body.
 
   The form gets a new random boundary, as a form of `new/0`. Only the

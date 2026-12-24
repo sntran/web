@@ -1735,6 +1735,30 @@ defmodule Web.FormDataTest do
       end
     end
 
+    # The Fetch Standard, "consume body" of `multipart/form-data`: the value
+    # is the UTF-8 decode "regardless of the presence or the value of a
+    # `charset` parameter".
+    test "the charset of a part has no effect" do
+      latin1 = "text/plain; charset=iso-8859-1"
+
+      form =
+        "charset-boundary"
+        |> multipart_payload([
+          %{name: "bytes", content_type: latin1, value: <<"caf", 0xE9>>},
+          %{name: "text", content_type: latin1, value: "café"},
+          %{name: "file", filename: "a.txt", content_type: latin1, value: <<"caf", 0xE9>>}
+        ])
+        |> Web.FormData.parse("charset-boundary")
+
+      assert Web.FormData.get(form, "bytes") == "caf\uFFFD"
+      assert Web.FormData.get(form, "text") == "café"
+
+      file = Web.FormData.get(form, "file")
+      assert file.type == latin1
+      bytes = await(Web.Blob.array_buffer(file))
+      assert Web.TextDecoder.decode(Web.TextDecoder.new("iso-8859-1"), bytes) == "café"
+    end
+
     test "a part header that is not UTF-8 raises TypeError, with no crash report" do
       boundary = "header-utf8-boundary"
       bad_name = <<"n", 0xFF>>

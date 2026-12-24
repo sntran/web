@@ -29,7 +29,15 @@ defmodule Web.DecompressionStream do
     * `"deflate"` - the zlib format (RFC 1950), from `:zlib` (window bits
       15);
     * `"deflate-raw"` - the deflate format (RFC 1951) with no wrapper, from
-      `:zlib` (window bits -15).
+      `:zlib` (window bits -15);
+    * `"zstd"` - the Zstandard format (RFC 8878), from `:zstd`. The data is
+      one or more frames. The Compression Standard does not have this format
+      yet: it is a proposal (issue 54 of the Standard), and Bun has it.
+
+  The window of a frame of `"zstd"` is 8 MiB at most, as for the content
+  coding `zstd` of HTTP (RFC 9659): the decoder keeps the window in memory.
+  A frame with a larger window, for example a large file that the program
+  `zstd` compressed with `--ultra -22` or `--long`, is not valid here.
 
   ## Settings
 
@@ -84,7 +92,7 @@ defmodule Web.DecompressionStream do
           writable: Web.WritableStream.t()
         }
 
-  @valid_formats ~w[brotli gzip deflate deflate-raw]
+  @valid_formats ~w[brotli gzip deflate deflate-raw zstd]
 
   # The Compression Standard sets up the stream with the steps "set up a
   # TransformStream" of the Streams Standard. These steps give the writable
@@ -102,7 +110,7 @@ defmodule Web.DecompressionStream do
   `new DecompressionStream(format)`.
 
   Raises `Web.TypeError` if `format` is not one of `"brotli"`, `"gzip"`,
-  `"deflate"`, or `"deflate-raw"`.
+  `"deflate"`, `"deflate-raw"`, or `"zstd"`.
   """
   @spec new(String.t()) :: t()
   def new(format) when format in @valid_formats do

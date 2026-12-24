@@ -16,7 +16,7 @@ defmodule Web.CompressionPBTTest do
   alias Web.WritableStream
   alias Web.WritableStreamDefaultWriter
 
-  @formats ~w[brotli gzip deflate deflate-raw]
+  @formats ~w[brotli gzip deflate deflate-raw zstd]
 
   # The readable side has the high water mark 0, as the Compression Standard
   # specifies. Thus the transform of a chunk starts only when a read waits,
@@ -403,7 +403,7 @@ defmodule Web.CompressionPBTTest do
 
     # The callbacks run in one process, as the worker of a stream runs
     # them: the handle of the first chunk closes at a cancel.
-    test "the terminate callback closes the zlib handle of each stream" do
+    test "the terminate callback closes the handle of each stream" do
       state = %{format: "gzip", decoder: nil}
       partial = binary_part(:zlib.gzip(:binary.copy("hello", 1_000)), 0, 10)
       ctrl = %ReadableStreamDefaultController{pid: self()}
@@ -417,14 +417,20 @@ defmodule Web.CompressionPBTTest do
 
       zlib = :zlib.open()
       :ok = :zlib.deflateInit(zlib)
-      state = %{window_bits: 31, zlib: zlib}
+      state = %{format: "gzip", level: nil, encoder: {:zlib, zlib}}
       assert :ok = CompressionStream.terminate({:cancel, :manual}, state)
       assert_raise ErlangError, fn -> :zlib.deflate(zlib, "x") end
 
       # A second close has no effect, as a close of a handle of a worker that
       # stopped.
       assert :ok = CompressionStream.terminate({:cancel, :manual}, state)
-      assert :ok = CompressionStream.terminate({:cancel, :manual}, %{state | zlib: nil})
+      assert :ok = CompressionStream.terminate({:cancel, :manual}, %{state | encoder: nil})
+
+      {:ok, context} = :zstd.context(:compress)
+      state = %{format: "zstd", level: nil, encoder: {:zstd, context}}
+      assert :ok = CompressionStream.terminate({:cancel, :manual}, state)
+      assert_raise ArgumentError, fn -> :zstd.stream(context, "x") end
+      assert :ok = CompressionStream.terminate({:cancel, :manual}, state)
     end
   end
 

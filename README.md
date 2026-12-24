@@ -837,11 +837,30 @@ upper =
 ```
 
 `CompressionStream` and `DecompressionStream` have the formats `"gzip"`,
-`"deflate"`, `"deflate-raw"`, and `"brotli"`. The readable side of a
-compression stream has the high water mark 0, as the Compression Standard
-specifies: a write waits until a reader asks for a chunk. Thus read and
-write at the same time, for example with a pipe, and do not await a write
+`"deflate"`, `"deflate-raw"`, and `"brotli"` of the Compression Standard. The
+readable side of a compression stream has the high water mark 0, as the
+Standard specifies: a write waits until a reader asks for a chunk. Thus read
+and write at the same time, for example with a pipe, and do not await a write
 before the read.
+
+The library also has two proposals for the Compression Standard, which can
+change before they are in the Standard:
+
+- The format `"zstd"` (issue 54), with the module `:zstd` of Erlang/OTP. The
+  window of a frame is 8 MiB at most in the two directions, as RFC 9659
+  specifies for HTTP. A frame with a larger window, for example from
+  `zstd --ultra -22`, errors the stream.
+- The option `:level` of `CompressionStream.new/2` (issue 22):
+  `CompressionStream.new("zstd", level: 19)`. The levels are 0 to 9 for
+  `"gzip"`, `"deflate"`, and `"deflate-raw"`, and 1 to 22 for `"zstd"`. The
+  encoder of `"brotli"` has one level: it takes the levels 0 to 11, and they
+  have no effect. A level that the format does not have raises
+  `Web.RangeError`.
+
+A high level of `"zstd"` holds a scheduler of the BEAM for each block of 128
+KiB: approximately 1 ms at the level 3, 8 ms at the level 9, 50 ms at the
+level 15, and 200 ms at the level 22. Use the levels above 9 only for data
+that you compress one time and send many times.
 
 `TextDecoder` and `TextDecoderStream` decode each encoding that the
 Encoding Standard gives to `TextDecoder`: UTF-8, UTF-16LE and UTF-16BE, the

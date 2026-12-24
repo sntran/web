@@ -7,7 +7,8 @@ defmodule Web.CompressionStandardTest do
 
   alias Web.Test.Poll
 
-  @formats ~w[brotli gzip deflate deflate-raw]
+  # The format "zstd" is a proposal: it has the same rules here.
+  @formats ~w[brotli gzip deflate deflate-raw zstd]
 
   # Gives the chunks of the readable side as binaries.
   defp through(chunks, transform) do
@@ -64,8 +65,38 @@ defmodule Web.CompressionStandardTest do
         compressed = compress("payload", format)
 
         # In the same chunk, in a later chunk, and a second compressed stream.
-        for chunks <- [[compressed <> "x"], [compressed, "x"], [compressed <> compressed]] do
+        # A second frame of zstd is valid: see the next test.
+        for chunks <- [[compressed <> "x"], [compressed, "x"], [compressed <> compressed]],
+            format != "zstd" or chunks != [compressed <> compressed] do
           assert_raise TypeError, ~r/invalid data/, fn -> decompress(chunks, format) end
+        end
+      end
+    end
+
+    # RFC 8878, section 3: "Zstandard compressed data is made up of one or
+    # more frames", and a frame can be a skippable frame.
+    test "takes one or more frames of zstd" do
+      frame = compress("payload", "zstd")
+      skippable = <<0x184D2A50::32-little, 3::32-little, "abc">>
+
+      assert decompress([frame <> frame], "zstd") == "payloadpayload"
+      assert decompress([frame, skippable, frame, skippable], "zstd") == "payloadpayload"
+      assert decompress([skippable], "zstd") == ""
+    end
+
+    # RFC 9659, section 3: a decoder of zstd in HTTP supports a window of 8
+    # MiB. A window of 8 MiB and 1/8 is larger.
+    test "takes a frame of zstd with a window of 8 MiB, and refuses a larger window" do
+      frame = fn exponent, mantissa ->
+        <<0xFD2FB528::32-little, 0, exponent::5, mantissa::3, 1 + Bitwise.bsl(5, 3)::24-little,
+          "hello">>
+      end
+
+      assert decompress([frame.(13, 0)], "zstd") == "hello"
+
+      for {exponent, mantissa} <- [{13, 1}, {14, 0}, {17, 0}, {31, 7}] do
+        assert_raise TypeError, ~r/invalid data/, fn ->
+          decompress([frame.(exponent, mantissa)], "zstd")
         end
       end
     end
@@ -132,12 +163,157 @@ defmodule Web.CompressionStandardTest do
   end
 
   describe "the format" do
-    test "must be one of the four formats of the Standard" do
+    test "must be one of the four formats of the Standard, or zstd of the proposal" do
       for make <- [&CompressionStream.new/1, &DecompressionStream.new/1] do
         for format <- @formats, do: assert(%{readable: _, writable: _} = make.(format))
 
-        for format <- ["br", "BROTLI", "GZIP", "", :gzip, nil],
+        for format <- ["br", "BROTLI", "GZIP", "ZSTD", "", :gzip, :zstd, nil],
             do: assert_raise(TypeError, fn -> make.(format) end)
+      end
+    end
+  end
+
+  # The proposal of issue 22 of the Compression Standard: `new
+  # CompressionStream(format, {level})`.
+  describe "the level" do
+    @levels %{
+      "brotli" => 0..11,
+      "deflate" => 0..9,
+      "deflate-raw" => 0..9,
+      "gzip" => 0..9,
+      "zstd" => 1..22
+    }
+
+    defp compress(data, format, options),
+      do: [data] |> through(CompressionStream.new(format, options)) |> IO.iodata_to_binary()
+
+    property "of each format gives the data again" do
+      check all(
+              data <- binary(max_length: 2_000),
+              format <- member_of(@formats),
+              level <- @levels |> Map.fetch!(format) |> integer(),
+              max_runs: 60
+            ) do
+        assert [compress(data, format, level: level)] |> decompress(format) == data
+      end
+    end
+
+    # The levels are the levels of zlib and of zstd, and no option is the
+    # default level. An encoder with a different level gives different bytes.
+    test "goes to the encoder" do
+      data = for(i <- 1..20_000, into: "", do: "#{:erlang.phash2(i, 700)} ")
+
+      for level <- 0..9 do
+        zlib = :zlib.open()
+        :ok = :zlib.deflateInit(zlib, level, :deflated, 31, 8, :default)
+        expected = zlib |> :zlib.deflate(data, :finish) |> IO.iodata_to_binary()
+        :zlib.close(zlib)
+
+        assert compress(data, "gzip", level: level) == expected
+        if level == 6, do: assert(compress(data, "gzip") == expected)
+      end
+
+      for level <- [1, 3, 9, 19] do
+        expected = zstd(data, %{compressionLevel: level})
+        assert compress(data, "zstd", level: level) == expected
+        if level == 3, do: assert(compress(data, "zstd") == expected)
+      end
+
+      sizes = for level <- [1, 9, 19], do: byte_size(compress(data, "zstd", level: level))
+      assert sizes == Enum.sort(sizes, :desc)
+      assert length(Enum.uniq(sizes)) == 3
+    end
+
+    test "is a member of a dictionary: a keyword list, or a map" do
+      data = String.duplicate("payload ", 500)
+      stored = compress(data, "gzip", level: 0)
+      default = compress(data, "gzip")
+
+      assert byte_size(stored) > byte_size(data)
+      assert compress(data, "gzip", %{level: 0}) == stored
+
+      for options <- [[], %{}, [level: nil], %{level: nil}, [different: 1], %{"level" => 0}] do
+        assert compress(data, "gzip", options) == default
+      end
+    end
+
+    test "that the format does not have gives RangeError" do
+      for {format, first..last//1} <- @levels, level <- [first - 1, last + 1, -1, 1_000] do
+        error =
+          assert_raise RangeError, fn -> CompressionStream.new(format, level: level) end
+
+        assert error.message ==
+                 "The level of the format #{inspect(format)} must be from #{first} to #{last}, " <>
+                   "got: #{level}"
+      end
+    end
+
+    test "that is not an integer, and options that are not a dictionary, give TypeError" do
+      for level <- [5.0, "5", :best, [], false] do
+        assert_raise TypeError, ~r/level must be an integer/, fn ->
+          CompressionStream.new("gzip", level: level)
+        end
+      end
+
+      for options <- [5, nil, "level", :level, [5], [{"level", 5}]] do
+        assert_raise TypeError, ~r/options must be a keyword list or a map/, fn ->
+          CompressionStream.new("gzip", options)
+        end
+      end
+
+      # The format comes first, as in the conversion of the arguments.
+      assert_raise TypeError, ~r/Unsupported compression format/, fn ->
+        CompressionStream.new("lzma", level: 100)
+      end
+    end
+
+    # RFC 9659, section 3: "encoders MUST NOT generate frames requiring a
+    # Window_Size larger than 8 MB".
+    test "of zstd gives a frame with a window of 8 MiB at most" do
+      for level <- [nil, 1, 9, 19, 20, 21, 22] do
+        frame = compress("payload", "zstd", level: level)
+        assert {:ok, %{windowSize: window}} = :zstd.get_frame_header(frame)
+        assert window <= 8 * 1024 * 1024
+        assert decompress([frame], "zstd") == "payload"
+      end
+
+      # The usual window of the level is larger.
+      assert {:ok, %{windowSize: window}} =
+               "payload" |> zstd(%{compressionLevel: 22}) |> :zstd.get_frame_header()
+
+      assert window > 8 * 1024 * 1024
+    end
+
+    defp zstd(data, parameters) do
+      {:ok, context} = :zstd.context(:compress, parameters)
+      out = zstd_stream(context, data)
+      {:done, last} = :zstd.finish(context, <<>>)
+      IO.iodata_to_binary([out, last])
+    end
+
+    defp zstd_stream(context, data) do
+      case :zstd.stream(context, data) do
+        {:continue, rest, out} -> [out | zstd_stream(context, rest)]
+        {:continue, out} -> [out]
+      end
+    end
+  end
+
+  describe "a large chunk" do
+    # The encoder divides the chunk, and its output buffer is full many
+    # times: the output is the output of one frame, with no byte lost.
+    test "goes through each format" do
+      random = :crypto.strong_rand_bytes(700_000)
+      text = String.duplicate("the same text again and again ", 40_000)
+
+      for format <- @formats, data <- [random, text, random <> text] do
+        assert [compress(data, format)] |> decompress(format) == data
+      end
+
+      # The sizes around the parts of 64 KiB.
+      for size <- [65_535, 65_536, 65_537, 131_072, 131_073] do
+        data = binary_part(random, 0, size)
+        assert [compress(data, "zstd")] |> decompress("zstd") == data
       end
     end
   end

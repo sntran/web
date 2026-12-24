@@ -1013,6 +1013,12 @@ All notable changes to this project are documented in this file.
 - The URI functions of ECMAScript: `Web.encode_uri_component/1`,
   `Web.decode_uri_component/1`, `Web.encode_uri/1`, and `Web.decode_uri/1`,
   and the exception `Web.URIError`.
+- `Web.Headers` and `Web.URLSearchParams` are `Collectable`, as
+  `Web.FormData`: `Enum.into/2` and `for` with `:into` append each pair.
+- `Web.Headers.new/1` takes each enumerable of pairs, and a pair can be a
+  list of two items, as the constructor of the Fetch Standard, for example
+  `Web.Headers.new(form)`. Before, it took no `[name, value]` list, thus no
+  `Web.FormData`, and no enumerable that is a function.
 - The options `:only` and `:except` of `use Web` select its aliases and its
   imports. For example, `use Web, except: [File]` keeps the `File` of
   Elixir.

@@ -41,6 +41,9 @@ defmodule Web.Headers do
   The library adds these protocols to the Standard:
 
     * `Enumerable` - the pairs of `entries/1`, as `{name, value}` tuples;
+    * `Collectable` - `Enum.into/2` appends each `{name, value}` tuple or
+      `[name, value]` list with the steps of `append/3`: the other values of
+      the name stay;
     * `Access` - `headers[name]` is `get/2`, and `put_in/2` is `set/3`;
     * `Inspect` - the values of `authorization`, `cookie`, `set-cookie`,
       and `proxy-authorization` show as `"[REDACTED]"`. The message of an
@@ -58,6 +61,8 @@ defmodule Web.Headers do
       "text/html"
       iex> put_in(headers["x-id"], 7) |> Enum.to_list()
       [{"accept", "text/html"}, {"x-id", "7"}]
+      iex> Enum.into([{"Accept", "*/*"}, {"x-id", 7}], headers) |> Enum.to_list()
+      [{"accept", "text/html, */*"}, {"x-id", "7"}]
       iex> inspect(Web.Headers.new([{"Authorization", "Bearer abc"}]))
       ~s(#Web.Headers<[{"authorization", "[REDACTED]"}]>)
       iex> inspect(Web.Headers.new([{"Location", "https://user:secret@example.com/"}]))
@@ -97,42 +102,65 @@ defmodule Web.Headers do
 
   @doc """
   Makes headers, as the constructor `new Headers(init)` of the Fetch
-  Standard. The argument is a `Web.Headers`, a map, or a list of
-  `{name, value}` tuples.
+  Standard. The argument is a `Web.Headers`, a map, or an enumerable of
+  pairs, for example a list or a `Web.URLSearchParams`. A pair is a tuple
+  or a list of two items.
 
-  Raises `Web.TypeError` for a different argument, for an element of a
-  list that is not a tuple of two elements, and for a name or a value that
-  is not valid.
+  Raises `Web.TypeError` for a different argument, for an item that does
+  not have two items, and for a name or a value that is not valid.
 
   The new struct has the guard `"none"`, as the `Headers` constructor of the
   Fetch Standard specifies: a copy of immutable headers can change.
+
+  ## Examples
+
+      iex> Web.Headers.new([{"a", "1"}, ["b", 2], {"A", "3"}]) |> Enum.to_list()
+      [{"a", "1, 3"}, {"b", "2"}]
   """
-  @spec new(t() | map() | [{term(), term()}]) :: t()
+  @spec new(t() | Enumerable.t()) :: t()
   def new(headers \\ %{})
   def new(%__MODULE__{} = headers), do: %{headers | guard: "none"}
 
   # The steps "fill" of the Fetch Standard append each pair in its
   # sequence. Each value goes to the head of the list of its name, as
   # `append/3`: the cost is linear also for many pairs of one name.
-  def new(headers) when is_map(headers) or is_list(headers) do
-    data =
-      Enum.reduce(headers, %{}, fn
-        {name, value}, data ->
-          name = normalize_name(name)
-          prepend(data, name, normalize_value(name, value))
+  def new(headers) do
+    if not enumerable?(headers) do
+      raise Web.TypeError,
+            "Headers must be a Web.Headers struct, a map, or an enumerable of pairs, " <>
+              "got: #{Secret.shown(headers)}"
+    end
 
-        other, _data ->
-          raise Web.TypeError,
-                "Each header must be a pair of a name and a value, got: #{Secret.shown(other)}"
+    data =
+      Enum.reduce(headers, %{}, fn item, data ->
+        {name, value} = pair!(item)
+        name = normalize_name(name)
+        prepend(data, name, normalize_value(name, value))
       end)
 
     %__MODULE__{data: data}
   end
 
-  def new(headers) do
+  # The protocol has an implementation for each function, but only a function
+  # of arity 2 is an enumerable, for example the result of `Stream.unfold/2`.
+  defp enumerable?(value) when is_function(value), do: is_function(value, 2)
+  defp enumerable?(value), do: Enumerable.impl_for(value) != nil
+
+  # A map gives tuples. A sequence of sequences gives lists.
+  defp pair!({_name, _value} = pair), do: pair
+  defp pair!([name, value]), do: {name, value}
+
+  defp pair!(item) do
     raise Web.TypeError,
-          "Headers must be a Web.Headers struct, a map, or a list of pairs, " <>
-            "got: #{Secret.shown(headers)}"
+          "Each header must be a pair of a name and a value, got: #{Secret.shown(item)}"
+  end
+
+  @doc false
+  # The step of the `Collectable` for one item.
+  @spec __append_pair__(t(), term()) :: t()
+  def __append_pair__(%__MODULE__{} = headers, item) do
+    {name, value} = pair!(item)
+    append(headers, name, value)
   end
 
   @doc false
@@ -481,6 +509,17 @@ defimpl Enumerable, for: Web.Headers do
 
   def reduce(%Web.Headers{} = headers, acc, fun) do
     Enumerable.List.reduce(Web.Headers.enumerable_entries(headers), acc, fun)
+  end
+end
+
+defimpl Collectable, for: Web.Headers do
+  def into(%Web.Headers{} = headers) do
+    {headers,
+     fn
+       headers, {:cont, item} -> Web.Headers.__append_pair__(headers, item)
+       headers, :done -> headers
+       _headers, :halt -> :ok
+     end}
   end
 end
 

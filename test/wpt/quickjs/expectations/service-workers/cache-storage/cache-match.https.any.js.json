@@ -1,0 +1,8 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Cache.match blob should be sliceable": "scope: the library has no FileReader",
+    "Cache.match ignores vary headers on opaque response.": "runner: the server of the run has no HTTPS port",
+    "cors-exposed header should be stored correctly.": "runner: the server of the run has no HTTPS port"
+  }
+}

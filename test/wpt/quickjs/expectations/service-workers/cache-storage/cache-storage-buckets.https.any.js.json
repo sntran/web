@@ -1,0 +1,7 @@
+{
+  "harness": "OK",
+  "failures": {
+    "cache.open promise is rejected when bucket is gone": "scope: a server runtime has no storage buckets",
+    "caches from different buckets have different contents": "scope: a server runtime has no storage buckets"
+  }
+}

@@ -1031,6 +1031,16 @@ All notable changes to this project are documented in this file.
 - The option `:level` of `Web.CompressionStream.new/2`: 0 to 9 for `"gzip"`,
   `"deflate"`, and `"deflate-raw"`, 1 to 22 for `"zstd"`, and 0 to 11 for
   `"brotli"`. It is a proposal for the Compression Standard (issue 22).
+- `Web.CacheStorage` and `Web.Cache`, as `caches` and `Cache` of the Service
+  Workers Standard: `open/1`, `has/1`, `delete/1`, `keys/0`, and `match/2` of
+  the storage, and `match/3`, `match_all/3`, `add/2`, `add_all/2`, `put/3`,
+  `delete/3`, and `keys/3` of a cache. The caches are in the memory of the
+  node, and all its processes share them. A match of a URL reads a table and
+  sends no message. Each write is atomic. The setting `:cache_quota` limits the
+  size of all the caches: 64 MiB by default. `Web.fetch/2` does not use a
+  cache, and `Cache-Control` has no effect, as the Standard specifies.
+  `tla/CacheStore.tla` and `tla/CacheLifetime.tla` are the design. 142 of 151
+  WPT tests of `service-workers/cache-storage/` pass.
 - The option `:version` of `Web.Crypto.random_uuid/1`:
   `random_uuid(version: 7)` gives a UUID of version 7 (RFC 9562), whose first
   48 bits are the time. It is a proposal for the Web Cryptography API (issue

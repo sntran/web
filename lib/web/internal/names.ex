@@ -53,6 +53,8 @@ defmodule Web.Internal.Names do
       Web.Blob,
       Web.BroadcastChannel,
       Web.ByteLengthQueuingStrategy,
+      Web.Cache,
+      Web.CacheStorage,
       Web.CloseEvent,
       Web.CompressionStream,
       Web.Console,

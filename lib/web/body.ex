@@ -247,10 +247,14 @@ defmodule Web.Body do
   # The steps "read all bytes" of a stream with a reader that this function
   # takes, then `convert` of the bytes: the methods of `Web.Blob` for a
   # file from a form stream. The promise rejects with the error of the
-  # stream, and with `Web.TypeError` for a chunk that is not bytes.
-  @spec __read_all_bytes__(Web.ReadableStream.t(), (binary() -> term())) :: Web.Promise.t()
-  def __read_all_bytes__(%Web.ReadableStream{} = stream, convert) when is_function(convert, 1),
-    do: consume_body(stream, convert)
+  # stream, and with `Web.TypeError` for a chunk that is not bytes. `limit` is
+  # the limit of the read and the function that makes the error of a larger
+  # body: the setting `:max_body_size` by default.
+  @spec __read_all_bytes__(Web.ReadableStream.t(), (binary() -> term()), limit() | nil) ::
+          Web.Promise.t()
+  def __read_all_bytes__(%Web.ReadableStream{} = stream, convert, limit \\ nil)
+      when is_function(convert, 1),
+      do: consume(stream, convert, fn -> :ok end, limit)
 
   @doc false
   # The algorithm "parse JSON from bytes" of the Fetch Standard: the UTF-8
@@ -398,6 +402,9 @@ defmodule Web.Body do
   # a large heap for some time.
   @now_limit 65_536
 
+  @typedoc false
+  @type limit :: {pos_integer() | :infinity, (pos_integer() -> Exception.t())}
+
   # The messages for a body that gives no reader.
   @used_message "body already used"
   @locked_message "ReadableStream is already locked"
@@ -417,12 +424,12 @@ defmodule Web.Body do
   # process of a `fetch` response closes its connection and stops its
   # decoder. The default `:infinity` is larger than each integer in the
   # term order: it gives no limit.
-  defp consume(body, convert, check) do
-    limit = Web.Application.max_body_size()
+  defp consume(body, convert, check, limit \\ nil) do
+    {limit, size_error} = limit || {Web.Application.max_body_size(), &__size_error__/1}
 
     case acquire(body) do
       {:bytes, binary} when byte_size(binary) > limit ->
-        Web.Promise.reject(__size_error__(limit))
+        Web.Promise.reject(size_error.(limit))
 
       {:bytes, binary} when byte_size(binary) <= @now_limit ->
         settle_now(binary, convert, check)
@@ -435,7 +442,7 @@ defmodule Web.Body do
           try do
             check.()
 
-            case read_acquired(acquired, limit) do
+            case read_acquired(acquired, {limit, size_error}) do
               {:ok, binary} -> settle_with(convert.(binary), resolve, reject)
               {:error, reason} -> reject.(reason)
             end
@@ -544,7 +551,13 @@ defmodule Web.Body do
   # The steps of "consume body" in the process of the promise: "read all
   # bytes". The process of a `fetch` response applies the limit itself.
   defp read_acquired({:bytes, binary}, _limit), do: {:ok, binary}
-  defp read_acquired({:held, lazy}, _limit), do: LazyStream.take_held(lazy)
+
+  defp read_acquired({:held, lazy}, {limit, size_error}) do
+    case LazyStream.take_held(lazy, limit) do
+      {:error, {:body_size, ^limit}} -> {:error, size_error.(limit)}
+      result -> result
+    end
+  end
 
   defp read_acquired({:enumerable, enumerable}, limit), do: read_enumerable(enumerable, limit)
 
@@ -580,10 +593,10 @@ defmodule Web.Body do
   # The Fetch Standard requires a `Uint8Array` chunk. A binary and iodata
   # are the forms of bytes of Elixir, and a `Web.ArrayBuffer` is accepted
   # also: see `Web.Internal.Bytes`. Each other chunk gives a `TypeError`.
-  defp add_chunks(pid, lock, [chunk | chunks], acc, size, limit) do
+  defp add_chunks(pid, lock, [chunk | chunks], acc, size, {bytes, size_error} = limit) do
     case Bytes.to_binary(chunk) do
-      {:ok, binary} when size + byte_size(binary) > limit ->
-        stop_read(pid, limit)
+      {:ok, binary} when size + byte_size(binary) > bytes ->
+        stop_read(pid, size_error.(bytes))
 
       {:ok, binary} ->
         add_chunks(pid, lock, chunks, [binary | acc], size + byte_size(binary), limit)
@@ -599,12 +612,12 @@ defmodule Web.Body do
   # process does. A failure of the enumerable is the error of the stream,
   # as with a process: an exception for a raise, and the value for a throw
   # or an exit.
-  defp read_enumerable(enumerable, limit) do
+  defp read_enumerable(enumerable, {limit, size_error}) do
     result =
       Enum.reduce_while(enumerable, {[], 0}, fn chunk, {acc, size} ->
         case Bytes.to_binary(chunk) do
           {:ok, binary} when size + byte_size(binary) > limit ->
-            {:halt, {:failed, __size_error__(limit)}}
+            {:halt, {:failed, size_error.(limit)}}
 
           {:ok, binary} ->
             {:cont, {[binary | acc], size + byte_size(binary)}}
@@ -623,8 +636,7 @@ defmodule Web.Body do
   end
 
   # The read drops its chunks, and the stream gets a cancel with the error.
-  defp stop_read(pid, limit) do
-    error = __size_error__(limit)
+  defp stop_read(pid, error) do
     _result = Web.Stream.terminate_and_wait(pid, :cancel, error)
     {:error, error}
   end

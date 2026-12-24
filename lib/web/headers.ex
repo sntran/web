@@ -202,6 +202,17 @@ defmodule Web.Headers do
   def __has_lower__(%__MODULE__{data: data}, lower_name), do: Map.has_key?(data, lower_name)
 
   @doc false
+  # `get/2` for a name in lower case, which can also be a name that is not
+  # valid, for example from the header `Vary` of a server.
+  @spec __get_lower__(t(), String.t()) :: String.t() | nil
+  def __get_lower__(%__MODULE__{data: data}, lower_name) do
+    case data do
+      %{^lower_name => values} -> join_values(in_sequence(values))
+      %{} -> nil
+    end
+  end
+
+  @doc false
   @spec __set_lower__(t(), String.t(), String.t()) :: t()
   def __set_lower__(%__MODULE__{data: data} = headers, lower_name, value) do
     %{headers | data: Map.put(data, lower_name, [value])}

@@ -143,6 +143,13 @@ defmodule Web.Test.QuickJS.Bridge do
     defstruct [:type, :id, :value]
   end
 
+  defmodule CacheStorageObject do
+    @moduledoc false
+    # The object `caches` of the global object. The functions of
+    # `Web.CacheStorage` have no instance argument: the object has no state.
+    defstruct []
+  end
+
   defmodule PerformanceObject do
     @moduledoc false
     # The object `performance` of the global object. The functions of
@@ -157,6 +164,9 @@ defmodule Web.Test.QuickJS.Bridge do
     "Blob" => Web.Blob,
     "BroadcastChannel" => Web.BroadcastChannel,
     "ByteLengthQueuingStrategy" => Web.ByteLengthQueuingStrategy,
+    # `caches` is the module `Web.CacheStorage`: see `adapt/5`.
+    "Cache" => Web.Cache,
+    "CacheStorage" => Web.CacheStorage,
     "CloseEvent" => Web.CloseEvent,
     "CompressionStream" => Web.CompressionStream,
     "CountQueuingStrategy" => Web.CountQueuingStrategy,
@@ -242,6 +252,8 @@ defmodule Web.Test.QuickJS.Bridge do
     "html/webappapis/system-state-and-capabilities/the-navigator-object/"
   ]
 
+  @cache_paths ["service-workers/cache-storage/"]
+
   # `testharness.js` makes an `AbortController` for each test when the
   # global has one: two calls of the library for each test. Thus only the
   # tests that use these interfaces get them.
@@ -253,7 +265,8 @@ defmodule Web.Test.QuickJS.Bridge do
       "fetch/api/request",
       "fetch/api/response",
       "websockets/stream/",
-      "web-locks/"
+      "web-locks/",
+      "service-workers/cache-storage/cache-abort"
     ],
     "AbortSignal" => [
       "streams/",
@@ -262,7 +275,8 @@ defmodule Web.Test.QuickJS.Bridge do
       "fetch/api/request",
       "fetch/api/response",
       "websockets/stream/",
-      "web-locks/"
+      "web-locks/",
+      "service-workers/cache-storage/cache-abort"
     ],
     # Server-sent events: the definitions come from `html.idl`, see
     # `extra_idls/1`. The local test of the event loop of the run uses an
@@ -293,7 +307,10 @@ defmodule Web.Test.QuickJS.Bridge do
     # `html.idl` and `web-locks.idl`: see `extra_idls/1`.
     "Navigator" => @navigator_paths,
     "Lock" => ["web-locks/"],
-    "LockManager" => ["web-locks/"]
+    "LockManager" => ["web-locks/"],
+    # The definitions come from `service-workers.idl`: see `extra_idls/1`.
+    "Cache" => @cache_paths,
+    "CacheStorage" => @cache_paths
   }
 
   # The suites whose `fetch` goes to the library, and the suites of
@@ -305,7 +322,8 @@ defmodule Web.Test.QuickJS.Bridge do
     "resource-timing/",
     "performance-timeline/",
     "eventsource/",
-    "websockets/"
+    "websockets/",
+    "service-workers/"
   ]
 
   # The suites whose page loads its scripts with a fetch of the library,
@@ -318,6 +336,7 @@ defmodule Web.Test.QuickJS.Bridge do
   # A blob and a file have an identity of their own (`id`), thus the same
   # struct is the same object: `FormData.get/2` gives the same file.
   @values [
+    Web.Cache,
     Web.ByteLengthQueuingStrategy,
     Web.CountQueuingStrategy,
     Web.FormData,
@@ -493,7 +512,7 @@ defmodule Web.Test.QuickJS.Bridge do
       task: nil,
       next_task: 1,
       next_seq: 1,
-      manager: lock_manager(start.exposed),
+      servers: servers(start.exposed),
       location: nil,
       timers: :ets.new(__MODULE__, [:public])
     })
@@ -544,8 +563,8 @@ defmodule Web.Test.QuickJS.Bridge do
 
   # The server of WPT of a file whose `fetch` goes to the library, or
   # `nil`: a file of the suites of `@served` that calls `fetch`, makes an
-  # `EventSource`, or loads a helper script that the server changes
-  # (`.sub.`), or that has a page with "resource" entries
+  # `EventSource`, calls `add` of a cache, or loads a helper script that the
+  # server changes (`.sub.`), or that has a page with "resource" entries
   # (`@resource_pages`). The other files start no server: their `fetch`
   # reads a file of WPT next to the test. The files of `websockets/` that
   # connect load `constants.sub.js`.
@@ -560,7 +579,10 @@ defmodule Web.Test.QuickJS.Bridge do
     serve? =
       Enum.any?(@served, &String.starts_with?(path, &1)) and
         (Enum.any?(@resource_pages, &String.starts_with?(path, &1)) or
-           Enum.any?(texts, &Regex.match?(~r/\bfetch\b|\bEventSource\b|\.sub\./, &1)))
+           Enum.any?(
+             texts,
+             &Regex.match?(~r/\bfetch\b|\bEventSource\b|\bcache\.add\b|\.sub\./, &1)
+           ))
 
     if serve? do
       leader = Process.group_leader()
@@ -801,6 +823,9 @@ defmodule Web.Test.QuickJS.Bridge do
       html_definitions() ++
         navigator_definitions() ++ [WPT.tree_file!("interfaces/web-locks.idl")]
 
+  defp extra_idls("service-workers/cache-storage/" <> _rest),
+    do: html_definitions() ++ cache_definitions()
+
   defp extra_idls("html/webappapis/system-state-and-capabilities/the-navigator-object/" <> _rest),
     do: html_definitions() ++ navigator_definitions()
 
@@ -864,6 +889,19 @@ defmodule Web.Test.QuickJS.Bridge do
         Enum.map_join(operations, "\n", &hd/1) <> "\n};"
 
     [%{text: events}, %{text: channels}, %{text: errors}, %{text: mixin}]
+  end
+
+  # The interfaces of the section "Caches" of `service-workers.idl`, with the
+  # attribute `caches` of the global object. The other interfaces of the file
+  # are the service workers.
+  defp cache_definitions do
+    [text] =
+      Regex.run(
+        ~r/partial interface mixin WindowOrWorkerGlobalScope \{\s*\[[^\]]*\] readonly attribute CacheStorage caches;.*?dictionary MultiCacheQueryOptions\b.*?\};/s,
+        File.read!(WPT.tree_file!("interfaces/service-workers.idl"))
+      )
+
+    [%{text: text}]
   end
 
   # The interface `Navigator` of `html.idl`, with the member of its mixin
@@ -1266,9 +1304,10 @@ defmodule Web.Test.QuickJS.Bridge do
   # held (`{:held, reductions}`): see `held_by_javascript?/1`.
   #
   # The lock manager of the node does the work of the locks of a run with
-  # `navigator.locks` (`manager`): it is a process of the run for the check.
+  # `navigator.locks`, and the store of the caches does the work of `caches`
+  # (`servers`): each one is a process of the run for the check.
   defp snapshot(group, invoking) do
-    manager = get(:manager)
+    servers = get(:servers)
     js_promise? = get(:js_promises) != %{}
 
     Enum.reduce_while(processes(), %{}, fn pid, snapshot ->
@@ -1277,10 +1316,10 @@ defmodule Web.Test.QuickJS.Bridge do
           {:cont, Map.put(snapshot, pid, reductions)}
 
         [group_leader: _leader, status: :waiting, message_queue_len: 0, reductions: reductions]
-        when pid == manager ->
+        when is_map_key(servers, pid) ->
           {:cont, Map.put(snapshot, pid, reductions)}
 
-        _busy when pid == manager ->
+        _busy when is_map_key(servers, pid) ->
           {:halt, nil}
 
         [
@@ -1372,8 +1411,16 @@ defmodule Web.Test.QuickJS.Bridge do
     end
   end
 
-  defp lock_manager(exposed),
-    do: if("LockManager" in exposed, do: Process.whereis(Web.Internal.LockManager))
+  @servers %{
+    "LockManager" => Web.Internal.LockManager,
+    "CacheStorage" => Web.Internal.CacheStore
+  }
+
+  defp servers(exposed) do
+    for {interface, name} <- @servers, interface in exposed, into: %{} do
+      {Process.whereis(name), name}
+    end
+  end
 
   defp stop_group(group) do
     for pid <- members(group), do: Process.exit(pid, :kill)
@@ -2137,6 +2184,23 @@ defmodule Web.Test.QuickJS.Bridge do
   end
 
   defp adapt("LockManager", "operation", "query", _self, []), do: {:ok, Web.LockManager.query()}
+
+  # `caches` of the global object is the module `Web.CacheStorage`. A URL is
+  # relative to the page, and `undefined` for an optional request is `nil`.
+  defp adapt("WindowOrWorkerGlobalScope", "getter", "caches", _self, []),
+    do: {:ok, %CacheStorageObject{}}
+
+  defp adapt("CacheStorage", "operation", "match", _self, [request | options]),
+    do: {:ok, apply(Web.CacheStorage, :match, [absolute(request) | options])}
+
+  defp adapt("CacheStorage", "operation", member, _self, args),
+    do: {:ok, apply(Web.CacheStorage, String.to_atom(member), args)}
+
+  defp adapt("Cache", "operation", "addAll", self, [requests]),
+    do: {:ok, Web.Cache.add_all(self, Enum.map(requests, &absolute/1))}
+
+  defp adapt("Cache", "operation", member, self, [request | args]),
+    do: {:ok, apply(Web.Cache, String.to_atom(snake(member)), [self, absolute(request) | args])}
 
   defp adapt(_interface, _kind, _member, _self, _args), do: :default
 
@@ -3339,6 +3403,9 @@ defmodule Web.Test.QuickJS.Bridge do
   defp encode(%JSData{} = data), do: encode_structured(data)
   defp encode(%Web.Uint8Array{} = view), do: %{"$ab" => encode_buffer(view.buffer, view)}
   defp encode(%Web.ArrayBuffer{} = buffer), do: %{"$ab" => encode_buffer(buffer, nil)}
+
+  defp encode(%CacheStorageObject{} = caches),
+    do: %{"$h" => new_handle(caches), "$c" => "CacheStorage", "$i" => 1}
 
   defp encode(%PerformanceObject{} = performance),
     do: %{"$h" => new_handle(performance), "$c" => "Performance", "$i" => 1}

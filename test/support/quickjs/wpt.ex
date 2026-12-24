@@ -226,7 +226,8 @@ defmodule Web.Test.QuickJS.WPT do
       event_source_causes() ++
       web_socket_causes() ++
       messaging_causes() ++
-      web_locks_causes() ++ transfer_causes() ++ crypto_causes() ++ base_causes()
+      web_locks_causes() ++
+      cache_causes() ++ transfer_causes() ++ crypto_causes() ++ base_causes()
   end
 
   # The rules of the files of `navigator` and of the Web Locks API.
@@ -252,6 +253,30 @@ defmodule Web.Test.QuickJS.WPT do
       {:path, "web-locks/windows.https.window.js", "scope: a server runtime has no other window"},
       {:path, "web-locks/bfcache/", "scope: a server runtime has no back/forward cache"},
       {:path, "web-locks/storage-buckets.tentative.https.any.js",
+       "scope: a server runtime has no storage buckets"}
+    ]
+  end
+
+  # The rules of the files of `Web.Cache` and `Web.CacheStorage`.
+  defp cache_causes do
+    dir = "service-workers/cache-storage/"
+    no_https = "runner: the server of the run has no HTTPS port"
+
+    [
+      # `vary.py` takes the header `Vary` of this test from a cookie.
+      {:test, dir <> "cache-add.https.any.js", ~r/only under its own vary header/,
+       "scope: the library has no cookie store"},
+      {:test, dir <> "cache-match.https.any.js", "Cache.match blob should be sliceable",
+       "scope: the library has no FileReader"},
+      {:test, dir <> "cache-match.https.any.js", ~r/cors-exposed|opaque/, no_https},
+      {:test, dir <> "cache-put.https.any.js", ~r/VARY:\* opaque/, no_https},
+      {:test, dir <> "cache-put.https.any.js", ~r/opaque-filtered/,
+       "scope: a server runtime does no CORS check"},
+      # A string of Elixir is UTF-8: see "web-locks/resource-names.https.any.js".
+      {:test, dir <> "cache-storage.https.any.js",
+       "CacheStorage names are DOMStrings not USVStrings",
+       "runner: no lone surrogate in a string"},
+      {:path, dir <> "cache-storage-buckets.https.any.js",
        "scope: a server runtime has no storage buckets"}
     ]
   end

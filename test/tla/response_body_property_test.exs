@@ -110,7 +110,9 @@ defmodule Web.TLA.ResponseBodyPropertyTest do
       end)
 
     # The holder has the request of the read in its mailbox.
-    assert_receive {:trace, ^holder, :receive, {:web_body, _ref, {:take, _tag, _pid}}}, 2_000
+    assert_receive {:trace, ^holder, :receive, {:web_body, _ref, {:take, _tag, _pid, _limit}}},
+                   2_000
+
     :erlang.trace(holder, false, [:receive])
     assert_receive {:read, read}, 2_000
     Process.exit(taker, :kill)

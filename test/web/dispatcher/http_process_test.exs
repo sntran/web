@@ -536,7 +536,8 @@ defmodule Web.Dispatcher.HTTPProcessTest do
     # The process of the request has the request of the read in its
     # mailbox.
     defp assert_take(request) do
-      assert_receive {:trace, ^request, :receive, {:web_body, _ref, {:take, _tag, taker}}},
+      assert_receive {:trace, ^request, :receive,
+                      {:web_body, _ref, {:take, _tag, taker, _limit}}},
                      2_000
 
       taker
@@ -823,7 +824,8 @@ defmodule Web.Dispatcher.HTTPProcessTest do
       # the holder before the abort.
       assert Web.Response.body_used?(resp)
 
-      assert_receive {:trace, ^request, :receive, {:web_body, _ref, {:take, _monitor, _pid}}},
+      assert_receive {:trace, ^request, :receive,
+                      {:web_body, _ref, {:take, _monitor, _pid, _limit}}},
                      1_000
 
       :erlang.trace(request, false, [:receive])

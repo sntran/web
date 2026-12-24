@@ -121,10 +121,22 @@ defmodule Web.BeforeStartTest do
           assert_raise RuntimeError, ~r/^The application :web is not started/, operation
         end
 
-        promise = ReadableStream.pipe_to(ReadableStream.from([1]), WritableStream.new(%{}))
+        cache = %Cache{id: make_ref()}
 
-        assert %RuntimeError{message: "The application :web is not started" <> _} =
-                 catch_exit(await(promise))
+        for promise <- [
+              ReadableStream.pipe_to(ReadableStream.from([1]), WritableStream.new(%{})),
+              CacheStorage.open("a"),
+              CacheStorage.has("a"),
+              CacheStorage.keys(),
+              CacheStorage.delete("a"),
+              CacheStorage.match("http://a/"),
+              Cache.match(cache, "http://a/"),
+              Cache.keys(cache),
+              Cache.put(cache, "http://a/", Response.new("a"))
+            ] do
+          assert %RuntimeError{message: "The application :web is not started" <> _} =
+                   catch_exit(await(promise))
+        end
       end)
 
     assert log == ""

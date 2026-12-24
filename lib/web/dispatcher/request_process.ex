@@ -528,15 +528,15 @@ defmodule Web.Dispatcher.RequestProcess do
   defp hold_timeout(_body), do: :infinity
 
   # A read of all the bytes takes the bytes that the process has, and each
-  # subsequent piece: the bytes leave the buffer at once. The setting
-  # `:max_body_size` limits the bytes of the read: see `refuse_take/1`. Its
-  # default `:infinity` is larger than each integer in the term order.
+  # subsequent piece: the bytes leave the buffer at once. The reader gives the
+  # limit of the read, for example the setting `:max_body_size`: see
+  # `refuse_take/1`. `:infinity` is larger than each integer in the term order.
   #
   # The read has no backpressure, thus the process monitors the reader, as
   # it monitors a stream process: when the reader stops, the body stops,
   # and the connection closes. Else the process reads the body to its end
   # for no reader. See `TakerStop` in `tla/ResponseBody.tla`.
-  defp reader_request(body, {:take, reply, pid}) do
+  defp reader_request(body, {:take, reply, pid, limit}) do
     body.network.credit(body.size)
 
     body = %{
@@ -544,7 +544,7 @@ defmodule Web.Dispatcher.RequestProcess do
       | mode: :take,
         taker: {reply, pid},
         reader_monitor: Process.monitor(pid),
-        limit: Web.Application.max_body_size()
+        limit: limit
     }
 
     cond do
@@ -637,11 +637,11 @@ defmodule Web.Dispatcher.RequestProcess do
     end
   end
 
-  # A read of all the bytes of a body that is larger than the setting
-  # `:max_body_size` rejects. The connection closes, and the decoder stops
-  # with this process: no memory stays.
+  # A read of all the bytes of a body that is larger than the limit of the
+  # reader rejects: the reader makes the error. The connection closes, and the
+  # decoder stops with this process: no memory stays.
   defp refuse_take(%{taker: {reply, pid}} = body) do
-    send(pid, {reply, {:error, Web.Body.__size_error__(body.limit)}})
+    send(pid, {reply, {:error, {:body_size, body.limit}}})
     stop_body(body)
   end
 

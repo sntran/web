@@ -32,6 +32,8 @@ defmodule Web.Application do
       {Registry,
        keys: :unique, name: LazyStream.registry(), partitions: System.schedulers_online()},
       Web.URLPattern.Cache,
+      # The caches of `Web.CacheStorage`: see `Web.Internal.CacheStore`.
+      Web.Internal.CacheStore,
       # The lock manager of the Web Locks API, one for the node. A request
       # sends one message to its name: see `Web.Internal.LockManager`.
       Web.Internal.LockManager,
@@ -50,6 +52,7 @@ defmodule Web.Application do
   @default_max_content_codings 5
   @default_max_array_buffer_length 4_294_967_296
   @default_max_brotli_windows 33_554_432
+  @default_cache_quota 67_108_864
   @default_http_protocols [:http1]
   @http_protocols_key {__MODULE__, :http_protocols}
 
@@ -242,6 +245,24 @@ defmodule Web.Application do
       size ->
         raise ArgumentError,
               "The setting :max_body_size of :web must be a positive integer or " <>
+                ":infinity, got: #{inspect(size)}"
+    end
+  end
+
+  @doc false
+  # The largest size in bytes of all the caches of `Web.CacheStorage`, from the
+  # setting `:cache_quota`: 64 MiB by default, or `:infinity` (no limit). See
+  # `Web.Internal.CacheStore`. Raises `ArgumentError` for a value that is not
+  # a positive integer or `:infinity`.
+  @spec cache_quota() :: pos_integer() | :infinity
+  def cache_quota do
+    case Application.get_env(:web, :cache_quota, @default_cache_quota) do
+      size when (is_integer(size) and size > 0) or size == :infinity ->
+        size
+
+      size ->
+        raise ArgumentError,
+              "The setting :cache_quota of :web must be a positive integer or " <>
                 ":infinity, got: #{inspect(size)}"
     end
   end

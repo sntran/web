@@ -133,28 +133,43 @@ defmodule Web.CryptoTest do
         assert uuid =~
                  ~r/\A[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/
 
-        assert time in before..System.system_time(:millisecond)//1
+        # Many calls of other tests at the same time can put the time some
+        # milliseconds ahead of the clock.
+        assert time in before..(System.system_time(:millisecond) + 1_000)//1
       end
     end
 
-    test "gives values that sort by the time of the call" do
-      first = Crypto.random_uuid(version: 7)
-      later = next_millisecond(uuid_time(first))
+    # RFC 9562, section 6.2: 20,000 calls have many calls in one millisecond.
+    test "gives values in the sequence of the calls" do
+      uuids = for _index <- 1..20_000, do: Crypto.random_uuid(version: 7)
 
-      assert first < later
+      assert uuids == uuids |> Enum.sort() |> Enum.uniq()
     end
 
-    # Each of the 74 random bits has the two values in 200 calls: a bit that
+    test "gives different values, in the sequence of the calls of each process" do
+      lists =
+        1..8
+        |> Enum.map(fn _index ->
+          Task.async(fn -> for _index <- 1..5_000, do: Crypto.random_uuid(version: 7) end)
+        end)
+        |> Task.await_many()
+
+      for uuids <- lists, do: assert(uuids == Enum.sort(uuids))
+      assert lists |> Enum.concat() |> Enum.uniq() |> length() == 40_000
+    end
+
+    # Each of the 62 random bits has the two values in 200 calls: a bit that
     # does not change has the probability 2^-199.
-    test "has 74 random bits" do
+    test "has 62 random bits" do
       fields =
         for _index <- 1..200 do
-          <<_time::48, 7::4, a::12, 2::2, b::62>> = uuid_bytes(Crypto.random_uuid(version: 7))
-          <<value::74>> = <<a::12, b::62>>
+          <<_time::48, 7::4, _fraction::12, 2::2, value::62>> =
+            uuid_bytes(Crypto.random_uuid(version: 7))
+
           value
         end
 
-      assert Enum.reduce(fields, 0, &Bitwise.bor/2) == Bitwise.bsl(1, 74) - 1
+      assert Enum.reduce(fields, 0, &Bitwise.bor/2) == Bitwise.bsl(1, 62) - 1
       assert Enum.reduce(fields, &Bitwise.band/2) == 0
       assert length(Enum.uniq(fields)) == 200
     end
@@ -164,11 +179,6 @@ defmodule Web.CryptoTest do
     defp uuid_time(uuid) do
       <<time::48, _random::80>> = uuid_bytes(uuid)
       time
-    end
-
-    defp next_millisecond(time) do
-      uuid = Crypto.random_uuid(version: 7)
-      if uuid_time(uuid) > time, do: uuid, else: next_millisecond(time)
     end
   end
 

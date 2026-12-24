@@ -21,6 +21,7 @@ defmodule Web.Crypto do
 
   alias Web.ArrayBuffer
   alias Web.DOMException
+  alias Web.Internal.UUIDTime
   alias Web.QuotaExceededError
   alias Web.RangeError
   alias Web.TypeError
@@ -99,15 +100,19 @@ defmodule Web.Crypto do
   Version 4 has 122 random bits.
 
   Version 7 has the time of the system in its first 48 bits, in milliseconds
-  since the Unix epoch, and 74 random bits. Thus the values sort by the time
-  of their calls, which is good for the key of a table of a database. The
-  sequence of two values of the same millisecond is random, and a change of
-  the time of the system changes the sequence. Each reader of the value sees
-  its time: use version 4 when the time is private.
+  since the Unix epoch, then 12 bits of the fraction of the millisecond, and
+  62 random bits. This is the method 3 of RFC 9562, section 6.2. Each value
+  of a node is larger than all the values before it, also in the same
+  millisecond, in different processes, and after the time of the system
+  moved back. Thus the values sort by the sequence of their calls, which is
+  good for the key of a table of a database. Two nodes have no common
+  sequence, only the time of their systems. Each reader of the value sees its
+  time: use version 4 when the time is private.
 
   The Web Cryptography API does not have version 7 yet: it is a proposal
   (issue 561 of the API), which has the name `randomUUIDv7()` at this time.
-  The option keeps one function for all the versions.
+  The option keeps one function for all the versions. The proposal does not
+  specify the sequence in one millisecond.
 
   Raises `Web.RangeError` for a different version, and `Web.TypeError` for
   options that are not a keyword list or a map.
@@ -124,6 +129,10 @@ defmodule Web.Crypto do
       iex> <<time::48, _random::80>> = uuid |> String.replace("-", "") |> Base.decode16!(case: :lower)
       iex> abs(System.system_time(:millisecond) - time) < 60_000
       true
+
+      iex> uuids = for _index <- 1..1_000, do: Web.Crypto.random_uuid(version: 7)
+      iex> uuids == uuids |> Enum.sort() |> Enum.uniq()
+      true
   """
   @spec random_uuid(keyword() | map()) :: String.t()
   def random_uuid(options \\ [])
@@ -135,8 +144,9 @@ defmodule Web.Crypto do
         serialize(a, 4, b, c)
 
       7 ->
-        <<b::12, c::62, _unused::6>> = :crypto.strong_rand_bytes(10)
-        serialize(System.system_time(:millisecond), 7, b, c)
+        {milliseconds, fraction} = UUIDTime.take()
+        <<c::62, _unused::2>> = :crypto.strong_rand_bytes(8)
+        serialize(milliseconds, 7, fraction, c)
 
       version ->
         raise RangeError, "The version of a UUID must be 4 or 7, got: #{inspect(version)}"

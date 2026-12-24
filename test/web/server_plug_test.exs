@@ -1060,7 +1060,11 @@ defmodule Web.ServerPlugTest do
         %{readable: readable, writable: writable} = TransformStream.new()
         {promise, resolve, _reject} = Promise.with_resolvers()
 
-        # The pump can read a chunk before it sees the stop of the conn.
+        # The pump can read a chunk before it sees the stop of the conn. Its
+        # cancel then closes the readable side first, and gives the error to
+        # the writable side after that. A write between these two steps gets
+        # the `TypeError` of an enqueue into a closed stream, as in the
+        # Streams Standard.
         written =
           Promise.new(fn _resolve, _reject ->
             writer = WritableStream.get_writer(writable)
@@ -1080,7 +1084,16 @@ defmodule Web.ServerPlugTest do
       Process.exit(c, :kill)
       assert_receive {:DOWN, ^ref, :process, ^c, :killed}
       respond.()
-      assert_receive {:write_failed, %DOMException{name: "AbortError"}}
+      assert_receive {:write_failed, error}
+
+      case error do
+        %DOMException{} ->
+          assert error.name == "AbortError"
+
+        %Web.TypeError{} ->
+          assert error.message == "Cannot enqueue a chunk: the stream is closed."
+      end
+
       stopped(tracked)
     end
 

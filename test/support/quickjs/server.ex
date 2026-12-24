@@ -669,7 +669,22 @@ defmodule Web.Test.QuickJS.Server do
         |> pipes(path, request)
 
       :error ->
-        Response.set_error(response, 404)
+        page(path, request, response)
+    end
+  end
+
+  # The page that WPT makes for a `.any.js` file. A test that gets its own page
+  # needs only the status of the response.
+  defp page(path, request, response) do
+    script = String.replace_suffix(path, ".any.html", ".any.js")
+
+    if script != path and match?({:ok, _bytes}, request.server.read.(script)) do
+      %{
+        Response.update_headers(response, [{"Content-Type", content_type(path)}])
+        | content: "<!doctype html>\n<title>#{script}</title>\n"
+      }
+    else
+      Response.set_error(response, 404)
     end
   end
 

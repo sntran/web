@@ -44,7 +44,7 @@ defmodule Web.BodyStandardTest do
     holder =
       spawn(fn ->
         receive do
-          {:web_body, _ref, {:take, monitor, from}} ->
+          {:web_body, _ref, {:take, monitor, from, _limit}} ->
             send(from, {monitor, {:ok, bytes}})
 
           # The first pull of the stream process: it comes with the first

@@ -22,6 +22,9 @@ defmodule Web.Test.QuickJS.Handlers do
   alias Web.Test.QuickJS.Server.Substitution
 
   @doc "Runs the handler of the file `path` (from the root of WPT)."
+  def handle("service-workers/cache-storage/resources/" <> name, request, response),
+    do: cache_storage(name, request, response)
+
   def handle(path, %Request{} = request, %Response{} = response) do
     case path do
       "fetch/api/resources/" <> name -> fetch(name, request, response)
@@ -34,6 +37,26 @@ defmodule Web.Test.QuickJS.Handlers do
       _other -> :not_found
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # service-workers/cache-storage/resources/
+  # ---------------------------------------------------------------------------
+
+  # fetch-status.py: a response with the status of the query and no body.
+  defp cache_storage("fetch-status.py", request, response) do
+    {response, {request |> Request.first("status") |> String.to_integer(), [], ""}}
+  end
+
+  # vary.py: the header `Vary` of the query. A cookie replaces it: the library
+  # keeps no cookies, thus the handler does not have these steps.
+  defp cache_storage("vary.py", request, response) do
+    case Request.first(request, "vary", "") do
+      "" -> {response, "vary response"}
+      vary -> {Response.set_header(response, "vary", vary), "vary response"}
+    end
+  end
+
+  defp cache_storage(_name, _request, _response), do: :not_found
 
   # ---------------------------------------------------------------------------
   # fetch/api/resources/

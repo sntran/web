@@ -390,6 +390,7 @@ defmodule Web.Internal.StructuredData do
   # for such an object: "Otherwise, if value is a platform object, then
   # throw a DataCloneError".
   @platform_objects [
+    Web.Cache,
     Web.Headers,
     Web.FormData,
     Web.Performance,

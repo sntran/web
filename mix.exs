@@ -60,7 +60,15 @@ defmodule Web.MixProject do
       # functions that a later version removed.
       skip_undefined_reference_warnings_on: ["CHANGELOG.md", "BENCHMARKS.md"],
       groups_for_modules: [
-        Fetch: [Web, Web.Request, Web.Response, Web.Headers, Web.FormData],
+        Fetch: [
+          Web,
+          Web.Request,
+          Web.Response,
+          Web.Headers,
+          Web.FormData,
+          Web.CacheStorage,
+          Web.Cache
+        ],
         Streams: [
           Web.ReadableStream,
           Web.ReadableStreamDefaultReader,

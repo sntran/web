@@ -29,20 +29,22 @@ The library is made for the BEAM:
   pool of connections. The only dependencies at run time are `castore` and
   `idna`.
 * **Tests from the browsers**: the tests run the JavaScript files of
-  web-platform-tests in QuickJS against the library: 52723 of 57851 tests
+  web-platform-tests in QuickJS against the library: 52869 of 58006 tests
   pass. See [Testing & Compliance](#-testing--compliance).
 * **Specifications of the concurrency**: TLA+ specifications model the
   concurrent parts, and property tests compare the code with them.
 
 ### The APIs
 * **Fetch**: `fetch`, `Request`, `Response`, `Headers`, and the bodies as
-  streams.
+  streams. `CacheStorage` and `Cache` of the Service Workers Standard keep
+  responses in memory.
 * **Streams**: `ReadableStream` (also of bytes, with BYOB readers),
   `WritableStream`, `TransformStream`, `TextEncoderStream`,
   `TextDecoderStream`, `CompressionStream`, and `DecompressionStream`.
 * **URLs and data**: `URL`, `URLSearchParams`, `URLPattern`,
-  `encode_uri_component/1` and the other URI functions, `TextEncoder`, `TextDecoder`, `Blob`, `File`, `FormData`, and
-  `structured_clone/2` with transferable `ArrayBuffer`s, ports, and streams.
+  `encode_uri_component/1` and the other URI functions, `TextEncoder`,
+  `TextDecoder`, `Blob`, `File`, `FormData`, and `structured_clone/2` with
+  transferable `ArrayBuffer`s, ports, and streams.
 * **Binary data**: `ArrayBuffer` with the resizable buffers of ECMAScript
   2024, and `Uint8Array` with the base64 and hex of ECMAScript 2026.
 * **Events and abort signals**: `EventTarget`, `Event`, `CustomEvent`,
@@ -983,6 +985,43 @@ ReadableStream.new(
 )
 # Prints 7.
 ```
+
+### 🗄 Caches
+
+`Web.CacheStorage` and `Web.Cache` are `caches` and `Cache` of the Service
+Workers Standard: named lists of requests and their responses that your code
+fills and reads.
+
+```elixir
+use Web
+
+cache = await(CacheStorage.open("pages v1"))
+await(Cache.put(cache, "https://example.com/", Response.new("hello")))
+
+response = await(Cache.match(cache, "https://example.com/"))
+await(Response.text(response))
+# => "hello"
+
+# `add/2` does the fetch itself, and refuses a response that is not `ok`.
+await(Cache.add(cache, "https://www.iana.org/"))
+await(CacheStorage.delete("pages v1"))
+# => true
+```
+
+A cache is not an HTTP cache: the items do not expire, `Cache-Control` has no
+effect, and `Web.fetch/2` does not use a cache. The header `Vary` of a
+response has its effect. A new version of the application opens a cache with a
+new name, and deletes the old one.
+
+All the processes of the node share the caches, which are in memory. A match of
+a URL reads a table and sends no message: many processes can read at the same
+time. Each write is atomic. A response for one user, for example a response
+with `Cache-Control: private`, must not go in a cache that the requests of
+other users read.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `config :web, cache_quota: bytes` | 67108864 (64 MiB) | The largest size of all the caches of the node: the requests, the headers, and the bodies. A larger `put/3`, `add/2`, or `add_all/2` rejects with `Web.QuotaExceededError`, and changes nothing. The read of a body stops when it is larger. The size of an item is its size in the external term format: many items with small bodies need approximately two times that memory. `:infinity` gives no limit. |
 
 ### 🔌 Capability Sockets
 
@@ -2167,23 +2206,23 @@ its Cosmopolitan build, one file for Linux, macOS, Windows, and the BSD
 systems, and examine its SHA-256 hash.
 
 The runner has a server of WPT, as `wptserve`, in the test support. A file
-of the suites of Fetch, the File API, Resource Timing, and the Performance
-Timeline that calls `fetch`, or loads a `.sub.` script, starts a server for
-its run, and the server stops at the end of the run. The `fetch` of that
-file goes to `Web.fetch/2`, which sends each request over HTTP to the
-server. The other files start no server: their `fetch` reads a file of WPT
-next to the test. A file of the suite of `EventSource` that makes an
+of the suites of Fetch, `Cache`, the File API, Resource Timing, and the
+Performance Timeline that calls `fetch`, or loads a `.sub.` script, starts a
+server for its run, and the server stops at the end of the run. The `fetch`
+of that file goes to `Web.fetch/2`, which sends each request over HTTP to
+the server. The other files start no server: their `fetch` reads a file of
+WPT next to the test. A file of the suite of `EventSource` that makes an
 `EventSource` also starts a server. The server holds the request of a new
 `EventSource` until the JavaScript task that made it ends. A file of the
-suite of WebSockets uses the WebSocket ports of the server. The server
-holds the opening handshake of a new `WebSocket` or `WebSocketStream` until
-the JavaScript task that made it ends. The runner is also the event loop of
-the global object of the run: a `WebSocket` or an `EventSource` gives each
-of its events to the runner as a task, and `fetch` gives its response or
-its network error as a task. The runner gives each task to JavaScript
-after the script and its microtasks, as a browser does. Thus a listener
-that the script adds after the constructor gets the events of a fetch that
-fails at once, and an abort after the call of `fetch` rejects its promise.
+suite of WebSockets uses the WebSocket ports of the server. The server holds
+the opening handshake of a new `WebSocket` or `WebSocketStream` until the
+JavaScript task that made it ends. The runner is also the event loop of the
+global object of the run: a `WebSocket` or an `EventSource` gives each of
+its events to the runner as a task, and `fetch` gives its response or its
+network error as a task. The runner gives each task to JavaScript after the
+script and its microtasks, as a browser does. Thus a listener that the
+script adds after the constructor gets the events of a fetch that fails at
+once, and an abort after the call of `fetch` rejects its promise.
 
 A file with `META: variant` lines runs one time for each variant that the
 server can run, with the variant as the query of the page: `?default` on
@@ -2229,7 +2268,8 @@ callback is a task of the event loop of the run.
 | `URLPattern` | 373 | 373 | 0 | 0 | 0 | 0 |
 | The streams, the readers, the writers, and the strategies | 1226 | 1188 | 20 | 1 | 0 | 17 |
 | `CompressionStream` and `DecompressionStream` | 318 | 310 | 0 | 0 | 0 | 8 |
-| `Request`, `Response`, the body, and `data:` URLs | 930 | 838 | 6 | 6 | 3 | 77 |
+| `Request`, `Response`, the body, and `data:` URLs | 934 | 842 | 6 | 6 | 3 | 77 |
+| `CacheStorage` and `Cache` | 151 | 142 | 4 | 0 | 0 | 5 |
 | `Blob`, `File`, and `FormData` | 647 | 508 | 0 | 0 | 0 | 139 |
 | `AbortController`, `AbortSignal`, `Event`, and `EventTarget` | 76 | 76 | 0 | 0 | 0 | 0 |
 | `performance`, its marks and measures, and `PerformanceObserver` | 218 | 208 | 10 | 0 | 0 | 0 |
@@ -2245,7 +2285,7 @@ callback is a task of the event loop of the run.
 | `navigator.locks`: `LockManager` and `Lock` | 134 | 112 | 7 | 0 | 0 | 15 |
 | `crypto`, `Crypto`, `SubtleCrypto`, and `CryptoKey` | 35487 | 31141 | 14 | 4329 | 0 | 3 |
 
-52723 of 57851 tests pass. The tests that are not in the scope of the
+52869 of 58006 tests pass. The tests that are not in the scope of the
 library use `XMLHttpRequest` or `FileReader`, a typed array other than
 `Uint8Array` or a `DataView`, the guard of the forbidden headers of a
 browser, an HTTP cache, the `FileList` of HTML, the shared memory of
@@ -2378,7 +2418,8 @@ easy to make and hard to find with an example test:
 | -------------------- | ---------------------------------------------------------- |
 | `Promise.tla`        | One promise: it settles one time, it stops, and a rejection that no code handled is reported one time, when it stops. |
 | `StreamLifetime.tla` | When a stream process stops, and when it must stay.        |
-| `StreamWorker.tla`   | The process of the callbacks of a stream: it stops after the last callback, a cancel of a closed stream with chunks finds the state of its source, and a callback that causes the error of its stream continues to its end. |
+| `CacheStore.tla`     | The table of the caches: a match with no message sees all of a write or nothing, and a write that fails changes nothing. |
+| `CacheLifetime.tla`  | A cache with no name: it keeps its items for the full linger time after the last write, and then they go away. The quota counts each item, and a write fails only when the caches with a name have no space. |
 | `StreamWorker.tla`   | The process of the callbacks of a stream: it stops after the last callback, a cancel of a closed stream with chunks finds the state of its source, and a callback that causes the error of its stream continues to its end. |
 | `ReleasedLock.tla`   | The promises of a reader or a writer after the release of its lock: each request gives the same promise while that promise is alive, and the stream keeps no entry for it after its stop. |
 | `TransformStream.tla` | The backpressure of the two sides, and one finish of the transformer. |

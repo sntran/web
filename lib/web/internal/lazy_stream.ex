@@ -783,7 +783,7 @@ defmodule Web.Internal.LazyStream do
   enumerable}` for a source of `ReadableStream.from/1` or a source
   `{:byte_enumerable, enumerable}`, `:used` for a
   stream that a read used, `:locked`, or `{:process, pid}` when the stream
-  has a process. After `:held`, `take_held/1` gives the bytes. The caller
+  has a process. After `:held`, `take_held/2` gives the bytes. The caller
   reads the enumerable, and keeps the lock.
   """
   @spec take(t()) ::
@@ -869,13 +869,15 @@ defmodule Web.Internal.LazyStream do
 
   @doc """
   Gives all the bytes of a source `{:held, pid}` after `take/1` gave
-  `:held`. The call waits until the holder has all the bytes.
+  `:held`. The call waits until the holder has all the bytes. A body of more
+  bytes than `limit` gives `{:error, {:body_size, limit}}`, and the holder
+  stops.
   """
-  @spec take_held(t()) :: {:ok, binary()} | {:error, term()}
-  def take_held(%__MODULE__{source: {:held, holder}} = lazy) do
+  @spec take_held(t(), pos_integer() | :infinity) :: {:ok, binary()} | {:error, term()}
+  def take_held(%__MODULE__{source: {:held, holder}} = lazy, limit) do
     with :ok <- check_signal(lazy) do
       monitor = Process.monitor(holder)
-      send(holder, {:web_body, lazy.ref, {:take, monitor, self()}})
+      send(holder, {:web_body, lazy.ref, {:take, monitor, self(), limit}})
 
       receive do
         {^monitor, result} ->

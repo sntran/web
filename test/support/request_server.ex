@@ -19,40 +19,41 @@ defmodule Web.Test.RequestServer do
   #   * `{:closed, number}` when the client closes the connection, or sends
   #     bytes that are not a request.
   #
-  # The answer to a request is the request target as the body. The
-  # processes of the server are linked to the caller: they stop with it,
+  # The answer to a request is the request target as the body. A test can give
+  # a function that makes the bytes of the answer from the target, for example
+  # a response that is not complete. The processes of the server are linked to the caller: they stop with it,
   # and their sockets close.
 
   @doc "Starts the server. Returns its port."
-  @spec start() :: :inet.port_number()
-  def start do
+  @spec start((String.t() -> iodata())) :: :inet.port_number()
+  def start(answer \\ &answer/1) do
     owner = self()
     {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
     {:ok, port} = :inet.port(listener)
-    acceptor = spawn_link(fn -> accept(listener, owner, port, 1) end)
+    acceptor = spawn_link(fn -> accept(listener, {owner, port, answer}, 1) end)
     :ok = :gen_tcp.controlling_process(listener, acceptor)
     port
   end
 
-  defp accept(listener, owner, port, number) do
+  defp accept(listener, {owner, _port, _answer} = server, number) do
     case :gen_tcp.accept(listener) do
       {:ok, socket} ->
         send(owner, {:accepted, number})
-        pid = spawn_link(fn -> receive(do: (:go -> serve(socket, {owner, port}, number, ""))) end)
+        pid = spawn_link(fn -> receive(do: (:go -> serve(socket, server, number, ""))) end)
         :ok = :gen_tcp.controlling_process(socket, pid)
         send(pid, :go)
-        accept(listener, owner, port, number + 1)
+        accept(listener, server, number + 1)
 
       {:error, _reason} ->
         :ok
     end
   end
 
-  defp serve(socket, {owner, port} = server, number, buffer) do
+  defp serve(socket, {owner, port, answer} = server, number, buffer) do
     case parse(buffer) do
       {:ok, request, rest} ->
         send(owner, {:request, number, Map.put(request, :port, port)})
-        :ok = :gen_tcp.send(socket, answer(request.target))
+        :ok = :gen_tcp.send(socket, answer.(request.target))
         serve(socket, server, number, rest)
 
       :more ->

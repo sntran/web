@@ -84,17 +84,20 @@ defmodule Web.CompressionStandardTest do
       assert decompress([skippable], "zstd") == ""
     end
 
-    # RFC 9659, section 3: a decoder of zstd in HTTP supports a window of 8
-    # MiB. A window of 8 MiB and 1/8 is larger.
-    test "takes a frame of zstd with a window of 8 MiB, and refuses a larger window" do
+    # The limit of the library and of the program of zstd: 2^27 bytes. The
+    # limit of RFC 9659 (8 MiB) is only for HTTP. The program `zstd --long=27`
+    # makes frames with a window of 128 MiB. A window of 128 MiB and 1/8 is
+    # larger.
+    test "takes a frame of zstd with a window of 128 MiB, and refuses a larger window" do
       frame = fn exponent, mantissa ->
         <<0xFD2FB528::32-little, 0, exponent::5, mantissa::3, 1 + Bitwise.bsl(5, 3)::24-little,
           "hello">>
       end
 
-      assert decompress([frame.(13, 0)], "zstd") == "hello"
+      for {exponent, mantissa} <- [{0, 0}, {13, 0}, {13, 1}, {14, 0}, {16, 7}, {17, 0}],
+          do: assert(decompress([frame.(exponent, mantissa)], "zstd") == "hello")
 
-      for {exponent, mantissa} <- [{13, 1}, {14, 0}, {17, 0}, {31, 7}] do
+      for {exponent, mantissa} <- [{17, 1}, {18, 0}, {31, 7}] do
         assert_raise TypeError, ~r/invalid data/, fn ->
           decompress([frame.(exponent, mantissa)], "zstd")
         end
@@ -243,18 +246,21 @@ defmodule Web.CompressionStandardTest do
           assert_raise RangeError, fn -> CompressionStream.new(format, level: level) end
 
         assert error.message ==
-                 "The level of the format #{inspect(format)} must be from #{first} to #{last}, " <>
-                   "got: #{level}"
+                 "The level of the format #{inspect(format)} must be an integer from " <>
+                   "#{first} to #{last}, got: #{level}"
       end
     end
 
-    test "that is not an integer, and options that are not a dictionary, give TypeError" do
+    # Bun gives a RangeError for each of the two.
+    test "that is not an integer gives RangeError" do
       for level <- [5.0, "5", :best, [], false] do
-        assert_raise TypeError, ~r/level must be an integer/, fn ->
+        assert_raise RangeError, ~r/must be an integer from 0 to 9, got: /, fn ->
           CompressionStream.new("gzip", level: level)
         end
       end
+    end
 
+    test "with options that are not a dictionary gives TypeError" do
       for options <- [5, nil, "level", :level, [5], [{"level", 5}]] do
         assert_raise TypeError, ~r/options must be a keyword list or a map/, fn ->
           CompressionStream.new("gzip", options)
@@ -267,21 +273,20 @@ defmodule Web.CompressionStandardTest do
       end
     end
 
-    # RFC 9659, section 3: "encoders MUST NOT generate frames requiring a
-    # Window_Size larger than 8 MB".
-    test "of zstd gives a frame with a window of 8 MiB at most" do
-      for level <- [nil, 1, 9, 19, 20, 21, 22] do
-        frame = compress("payload", "zstd", level: level)
-        assert {:ok, %{windowSize: window}} = :zstd.get_frame_header(frame)
-        assert window <= 8 * 1024 * 1024
-        assert decompress([frame], "zstd") == "payload"
-      end
+    # RFC 9659 permits a window of 8 MiB at most for HTTP: the document tells
+    # that the levels up to 19 have such a window. The decoder takes each
+    # window that the encoder makes.
+    test "of zstd selects the window of the frame" do
+      windows =
+        for level <- [nil, 1, 9, 19, 20, 21, 22] do
+          frame = compress("payload", "zstd", level: level)
+          assert decompress([frame], "zstd") == "payload"
+          assert {:ok, %{windowSize: window}} = :zstd.get_frame_header(frame)
+          div(window, 1024 * 1024)
+        end
 
-      # The usual window of the level is larger.
-      assert {:ok, %{windowSize: window}} =
-               "payload" |> zstd(%{compressionLevel: 22}) |> :zstd.get_frame_header()
-
-      assert window > 8 * 1024 * 1024
+      assert [default, 0, _level_9, 8, 32, 64, 128] = windows
+      assert default <= 8
     end
 
     defp zstd(data, parameters) do

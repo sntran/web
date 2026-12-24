@@ -34,10 +34,14 @@ defmodule Web.DecompressionStream do
       one or more frames. The Compression Standard does not have this format
       yet: it is a proposal (issue 54 of the Standard), and Bun has it.
 
-  The window of a frame of `"zstd"` is 8 MiB at most, as for the content
-  coding `zstd` of HTTP (RFC 9659): the decoder keeps the window in memory.
-  A frame with a larger window, for example a large file that the program
-  `zstd` compressed with `--ultra -22` or `--long`, is not valid here.
+  The decoder keeps the window of the format in memory: 32 KiB for the zlib
+  formats, 16 MiB at most for `"brotli"`, and 128 MiB at most for `"zstd"`.
+  The limit of `"zstd"` is the limit of its library and of the program
+  `zstd`: thus the stream reads the files of `zstd --ultra -22` and of
+  `zstd --long`. A frame with a larger window is not valid. The compressed
+  data selects its window, and a small chunk can give much output: for data
+  that you do not trust, limit the number of the streams. (The content
+  coding `zstd` of `Web.fetch/2` has the limit of HTTP: 8 MiB.)
 
   ## Settings
 

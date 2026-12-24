@@ -1024,8 +1024,8 @@ All notable changes to this project are documented in this file.
   Elixir.
 - The format `"zstd"` of `Web.CompressionStream` and
   `Web.DecompressionStream`, with the module `:zstd` of Erlang/OTP. It is a
-  proposal for the Compression Standard (issue 54). The window of a frame is
-  8 MiB at most in the two directions, as RFC 9659 specifies for HTTP.
+  proposal for the Compression Standard (issue 54). The decompression takes
+  a window of 128 MiB at most, as the program `zstd`.
 - The option `:level` of `Web.CompressionStream.new/2`: 0 to 9 for `"gzip"`,
   `"deflate"`, and `"deflate-raw"`, 1 to 22 for `"zstd"`, and 0 to 11, with
   no effect, for `"brotli"`. It is a proposal for the Compression Standard

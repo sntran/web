@@ -846,20 +846,20 @@ before the read.
 The library also has two proposals for the Compression Standard, which can
 change before they are in the Standard:
 
-- The format `"zstd"` (issue 54), with the module `:zstd` of Erlang/OTP. The
-  window of a frame is 8 MiB at most in the two directions, as RFC 9659
-  specifies for HTTP. A frame with a larger window, for example from
-  `zstd --ultra -22`, errors the stream.
+- The format `"zstd"` (issue 54), with the module `:zstd` of Erlang/OTP. A
+  `DecompressionStream` takes a window of 128 MiB at most, as the program
+  `zstd`. The limit of `fetch` is the limit of HTTP: 8 MiB (RFC 9659).
 - The option `:level` of `CompressionStream.new/2` (issue 22):
   `CompressionStream.new("zstd", level: 19)`. The levels are 0 to 9 for
   `"gzip"`, `"deflate"`, and `"deflate-raw"`, and 1 to 22 for `"zstd"`. The
   encoder of `"brotli"` has one level: it takes the levels 0 to 11, and they
   have no effect. A level that the format does not have raises
-  `Web.RangeError`.
+  `Web.RangeError`. The levels 20 to 22 of `"zstd"` have a window of 32 to
+  128 MiB: do not use them for a body with `Content-Encoding: zstd`.
 
 A high level of `"zstd"` holds a scheduler of the BEAM for each block of 128
 KiB: approximately 1 ms at the level 3, 8 ms at the level 9, 50 ms at the
-level 15, and 200 ms at the level 22. Use the levels above 9 only for data
+level 15, and 400 ms at the level 22. Use the levels above 9 only for data
 that you compress one time and send many times.
 
 `TextDecoder` and `TextDecoderStream` decode each encoding that the

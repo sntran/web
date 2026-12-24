@@ -1,30 +1,75 @@
 defmodule Web.Internal.Brotli.Encoder do
   @moduledoc false
 
-  # A simple encoder of the brotli format of RFC 7932, in Elixir: Erlang/OTP
-  # has no brotli.
+  # An encoder of the brotli format of RFC 7932, in Elixir: Erlang/OTP has no
+  # brotli.
   #
-  # The encoder keeps the input until it has a block of `@block` bytes, and
-  # makes one meta-block for each block. It finds repeated strings with a
-  # hash table of the positions of 4 bytes (LZ77, with one candidate for
-  # each hash). One prefix code codes the literals, one the insert-and-copy
-  # lengths, and one the distances. A copy can refer to the earlier blocks
-  # in the window. A block that does not compress becomes an uncompressed
-  # meta-block.
+  # The encoder keeps the input until it has a block, and makes one
+  # meta-block for each block. It finds repeated strings with LZ77: see "The
+  # LZ77 parse". One prefix code codes the insert-and-copy lengths, and one
+  # the distances. The literals have one prefix code, or a prefix code for
+  # each group of contexts: see "The literal contexts". A copy can refer to
+  # the earlier blocks in the window. A block that does not compress becomes
+  # an uncompressed meta-block.
   #
-  # The encoder uses no block switch and one context, and NPOSTFIX and
-  # NDIRECT are 0. It does not use the static dictionary.
+  # The encoder uses no block switch and one distance context, and NPOSTFIX
+  # and NDIRECT are 0. From the static dictionary, it uses the words with 0 to
+  # 9 bytes cut at the end.
   #
-  # The hash table is an `:atomics` array: the encoder changes an entry for
-  # each byte, and the array changes in place.
+  # ## The levels
+  #
+  # A level from 0 to 11 selects how much work the encoder does. The levels
+  # have the numbers of the quality of the reference encoder, but not its
+  # output: RFC 7932 specifies only the format. A level is
+  #
+  #   * `window_bits`: the bits of the window (WBITS);
+  #   * `table_bits`: the bits of the hash table of the positions;
+  #   * `candidates`: the number of the candidates of a search;
+  #   * `good`: a search ends at a copy of this length;
+  #   * `lazy`: the number of positions that a lazy parse looks ahead;
+  #   * `shift`: the shift of the acceleration, see `step/2`;
+  #   * `text?`: the contexts of the literals, and the words of the static
+  #     dictionary.
 
   import Bitwise
 
-  @wbits 18
-  @window (1 <<< @wbits) - 16
+  alias Web.Internal.Brotli.Decoder
+  alias Web.Internal.Brotli.Dictionary
+
+  @compile {:inline, bits: 3, symbol: 3, hash: 2, add: 4, longer?: 5, step: 2, previous: 3}
+
   @block 65_536
-  @hash_bits 15
-  @hash_size 1 <<< @hash_bits
+
+  @levels [
+            {18, 15, 1, 16, 0, 4, false},
+            {18, 15, 1, 32, 0, 6, false},
+            {18, 15, 2, 32, 0, 7, false},
+            {18, 16, 4, 32, 1, 8, false},
+            {18, 16, 8, 64, 1, 9, true},
+            {19, 16, 16, 64, 2, 9, true},
+            {20, 16, 24, 96, 3, 10, true},
+            {20, 17, 48, 128, 4, 10, true},
+            {21, 17, 96, 256, 4, 12, true},
+            {22, 17, 192, 512, 4, 16, true},
+            {22, 17, 512, 1024, 4, 16, true},
+            {22, 17, 2048, 4096, 4, 16, true}
+          ]
+          |> Enum.map(fn {window_bits, table_bits, candidates, good, lazy, shift, text?} ->
+            %{
+              window_bits: window_bits,
+              table_bits: table_bits,
+              candidates: candidates,
+              good: good,
+              lazy: lazy,
+              shift: shift,
+              text?: text?
+            }
+          end)
+          |> List.to_tuple()
+
+  # The default level gives a smaller output than gzip at its default level,
+  # for each file of the measurements.
+  @default_level 5
 
   # The fixed code of the code length code lengths, section 3.5: the bits,
   # first bit in the least significant position, and the number of bits.
@@ -47,17 +92,18 @@ defmodule Web.Internal.Brotli.Encoder do
   @typedoc "The state of an encoder."
   @type t :: map()
 
-  @doc "A new encoder."
-  @spec new() :: t()
-  def new do
+  @doc "A new encoder of a level from 0 to 11."
+  @spec new(0..11) :: t()
+  def new(level \\ @default_level) do
     %{
       writer: {0, 0, []},
-      started?: false,
+      level: elem(@levels, level),
+      # The tables of the search: `nil` before the first block.
+      search: nil,
       pending: <<>>,
-      history: <<>>,
+      buffer: <<>>,
       base: 0,
-      last: 4,
-      table: :atomics.new(@hash_size, signed: true)
+      ring: {4, 11, 15, 16}
     }
   end
 
@@ -65,7 +111,6 @@ defmodule Web.Internal.Brotli.Encoder do
   @spec push(t(), binary()) :: {binary(), t()}
   def push(state, data) do
     %{state | pending: state.pending <> data}
-    |> start()
     |> full_blocks()
     |> flush()
   end
@@ -73,7 +118,7 @@ defmodule Web.Internal.Brotli.Encoder do
   @doc "Ends the stream, and returns the last output."
   @spec finish(t()) :: binary()
   def finish(state) do
-    state = start(state)
+    state = start(state, byte_size(state.pending))
 
     %{writer: {acc, used, out}} =
       case state.pending do
@@ -85,16 +130,36 @@ defmodule Web.Internal.Brotli.Encoder do
     IO.iodata_to_binary([out, <<acc::size(div(used + 7, 8) * 8)-little>>])
   end
 
-  # The stream header: WBITS, section 9.1.
-  defp start(%{started?: true} = state), do: state
+  # Before the first block: the stream header, which is WBITS of section 9.1
+  # for 18 to 24 bits, and the tables of the search. When the first block is
+  # also the last one, the encoder knows the size of the stream (`size`, else
+  # `nil`), and the tables have the size for it: a small stream uses little
+  # memory.
+  defp start(%{search: nil, level: level} = state, size) do
+    needed = if size, do: log2(size) + 1, else: level.window_bits
+    chain_bits = min(level.window_bits, needed)
+    table_bits = min(level.table_bits, needed + 1)
 
-  defp start(state),
-    do: %{state | started?: true, writer: bits(state.writer, 1 ||| (@wbits - 17) <<< 1, 4)}
+    # The hash table has the last position of each hash, and the chain has the
+    # position before each position with the same hash.
+    search =
+      Map.merge(level, %{
+        table: :atomics.new(1 <<< table_bits, signed: true),
+        chain: :atomics.new(1 <<< chain_bits, signed: true),
+        mask: (1 <<< chain_bits) - 1,
+        hash_shift: 32 - table_bits,
+        window: (1 <<< level.window_bits) - 16
+      })
+
+    %{state | search: search, writer: bits(state.writer, 1 ||| (level.window_bits - 17) <<< 1, 4)}
+  end
+
+  defp start(state, _size), do: state
 
   defp full_blocks(%{pending: pending} = state) when byte_size(pending) >= @block do
     data = binary_part(pending, 0, @block)
     rest = binary_part(pending, @block, byte_size(pending) - @block)
-    full_blocks(block(%{state | pending: rest}, data, false))
+    %{state | pending: rest} |> start(nil) |> block(data, false) |> full_blocks()
   end
 
   defp full_blocks(state), do: state
@@ -130,31 +195,34 @@ defmodule Web.Internal.Brotli.Encoder do
   # ---------------------------------------------------------------------------
 
   defp block(state, data, last?) do
-    %{history: history, base: base, writer: {acc, used, out}, last: last} = state
-    buffer = history <> data
-    start = byte_size(history)
+    %{base: base, writer: {acc, used, out}, ring: ring} = state
+    buffer = state.buffer <> data
+    start = byte_size(state.buffer)
+    search = Map.put(state.search, :literal, literal_score(data))
+    {commands, next} = commands({search, buffer, base, byte_size(buffer)}, start, ring)
 
-    {commands, next} =
-      parse(buffer, start, byte_size(buffer), start, {base, state.table}, last, [])
+    compressed =
+      compressed({acc, used, []}, buffer, commands, byte_size(data), last?, state.search.text?)
 
-    compressed = compressed({acc, used, []}, buffer, commands, byte_size(data), last?)
     raw = raw({acc, used, []}, data, last?)
 
-    # An uncompressed meta-block has no distances: the last distance of the
-    # decoder does not change.
-    {{acc, used, block_out}, last} =
-      if size(raw) < size(compressed), do: {raw, last}, else: {compressed, next}
+    # An uncompressed meta-block has no distances: the last distances of the
+    # decoder do not change.
+    {{acc, used, block_out}, ring} =
+      if size(raw) < size(compressed), do: {raw, ring}, else: {compressed, next}
 
-    keep = min(byte_size(buffer), @window)
-
-    %{
-      state
-      | writer: {acc, used, [out | block_out]},
-        last: last,
-        history: binary_part(buffer, byte_size(buffer) - keep, keep),
-        base: base + byte_size(buffer) - keep
-    }
+    # The buffer grows to two windows and a block, then it keeps one window:
+    # thus the copies of the window cost a constant time for each byte.
+    {buffer, base} = trim(buffer, base, state.search.window)
+    %{state | writer: {acc, used, [out | block_out]}, ring: ring, buffer: buffer, base: base}
   end
+
+  defp trim(buffer, base, window) when byte_size(buffer) > 2 * window do
+    drop = byte_size(buffer) - window
+    {:binary.copy(binary_part(buffer, drop, window)), base + drop}
+  end
+
+  defp trim(buffer, base, _window), do: {buffer, base}
 
   # ISLAST, ISLASTEMPTY, MNIBBLES, and MLEN - 1. A block has 64 KiB at
   # most: MLEN has 4 nibbles.
@@ -172,28 +240,170 @@ defmodule Web.Internal.Brotli.Encoder do
     if last?, do: bits(writer, 0b11, 2), else: writer
   end
 
-  defp compressed(writer, buffer, commands, length, last?) do
+  defp compressed(writer, buffer, commands, length, last?, contexts?) do
     writer = length_header(writer, last?, length)
     writer = if last?, do: writer, else: bits(writer, 0, 1)
-    # NBLTYPESL, NBLTYPESI, and NBLTYPESD are 1, NPOSTFIX and NDIRECT are 0,
-    # the context mode is LSB6, and NTREESL and NTREESD are 1.
-    writer = bits(writer, 0, 13)
-
-    literal_counts = :counters.new(256, [])
+    # NBLTYPESL, NBLTYPESI, and NBLTYPESD are 1, and NPOSTFIX and NDIRECT are
+    # 0.
+    writer = bits(writer, 0, 9)
     command_counts = :counters.new(704, [])
     distance_counts = :counters.new(64, [])
 
-    for {start, insert, _copy, _insert_code, _copy_code, code, distance} <- commands do
-      count_bytes(binary_part(buffer, start, insert), literal_counts)
+    for {_start, _insert, _copy, _insert_code, _copy_code, code, distance} <- commands do
       :counters.add(command_counts, code + 1, 1)
       if distance, do: :counters.add(distance_counts, elem(distance, 0) + 1, 1)
     end
 
-    {writer, literals} = prefix_code(writer, counts(literal_counts, 256), 256)
+    {writer, literals} = literal_codes(writer, buffer, commands, contexts?)
     {writer, codes} = prefix_code(writer, counts(command_counts, 704), 704)
     {writer, distances} = prefix_code(writer, counts(distance_counts, 64), 64)
     write_commands(commands, buffer, writer, {literals, codes, distances})
   end
+
+  # ---------------------------------------------------------------------------
+  # The literal contexts, section 7
+  #
+  # In the context mode UTF8 of section 7.1, the context ID of a literal comes
+  # from the two bytes before it. The encoder uses only the class of the last
+  # byte, which is the upper 4 of the 6 bits: for example, the space, the
+  # digits, and the lower case vowels are classes. The classes with almost the
+  # same literals share a prefix code, because each code has its header: see
+  # `join/1`.
+  # ---------------------------------------------------------------------------
+
+  # The class of each byte.
+  @classes Decoder.__tables__()
+           |> elem(0)
+           |> :binary.bin_to_list()
+           |> Enum.map(&(&1 >>> 2))
+           |> List.to_tuple()
+
+  # The context mode, NTREESL, the context map, NTREESD, and the prefix codes
+  # of the literals. Gives the table of the code, or `{:contexts, tables}` with
+  # the table for each value of the last byte.
+  defp literal_codes(writer, buffer, commands, false) do
+    counters = :counters.new(256, [])
+
+    for {start, insert, _copy, _insert_code, _copy_code, _code, _distance} <- commands,
+        do: count_bytes(binary_part(buffer, start, insert), counters)
+
+    writer |> bits(0, 4) |> prefix_code(counts(counters, 256), 256)
+  end
+
+  defp literal_codes(writer, buffer, commands, true) do
+    counters = :counters.new(16 * 256, [])
+
+    for {start, insert, _copy, _insert_code, _copy_code, _code, _distance} <- commands do
+      count_classes(binary_part(buffer, start, insert), last_byte(buffer, start), counters)
+    end
+
+    clusters =
+      for class <- 0..15,
+          counts = for(byte <- 1..256, do: :counters.get(counters, class * 256 + byte)),
+          cost = cost(counts),
+          cost > 0,
+          do: {cost, counts, [class]}
+
+    case join(clusters) do
+      [] ->
+        writer |> bits(0, 4) |> prefix_code([], 256)
+
+      [{_cost, counts, _classes}] ->
+        writer |> bits(0, 4) |> prefix_code(counts, 256)
+
+      clusters ->
+        write_clusters(writer, clusters)
+    end
+  end
+
+  defp write_clusters(writer, clusters) do
+    size = length(clusters)
+
+    trees =
+      for {{_cost, _counts, classes}, tree} <- Enum.with_index(clusters),
+          class <- classes,
+          into: %{},
+          do: {class, tree}
+
+    # A class with no literal has the first code.
+    map = for id <- 0..63, do: Map.get(trees, id >>> 2, 0)
+    writer = writer |> bits(2, 2) |> tree_count(size) |> context_map(map, size) |> bits(0, 1)
+
+    {tables, writer} =
+      Enum.map_reduce(clusters, writer, fn {_cost, counts, _classes}, writer ->
+        {writer, table} = prefix_code(writer, counts, 256)
+        {table, writer}
+      end)
+
+    tables = List.to_tuple(tables)
+    by_byte = for byte <- 0..255, do: elem(tables, Map.get(trees, elem(@classes, byte), 0))
+    {writer, {:contexts, List.to_tuple(by_byte)}}
+  end
+
+  # The byte before a position. It is 0 at the start of the stream.
+  defp last_byte(_buffer, 0), do: 0
+  defp last_byte(buffer, start), do: :binary.at(buffer, start - 1)
+
+  # NTREESL from 2 to 16: the code of section 9.2.
+  defp tree_count(writer, count) do
+    bits = log2(count - 1)
+    writer |> bits(1, 1) |> bits(bits, 3) |> bits(count - 1 - (1 <<< bits), bits)
+  end
+
+  # The context map of section 7.3, with no run-length code (RLEMAX) and no
+  # move-to-front transform (IMTF).
+  defp context_map(writer, map, size) do
+    frequencies = Enum.frequencies(map)
+    counts = for tree <- 0..(size - 1), do: Map.get(frequencies, tree, 0)
+    {writer, table} = writer |> bits(0, 1) |> prefix_code(counts, size)
+    map |> Enum.reduce(writer, &symbol(&2, table, &1)) |> bits(0, 1)
+  end
+
+  # Joins the two clusters that save the most bits, until no pair saves bits.
+  defp join(clusters), do: join(clusters, pairs(clusters))
+
+  defp join(clusters, []), do: clusters
+
+  defp join(clusters, pairs) do
+    {saved, a, b, joined} = Enum.max_by(pairs, &elem(&1, 0))
+
+    if saved > 0 do
+      rest = clusters -- [a, b]
+      pairs = for {_, c, d, _} = pair <- pairs, c not in [a, b], d not in [a, b], do: pair
+      join([joined | rest], for(cluster <- rest, do: pair(joined, cluster)) ++ pairs)
+    else
+      clusters
+    end
+  end
+
+  defp pairs([]), do: []
+  defp pairs([a | rest]), do: for(b <- rest, do: pair(a, b)) ++ pairs(rest)
+
+  defp pair({cost_a, counts_a, classes_a} = a, {cost_b, counts_b, classes_b} = b) do
+    counts = add_counts(counts_a, counts_b)
+    cost = cost(counts)
+    {cost_a + cost_b - cost, a, b, {cost, counts, classes_a ++ classes_b}}
+  end
+
+  defp add_counts([a | as], [b | bs]), do: [a + b | add_counts(as, bs)]
+  defp add_counts([], []), do: []
+
+  # The bits of the literals with a good prefix code, and approximately of the
+  # header of the code.
+  defp cost(counts), do: cost(counts, 0, 0, 0.0)
+  defp cost([], 0, _symbols, _sum), do: 0.0
+  defp cost([], total, symbols, sum), do: total * :math.log2(total) - sum + 60 + 6 * symbols
+  defp cost([0 | counts], total, symbols, sum), do: cost(counts, total, symbols, sum)
+
+  defp cost([count | counts], total, symbols, sum),
+    do: cost(counts, total + count, symbols + 1, sum + count * :math.log2(count))
+
+  defp count_classes(<<byte, rest::binary>>, last, counters) do
+    :counters.add(counters, elem(@classes, last) * 256 + byte + 1, 1)
+    count_classes(rest, byte, counters)
+  end
+
+  defp count_classes(<<>>, _last, _counters), do: :ok
 
   defp count_bytes(<<byte, rest::binary>>, counters) do
     :counters.add(counters, byte + 1, 1)
@@ -218,7 +428,16 @@ defmodule Web.Internal.Brotli.Encoder do
       |> bits(insert - insert_offset, insert_bits)
       |> bits(copy - copy_offset, copy_bits)
 
-    writer = write_literals(binary_part(buffer, start, insert), writer, literals)
+    literal_bytes = binary_part(buffer, start, insert)
+
+    writer =
+      case literals do
+        {:contexts, tables} ->
+          write_literals(literal_bytes, last_byte(buffer, start), writer, tables)
+
+        table ->
+          write_literals(literal_bytes, writer, table)
+      end
 
     writer =
       case distance do
@@ -234,6 +453,11 @@ defmodule Web.Internal.Brotli.Encoder do
 
   defp write_literals(<<>>, writer, _literals), do: writer
 
+  defp write_literals(<<byte, rest::binary>>, last, writer, tables),
+    do: write_literals(rest, byte, symbol(writer, elem(tables, last), byte), tables)
+
+  defp write_literals(<<>>, _last, writer, _tables), do: writer
+
   defp symbol(writer, table, value) do
     {code, length} = elem(table, value)
     bits(writer, code, length)
@@ -241,45 +465,65 @@ defmodule Web.Internal.Brotli.Encoder do
 
   # ---------------------------------------------------------------------------
   # The LZ77 parse
+  #
+  # A hash of 4 bytes gives the last position with the same hash, and the
+  # chain gives the positions before it. A search looks at some of these
+  # candidates, and at the last distance. The score of a copy is an estimate
+  # of the bits that it saves, 30 for each bit: the bits of its literals minus
+  # the bits of its distance. The weights are the weights of the reference
+  # encoder, but the score of a literal comes from the data: see
+  # `literal_score/1`. A lazy parse looks for a better copy at the next
+  # position before it takes a copy.
+  #
+  # A position in the tables is a position in the stream, plus 1: 0 is no
+  # position. The position in the buffer is the position in the stream minus
+  # `base`.
   # ---------------------------------------------------------------------------
 
-  # Returns the commands of a block in their sequence, and the last distance
-  # after them. A command is `{start, insert, copy, insert_code, copy_code,
-  # code, distance}`: the position of its literals in the buffer, the insert
-  # length, the copy length, their codes, the insert-and-copy length code,
-  # and the distance code with its extra bits (`nil` for the last distance
-  # that the code gives).
-  defp parse(buffer, position, stop, start, hash, last, acc) when position + 4 <= stop do
-    {base, table} = hash
-    <<_skip::binary-size(^position), key::32-little, _rest::binary>> = buffer
-    slot = hash(key)
-    candidate = :atomics.get(table, slot) - 1 - base
-    :atomics.put(table, slot, base + position + 1)
-    distance = position - candidate
+  # A copy with a score of `@least_score` or less does not save bits.
+  @least_score 100
+  @no_copy {0, 0, @least_score}
+  # The next position must have a score that is this much larger: it costs a
+  # literal more.
+  @lazy_score 175
 
-    length =
-      if candidate >= 0 and distance <= @window do
-        :binary.longest_common_prefix([
-          binary_part(buffer, candidate, stop - position),
-          binary_part(buffer, position, stop - position)
-        ])
-      else
-        0
-      end
+  # The score of a literal of a block, from the entropy of its bytes. For
+  # text, it is the score of the reference encoder. The literals of data with
+  # few different bytes, for example digits, have few bits: a short copy with a
+  # large distance does not save bits there.
+  defp literal_score(data) do
+    counters = :counters.new(256, [])
+    count_bytes(data, counters)
+    bits = cost(counts(counters, 256)) / byte_size(data)
+    round(min(max(24 * bits, 20), 135))
+  end
 
-    if length >= 4 do
-      next = position + length
-      add_positions(buffer, position + 1, min(min(next, position + 17), stop - 3), hash)
-      {command, last} = command(start, position - start, length, distance, last)
-      parse(buffer, next, stop, next, hash, last, [command | acc])
-    else
-      parse(buffer, position + 1, stop, start, hash, last, acc)
+  # Returns the commands of the block from `start` to the end of the buffer in
+  # their sequence, and the last distances after them. A command is `{start,
+  # insert, copy, insert_code, copy_code, code, distance}`: the position of its
+  # literals in the buffer, the insert length, the copy length, their codes,
+  # the insert-and-copy length code, and the distance code with its extra bits
+  # (`nil` for the last distance that the code gives).
+  defp commands(context, start, ring), do: parse(start, start, ring, [], context)
+
+  defp parse(position, start, ring, acc, {_search, _buffer, _base, stop} = context)
+       when position + 4 <= stop do
+    case find(position, ring, context) do
+      nil ->
+        parse(position + step(position - start, context), start, ring, acc, context)
+
+      copy ->
+        {position, copy, added} = lazy(position, copy, ring, context, lazy(context))
+        next = position + elem(copy, 0)
+        add_positions(added, next, context)
+        {command, ring} = command(start, position - start, copy, ring)
+        parse(next, next, ring, [command | acc], context)
     end
   end
 
   # The literals at the end of the block: the meta-block ends after them,
   # thus the copy length is not used.
-  defp parse(_buffer, _position, stop, start, _hash, last, acc) do
+  defp parse(_position, start, ring, acc, {_search, _buffer, _base, stop}) do
     acc =
       if start < stop do
         insert = stop - start
@@ -289,40 +533,176 @@ defmodule Web.Internal.Brotli.Encoder do
         acc
       end
 
-    {Enum.reverse(acc), last}
+    {Enum.reverse(acc), ring}
   end
 
-  defp add_positions(buffer, position, stop, {base, table} = hash) when position < stop do
+  # The acceleration: data with no copy for long probably does not compress,
+  # and the parse then looks at fewer positions.
+  defp step(literals, {%{shift: shift}, _buffer, _base, _stop}), do: 1 + (literals >>> shift)
+
+  defp lazy({%{lazy: lazy}, _buffer, _base, _stop}), do: lazy
+
+  # Returns the position and the copy to take, and the first position that is
+  # not in the hash table.
+  defp lazy(position, {_length, _distance, score} = copy, ring, context, lazy)
+       when lazy > 0 and position + 5 <= elem(context, 3) do
+    case find(position + 1, ring, context) do
+      {_, _, next_score} = next when next_score >= score + @lazy_score ->
+        lazy(position + 1, next, ring, context, lazy - 1)
+
+      _not_better ->
+        {position, copy, position + 2}
+    end
+  end
+
+  defp lazy(position, copy, _ring, _context, _lazy), do: {position, copy, position + 1}
+
+  # Adds a position to the hash table, and finds the best copy there:
+  # `{length, distance, score}`, or `nil`.
+  defp find(position, ring, {search, buffer, base, _stop} = context) do
     <<_skip::binary-size(^position), key::32-little, _rest::binary>> = buffer
-    :atomics.put(table, hash(key), base + position + 1)
-    add_positions(buffer, position + 1, stop, hash)
+    candidate = add(key, position, search, base)
+    best = last_distance(position, ring, context)
+
+    case candidates(candidate, position, search.candidates, best, context) do
+      @no_copy when search.text? -> word(position, key, context)
+      @no_copy -> nil
+      best -> best
+    end
   end
 
-  defp add_positions(_buffer, _position, _stop, _hash), do: :ok
+  # The best word of the static dictionary, for a position with no copy:
+  # `{length, {distance, word_length}, score}`, or `nil`. The words come after
+  # the largest distance of a copy: see section 8. The command has the length
+  # of the word before its transform.
+  defp word(position, key, {search, buffer, base, stop}) do
+    largest = min(base + position, search.window)
+
+    words =
+      for {length, word_length, word_id} <- Dictionary.matches(buffer, position, stop, key),
+          distance = largest + 1 + word_id,
+          score = search.literal * length - 30 * log2(distance),
+          score > @least_score,
+          do: {length, {distance, word_length}, score}
+
+    Enum.max_by(words, &elem(&1, 2), fn -> nil end)
+  end
+
+  # Returns the position before it with the same hash.
+  defp add(key, position, search, base) do
+    absolute = base + position + 1
+    previous = :atomics.exchange(search.table, hash(key, search.hash_shift), absolute)
+    :atomics.put(search.chain, (absolute &&& search.mask) + 1, previous)
+    previous - 1 - base
+  end
+
+  # A copy with the last distance is good: the distance has almost no bits.
+  defp last_distance(position, {distance, _b, _c, _d}, {search, buffer, _base, stop}) do
+    candidate = position - distance
+
+    if candidate >= 0 and distance <= search.window and
+         longer?(buffer, candidate, position, 0, stop) do
+      length = common(buffer, candidate, position, stop)
+      score = search.literal * length + 15
+      if length >= 3 and score > @least_score, do: {length, distance, score}, else: @no_copy
+    else
+      @no_copy
+    end
+  end
+
+  # The candidates of the chain, from the nearest one.
+  defp candidates(candidate, position, count, {length, _, _} = best, context) do
+    {search, buffer, base, stop} = context
+    distance = position - candidate
+
+    if candidate < 0 or distance > search.window or length >= search.good do
+      best
+    else
+      best =
+        if longer?(buffer, candidate, position, length, stop),
+          do: better(common(buffer, candidate, position, stop), distance, search.literal, best),
+          else: best
+
+      if count == 1,
+        do: best,
+        else: candidates(previous(candidate, search, base), position, count - 1, best, context)
+    end
+  end
+
+  defp better(length, distance, literal, {_length, _distance, score} = best) do
+    new = literal * length - 30 * log2(distance)
+    if length >= 4 and new > score, do: {length, distance, new}, else: best
+  end
+
+  # The entry of a position stays until the position one window later: a
+  # candidate is in the window, thus its entry is correct.
+  defp previous(candidate, search, base),
+    do: :atomics.get(search.chain, (base + candidate + 1 &&& search.mask) + 1) - 1 - base
+
+  # A copy that is longer than `length` has the byte of the position at
+  # `length`.
+  defp longer?(buffer, candidate, position, length, stop) do
+    position + length < stop and
+      :binary.at(buffer, candidate + length) == :binary.at(buffer, position + length)
+  end
+
+  defp common(buffer, candidate, position, stop) do
+    size = stop - position
+
+    :binary.longest_common_prefix([
+      binary_part(buffer, candidate, size),
+      binary_part(buffer, position, size)
+    ])
+  end
+
+  # The positions in a copy. The levels with one candidate add some positions
+  # only.
+  defp add_positions(position, next, {search, buffer, base, stop}) do
+    last = min(next, stop - 3)
+    last = if search.candidates > 2, do: last, else: min(last, position + 16)
+    add_positions(position, last, buffer, search, base)
+  end
+
+  defp add_positions(position, last, buffer, search, base) when position < last do
+    <<_skip::binary-size(^position), key::32-little, _rest::binary>> = buffer
+    add(key, position, search, base)
+    add_positions(position + 1, last, buffer, search, base)
+  end
+
+  defp add_positions(_position, _last, _buffer, _search, _base), do: :ok
 
   # The slot of 4 bytes in the hash table: a multiplicative hash. The
   # product has less than 59 bits, thus it stays a small integer.
-  defp hash(key), do: ((key * 0x2F0_A3C5 &&& 0xFFFF_FFFF) >>> (32 - @hash_bits)) + 1
+  defp hash(key, shift), do: ((key * 0x2F0_A3C5 &&& 0xFFFF_FFFF) >>> shift) + 1
 
   # The insert-and-copy length codes 0 to 127 use the last distance with no
-  # distance code. The distance code 0 is also the last distance. The other
-  # distances go into the ring buffer of the decoder.
-  defp command(start, insert, copy, distance, last) do
+  # distance code. The distance code 0 is also the last distance. A different
+  # distance goes into the ring buffer of the decoder.
+  # The distance of a word of the static dictionary does not go there.
+  defp command(start, insert, {_length, {distance, word_length}, _score}, ring) do
+    {command, _ring} = command(start, insert, word_length, distance, ring)
+    {command, ring}
+  end
+
+  defp command(start, insert, {length, distance, _score}, ring),
+    do: command(start, insert, length, distance, ring)
+
+  defp command(start, insert, copy, distance, {last, b, c, _d} = ring) do
     insert_code = insert_code(insert)
     copy_code = copy_code(copy)
 
     cond do
       distance == last and insert_code < 8 and copy_code < 16 ->
         {{start, insert, copy, insert_code, copy_code, code(insert_code, copy_code, true), nil},
-         last}
+         ring}
 
       distance == last ->
         {{start, insert, copy, insert_code, copy_code, code(insert_code, copy_code, false),
-          {0, 0, 0}}, last}
+          {0, 0, 0}}, ring}
 
       true ->
         {{start, insert, copy, insert_code, copy_code, code(insert_code, copy_code, false),
-          distance_code(distance)}, distance}
+          distance_code(distance, ring)}, {distance, last, b, c}}
     end
   end
 
@@ -369,6 +749,24 @@ defmodule Web.Internal.Brotli.Encoder do
 
   defp copy_code(length) when length < 2118, do: log2(length - 70) + 12
   defp copy_code(_length), do: 23
+
+  # The distance codes 1 to 15 of section 4: the last distances, and the
+  # distances near the last two.
+  defp distance_code(distance, {_a, distance, _c, _d}), do: {1, 0, 0}
+  defp distance_code(distance, {_a, _b, distance, _d}), do: {2, 0, 0}
+  defp distance_code(distance, {_a, _b, _c, distance}), do: {3, 0, 0}
+
+  defp distance_code(distance, {a, _b, _c, _d}) when abs(distance - a) <= 3,
+    do: near(distance - a, 4)
+
+  defp distance_code(distance, {_a, b, _c, _d}) when abs(distance - b) <= 3,
+    do: near(distance - b, 10)
+
+  defp distance_code(distance, _ring), do: distance_code(distance)
+
+  # The sequence of the codes: -1, +1, -2, +2, -3, +3.
+  defp near(difference, first) when difference < 0, do: {first - 2 * difference - 2, 0, 0}
+  defp near(difference, first), do: {first + 2 * difference - 1, 0, 0}
 
   # The distance code of section 4 with NPOSTFIX = 0 and NDIRECT = 0, and
   # its extra bits: `{code, bits, extra}`.

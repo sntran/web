@@ -272,8 +272,10 @@ All notable changes to this project are documented in this file.
   each size, and gives pieces of 64 KiB at most as the reader takes them.
   It decodes 30 to 42 MB of text each second, and 80 to 107 MB of map
   data, approximately 5 to 7 times slower than the C decoder. The encoder
-  uses LZ77 with one hash candidate, and gives a ratio near the quality 1 of
-  the reference encoder.
+  has the levels 0 to 11: a hash chain, a lazy parse, the last four
+  distances, the contexts of the literals, and the words of the static
+  dictionary. For text, the default level (5) gives a ratio near the quality
+  5 of the reference encoder.
 - The setting `config :web, brotli: :elixir | :native | :not_requested`
   selects the decoder of `br` and of the format `"brotli"`. `:native` uses
   the C decoder of the Hex package `brotli`, which the application adds:
@@ -1027,9 +1029,8 @@ All notable changes to this project are documented in this file.
   proposal for the Compression Standard (issue 54). The decompression takes
   a window of 128 MiB at most, as the program `zstd`.
 - The option `:level` of `Web.CompressionStream.new/2`: 0 to 9 for `"gzip"`,
-  `"deflate"`, and `"deflate-raw"`, 1 to 22 for `"zstd"`, and 0 to 11, with
-  no effect, for `"brotli"`. It is a proposal for the Compression Standard
-  (issue 22).
+  `"deflate"`, and `"deflate-raw"`, 1 to 22 for `"zstd"`, and 0 to 11 for
+  `"brotli"`. It is a proposal for the Compression Standard (issue 22).
 - `Web.Crypto.random_uuidv7/0` gives a UUID of version 7 (RFC 9562), as
   `randomUUIDv7()` of the proposal for the Web Cryptography API (issue 561)
   and of `node:crypto`.

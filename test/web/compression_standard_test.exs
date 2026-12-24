@@ -5,6 +5,7 @@ defmodule Web.CompressionStandardTest do
   use ExUnitProperties
   use Web
 
+  alias Web.Internal.Brotli.Encoder
   alias Web.Test.Poll
 
   # The format "zstd" is a proposal: it has the same rules here.
@@ -222,9 +223,20 @@ defmodule Web.CompressionStandardTest do
         if level == 3, do: assert(compress(data, "zstd") == expected)
       end
 
+      for level <- 0..11 do
+        expected = brotli(data, Encoder.new(level))
+        assert compress(data, "brotli", level: level) == expected
+        if level == 5, do: assert(compress(data, "brotli") == expected)
+      end
+
       sizes = for level <- [1, 9, 19], do: byte_size(compress(data, "zstd", level: level))
       assert sizes == Enum.sort(sizes, :desc)
       assert length(Enum.uniq(sizes)) == 3
+    end
+
+    defp brotli(data, encoder) do
+      {out, encoder} = Encoder.push(encoder, data)
+      out <> Encoder.finish(encoder)
     end
 
     test "is a member of a dictionary: a keyword list, or a map" do

@@ -2040,19 +2040,18 @@ Navigator.user_agent()
 ### 🔐 Web Cryptography
 
 `Web.Crypto` is the global `crypto` of the Web Cryptography API:
-`get_random_values/1` and `random_uuid/0` use the random generator of
-OpenSSL. `random_uuidv7/0` gives a UUID of version 7, whose first bits are
-the time: the values sort by their time, for example as the keys of a table.
-It is a proposal for the API (issue 561), and its name can change. The
-functions of `Web.SubtleCrypto` are the operations of
-`crypto.subtle`. Each operation runs in the calling process, with `:crypto`
-and `:public_key` of Erlang/OTP, and returns a settled `Web.Promise`: the
-promise has no process. A `Web.CryptoKey` is a value. Its key material does
-not go to `inspect`, to a log, or to the message of an exception. The
-attributes `extractable` and `usages` are checks of the API, not a security
-boundary: each process of the node that has the key can read its material
-(see `Web.CryptoKey`). Use a new random IV for each encryption with a key,
-as the example does.
+`get_random_values/1` and `random_uuid/1` use the random generator of
+OpenSSL. `random_uuid(version: 7)` gives a UUID of version 7, whose first bits
+are the time: the values sort by their time, for example as the keys of a
+table. Version 7 is a proposal for the API (issue 561). The functions of
+`Web.SubtleCrypto` are the operations of `crypto.subtle`. Each operation runs
+in the calling process, with `:crypto` and `:public_key` of Erlang/OTP, and
+returns a settled `Web.Promise`: the promise has no process. A `Web.CryptoKey`
+is a value. Its key material does not go to `inspect`, to a log, or to the
+message of an exception. The attributes `extractable` and `usages` are checks
+of the API, not a security boundary: each process of the node that has the key
+can read its material (see `Web.CryptoKey`). Use a new random IV for each
+encryption with a key, as the example does.
 
 ```elixir
 use Web

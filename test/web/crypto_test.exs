@@ -6,6 +6,8 @@ defmodule Web.CryptoTest do
   alias Web.Crypto
   alias Web.DOMException
   alias Web.QuotaExceededError
+  alias Web.RangeError
+  alias Web.TypeError
   alias Web.Uint8Array
 
   doctest Web.Crypto
@@ -81,7 +83,7 @@ defmodule Web.CryptoTest do
     end
   end
 
-  describe "random_uuid/0" do
+  describe "random_uuid/1" do
     property "gives a version 4 UUID of RFC 9562" do
       check all(_index <- StreamData.integer(1..100)) do
         uuid = Crypto.random_uuid()
@@ -95,14 +97,37 @@ defmodule Web.CryptoTest do
       uuids = for _index <- 1..1000, do: Crypto.random_uuid()
       assert length(Enum.uniq(uuids)) == 1000
     end
+
+    test "takes the version of a dictionary: 4 is the default" do
+      for options <- [[], %{}, [version: 4], %{version: 4}, [version: nil], [other: 7]] do
+        assert String.at(Crypto.random_uuid(options), 14) == "4"
+      end
+
+      for options <- [[version: 7], %{version: 7}] do
+        assert String.at(Crypto.random_uuid(options), 14) == "7"
+      end
+    end
+
+    test "refuses a different version, and options that are not a dictionary" do
+      for version <- [1, 5, 8, 7.0, "7", :v7] do
+        error = assert_raise RangeError, fn -> Crypto.random_uuid(version: version) end
+        assert error.message == "The version of a UUID must be 4 or 7, got: #{inspect(version)}"
+      end
+
+      for options <- [7, nil, "7", [7], [{"version", 7}]] do
+        assert_raise TypeError, ~r/options must be a keyword list or a map/, fn ->
+          Crypto.random_uuid(options)
+        end
+      end
+    end
   end
 
-  # `randomUUIDv7()` of issue 561 of the Web Cryptography API, as in Node.js.
-  describe "random_uuidv7/0" do
+  # `randomUUIDv7()` of issue 561 of the Web Cryptography API, as an option.
+  describe "random_uuid/1 with the version 7" do
     test "gives a version 7 UUID of RFC 9562 with the time of the call" do
       for _index <- 1..200 do
         before = System.system_time(:millisecond)
-        uuid = Crypto.random_uuidv7()
+        uuid = Crypto.random_uuid(version: 7)
         time = uuid_time(uuid)
 
         assert uuid =~
@@ -113,7 +138,7 @@ defmodule Web.CryptoTest do
     end
 
     test "gives values that sort by the time of the call" do
-      first = Crypto.random_uuidv7()
+      first = Crypto.random_uuid(version: 7)
       later = next_millisecond(uuid_time(first))
 
       assert first < later
@@ -124,7 +149,7 @@ defmodule Web.CryptoTest do
     test "has 74 random bits" do
       fields =
         for _index <- 1..200 do
-          <<_time::48, 7::4, a::12, 2::2, b::62>> = uuid_bytes(Crypto.random_uuidv7())
+          <<_time::48, 7::4, a::12, 2::2, b::62>> = uuid_bytes(Crypto.random_uuid(version: 7))
           <<value::74>> = <<a::12, b::62>>
           value
         end
@@ -142,7 +167,7 @@ defmodule Web.CryptoTest do
     end
 
     defp next_millisecond(time) do
-      uuid = Crypto.random_uuidv7()
+      uuid = Crypto.random_uuid(version: 7)
       if uuid_time(uuid) > time, do: uuid, else: next_millisecond(time)
     end
   end

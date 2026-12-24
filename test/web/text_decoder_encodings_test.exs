@@ -204,6 +204,14 @@ defmodule Web.TextDecoderEncodingsTest do
       end
     end
 
+    test "gives each byte for each place of a byte that is not ASCII in a group" do
+      for length <- 0..20, place <- 0..length do
+        head = String.duplicate("a", place)
+        tail = String.duplicate("b", length - place)
+        assert decode("windows-1252", <<head::binary, 0xE9, tail::binary>>) == head <> "é" <> tail
+      end
+    end
+
     property "gives one code point for each byte, and ASCII with no change" do
       check all(
               encoding <- member_of(@single_byte),

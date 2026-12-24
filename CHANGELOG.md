@@ -1043,7 +1043,10 @@ All notable changes to this project are documented in this file.
   cache does not copy a pattern when a read uses it.
 - `Web.TextDecoder` decodes the single-byte encodings and UTF-16 7 to 40
   times faster: 1 MiB of German text in windows-1252 takes 5 ms (before:
-  147 ms), and in UTF-16 6 to 10 ms (before: 270 to 340 ms).
+  147 ms), and in UTF-16 6 to 10 ms (before: 270 to 340 ms). The decoder
+  uses only integers that are small in a VM with 32 bits, for example in
+  WebAssembly: Russian text in KOI8-R takes 0.6 of the time of an integer
+  with 56 bits there.
 - A reader that holds the lock of an ended stream keeps the stream until
   that reader gets the end: `done`, or the error. Before, the stream
   stopped after the linger time also with a lock, and a slow reader, such

@@ -273,11 +273,11 @@ defmodule Web.Internal.Base64 do
 
   # The count of UTF-16 code units of a UTF-8 binary is the count of its
   # bytes, less the continuation bytes, plus one for each sequence of four
-  # bytes. Eight ASCII bytes go in one step.
+  # bytes. Six ASCII bytes go in one step, as two small integers of the VM.
   defp odd_units?(binary), do: rem(units(binary, 0), 2) == 1
 
-  defp units(<<word::64, rest::binary>>, count) when band(word, 0x8080808080808080) == 0,
-    do: units(rest, count + 8)
+  defp units(<<a::24, b::24, rest::binary>>, count) when band(bor(a, b), 0x808080) == 0,
+    do: units(rest, count + 6)
 
   defp units(<<byte, rest::binary>>, count) when byte < 0x80, do: units(rest, count + 1)
   defp units(<<byte, rest::binary>>, count) when byte < 0xC0, do: units(rest, count)

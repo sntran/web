@@ -499,7 +499,9 @@ for (const script of start.scripts) {
 // the harness then has the status ERROR, and the tests that the file made
 // before the exception run.
 try {
-  std.loadScript(start.test);
+  // A test file with a substitution (`.sub.`) comes as its text.
+  if (start.testSource === null) std.loadScript(start.test);
+  else std.evalScript(start.testSource);
 } catch (error) {
   send({ t: "error", message: "The file threw: " + String(error) });
   // The file makes no more tests.

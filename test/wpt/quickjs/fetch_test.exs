@@ -35,6 +35,7 @@ defmodule Web.WPT.QuickJS.FetchTest do
   @files [
     "fetch/api/abort/general.any.js",
     "fetch/api/abort/request.any.js",
+    "fetch/api/basic/response-url.sub.any.js",
     "fetch/api/request/forbidden-method.any.js",
     "fetch/api/request/request-bad-port.any.js",
     "fetch/api/request/request-cache-default-conditional.any.js",

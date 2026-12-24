@@ -4040,6 +4040,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- The `url` of a response of `Web.fetch/2` has no fragment, as the Fetch
+  Standard specifies: a fetch of `http://example.com/a#b` gives the URL
+  `http://example.com/a`. Before, it had the fragment of the request, or of
+  the location of a redirect.
 - `then/3`, `catch/2`, `finally/2`, and the combinators of `Web.Promise`
   handle a promise in the call, as ECMAScript specifies. Before, the
   process of the new promise did it a short time later. When the owner

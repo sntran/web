@@ -287,11 +287,14 @@ defmodule Web.Dispatcher.HTTP do
       status_text: status_text(status, protocol),
       headers: Headers.__network__(headers),
       body: body,
-      url: Web.URL.href(request.url),
+      url: url_without_fragment(request.url),
       redirected: redirect_count > 0,
       snapshot: Snapshot.new()
     )
   end
+
+  # The getter `url` of a response gives its URL with no fragment.
+  defp url_without_fragment(url), do: url |> Web.URL.hash("") |> Web.URL.href()
 
   @doc false
   # The status text of a response. The HTTP client does not give the reason
@@ -322,9 +325,10 @@ defmodule Web.Dispatcher.HTTP do
     end
   end
 
-  # The location is relative to the URL of the request. A location with no
-  # fragment gets the fragment of the request. An empty fragment is a
-  # fragment: the location "/a#" keeps its "#".
+  # The location is relative to the URL of the request. In the Standard, a
+  # location with no fragment gets the fragment of the request. That step has
+  # no effect here: a request sends no fragment, and the URL of a response has
+  # no fragment.
   #
   # A location with credentials (a user name or a password) is a network
   # error. The Fetch Standard gives this error for a request with the mode
@@ -341,20 +345,12 @@ defmodule Web.Dispatcher.HTTP do
       next_url.username != "" or next_url.password != "" ->
         {:error, :redirect_credentials}
 
-      next_url.fragment == nil ->
-        {:ok, Web.URL.hash(next_url, fragment_text(request_url))}
-
       true ->
         {:ok, next_url}
     end
   rescue
     Web.TypeError -> {:error, :redirect_invalid_location}
   end
-
-  # The value for the setter of the hash: "#" for an empty fragment, as the
-  # getter gives "" for it.
-  defp fragment_text(%Web.URL{fragment: nil}), do: ""
-  defp fragment_text(%Web.URL{fragment: fragment}), do: "#" <> fragment
 
   defp redirect_request(request, status, next_url) do
     headers = redirect_headers(request, next_url)

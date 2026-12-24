@@ -4021,6 +4021,15 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Before the start of the application `:web`, for example in a module
+  attribute, the methods of `Web.SubtleCrypto`, `Web.Navigator.user_agent/0`,
+  `Web.TextDecoder.decode/3`, and the read of a body in memory work. Before,
+  `Web.SubtleCrypto` rejected with "The operation failed.", and the others
+  raised an error of a table or of a registry. An operation of a stream that
+  needs the processes of the application raises an error that tells it.
+  Before, `pipe_to/3` and `pipe_through/3` of `Web.ReadableStream` waited
+  with no end, and a stream tried again and again to start its process
+  during the stop of the application.
 - The worker of a stream, which runs the callbacks, stops when no more
   callback can come: after a cancel, an abort, an error, or a close whose
   chunks are read. The stream also drops the functions of the user at that

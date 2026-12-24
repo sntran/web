@@ -120,6 +120,21 @@ defmodule Web.Internal.LazyStream do
   def registry, do: @registry
 
   @doc """
+  The process that has `key` in the registry, in a list, or `[]`.
+
+  Before the start of the application `:web`, the registry does not exist,
+  and no process has a key. Thus the operations that need no process also
+  work at that time, for example in a module attribute that the compiler
+  calculates.
+  """
+  @spec lookup(term()) :: [{pid(), term()}]
+  def lookup(key) do
+    Registry.lookup(@registry, key)
+  rescue
+    ArgumentError -> []
+  end
+
+  @doc """
   Makes a stream with no process. The signal is the ambient abort signal,
   or the signal of the request of a `fetch` body.
   """
@@ -366,7 +381,7 @@ defmodule Web.Internal.LazyStream do
   # "process" or "taken", and the registry removes the key some time after
   # the process stopped.
   defp live_stream(%__MODULE__{ref: ref}) do
-    case Registry.lookup(@registry, ref) do
+    case lookup(ref) do
       [{pid, _value}] -> if Process.alive?(pid), do: pid
       [] -> nil
     end
@@ -464,7 +479,7 @@ defmodule Web.Internal.LazyStream do
   # starter that set "starting" stopped before its end: a new starter
   # continues its work.
   defp await_start(lazy, owner) do
-    case Registry.lookup(@registry, {lazy.ref, :start}) do
+    case lookup({lazy.ref, :start}) do
       [{starter, _value}] -> await_down(starter)
       [] -> run_starter(lazy, owner)
     end
@@ -490,6 +505,8 @@ defmodule Web.Internal.LazyStream do
     receive do
       # A different starter has the key: the copy waits for its end.
       {:DOWN, ^monitor, :process, ^starter, {:busy, other}} -> await_down(other)
+      # A new starter has the same result, thus the copy does not try again.
+      {:DOWN, ^monitor, :process, ^starter, {:shutdown, :not_started}} -> not_started!()
       {:DOWN, ^monitor, :process, ^starter, _reason} -> :ok
     end
   end
@@ -503,10 +520,41 @@ defmodule Web.Internal.LazyStream do
   end
 
   defp starter(lazy, work) do
-    case Registry.register(@registry, {lazy.ref, :start}, nil) do
+    case register_starter(lazy) do
       {:ok, _partition} -> work.()
       {:error, {:already_registered, other}} -> exit({:busy, other})
+      :not_started -> exit({:shutdown, :not_started})
     end
+  end
+
+  # The registry does not exist before the start of the application, and
+  # after its stop. Its table can stay some time after its processes: the
+  # link to a process that stopped is then an `ErlangError`.
+  defp register_starter(lazy) do
+    Registry.register(@registry, {lazy.ref, :start}, nil)
+  rescue
+    _error in [ArgumentError, ErlangError] -> :not_started
+  end
+
+  @doc """
+  Starts a `GenServer` with `key` in the registry, with no link. Raises
+  before the start of the application `:web`.
+  """
+  @spec start_server(module(), term(), term()) :: GenServer.on_start()
+  def start_server(module, argument, key) do
+    GenServer.start(module, argument, name: {:via, Registry, {@registry, key}})
+  rescue
+    ArgumentError -> not_started!()
+  end
+
+  @doc """
+  Raises the error of an operation that needs a process of the application
+  `:web`, when the application is not started.
+  """
+  @spec not_started!() :: no_return()
+  def not_started! do
+    raise "The application :web is not started, and this operation needs its processes. " <>
+            "Start it first, for example with Application.ensure_all_started(:web)."
   end
 
   # The starter has the key. It changes the state with one compare-exchange,

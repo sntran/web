@@ -11,18 +11,24 @@ defmodule Web.TextDecoder.State do
 
   alias Web.Internal.LazyStream
 
-  @doc false
-  # The name of the process of the decoder with the reference `ref`.
-  @spec name(reference()) :: GenServer.name()
-  def name(ref), do: {:via, Registry, {LazyStream.registry(), key(ref)}}
-
+  # The key of the process of the decoder with the reference `ref`.
   defp key(ref), do: {Web.TextDecoder, ref}
+
+  @doc false
+  # The live process of the decoder, or `nil`.
+  @spec whereis(reference()) :: pid() | nil
+  def whereis(ref) do
+    case LazyStream.lookup(key(ref)) do
+      [{pid, _value}] -> if Process.alive?(pid), do: pid
+      [] -> nil
+    end
+  end
 
   # Returns `{:ok, pid}`, `{:error, {:already_started, pid}}`, or `:ignore`
   # when the owner stopped.
   @spec start(pid(), reference(), map()) :: GenServer.on_start()
   def start(owner, ref, state),
-    do: GenServer.start(__MODULE__, {owner, ref, state}, name: name(ref))
+    do: LazyStream.start_server(__MODULE__, {owner, ref, state}, key(ref))
 
   @spec update(pid(), (map() -> {term(), map()}), map()) :: term()
   def update(pid, fun, initial), do: GenServer.call(pid, {:update, fun, initial}, :infinity)
@@ -243,7 +249,7 @@ defmodule Web.TextDecoder do
   # stopped, and a start after a different caller started the process,
   # start the call again: the call then comes after the other call.
   defp update_state(decoder, fun) do
-    case GenServer.whereis(State.name(decoder.ref)) do
+    case State.whereis(decoder.ref) do
       pid when is_pid(pid) -> update_process(decoder, pid, fun)
       nil -> update_here(decoder, fun)
     end
@@ -287,7 +293,7 @@ defmodule Web.TextDecoder do
   # Stops the state process of a decoder that has no more use.
   @spec dispose(t()) :: :ok
   def dispose(%__MODULE__{ref: ref}) do
-    case GenServer.whereis(State.name(ref)) do
+    case State.whereis(ref) do
       pid when is_pid(pid) -> State.stop(pid)
       nil -> :ok
     end

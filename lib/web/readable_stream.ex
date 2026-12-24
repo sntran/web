@@ -1335,12 +1335,15 @@ defmodule Web.ReadableStream do
     try do
       {:ok, reader, acquire_writer_for_pipe(writable)}
     rescue
-      error in TypeError ->
+      error ->
         release_reader_lock(reader)
         {:error, error}
     end
   rescue
-    error in TypeError -> {:error, error}
+    # Each error, not only a `TypeError`: the process that started the pipe
+    # waits for a result. Before the start of the application, the lock of a
+    # stream with no process raises.
+    error -> {:error, error}
   end
 
   @doc """

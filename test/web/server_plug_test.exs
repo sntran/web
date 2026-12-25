@@ -174,7 +174,7 @@ defmodule Web.ServerPlugTest do
     Enum.filter(Processes.list(tracked), fn pid ->
       case Process.info(pid, :current_stacktrace) do
         {:current_stacktrace, frames} ->
-          Enum.any?(frames, &(elem(&1, 0) == Web.Internal.PlugExchange))
+          Enum.any?(frames, &(elem(&1, 0) == Web.Internal.FetchEvent))
 
         nil ->
           false
@@ -1704,7 +1704,7 @@ defmodule Web.ServerPlugTest do
       case Process.info(h, [:status, :current_function, :messages]) do
         [
           status: :waiting,
-          current_function: {Web.Internal.PlugExchange, :handle, 6},
+          current_function: {Web.Internal.FetchEvent, :handle, 4},
           messages: []
         ] ->
           {:waits, h}

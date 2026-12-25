@@ -1,6 +1,6 @@
 defmodule Web.ExtendableEventTest do
   # `Web.ExtendableEvent`, and the lifetime of the work of a handler: see
-  # `Web.Internal.PlugExchange` and `tla/ServerExchange.tla`.
+  # `Web.Internal.FetchEvent` and `tla/ServerExchange.tla`.
   #
   # The conn of `Plug.Test` runs in the test process, or in a process of
   # `call_async/1`: that process is the process of the conn.

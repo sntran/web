@@ -190,6 +190,8 @@ if Code.ensure_loaded?(Plug.Conn) do
       do: {:raise, s, kind, reason, stacktrace}
 
     defp take_head(s, status, headers, body) do
+      :ok = check_status(s.conn, status)
+
       s.conn
       |> put_headers(headers)
       |> write_head(status, body)
@@ -198,6 +200,20 @@ if Code.ensure_loaded?(Plug.Conn) do
     else
       {:bytes, conn} -> {:return, %{s | conn: conn}, false}
       {:stream, conn} -> loop(%{s | conn: conn, phase: :body})
+    end
+
+    # A `Web.Response` can have each status from 200 to 599, and Plug knows
+    # only the statuses with a registered text, and those of its setting
+    # `:statuses`. HTTP/1 sends the text, and the servers ask Plug for it: the
+    # error of Plug tells the setting. This check comes before the server
+    # starts the response. Without it, the client of a stream body gets no
+    # response: Bandit marks the response as sent before it asks for the text.
+    # HTTP/2 has no text.
+    defp check_status(conn, status) do
+      if Conn.get_http_protocol(conn) in [:"HTTP/1.0", :"HTTP/1.1"],
+        do: _text = Conn.Status.reason_phrase(status)
+
+      :ok
     end
 
     # The handler gave no response: the conn goes to the next plug. After the

@@ -319,6 +319,11 @@ defmodule Web do
       `/admin`, and the next plug never see a different path. The usual
       clients resolve such a path before they send it.
 
+  A response with a status that Plug does not know, such as 522 of
+  Cloudflare, needs its text in the setting `:statuses` of `:plug`: HTTP/1.1
+  sends the text. Without it, the exchange fails with the error of
+  `Plug.Conn.Status`, which tells the setting.
+
   A failure of the handler is a failure of the plug: the plug raises the
   error, and the server sends a response of status 500, or
   `Plug.ErrorHandler` sends its response. An error of the kind `:error`

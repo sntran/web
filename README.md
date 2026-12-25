@@ -26,8 +26,7 @@ The library is made for the BEAM:
   stream. The library keeps a full body in memory only when the code asks
   for it, for example with `Web.Response.text/1`.
 * **An own HTTP client**: HTTP/1.1 and HTTP/2 on `gen_tcp` and `ssl`, with a
-  pool of connections. The only dependencies at run time are `castore` and
-  `idna`.
+  pool of connections. The package needs no other package at run time.
 * **Tests from the browsers**: the tests run the JavaScript files of
   web-platform-tests in QuickJS against the library: 53302 of 58757 tests
   pass. See [Testing & Compliance](#-testing--compliance).
@@ -1131,9 +1130,11 @@ protocols of the TLS handshake, and `opened` gives the protocol that the
 server selected.
 
 A TLS socket verifies the certificate of the server and its host name,
-with the trust store of the operating system, or of the package `castore`
-when the system has none. `fetch` does the same: the two functions have one
-TLS client, with the default versions and cipher suites of Erlang/OTP
+with the trust store of the operating system. When the system has none, for
+example in a small container, add the package `castore` to your
+application, or name a file in the setting `:tls_options`: with no
+certificates, each TLS connection fails. `fetch` does the same: the two
+functions have one TLS client, with the default versions and cipher suites of Erlang/OTP
 (TLS 1.3 and TLS 1.2). A wildcard name of a certificate is for one label
 (`*.example.com` is for `a.example.com`, and not for `a.b.example.com`),
 with two or more labels after the wildcard (`*.com` is for no name). A host

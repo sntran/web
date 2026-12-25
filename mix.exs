@@ -172,8 +172,12 @@ defmodule Web.MixProject do
   # Run "mix help deps" to learn about dependencies.
   defp deps do
     [
-      {:castore, "~> 1.0"},
-      {:idna, "~> 8.0"},
+      # The CA certificates for a system that has none: see
+      # `Web.Socket.TLS`.
+      {:castore, "~> 1.0", optional: true},
+      # The reference of the tests of `Web.URL.IDNA` and
+      # `Web.URL.Punycode`. The library does not use it.
+      {:idna, "~> 8.0", only: :test},
       # Mint, and hpax that comes with Mint and with Bandit, are the
       # references of the differential tests of the HTTP client. The
       # library does not use them. Req, in `:dev`, uses Mint also: Mix

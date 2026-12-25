@@ -28,8 +28,8 @@ defmodule Web.Socket.TLS do
   #
   # With `verify_peer`, and when no option gives them:
   #
-  #   * the CA certificates of the system, or of CAStore when the system
-  #     has none;
+  #   * the CA certificates of the system, or of the optional package
+  #     `castore` when the system has none;
   #   * `partial_chain/2`;
   #   * `match_fun/2`, the check of the host name.
   #
@@ -122,6 +122,10 @@ defmodule Web.Socket.TLS do
   @basic_constraints {2, 5, 29, 19}
   @block_start "-----BEGIN CERTIFICATE-----"
   @block_end "-----END CERTIFICATE-----"
+
+  @no_trust_store "the system has no CA certificates. Install the certificates of the system, " <>
+                    "add the package :castore to the application, or name a file in the setting " <>
+                    ":tls_options of :web, for example [cacertfile: \"/path/to/ca.pem\"]"
 
   @doc """
   The options of `:ssl.connect` for a connection to `host`. The options of
@@ -373,20 +377,40 @@ defmodule Web.Socket.TLS do
     end
   end
 
-  # The CA certificates of the option of the caller or of the setting,
-  # then of the system, then of CAStore when the system has none.
+  # The CA certificates of the option of the caller or of the setting, or
+  # else the trust store.
   defp put_cacerts(options) do
-    if Keyword.has_key?(options, :cacertfile) or Keyword.has_key?(options, :cacerts) do
-      options
-    else
-      try do
-        Keyword.put(options, :cacerts, :public_key.cacerts_get())
-      rescue
-        # Only an operating system with no trust store comes here.
-        # coveralls-ignore-next-line
-        _error -> Keyword.put(options, :cacertfile, CAStore.file_path())
-      end
+    if Keyword.has_key?(options, :cacertfile) or Keyword.has_key?(options, :cacerts),
+      do: options,
+      else: [trust_store() | options]
+  end
+
+  @doc false
+  # The trust store: the option `:cacerts` with the certificates of the
+  # system, or the option `:cacertfile` with the file of the package
+  # `castore` when the system has none. The package is an optional
+  # dependency: thus an application on a system with certificates does not
+  # get a second copy of them. With no certificates, the check of a peer is
+  # not possible: the function raises, and the connection fails.
+  #
+  # The tests give the two sources.
+  @spec trust_store((-> [term()]), module()) ::
+          {:cacerts, [term()]} | {:cacertfile, String.t()}
+  def trust_store(system \\ &:public_key.cacerts_get/0, package \\ CAStore) do
+    certificates = system_certificates(system)
+
+    cond do
+      certificates != [] -> {:cacerts, certificates}
+      Code.ensure_loaded?(package) -> {:cacertfile, package.file_path()}
+      true -> raise ArgumentError, @no_trust_store
     end
+  end
+
+  # `:public_key.cacerts_get/0` fails on a system with no certificates.
+  defp system_certificates(system) do
+    system.()
+  rescue
+    _error -> []
   end
 
   # The trusted certificates: the option `:cacerts` (DER, or the entries

@@ -344,7 +344,7 @@ All notable changes to this project are documented in this file.
   31 % faster than with Mint.
 - The HTTP client of `Web.fetch/2` is in the library, with its own
   connections of HTTP/1.1 and HTTP/2. Finch and Mint are not runtime
-  dependencies now: the package has `castore` and `idna` only. Each origin
+  dependencies now: the package has no necessary dependency. Each origin
   has a pool of 25 connections. The process of the request owns the socket
   while the response comes, thus no other process is between the network
   and the response. A small request takes approximately 10 µs less than
@@ -1051,6 +1051,18 @@ All notable changes to this project are documented in this file.
   the name `randomUUIDv7()` at this time. `tla/UUIDTime.tla` is the design.
 
 ### Changed
+- The package needs no other package at run time. The tables of the host
+  names that are not ASCII are in the library, with the data of Unicode
+  18.0.0: 57 KB in the place of the 750 KB of the package `idna`. The
+  results are the same for each code point.
+- `castore` is an optional dependency, as `plug` is. `Web.fetch/2` and
+  `Web.connect/2` use the CA certificates of the system. On a system that
+  has none, add the package `castore` to your application, or name a file
+  in the setting `:tls_options`: with no certificates, the connection
+  fails, and the message of the error tells this.
+- The message of a network error tells a setting that is not correct, for
+  example a value of `:tls_options` that is not a keyword list. Before, only
+  the field `cause` had it.
 - The message of a network error of `Web.fetch/2` and of `Web.connect/2`
   tells the failure, for example "fetch failed: the host refused the
   connection", or "fetch failed: the certificate of the server is not

@@ -70,6 +70,24 @@ defmodule Web.EventTarget do
   stops in the add, the listener of such a signal can stay after the
   abort.
 
+  ## The modules of the event targets
+
+  The interfaces `AbortSignal`, `MessagePort`, `BroadcastChannel`,
+  `EventSource`, and `WebSocket` inherit from `EventTarget`. Their modules
+  have the behaviour of this module: the functions `add_event_listener/4`,
+  `remove_event_listener/4`, and `dispatch_event/2`, with the target as the
+  first argument. The functions of `Web.Performance` have no target: they are
+  for the `Performance` object of the process.
+
+      iex> controller = Web.AbortController.new()
+      iex> me = self()
+      iex> signal = Web.AbortSignal.add_event_listener(controller.signal, "abort", fn -> send(me, :stopped) end)
+      iex> signal == controller.signal
+      true
+      iex> Web.AbortController.abort(controller)
+      iex> receive do: (message -> message)
+      :stopped
+
   ## The callback
 
   A callback is a function with one argument, the event, or with no
@@ -90,6 +108,90 @@ defmodule Web.EventTarget do
 
   @typedoc "A listener: a function with the event as its argument, or with no argument."
   @type callback :: (event() -> any()) | (-> any())
+
+  @typedoc """
+  The options of a listener: `:capture`, `:passive`, `:once`, and `:signal`. A
+  boolean is the option `:capture`.
+  """
+  @type options :: keyword() | map() | boolean()
+
+  @doc "Adds a listener to a target of the module: see `add_event_listener/4`."
+  @callback add_event_listener(
+              target :: struct(),
+              type :: String.t() | atom(),
+              callback() | nil,
+              options()
+            ) :: struct()
+
+  @doc "Removes a listener from a target of the module: see `remove_event_listener/4`."
+  @callback remove_event_listener(
+              target :: struct(),
+              type :: String.t() | atom(),
+              callback() | nil,
+              options()
+            ) :: struct()
+
+  @doc "Dispatches an event to a target of the module: see `dispatch_event/2`."
+  @callback dispatch_event(target :: struct(), event()) :: {struct(), boolean()}
+
+  @doc false
+  # `use Web.EventTarget` puts the operations of the interface `EventTarget`
+  # in the module of an interface that inherits from it, for example
+  # `Web.AbortSignal`. The protocol `Web.EventTarget.Protocol` has the steps
+  # of each kind of target: only the library implements it.
+  defmacro __using__(_options) do
+    quote do
+      @behaviour Web.EventTarget
+
+      @doc """
+      Adds a listener for the events of a type to the target, as
+      `addEventListener(type, callback, options)`. Returns the target.
+
+      The options are those of `Web.EventTarget.add_event_listener/4`:
+      `:capture`, `:passive`, `:once`, and `:signal`. A callback that is `nil`
+      adds no listener.
+      """
+      @impl Web.EventTarget
+      @spec add_event_listener(
+              t(),
+              String.t() | atom(),
+              Web.EventTarget.callback() | nil,
+              Web.EventTarget.options()
+            ) :: t()
+      def add_event_listener(target, type, callback, options \\ %{})
+          when is_struct(target, __MODULE__),
+          do: Web.EventTarget.add_event_listener(target, type, callback, options)
+
+      @doc """
+      Removes the listener with the type, the callback, and the capture of the
+      options, as `removeEventListener(type, callback, options)`. Returns the
+      target.
+      """
+      @impl Web.EventTarget
+      @spec remove_event_listener(
+              t(),
+              String.t() | atom(),
+              Web.EventTarget.callback() | nil,
+              Web.EventTarget.options()
+            ) :: t()
+      def remove_event_listener(target, type, callback, options \\ %{})
+          when is_struct(target, __MODULE__),
+          do: Web.EventTarget.remove_event_listener(target, type, callback, options)
+
+      @doc """
+      Dispatches an event to the target, as `dispatchEvent(event)`. Returns
+      `{target, result}`: the result is `false` when a listener canceled the
+      event, and `true` in each other case.
+
+      The listeners run in the calling process, before the function returns.
+      See `Web.EventTarget.dispatch_event/2`.
+      """
+      @impl Web.EventTarget
+      @spec dispatch_event(t(), Web.Event.event()) :: {t(), boolean()}
+      def dispatch_event(target, event) when is_struct(target, __MODULE__),
+        do: Web.EventTarget.dispatch_event(target, event)
+    end
+  end
 
   @doc """
   Makes an event target with no listener, as `new EventTarget()`. The
@@ -118,7 +220,7 @@ defmodule Web.EventTarget do
           target,
           String.t() | atom(),
           callback() | nil,
-          keyword() | map() | boolean()
+          options()
         ) :: target
         when target: var
   def add_event_listener(target, type, callback, options \\ %{})
@@ -142,7 +244,7 @@ defmodule Web.EventTarget do
           target,
           String.t() | atom(),
           callback() | nil,
-          keyword() | map() | boolean()
+          options()
         ) :: target
         when target: var
   def remove_event_listener(target, type, callback, options \\ %{})

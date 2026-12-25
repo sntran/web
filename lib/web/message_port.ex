@@ -98,7 +98,8 @@ defmodule Web.MessagePort do
   message that the other port sends after the close is lost.
   """
 
-  alias Web.EventTarget
+  use Web.EventTarget
+
   alias Web.Internal.MessagePort, as: Engine
   alias Web.Internal.MessageTarget
 
@@ -170,49 +171,6 @@ defmodule Web.MessagePort do
     raise Web.TypeError,
           "The callback must be a function with 0 or 1 arguments, or nil, got: " <>
             inspect(callback)
-  end
-
-  @doc """
-  Adds a listener for an event of the port, as `addEventListener()`.
-  Returns the port.
-
-  The options are those of `Web.EventTarget.add_event_listener/4`:
-  `:capture`, `:passive`, `:once`, and `:signal`. This function does not
-  start the port: see `start/1`.
-  """
-  @spec add_event_listener(t(), String.t() | atom(), callback(), keyword() | map() | boolean()) ::
-          t()
-  def add_event_listener(%__MODULE__{} = port, type, callback, options \\ %{})
-      when is_function(callback, 0) or is_function(callback, 1) do
-    EventTarget.add_event_listener(port, type, callback, options)
-  end
-
-  @doc """
-  Removes the listener with the type, the callback, and the capture of the
-  options, as `removeEventListener()`. Returns the port.
-  """
-  @spec remove_event_listener(
-          t(),
-          String.t() | atom(),
-          callback(),
-          keyword() | map() | boolean()
-        ) :: t()
-  def remove_event_listener(%__MODULE__{} = port, type, callback, options \\ %{})
-      when is_function(callback, 0) or is_function(callback, 1) do
-    EventTarget.remove_event_listener(port, type, callback, options)
-  end
-
-  @doc """
-  Dispatches an event to the port, as `dispatchEvent()`. Returns
-  `{port, result}`: the result is `false` when a listener canceled the
-  event, and `true` in each other case.
-
-  The listeners run in the calling process, before the function returns.
-  See `Web.EventTarget.dispatch_event/2`.
-  """
-  @spec dispatch_event(t(), Web.Event.event()) :: {t(), boolean()}
-  def dispatch_event(%__MODULE__{} = port, event) when is_map(event) do
-    EventTarget.dispatch_event(port, event)
   end
 
   @doc """

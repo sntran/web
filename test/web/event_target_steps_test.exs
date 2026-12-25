@@ -50,6 +50,99 @@ defmodule Web.EventTargetStepsTest do
     end
   end
 
+  # The interfaces that inherit from `EventTarget`.
+  @modules [
+    Web.AbortSignal,
+    Web.BroadcastChannel,
+    Web.EventSource,
+    Web.MessagePort,
+    Web.WebSocket
+  ]
+
+  # A module with the functions of the behaviour, and with no steps in the
+  # protocol of the library.
+  defmodule Interface do
+    use Web.EventTarget
+
+    defstruct []
+    @type t :: %__MODULE__{}
+  end
+
+  describe "the behaviour" do
+    test "use Web.EventTarget gives the functions, which call the protocol" do
+      target = %Interface{}
+      callback = fn -> :ok end
+
+      for call <- [
+            fn -> Interface.add_event_listener(target, "x", callback) end,
+            fn -> Interface.remove_event_listener(target, "x", callback) end,
+            fn -> Interface.dispatch_event(target, Event.new("x")) end
+          ] do
+        error = assert_raise Protocol.UndefinedError, call
+        assert {error.protocol, error.value} == {EventTarget.Protocol, target}
+      end
+    end
+
+    test "each module of an event target has it" do
+      callbacks = EventTarget.behaviour_info(:callbacks)
+
+      assert Enum.sort(callbacks) ==
+               [add_event_listener: 4, dispatch_event: 2, remove_event_listener: 4]
+
+      for module <- @modules do
+        behaviours = for {:behaviour, names} <- module.module_info(:attributes), do: names
+        assert EventTarget in List.flatten(behaviours)
+
+        # The options have a default value.
+        for function <- [add_event_listener: 3, remove_event_listener: 3] ++ callbacks,
+            do: assert({module, function in module.module_info(:exports)} == {module, true})
+      end
+    end
+
+    # `Web.Performance` has functions with no target.
+    test "each module with the steps of an event target has it, but Web.Performance" do
+      targets = Protocol.extract_impls(EventTarget.Protocol, [Application.app_dir(:web, "ebin")])
+      assert Enum.sort(targets) == Enum.sort([EventTarget, Web.Performance | @modules])
+    end
+
+    for kind <- @kinds -- [:new] do
+      test "#{kind}: the functions of the module are the functions of EventTarget" do
+        %module{} = target = make(unquote(kind))
+        listener = note(:listener)
+        capture = note(:capture)
+
+        assert module.add_event_listener(target, "x", nil) == target
+        assert module.add_event_listener(target, "x", listener) == target
+        assert module.add_event_listener(target, "x", capture, true) == target
+        assert module.dispatch_event(target, Event.new("x")) == {target, true}
+        assert received() == [:capture, :listener]
+
+        assert module.remove_event_listener(target, "x", nil) == target
+        assert module.remove_event_listener(target, "x", listener) == target
+        assert module.remove_event_listener(target, "x", capture) == target
+        module.dispatch_event(target, Event.new("x"))
+        assert received() == [:capture]
+
+        assert module.remove_event_listener(target, "x", capture, capture: true) == target
+        module.dispatch_event(target, Event.new("x"))
+        assert received() == []
+      end
+
+      test "#{kind}: the functions of the module take only a target of the module" do
+        %module{} = make(unquote(kind))
+        # The compiler does not know the type of the target.
+        [other] = Enum.shuffle([EventTarget.new()])
+
+        for call <- [
+              fn -> module.add_event_listener(other, "x", fn -> :ok end) end,
+              fn -> module.remove_event_listener(other, "x", fn -> :ok end) end,
+              fn -> module.dispatch_event(other, Event.new("x")) end
+            ],
+            do: assert_raise(FunctionClauseError, call)
+      end
+    end
+  end
+
   for kind <- @kinds do
     describe "#{kind}:" do
       test "a listener runs in the process that dispatches, with the target in the event" do

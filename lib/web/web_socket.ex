@@ -167,7 +167,8 @@ defmodule Web.WebSocket do
 
   import Kernel, except: [send: 2]
 
-  alias Web.EventTarget
+  use Web.EventTarget
+
   alias Web.Internal.EventTarget.Store
   alias Web.Internal.WebSocket, as: Engine
   alias Web.Internal.WebSocket.Frame
@@ -358,47 +359,6 @@ defmodule Web.WebSocket do
     raise Web.TypeError,
           "The callback must be a function with 0 or 1 arguments, or nil, got: " <>
             inspect(callback)
-  end
-
-  @doc """
-  Adds a listener for an event of the socket, as `addEventListener()`.
-  Returns the socket.
-
-  The options are those of `Web.EventTarget.add_event_listener/4`:
-  `:capture`, `:passive`, `:once`, and `:signal`.
-  """
-  @spec add_event_listener(t(), String.t() | atom(), callback(), keyword() | map() | boolean()) ::
-          t()
-  def add_event_listener(%__MODULE__{} = socket, type, callback, options \\ %{})
-      when is_function(callback, 0) or is_function(callback, 1) do
-    EventTarget.add_event_listener(socket, type, callback, options)
-  end
-
-  @doc """
-  Removes the listener with the type, the callback, and the capture of the
-  options, as `removeEventListener()`. Returns the socket.
-  """
-  @spec remove_event_listener(
-          t(),
-          String.t() | atom(),
-          callback(),
-          keyword() | map() | boolean()
-        ) :: t()
-  def remove_event_listener(%__MODULE__{} = socket, type, callback, options \\ %{})
-      when is_function(callback, 0) or is_function(callback, 1) do
-    EventTarget.remove_event_listener(socket, type, callback, options)
-  end
-
-  @doc """
-  Dispatches an event to the socket, as `dispatchEvent()`. Returns the
-  socket, and `false` when a listener canceled the event.
-
-  The listeners run in the calling process, before the function returns.
-  See `Web.EventTarget.dispatch_event/2`.
-  """
-  @spec dispatch_event(t(), Web.Event.event()) :: {t(), boolean()}
-  def dispatch_event(%__MODULE__{} = socket, event) when is_map(event) do
-    EventTarget.dispatch_event(socket, event)
   end
 
   @doc """

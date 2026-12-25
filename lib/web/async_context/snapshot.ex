@@ -8,7 +8,8 @@ defmodule Web.AsyncContext.Snapshot do
     * the value of each `Web.AsyncContext.Variable` of the process;
     * the metadata of `Logger` (`:logger`) of the process, for example a
       request ID or a trace ID;
-    * the list `$callers` of the process, as a `Task` uses it;
+    * the list `$callers` for the work of the process, as a `Task` gets it: the
+      process, and then its own callers;
     * the abort signal of the request of `Web.fetch/2`.
 
   The proposal has only the variables. The library adds the other parts:
@@ -214,14 +215,25 @@ defmodule Web.AsyncContext.Snapshot do
   # $callers (Elixir supervision ancestry)
   # ---------------------------------------------------------------------------
 
+  # The process that did the call of `new/0`, and its callers. A process that runs
+  # a callback of a promise acts for the owner of the promise: the owner is in
+  # the list, and that process is not. Thus the list does not grow with the
+  # length of a chain of promises.
   defp capture_callers do
-    Process.get(:"$callers", [])
+    owner = Web.Promise.owner()
+    callers = Process.get(:"$callers", [])
+    if owner in callers, do: callers, else: [owner | callers]
   end
 
-  defp restore_callers([]), do: :ok
+  defp restore_callers(callers), do: apply_callers(callers)
 
-  defp restore_callers(callers) do
-    Process.put(:"$callers", callers)
+  # A process is not its own caller: a snapshot can run in the process that
+  # made it.
+  defp apply_callers(callers) do
+    case List.delete(callers, self()) do
+      [] -> Process.delete(:"$callers")
+      callers -> Process.put(:"$callers", callers)
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -258,7 +270,7 @@ defmodule Web.AsyncContext.Snapshot do
     Process.put(Variable.registry_key(), managed_registry)
     apply_variable_states(managed_registry, snapshot.variables)
     apply_logger_metadata(snapshot.logger_metadata)
-    apply_process_value(:"$callers", snapshot.callers)
+    apply_callers(snapshot.callers)
     apply_process_value(AsyncContext.ambient_signal_key(), snapshot.ambient_signal)
   end
 
@@ -327,7 +339,6 @@ defmodule Web.AsyncContext.Snapshot do
   end
 
   defp apply_process_value(key, nil), do: Process.delete(key)
-  defp apply_process_value(:"$callers", []), do: Process.delete(:"$callers")
   defp apply_process_value(key, value), do: Process.put(key, value)
 
   defp restore_process_value(key, :__async_context_unset__), do: Process.delete(key)

@@ -61,6 +61,18 @@ defmodule Web.Socket.TLSTest do
       assert Keyword.keys(options) == Enum.uniq(Keyword.keys(options))
     end
 
+    # No test system has an empty trust store: the test gives the sources.
+    test "takes the certificates of the system, then of the package castore" do
+      none = fn -> raise ErlangError, original: :enoent end
+
+      assert TLS.trust_store() == {:cacerts, :public_key.cacerts_get()}
+      assert TLS.trust_store(none) == {:cacertfile, CAStore.file_path()}
+
+      assert_raise ArgumentError, ~r/no CA certificates.*:castore.*cacertfile/s, fn ->
+        TLS.trust_store(none, Web.NoCAStore)
+      end
+    end
+
     test "takes the setting before a default, and the caller before the setting" do
       set_env(
         depth: 2,
@@ -462,7 +474,8 @@ defmodule Web.Socket.TLSTest do
       log =
         ExUnit.CaptureLog.capture_log(fn ->
           fetch = catch_exit(Web.Promise.await(Web.fetch("https://127.0.0.1:59999/")))
-          assert %Web.TypeError{message: "fetch failed", cause: %ArgumentError{}} = fetch
+          assert %Web.TypeError{message: message, cause: %ArgumentError{} = cause} = fetch
+          assert message == "fetch failed: " <> cause.message
 
           socket = Web.connect("127.0.0.1:59999", secure_transport: "on")
           connect = catch_exit(Web.Promise.await(socket.opened))
@@ -477,7 +490,8 @@ defmodule Web.Socket.TLSTest do
       log =
         ExUnit.CaptureLog.capture_log(fn ->
           fetch = catch_exit(Web.Promise.await(Web.fetch("https://127.0.0.1:59999/")))
-          assert %Web.TypeError{message: "fetch failed", cause: %ArgumentError{}} = fetch
+          assert %Web.TypeError{message: message, cause: %ArgumentError{} = cause} = fetch
+          assert message == "fetch failed: " <> cause.message
         end)
 
       refute log =~ "[error]"

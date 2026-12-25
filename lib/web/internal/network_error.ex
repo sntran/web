@@ -52,6 +52,8 @@ defmodule Web.Internal.NetworkError do
 
   def text({:http2, _reason}), do: "the HTTP/2 connection failed"
   def text({:connection_process_stopped, _reason}), do: "the connection stopped"
+  # A setting that is not correct, or a system with no CA certificates.
+  def text(%ArgumentError{message: message}), do: message
   def text(_reason), do: nil
 
   # The text of `:ssl` tells if the client sent the alert, or got it. An

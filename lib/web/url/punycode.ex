@@ -9,19 +9,20 @@ defmodule Web.URL.Punycode do
   # UseSTD3ASCIIRules false, Transitional_Processing false, VerifyDnsLength
   # false, and IgnoreInvalidPunycode false.
   #
-  # The data tables come from the `idna` package. This module does not use
-  # the `encode` function of that package, because it applies the IDNA2008
-  # rules, which are not the rules of the URL Standard.
-  #
-  # The Punycode encoder and decoder (RFC 3492) are in this module, not in
-  # the `idna` package: see the section "Punycode" below.
+  # The properties of the code points come from `Web.URL.IDNA`.
 
   import Bitwise
 
   alias Web.Internal.Ascii
+  alias Web.URL.IDNA
 
-  @virama_combining_class 9
-  @right_to_left_classes [~c"R", ~c"AL", ~c"AN"]
+  @right_to_left_classes [:R, :AL, :AN]
+
+  # The classes that the Bidi rule permits in a label that starts with a
+  # character of the class R or AL, and in a label that starts with L.
+  @right_to_left_label [:R, :AL, :AN, :EN, :ES, :CS, :ET, :ON, :BN, :NSM]
+  @left_to_right_label [:L, :EN, :ES, :CS, :ET, :ON, :BN, :NSM]
+
   # The forbidden domain code points of the URL Standard that are ASCII.
   defguardp forbidden_domain_byte?(char)
             when char <= 0x20 or char == 0x7F or
@@ -94,23 +95,11 @@ defmodule Web.URL.Punycode do
   defp map_code_points([], acc), do: {:ok, Enum.reverse(acc)}
 
   defp map_code_points([code_point | rest], acc) do
-    case status(code_point) do
+    case IDNA.status(code_point) do
       :valid -> map_code_points(rest, [code_point | acc])
       {:mapped, replacement} -> map_code_points(rest, Enum.reverse(replacement, acc))
       :ignored -> map_code_points(rest, acc)
       :disallowed -> :error
-    end
-  end
-
-  # A deviation character is valid, because the processing is not
-  # transitional.
-  defp status(code_point) do
-    case :idna_mapping.uts46_map(code_point) do
-      :V -> :valid
-      {:D, _replacement} -> :valid
-      {:M, replacement} -> {:mapped, replacement}
-      :I -> :ignored
-      :X -> :disallowed
     end
   end
 
@@ -150,7 +139,7 @@ defmodule Web.URL.Punycode do
     with true <- ascii?(label),
          {:ok, decoded} <- punycode_decode(encoded),
          false <- decoded == [] or ascii?(decoded),
-         true <- Enum.all?(decoded, &(status(&1) == :valid)),
+         true <- Enum.all?(decoded, &(IDNA.status(&1) == :valid)),
          true <- :unicode.characters_to_nfc_list(decoded) == decoded do
       {:ok, decoded}
     else
@@ -168,18 +157,11 @@ defmodule Web.URL.Punycode do
   # VerifyDnsLength is false, thus an empty label is permitted.
   defp valid_label?([], _bidi_domain?), do: true
 
-  defp valid_label?(label, bidi_domain?) do
+  defp valid_label?([first | _] = label, bidi_domain?) do
     not match?([?x, ?n, ?-, ?- | _], label) and
-      not initial_combining_mark?(label) and
+      not IDNA.mark?(first) and
       valid_joiners?(label) and
       (not bidi_domain? or valid_bidi?(label))
-  end
-
-  defp initial_combining_mark?(label) do
-    :idna.check_initial_combiner(label)
-    false
-  catch
-    _kind, _reason -> true
   end
 
   # The ContextJ rules of RFC 5892, appendix A.1 and A.2.
@@ -201,8 +183,8 @@ defmodule Web.URL.Punycode do
 
   defp valid_joiners?(before, [0x200C | rest]) do
     (after_virama?(before) or
-       (joining_type_after_transparent(before) in [~c"L", ~c"D"] and
-          joining_type_after_transparent(rest) in [~c"R", ~c"D"])) and
+       (joining_type_after_transparent(before) in [:L, :D] and
+          joining_type_after_transparent(rest) in [:R, :D])) and
       valid_joiners?([0x200C | before], rest)
   end
 
@@ -211,48 +193,41 @@ defmodule Web.URL.Punycode do
   end
 
   # `before` has the previous code points, the nearest one first.
-  defp after_virama?([previous | _]) do
-    match?(%{ccc: @virama_combining_class}, :unicode_util.lookup(previous))
-  end
-
+  defp after_virama?([previous | _]), do: IDNA.virama?(previous)
   defp after_virama?([]), do: false
 
   defp joining_type_after_transparent([]), do: nil
 
   defp joining_type_after_transparent([code_point | rest]) do
-    case joining_type(code_point) do
-      ~c"T" -> joining_type_after_transparent(rest)
+    case IDNA.joining_type(code_point) do
+      :T -> joining_type_after_transparent(rest)
       type -> type
     end
   end
 
-  # The table of the `idna` package has the explicit joining types only. The
-  # Unicode Standard gives the type T (transparent) to each other character
-  # with the general category Mn, Me, or Cf.
-  defp joining_type(code_point) do
-    case :idna_data.joining_types(code_point) do
-      :undefined -> derived_joining_type(:idna_data.lookup(code_point))
-      type -> type
-    end
-  end
-
-  defp derived_joining_type({category, _bidi_class}) when category in [~c"Mn", ~c"Me", ~c"Cf"] do
-    ~c"T"
-  end
-
-  defp derived_joining_type(_other), do: ~c"U"
-
-  defp right_to_left?(label) do
-    Enum.any?(label, &(:idna_data.bidirectional(&1) in @right_to_left_classes))
-  end
+  defp right_to_left?(label),
+    do: Enum.any?(label, &(IDNA.bidi_class(&1) in @right_to_left_classes))
 
   # The Bidi rule of RFC 5893, section 2. In a Bidi domain name, the rule
-  # applies to each label.
+  # applies to each label. The six conditions are: the class of the first
+  # character, the classes that a label permits (2 and 5), the class of the
+  # last character that is not NSM (3 and 6), and no label with EN and AN (4).
   defp valid_bidi?(label) do
-    :idna_bidi.check_bidi(label, true)
-    true
-  catch
-    _kind, _reason -> false
+    [first | _] = classes = Enum.map(label, &IDNA.bidi_class/1)
+    last = classes |> Enum.reverse() |> Enum.find(&(&1 != :NSM))
+
+    case first do
+      :L ->
+        last in [:L, :EN] and Enum.all?(classes, &(&1 in @left_to_right_label))
+
+      first when first in [:R, :AL] ->
+        last in [:R, :AL, :EN, :AN] and
+          Enum.all?(classes, &(&1 in @right_to_left_label)) and
+          not (:EN in classes and :AN in classes)
+
+      _other ->
+        false
+    end
   end
 
   # ---------------------------------------------------------------------------

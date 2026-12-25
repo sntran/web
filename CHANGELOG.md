@@ -4096,6 +4096,9 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A `Task` that starts in a promise, a stream, or a timer has the process that
+  made the promise, the stream, or the timer in its list of callers, as a `Task`
+  in a `Task`. Thus Mox and the SQL sandbox of Ecto find the test there.
 - The code of the enumerable of `Web.ReadableStream.from/1` runs in the async
   context of the caller, as the callbacks of `Web.ReadableStream.new/2`: the
   values of `Web.AsyncContext.Variable`, the metadata of `Logger`, and the list

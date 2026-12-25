@@ -153,10 +153,62 @@ defmodule Web.AsyncContextTest do
       Web.AbortController.abort(controller)
     end
 
+    # As a `Task`: thus a library that reads `$callers`, such as Mox, finds the
+    # process that started the work.
+    test "the callers have the process that took the snapshot" do
+      test = self()
+      callers = fn -> Process.get(:"$callers") end
+      in_task = fn -> Task.await(Task.async(callers)) end
+
+      assert Web.await(Web.Promise.new(fn resolve, _reject -> resolve.(callers.()) end)) ==
+               [test]
+
+      promise = Web.Promise.then(Web.Promise.resolve(1), fn _value -> in_task.() end)
+      assert [_promise, ^test] = Web.await(promise)
+
+      stream =
+        Web.ReadableStream.new(%{
+          pull: fn controller ->
+            Web.ReadableStreamDefaultController.enqueue(controller, in_task.())
+            Web.ReadableStreamDefaultController.close(controller)
+          end
+        })
+
+      assert [in_stream] = Enum.to_list(stream)
+      assert List.last(in_stream) == test
+
+      _timer = Web.set_timeout(fn -> send(test, {:callers, callers.()}) end, 0)
+      assert_receive {:callers, [^test]}
+
+      # A process is not its own caller.
+      assert Snapshot.run(Snapshot.new(), callers) == nil
+    end
+
+    test "the callers do not grow with the length of a chain of promises" do
+      test = self()
+
+      last =
+        Enum.reduce(1..50, Web.Promise.resolve([]), fn _step, promise ->
+          Web.Promise.then(promise, fn _value ->
+            Web.Promise.resolve(Process.get(:"$callers"))
+          end)
+        end)
+
+      assert Web.await(last) == [test]
+
+      # Each step starts the next one.
+      assert steps(50) == [test]
+    end
+
+    defp steps(0), do: Process.get(:"$callers")
+
+    defp steps(count),
+      do: Web.await(Web.Promise.new(fn resolve, _reject -> resolve.(steps(count - 1)) end))
+
     test "empty context produces clean snapshot" do
       snap = Snapshot.new()
       assert snap.variables == %{}
-      assert snap.callers == []
+      assert snap.callers == [self()]
     end
   end
 
@@ -361,12 +413,13 @@ defmodule Web.AsyncContextTest do
     end
 
     test "restore merges snapshot values into the current process" do
+      caller = :erlang.list_to_pid(~c"<0.1.0>")
       var = Variable.new(name: "restore_internal")
 
       snap =
         Variable.run(var, :captured, fn ->
           :logger.update_process_metadata(%{restore_meta: true})
-          Process.put(:"$callers", [self()])
+          Process.put(:"$callers", [caller])
           Snapshot.new()
         end)
 
@@ -374,7 +427,7 @@ defmodule Web.AsyncContextTest do
 
       assert Variable.get(var) == :captured
       assert :logger.get_process_metadata()[:restore_meta] == true
-      assert Process.get(:"$callers") == [self()]
+      assert Process.get(:"$callers") == [caller]
     after
       :logger.set_process_metadata(%{})
       Process.delete(:"$callers")

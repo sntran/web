@@ -179,12 +179,7 @@ defmodule Web.GovernorPropertyTest do
 
   # A governor of `new/1` has a process only for a token in use or an
   # acquisition that waits: with no process, it has the state of a new one.
-  defp governor_state(%{pid: nil} = governor) do
-    state = LazyProcess.state(governor) || new_state()
-    assert state.in_use > 0 or state.waiting != %{} or LazyProcess.await_stop(governor) == :ok
-    state
-  end
-
+  defp governor_state(%{pid: nil} = governor), do: LazyProcess.state(governor) || new_state()
   defp governor_state(%{pid: pid}), do: :sys.get_state(pid)
 
   defp new_state do
@@ -203,7 +198,8 @@ defmodule Web.GovernorPropertyTest do
   defp stop_governor(%{pid: pid}), do: GenServer.stop(pid)
 
   # The grants and the stops come to the clients after some time: the
-  # comparison waits for them.
+  # comparison waits for them. The clients then did their commands: a governor
+  # of `new/1` with no use stops now, and no client starts its process again.
   defp assert_same(governor, clients, model) do
     expected = %{model | queue: length(model.queue)}
 
@@ -213,6 +209,9 @@ defmodule Web.GovernorPropertyTest do
           "but the model has #{inspect(expected)}"
       end
     )
+
+    if governor.pid == nil and model.in_use == 0 and model.queue == [],
+      do: assert(LazyProcess.await_stop(governor) == :ok)
   end
 
   # ---------------------------------------------------------------------------

@@ -26,6 +26,14 @@ defmodule Web.URLPattern.PikeVM do
   #     a count that is not 0 stops the thread. The state of a thread is its
   #     instruction and its count.
   #
+  # The VM counts its steps. A step is one state at one position: a state of
+  # the program that a thread comes to. A program with many states, for
+  # example `a*a*a*` with 500 quantifiers, can have a thread at each of them
+  # for each character. The count of the steps is then the size of the
+  # program multiplied by the length of the input, and it can be billions.
+  # Nested quantifiers also multiply the states by their depth. Thus `run/3`
+  # has a limit for the steps.
+  #
   # The VM does not match a backreference or a lookaround: these need a
   # backtracking matcher. `compile/2` gives `nil` for a program that is too
   # large, for example after the expansion of `a{1000}{1000}`.
@@ -417,17 +425,25 @@ defmodule Web.URLPattern.PikeVM do
   # Matches the program from the index 0 of the input, as RegExpBuiltinExec
   # with `lastIndex` 0. Returns the start and the length (in bytes) of the
   # match and of each group, with `{-1, 0}` for a group that does not take
-  # part in the match.
-  @spec run(program(), String.t()) :: {:match, [{integer(), non_neg_integer()}]} | :nomatch
-  def run(%{code: code, width: width, anchored: anchored, groups: groups}, input) do
-    vm = {code, width}
-    {_visited, threads} = add(vm, 0, %{}, 0, {0, nil, first_code_point(input)}, {%{}, []})
+  # part in the match. Gives `:limit` for a match that needs more steps than
+  # `limit`.
+  @spec run(program(), String.t(), pos_integer()) ::
+          {:match, [{integer(), non_neg_integer()}]} | :nomatch | :limit
+  def run(%{code: code, width: width, anchored: anchored, groups: groups}, input, limit) do
+    vm = {code, width, limit}
+    {visited, threads} = add(vm, 0, %{}, 0, {0, nil, first_code_point(input)}, {%{}, []})
 
-    case step(vm, anchored, input, 0, Enum.reverse(threads), nil) do
+    case step(count(vm, visited), anchored, input, 0, Enum.reverse(threads), nil) do
       nil -> :nomatch
       captures -> {:match, for(group <- 0..groups, do: capture(captures, group))}
     end
+  catch
+    {__MODULE__, :limit} -> :limit
   end
+
+  # Takes the steps of a position from the steps that the match can use. Each
+  # visited state is one step.
+  defp count({code, width, left}, visited), do: {code, width, left - map_size(visited)}
 
   defp first_code_point(<<code_point::utf8, _rest::binary>>), do: code_point
   defp first_code_point(<<>>), do: nil
@@ -452,11 +468,12 @@ defmodule Web.URLPattern.PikeVM do
           {pos + byte_size(rest) - byte_size(after_char), code_point,
            first_code_point(after_char)}
 
-        {next_threads, matched} = advance(vm, threads, at, {%{}, []}, matched)
+        {visited, next_threads, matched} = advance(vm, threads, at, {%{}, []}, matched)
+        vm = count(vm, visited)
 
-        next_threads =
+        {vm, next_threads} =
           if anchored or matched != nil,
-            do: next_threads,
+            do: {vm, next_threads},
             else: restart(vm, at, next_threads)
 
         if next_threads == [] and (anchored or matched != nil),
@@ -472,19 +489,20 @@ defmodule Web.URLPattern.PikeVM do
   # A started thread can be at the state of a thread before it: the next
   # step keeps only the first of the two.
   defp restart(vm, at, threads) do
-    {_visited, started} = add(vm, 0, %{}, 0, at, {%{}, []})
-    threads ++ Enum.reverse(started)
+    {visited, started} = add(vm, 0, %{}, 0, at, {%{}, []})
+    {count(vm, visited), threads ++ Enum.reverse(started)}
   end
 
   # Moves each thread over the code point before the position `at`. A
   # thread at `:match` is a match at the position before: the threads after
   # it have a lower priority, and stop.
-  defp advance(_vm, [], _at, {_visited, acc}, matched), do: {Enum.reverse(acc), matched}
+  defp advance(_vm, [], _at, {visited, acc}, matched),
+    do: {visited, Enum.reverse(acc), matched}
 
-  defp advance({code, _width} = vm, [{pc, captures, _fresh} | threads], at, found, matched) do
-    case elem(code, pc) do
+  defp advance(vm, [{pc, captures, _fresh} | threads], at, {visited, acc} = found, matched) do
+    case elem(elem(vm, 0), pc) do
       :match ->
-        {found |> elem(1) |> Enum.reverse(), captures}
+        {visited, Enum.reverse(acc), captures}
 
       {:char, predicate} ->
         if accepts?(predicate, elem(at, 1)),
@@ -496,7 +514,7 @@ defmodule Web.URLPattern.PikeVM do
   # At the end of the input, the first thread at `:match` is the match.
   defp final(_vm, [], matched), do: matched
 
-  defp final({code, _width} = vm, [{pc, captures, _fresh} | threads], matched) do
+  defp final({code, _width, _left} = vm, [{pc, captures, _fresh} | threads], matched) do
     case elem(code, pc) do
       :match -> captures
       {:char, _predicate} -> final(vm, threads, matched)
@@ -506,13 +524,21 @@ defmodule Web.URLPattern.PikeVM do
   # Adds the thread at `pc`, and follows each instruction that reads no
   # code point. `at` is `{pos, prev, next}`: the position, and the code
   # points before and after it (`nil` at an end). `found` is the visited
-  # states, and the new threads with the last first.
-  defp add({code, width} = vm, pc, captures, fresh, at, {visited, acc} = found) do
+  # states, and the new threads with the last first. The count of the visited
+  # states has its limit here, because one position can have millions of them.
+  defp add({code, width, left} = vm, pc, captures, fresh, at, {visited, acc} = found) do
     key = pc * width + fresh
 
-    if is_map_key(visited, key),
-      do: found,
-      else: follow(elem(code, pc), vm, pc, captures, fresh, at, {Map.put(visited, key, []), acc})
+    cond do
+      is_map_key(visited, key) ->
+        found
+
+      map_size(visited) < left ->
+        follow(elem(code, pc), vm, pc, captures, fresh, at, {Map.put(visited, key, []), acc})
+
+      true ->
+        throw({__MODULE__, :limit})
+    end
   end
 
   defp follow({:jmp, to}, vm, _pc, captures, fresh, at, found),

@@ -5,6 +5,9 @@ defmodule Web.URLPattern.PikeVMTest do
   alias Web.Test.{Cost, QuickJS}
   alias Web.URLPattern.{PikeVM, RegExp}
 
+  # A limit that no test comes to.
+  @no_limit 1_000_000_000
+
   # The groups of a match as strings, with `nil` for a group that does not
   # take part.
   defp strings(:nomatch, _input, _groups), do: nil
@@ -79,7 +82,8 @@ defmodule Web.URLPattern.PikeVMTest do
       regex = RegExp.compile!(source, ignore_case)
       assert regex.program != nil, source
 
-      assert {source, input, strings(PikeVM.run(regex.program, input), input, regex.groups)} ==
+      assert {source, input,
+              strings(PikeVM.run(regex.program, input, @no_limit), input, regex.groups)} ==
                {source, input, expected}
 
       assert {source, input, strings(RegExp.exec(regex, input), input, regex.groups)} ==
@@ -120,9 +124,9 @@ defmodule Web.URLPattern.PikeVMTest do
       small = "/" <> String.duplicate(unit, 2_000) <> tail
       large = "/" <> String.duplicate(unit, 4_000) <> tail
 
-      assert PikeVM.run(program, small) == :nomatch
-      small_cost = Cost.reductions(fn -> PikeVM.run(program, small) end)
-      large_cost = Cost.reductions(fn -> PikeVM.run(program, large) end)
+      assert PikeVM.run(program, small, @no_limit) == :nomatch
+      small_cost = Cost.reductions(fn -> PikeVM.run(program, small, @no_limit) end)
+      large_cost = Cost.reductions(fn -> PikeVM.run(program, large, @no_limit) end)
       assert large_cost < 2.5 * small_cost, "#{source}: #{small_cost}, #{large_cost}"
     end
   end
@@ -169,8 +173,85 @@ defmodule Web.URLPattern.PikeVMTest do
               :nomatch
           end
 
-        assert PikeVM.run(regex.program, input) == expected
+        assert PikeVM.run(regex.program, input, @no_limit) == expected
       end
+    end
+  end
+
+  # The count of the steps of a match: the least limit that is sufficient.
+  defp steps(program, input) do
+    1
+    |> Stream.iterate(&(&1 * 2))
+    |> Enum.find(&(PikeVM.run(program, input, &1) != :limit))
+    |> then(&least(program, input, div(&1, 2), &1))
+  end
+
+  # `low` is not sufficient, and `high` is.
+  defp least(_program, _input, low, high) when high - low <= 1, do: high
+
+  defp least(program, input, low, high) do
+    middle = div(low + high, 2)
+
+    if PikeVM.run(program, input, middle) == :limit,
+      do: least(program, input, middle, high),
+      else: least(program, input, low, middle)
+  end
+
+  property "a limit gives the same result, or no result" do
+    check all(source <- pattern(), input <- input(), max_runs: 300) do
+      program = RegExp.compile!(source, false).program
+
+      if program do
+        result = PikeVM.run(program, input, @no_limit)
+        steps = steps(program, input)
+
+        # Each position has each state of the program one time, at most. An
+        # expression with no `^` starts again at each position.
+        positions = String.length(input) + 1
+        assert steps <= 2 * positions * tuple_size(program.code) * program.width
+
+        for limit <- 1..(steps + 2) do
+          assert PikeVM.run(program, input, limit) == if(limit < steps, do: :limit, else: result)
+        end
+      end
+    end
+  end
+
+  test "the steps are the states of the pattern at each character" do
+    steps = fn source, length ->
+      steps(RegExp.compile!(source, false).program, String.duplicate("a", length))
+    end
+
+    # The program is `save, bol, char, eol, save, match`. A thread is at the
+    # first three before the "a", and at the others after it.
+    assert steps.("^a$", 1) == 6
+
+    # With no `^`, a match starts at each position: the program is `save,
+    # char, save, match`. The three positions start with two states each, and
+    # the "a" adds two.
+    assert steps(RegExp.compile!("a", false).program, "ba") == 8
+
+    # One more `a*` adds the same count of steps for each character.
+    for count <- [10, 50] do
+      source = &("^" <> String.duplicate("a*", &1) <> "b$")
+      assert steps.(source.(count), 100) in (count * 100)..(5 * count * 100)
+
+      assert_in_delta steps.(source.(count), 200) / steps.(source.(count), 100), 2, 0.05
+      assert_in_delta steps.(source.(2 * count), 100) / steps.(source.(count), 100), 2, 0.2
+    end
+  end
+
+  test "a limit ends a match with a large pattern, also at the first character" do
+    nested = String.duplicate("(?:", 200) <> "a" <> String.duplicate(")*", 200)
+
+    for source <- [String.duplicate("a*", 2_000), nested, String.duplicate(nested, 5)] do
+      %{program: program} = RegExp.compile!("^" <> source <> "b$", false)
+      cost = &Cost.reductions(fn -> :limit = PikeVM.run(program, &1, 20_000) end)
+      small = cost.(String.duplicate("a", 200))
+      large = cost.(String.duplicate("a", 20_000))
+      # The cost depends on the limit, and not on the input.
+      assert large < 1.2 * small, "#{small}, #{large}"
+      assert large < 100 * 20_000, "#{large}"
     end
   end
 

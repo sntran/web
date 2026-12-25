@@ -2460,6 +2460,12 @@ All notable changes to this project are documented in this file.
   are for the versions before this removal.
 
 ### Security
+- `Web.URL` composes the Hangul of a domain itself. `:unicode` of Erlang/OTP 29
+  removes U+11A7 after a syllable with no final consonant: the domain then
+  had the ASCII form of a different domain, and a request could go to a
+  different host than the host of the text. `:unicode` also keeps a syllable
+  decomposed after some code points (the issue 11889 of `erlang/otp`): the
+  ASCII form was then not the form of a browser.
 - The default `User-Agent` of `Web.fetch/2` and `navigator.userAgent`
   is only the name and the version of the package, for example
   "web/0.5.0". Before, it also told the versions of Elixir and

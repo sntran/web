@@ -54,10 +54,20 @@ defmodule Web.Promise do
     * A `Web.await/1` on a promise that stopped exits with a
       `Web.TypeError`. A promise that is chained to it rejects with that
       error.
+    * The function of the executor, with the values that it uses, goes out of
+      the memory at the end of the executor. Only the outcome stays.
 
   The default linger time is 5000 ms. Set `config :web, linger: ms`
   to change it. The value `:infinity` keeps each outcome until the owner
   stops.
+
+  The linger time has a cost for a large outcome, for example the promise of
+  `Web.Response.bytes/1` for a body of megabytes. In JavaScript, the garbage
+  collector takes such a promise away. Here, no one knows if code will await
+  it again. A process that stops after its work, such as a `Task` or the
+  process of a request, takes its promises with it at once. For large bodies
+  in a process that lives long, do the work in a `Task`, or set a shorter
+  linger time.
 
   The setting `config :web, unawaited_promise_timeout: ms` limits the time
   that a settled promise keeps an outcome that no process got. The default
@@ -763,7 +773,8 @@ defmodule Web.Promise do
     detached? = Keyword.get(opts, :detached, false)
     linger = Keyword.get_lazy(opts, :linger, &default_linger/0)
     unawaited = Keyword.get_lazy(opts, :unawaited, &Web.Application.unawaited_promise_timeout/0)
-    snapshot = Snapshot.new()
+    # Only an executor runs code in the context of the caller.
+    snapshot = if executor, do: Snapshot.new()
     # The global object of the promise gets the report of a rejection that
     # no code handled: see `report_unhandled/1`.
     host = EventLoop.host()
@@ -801,6 +812,15 @@ defmodule Web.Promise do
       owner_ref: Process.monitor(owner),
       owner_down?: false,
       executor: nil,
+      # The time in the receive before a hibernation. A copy of the function
+      # of the executor is in the heap of the cell from its start, with each
+      # value that the function uses: it can be megabytes. It is garbage after
+      # the end of the executor, and a process that waits collects no garbage.
+      # Thus the cell then waits only in hibernation, which collects the
+      # garbage, and makes the heap as small as the outcome. A hibernation
+      # with a message in the mailbox does nothing: the cell handles its
+      # messages first, and it hibernates again after each message.
+      idle: :infinity,
       status: :pending,
       # The stacktrace of a rejection from an exception, or `nil`.
       stack: nil,
@@ -890,8 +910,10 @@ defmodule Web.Promise do
           stop_cell(cell)
         end
 
+      # The function of the executor is now garbage: see `:idle` in
+      # `cell_init/1`.
       {:EXIT, pid, reason} when pid == cell.executor ->
-        cell |> handle_executor_exit(reason) |> cell_loop()
+        %{cell | idle: 0} |> handle_executor_exit(reason) |> cell_loop()
 
       {:expire, token} when token == cell.token ->
         stop_cell(cell)
@@ -910,6 +932,10 @@ defmodule Web.Promise do
       # or a call of `Process.exit/2`) and each other message have no
       # effect. See the step StrayExit of `tla/Promise.tla`.
       _other ->
+        cell_loop(cell)
+    after
+      cell.idle ->
+        :erlang.hibernate()
         cell_loop(cell)
     end
   end

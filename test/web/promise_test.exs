@@ -715,6 +715,90 @@ defmodule Web.PromiseTest do
       assert inspect(promise) == "#Web.Promise<released>"
     end
 
+    # The process of a promise that has less memory than `limit` bytes, with
+    # the binaries that it refers to.
+    defp small?(promise, limit) do
+      info = Process.info(promise.pid, [:memory, :binary])
+      info[:memory] + Enum.sum(for {_id, size, _count} <- info[:binary], do: size) < limit
+    end
+
+    # A garbage collection of the process of the promise is the only event
+    # that makes its memory small, and the process gets no message for it.
+    test "the function of an executor goes out of the memory at the end of the executor" do
+      list = Enum.to_list(1..50_000)
+      binary = :binary.copy("a", 1_000_000)
+      size = fn -> length(list) + byte_size(binary) end
+
+      awaited = Promise.new(fn resolve, _reject -> resolve.(size.()) end)
+      assert await(awaited) == 1_050_000
+
+      chained = Promise.then(Promise.resolve(1), fn one -> size.() + one end)
+      assert await(chained) == 1_050_001
+
+      failed = Promise.new(fn _resolve, _reject -> throw(size.()) end)
+      assert catch_exit(await(failed)) == 1_050_000
+
+      not_awaited = Promise.new(fn resolve, _reject -> resolve.(size.()) end)
+
+      parent = self()
+
+      pending =
+        Promise.new(fn resolve, _reject -> send(parent, {:resolve, resolve, size.()}) end)
+
+      assert_receive {:resolve, resolve, 1_050_000}
+
+      for promise <- [awaited, chained, failed, not_awaited, pending] do
+        assert Poll.eventually(fn -> small?(promise, 3_000) end)
+      end
+
+      # The promises continue after the garbage collection.
+      resolve.(:later)
+      assert await(pending) == :later
+      assert await(not_awaited) == 1_050_000
+      assert await(awaited) == 1_050_000
+    end
+
+    # The message of the next promise can wait in the mailbox at the end of
+    # the executor: a hibernation then collects no garbage.
+    test "the function of an executor goes out of the memory in a chain of promises" do
+      list = Enum.to_list(1..50_000)
+
+      promises =
+        for _round <- 1..20 do
+          first = Promise.then(Promise.resolve(1), fn one -> length(list) + one end)
+          second = Promise.finally(first, fn -> length(list) end)
+          third = Promise.all([first, second])
+          assert await(Promise.race([third])) == [50_001, 50_001]
+          [first, second, third]
+        end
+
+      for promise <- List.flatten(promises) do
+        assert Poll.eventually(fn -> small?(promise, 3_000) end)
+      end
+    end
+
+    test "a promise keeps its outcome, and no other data, for the linger time" do
+      parts = for index <- 1..1_000, do: :binary.copy(<<index::16>>, 500)
+
+      promise =
+        Promise.new(fn resolve, _reject -> resolve.(IO.iodata_to_binary(parts)) end)
+
+      assert byte_size(await(promise)) == 1_000_000
+      assert Poll.eventually(fn -> small?(promise, 1_003_000) end)
+      assert byte_size(await(promise)) == 1_000_000
+    end
+
+    test "a promise with no executor does not keep the context of its caller" do
+      variable = Variable.new()
+
+      Variable.run(variable, Enum.to_list(1..50_000), fn ->
+        {promise, resolve, _reject} = Promise.with_resolvers()
+        assert small?(promise, 10_000)
+        resolve.(:done)
+        assert await(promise) == :done
+      end)
+    end
+
     test "a chained promise on a released promise rejects with TypeError" do
       promise = Promise.__new__(fn resolve, _reject -> resolve.(:value) end, linger: 0)
       assert await(promise) == :value

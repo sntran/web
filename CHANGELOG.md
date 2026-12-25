@@ -4109,6 +4109,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A promise does not keep the function of its executor, and the values that the
+  function uses, after the end of the executor. Before, these stayed for the
+  linger time (5 seconds), or until the stop of the owner. The process of a
+  settled promise now needs approximately 1 KB, not 2.7 KB, and its outcome.
 - A `Task` that starts in a promise, a stream, or a timer has the process that
   made the promise, the stream, or the timer in its list of callers, as a `Task`
   in a `Task`. Thus Mox and the SQL sandbox of Ecto find the test there.

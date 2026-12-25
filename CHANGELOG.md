@@ -20,9 +20,13 @@ All notable changes to this project are documented in this file.
   bytes of the body of a request that the handler can read. A larger body
   rejects the read, and gives the status 413 when the handler does not handle
   the error. The default is `:infinity`.
-- `Web.AbortSignal.add_event_listener/4`,
-  `Web.AbortSignal.remove_event_listener/4`, and
-  `Web.AbortSignal.dispatch_event/2`, as the other event targets have them.
+- `Web.EventTarget` is a behaviour, with the callbacks `add_event_listener/4`,
+  `remove_event_listener/4`, and `dispatch_event/2`. The modules of the
+  interfaces that inherit from `EventTarget` have it: `Web.AbortSignal`,
+  `Web.BroadcastChannel`, `Web.EventSource`, `Web.MessagePort`, and
+  `Web.WebSocket`. Thus `Web.AbortSignal` has these functions now. A callback
+  that is `nil` adds no listener, as the DOM Standard specifies: before, the
+  functions of these modules raised a `FunctionClauseError`.
 - Handlers: `use Web` adds the behaviour `Web`, with the optional
   callbacks `fetch/2` for HTTP and `connect/2` for TCP, as the handlers
   `fetch` and `connect` of a WinterTC runtime. The second argument has the

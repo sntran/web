@@ -74,7 +74,8 @@ defmodule Web.BroadcastChannel do
       The process that sends a message waits for the governor.
   """
 
-  alias Web.EventTarget
+  use Web.EventTarget
+
   alias Web.Internal.BroadcastChannel, as: Engine
   alias Web.Internal.MessageTarget
 
@@ -159,35 +160,6 @@ defmodule Web.BroadcastChannel do
   end
 
   @doc """
-  Adds a listener for an event of the channel, as `addEventListener()`.
-  Returns the channel.
-
-  The options are those of `Web.EventTarget.add_event_listener/4`:
-  `:capture`, `:passive`, `:once`, and `:signal`.
-  """
-  @spec add_event_listener(t(), String.t() | atom(), callback(), keyword() | map() | boolean()) ::
-          t()
-  def add_event_listener(%__MODULE__{} = channel, type, callback, options \\ %{})
-      when is_function(callback, 0) or is_function(callback, 1) do
-    EventTarget.add_event_listener(channel, type, callback, options)
-  end
-
-  @doc """
-  Removes the listener with the type, the callback, and the capture of the
-  options, as `removeEventListener()`. Returns the channel.
-  """
-  @spec remove_event_listener(
-          t(),
-          String.t() | atom(),
-          callback(),
-          keyword() | map() | boolean()
-        ) :: t()
-  def remove_event_listener(%__MODULE__{} = channel, type, callback, options \\ %{})
-      when is_function(callback, 0) or is_function(callback, 1) do
-    EventTarget.remove_event_listener(channel, type, callback, options)
-  end
-
-  @doc """
   Sends a structured clone of `message` to each other channel with the same
   name, as `postMessage(message)`. Returns `:ok`.
 
@@ -217,19 +189,6 @@ defmodule Web.BroadcastChannel do
   @spec post_message(t(), term()) :: :ok
   def post_message(%__MODULE__{} = channel, message) do
     Engine.post_message(channel, message)
-  end
-
-  @doc """
-  Dispatches an event to the channel, as `dispatchEvent()`. Returns
-  `{channel, result}`: the result is `false` when a listener canceled the
-  event, and `true` in each other case.
-
-  The listeners run in the calling process, before the function returns.
-  See `Web.EventTarget.dispatch_event/2`.
-  """
-  @spec dispatch_event(t(), Web.Event.event()) :: {t(), boolean()}
-  def dispatch_event(%__MODULE__{} = channel, event) when is_map(event) do
-    EventTarget.dispatch_event(channel, event)
   end
 
   @doc """

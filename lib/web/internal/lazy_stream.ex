@@ -135,6 +135,18 @@ defmodule Web.Internal.LazyStream do
   end
 
   @doc """
+  The live process that has `key` in the registry, or `nil`. The registry
+  can give a process that stopped, until it removes the key.
+  """
+  @spec whereis(term()) :: pid() | nil
+  def whereis(key) do
+    case lookup(key) do
+      [{pid, _value}] -> if Process.alive?(pid), do: pid
+      [] -> nil
+    end
+  end
+
+  @doc """
   Makes a stream with no process. The signal is the ambient abort signal,
   or the signal of the request of a `fetch` body.
   """
@@ -380,12 +392,7 @@ defmodule Web.Internal.LazyStream do
   # stream process registers itself before a starter sets the state
   # "process" or "taken", and the registry removes the key some time after
   # the process stopped.
-  defp live_stream(%__MODULE__{ref: ref}) do
-    case lookup(ref) do
-      [{pid, _value}] -> if Process.alive?(pid), do: pid
-      [] -> nil
-    end
-  end
+  defp live_stream(%__MODULE__{ref: ref}), do: whereis(ref)
 
   # ---------------------------------------------------------------------------
   # The stream process

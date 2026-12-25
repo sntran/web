@@ -36,15 +36,16 @@ defmodule Web.CountingGovernor do
 
   ## The life of a governor
 
-  A governor is a process. There are two procedures to make one:
+  There are two procedures to make a governor:
 
-    * `new/1` makes a governor that belongs to the process that calls it,
-      as a stream or an abort signal. It is the constructor
-      `new CountingGovernor(capacity)`. The governor stops after its owner
-      stopped, when no token is in use and no acquisition waits. It stays
-      for the linger time before it stops, thus a different process that got
-      the governor in a message can use it. This is the equivalent of an
-      object that the garbage collector removes when nothing refers to it.
+    * `new/1` makes a governor as the constructor
+      `new CountingGovernor(capacity)`. It is a value with no process and no
+      owner: a process that lives for a long time, for example a
+      `GenServer`, can make a governor for each piece of work. The first
+      acquisition starts a process, which keeps the tokens and the queue.
+      The process stops when no token is in use and no acquisition waits,
+      and the next acquisition starts a new one. All the copies of the
+      governor are one governor, also in different processes.
 
     * `start_link/1` makes a governor for a supervision tree. Such a
       governor has no owner, and limits the work of all the processes of an
@@ -56,19 +57,25 @@ defmodule Web.CountingGovernor do
 
           governor = Web.CountingGovernor.get(MyApp.FetchLimit)
           Web.Governor.with(governor, fn -> Web.fetch(url) end)
+
+  The specifications are `tla/Acquisition.tla` and `tla/GovernorLife.tla`.
   """
 
   use GenServer
 
   alias Web.GovernorToken
+  alias Web.Internal.LazyStream
   alias Web.Promise
 
-  defstruct [:pid, :capacity]
+  # A governor of `new/1` has the field `ref`, and its process registers
+  # itself with that reference. A governor of `get/1` has the field `pid`.
+  defstruct [:pid, :capacity, :ref]
 
-  @typedoc "A governor. The field `pid` is private."
+  @typedoc "A governor. The fields `pid` and `ref` are private."
   @type t :: %__MODULE__{
-          pid: GenServer.server(),
-          capacity: non_neg_integer()
+          pid: GenServer.server() | nil,
+          capacity: non_neg_integer(),
+          ref: reference() | nil
         }
 
   @typedoc false
@@ -80,9 +87,13 @@ defmodule Web.CountingGovernor do
         }
 
   @typedoc false
+  # An acquisition: the process that gets the token, its reference, and the
+  # holder of the token.
+  @type acquisition :: {pid(), reference(), pid()}
+
+  @typedoc false
   @type state :: %{
-          owner: reference() | {:down, term()} | nil,
-          linger: non_neg_integer() | :infinity | nil,
+          lazy: boolean(),
           capacity: non_neg_integer(),
           in_use: non_neg_integer(),
           queue: :queue.queue(reference()),
@@ -95,8 +106,8 @@ defmodule Web.CountingGovernor do
 
   @doc """
   Makes a governor with a fixed capacity, as the constructor
-  `new CountingGovernor(capacity)`. The governor belongs to the process
-  that calls this function. See the section "The life of a governor".
+  `new CountingGovernor(capacity)`. It has a process only while a token is
+  in use or an acquisition waits. See the section "The life of a governor".
 
   Raises `ArgumentError` for a capacity that is not an integer, or that is
   negative.
@@ -104,19 +115,12 @@ defmodule Web.CountingGovernor do
   @spec new(non_neg_integer()) :: t()
   def new(capacity) do
     validate_capacity!(capacity)
-
-    {:ok, pid} =
-      GenServer.start(__MODULE__, %{
-        capacity: capacity,
-        owner: Promise.owner(),
-        linger: Promise.default_linger()
-      })
-
-    %__MODULE__{pid: pid, capacity: capacity}
+    %__MODULE__{capacity: capacity, ref: make_ref()}
   end
 
   @doc """
-  Starts a governor that has no owner, for a supervision tree.
+  Starts a governor for a supervision tree. Its process stays also when no
+  process uses it.
 
   ## Options
 
@@ -129,9 +133,7 @@ defmodule Web.CountingGovernor do
   def start_link(opts) when is_list(opts) do
     capacity = Keyword.fetch!(opts, :capacity)
     validate_capacity!(capacity)
-    init = %{capacity: capacity, owner: nil, linger: nil}
-
-    GenServer.start_link(__MODULE__, init, Keyword.take(opts, [:name]))
+    GenServer.start_link(__MODULE__, {:named, capacity}, Keyword.take(opts, [:name]))
   end
 
   @doc """
@@ -155,57 +157,94 @@ defmodule Web.CountingGovernor do
 
   @doc false
   @spec acquire(t()) :: Promise.t()
-  def acquire(%__MODULE__{} = governor) do
-    promise_for_waiter(governor, make_ref(), new_abort_flag())
+  def acquire(%__MODULE__{} = governor), do: acquire_abortable(governor).promise
+
+  @doc false
+  # The owner of the process that calls this function is the holder of the
+  # token. A process is its own owner, unless it is the process of a promise
+  # or of a stream callback: such a process stops after its work, and its
+  # owner continues.
+  #
+  # The caller gives the acquisition to the governor itself, before it gets
+  # the promise. Thus the governor gets the acquisitions of one process in
+  # the sequence of the calls, as `acquire()` does in JavaScript. The
+  # processes of the promises have no such sequence. See
+  # `tla/Acquisition.tla`.
+  @spec acquire_abortable(t()) :: %{abort: (-> :ok), promise: Promise.t()}
+  def acquire_abortable(%__MODULE__{} = governor) do
+    holder = Promise.owner()
+    waiter_ref = make_ref()
+    {promise, resolve, reject} = Promise.with_resolvers()
+
+    settle = fn
+      {:granted, token_ref} -> resolve.(%GovernorToken{governor: governor, ref: token_ref})
+      {:rejected, reason} -> reject.(reason)
+      :released -> :ok
+    end
+
+    waiter = spawn(fn -> waiter_ref |> wait_for_token(promise.pid) |> settle.() end)
+
+    # The governor has the acquisition after `request/2`. Thus an abort
+    # always comes after the acquisition.
+    abort =
+      case request(governor, {waiter, waiter_ref, holder}) do
+        {:ok, pid} ->
+          fn -> GenServer.cast(pid, {:abort_waiter, waiter_ref}) end
+
+        :gone ->
+          send(waiter, {:governor_rejected, waiter_ref, not_available()})
+          fn -> :ok end
+      end
+
+    %{abort: abort, promise: promise}
   end
 
   @doc false
-  @spec acquire_abortable(t()) :: %{abort: (-> :ok), promise: Promise.t()}
-  def acquire_abortable(%__MODULE__{} = governor) do
-    waiter_ref = make_ref()
-    flag = new_abort_flag()
+  # The reference of a token has the process that gave it.
+  @spec release_token(t(), {pid(), reference()}) :: :ok
+  def release_token(%__MODULE__{}, {pid, token_ref}) when is_pid(pid) and is_reference(token_ref),
+    do: GenServer.cast(pid, {:release, token_ref})
 
+  @doc false
+  # The first acquisition of a governor of `new/1` starts its process, and
+  # the start handles the acquisition. Thus the process has a use when its
+  # start ends. The monitor of a waiter or of a holder that stopped before
+  # ends that use.
+  def init({:lazy, capacity, acquisition}),
+    do: {:ok, acquire_token(acquisition, new_state(true, capacity))}
+
+  def init({:named, capacity}), do: {:ok, new_state(false, capacity)}
+
+  defp new_state(lazy?, capacity) do
     %{
-      abort: fn -> abort_waiter(governor, waiter_ref, flag) end,
-      promise: promise_for_waiter(governor, waiter_ref, flag)
+      # TRUE for the process of a governor of `new/1`: it stops when it has
+      # no use.
+      lazy: lazy?,
+      capacity: capacity,
+      in_use: 0,
+      # The references of the waiters, the oldest first, and the count of
+      # the references of waiters that went away: see `drop_waiter/1`.
+      queue: :queue.new(),
+      stale: 0,
+      # token_ref => the monitor of the process that holds the token
+      active_tokens: %{},
+      # the monitor of a holder => token_ref
+      holder_monitors: %{},
+      waiting: %{},
+      waiter_monitors: %{}
     }
   end
 
   @doc false
-  @spec release_token(t(), reference()) :: :ok
-  def release_token(%__MODULE__{pid: pid}, token_ref) when is_reference(token_ref) do
-    GenServer.cast(pid, {:release, token_ref})
-  end
+  def handle_call(:capacity, _from, state), do: {:reply, state.capacity, state}
 
-  @doc false
-  def init(%{capacity: capacity, owner: owner, linger: linger}) do
-    {:ok,
-     %{
-       # The monitor of the owner, `nil` for a governor with no owner, or
-       # `{:down, reason}` after the owner stopped.
-       owner: if(is_pid(owner), do: Process.monitor(owner)),
-       linger: linger,
-       capacity: capacity,
-       in_use: 0,
-       # The references of the waiters, the oldest first, and the count of
-       # the references of waiters that went away: see `drop_waiter/1`.
-       queue: :queue.new(),
-       stale: 0,
-       # token_ref => the monitor of the process that holds the token
-       active_tokens: %{},
-       # the monitor of a holder => token_ref
-       holder_monitors: %{},
-       waiting: %{},
-       waiter_monitors: %{}
-     }}
-  end
-
-  @doc false
-  def handle_call(:capacity, _from, state) do
-    case with_lifetime({:noreply, state}) do
-      {:noreply, state} -> {:reply, state.capacity, state}
-      {:noreply, state, time} -> {:reply, state.capacity, state, time}
-    end
+  # The answer has the process that has the acquisition. A process that is
+  # not a waiter can send an acquisition with a known reference: the
+  # governor ignores it.
+  def handle_call({:acquire, {waiter_pid, waiter_ref, holder} = acquisition}, _from, state)
+      when is_pid(waiter_pid) and is_reference(waiter_ref) and is_pid(holder) and
+             not is_map_key(state.waiting, waiter_ref) do
+    {:reply, {:ok, self()}, acquire_token(acquisition, state)}
   end
 
   # A call that the governor does not know: the governor ignores it, and the
@@ -216,71 +255,28 @@ defmodule Web.CountingGovernor do
   def handle_cast(message, state), do: message |> do_cast(state) |> with_lifetime()
 
   @doc false
-  # No message came in the linger time, thus the governor had no use.
-  def handle_info(:timeout, state) do
-    if is_nil(stop_after(state)), do: {:noreply, state}, else: {:stop, :normal, state}
-  end
-
-  def handle_info({:DOWN, ref, :process, _pid, reason}, %{owner: ref} = state) do
-    with_lifetime({:noreply, %{state | owner: {:down, reason}}})
-  end
-
   def handle_info(message, state), do: message |> do_info(state) |> with_lifetime()
 
   # ---------------------------------------------------------------------------
-  # The life of the governor
+  # The life of the process of a governor of `new/1`
   #
-  # A governor with an owner stops after the owner stopped, when no token is
-  # in use and no acquisition waits. An owner that stopped normally gets the
-  # linger time, because it can give the governor to a different process. A
-  # message in that time starts the time again.
+  # With no token in use and no acquisition that waits, the state of the
+  # governor is its capacity, which each copy has. Thus the process stops
+  # then, and the next acquisition starts a new process with the same
+  # state. The caller of an acquisition waits for the answer of the process:
+  # a process that stopped before it handled the acquisition gives no
+  # answer, and the caller starts a new one. See `tla/GovernorLife.tla`.
   # ---------------------------------------------------------------------------
 
-  @handoff_linger 5_000
+  defp with_lifetime({:noreply, %{lazy: true, in_use: 0, waiting: waiting} = state})
+       when map_size(waiting) == 0,
+       do: {:stop, :normal, state}
 
-  defp with_lifetime({:noreply, state}) do
-    case stop_after(state) do
-      nil -> {:noreply, state}
-      time -> {:noreply, state, time}
-    end
-  end
-
-  defp stop_after(%{owner: {:down, reason}, in_use: 0, waiting: waiting, linger: linger})
-       when map_size(waiting) == 0 do
-    cond do
-      reason not in [:normal, :noproc] -> 0
-      is_integer(linger) -> linger
-      true -> @handoff_linger
-    end
-  end
-
-  defp stop_after(_state), do: nil
-
-  # A process that is not a waiter can send an acquisition with a known
-  # reference, or with a flag that is not an array of atomics: the governor
-  # ignores it.
-  defp do_cast({:acquire, waiter_pid, waiter_ref, holder, flag}, state)
-       when is_pid(waiter_pid) and is_reference(waiter_ref) and is_pid(holder) and
-              is_reference(flag) and not is_map_key(state.waiting, waiter_ref) do
-    # The abort function sets the flag before it sends its message. Thus an
-    # abort that came before this call is not lost.
-    case aborted?(flag) do
-      true ->
-        send(waiter_pid, {:governor_rejected, waiter_ref, abort_reason()})
-        {:noreply, state}
-
-      false ->
-        acquire(waiter_pid, waiter_ref, holder, state)
-
-      nil ->
-        {:noreply, state}
-    end
-  end
+  defp with_lifetime(result), do: result
 
   defp do_cast({:abort_waiter, waiter_ref}, state) do
     case Map.pop(state.waiting, waiter_ref) do
-      # The waiter has its token, or it is not registered. For a waiter that
-      # is not registered, the flag rejects the acquisition.
+      # The waiter has its token, or it stopped.
       {nil, _waiting} ->
         {:noreply, state}
 
@@ -320,7 +316,7 @@ defmodule Web.CountingGovernor do
   # A cast that the governor does not know.
   defp do_cast(_message, state), do: {:noreply, state}
 
-  defp acquire(waiter_pid, waiter_ref, holder, state) do
+  defp acquire_token({waiter_pid, waiter_ref, holder}, state) do
     monitor_ref = Process.monitor(waiter_pid)
 
     waiter = %{
@@ -333,7 +329,7 @@ defmodule Web.CountingGovernor do
     state = put_in(state.waiting[waiter_ref], waiter)
     state = put_in(state.waiter_monitors[monitor_ref], waiter_ref)
 
-    {:noreply, maybe_grant_or_queue(waiter, state)}
+    maybe_grant_or_queue(waiter, state)
   end
 
   defp do_info({:DOWN, monitor_ref, :process, _pid, _reason}, state) do
@@ -373,72 +369,75 @@ defmodule Web.CountingGovernor do
     end
   end
 
-  # The owner of the process that calls this function is the holder of the
-  # token. A process is its own owner, unless it is the process of a promise
-  # or of a stream callback: such a process stops after its work, and its
-  # owner continues.
-  #
-  # The caller sends the acquisition itself, before it gets the promise.
-  # Thus the governor gets the acquisitions of one process in the sequence
-  # of the calls, as `acquire()` does in JavaScript. The processes of the
-  # promises have no such sequence. See `tla/Acquisition.tla`.
-  #
-  # The name of a governor is resolved one time: the message and the monitor
-  # of the waiter are for the same process, also when a supervisor starts a
-  # new governor with that name now.
-  defp promise_for_waiter(%__MODULE__{pid: server} = governor, waiter_ref, flag) do
-    holder = Promise.owner()
-    {promise, resolve, reject} = Promise.with_resolvers()
+  # Gives the acquisition to the process of the governor. Returns
+  # `{:ok, pid}` with that process, or `:gone` when a governor of
+  # `start_link/1` has no process.
+  defp request(%__MODULE__{ref: nil, pid: server}, acquisition), do: call(server, acquisition)
 
-    settle = fn
-      {:granted, token_ref} -> resolve.(%GovernorToken{governor: governor, ref: token_ref})
-      {:rejected, reason} -> reject.(reason)
-      :released -> :ok
+  defp request(%__MODULE__{ref: ref} = governor, acquisition) when node(ref) == node() do
+    init = {:lazy, governor.capacity, acquisition}
+
+    with nil <- LazyStream.whereis({__MODULE__, ref}),
+         {:ok, pid} <- LazyStream.start_server(__MODULE__, init, {__MODULE__, ref}) do
+      {:ok, pid}
+    else
+      {:error, {:already_started, pid}} -> request_again(governor, pid, acquisition)
+      pid -> request_again(governor, pid, acquisition)
     end
+  end
 
-    case GenServer.whereis(server) do
-      nil ->
-        settle.({:rejected, not_available()})
+  defp request(%__MODULE__{ref: ref} = governor, acquisition) do
+    :erpc.call(node(ref), __MODULE__, :__request__, [governor, acquisition])
+  catch
+    :error, {:erpc, _reason} -> :gone
+  end
 
-      pid ->
-        waiter = spawn(fn -> pid |> wait_for_token(waiter_ref, promise.pid) |> settle.() end)
-        GenServer.cast(pid, {:acquire, waiter, waiter_ref, holder, flag})
-    end
+  @doc false
+  # The acquisition of a process on a different node.
+  def __request__(governor, acquisition), do: request(governor, acquisition)
 
-    promise
+  # The process of the governor stopped before it got the acquisition: it
+  # had no use.
+  defp request_again(governor, pid, acquisition) do
+    with :gone <- call(pid, acquisition), do: request(governor, acquisition)
+  end
+
+  defp call(server, acquisition) do
+    GenServer.call(server, {:acquire, acquisition}, :infinity)
+  catch
+    :exit, _reason -> :gone
   end
 
   # The wait ends also when the governor stops, and when the process of the
   # promise stops: it stops with the owner. The governor then removes the
-  # waiter, or takes the token back from the holder.
-  defp wait_for_token(pid, waiter_ref, promise) do
-    governor_monitor = Process.monitor(pid)
-    promise_monitor = Process.monitor(promise)
+  # waiter, or takes the token back from the holder. A governor that puts
+  # the acquisition in its queue gives its process to the waiter: thus the
+  # waiter monitors the process that has the acquisition, also when a
+  # supervisor starts a new governor with the same name now.
+  defp wait_for_token(waiter_ref, promise),
+    do: wait_for_token(waiter_ref, Process.monitor(promise), nil)
 
+  defp wait_for_token(waiter_ref, promise_monitor, governor_monitor) do
     receive do
-      {:governor_granted, ^waiter_ref, token_ref} -> {:granted, token_ref}
-      {:governor_rejected, ^waiter_ref, reason} -> {:rejected, reason}
-      {:DOWN, ^governor_monitor, :process, _pid, _reason} -> {:rejected, not_available()}
-      {:DOWN, ^promise_monitor, :process, _pid, _reason} -> :released
+      {:governor_granted, ^waiter_ref, token_ref} ->
+        {:granted, token_ref}
+
+      {:governor_rejected, ^waiter_ref, reason} ->
+        {:rejected, reason}
+
+      {:governor_queued, ^waiter_ref, pid} ->
+        wait_for_token(waiter_ref, promise_monitor, Process.monitor(pid))
+
+      {:DOWN, ^governor_monitor, :process, _pid, _reason} ->
+        {:rejected, not_available()}
+
+      {:DOWN, ^promise_monitor, :process, _pid, _reason} ->
+        :released
     end
   end
 
   defp not_available,
     do: Web.TypeError.exception("The governor is not available. Its process stopped.")
-
-  defp abort_waiter(%__MODULE__{pid: pid}, waiter_ref, flag) do
-    :atomics.put(flag, 1, 1)
-    GenServer.cast(pid, {:abort_waiter, waiter_ref})
-  end
-
-  defp new_abort_flag, do: :atomics.new(1, signed: false)
-
-  # `nil` for a reference that is not an array of atomics.
-  defp aborted?(flag) do
-    :atomics.get(flag, 1) == 1
-  rescue
-    ArgumentError -> nil
-  end
 
   defp abort_reason, do: Web.DOMException.abort_error()
 
@@ -446,6 +445,7 @@ defmodule Web.CountingGovernor do
     if state.in_use < state.capacity do
       grant_waiter(waiter, state)
     else
+      send(waiter.pid, {:governor_queued, waiter.waiter_ref, self()})
       update_in(state.queue, &:queue.in(waiter.waiter_ref, &1))
     end
   end
@@ -487,7 +487,7 @@ defmodule Web.CountingGovernor do
 
     # If the holder stopped already, its DOWN message comes immediately.
     holder_monitor = Process.monitor(waiter.holder)
-    send(waiter.pid, {:governor_granted, waiter.waiter_ref, token_ref})
+    send(waiter.pid, {:governor_granted, waiter.waiter_ref, {self(), token_ref}})
 
     state
     |> update_in([:waiting], &Map.delete(&1, waiter.waiter_ref))

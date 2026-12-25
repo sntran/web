@@ -11,6 +11,7 @@ defmodule Web.GovernorTest do
   alias Web.Governor
   alias Web.GovernorToken
   alias Web.Promise
+  alias Web.Test.LazyProcess
   alias Web.Test.Poll
 
   doctest Web.Governor
@@ -72,169 +73,165 @@ defmodule Web.GovernorTest do
   end
 
   describe "the life of a governor from new/1" do
-    @linger 60
+    test "has no process with no use" do
+      {:links, links} = Process.info(self(), :links)
+      {:monitored_by, monitors} = Process.info(self(), :monitored_by)
+      governors = for capacity <- 0..100, do: CountingGovernor.new(capacity)
 
-    setup do
-      previous = Application.get_env(:web, :linger)
-      Application.put_env(:web, :linger, @linger)
-
-      on_exit(fn ->
-        if previous == nil do
-          Application.delete_env(:web, :linger)
-        else
-          Application.put_env(:web, :linger, previous)
-        end
-      end)
+      assert Enum.all?(governors, &(LazyProcess.whereis(&1) == nil))
+      assert Process.info(self(), :links) == {:links, links}
+      assert Process.info(self(), :monitored_by) == {:monitored_by, monitors}
     end
 
-    # Makes a governor in a process, and returns after that process stopped.
-    defp governor_of_stopped_owner(capacity, exit_reason \\ :normal) do
-      parent = self()
+    test "has one process while a token is in use, and none after the release" do
+      governor = CountingGovernor.new(2)
+      first = await(Governor.acquire(governor))
+      pid = LazyProcess.whereis(governor)
+      assert is_pid(pid)
 
-      {owner, monitor} =
+      second = await(Governor.acquire(governor))
+      assert LazyProcess.whereis(governor) == pid
+
+      monitor = Process.monitor(pid)
+      assert :ok = GovernorToken.release(first)
+      assert governor_state(governor).in_use == 1
+      assert :ok = GovernorToken.release(second)
+      assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}
+      assert LazyProcess.whereis(governor) == nil
+    end
+
+    test "has a process while an acquisition waits, and none after its abort" do
+      governor = CountingGovernor.new(0)
+      acquisition = AbortableGovernor.acquire_abortable(governor)
+      assert map_size(governor_state(governor).waiting) == 1
+      assert Promise.peek(acquisition.promise) == :pending
+
+      assert :ok = acquisition.abort.()
+      assert %Web.DOMException{name: "AbortError"} = catch_exit(await(acquisition.promise))
+      assert :ok = LazyProcess.await_stop(governor)
+    end
+
+    test "starts a new process for each use after the stop" do
+      governor = CountingGovernor.new(1)
+
+      pids =
+        for _ <- 1..5 do
+          token = await(Governor.acquire(governor))
+          pid = LazyProcess.whereis(governor)
+          assert :ok = GovernorToken.release(token)
+          assert :ok = LazyProcess.await_stop(governor)
+          pid
+        end
+
+      assert pids == Enum.uniq(pids)
+    end
+
+    test "is one governor for its copies in different processes" do
+      governor = CountingGovernor.new(1)
+      token = await(Governor.acquire(governor))
+      task = Task.async(fn -> await(Governor.with(governor, fn -> :work end)) end)
+
+      # The copy of the task waits for the token of this process.
+      await_waiters(governor, 1)
+      assert :ok = GovernorToken.release(token)
+      assert Task.await(task) == :work
+      assert :ok = LazyProcess.await_stop(governor)
+    end
+
+    test "does not depend on the process that made it" do
+      governor = fn -> CountingGovernor.new(1) end |> Task.async() |> Task.await()
+      assert await(Governor.with(governor, fn -> :work end)) == :work
+    end
+
+    test "has no process after its holder and its waiters stopped" do
+      governor = CountingGovernor.new(1)
+
+      {holder, monitor} =
         spawn_monitor(fn ->
-          send(parent, {:governor, CountingGovernor.new(capacity)})
-          if exit_reason != :normal, do: exit(exit_reason)
+          await(Governor.acquire(governor))
+          _waiting = Governor.acquire(governor)
+          exit(:failure)
         end)
 
-      assert_receive {:governor, governor}, 500
-      assert_receive {:DOWN, ^monitor, :process, ^owner, _reason}, 500
-      governor
+      assert_receive {:DOWN, ^monitor, :process, ^holder, :failure}
+      assert :ok = LazyProcess.await_stop(governor)
     end
 
-    defp assert_stops(governor, timeout \\ 1_000) do
-      monitor = Process.monitor(governor.pid)
-      # The reason is `:noproc` if the governor stopped before this monitor.
-      assert_receive {:DOWN, ^monitor, :process, _pid, reason}, timeout
-      assert reason in [:normal, :noproc]
+    # A process that has no use when it starts: the waiter stopped before.
+    test "stops at once when its first acquisition has no waiter any more" do
+      waiter = spawn(fn -> :ok end)
+      monitor = Process.monitor(waiter)
+      assert_receive {:DOWN, ^monitor, :process, ^waiter, _reason}
+
+      # With no free token, the acquisition waits: the monitor of the waiter
+      # then removes it.
+      governor = CountingGovernor.new(0)
+      assert {:ok, _pid} = CountingGovernor.__request__(governor, {waiter, make_ref(), self()})
+      assert :ok = LazyProcess.await_stop(governor)
     end
 
-    defp refute_stops(governor, time) do
-      monitor = Process.monitor(governor.pid)
-      refute_receive {:DOWN, ^monitor, :process, _pid, _reason}, time
-      Process.demonitor(monitor, [:flush])
-    end
+    # Many processes use the governor at the same time: each start and each
+    # stop of its process can come between the steps of a different process.
+    test "keeps its limit, and each acquisition gets its token, during its starts and stops" do
+      governor = CountingGovernor.new(2)
+      in_use = :atomics.new(1, signed: true)
 
-    test "stays while its owner is alive" do
-      governor = CountingGovernor.new(1)
-      refute_stops(governor, 4 * @linger)
+      1..8
+      |> Enum.map(fn _ ->
+        Task.async(fn ->
+          for _ <- 1..60 do
+            token = await(Governor.acquire(governor))
+            count = :atomics.add_get(in_use, 1, 1)
+            :atomics.sub(in_use, 1, 1)
+            assert :ok = GovernorToken.release(token)
+            count
+          end
+        end)
+      end)
+      |> Task.await_many(30_000)
+      |> List.flatten()
+      |> Enum.each(&assert &1 in 1..2)
 
-      token = await(Governor.acquire(governor))
-      assert :ok = GovernorToken.release(token)
-      refute_stops(governor, 4 * @linger)
-    end
-
-    test "stops after the linger time when its owner stopped and it has no use" do
-      governor = governor_of_stopped_owner(1)
-      assert Process.alive?(governor.pid)
-      assert_stops(governor)
-    end
-
-    test "stops with no linger time when its owner stopped with a failure" do
-      Application.put_env(:web, :linger, 60_000)
-      governor = governor_of_stopped_owner(1, :failure)
-      assert_stops(governor, 500)
-    end
-
-    test "can be used by a different process in the linger time" do
-      governor = governor_of_stopped_owner(1)
-
-      token = await(Governor.acquire(governor))
-      assert %GovernorToken{} = token
-
-      # A token in use keeps the governor.
-      refute_stops(governor, 4 * @linger)
-
-      assert :ok = GovernorToken.release(token)
-      assert_stops(governor)
-    end
-
-    test "stays while an acquisition waits" do
-      governor = governor_of_stopped_owner(0)
-      waiting = Governor.acquire(governor)
-
-      refute_stops(governor, 4 * @linger)
-      assert Promise.peek(waiting) == :pending
-    end
-
-    test "answers a request in the linger time, and then stops" do
-      governor = governor_of_stopped_owner(3)
-
-      assert GenServer.call(governor.pid, :capacity) == 3
-      assert Process.alive?(governor.pid)
-      assert_stops(governor)
-    end
-
-    test "starts the linger time again for each message" do
-      # The sleeps are the scenario: each sleep is much shorter than the
-      # linger time, and the sum of the sleeps is longer. On a busy machine,
-      # a sleep can take much more time. Thus the margin is almost 1 s.
-      linger = 16 * @linger
-      Application.put_env(:web, :linger, linger)
-      governor = governor_of_stopped_owner(1)
-
-      for _ <- 1..18 do
-        Process.sleep(@linger)
-        token = await(Governor.acquire(governor))
-        assert :ok = GovernorToken.release(token)
-      end
-
-      assert Process.alive?(governor.pid)
-      assert_stops(governor, 3 * linger)
-    end
-
-    test "stops after its owner stopped when its last token comes back from a stopped holder" do
-      governor = governor_of_stopped_owner(1)
-
-      {holder, monitor} = spawn_monitor(fn -> await(Governor.acquire(governor)) end)
-      assert_receive {:DOWN, ^monitor, :process, ^holder, _reason}, 500
-      assert_stops(governor)
-    end
-
-    test "rejects an acquisition after it stopped" do
-      governor = governor_of_stopped_owner(1)
-      assert_stops(governor)
-
-      assert %Web.TypeError{message: message} = catch_exit(await(Governor.acquire(governor)))
-      assert message =~ "The governor is not available"
-    end
-
-    test "uses the handoff time when the linger time is :infinity" do
-      Application.put_env(:web, :linger, :infinity)
-      governor = governor_of_stopped_owner(1)
-
-      assert {:noreply, _state, 5_000} =
-               CountingGovernor.handle_cast({:release, make_ref()}, governor_state(governor))
+      assert :ok = LazyProcess.await_stop(governor)
     end
   end
 
+  @tag :cluster
+  test "a governor of a different node has its process on that node" do
+    {peer, node} = Web.TestCluster.start_peer()
+    governor = :erpc.call(node, CountingGovernor, :new, [1])
+
+    token = await(Governor.acquire(governor))
+    waiting = AbortableGovernor.acquire_abortable(governor)
+    pid = :erpc.call(node, LazyProcess, :whereis, [governor])
+    assert node(pid) == node
+
+    # The copy on that node is the same governor.
+    assert :erpc.call(node, LazyProcess, :state, [governor]).in_use == 1
+
+    monitor = Process.monitor(pid)
+    assert :ok = waiting.abort.()
+    assert %Web.DOMException{name: "AbortError"} = catch_exit(await(waiting.promise))
+    assert :ok = GovernorToken.release(token)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}, 2_000
+
+    :ok = :peer.stop(peer)
+    assert %Web.TypeError{message: message} = catch_exit(await(Governor.acquire(governor)))
+    assert message =~ "The governor is not available"
+  end
+
   describe "a governor from start_link/1" do
-    test "has no owner and does not stop" do
-      Application.put_env(:web, :linger, 20)
-      on_exit(fn -> Application.delete_env(:web, :linger) end)
-      parent = self()
-
-      # The process that starts the governor traps exits, as a supervisor.
-      starter =
-        spawn(fn ->
-          Process.flag(:trap_exit, true)
-          {:ok, pid} = CountingGovernor.start_link(capacity: 2)
-          send(parent, {:started, pid})
-          Process.sleep(:infinity)
-        end)
-
-      assert_receive {:started, pid}
+    test "keeps its process with no use" do
+      {:ok, pid} = CountingGovernor.start_link(capacity: 2)
       governor = CountingGovernor.get(pid)
       assert governor == %CountingGovernor{pid: pid, capacity: 2}
 
       token = await(Governor.acquire(governor))
       assert :ok = GovernorToken.release(token)
+      assert :sys.get_state(pid).in_use == 0
+      assert Process.alive?(pid)
 
-      # The governor must stay after the linger time of 20 ms. This negative
-      # check has no other end than a time limit.
-      refute_stops(governor, 100)
-
-      Process.exit(starter, :kill)
+      GenServer.stop(pid)
     end
 
     test "can have a name and a place in a supervision tree" do
@@ -273,11 +270,11 @@ defmodule Web.GovernorTest do
     end
 
     test "ignores a message that is not for it" do
-      %CountingGovernor{pid: pid} = CountingGovernor.new(1)
+      {:ok, pid} = CountingGovernor.start_link(capacity: 1)
       before = :sys.get_state(pid)
       send(pid, :not_for_the_governor)
       assert :sys.get_state(pid) == before
-      Process.exit(pid, :kill)
+      GenServer.stop(pid)
     end
   end
 
@@ -668,9 +665,7 @@ defmodule Web.GovernorTest do
   end
 
   test "Governor.with/2 rejects when acquisition fails" do
-    governor = CountingGovernor.new(1)
-    Process.unlink(governor.pid)
-    kill_and_wait(governor.pid)
+    governor = stopped_governor()
 
     assert %Web.TypeError{message: message} =
              catch_exit(await(Governor.with(governor, fn -> :ok end)))
@@ -693,36 +688,40 @@ defmodule Web.GovernorTest do
   end
 
   describe "the sequence of the calls of one process" do
-    defp acquisitions(pid) do
-      {:messages, messages} = Process.info(pid, :messages)
-      for {:"$gen_cast", {:acquire, waiter, _ref, _holder, _flag}} <- messages, do: waiter
-    end
-
-    # The governor does not read its mailbox: an acquisition that a call
-    # sent is there when the call returns.
-    test "is the sequence of the acquisitions in the mailbox of the governor" do
+    # The governor has an acquisition when the call returns.
+    test "is the sequence of the queue of the governor" do
       governor = CountingGovernor.new(1)
-      :sys.suspend(governor.pid)
+      token = await(Governor.acquire(governor))
+      test = self()
 
       calls = [
-        fn -> Governor.acquire(governor) end,
-        fn -> AbortableGovernor.acquire_abortable(governor).promise end,
-        fn -> Governor.with(governor, fn -> :ok end) end,
-        Governor.wrap(governor, fn -> :ok end)
+        fn work -> Promise.then(Governor.acquire(governor), &release_after(&1, work)) end,
+        fn work ->
+          Promise.then(
+            AbortableGovernor.acquire_abortable(governor).promise,
+            &release_after(&1, work)
+          )
+        end,
+        fn work -> Governor.with(governor, work) end,
+        fn work -> Governor.wrap(governor, work).() end
       ]
 
-      for index <- 1..80 do
-        assert %Promise{} = Enum.at(calls, rem(index, 4)).()
-        assert length(acquisitions(governor.pid)) == index
-      end
+      promises =
+        for index <- 1..80 do
+          promise = Enum.at(calls, rem(index, 4)).(fn -> send(test, {:work, index}) end)
+          assert queue_length(governor) == index
+          promise
+        end
 
-      waiters = acquisitions(governor.pid)
-      :sys.resume(governor.pid)
+      assert :ok = GovernorToken.release(token)
+      await(Promise.all(promises))
+      for index <- 1..80, do: assert_receive({:work, ^index})
+      assert Process.info(self(), :message_queue_len) == {:message_queue_len, 0}
+    end
 
-      # The first call has the token, and the others wait in their sequence.
-      state = governor_state(governor)
-      queue = state.queue |> :queue.to_list() |> Enum.map(&state.waiting[&1].pid)
-      assert queue == tl(waiters)
+    defp release_after(token, work) do
+      work.()
+      GovernorToken.release(token)
     end
 
     property "is the sequence of the work, with one token" do
@@ -880,24 +879,9 @@ defmodule Web.GovernorTest do
     assert Task.await(task, 500) == "req-42"
   end
 
-  # The message that the process of an acquisition sends to the governor.
-  defp acquire_message(waiter_ref, flag \\ :atomics.new(1, signed: false)) do
-    {:acquire, self(), waiter_ref, self(), flag}
-  end
-
   defp empty_state do
-    %{
-      owner: nil,
-      linger: nil,
-      capacity: 1,
-      in_use: 0,
-      queue: :queue.new(),
-      stale: 0,
-      active_tokens: %{},
-      holder_monitors: %{},
-      waiting: %{},
-      waiter_monitors: %{}
-    }
+    {:ok, state} = CountingGovernor.init({:named, 1})
+    state
   end
 
   test "dead waiting processes are cleaned up before the next grant" do
@@ -906,7 +890,7 @@ defmodule Web.GovernorTest do
 
     waiter =
       spawn(fn ->
-        GenServer.cast(governor.pid, acquire_message(make_ref()))
+        {:ok, _pid} = CountingGovernor.__request__(governor, {self(), make_ref(), self()})
         Process.sleep(:infinity)
       end)
 
@@ -918,18 +902,6 @@ defmodule Web.GovernorTest do
 
     assert :ok = GovernorToken.release(token)
     assert governor_state(governor).in_use == 0
-  end
-
-  test "an acquisition that was aborted before it came to the governor is rejected" do
-    waiter_ref = make_ref()
-    flag = :atomics.new(1, signed: false)
-    :atomics.put(flag, 1, 1)
-
-    assert {:noreply, next_state} =
-             CountingGovernor.handle_cast(acquire_message(waiter_ref, flag), empty_state())
-
-    assert_receive {:governor_rejected, ^waiter_ref, %Web.DOMException{name: "AbortError"}}
-    assert next_state == empty_state()
   end
 
   test "an abort, a release, and a DOWN message that are not known do not change the state" do
@@ -950,20 +922,20 @@ defmodule Web.GovernorTest do
     waiting = Governor.acquire(governor)
     before = await_waiters(governor, 1)
     [waiter_ref] = Map.keys(before.waiting)
-    flag = :atomics.new(1, signed: false)
+    pid = LazyProcess.whereis(governor)
 
     for message <- [
           :hello,
           {:acquire, :x},
-          {:acquire, :not_a_pid, make_ref(), self(), flag},
-          # The flag is not an array of atomics.
-          {:acquire, self(), make_ref(), self(), make_ref()},
+          {:acquire, {:not_a_pid, make_ref(), self()}},
+          {:acquire, {self(), :not_a_reference, self()}},
           # The reference of a waiter that waits.
-          {:acquire, self(), waiter_ref, self(), flag}
-        ],
-        do: GenServer.cast(governor.pid, message)
+          {:acquire, {self(), waiter_ref, self()}}
+        ] do
+      GenServer.cast(pid, message)
+      assert {:timeout, _call} = catch_exit(GenServer.call(pid, message, 0))
+    end
 
-    assert {:timeout, _call} = catch_exit(GenServer.call(governor.pid, :hello, 0))
     assert governor_state(governor) == before
     assert :ok = GovernorToken.release(token)
     assert %GovernorToken{} = await(waiting)
@@ -1009,8 +981,9 @@ defmodule Web.GovernorTest do
   end
 
   test "an abort after the grant keeps no data in the governor" do
-    governor = CountingGovernor.new(1)
-    before = governor_state(governor)
+    {:ok, pid} = CountingGovernor.start_link(capacity: 1)
+    governor = CountingGovernor.get(pid)
+    before = :sys.get_state(pid)
 
     for _ <- 1..50 do
       acquisition = AbortableGovernor.acquire_abortable(governor)
@@ -1019,14 +992,15 @@ defmodule Web.GovernorTest do
       assert :ok = GovernorToken.release(token)
     end
 
-    Poll.eventually(fn -> governor_state(governor) == before end)
+    assert :sys.get_state(pid) == before
+    GenServer.stop(pid)
   end
 
   test "release and abort are harmless after the governor process stops" do
-    governor = CountingGovernor.new(1)
+    {:ok, pid} = CountingGovernor.start_link(capacity: 1)
+    governor = CountingGovernor.get(pid)
     token = await(Governor.acquire(governor))
-
-    kill_and_wait(governor.pid)
+    GenServer.stop(pid)
 
     acquisition = AbortableGovernor.acquire_abortable(governor)
 
@@ -1036,10 +1010,9 @@ defmodule Web.GovernorTest do
   end
 
   test "acquire/1 rejects when the governor process is gone" do
-    governor = CountingGovernor.new(1)
-    kill_and_wait(governor.pid)
+    assert %Web.TypeError{message: message} =
+             catch_exit(await(Governor.acquire(stopped_governor())))
 
-    assert %Web.TypeError{message: message} = catch_exit(await(Governor.acquire(governor)))
     assert message =~ "The governor is not available"
   end
 
@@ -1048,8 +1021,8 @@ defmodule Web.GovernorTest do
     _token = await(Governor.acquire(governor))
 
     waiting = Governor.acquire(governor)
-    Poll.eventually(fn -> queue_length(governor) == 1 end)
-    Process.exit(governor.pid, :kill)
+    assert queue_length(governor) == 1
+    Process.exit(LazyProcess.whereis(governor), :kill)
 
     assert %Web.TypeError{} = catch_exit(await(waiting))
   end
@@ -1116,7 +1089,7 @@ defmodule Web.GovernorTest do
       # The governor must not monitor the process of the promise. If it does,
       # the monitor is in this list, or the governor gets the DOWN message
       # before the call of governor_state/1.
-      {:monitors, monitors} = Process.info(governor.pid, :monitors)
+      {:monitors, monitors} = Process.info(LazyProcess.whereis(governor), :monitors)
       refute {:process, executor} in monitors
       assert governor_state(governor).in_use == 1
 
@@ -1220,8 +1193,15 @@ defmodule Web.GovernorTest do
     assert Agent.get(tracker, & &1.max) == 2
   end
 
-  defp governor_state(governor) do
-    :sys.get_state(governor.pid)
+  # A governor with no process has the state of a new one.
+  defp governor_state(%{pid: nil} = governor), do: LazyProcess.state(governor) || empty_state()
+  defp governor_state(%{pid: pid}), do: :sys.get_state(pid)
+
+  defp stopped_governor do
+    {:ok, pid} = CountingGovernor.start_link(capacity: 1)
+    governor = CountingGovernor.get(pid)
+    GenServer.stop(pid)
+    governor
   end
 
   # Returns the state of the governor when `count` acquisitions wait.
@@ -1241,9 +1221,9 @@ defmodule Web.GovernorTest do
     {pid, monitor} =
       :erlang.spawn_opt(
         fn ->
-          {:ok, state} = CountingGovernor.init(%{capacity: 1, owner: nil, linger: nil})
+          state = empty_state()
           [_granted | refs] = for _index <- 0..count, do: make_ref()
-          flag = :atomics.new(1, signed: false)
+          from = {self(), make_ref()}
 
           # The waiter is a different process: the messages of the governor
           # to it do not go to the mailbox of this process.
@@ -1251,8 +1231,8 @@ defmodule Web.GovernorTest do
 
           state =
             Enum.reduce([make_ref() | refs], state, fn ref, state ->
-              message = {:acquire, waiter, ref, waiter, flag}
-              {:noreply, state} = CountingGovernor.handle_cast(message, state)
+              request = {:acquire, {waiter, ref, waiter}}
+              {:reply, _reply, state} = CountingGovernor.handle_call(request, from, state)
               state
             end)
 
@@ -1298,13 +1278,6 @@ defmodule Web.GovernorTest do
   end
 
   defp apply_fun(value, fun), do: fun.(value)
-
-  # Stops a process, and returns after it stopped.
-  defp kill_and_wait(pid) do
-    monitor = Process.monitor(pid)
-    Process.exit(pid, :kill)
-    assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}
-  end
 
   # Lets `count` jobs of a governor with the capacity 2 end. Each job sends
   # `{:job_started, pid}`, and then it waits for `:finish`. The helper waits

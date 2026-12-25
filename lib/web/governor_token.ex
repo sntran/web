@@ -20,7 +20,7 @@ defmodule Web.GovernorToken do
   @typedoc "A token. The fields are private."
   @type t :: %__MODULE__{
           governor: struct(),
-          ref: reference()
+          ref: term()
         }
 
   @doc """

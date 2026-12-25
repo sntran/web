@@ -222,9 +222,11 @@ cannot decrease. An acquisition, a release, an abort, and the stop of a
 waiter cost constant time, also with a long queue. The governor ignores a
 message that it does not know.
 
-A governor from `CountingGovernor.new/1` belongs to the process that made
-it, and stops after that process. For a governor that all the processes of
-an application use, put it in a supervision tree:
+A governor from `CountingGovernor.new/1` is a value. It has a process only
+while a token is in use or an acquisition waits. Thus a process that lives
+for a long time, such as a `GenServer` or a LiveView, can make as many
+governors as it needs. For a governor that all the processes of an
+application use, put it in a supervision tree:
 
 ```elixir
 children = [
@@ -2473,6 +2475,7 @@ easy to make and hard to find with an example test:
 | `ResponseBody.tla`   | The body that a request holds: all its chunks, or an error, and no read of the body after the stop of the process of a read of all the bytes. |
 | `ConnectionPool.tla` | The connections of an origin, and the slots of a counting governor: the limit, the queue, the stops, the idle time, a request that comes after the stop of its pool, the time limit of a wait, and a pool that stops with a failure. |
 | `Acquisition.tla`    | An acquisition of a counting governor, from its call to its promise: the tokens go to the calls of one process in the sequence of the calls, each promise settles when the governor stops, and no waiter stays after its owner. |
+| `GovernorLife.tla`   | The process of a governor of `CountingGovernor.new/1`: one process for all the copies, only while a token is in use or an acquisition waits, no acquisition is lost at its stop, and one limit for all the callers. |
 | `RequestRetry.tla`  | The new attempts of a request after the failure of an idle connection: a request with a method that is not idempotent goes to the server one time at most, one new attempt at most, and a failure only when a new attempt is not safe or is over the limit. |
 | `Misdirected.tla`   | The new attempt of a request after the status 421: one time at most, on a new connection of the pool or on a newer shared HTTP/2 connection, not for a body from a stream, and a connection that gave the status to a request closes after its last request. |
 | `RequestFraming.tla` | A request body from a stream with a `Content-Length` of the caller: no byte after the length, a request that fails closes its connection, a connection in the pool is at the end of a request, `Connection: close` is not used again, and each request ends. |

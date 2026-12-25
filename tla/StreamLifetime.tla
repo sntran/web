@@ -115,13 +115,15 @@ ReadEnd(p) ==
 \* Process p cancels the stream. A halt of an enumeration is a cancel. A
 \* cancel does not release the lock, as the Streams Standard specifies. The
 \* process that cancelled does not wait for the end: a lock that it holds
-\* does not keep the stream.
+\* does not keep the stream. This is also the rule for a cancel after the
+\* end: a reader that took the last chunk does not know that the stream is
+\* closed.
 Cancel(p) ==
-    /\ running /\ p \in live /\ lock \in {"none", p} /\ ~Ended
-    /\ phase' = "closed"
+    /\ running /\ p \in live /\ lock \in {"none", p}
+    /\ phase' = IF Ended THEN phase ELSE "closed"
     /\ queue' = 0
     /\ disturbed' = TRUE
-    /\ gotEnd' = (lock = p)
+    /\ gotEnd' = IF Bug = "late_cancel_waits" /\ Complete THEN gotEnd ELSE lock = p
     /\ UNCHANGED <<lock, live, running>>
 
 \* Process p stops. A lock that it holds is released.
@@ -226,6 +228,9 @@ EndForReader == [][(running /\ ~running') => EndDelivered]_vars
 \* keep each stream that it read to the end, and an errored stream stops
 \* also with chunks in its queue.
 CompleteStops == (Complete /\ EndDelivered) ~> (~running \/ ~EndDelivered)
+
+\* A process that cancelled the stream does not wait for its end.
+CancelIsEnd == [][\A p \in Procs : (Cancel(p) /\ lock = p) => gotEnd']_vars
 
 \* A stream does not continue after all the processes that can use it.
 NoOrphan == (live = {}) ~> ~running

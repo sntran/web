@@ -1989,10 +1989,14 @@ defmodule Web.Stream do
   # ReadableStreamCancel: the cancel sets [[disturbed]], and the cancel of
   # an errored stream rejects with the error of the stream. The errored
   # state of a transform stream can come from its writable side, before the
-  # readable side is errored: such a cancel has no effect.
-  defp handle_common({:call, from}, {:terminate, :cancel, _reason}, :errored, data)
-       when data.type == :producer do
-    {:keep_state, %{data | disturbed: true}, [{:reply, from, {:error, data.error_reason}}]}
+  # readable side is errored: such a cancel has no effect. The cancel is
+  # the end for the process that holds the lock: see `complete_linger/1`.
+  defp handle_common({:call, from}, {:terminate, :cancel, _reason}, state, data)
+       when data.type == :producer and state in [:closed, :errored] do
+    result = if state == :errored, do: {:error, data.error_reason}, else: :ok
+
+    {:keep_state, %{data | disturbed: true, end_read: is_pid(data.reader_pid)},
+     [{:reply, from, result}]}
   end
 
   defp handle_common({:call, from}, {:terminate, type, reason}, state, data)

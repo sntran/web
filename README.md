@@ -807,7 +807,7 @@ field `cause` has the failure:
 | An error of the socket | The reason of Erlang/OTP: for example `:econnrefused`, `:nxdomain`, `:timeout`, `:closed`, or `{:tls_alert, {alert, text}}` for an alert of TLS. |
 | An error of HTTP/1.1 | `{:http1, reason}`: for example `{:http1, :invalid_status_line}`. |
 | An error of HTTP/2 | `{:http2, reason}`: for example `{:http2, {:server_closed_request, :cancel}}` for a RST_STREAM frame of the server, `{:http2, {:server_closed_connection, code, text}}` for a GOAWAY frame with an error code, `{:http2, {:flow_control_error, text}}` for a server that sends more data than a window, `{:http2, :refused}` for the third connection of a request that ended before the server accepted a stream, or `{:http2, {:settings_timeout, text}}` when the server did not acknowledge the SETTINGS frame of the client in the connect time limit. |
-| A failure of the handler of the setting `:service_worker` | `{:service_worker, reason}`, with the exception, or the reason of the stop. For a `Web.TypeError` of the handler, `fetch` rejects with that error. See [A handler before the network](#a-handler-before-the-network). |
+| A failure of the handler of the setting `:service_worker` | `{:service_worker, reason}`, with the exception, or the reason of the stop. For a `Web.TypeError` of the handler, `fetch` rejects with that error. See [The service worker](#the-service-worker). |
 | A failure of the proxy, or a response with the status 407 | `{:proxy, reason}`: for example `{:proxy, :econnrefused}` or `{:proxy, {:status, 407}}`. See [Proxy](#proxy). |
 
 An HTTP/2 connection of the client permits no server push. It gives the
@@ -1414,22 +1414,42 @@ There is no WebSocket upgrade in a handler yet: each runtime has its own
 API for it (`WebSocketPair` of Cloudflare, `Deno.upgradeWebSocket`). Phoenix
 or `WebSock` serve WebSockets.
 
-#### A handler before the network
+#### The service worker
 
-In a browser, the event `fetch` of a Service Worker gets each request of a
-page before the network: "HTTP fetch" of the Fetch Standard. The setting
-`:service_worker` gives this place to a handler, for each `Web.fetch/2` of the
-node:
+In a browser, a Service Worker gets the event `fetch` for each request of a
+page before the network, and for the request of the page itself. The setting
+`:service_worker` gives this place to one handler of the application:
 
 | Setting | Default | Use |
 |---|---|---|
-| `config :web, service_worker: MyApp.Network` | `nil` (no handler) | The handler that gets each request of `Web.fetch/2` before the network: a module with `fetch/2`, or a function with the same two arguments. |
+| `config :web, service_worker: MyApp` | `nil` (no handler) | The handler of the event `fetch`: a module with `fetch/2`, or a function with the same two arguments. |
+
+The handler gets these requests:
+
+- each request of `Web.fetch/2` on the node, before the network;
+- each request from outside that comes to the plug `Web` with no handler in
+  its options: `plug Web` in an endpoint of Phoenix, `forward "/api", Web` in
+  its router, or `{Bandit, plug: Web, port: 4000}`.
+
+`event.client_id` tells the two apart, as `clientId` of a `FetchEvent`. It is
+the process that made the request, and `nil` for a request from outside:
 
 ```elixir
-defmodule MyApp.Network do
+defmodule MyApp do
   use Web
 
+  @item URLPattern.new(%{pathname: "/items/:id"})
+
+  # A request from outside: the routes of the application.
   @impl Web
+  def fetch(request, %{client_id: nil}) do
+    case URLPattern.exec(@item, Request.url(request)) do
+      nil -> nil
+      match -> Response.json(%{id: match.pathname.groups["id"]})
+    end
+  end
+
+  # A request of the application, before the network.
   def fetch(request, _event) do
     case URL.new(Request.url(request)) do
       %{hostname: "old.example"} -> Response.redirect("https://new.example/", 308)
@@ -1439,13 +1459,20 @@ defmodule MyApp.Network do
 end
 ```
 
+Read `client_id` before the host. A client selects the header `Host`, thus a
+request from outside can have the URL of a different server, for example of an
+API that you call. For two handlers, name the handler of the requests from
+outside in the options of the plug: `plug Web, MyApp`.
+
+- `nil` sends a request of the application to the network, and a request from
+  outside to the next plug. A request from outside never goes to the network
+  without a call of the handler: the server is not an open proxy.
 - A `Response` of the handler is the response of the fetch. The rules for a
   redirect, for the integrity metadata, and for an abort are the same as for
   a response of the network.
-- `nil` sends the request to the network.
 - A failure of the handler rejects the fetch with `Web.TypeError`. The field
   `cause` is `{:service_worker, reason}`.
-- A `Web.fetch/2` of the handler goes to the network. Thus the handler can
+- A `Web.fetch/2` of this handler goes to the network. Thus the handler can
   make the request itself, and change the response.
 
 The handler also gets the requests of `Cache.add/2` and of an `EventSource`. A
@@ -1457,40 +1484,16 @@ handler in the field `worker_start`.
 
 #### Tests with no network
 
-With this setting, a test gives the responses, and no function of the
-application needs an argument for the HTTP client. The handler runs in its
-own process. The list `$callers` of that process has the process that called
-`fetch` and its callers, as in a `Task`. Thus [Mox](https://hex.pm/packages/mox)
-finds the expectations of the test, and the tests can run at the same time:
+In a test, the setting can name a handler that gives the responses. No function
+of the application needs an argument for the HTTP client. `client_id` is the
+process of the test, also for a request in a `Task`, a promise, or a stream of
+the test. Thus each test has its own responses, and the tests can run at the
+same time:
 
 ```elixir
 # config/test.exs
 config :web, service_worker: MyApp.Network
-
-# test/test_helper.exs
-Mox.defmock(MyApp.Network, for: Web)
 ```
-
-```elixir
-defmodule MyApp.WeatherTest do
-  use ExUnit.Case, async: true
-  use Web
-
-  setup {Mox, :verify_on_exit!}
-
-  test "gives the weather of a city" do
-    Mox.expect(MyApp.Network, :fetch, fn request, _event ->
-      assert Request.url(request) == "https://weather.example/today?city=Oslo"
-      Response.json(%{"rain" => true})
-    end)
-
-    assert MyApp.Weather.today("Oslo") == {:ok, %{"rain" => true}}
-  end
-end
-```
-
-With no library, a handler with a table does the same. A request with no
-handler rejects, and does not go to the network:
 
 ```elixir
 defmodule MyApp.Network do
@@ -1502,27 +1505,44 @@ defmodule MyApp.Network do
   # In a test: the handler for the requests to a host.
   def stub(host, handler), do: :ets.insert(__MODULE__, {{self(), host}, handler})
 
+  # A request with no handler rejects, and does not go to the network.
   @impl Web
   def fetch(request, event) do
     host = URL.hostname(URL.new(Request.url(request)))
 
-    handler =
-      Enum.find_value(Process.get(:"$callers"), fn pid ->
-        case :ets.lookup(__MODULE__, {pid, host}) do
-          [{_key, handler}] -> handler
-          [] -> nil
-        end
-      end)
+    case :ets.lookup(__MODULE__, {event.client_id, host}) do
+      [{_key, handler}] -> handler.(request, event)
+      [] -> raise "No handler for the host #{host}."
+    end
+  end
+end
 
-    if handler, do: handler.(request, event), else: raise("No handler for the host #{host}.")
+defmodule MyApp.WeatherTest do
+  use ExUnit.Case, async: true
+  use Web
+
+  test "gives the weather of a city" do
+    MyApp.Network.stub("weather.example", fn request, _event ->
+      assert Request.url(request) == "https://weather.example/today?city=Oslo"
+      Response.json(%{"rain" => true})
+    end)
+
+    assert MyApp.Weather.today("Oslo") == {:ok, %{"rain" => true}}
   end
 end
 ```
 
-A process that is not a child of the test, for example a `GenServer` of the
-application, does not have the test in its list `$callers`. Use `Mox.allow/3`,
-or a handler for all the processes in a test with `async: false`. A handler
-that raises `Web.TypeError` is a network that fails.
+[Mox](https://hex.pm/packages/mox) can make this handler, because `Web` is a
+behaviour: `Mox.defmock(MyApp.Network, for: Web)`, and
+`Mox.expect(MyApp.Network, :fetch, fn request, _event -> ... end)` in a test.
+
+A process that does not belong to the test, for example a `GenServer` of the
+application, is a different client: put its pid in the table, or use
+`Mox.allow/3`. A handler that raises `Web.TypeError` is a network that fails.
+
+To test the routes, name the handler: `Web.call(conn, MyApp)` with a conn of
+`Plug.Test`, or a call of `MyApp.fetch/2`. The requests that the handler then
+makes go to the setting.
 
 ### 📡 WebSockets
 

@@ -131,7 +131,8 @@ defmodule Web do
 
   The options of the plug can also be a keyword list:
 
-    * `:handler` - the handler. This option is necessary;
+    * `:handler` - the handler. The default is the handler of the setting
+      `:service_worker`;
     * `:max_body_size` - the largest number of bytes of the body of a request
       that the handler can read. The default is `:infinity`. See "The size of
       a body".
@@ -139,6 +140,11 @@ defmodule Web do
   For example:
 
       forward "/api", Web, handler: MyApp, max_body_size: 8_000_000
+
+  With no handler in the options, the handler of the setting `:service_worker`
+  gets the requests: `plug Web`, `forward "/api", Web`, or
+  `{Bandit, plug: Web, port: 4000}`. That handler also gets the requests of
+  `fetch/2`: see "The service worker" in `fetch/2`.
 
   A handler can also be a function with the arguments of `c:fetch/2`. Thus a
   controller of Phoenix can send a `Web.Response`:
@@ -461,8 +467,9 @@ defmodule Web do
     @doc """
     Returns the options of the plug, as `c:Plug.init/1`. The options are a
     handler, or a keyword list with the options `:handler` and
-    `:max_body_size`. See "Handlers". Raises `ArgumentError` for an option
-    that is not valid.
+    `:max_body_size`. With no handler, the handler of the setting
+    `:service_worker` gets the requests. See "Handlers". Raises `ArgumentError`
+    for an option that is not valid.
     """
     @spec init(handler() | keyword()) :: handler() | keyword()
     def init(options) do
@@ -475,7 +482,8 @@ defmodule Web do
     or to the function, and sends its response, as `c:Plug.call/2`. Returns
     the conn, halted. When the handler gives `nil`, sends nothing, and
     returns the conn for the next plug. The options are the options of
-    `init/1`. See "Handlers".
+    `init/1`. See "Handlers". Raises `ArgumentError` when the options and the
+    setting `:service_worker` give no handler.
     """
     @spec call(Plug.Conn.t(), handler() | keyword()) :: Plug.Conn.t()
     def call(%Plug.Conn{} = conn, options) do
@@ -483,11 +491,16 @@ defmodule Web do
       PlugExchange.run(conn, handler, limit)
     end
 
-    # The handler, and the largest size of the body of a request.
+    # The handler, or `nil` when the options have none, and the largest size of
+    # the body of a request.
     defp plug_options!(options) when is_list(options) do
       options = Keyword.validate!(options, [:handler, max_body_size: :infinity])
-      {handler, :infinity} = plug_options!(options[:handler])
       limit = options[:max_body_size]
+
+      {handler, :infinity} =
+        if Keyword.has_key?(options, :handler),
+          do: plug_options!(options[:handler]),
+          else: {nil, :infinity}
 
       if limit == :infinity or (is_integer(limit) and limit > 0) do
         {handler, limit}
@@ -1182,12 +1195,33 @@ defmodule Web do
 
   ## The service worker
 
-  The setting `config :web, service_worker: handler` gives each request of an
-  `http:` or `https:` URL to a handler before the network, as the event
-  `fetch` of a Service Worker: "HTTP fetch" of the Fetch Standard, and "Handle
-  Fetch" of the Service Workers Standard. The handler is a module with the
-  callback `c:fetch/2`, or a function with the same arguments. The default is
-  `nil`: no handler.
+  The setting `config :web, service_worker: handler` names the handler of the
+  event `fetch` of the application, as a Service Worker: "HTTP fetch" of the
+  Fetch Standard, and "Handle Fetch" of the Service Workers Standard. The
+  handler is a module with the callback `c:fetch/2`, or a function with the same
+  arguments. The default is `nil`: no handler. The handler gets:
+
+    - each request of this function for an `http:` or `https:` URL, before the
+      network;
+    - each request from outside that comes to the plug `Web` with no handler in
+      its options: see "HTTP" in "Handlers".
+
+  The field `client_id` of the event tells the two apart, as `clientId` of a
+  `FetchEvent`. It is the process that made the request, and `nil` for a request
+  from outside:
+
+      defmodule MyApp do
+        use Web
+
+        @impl Web
+        def fetch(request, %{client_id: nil}), do: MyApp.Router.route(request)
+        def fetch(request, _event), do: MyApp.Mirror.response(request)
+      end
+
+  Read `client_id` before the host of the URL. A client selects the header
+  `Host`: a request from outside can have the URL of a different server.
+
+  For a request of this function:
 
     - The handler gets a clone of the request, and an event with no address.
       The signal of that request aborts with the fetch.
@@ -1198,21 +1232,21 @@ defmodule Web do
     - `nil`, or a promise of `nil`, sends the request to the network. The
       redirects of the network do not go to the handler.
     - A failure rejects the promise: see "Result".
-    - A `fetch` of the handler goes to the network, also from a promise, a
-      `Task`, a stream, or a `Web.EventSource` of the handler. The list
-      `$callers` tells the library that the handler made the request: a
-      process of a raw `spawn/1` does not have this list.
     - The work of `Web.ExtendableEvent.wait_until/2` continues after the
       response.
+
+  A `fetch` of this handler goes to the network, also from a promise, a `Task`,
+  a stream, or a `Web.EventSource` of the handler, and also for a request from
+  outside. A process of a raw `spawn/1` does not belong to the handler: its
+  requests go to the handler.
 
   `Web.Cache.add/2`, `Web.Cache.add_all/2`, and `Web.EventSource` also use the
   handler. The URL of a response that the handler made is the URL of the
   request. Its header `Location` must have a complete URL, as
   `Web.Response.redirect/2` gives it.
 
-  In the process of the handler, the list `$callers` has the process that
-  called `fetch` and its callers, as in a `Task`. Thus a test can find its own
-  responses: see "Tests with no network" in the README.
+  A test can name a handler that gives its responses, with no network: see
+  "Tests with no network" in the README.
 
   ## Result
 

@@ -39,15 +39,21 @@ if Code.ensure_loaded?(Plug.Conn) do
                    "Plug.Parsers, or take the parser of this content type (such as :json) " <>
                    "out of the parsers of the endpoint."
 
+    @no_handler "The plug Web has no handler. Name it in the options of the plug, for " <>
+                  "example `plug Web, MyApp`, or in the setting :service_worker of :web."
+
     @doc """
     Runs the exchange of `conn` with `handler`, in the process of the conn.
     Returns the conn, halted, with its response sent. When the handler gives
     `nil`, returns the conn for the next plug.
 
     `limit` is the largest number of bytes of the body of the request that
-    the handler can read, or `:infinity`.
+    the handler can read, or `:infinity`. With the handler `nil`, the service
+    worker of the setting `:service_worker` gets the request.
     """
     def run(%Conn{} = conn, handler, limit) do
+      handler = handler!(handler)
+
       if String.upcase(conn.method) in @forbidden_methods do
         refuse(conn, 501)
       else
@@ -57,6 +63,16 @@ if Code.ensure_loaded?(Plug.Conn) do
         end
       end
     end
+
+    # The handler, and the context of its code. A request of the code of the
+    # service worker goes to the network: see
+    # `Web.Dispatcher.HTTP.ServiceWorker`.
+    defp handler!(nil) do
+      handler = Web.Application.service_worker() || raise ArgumentError, @no_handler
+      {handler, FetchEvent.worker_context(FetchEvent.context())}
+    end
+
+    defp handler!(handler), do: {handler, FetchEvent.context()}
 
     # A response with no call of the handler. A forbidden method gets 501,
     # not 405: a 405 must name the methods of the resource (RFC 9110,
@@ -103,7 +119,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     # C
     # -------------------------------------------------------------------------
 
-    defp start(conn, handler, limit, url) do
+    defp start(conn, {handler, context}, limit, url) do
       {init, conn} = request_init(conn, url)
 
       event =
@@ -112,7 +128,7 @@ if Code.ensure_loaded?(Plug.Conn) do
           request: &request(init, &1, &2),
           info: socket_info(conn),
           head: &{&1.status, Web.Headers.to_list(&1.headers)},
-          context: FetchEvent.context()
+          context: context
         })
 
       %{

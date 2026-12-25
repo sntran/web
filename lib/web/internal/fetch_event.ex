@@ -202,6 +202,19 @@ defmodule Web.Internal.FetchEvent do
   @spec callers() :: [pid()]
   def callers, do: Enum.uniq([self(), Promise.owner() | Process.get(:"$callers", [])])
 
+  @doc """
+  The context of the code of the service worker, from the context of the
+  process that started the event. The list `$callers` has the supervisor of the
+  library: it tells `worker?/1` that this code makes a request.
+  """
+  @spec worker_context(context()) :: context()
+  def worker_context({callers, metadata}),
+    do: {callers ++ [Process.whereis(Web.Supervisor)], metadata}
+
+  @doc "TRUE when the code of the service worker has these callers."
+  @spec worker?([pid()]) :: boolean()
+  def worker?(callers), do: Process.whereis(Web.Supervisor) in callers
+
   # ---------------------------------------------------------------------------
   # W
   # ---------------------------------------------------------------------------

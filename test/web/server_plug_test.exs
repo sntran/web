@@ -254,13 +254,16 @@ defmodule Web.ServerPlugTest do
             &Handler.fetch/2,
             [handler: Handler],
             [handler: &Handler.fetch/2, max_body_size: 1],
-            [handler: Handler, max_body_size: :infinity]
+            [handler: Handler, max_body_size: :infinity],
+            # The handler of the setting `:service_worker`.
+            [],
+            [max_body_size: 1]
           ],
           do: assert(Web.init(options) == options)
 
       # `Process.get/2` hides the value from the type checker, which finds
       # that this call can only raise.
-      for value <- [[], nil, true, "Handler", [max_body_size: 1], fn _request -> nil end] do
+      for value <- [nil, true, "Handler", [handler: nil], fn _request -> nil end] do
         options = Process.get(:no_key, value)
 
         assert_raise ArgumentError, ~r/must be a module, or a function/, fn ->
@@ -271,6 +274,10 @@ defmodule Web.ServerPlugTest do
       for size <- [0, -1, 1.5, "8MB", nil] do
         assert_raise ArgumentError, ~r/:max_body_size .* must be a positive integer/, fn ->
           Web.init(handler: Handler, max_body_size: size)
+        end
+
+        assert_raise ArgumentError, ~r/:max_body_size .* must be a positive integer/, fn ->
+          Web.init(max_body_size: size)
         end
       end
 

@@ -1379,6 +1379,16 @@ server sends the status 500, or the response of `Plug.ErrorHandler`. After
 the head, a failure gives a response with no end. See `Web` for the
 details.
 
+A `Response` can have each status from 200 to 599, but Plug knows only the
+registered ones. For a different one, such as 522 of Cloudflare, HTTP/1.1
+needs its text in the configuration of Plug. Without it, the client gets the
+status 500, and the log tells the setting. Plug reads it when it compiles:
+`mix deps.compile plug --force` compiles it again.
+
+```elixir
+config :plug, :statuses, %{522 => "Connection Timed Out"}
+```
+
 The promises of a handler stop after the response. For work that must
 continue, also when the client is gone, give its promise to `wait_until/2`,
 as `event.waitUntil(promise)` of a Service Worker and `ctx.waitUntil(promise)`

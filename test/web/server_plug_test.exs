@@ -2415,6 +2415,43 @@ defmodule Web.ServerPlugTest do
       assert %TypeError{} = catch_exit(body_text(response))
     end
 
+    # Plug has no text for these statuses, and HTTP/1.1 sends the text.
+    test "HTTP/1.1: a status that Plug does not know gives the status 500, and the log tells the setting",
+         %{base: base} do
+      for body <- ["text", nil, :stream], status <- [299, 522] do
+        fun = fn _request, _info ->
+          body = if body == :stream, do: stream_of(["a", "b"]), else: body
+          Response.new(body, status: status, status_text: "My Text")
+        end
+
+        log =
+          capture_log(fn ->
+            response = served(base, fun)
+            assert {body, response.status, body_text(response)} == {body, 500, ""}
+          end)
+
+        assert log =~ "unknown status code #{status}"
+        assert log =~ "config :plug, :statuses"
+      end
+
+      # A status with a text in Plug, also a rare one.
+      response = served(base, fn _request, _info -> Response.new("teapot", status: 418) end)
+      assert {response.status, body_text(response)} == {418, "teapot"}
+    end
+
+    test "HTTP/2: a status that Plug does not know goes to the client", %{tls_base: tls_base} do
+      use_http2()
+
+      for {body, text} <- [{"text", "text"}, {:stream, "ab"}], status <- [299, 522] do
+        fun = fn _request, _info ->
+          Response.new(if(body == :stream, do: stream_of(["a", "b"]), else: body), status: status)
+        end
+
+        response = served(tls_base, fun)
+        assert {response.status, body_text(response)} == {status, text}
+      end
+    end
+
     test "a client that goes away aborts the signal, and cancels the stream body",
          %{port: port, tracked: tracked} do
       test = self()

@@ -4113,6 +4113,10 @@ All notable changes to this project are documented in this file.
   function uses, after the end of the executor. Before, these stayed for the
   linger time (5 seconds), or until the stop of the owner. The process of a
   settled promise now needs approximately 1 KB, not 2.7 KB, and its outcome.
+- A response of a handler with a status that Plug does not know, such as 522,
+  gives the status 500 to a client of HTTP/1.1, also when its body is a stream.
+  Before, Bandit closed the connection of a stream body with no response. The
+  error tells the setting `:statuses` of `:plug`, which adds the status.
 - A `Task` that starts in a promise, a stream, or a timer has the process that
   made the promise, the stream, or the timer in its list of callers, as a `Task`
   in a `Task`. Thus Mox and the SQL sandbox of Ecto find the test there.

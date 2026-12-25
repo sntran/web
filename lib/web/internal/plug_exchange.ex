@@ -41,6 +41,7 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     alias Plug.Conn
     alias Plug.Conn.WrapperError
+    alias Plug.Parsers.RequestTooLargeError
     alias Web.AbortController
     alias Web.AbortSignal
     alias Web.DOMException
@@ -71,18 +72,26 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     @default_read_body [length: 65_536, read_length: 65_536]
 
+    @read_before "A plug before the plug Web read the body of the request, for example " <>
+                   "Plug.Parsers: the handler cannot read it. Put the plug Web before " <>
+                   "Plug.Parsers, or take the parser of this content type (such as :json) " <>
+                   "out of the parsers of the endpoint."
+
     @doc """
     Runs the exchange of `conn` with `handler`, in the process of the conn.
     Returns the conn, halted, with its response sent. When the handler gives
     `nil`, returns the conn for the next plug.
+
+    `limit` is the largest number of bytes of the body of the request that
+    the handler can read, or `:infinity`.
     """
-    def run(%Conn{} = conn, handler) when is_atom(handler) or is_function(handler, 2) do
+    def run(%Conn{} = conn, handler, limit) do
       if String.upcase(conn.method) in @forbidden_methods do
         refuse(conn, 501)
       else
         case request_url(conn) do
           nil -> refuse(conn, 400)
-          url -> start(conn, handler, url)
+          url -> start(conn, handler, limit, url)
         end
       end
     end
@@ -132,7 +141,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     # C
     # -------------------------------------------------------------------------
 
-    defp start(conn, handler, url) do
+    defp start(conn, handler, limit, url) do
       exchange = :erlang.alias([:explicit_unalias])
       {init, conn} = request_init(conn, url)
       c = self()
@@ -153,8 +162,11 @@ if Code.ensure_loaded?(Plug.Conn) do
         phase: :head,
         # The error of a read that failed, or `nil`.
         gone: nil,
-        # TRUE after a read took bytes of the body of the request.
-        read?: false
+        # The number of bytes of the body of the request that the reads
+        # took, and the largest number. `:infinity` is larger than each
+        # integer in the term order.
+        size: 0,
+        limit: limit
       }
       |> loop()
       |> finish()
@@ -221,7 +233,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     defp take_next(%{gone: {kind, reason, stacktrace}} = s),
       do: {:raise, s, kind, reason, stacktrace}
 
-    defp take_next(%{read?: true} = s) do
+    defp take_next(%{size: size} = s) when size > 0 do
       message =
         "The handler gave nil after a read of the body of the request: " <>
           "the next plug cannot read the body."
@@ -265,20 +277,31 @@ if Code.ensure_loaded?(Plug.Conn) do
     defp fail(%{gone: {kind, reason, stacktrace}} = s, _kind, _reason, _stacktrace),
       do: {:raise, s, kind, reason, stacktrace}
 
-    defp fail(s, kind, reason, stacktrace), do: {:raise, s, kind, reason, stacktrace}
+    # The handler did not handle the error of a body that is too large: the
+    # client is at fault. The error of Plug gives the status 413.
+    defp fail(%{limit: limit} = s, kind, reason, stacktrace) do
+      if limit != :infinity and reason == size_error(limit),
+        do: {:raise, s, :error, %RequestTooLargeError{message: reason.message}, stacktrace},
+        else: {:raise, s, kind, reason, stacktrace}
+    end
 
     # A read of the conn for a pull of the body of the request. After the
     # end of the body, or after a failure, the stream of the body does not
-    # pull again.
-    defp serve_read(s, reply) do
+    # pull again. A body whose `Content-Length` is larger than the limit
+    # fails at its first read, and the conn gives no bytes of it.
+    defp serve_read(%{size: 0} = s, reply) do
+      if content_length(s.conn) > s.limit, do: too_large(s, reply), else: read_conn(s, reply)
+    end
+
+    defp serve_read(s, reply), do: read_conn(s, reply)
+
+    defp read_conn(s, reply) do
       case Conn.read_body(s.conn, read_body_options()) do
         {:ok, data, conn} ->
-          answer(reply, {:ok, data})
-          %{s | conn: conn, read?: s.read? or data != ""}
+          take_data(s, reply, conn, :ok, data)
 
         {:more, data, conn} ->
-          answer(reply, {:more, data})
-          %{s | conn: conn, read?: s.read? or data != ""}
+          take_data(s, reply, conn, :more, data)
 
         {:error, :timeout} ->
           read_failed(s, reply, :error, %Plug.TimeoutError{}, [])
@@ -288,6 +311,58 @@ if Code.ensure_loaded?(Plug.Conn) do
       end
     catch
       kind, reason -> read_failed(s, reply, kind, reason, __STACKTRACE__)
+    end
+
+    defp take_data(s, reply, conn, tag, data) do
+      s = %{s | conn: conn, size: s.size + byte_size(data)}
+
+      cond do
+        s.size > s.limit ->
+          too_large(s, reply)
+
+        tag == :ok and s.size == 0 and read_before?(conn) ->
+          answer(reply, {:error, %TypeError{message: @read_before}})
+          s
+
+        true ->
+          answer(reply, {tag, data})
+          s
+      end
+    end
+
+    # The read of the handler fails, and the client is still there: the
+    # handler can send its own response.
+    defp too_large(s, reply) do
+      answer(reply, {:error, size_error(s.limit)})
+      s
+    end
+
+    defp size_error(limit) do
+      %TypeError{
+        message:
+          "The body of the request is larger than the option :max_body_size " <>
+            "of the plug Web (#{limit} bytes).",
+        cause: {:max_body_size, limit}
+      }
+    end
+
+    # TRUE when a plug before this one read the body, thus the conn gives no
+    # bytes: the request has a body, or the plug `Plug.Parsers` made fields
+    # from it. Without this check, the handler would get an empty body that
+    # looks complete.
+    defp read_before?(conn), do: content_length(conn) > 0 or parsed?(conn)
+
+    defp parsed?(%Conn{body_params: params}), do: not is_struct(params) and params != %{}
+
+    # The server examines the value: a value that is not a number is only
+    # possible in a test.
+    defp content_length(conn) do
+      with [value | _rest] <- Conn.get_req_header(conn, "content-length"),
+           {length, ""} <- Integer.parse(value) do
+        length
+      else
+        _no_length -> 0
+      end
     end
 
     # A message to an alias does not have the alias: the answer has it, thus
@@ -407,7 +482,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     defp unframed_body?(conn) do
       case Conn.read_body(conn, length: 0) do
         {:more, _data, conn} -> {true, conn}
-        {:ok, _data, conn} -> {false, conn}
+        {:ok, _data, conn} -> {parsed?(conn), conn}
         {:error, _reason} -> {false, conn}
       end
     end
@@ -662,6 +737,10 @@ if Code.ensure_loaded?(Plug.Conn) do
 
         {:ok, data} ->
           {[data], :ended}
+
+        # A body that is too large, or that a different plug read.
+        {:error, %TypeError{} = error} ->
+          raise error
 
         {:error, reason} ->
           raise TypeError, "The body of the request is not complete: #{error_text(reason)}"

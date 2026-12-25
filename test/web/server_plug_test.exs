@@ -248,37 +248,103 @@ defmodule Web.ServerPlugTest do
   end
 
   describe "the plug" do
-    test "init/1 gives the handler, and refuses a value that is not a handler" do
-      assert Web.init(Handler) == Handler
-      assert Web.init(&Handler.fetch/2) == (&Handler.fetch/2)
+    test "init/1 gives the options, and refuses a value that is not valid" do
+      for options <- [
+            Handler,
+            &Handler.fetch/2,
+            [handler: Handler],
+            [handler: &Handler.fetch/2, max_body_size: 1],
+            [handler: Handler, max_body_size: :infinity]
+          ],
+          do: assert(Web.init(options) == options)
 
       # `Process.get/2` hides the value from the type checker, which finds
       # that this call can only raise.
-      for value <- [[handler: Handler], fn _request -> nil end] do
+      for value <- [[], nil, true, "Handler", [max_body_size: 1], fn _request -> nil end] do
         options = Process.get(:no_key, value)
 
         assert_raise ArgumentError, ~r/must be a module, or a function/, fn ->
           Web.init(options)
         end
       end
+
+      for size <- [0, -1, 1.5, "8MB", nil] do
+        assert_raise ArgumentError, ~r/:max_body_size .* must be a positive integer/, fn ->
+          Web.init(handler: Handler, max_body_size: size)
+        end
+      end
+
+      assert_raise ArgumentError, ~r/unknown keys \[:length\]/, fn ->
+        Web.init(handler: Handler, length: 1)
+      end
     end
 
     # A controller of Phoenix gets the conn after `Plug.Parsers`.
     test "a function is a handler, also after Plug.Parsers", %{tracked: tracked} do
-      conn = conn(:post, "/hello", nil, body: "a=1")
-      conn = put_headers(conn, [{"content-type", "application/x-www-form-urlencoded"}])
-      conn = Plug.Parsers.call(conn, Plug.Parsers.init(parsers: [:urlencoded]))
+      conn = parsed(conn(:post, "/hello", nil, body: "a=1"), "application/x-www-form-urlencoded")
 
       conn =
         Web.call(conn, fn request, event ->
           assert event.type == "fetch"
-          assert await(Request.text(request)) == ""
           Response.new("#{conn.body_params["a"]} #{URL.pathname(URL.parse(request.url))}")
         end)
 
       assert {conn.status, conn.resp_body, conn.halted} == {200, "1 /hello", true}
       assert_end(tracked)
     end
+
+    # With no error, the handler would get an empty body, and the message of
+    # `json/1` would tell only that the text is not JSON.
+    test "a read of a body that Plug.Parsers read is an error that names it",
+         %{tracked: tracked} do
+      json = parsed(conn(:post, "/", nil, body: ~s({"a":1})), "application/json")
+      assert json.body_params == %{"a" => 1}
+
+      # A request of HTTP/2, or of a test, can have no `Content-Length`.
+      no_length = Plug.Conn.delete_req_header(json, "content-length")
+      http2 = %{no_length | adapter: put_elem(no_length.adapter, 1, http2(no_length))}
+
+      for conn <- [json, no_length, http2],
+          read <- [&Request.json/1, &Request.text/1, &Request.form_data/1] do
+        fun = fn request, _event -> Response.json(await(read.(request))) end
+        assert %TypeError{message: message} = catch_exit(Web.call(conn, fun))
+        assert message =~ "A plug before the plug Web read the body"
+        assert message =~ "Plug.Parsers"
+      end
+
+      # A plug that reads the body itself: `body_params` tells nothing.
+      {:ok, "abc", read} = Plug.Conn.read_body(conn(:post, "/", nil, body: "abc"))
+      fun = fn request, _event -> Response.new(await(Request.text(request))) end
+      assert %TypeError{message: "A plug before" <> _} = catch_exit(Web.call(read, fun))
+
+      # The handler can still give a response, or `nil`.
+      assert Web.call(json, fn _request, _event -> Response.new("a") end).resp_body == "a"
+      refute Web.call(json, fn _request, _event -> nil end).halted
+      assert_end(tracked)
+    end
+
+    test "a body with no bytes is no error after a plug that reads no body",
+         %{tracked: tracked} do
+      text = fn request, _event -> Response.new("<" <> await(Request.text(request)) <> ">") end
+
+      for headers <- [[{"transfer-encoding", "chunked"}], [{"content-length", "0"}], []] do
+        conn = conn(:post, "/", nil, headers: headers)
+        assert Web.call(parsed(conn, "text/plain"), text).resp_body == "<>"
+        assert Web.call(conn, text).resp_body == "<>"
+      end
+
+      assert_end(tracked)
+    end
+
+    defp parsed(conn, type) do
+      options = [parsers: [:urlencoded, :json], pass: ["text/*"], json_decoder: JSON]
+
+      conn
+      |> Plug.Conn.put_req_header("content-type", type)
+      |> Plug.Parsers.call(Plug.Parsers.init(options))
+    end
+
+    defp http2(%{adapter: {_module, state}}), do: %{state | http_protocol: :"HTTP/2"}
 
     defmodule FunctionPipeline do
       use Plug.Builder
@@ -1378,6 +1444,159 @@ defmodule Web.ServerPlugTest do
   # at a known point of the call. Other processes use the schedulers, and
   # the process has a low priority: thus the test can suspend it at that
   # point.
+  # The example of "The parts of the path" in `Web`.
+  defmodule Station do
+    use Web
+
+    @station URLPattern.new(%{pathname: "/station/:id{/}?"})
+
+    @impl Web
+    def fetch(request, _event) do
+      with %{pathname: %{groups: groups}} <- URLPattern.exec(@station, Request.url(request)),
+           {:ok, id} <- decode(groups["id"]) do
+        Response.json(%{id: id})
+      else
+        nil -> Response.new("Not Found", status: 404)
+        :error -> Response.new("Bad Request", status: 400)
+      end
+    end
+
+    defp decode(text) do
+      {:ok, decode_uri_component(text)}
+    rescue
+      URIError -> :error
+    end
+  end
+
+  test "a handler decodes a group of the path" do
+    for {path, status, body} <- [
+          {"/station/pk1%3Adev_1", 200, ~s({"id":"pk1:dev_1"})},
+          {"/station/a/", 200, ~s({"id":"a"})},
+          {"/station/pk1%zz", 400, "Bad Request"},
+          {"/station//a", 404, "Not Found"},
+          {"/station/a/b", 404, "Not Found"}
+        ] do
+      conn = Web.call(Plug.Test.conn(:get, path), Station)
+      assert {conn.status, conn.resp_body} == {status, body}
+    end
+  end
+
+  describe "the option :max_body_size" do
+    # The function is the handler: the conn needs no header `x-fun`.
+    defp call_limit(conn, limit, fun), do: Web.call(conn, handler: fun, max_body_size: limit)
+
+    defp text(request, _event), do: Response.new(await(Request.text(request)))
+
+    # With no `Content-Length`: a chunked body of HTTP/1.1.
+    defp chunked(body) do
+      conn = conn(:post, "/", nil, body: body, headers: [{"transfer-encoding", "chunked"}])
+      Plug.Conn.delete_req_header(conn, "content-length")
+    end
+
+    test "a body of the limit is complete, and a larger one gives the status 413",
+         %{tracked: tracked} do
+      for make <- [&conn(:post, "/", nil, body: &1), &chunked/1] do
+        assert call_limit(make.("12345"), 5, &text/2).resp_body == "12345"
+        assert call_limit(make.("123456"), :infinity, &text/2).resp_body == "123456"
+
+        error =
+          assert_raise Plug.Conn.WrapperError, fn -> call_limit(make.("123456"), 5, &text/2) end
+
+        assert %Plug.Parsers.RequestTooLargeError{message: message} = error.reason
+        assert message =~ "larger than the option :max_body_size of the plug Web (5 bytes)"
+        assert Plug.Exception.status(error.reason) == 413
+      end
+
+      assert_end(tracked)
+    end
+
+    # The limit applies to each read, thus also to a read of the stream.
+    test "a read of the stream gets the bytes up to the limit, and then the error",
+         %{tracked: tracked} do
+      test = self()
+
+      fun = fn request, _event ->
+        reader = ReadableStream.get_reader(request.body)
+        send(test, {:first, await(ReadableStreamDefaultReader.read(reader)).value})
+        send(test, {:error, catch_exit(await(ReadableStreamDefaultReader.read(reader)))})
+        Response.new("handled", status: 413)
+      end
+
+      conn = chunked(String.duplicate("a", 65_536) <> "bc")
+      conn = call_limit(conn, 65_537, fun)
+      assert {conn.status, conn.resp_body} == {413, "handled"}
+      assert_received {:first, %Uint8Array{} = first}
+      assert Uint8Array.to_binary(first) == String.duplicate("a", 65_536)
+      assert_received {:error, %TypeError{cause: {:max_body_size, 65_537}}}
+      assert_end(tracked)
+    end
+
+    # The conn gave no bytes, thus the next plug can read all of them.
+    test "a large Content-Length fails before a read of the conn", %{tracked: tracked} do
+      conn =
+        call_limit(conn(:post, "/", nil, body: "123456"), 5, fn request, _event ->
+          assert %TypeError{cause: {:max_body_size, 5}} = catch_exit(await(Request.text(request)))
+          nil
+        end)
+
+      refute conn.halted
+      assert {:ok, "123456", _conn} = Plug.Conn.read_body(conn)
+
+      # A handler that does not read the body gets no error.
+      conn = conn(:post, "/", nil, body: "123456")
+      assert call_limit(conn, 5, fn _request, _event -> Response.new("a") end).status == 200
+      assert_end(tracked)
+    end
+
+    test "a different failure of the handler is not the fault of the client",
+         %{tracked: tracked} do
+      for fun <- [
+            fn request, _event ->
+              catch_exit(await(Request.text(request)))
+              raise "a defect of the handler"
+            end,
+            # The same limit, for a different body.
+            fn _request, _event ->
+              raise TypeError, message: "a response of fetch", cause: {:max_body_size, 5}
+            end
+          ] do
+        conn = conn(:post, "/", nil, body: "123456")
+        error = assert_raise Plug.Conn.WrapperError, fn -> call_limit(conn, 5, fun) end
+        assert Plug.Exception.status(error.reason) == 500
+      end
+
+      assert_end(tracked)
+    end
+
+    test "Bandit sends the status 413, with no entry in the log" do
+      options = [handler: &__MODULE__.echo/2, max_body_size: 5]
+
+      {:ok, server} =
+        BanditServer.start_link(plug: {Web, options}, port: 0, startup_log: false, scheme: :http)
+
+      {:ok, {_address, port}} = ThousandIsland.listener_info(server)
+      url = "http://localhost:#{port}/"
+
+      log =
+        capture_log(fn ->
+          for {body, status} <- [{"12345", 200}, {"123456", 413}] do
+            response = await(Web.fetch(url, method: "POST", body: body))
+            assert response.status == status
+            await(Response.text(response))
+
+            stream = ReadableStream.from([body])
+            init = [method: "POST", body: stream, duplex: "half"]
+            assert await(Web.fetch(url, init)).status == status
+          end
+        end)
+
+      refute log =~ "[error]"
+    end
+  end
+
+  # The handler of the server of a test.
+  def echo(request, _event), do: Response.new(await(Request.text(request)))
+
   describe "the start of the exchange" do
     @reductions 4_000
     @points 3_400..(@reductions - 1)

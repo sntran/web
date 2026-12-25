@@ -822,11 +822,12 @@ defmodule Web.StreamStandardTest do
       sink = %{
         write: fn _chunk, controller ->
           signal = WritableStreamDefaultController.signal(controller)
-          send(test, {:signal, signal, WritableStreamDefaultController.signal(controller)})
 
           # The abort does not stop the write: the sink stops it when the
-          # signal aborts.
+          # signal aborts. The test aborts after the message: the subscription
+          # must come first.
           {:ok, subscription} = AbortSignal.subscribe(signal)
+          send(test, {:signal, signal, WritableStreamDefaultController.signal(controller)})
           {:error, :aborted, reason} = AbortSignal.receive_abort(subscription, :infinity, true)
           throw({:stopped, reason})
         end

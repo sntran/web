@@ -4077,6 +4077,14 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- The code of the enumerable of `Web.ReadableStream.from/1` runs in the async
+  context of the caller, as the callbacks of `Web.ReadableStream.new/2`: the
+  values of `Web.AsyncContext.Variable`, the metadata of `Logger`, and the list
+  `$callers`. Before, it ran in the empty context. An enumeration of the
+  stream with `Enum` or `for` runs it in the context of its own process.
+- The process of a closed stream stops after a cancel of the reader that took
+  the last chunk, but not the end. Before, it stayed while the reader was
+  alive. `tla/StreamLifetime.tla` has the rule.
 - The options `:referrer` and `:referrer_policy` of `Web.fetch/2` and
   `Web.Request.new/2` give the header `Referer`, as the Fetch Standard and
   Referrer Policy specify, also for each URL of a redirect and with the

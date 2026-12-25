@@ -29,6 +29,12 @@ defmodule Web.Internal.LazyStream do
   #     function) runs the enumerable in that process: see
   #     `take_enumerable/1`. The stream has no signal: with an ambient
   #     signal, `ReadableStream.from/1` starts the stream process at once.
+  #     The code of the enumerable runs in the async context of the caller
+  #     of `from/1` (the field `snapshot`), as the callbacks of a
+  #     `ReadableStream.new/2`. Only an enumeration in the calling process
+  #     (`Enum`, `for`) runs it in the context of that process: the code of
+  #     the caller runs between two elements. A list has no code, and no
+  #     snapshot;
   #   * `{:byte_enumerable, enumerable}`: an enumerable of binaries that
   #     are not empty, for a body that this library reads from a source,
   #     such as the body of a request of the plug `Web`. It is the same as
@@ -66,7 +72,7 @@ defmodule Web.Internal.LazyStream do
   alias Web.AsyncContext.Snapshot
 
   @enforce_keys [:ref, :source]
-  defstruct [:ref, :source, :signal]
+  defstruct [:ref, :source, :signal, :snapshot]
 
   @type source ::
           {:bytes, binary()}
@@ -79,7 +85,8 @@ defmodule Web.Internal.LazyStream do
   @type t :: %__MODULE__{
           ref: :atomics.atomics_ref(),
           source: source(),
-          signal: AbortSignal.t() | nil
+          signal: AbortSignal.t() | nil,
+          snapshot: Snapshot.t() | nil
         }
 
   @type state ::
@@ -162,8 +169,15 @@ defmodule Web.Internal.LazyStream do
   its process.
   """
   @spec enumerable(Enumerable.t()) :: t() | nil
-  def enumerable(enumerable) do
-    if abort_signal(ambient_signal()) == nil, do: new({:enumerable, enumerable}, nil)
+  def enumerable(enumerable), do: new_enumerable({:enumerable, enumerable})
+
+  defp new_enumerable({_kind, enumerable} = source) do
+    snapshot = Snapshot.new()
+
+    if abort_signal(snapshot.ambient_signal) == nil do
+      lazy = new(source, nil)
+      if is_list(enumerable), do: lazy, else: %{lazy | snapshot: snapshot}
+    end
   end
 
   @doc """
@@ -172,9 +186,7 @@ defmodule Web.Internal.LazyStream do
   `nil` when the caller has an ambient abort signal, as `enumerable/1`.
   """
   @spec byte_enumerable(Enumerable.t()) :: t() | nil
-  def byte_enumerable(enumerable) do
-    if abort_signal(ambient_signal()) == nil, do: new({:byte_enumerable, enumerable}, nil)
-  end
+  def byte_enumerable(enumerable), do: new_enumerable({:byte_enumerable, enumerable})
 
   # A request can have a signal in a different form, which cannot abort a
   # body. The signal of a request has no process: the stream uses its
@@ -709,12 +721,16 @@ defmodule Web.Internal.LazyStream do
   # the stream of `ReadableStream.from/1` with a process. The high water
   # mark is 0: the first pull comes with the first read.
   defp start_stream(%{source: {:enumerable, enumerable}} = lazy, :readable, owner) do
-    Web.ReadableStream.from_enumerable(enumerable, [owner: owner], registry_key: lazy.ref)
+    Web.ReadableStream.from_enumerable(enumerable, [owner: owner],
+      registry_key: lazy.ref,
+      snapshot: lazy.snapshot
+    )
   end
 
   defp start_stream(%{source: {:byte_enumerable, enumerable}} = lazy, :readable, owner) do
     Web.ReadableStream.from_enumerable(enumerable, [owner: owner],
       registry_key: lazy.ref,
+      snapshot: lazy.snapshot,
       bytes: true
     )
   end
@@ -787,17 +803,17 @@ defmodule Web.Internal.LazyStream do
 
   Returns `{:ok, binary}`, `{:error, reason}` for an abort or a failure of
   the body, `:held` for a source `{:held, pid}`, `{:enumerable,
-  enumerable}` for a source of `ReadableStream.from/1` or a source
-  `{:byte_enumerable, enumerable}`, `:used` for a
-  stream that a read used, `:locked`, or `{:process, pid}` when the stream
-  has a process. After `:held`, `take_held/2` gives the bytes. The caller
-  reads the enumerable, and keeps the lock.
+  enumerable, snapshot}` for a source of `ReadableStream.from/1` or a
+  source `{:byte_enumerable, enumerable}`, `:used` for a stream that a read
+  used, `:locked`, or `{:process, pid}` when the stream has a process.
+  After `:held`, `take_held/2` gives the bytes. The caller reads the
+  enumerable in the context of the snapshot (or `nil`), and keeps the lock.
   """
   @spec take(t()) ::
           {:ok, binary()}
           | {:error, term()}
           | :held
-          | {:enumerable, Enumerable.t()}
+          | {:enumerable, Enumerable.t(), Snapshot.t() | nil}
           | :used
           | :locked
           | {:process, pid()}
@@ -829,8 +845,9 @@ defmodule Web.Internal.LazyStream do
     with :ok <- check_signal(lazy), do: :held
   end
 
-  defp take_source(%{source: {:enumerable, _enumerable} = source}), do: source
-  defp take_source(%{source: {:byte_enumerable, enumerable}}), do: {:enumerable, enumerable}
+  defp take_source(%{source: {kind, enumerable}, snapshot: snapshot})
+       when kind in [:enumerable, :byte_enumerable],
+       do: {:enumerable, enumerable, snapshot}
 
   @doc """
   Takes the source `{:enumerable, enumerable}` for an enumeration in the

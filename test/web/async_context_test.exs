@@ -4,9 +4,9 @@ defmodule Web.AsyncContextTest do
 
   import Web, only: [await: 1]
 
+  alias Web.{AbortController, Promise, ReadableStream, Response, TransformStream, WritableStream}
   alias Web.AsyncContext
   alias Web.AsyncContext.{Snapshot, Variable}
-  alias Web.{Promise, ReadableStream, TransformStream, WritableStream}
   alias Web.ReadableStreamDefaultController
   alias Web.ReadableStreamDefaultReader
   alias Web.WritableStreamDefaultWriter
@@ -143,7 +143,7 @@ defmodule Web.AsyncContextTest do
     end
 
     test "captures ambient signal" do
-      controller = Web.AbortController.new()
+      controller = AbortController.new()
 
       AsyncContext.with_signal(controller.signal, fn ->
         snap = Snapshot.new()
@@ -343,8 +343,8 @@ defmodule Web.AsyncContextTest do
 
   describe "internal async-context helpers" do
     test "with_signal restores the previous ambient signal when nested" do
-      outer = Web.AbortController.new()
-      inner = Web.AbortController.new()
+      outer = AbortController.new()
+      inner = AbortController.new()
 
       AsyncContext.with_signal(outer.signal, fn ->
         AsyncContext.with_signal(inner.signal, fn ->
@@ -569,9 +569,57 @@ defmodule Web.AsyncContextTest do
   # Ambient signal — auto-cancellation
   # ===========================================================================
 
+  # The code of the enumerable of `ReadableStream.from/1` runs in a process of
+  # the stream, or in the process of a body function.
+  describe "the context of ReadableStream.from/1" do
+    test "each process that runs the enumerable has the context of the caller" do
+      var = Variable.new(name: "from_var")
+      test = self()
+
+      new = fn ->
+        ReadableStream.from(
+          Stream.map(["a", "b"], fn chunk ->
+            send(test, {:context, Variable.get(var), Process.get(:"$callers")})
+            chunk
+          end)
+        )
+      end
+
+      read = fn stream ->
+        reader = ReadableStream.get_reader(stream)
+        assert %{value: "a"} = await(ReadableStreamDefaultReader.read(reader))
+        assert %{value: "b"} = await(ReadableStreamDefaultReader.read(reader))
+      end
+
+      sink = fn -> WritableStream.new(%{write: fn _chunk, _controller -> :ok end}) end
+
+      signal = AbortController.new().signal
+      # The stream has its process from the start.
+      with_signal = fn -> AsyncContext.with_signal(signal, new) end
+
+      for {make, use} <- [
+            {new, read},
+            {with_signal, read},
+            {new, &await(Response.text(Response.new(&1)))},
+            {new, &await(ReadableStream.pipe_to(&1, sink.()))},
+            {new, &(&1 |> ReadableStream.tee() |> hd() |> read.())}
+          ] do
+        Process.put(:"$callers", [:marker])
+        stream = Variable.run(var, "value", make)
+        Process.delete(:"$callers")
+        use.(stream)
+
+        for _chunk <- ["a", "b"] do
+          assert_receive {:context, "value", callers}, 5_000
+          assert :marker in callers
+        end
+      end
+    end
+  end
+
   describe "ambient signal auto-cancellation" do
     test "stream auto-cancels when ambient signal fires" do
-      controller = Web.AbortController.new()
+      controller = AbortController.new()
 
       stream =
         AsyncContext.with_signal(controller.signal, fn ->

@@ -290,6 +290,32 @@ defmodule Web.StreamLifetimeTest do
       assert_down(stream.controller_pid)
     end
 
+    # A reader that took the last chunk, and that then cancels, does not read
+    # the end.
+    test "stops after a cancel of the reader that did not get the end" do
+      stream =
+        ReadableStream.new(%{
+          start: fn controller ->
+            ReadableStreamDefaultController.enqueue(controller, "a")
+            ReadableStreamDefaultController.close(controller)
+          end
+        })
+
+      reader = ReadableStream.get_reader(stream)
+      assert %{done: false, value: "a"} = await(ReadableStreamDefaultReader.read(reader))
+      assert {:closed, %{end_read: false}} = :sys.get_state(stream.controller_pid)
+      assert await(ReadableStreamDefaultReader.cancel(reader)) == :ok
+      assert_down(stream.controller_pid)
+
+      stream = gated_stream(self())
+      assert_receive {:controller, controller}
+      reader = ReadableStream.get_reader(stream)
+      ReadableStreamDefaultController.error(controller, :source_failure)
+
+      assert catch_exit(await(ReadableStreamDefaultReader.cancel(reader))) == :source_failure
+      assert_down(stream.controller_pid)
+    end
+
     test "stays until the reader gets the error" do
       stream = gated_stream(self())
       assert_receive {:controller, controller}

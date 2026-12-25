@@ -564,7 +564,8 @@ defmodule Web.ReadableStream do
   def from_enumerable(enumerable, opts, internal \\ []) when is_list(opts) do
     if Enumerable.impl_for(enumerable) do
       {bytes?, internal} = Keyword.pop(internal, :bytes, false)
-      enumerator = start_enumerator(enumerable, bytes?)
+      {snapshot, internal} = Keyword.pop_lazy(internal, :snapshot, &Snapshot.new/0)
+      enumerator = start_enumerator(enumerable, bytes?, snapshot)
       source = %{cancel: fn _reason -> send(enumerator, :stop) end}
 
       # The stream asks the enumerator for each chunk directly, and the
@@ -748,8 +749,12 @@ defmodule Web.ReadableStream do
   # or puts it in the errored state. These messages come from one process,
   # thus the stream gets them in their sequence. A pull costs two messages
   # between the stream and the enumerator, and no other process.
-  defp start_enumerator(enumerable, bytes?) do
+  #
+  # The code of the enumerable runs in the async context of the caller of
+  # `from/1`. A list has no code: its snapshot is `nil`.
+  defp start_enumerator(enumerable, bytes?, snapshot) do
     spawn(fn ->
+      if snapshot, do: Snapshot.restore(snapshot)
       enumerator_loop(%{enumerable: {:initial, enumerable}, stream: nil, bytes?: bytes?})
     end)
   end

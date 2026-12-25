@@ -126,6 +126,13 @@ defmodule Web.TLA.ModelCheck.StreamTest do
         "EndForReader"
       )
     end
+
+    test "a reader that keeps the stream after its cancel is found" do
+      assert_violates(
+        SpecModel.check("StreamLifetime", bug("late_cancel_waits")),
+        "CancelIsEnd"
+      )
+    end
   end
 
   describe "MemoryPipe" do

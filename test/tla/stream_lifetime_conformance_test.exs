@@ -202,10 +202,15 @@ defmodule Web.TLA.StreamLifetimeConformanceTest do
 
   defp run({:cancel, proc}, model, queue, system) do
     if SpecModel.enabled?(model, "Cancel", [to_string(proc)]) do
+      expected =
+        if SpecModel.get(model, "phase") == "errored",
+          do: {:error, :source_failure},
+          else: :ok
+
       cancel = fn -> Web.Stream.terminate_and_wait(system.pid, :cancel, :not_necessary) end
       result = call(system, proc, cancel)
 
-      checked(result, :ok, model, queue, system, fn ->
+      checked(result, expected, model, queue, system, fn ->
         {SpecModel.step!(model, "Cancel", [to_string(proc)]), []}
       end)
     else

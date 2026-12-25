@@ -270,7 +270,7 @@ defmodule Web.TLA.LazyStreamConformanceTest do
   # The source of an enumerable goes to the caller, which reads it.
   defp operate(:take, lazy) do
     case LazyStream.take(lazy) do
-      {:enumerable, enumerable} -> {:ok, Enum.join(enumerable)}
+      {:enumerable, enumerable, nil} -> {:ok, Enum.join(enumerable)}
       result -> result
     end
   end

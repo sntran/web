@@ -38,6 +38,7 @@ defmodule Web.Body do
   #   * `%Web.FormData{}` gives `multipart/form-data` with its boundary.
 
   alias Web.ArrayBuffer
+  alias Web.AsyncContext.Snapshot
   alias Web.FormData.Encoder
   alias Web.Internal.Bytes
   alias Web.Internal.JSON, as: JSONText
@@ -477,7 +478,7 @@ defmodule Web.Body do
   # The steps of "consume body" that run before the function returns: the
   # check "unusable", and "get a reader". Returns `{:bytes, binary}` for a
   # body with its bytes in memory, `{:held, lazy}` for a body that a
-  # process holds, `{:enumerable, enumerable}` for a stream of
+  # process holds, `{:enumerable, enumerable, snapshot}` for a stream of
   # `ReadableStream.from/1` with no process, `{:reader, pid, lock}` for a
   # stream process, or `{:error, reason}`.
   defp acquire(nil), do: {:bytes, ""}
@@ -495,7 +496,7 @@ defmodule Web.Body do
       :held ->
         {:held, lazy}
 
-      {:enumerable, _enumerable} = source ->
+      {:enumerable, _enumerable, _snapshot} = source ->
         source
 
       # A process that stopped before its first read gives the bytes to a
@@ -559,7 +560,13 @@ defmodule Web.Body do
     end
   end
 
-  defp read_acquired({:enumerable, enumerable}, limit), do: read_enumerable(enumerable, limit)
+  # The code of the enumerable runs in the async context of the caller of
+  # `ReadableStream.from/1`.
+  defp read_acquired({:enumerable, enumerable, nil}, limit),
+    do: read_enumerable(enumerable, limit)
+
+  defp read_acquired({:enumerable, enumerable, snapshot}, limit),
+    do: Snapshot.run(snapshot, fn -> read_enumerable(enumerable, limit) end)
 
   defp read_acquired({:reader, pid, lock}, limit),
     do: read_stream_chunks(pid, lock, [], 0, limit)

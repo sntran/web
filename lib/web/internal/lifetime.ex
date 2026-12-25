@@ -18,7 +18,7 @@ defmodule Web.Internal.Lifetime do
   #     keeper can stop with no message: the owner sees its stop.
   #
   # `Web.Internal.Listener.Connection` uses the keeper of `start/0`: see
-  # `tla/ServerListener.tla`. `Web.Internal.PlugExchange` has a process that
+  # `tla/ServerListener.tla`. `Web.Internal.FetchEvent` has a process that
   # is the keeper, and that also does other work for the exchange.
 
   alias Web.Promise

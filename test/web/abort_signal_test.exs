@@ -372,6 +372,41 @@ defmodule Web.AbortSignalTest do
     assert Web.AbortSignal.reason(controller.signal) == :boom
   end
 
+  test "the functions of an event target add, remove, and run the listeners" do
+    alias Web.AbortSignal
+    controller = Web.AbortController.new()
+    signal = controller.signal
+    test = self()
+    listener = fn event -> send(test, {:heard, event.type}) end
+
+    assert AbortSignal.add_event_listener(signal, "abort", listener) == signal
+    assert AbortSignal.add_event_listener(signal, :custom, listener, once: true) == signal
+    assert {^signal, true} = AbortSignal.dispatch_event(signal, Web.Event.new("custom"))
+    assert_received {:heard, "custom"}
+    assert {^signal, true} = AbortSignal.dispatch_event(signal, Web.Event.new("custom"))
+    refute_received {:heard, "custom"}
+
+    # An event of the caller does not abort the signal.
+    assert {^signal, true} = AbortSignal.dispatch_event(signal, Web.Event.new("abort"))
+    assert_received {:heard, "abort"}
+    refute AbortSignal.aborted?(signal)
+
+    # The capture is a part of the identity of a listener.
+    assert AbortSignal.remove_event_listener(signal, "abort", listener, true) == signal
+    AbortSignal.dispatch_event(signal, Web.Event.new("abort"))
+    assert_received {:heard, "abort"}
+    assert AbortSignal.remove_event_listener(signal, "abort", listener) == signal
+
+    AbortSignal.add_event_listener(signal, "abort", fn -> send(test, :no_argument) end)
+    Web.AbortController.abort(controller)
+    assert_received :no_argument
+    refute_received {:heard, "abort"}
+
+    # A signal that aborted takes no listener.
+    assert AbortSignal.add_event_listener(signal, "abort", listener) == signal
+    refute_received {:heard, _type}
+  end
+
   # Waits for the message of the abort, or for the stop of the process of
   # the signal.
   defp wait_for_abort({:error, :aborted} = result), do: result

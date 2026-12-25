@@ -57,7 +57,7 @@ defmodule Web.Dispatcher.HTTP.ServiceWorker do
     codings: []
   }
 
-  @typedoc "The handler, and the list `$callers` of its process."
+  @typedoc "The handler, and the list `$callers` of the process that called `fetch`."
   @type worker :: {module() | function(), [pid()]}
 
   @doc """
@@ -68,8 +68,7 @@ defmodule Web.Dispatcher.HTTP.ServiceWorker do
   def worker do
     if handler = Web.Application.service_worker() do
       callers = FetchEvent.callers()
-      library = Process.whereis(Web.Supervisor)
-      if library not in callers, do: {handler, callers ++ [library]}
+      if not FetchEvent.worker?(callers), do: {handler, callers}
     end
   end
 
@@ -86,9 +85,9 @@ defmodule Web.Dispatcher.HTTP.ServiceWorker do
       FetchEvent.start(%{
         handler: handler,
         request: fn signal, _keeper -> worker_request(clone, signal) end,
-        info: %{},
+        info: %{client_id: client(callers)},
         head: &%{&1 | body: nil},
-        context: {callers, Logger.metadata()}
+        context: FetchEvent.worker_context({callers, Logger.metadata()})
       })
 
     Process.put(@state, %{
@@ -106,6 +105,10 @@ defmodule Web.Dispatcher.HTTP.ServiceWorker do
 
     request
   end
+
+  # The client of the request: the first process of the list of callers. The
+  # other ones do its work, for example a `Task` or a promise.
+  defp client(callers), do: List.last(callers)
 
   # A clone of a stream body has a process. Its owner is the process of the
   # request, not the owner of the promise: a handler that does not read the

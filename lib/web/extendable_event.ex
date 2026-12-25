@@ -34,6 +34,19 @@ defmodule Web.ExtendableEvent do
 
   The field `keeper` is private.
 
+  ## The client
+
+  The field `client_id` is the attribute `clientId` of a `FetchEvent` of the
+  Standard. It tells who made the request of an event `fetch`:
+
+    * the pid of the process that called `Web.fetch/2`, for the handler of the
+      setting `:service_worker`: see "The service worker" in `Web.fetch/2`. A
+      `Task`, a promise, a stream, or a timer does the work of a different
+      process: the client is that process, which started the work;
+    * `nil` for a request from outside, which has no client on the node. The
+      Standard has the empty string, which is false in JavaScript, as `nil` is
+      here.
+
   ## The lifetime of the work
 
   A promise stops when its owner stops (see "Lifetime" in `Web.Promise`),
@@ -94,6 +107,7 @@ defmodule Web.ExtendableEvent do
             remote_address: nil,
             local_address: nil,
             alpn: nil,
+            client_id: nil,
             target: nil,
             current_target: nil,
             bubbles: false,
@@ -105,14 +119,16 @@ defmodule Web.ExtendableEvent do
             keeper: nil
 
   @typedoc """
-  An event that work can extend. The fields are the fields of `Web.Event`,
-  and the members of the `SocketInfo`. The field `keeper` is private.
+  An event that work can extend. The fields are the fields of `Web.Event`, the
+  members of the `SocketInfo`, and `client_id`: see "The client". The field
+  `keeper` is private.
   """
   @type t :: %__MODULE__{
           type: String.t(),
           remote_address: String.t() | nil,
           local_address: String.t() | nil,
           alpn: String.t() | nil,
+          client_id: pid() | nil,
           target: term(),
           current_target: term(),
           bubbles: boolean(),

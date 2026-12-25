@@ -562,8 +562,88 @@ defmodule Web.FetchServiceWorkerTest do
       assert {:error, %TypeError{cause: :bad_port}} = outcome(Web.fetch("https://api.test:25/"))
     end
 
-    # The list `$callers` of a `Task`. Thus a table of a test, or Mox, finds
-    # the test of a request.
+    # `clientId` of a `FetchEvent`: the process that started the work.
+    test "the event has the client of the request", %{tracked: tracked} do
+      test = self()
+
+      put_worker(fn _request, event ->
+        send(test, {:client, event.client_id, event.remote_address})
+        Response.new("data: a\n\n", headers: %{"content-type" => "text/event-stream"})
+      end)
+
+      assert await(Web.fetch(@url)).status == 200
+      assert_receive {:client, ^test, nil}
+      # A different process is a different client.
+      spawn(fn -> send(test, {:other, self(), await(Web.fetch(@url)).status}) end)
+      assert_receive {:other, other, 200}, 5_000
+      assert_receive {:client, ^other, nil}
+      # An event source and a cache make their requests for the client.
+      source = EventSource.new(@url)
+      assert_receive {:client, ^test, nil}, 5_000
+      EventSource.close(source)
+      cache = await(CacheStorage.open("client"))
+      await(Cache.add(cache, @url))
+      assert_receive {:client, ^test, nil}
+      await(CacheStorage.delete("client"))
+      Processes.assert_stopped(tracked)
+    end
+
+    # The work of a process: a `Task`, a promise, a callback of `then`, a stream,
+    # and a timer, one in the other.
+    @works [:task, :promise, :then, :stream, :timer]
+
+    property "the client is the same for each work of a process" do
+      check all(
+              works <- list_of(member_of(@works), max_length: 5),
+              inner <- list_of(member_of(@works), max_length: 3),
+              max_runs: 40
+            ) do
+        test = self()
+
+        put_worker(fn request, event ->
+          send(test, {:client, event.client_id})
+          # The request of the handler goes to the network, thus it fails.
+          assert {:error, %TypeError{}} =
+                   work(inner, fn -> outcome(Web.fetch("http://localhost:1/")) end)
+
+          Response.new(Request.url(request))
+        end)
+
+        assert work(works, fn -> text(await(Web.fetch(@url))) end) == @url
+        assert_receive {:client, ^test}
+        refute_received {:client, _client}
+      end
+    end
+
+    defp work([], fun), do: fun.()
+    defp work([:task | rest], fun), do: Task.await(Task.async(fn -> work(rest, fun) end))
+
+    defp work([:promise | rest], fun),
+      do: await(Promise.new(fn resolve, _reject -> resolve.(work(rest, fun)) end))
+
+    defp work([:then | rest], fun),
+      do: await(Promise.then(Promise.resolve(1), fn _value -> work(rest, fun) end))
+
+    defp work([:stream | rest], fun) do
+      pull = fn controller ->
+        ReadableStreamDefaultController.enqueue(controller, {:value, work(rest, fun)})
+        ReadableStreamDefaultController.close(controller)
+      end
+
+      [{:value, value}] = Enum.to_list(ReadableStream.new(%{pull: pull}))
+      value
+    end
+
+    defp work([:timer | rest], fun) do
+      executor = fn resolve, _reject ->
+        _timer = Web.set_timeout(fn -> resolve.(work(rest, fun)) end, 0)
+        :ok
+      end
+
+      await(Promise.new(executor))
+    end
+
+    # The list `$callers` of a `Task`: thus Mox finds the test of a request.
     test "the handler has the list of the callers and the metadata of the fetch" do
       test = self()
       :logger.update_process_metadata(%{worker_trace: "r1"})
@@ -591,6 +671,104 @@ defmodule Web.FetchServiceWorkerTest do
       assert test in callers
     after
       :logger.unset_process_metadata()
+    end
+  end
+
+  # A service worker also gets the requests from outside. The plug `Web` with
+  # no handler gives them to it.
+  describe "the plug with no handler" do
+    defp call(options, method \\ :get, url \\ "/items", body \\ nil),
+      do: Web.call(Plug.Test.conn(method, url, body), Web.init(options))
+
+    test "the handler of the setting gets the requests of the plug and of fetch",
+         %{tracked: tracked} do
+      put_worker(fn request, event ->
+        from = if event.client_id, do: "inside", else: "outside"
+        Response.new("#{from} #{URL.pathname(URL.new(Request.url(request)))}", status: 201)
+      end)
+
+      conn = call([])
+      assert {conn.status, conn.resp_body, conn.halted} == {201, "outside /items", true}
+      assert text(await(Web.fetch(@url))) == "inside /items"
+      Processes.assert_stopped(tracked)
+    end
+
+    test "a server of Plug needs only the name Web" do
+      put_worker(fn _request, event -> Response.json([event.client_id == nil, event.alpn]) end)
+      {:ok, server} = BanditServer.start_link(plug: Web, port: 0, startup_log: false)
+      {:ok, {_address, port}} = ThousandIsland.listener_info(server)
+      # A `Web.fetch/2` of the test would go to the handler with no network.
+      {:ok, socket} = :gen_tcp.connect(~c"localhost", port, [:binary, active: false])
+      :ok = :gen_tcp.send(socket, "GET / HTTP/1.1\r\nhost: a.test\r\nconnection: close\r\n\r\n")
+      assert read_all(socket) =~ "[true,null]"
+    end
+
+    defp read_all(socket, text \\ "") do
+      case :gen_tcp.recv(socket, 0, 5_000) do
+        {:ok, bytes} -> read_all(socket, text <> bytes)
+        {:error, :closed} -> text
+      end
+    end
+
+    # The next plug, and never the network: the server is not a proxy.
+    test "nil gives the conn to the next plug", %{tracked: tracked, base: base} do
+      put_worker(fn _request, _event -> nil end)
+      conn = call([], :get, base <> "/plain")
+      assert {conn.state, conn.halted} == {:unset, false}
+      Processes.assert_stopped(tracked)
+    end
+
+    test "a fetch of the handler goes to the network", %{base: base, tracked: tracked} do
+      test = self()
+
+      put_worker(fn
+        _request, %{client_id: nil} = event ->
+          late = Promise.then(Web.fetch(base <> "/after"), &send(test, {:after, text(&1)}))
+          ExtendableEvent.wait_until(event, late)
+          works = [:task, :promise, :stream]
+          Response.new(work(works, fn -> text(await(Web.fetch(base <> "/plain"))) end))
+
+        _request, _event ->
+          Response.new("the handler again")
+      end)
+
+      assert call([]).resp_body == "network GET /plain "
+      assert_receive {:after, "network GET /after "}, 5_000
+      Processes.assert_stopped(tracked)
+    end
+
+    # A handler in the options is not the service worker: its requests go to
+    # the setting.
+    test "a fetch of a handler in the options goes to the setting" do
+      test = self()
+
+      put_worker(fn _request, event -> Response.new("worker #{event.client_id == test}") end)
+
+      conn = call(fn _request, _event -> Response.new(text(await(Web.fetch(@url)))) end)
+      assert conn.resp_body == "worker true"
+    end
+
+    test "the option :max_body_size is for the handler of the setting" do
+      put_worker(fn request, _event ->
+        case outcome(Request.text(request)) do
+          {:ok, text} -> Response.new(text)
+          {:error, %TypeError{}} -> Response.new("Content Too Large", status: 413)
+        end
+      end)
+
+      assert call([max_body_size: 3], :post, "/", "abc").resp_body == "abc"
+      assert call([max_body_size: 3], :post, "/", "abcd").status == 413
+    end
+
+    test "no handler in the options and in the setting is an error" do
+      Application.delete_env(:web, :service_worker)
+      options = Web.init([])
+
+      for method <- [:get, :trace] do
+        assert_raise ArgumentError, ~r/no handler.*plug Web, MyApp.*:service_worker/, fn ->
+          call(options, method)
+        end
+      end
     end
   end
 

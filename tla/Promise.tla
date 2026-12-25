@@ -70,7 +70,13 @@ Init ==
 
 \* The executor, or a different process, settles the promise. Each client
 \* that waits gets the outcome. The design makes no report at this time. A
-\* rejection after the stop of the owner sets the field "handled".
+\* rejection after the stop of the owner sets the field "handled". The process
+\* looks at the owner before it tells the watcher: the watcher can stop the
+\* owner at once. With the bug "tell_before_look", the owner can stop between
+\* these two steps.
+OwnerAtLook ==
+    IF Bug = "tell_before_look" /\ watcher = "waits" THEN {owner_alive, FALSE} ELSE {owner_alive}
+
 Settle(o) ==
     /\ alive
     /\ status = "pending"
@@ -79,12 +85,13 @@ Settle(o) ==
     /\ waiting' = {}
     /\ delivered' = (waiting # {})
     /\ late' = (o = "rejected" /\ ~owner_alive)
-    /\ flag' = (flag \/ (o = "rejected" /\ ~owner_alive /\ Bug # "report_late"))
+    /\ owner_alive' \in OwnerAtLook
+    /\ flag' = (flag \/ (o = "rejected" /\ ~owner_alive' /\ Bug # "report_late"))
     /\ reports' = IF Bug = "report_at_reject" /\ o = "rejected" /\ waiting = {}
                      THEN reports + 1
                      ELSE reports
     /\ watcher' = IF Bug = "watcher_not_told" THEN watcher ELSE Told
-    /\ UNCHANGED <<alive, owner_alive, handled, cause>>
+    /\ UNCHANGED <<alive, handled, cause>>
 
 \* A settlement after the first one has no effect. A settlement of a promise
 \* that stopped has no effect.

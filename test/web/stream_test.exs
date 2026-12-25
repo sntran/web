@@ -86,6 +86,7 @@ defmodule Web.StreamTest do
   alias Web.ReadableStreamBYOBReader
   alias Web.ReadableStreamDefaultReader
   alias Web.Test.Poll
+  alias Web.Test.Signals
   alias Web.Test.StreamEngine
   alias Web.TransformStream
   alias Web.TypeError
@@ -138,12 +139,8 @@ defmodule Web.StreamTest do
     end
 
     test "init forwards ambient aborts for signals that abort during subscription" do
-      pid = spawn(fn -> :ok end)
-      ref = Process.monitor(pid)
-      assert_receive {:DOWN, ^ref, :process, ^pid, reason}
-      assert reason in [:normal, :noproc]
-
-      signal = %Web.AbortSignal{pid: pid, ref: make_ref()}
+      signal = Web.AbortController.new().signal
+      _pid = Signals.fake_process(signal, fn :subscribe -> :stop end)
 
       assert {:ok, :readable, %Web.Stream{}, _actions} =
                Web.Stream.init({UsingMacroStream, [], %{ambient_signal: signal}, self()})

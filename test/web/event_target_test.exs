@@ -6,12 +6,12 @@ defmodule Web.EventTargetTest do
 
   import ExUnit.CaptureLog
 
-  alias Web.AbortSignal.Reasons
   alias Web.AsyncContext.Snapshot
   alias Web.Internal.EventTarget.Dispatch
   alias Web.Internal.EventTarget.Listeners
   alias Web.Internal.EventTarget.Runner
   alias Web.Internal.EventTarget.Store
+  alias Web.Test.LazyProcess
   alias Web.Test.ReportForwarder
   alias Web.Test.Signals
 
@@ -202,7 +202,7 @@ defmodule Web.EventTargetTest do
 
     test "a signal that aborts after the check of the add removes the listener" do
       system = start_runner()
-      signal = %Web.AbortSignal{pid: spawn_link(&late_abort_signal/0), ref: make_ref()}
+      signal = Signals.aborts_in_add(:aborted)
 
       add(system, "x", fn -> :ok end, %{signal: signal})
       assert Listeners.entries(:sys.get_state(system.store).listeners) == []
@@ -215,7 +215,8 @@ defmodule Web.EventTargetTest do
       add(system, "x", callback, %{signal: controller.signal})
       add(system, "x", callback, %{signal: controller.signal})
       assert [_listener] = Listeners.entries(:sys.get_state(system.store).listeners)
-      assert [_algorithm] = :gb_trees.values(:sys.get_state(controller.signal.pid).algorithms)
+      algorithms = LazyProcess.state(controller.signal).algorithms
+      assert [_algorithm] = :gb_trees.values(algorithms)
     end
 
     # An adder that stops in the add: the signal aborts after the add of
@@ -223,8 +224,7 @@ defmodule Web.EventTargetTest do
     # the add. The store reads the signal at the add, and adds no listener.
     test "a signal that aborts in the add of an adder that stops adds no listener" do
       system = start_runner()
-      ref = make_ref()
-      signal = %Web.AbortSignal{pid: spawn_link(fn -> marking_signal(ref) end), ref: ref}
+      signal = Signals.aborts_in_add(:ok)
       add? = &match?({:"$gen_call", _from, {:listeners, {:add, "x", _, _, _}}}, &1)
 
       # The store gets the add while it does not run: the adder waits for
@@ -282,37 +282,5 @@ defmodule Web.EventTargetTest do
     assert_received 2
     refute_received 2
     refute_received 1
-  end
-
-  # A signal that is not aborted at the check of the add, and that aborts
-  # in the add of its abort algorithm: the reason is in the store of the
-  # reasons before the answer.
-  defp marking_signal(ref) do
-    receive do
-      {:"$gen_call", from, {:add_algorithm, _algorithm, _owner, _token}} ->
-        :ok = Reasons.put(ref, :late)
-        GenServer.reply(from, :ok)
-        marking_signal(ref)
-
-      {:"$gen_cast", {:remove_algorithm, _token}} ->
-        marking_signal(ref)
-    end
-  end
-
-  # A signal that is not aborted at the check of the add, and that aborted
-  # when the store asks for its abort algorithm.
-  defp late_abort_signal do
-    receive do
-      {:"$gen_call", from, :subscribe} ->
-        GenServer.reply(from, {:ok, make_ref()})
-        late_abort_signal()
-
-      {:"$gen_cast", {:unsubscribe, _pid, _token}} ->
-        late_abort_signal()
-
-      {:"$gen_call", from, {:add_algorithm, _algorithm, _owner, _token}} ->
-        GenServer.reply(from, :aborted)
-        late_abort_signal()
-    end
   end
 end

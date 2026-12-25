@@ -1019,9 +1019,8 @@ defmodule Web.Internal.LazyStream do
 
   defp check_signal(%{signal: nil}), do: :ok
 
-  # The check makes a call to the process of the signal. The conformance
-  # test of `tla/LazyStream.tla` holds that call to stop a starter at a
-  # known step.
+  # The conformance test of `tla/LazyStream.tla` holds the read of the signal
+  # to stop a starter at a known step.
   defp check_signal(%{signal: signal}) do
     AbortSignal.check!(signal)
   catch

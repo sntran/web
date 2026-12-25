@@ -3985,7 +3985,8 @@ defmodule Web.Stream do
   # the abort, thus this step has no effect then. A later public abort does
   # not ask for the state of the stream.
   defp abort_signal(%{abort_controller: %Web.AbortController{} = controller} = data, reason) do
-    :ok = Web.AbortSignal.__signal_abort_later__(controller, reason)
+    monitor = Web.AbortSignal.__signal_abort_later__(controller, reason)
+    Process.demonitor(monitor, [:flush])
     Process.delete(@abort_signal_key)
     data
   end
@@ -5935,8 +5936,7 @@ defmodule Web.Stream do
         subscription
 
       {:error, :aborted} ->
-        reason = AbortSignal.reason(signal) || AbortSignal.default_reason()
-        send(self(), {:ambient_signal_abort, reason})
+        send(self(), {:ambient_signal_abort, AbortSignal.__end_reason__(signal)})
         nil
     end
   end

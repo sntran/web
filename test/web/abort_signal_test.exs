@@ -3,6 +3,54 @@ defmodule Web.AbortSignalTest do
 
   import Web.Test.Dynamic, only: [dynamic: 1]
 
+  alias Web.Test.Poll
+  alias Web.Test.Signals
+
+  # The steps "signal abort" of the DOM Standard: with the reason
+  # `undefined`, the reason is a new "AbortError". The value `false` is a
+  # reason.
+  test "an abort with the reason nil gives an AbortError" do
+    error = Web.DOMException.abort_error()
+    controller = Web.AbortController.new()
+    test = self()
+
+    Web.EventTarget.add_event_listener(controller.signal, "abort", fn event ->
+      send(test, {:reason, Web.AbortSignal.reason(event.target)})
+    end)
+
+    assert :ok = Web.AbortController.abort(controller, nil)
+    assert_received {:reason, ^error}
+    assert Web.AbortSignal.reason(controller.signal) == error
+    assert %{aborted: true, reason: ^error} = Web.AbortSignal.abort(nil)
+
+    controller = Web.AbortController.new()
+    assert :ok = Web.AbortController.abort(controller, false)
+    assert Web.AbortSignal.reason(controller.signal) == false
+    assert %{aborted: true, reason: false} = Web.AbortSignal.abort(false)
+  end
+
+  # The controller of a writable stream aborts its signal with the reason
+  # of the abort of the stream.
+  test "the abort of a writable stream with no reason gives an AbortError" do
+    for first_read <- [:before, :after] do
+      test = self()
+
+      stream =
+        Web.WritableStream.new(%{
+          start: fn controller -> send(test, {:controller, controller}) end
+        })
+
+      assert_receive {:controller, controller}
+
+      if first_read == :before,
+        do: refute(Web.WritableStreamDefaultController.signal(controller).aborted)
+
+      Web.WritableStream.abort(stream)
+      signal = Web.WritableStreamDefaultController.signal(controller)
+      assert Web.AbortSignal.reason(signal) == Web.DOMException.abort_error()
+    end
+  end
+
   test "token subscriptions handle abort messages and idle checks" do
     assert :ok = Web.AbortSignal.receive_abort(%{type: :token, token: :token}, 0, true)
 
@@ -52,6 +100,13 @@ defmodule Web.AbortSignalTest do
              Web.AbortSignal.receive_abort(token_subscription, 0, true)
   end
 
+  test "check!/1 throws the default reason for a process that stopped" do
+    {pid, monitor} = spawn_monitor(fn -> :ok end)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}
+
+    assert catch_throw(Web.AbortSignal.check!(pid)) == {:abort, Web.DOMException.abort_error()}
+  end
+
   test "check!/1 throws custom token abort reasons" do
     send(self(), {:abort, :token, :token_abort})
 
@@ -68,12 +123,9 @@ defmodule Web.AbortSignalTest do
     assert :ok = Web.AbortSignal.unsubscribe(subscription)
   end
 
-  test "subscribe returns aborted when given a live pid that is not a signal server" do
-    # The process does not answer the call of subscribe/1. The sleep is part
-    # of the scenario: the process stops after it, and then the call ends.
-    pid = spawn(fn -> Process.sleep(100) end)
-    signal = %Web.AbortSignal{pid: pid, ref: make_ref()}
-
+  test "a subscription to a signal whose process stops in the call is aborted" do
+    signal = Web.AbortController.new().signal
+    _pid = Signals.fake_process(signal, fn :subscribe -> :stop end)
     assert {:error, :aborted} = Web.AbortSignal.subscribe(signal)
   end
 
@@ -87,8 +139,7 @@ defmodule Web.AbortSignalTest do
 
   test "timeout/1 gives a TimeoutError, as the DOM Standard specifies" do
     signal = Web.AbortSignal.timeout(1)
-    # The process of the signal stops when the time limit aborts it.
-    assert_down(signal.pid)
+    Poll.eventually(fn -> Web.AbortSignal.aborted?(signal) end)
 
     assert %Web.DOMException{name: "TimeoutError", message: "signal timed out", code: 23} =
              Web.AbortSignal.reason(signal)
@@ -98,7 +149,7 @@ defmodule Web.AbortSignalTest do
     # A float is truncated: -0.5 and 0.9 become 0.
     for ms <- [-0.5, 0.9] do
       signal = Web.AbortSignal.timeout(ms)
-      assert_down(signal.pid)
+      Poll.eventually(fn -> Web.AbortSignal.aborted?(signal) end)
       assert %Web.DOMException{name: "TimeoutError"} = Web.AbortSignal.reason(signal)
     end
 
@@ -230,23 +281,6 @@ defmodule Web.AbortSignalTest do
     assert Web.AbortSignal.any([]) |> Web.AbortSignal.aborted?() == false
   end
 
-  test "handle_info ignores stale subscriber down messages" do
-    monitor_ref = make_ref()
-    other_ref = make_ref()
-    state = %{ref: make_ref(), subscribers: %{self() => {other_ref, 1}}}
-
-    assert {:noreply, ^state} =
-             Web.AbortSignal.handle_info({:DOWN, monitor_ref, :process, self(), :normal}, state)
-  end
-
-  test "handle_info removes matching subscribers on down" do
-    monitor_ref = make_ref()
-    state = %{ref: make_ref(), subscribers: %{self() => {monitor_ref, 1}}}
-
-    assert {:noreply, %{subscribers: %{}}} =
-             Web.AbortSignal.handle_info({:DOWN, monitor_ref, :process, self(), :normal}, state)
-  end
-
   test "receive_abort/3 gives the reason of a token abort" do
     token_subscription = %{type: :token, token: :token}
     send(self(), {:abort, :token, :boom})
@@ -323,23 +357,19 @@ defmodule Web.AbortSignalTest do
     assert :ok = Web.AbortSignal.unsubscribe(pid_subscription)
   end
 
-  test "AbortController.abort/2 tolerates a process exiting during the synchronous abort call" do
-    pid =
-      spawn(fn ->
-        receive do
-          {:"$gen_call", _from, {:abort, _key, _reason}} ->
-            exit(:not_a_genserver)
-        end
+  test "AbortController.abort/2 permits a stop of the process of the signal in its call" do
+    controller = Web.AbortController.new()
+    test = self()
+
+    _pid =
+      Signals.fake_process(controller.signal, fn {:abort_steps, aborter} ->
+        send(test, {:steps, aborter})
+        :stop
       end)
 
-    controller = %Web.AbortController{signal: %Web.AbortSignal{pid: pid}}
-
     assert :ok = Web.AbortController.abort(controller, :boom)
-  end
-
-  defp assert_down(pid) do
-    monitor = Process.monitor(pid)
-    assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}, 1_000
+    assert_received {:steps, ^test}
+    assert Web.AbortSignal.reason(controller.signal) == :boom
   end
 
   # Waits for the message of the abort, or for the stop of the process of

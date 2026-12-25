@@ -172,8 +172,8 @@ defmodule Web.WPT.DOM.AbortEventTest do
   end
 
   # The library: `Web.AbortController.abort(controller, nil)` gives the
-  # reason `AbortError` DOMException. The store of the reasons reads `nil`
-  # as "no reason". (`Web.AbortSignal.abort(nil)` keeps the reason `nil`.)
+  # reason `AbortError` DOMException. Elixir has one value for `undefined`
+  # and `null`, and the library reads this reason as `undefined`.
   # The DOM Standard, "signal abort", step 2: "Set signal's abort reason to
   # reason if it is given; otherwise to a new "AbortError" DOMException".
   # Here the reason is given, and it is `nil`.

@@ -2,7 +2,7 @@ defmodule Web.TLA.ListenerSignalConformanceTest do
   # Compares the abort algorithms of the listeners with a signal with the
   # specification `tla/ListenerSignal.tla` (audit M-11).
   #
-  # The signal S is the lazy signal of `Web.AbortSignal.any/1` with one
+  # The signal S is the signal of `Web.AbortSignal.any/1` with one
   # source. The target "t1" is a target of `Web.EventTarget.new/0`, whose
   # listener belongs to its adders. The target "t2" is a port of a message
   # channel: its listener stays until a process removes it. The adders
@@ -10,7 +10,7 @@ defmodule Web.TLA.ListenerSignalConformanceTest do
   #
   # The property makes a random list of commands: an add, a remove by a
   # different process, the stop of an adder, the stop of a target, the
-  # abort, and the end of the linger time of the process of S. The test
+  # abort, and the stop of the process of S with no use. The test
   # does each command on the real system and on the specification. Then
   # the specification does the steps that the processes do with no command
   # (the messages to S and to the stores), and the test compares the two
@@ -35,6 +35,7 @@ defmodule Web.TLA.ListenerSignalConformanceTest do
   alias Web.EventTarget
   alias Web.Internal.EventTarget.Store
   alias Web.Internal.MessageTarget
+  alias Web.Test.LazyProcess
   alias Web.Test.Signals
   alias Web.Test.SpecModel
 
@@ -346,7 +347,7 @@ defmodule Web.TLA.ListenerSignalConformanceTest do
 
   defp run(:abort, model, system) do
     if SpecModel.enabled?(model, "Abort") do
-      pid = AbortSignal.__listener_pid__(system.signal)
+      pid = LazyProcess.whereis(system.signal)
       monitor = pid && Process.monitor(pid)
       assert AbortController.abort(system.controller, :stop) == :ok
 
@@ -358,14 +359,10 @@ defmodule Web.TLA.ListenerSignalConformanceTest do
     end
   end
 
-  # The process of S with no use stops after the linger time.
+  # The process of S with no use stops.
   defp run(:wait, model, system) do
     if SpecModel.enabled?(model, "Expire") do
-      case AbortSignal.__listener_pid__(system.signal) do
-        nil -> :ok
-        pid -> assert_down(pid)
-      end
-
+      assert LazyProcess.await_stop(system.signal) == :ok
       SpecModel.step!(model, "Expire")
     else
       model
@@ -429,7 +426,7 @@ defmodule Web.TLA.ListenerSignalConformanceTest do
   # does the step when the real process stopped.
   defp follow(model, system) do
     if SpecModel.get(model, "proc") == "run" and SpecModel.enabled?(model, "Expire") and
-         AbortSignal.__listener_pid__(system.signal) == nil,
+         LazyProcess.whereis(system.signal) == nil,
        do: SpecModel.step!(model, "Expire"),
        else: model
   end
@@ -488,7 +485,7 @@ defmodule Web.TLA.ListenerSignalConformanceTest do
   end
 
   defp real_state(system) do
-    pid = AbortSignal.__listener_pid__(system.signal)
+    pid = LazyProcess.whereis(system.signal)
     signal = pid && get_state(pid)
     tokens = if signal, do: signal.algorithm_tokens, else: %{}
     talive = Map.new(@targets, &{&1, Process.alive?(system.stores[&1])})

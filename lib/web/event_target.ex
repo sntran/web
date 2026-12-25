@@ -41,8 +41,9 @@ defmodule Web.EventTarget do
   that added it. A process that adds a listener with the same type,
   callback, and capture does not add it again, but the listener then also
   belongs to that process. A listener goes away when each process that it
-  belongs to stopped. A target
-  of `new/0` is a small process. It stops when the process that made it
+  belongs to stopped.
+
+  A target of `new/0` is a small process. It stops when the process that made it
   stopped and it has no listener, after the linger time
   (`config :web, linger: ms`).
 
@@ -55,8 +56,7 @@ defmodule Web.EventTarget do
   also the remove of a listener with the option `:once` when it runs, and
   the remove when each process that the listener belongs to stopped. The
   stop of the target also removes it. Thus a signal that lives for a long
-  time, or the process of a lazy signal (see `Web.AbortSignal`), keeps
-  nothing for the listeners that went away. The abort of the signal
+  time keeps nothing for the listeners that went away. The abort of the signal
   removes the listener while it is on the target, also when the process
   that added it stopped and a different process keeps the listener.
 

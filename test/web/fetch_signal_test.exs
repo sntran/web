@@ -2,6 +2,9 @@ defmodule Web.FetchSignalTest do
   use ExUnit.Case, async: true
   import Web, only: [await: 1]
 
+  alias Web.Test.LazyProcess
+  alias Web.Test.Signals
+
   defmodule SlowDispatcher do
     @behaviour Web.Dispatcher
 
@@ -66,19 +69,6 @@ defmodule Web.FetchSignalTest do
     end
   end
 
-  test "abort controller creates a signal and abort stops it" do
-    controller = Web.AbortController.new()
-    assert %Web.AbortSignal{} = controller.signal
-    assert Process.alive?(controller.signal.pid)
-
-    monitor = Process.monitor(controller.signal.pid)
-
-    assert :ok = Web.AbortController.abort(controller, :boom)
-    # The process of the signal stops after its answer to the abort.
-    assert_receive {:DOWN, ^monitor, :process, _pid, _reason}, 1_000
-    refute Process.alive?(controller.signal.pid)
-  end
-
   test "fetch rejects with TypeError for a signal that is not an AbortSignal" do
     # The member `signal` of `RequestInit` has the type `AbortSignal?` in
     # the Fetch Standard.
@@ -93,16 +83,6 @@ defmodule Web.FetchSignalTest do
     refute_received :dispatcher_called
   end
 
-  test "fetch rejects when the process of the signal stopped before the fetch" do
-    controller = Web.AbortController.new()
-    monitor = Process.monitor(controller.signal.pid)
-    Process.exit(controller.signal.pid, :kill)
-    assert_receive {:DOWN, ^monitor, :process, _pid, _reason}, 1_000
-
-    req = slow("mock://slow", signal: controller.signal)
-    assert %Web.DOMException{name: "AbortError"} = catch_exit(await(Web.fetch(req)))
-  end
-
   test "fetch aborts when the process of the signal stops during http header I/O" do
     server = SilentHTTPServer.start_link()
     server_pid = server.pid
@@ -112,7 +92,7 @@ defmodule Web.FetchSignalTest do
 
     # The client sent the request, and waits for the response headers.
     assert_receive {:request_read, ^server_pid}, 5_000
-    Process.exit(controller.signal.pid, :kill)
+    Signals.exit_process(controller.signal)
 
     assert %Web.DOMException{name: "AbortError"} = catch_exit(await(promise))
     Process.exit(server.pid, :kill)
@@ -203,7 +183,6 @@ defmodule Web.FetchSignalTest do
     server = SilentHTTPServer.start_link()
     server_pid = server.pid
     controller = Web.AbortController.new()
-    monitor = Process.monitor(controller.signal.pid)
 
     promise = Web.fetch("http://localhost:#{server.port}/slow", signal: controller.signal)
 
@@ -212,9 +191,8 @@ defmodule Web.FetchSignalTest do
     assert :ok = Web.AbortController.abort(controller, :timeout)
     assert catch_exit(await(promise)) in [:aborted, :timeout]
 
-    # The process of the signal stops after its answer to the abort.
-    assert_receive {:DOWN, ^monitor, :process, _pid, _reason}, 1_000
-    refute Process.alive?(controller.signal.pid)
+    # The process of the signal stops after the steps of the abort.
+    assert LazyProcess.await_stop(controller.signal) == :ok
     Process.exit(server.pid, :kill)
   end
 

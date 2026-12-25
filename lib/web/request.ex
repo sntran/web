@@ -63,9 +63,8 @@ defmodule Web.Request do
   the new request does not follow the signal of the input request. An
   option `:signal` that is not given keeps that signal.
 
-  The signal of a request has no process until an operation needs one,
-  such as a listener: see "Lazy signals" in `Web.AbortSignal`.
-  Thus a request and `Web.fetch/2` start no process for it.
+  The signal of a request has a process only while something waits for its
+  abort, such as a listener: see "The lifetime" in `Web.AbortSignal`.
 
       iex> controller = Web.AbortController.new()
       iex> request = Web.Request.new("https://example.com", signal: controller.signal)

@@ -1,27 +1,18 @@
 ------------------------------- MODULE LazyAny -------------------------------
-(* The signal L of AbortSignal.any/1 with two sources, a and b. L is a     *)
-(* lazy signal (see LazySignal.tla): it has no process until an operation  *)
-(* needs one, and a read of L reads its sources.                           *)
-(*                                                                          *)
-(* The reason. L has the reason of the source that aborted first, as the   *)
-(* steps "signal abort" of the DOM Standard specify. Each source puts its  *)
-(* reason in the store of the reasons before its abort, and the store      *)
-(* gives each row a larger order than each row before it. A source whose   *)
-(* process stops with no abort (it has no use) also puts a row: the        *)
-(* default reason. A row goes away after the linger time, when its         *)
-(* process stopped. A read of L takes the reason of the row with the       *)
-(* smallest order. A source whose process stopped with no row aborted      *)
-(* before each row: its row went away. Its reason is the default reason.   *)
-(* The process of L takes the same reason when a source marks it.          *)
+(* The signal L of AbortSignal.any/1 with two sources, a and b, which are  *)
+(* the signals of two controllers. L has no process until an operation     *)
+(* needs one (see LazySignal.tla), and the same is true for a and b (see   *)
+(* AbortSignal.tla).                                                        *)
 (*                                                                          *)
 (* The process. A copy of L adds a listener: with no live process of L,  *)
 (* a new process starts. In its start, the process adds itself to the      *)
-(* dependent signals of each source, in the sequence a, b. A process that  *)
-(* finds a source aborted stops at once. The copy removes its listener     *)
-(* later, and can add a new one. The process stops when it has no listener *)
-(* and the copy does not wait for it, also while the process that made L   *)
-(* is alive: the next operation starts a new process. A source removes a   *)
-(* process that stopped from its list.                                     *)
+(* dependent signals of each source, in the sequence a, b: a source with   *)
+(* no process gets one. A process that finds a source aborted stops at     *)
+(* once. The copy removes its listener later, and can add a new one. The   *)
+(* process stops when it has no listener and the copy does not wait for    *)
+(* it, also while the process that made L is alive: the next operation     *)
+(* starts a new process. A source removes a process that stopped from its  *)
+(* list, and the process of a source with an empty list stops.             *)
 (*                                                                          *)
 (* The sequence. Each source keeps its dependent signals in the sequence   *)
 (* in which the signals were made. The signal E of AbortSignal.any/1, with *)
@@ -29,12 +20,19 @@
 (* different time. Thus a source fires the event "abort" at L before E,    *)
 (* also when the process of L starts after the process of E.               *)
 (*                                                                          *)
-(* The abort of a source marks its dependent signals one at a time: the    *)
-(* call to a process waits for the end of its start. A start waits for the *)
-(* answer of a source that marks. When each process adds itself in the     *)
-(* same sequence of sources, no two of them wait for each other. The       *)
-(* events then fire in the sequence of the marks, and each marked process  *)
-(* stops when the steps of the abort end.                                  *)
+(* The abort. The state of a source changes first: each read finds the     *)
+(* abort from that time. Then the process of the source marks its          *)
+(* dependent signals one at a time: the call to a process waits for the    *)
+(* end of its start. A start waits for the answer of a source that marks.  *)
+(* When each process adds itself in the same sequence of sources, no two   *)
+(* of them wait for each other. The events then fire in the sequence of    *)
+(* the marks, and each marked process stops when the steps of the abort    *)
+(* end.                                                                     *)
+(*                                                                          *)
+(* The reason. L has the reason of the source that aborted first: a read   *)
+(* finds that source (see AbortOrder.tla). The process of L takes the same *)
+(* reason when a source marks it: the source that aborted first is         *)
+(* possibly not the source that marks it first.                             *)
 (*                                                                          *)
 (* The constant Bug is "none" for the design. Each other value removes one *)
 (* rule of the design.                                                      *)
@@ -45,13 +43,8 @@ CONSTANTS
     Bug         \* "none", or the name of a rule to remove
 
 VARIABLES
-    alive,      \* alive[s]: TRUE while the process of source s is alive
-    row,        \* row[s]: the order of the row of source s in the store,
-                \* or 0 for no row
-    why,        \* why[s]: the reason in the row of source s: s, or
-                \* "default"
-    next,       \* the order of the next row
-    first,      \* the reason of the first abort of a source, or "none"
+    order,      \* order[s]: the order of the abort of source s, or 0
+    alive,      \* alive[s]: TRUE while source s has a process
     use,        \* the operation of the copy: "none", "want", "wait", or
                 \* "listener"
     lgen,       \* the process that the copy uses, or 0
@@ -64,32 +57,29 @@ VARIABLES
     eadded,     \* the sources that the process of E added itself to
     deps,       \* deps[s]: the dependent signals of source s, in their
                 \* sequence: 0 is E, and g > 0 is process g of L
+    seen,       \* seen[s]: TRUE after the process of s knows the abort
     marking,    \* marking[s]: the dependents that the abort of source s
                 \* did not mark yet
     marked,     \* marked[s]: the dependents that the abort of source s
                 \* marked
     log         \* log[s]: the events that the abort of source s fired
 
-vars == <<alive, row, why, next, first, use, lgen, pstate, added, preason, e,
-          eadded, deps, marking, marked, log>>
+vars == <<order, alive, use, lgen, pstate, added, preason, e, eadded, deps, seen,
+          marking, marked, log>>
 
 Sources == {"a", "b"}
-\* The sequence of the pids of the sources.
+\* The sequence of the references of the sources.
 Order == <<"a", "b">>
 \* The sequence in which the process of E adds itself to the sources.
 EOrder == IF Bug = "unsorted_adds" THEN <<"b", "a">> ELSE Order
 
 Gens == 1..MaxGen
-Reasons == {"none", "default"} \cup Sources
 Uses == {"none", "want", "wait", "listener"}
 States == {"none", "init", "run", "aborted", "stopped"}
 
 Init ==
-    /\ alive = [s \in Sources |-> TRUE]
-    /\ row = [s \in Sources |-> 0]
-    /\ why = [s \in Sources |-> "none"]
-    /\ next = 1
-    /\ first = "none"
+    /\ order = [s \in Sources |-> 0]
+    /\ alive = [s \in Sources |-> FALSE]
     /\ use = "none"
     /\ lgen = 0
     /\ pstate = [g \in Gens |-> "none"]
@@ -98,6 +88,7 @@ Init ==
     /\ e = "none"
     /\ eadded = {}
     /\ deps = [s \in Sources |-> <<>>]
+    /\ seen = [s \in Sources |-> FALSE]
     /\ marking = [s \in Sources |-> <<>>]
     /\ marked = [s \in Sources |-> {}]
     /\ log = [s \in Sources |-> <<>>]
@@ -106,56 +97,50 @@ InSeq(q, x) == \E i \in 1..Len(q) : q[i] = x
 Without(q, x) == SelectSeq(q, LAMBDA d : d # x)
 Live(g) == pstate[g] \in {"init", "run", "aborted"}
 Started == {g \in Gens : pstate[g] # "none"}
+Aborted(s) == order[s] # 0
 
 \* A source is busy while its abort marks its dependent signals: it does
 \* not answer a different call in that time.
 Busy(s) == marking[s] # <<>>
 
-\* A source that aborted, or whose process stopped.
-Aborted(s) == row[s] # 0 \/ ~alive[s]
+\* A process that starts adds itself to source s. A source with a process
+\* that does not know its abort yet takes it: the abort marks it later. A
+\* new process of a source reads the state of the source first.
+Refuses(s) == IF alive[s] THEN seen[s] ELSE Aborted(s)
 
 \* The first source of `seq` that `done` does not have.
 NextOf(seq, done) == seq[CHOOSE i \in 1..Len(seq) :
                             seq[i] \notin done /\ \A j \in 1..(i - 1) : seq[j] \in done]
 
------------------------------------------------------------------------------
-\* The read of L
-
-NoRow(s) == ~alive[s] /\ row[s] = 0
-Rows == {s \in Sources : row[s] # 0}
-
-\* The row with the smallest order. With the bug "last_reason", the row
-\* with the largest order.
-FirstRow == CHOOSE s \in Rows :
-                \A t \in Rows : IF Bug = "last_reason" THEN row[t] <= row[s]
-                                ELSE row[s] <= row[t]
-
-\* The result of a read of L: "none" when it did not abort. With the bug
-\* "no_row_last", a source with no row comes after the rows.
-ReadReason ==
-    IF (\E s \in Sources : NoRow(s)) /\ Bug # "no_row_last" THEN "default"
-    ELSE IF Rows # {} THEN why[FirstRow]
-    ELSE IF \E s \in Sources : NoRow(s) THEN "default"
-    ELSE "none"
+\* The source that aborted first, or "none".
+FirstSource ==
+    IF \A s \in Sources : ~Aborted(s) THEN "none"
+    ELSE CHOOSE s \in Sources :
+            Aborted(s) /\ \A t \in Sources : Aborted(t) => order[s] <= order[t]
 
 -----------------------------------------------------------------------------
 \* The sources
 
-\* The abort of source s: the store gets its row, and the abort marks the
-\* dependent signals, in their sequence.
+\* The state of source s changes.
 Abort(s) ==
-    /\ alive[s] /\ row[s] = 0
-    /\ row' = [row EXCEPT ![s] = next]
-    /\ why' = [why EXCEPT ![s] = s]
-    /\ next' = next + 1
-    /\ first' = IF first = "none" THEN s ELSE first
+    /\ ~Aborted(s)
+    /\ order' = [order EXCEPT ![s] = 1 + Cardinality({t \in Sources : Aborted(t)})]
+    /\ UNCHANGED <<alive, use, lgen, pstate, added, preason, e, eadded, deps, seen,
+                   marking, marked, log>>
+
+\* The process of source s knows the abort: it marks its dependent signals,
+\* in their sequence.
+See(s) ==
+    /\ alive[s] /\ Aborted(s) /\ ~seen[s]
+    /\ seen' = [seen EXCEPT ![s] = TRUE]
     /\ marking' = [marking EXCEPT ![s] = deps[s]]
     /\ deps' = [deps EXCEPT ![s] = <<>>]
-    /\ UNCHANGED <<alive, use, lgen, pstate, added, preason, e, eadded, marked, log>>
+    /\ UNCHANGED <<order, alive, use, lgen, pstate, added, preason, e, eadded, marked,
+                   log>>
 
 \* The process of L takes the reason of the first abort. With the bug
 \* "mark_given_reason", it takes the reason of the source that marks it.
-MarkReason(s) == IF Bug = "mark_given_reason" THEN why[s] ELSE ReadReason
+MarkReason(s) == IF Bug = "mark_given_reason" THEN s ELSE FirstSource
 
 \* Source s marks its next dependent signal. The call waits while the
 \* process of the dependent signal starts. A signal that a different source
@@ -179,40 +164,29 @@ Mark(s) ==
                      ELSE UNCHANGED <<pstate, preason, marked, log>>
                /\ UNCHANGED e
     /\ marking' = [marking EXCEPT ![s] = Tail(@)]
-    /\ UNCHANGED <<alive, row, why, next, first, use, lgen, added, eadded, deps>>
+    /\ UNCHANGED <<order, alive, use, lgen, added, eadded, deps, seen>>
 
 \* The steps of the abort of source s end: the marked processes and the
 \* process of the source stop, and the other sources remove them.
 AbortEnd(s) ==
-    /\ alive[s] /\ row[s] # 0 /\ marking[s] = <<>>
+    /\ alive[s] /\ seen[s] /\ marking[s] = <<>>
     /\ alive' = [alive EXCEPT ![s] = FALSE]
+    /\ seen' = [seen EXCEPT ![s] = FALSE]
     /\ pstate' = [g \in Gens |-> IF g \in marked[s] THEN "stopped" ELSE pstate[g]]
     /\ e' = IF 0 \in marked[s] THEN "stopped" ELSE e
     /\ deps' = [t \in Sources |-> SelectSeq(deps[t], LAMBDA d : d \notin marked[s])]
     /\ marked' = [marked EXCEPT ![s] = {}]
-    /\ UNCHANGED <<row, why, next, first, use, lgen, added, preason, eadded, marking, log>>
+    /\ UNCHANGED <<order, use, lgen, added, preason, eadded, marking, log>>
 
-\* The process of source s has no use: its owner stopped, and no signal
-\* depends on it. It stops with no abort. The store gets the default
-\* reason first. With the bug "no_stop_row", it gets no row.
-StopUnused(s) ==
-    /\ alive[s] /\ row[s] = 0 /\ deps[s] = <<>>
+\* The process of source s has no use: no signal depends on it. The next
+\* add starts a new one.
+SourceUnused(s) == alive[s] /\ ~seen[s] /\ deps[s] = <<>>
+
+SourceStop(s) ==
+    /\ SourceUnused(s) /\ Bug # "keep_source"
     /\ alive' = [alive EXCEPT ![s] = FALSE]
-    /\ IF Bug = "no_stop_row"
-          THEN UNCHANGED <<row, why, next>>
-          ELSE /\ row' = [row EXCEPT ![s] = next]
-               /\ why' = [why EXCEPT ![s] = "default"]
-               /\ next' = next + 1
-    /\ first' = IF first = "none" THEN "default" ELSE first
-    /\ UNCHANGED <<use, lgen, pstate, added, preason, e, eadded, deps, marking, marked,
-                   log>>
-
-\* The linger time of a row is complete, after its process stopped.
-RowExpire(s) ==
-    /\ ~alive[s] /\ row[s] # 0
-    /\ row' = [row EXCEPT ![s] = 0]
-    /\ UNCHANGED <<alive, why, next, first, use, lgen, pstate, added, preason, e, eadded,
-                   deps, marking, marked, log>>
+    /\ UNCHANGED <<order, use, lgen, pstate, added, preason, e, eadded, deps, seen,
+                   marking, marked, log>>
 
 -----------------------------------------------------------------------------
 \* The copy of L
@@ -222,8 +196,8 @@ Want ==
     /\ use = "none"
     /\ (\E g \in Gens : Live(g)) \/ Cardinality(Started) < MaxGen
     /\ use' = "want"
-    /\ UNCHANGED <<alive, row, why, next, first, lgen, pstate, added, preason, e, eadded,
-                   deps, marking, marked, log>>
+    /\ UNCHANGED <<order, alive, lgen, pstate, added, preason, e, eadded, deps, seen,
+                   marking, marked, log>>
 
 \* With no live process, the copy starts one.
 Start ==
@@ -233,16 +207,16 @@ Start ==
        /\ pstate' = [pstate EXCEPT ![g] = "init"]
        /\ lgen' = g
     /\ use' = "wait"
-    /\ UNCHANGED <<alive, row, why, next, first, added, preason, e, eadded, deps, marking,
-                   marked, log>>
+    /\ UNCHANGED <<order, alive, added, preason, e, eadded, deps, seen, marking, marked,
+                   log>>
 
 \* The copy uses the live process.
 Join ==
     /\ use = "want"
     /\ \E g \in Gens : Live(g) /\ lgen' = g
     /\ use' = "wait"
-    /\ UNCHANGED <<alive, row, why, next, first, pstate, added, preason, e, eadded, deps,
-                   marking, marked, log>>
+    /\ UNCHANGED <<order, alive, pstate, added, preason, e, eadded, deps, seen, marking,
+                   marked, log>>
 
 \* The process answers after its start. The listener goes on a process
 \* that runs. On a process that aborted, or that stopped in its start, the
@@ -250,14 +224,14 @@ Join ==
 Got ==
     /\ use = "wait" /\ pstate[lgen] # "init"
     /\ use' = IF pstate[lgen] = "run" THEN "listener" ELSE "none"
-    /\ UNCHANGED <<alive, row, why, next, first, lgen, pstate, added, preason, e, eadded,
-                   deps, marking, marked, log>>
+    /\ UNCHANGED <<order, alive, lgen, pstate, added, preason, e, eadded, deps, seen,
+                   marking, marked, log>>
 
 Remove ==
     /\ use = "listener"
     /\ use' = "none"
-    /\ UNCHANGED <<alive, row, why, next, first, lgen, pstate, added, preason, e, eadded,
-                   deps, marking, marked, log>>
+    /\ UNCHANGED <<order, alive, lgen, pstate, added, preason, e, eadded, deps, seen,
+                   marking, marked, log>>
 
 -----------------------------------------------------------------------------
 \* The process of L
@@ -273,17 +247,17 @@ InitAdd(g) ==
     /\ pstate[g] = "init"
     /\ LET s == NextOf(Order, added[g]) IN
        /\ ~Busy(s)
-       /\ IF Aborted(s) /\ Bug # "init_ignores_aborted"
+       /\ IF Refuses(s) /\ Bug # "init_ignores_aborted"
              THEN /\ pstate' = [pstate EXCEPT ![g] = "stopped"]
                   /\ deps' = [t \in Sources |-> Without(deps[t], g)]
-                  /\ UNCHANGED added
+                  /\ UNCHANGED <<added, alive>>
              ELSE /\ added' = [added EXCEPT ![g] = @ \cup {s}]
-                  /\ deps' = IF Aborted(s) THEN deps ELSE [deps EXCEPT ![s] = WithL(@, g)]
+                  /\ deps' = IF Refuses(s) THEN deps ELSE [deps EXCEPT ![s] = WithL(@, g)]
+                  /\ alive' = IF Refuses(s) THEN alive ELSE [alive EXCEPT ![s] = TRUE]
                   /\ pstate' = IF added'[g] = Sources
                                   THEN [pstate EXCEPT ![g] = "run"]
                                   ELSE pstate
-    /\ UNCHANGED <<alive, row, why, next, first, use, lgen, preason, e, eadded, marking,
-                   marked, log>>
+    /\ UNCHANGED <<order, use, lgen, preason, e, eadded, seen, marking, marked, log>>
 
 \* The copy uses the process: its listener, or its wait for the start.
 Used(g) == lgen = g /\ use \in {"wait", "listener"}
@@ -296,8 +270,8 @@ Expire(g) ==
     /\ pstate[g] = "run" /\ ~Used(g) /\ Bug # "keep_with_owner"
     /\ pstate' = [pstate EXCEPT ![g] = "stopped"]
     /\ deps' = IF Bug = "no_remove" THEN deps ELSE [t \in Sources |-> Without(deps[t], g)]
-    /\ UNCHANGED <<alive, row, why, next, first, use, lgen, added, preason, e, eadded,
-                   marking, marked, log>>
+    /\ UNCHANGED <<order, alive, use, lgen, added, preason, e, eadded, seen, marking,
+                   marked, log>>
 
 -----------------------------------------------------------------------------
 \* The process of E: its maker keeps a listener on it.
@@ -305,22 +279,22 @@ Expire(g) ==
 MakeE ==
     /\ e = "none"
     /\ e' = "init"
-    /\ UNCHANGED <<alive, row, why, next, first, use, lgen, pstate, added, preason,
-                   eadded, deps, marking, marked, log>>
+    /\ UNCHANGED <<order, alive, use, lgen, pstate, added, preason, eadded, deps, seen,
+                   marking, marked, log>>
 
 EAdd ==
     /\ e = "init"
     /\ LET s == NextOf(EOrder, eadded) IN
        /\ ~Busy(s)
-       /\ IF Aborted(s)
+       /\ IF Refuses(s)
              THEN /\ e' = "stopped"
                   /\ deps' = [t \in Sources |-> Without(deps[t], 0)]
-                  /\ UNCHANGED eadded
+                  /\ UNCHANGED <<eadded, alive>>
              ELSE /\ eadded' = eadded \cup {s}
                   /\ deps' = [deps EXCEPT ![s] = Append(@, 0)]
+                  /\ alive' = [alive EXCEPT ![s] = TRUE]
                   /\ e' = IF eadded' = Sources THEN "run" ELSE e
-    /\ UNCHANGED <<alive, row, why, next, first, use, lgen, pstate, added, preason,
-                   marking, marked, log>>
+    /\ UNCHANGED <<order, use, lgen, pstate, added, preason, seen, marking, marked, log>>
 
 -----------------------------------------------------------------------------
 
@@ -328,7 +302,7 @@ CopyActions == Start \/ Join \/ Got
 
 Next ==
     \/ \E s \in Sources :
-          Abort(s) \/ Mark(s) \/ AbortEnd(s) \/ StopUnused(s) \/ RowExpire(s)
+          Abort(s) \/ See(s) \/ Mark(s) \/ AbortEnd(s) \/ SourceStop(s)
     \/ Want \/ CopyActions \/ Remove
     \/ \E g \in Gens : InitAdd(g) \/ Expire(g)
     \/ MakeE \/ EAdd
@@ -336,7 +310,9 @@ Next ==
 
 Spec ==
     /\ Init /\ [][Next]_vars
-    /\ \A s \in Sources : WF_vars(Mark(s)) /\ WF_vars(AbortEnd(s))
+    /\ \A s \in Sources :
+          WF_vars(See(s)) /\ WF_vars(Mark(s)) /\ WF_vars(AbortEnd(s))
+          /\ WF_vars(SourceStop(s))
     /\ WF_vars(CopyActions)
     /\ \A g \in Gens : WF_vars(InitAdd(g)) /\ WF_vars(Expire(g))
     /\ WF_vars(EAdd)
@@ -345,42 +321,30 @@ Spec ==
 \* Properties
 
 TypeOK ==
+    /\ order \in [Sources -> 0..2]
     /\ alive \in [Sources -> BOOLEAN]
-    /\ row \in [Sources -> 0..2]
-    /\ why \in [Sources -> Reasons]
-    /\ next \in 1..3
-    /\ first \in Reasons
     /\ use \in Uses
     /\ lgen \in 0..MaxGen
     /\ pstate \in [Gens -> States]
     /\ added \in [Gens -> SUBSET Sources]
-    /\ preason \in [Gens -> Reasons]
+    /\ preason \in [Gens -> {"none"} \cup Sources]
     /\ e \in States
     /\ eadded \subseteq Sources
     /\ deps \in [Sources -> Seq(0..MaxGen)]
+    /\ seen \in [Sources -> BOOLEAN]
     /\ marking \in [Sources -> Seq(0..MaxGen)]
     /\ marked \in [Sources -> SUBSET (0..MaxGen)]
     /\ log \in [Sources -> Seq({"L", "E"})]
 
-\* A read gives the reason of the first abort, or the default reason after
-\* the linger time. It finds L aborted from the first abort of a source.
-FirstReason ==
-    IF first = "none" THEN ReadReason = "none" ELSE ReadReason \in {first, "default"}
-
-\* A later read gives the same reason, until the linger time of a row ends.
-ReasonStable ==
-    [][ReadReason # "none" =>
-          (ReadReason' = ReadReason \/ \E s \in Sources : row[s] # 0 /\ row'[s] = 0)]_vars
-
 \* The process of L takes the reason that a read gives.
-MarkReasonIsFirst == \A g \in Gens : preason[g] \in {"none", first}
+MarkReasonIsFirst == \A g \in Gens : preason[g] \in {"none", FirstSource}
 
-\* A process of L that runs is a dependent signal of each source that did
-\* not abort, and each source that aborted marks it. Thus the abort of a
-\* source reaches each listener of the process.
+\* A process of L that runs is a dependent signal of each source, or waits
+\* for the mark of the source. Thus the abort of a source reaches each
+\* listener of the process.
 RunningIsDependent ==
     \A g \in Gens : pstate[g] = "run" =>
-        \A s \in Sources : (~Aborted(s) /\ InSeq(deps[s], g)) \/ InSeq(marking[s], g)
+        \A s \in Sources : (alive[s] /\ InSeq(deps[s], g)) \/ InSeq(marking[s], g)
 
 \* The abort of a source fires the event at L before E.
 EventOrder ==
@@ -397,6 +361,8 @@ NoStaleDependent ==
 AbortEnds == \A s \in Sources : Busy(s) ~> ~Busy(s)
 
 \* A process of L with no use stops, also while the process that made L is
-\* alive.
-UnusedStops == \A g \in Gens : (pstate[g] = "run" /\ ~Used(g)) ~> (pstate[g] # "run" \/ Used(g))
+\* alive. The process of a source with no use also stops.
+UnusedStops ==
+    /\ \A g \in Gens : (pstate[g] = "run" /\ ~Used(g)) ~> (pstate[g] # "run" \/ Used(g))
+    /\ \A s \in Sources : SourceUnused(s) ~> ~SourceUnused(s)
 =============================================================================

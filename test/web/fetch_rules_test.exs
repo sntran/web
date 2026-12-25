@@ -9,6 +9,7 @@ defmodule Web.FetchRulesTest do
   alias Web.Test.EchoServer
   alias Web.Test.Processes
   alias Web.Test.RequestServer
+  alias Web.Test.Signals
 
   @linger 100
 
@@ -503,9 +504,9 @@ defmodule Web.FetchRulesTest do
 
     test "gives an error when the process of the signal stops", %{port: port} do
       controller = AbortController.new()
-      response = await(fetch(url(port, "/echo"), signal: controller.signal))
+      response = await(fetch(url(port, "/hold"), signal: controller.signal))
 
-      Process.exit(controller.signal.pid, :kill)
+      Signals.exit_process(controller.signal)
       assert %DOMException{name: "AbortError"} = catch_exit(await(Response.text(response)))
     end
   end

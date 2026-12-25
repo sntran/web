@@ -7,9 +7,12 @@ defmodule Web.AbortController do
   the signal to an operation, for example to `Web.fetch/2` with the option
   `:signal`. `abort/2` aborts the signal, and the operation stops.
 
-  The signal is a process. It stops after the abort, and when the process
-  that made the controller stops and nothing uses the signal: see
-  `Web.AbortSignal`. Only a process that has the controller can abort the
+  A controller is a value, and belongs to no process. Its signal has a
+  process only while something waits for the abort, for example a request of
+  `Web.fetch/2` or a listener: see `Web.AbortSignal`. Thus a process that
+  lives for a long time, such as a `GenServer` or a LiveView, can make a
+  controller for each piece of work, and a controller that goes out of use
+  leaves nothing. Only a process that has the controller can abort the
   signal: a process that has only the signal cannot.
 
   ## Examples
@@ -21,10 +24,9 @@ defmodule Web.AbortController do
       :ok
       iex> {Web.AbortSignal.aborted?(controller.signal), Web.AbortSignal.reason(controller.signal)}
       {true, :timeout}
-      iex> Process.sleep(10)
-      iex> Process.alive?(controller.signal.pid)
-      false
   """
+
+  alias Web.Internal.AbortStore
 
   defstruct [:signal, :key]
 
@@ -35,13 +37,12 @@ defmodule Web.AbortController do
   """
   @type t :: %__MODULE__{
           signal: Web.AbortSignal.t(),
-          key: reference() | nil
+          key: integer() | nil
         }
 
   @doc """
   Makes a controller with a new signal that is not aborted, as the
-  constructor `new AbortController()`. The process of the signal belongs
-  to the calling process.
+  constructor `new AbortController()`.
 
   ## Examples
 
@@ -52,13 +53,14 @@ defmodule Web.AbortController do
       :ok
   """
   def new do
-    {signal, key} = Web.AbortSignal.__new__()
-    %__MODULE__{signal: signal, key: key}
+    {flag, key} = AbortStore.new()
+    %__MODULE__{signal: %Web.AbortSignal{ref: flag, kind: :flag}, key: key}
   end
 
   @doc """
   Aborts the signal of the controller, as `abort(reason)`. Returns `:ok`.
-  The default reason is a `Web.DOMException` with the name `AbortError`.
+  With no reason, or with `nil` (`undefined`), the reason is a
+  `Web.DOMException` with the name `AbortError`.
 
   The listeners of the event `abort` of the signal, and of the signals of
   `Web.AbortSignal.any/1` that depend on it, run in the calling process
@@ -71,7 +73,7 @@ defmodule Web.AbortController do
       iex> Web.AbortController.abort(controller, :manual_cancel)
       :ok
   """
-  def abort(%__MODULE__{} = controller, reason \\ Web.DOMException.abort_error()) do
+  def abort(%__MODULE__{} = controller, reason \\ nil) do
     Web.AbortSignal.__signal_abort__(controller, reason)
   end
 end

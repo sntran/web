@@ -8,14 +8,15 @@ defmodule Web.LockManagerTest do
   use ExUnitProperties
 
   alias Web.AbortController
-  alias Web.AbortSignal.Reasons
   alias Web.AsyncContext.Variable
   alias Web.DOMException
   alias Web.Internal.EventLoop
   alias Web.Internal.LockManager, as: Manager
   alias Web.Lock
   alias Web.LockManager
+  alias Web.Test.LazyProcess
   alias Web.Test.LockRequest
+  alias Web.Test.Poll
   alias Web.Test.Signals
 
   doctest Web.LockManager
@@ -596,7 +597,7 @@ defmodule Web.LockManagerTest do
       signal = Web.AbortSignal.any([first.signal, second.signal])
       waiting = LockManager.request(name, [signal: signal], fn -> :never end)
       assert state(name) == %{held: ["exclusive"], pending: ["exclusive"]}
-      assert Web.AbortSignal.__listener_pid__(signal) == nil
+      assert LazyProcess.whereis(signal) == nil
 
       AbortController.abort(second, :second)
       assert Web.Promise.wait(waiting) == {:rejected, :second}
@@ -634,7 +635,7 @@ defmodule Web.LockManagerTest do
       waiting = LockManager.request(name, [signal: controller.signal], fn -> :never end)
       assert state(name) == %{held: ["exclusive"], pending: ["exclusive"]}
 
-      Process.exit(controller.signal.pid, :kill)
+      Signals.exit_process(controller.signal)
       assert {:rejected, %DOMException{name: "AbortError"}} = Web.Promise.wait(waiting)
       assert state(name) == %{held: ["exclusive"], pending: []}
       release(pid, :held)
@@ -871,7 +872,7 @@ defmodule Web.LockManagerTest do
       promise = LockManager.request(name, [signal: controller.signal], fn -> :ran end)
       assert_receive {:web_task, pid}
 
-      Process.exit(controller.signal.pid, :kill)
+      Signals.exit_process(controller.signal)
       assert {:rejected, %DOMException{name: "AbortError"}} = Web.Promise.wait(promise)
       run_task(pid)
       assert await_state(name, free()) == free()
@@ -992,7 +993,10 @@ defmodule Web.LockManagerTest do
             %{reject: :not_a_function},
             %{group_leader: nil},
             %{snapshot: nil},
-            %{signal: :signal}
+            %{signal: :signal},
+            %{keeps: :none},
+            %{keeps: [{:signal, self(), make_ref()}]},
+            %{keeps: [{AbortController.new().signal, self(), :token}]}
           ],
           do: send(manager, {:request, Map.merge(request, change)})
 
@@ -1021,19 +1025,24 @@ defmodule Web.LockManagerTest do
       assert Web.await(held) == :done
     end
 
-    # A signal that aborts with no reason in the store: the lock manager
-    # ignores the abort message, and the stop of the process of the signal
-    # ends the request.
+    # The process of a signal of a different node stops after its abort: the
+    # lock manager reads no flag for it, and its exit reason has the reason
+    # of the abort.
     test "the stop of the process of an aborted signal ends the request with its reason" do
       name = unique()
+      test = self()
+      signal = fake_signal(fn _request -> {:forward, test} end)
       _held = LockManager.request(name, holding(:held))
       {pid, _lock} = started(:held)
-      controller = AbortController.new()
-      waiting = LockManager.request(name, [signal: controller.signal], fn -> :waited end)
+      waiting = LockManager.request(name, [signal: signal], fn -> :waited end)
+      assert_receive {:subscription, from}
+      GenServer.reply(from, {:ok, make_ref()})
       assert state(name) == %{held: ["exclusive"], pending: ["exclusive"]}
 
-      AbortController.abort(controller, nil)
-      assert Web.Promise.wait(waiting) == {:rejected, nil}
+      signal_pid = LazyProcess.whereis(signal)
+      Process.unlink(signal_pid)
+      Process.exit(signal_pid, {:shutdown, {:aborted, :why}})
+      assert Web.Promise.wait(waiting) == {:rejected, :why}
       release(pid, :held)
     end
 
@@ -1072,6 +1081,7 @@ defmodule Web.LockManagerTest do
     test "the stop of the process of the signal before its answer ends the request" do
       name = unique()
       signal = fake_signal(fn _request -> :stop end)
+      signal_pid = LazyProcess.whereis(signal)
       _held = LockManager.request(name, holding(:held))
       {pid, _lock} = started(:held)
       waiting = LockManager.request(name, [signal: signal], fn -> :waited end)
@@ -1084,7 +1094,7 @@ defmodule Web.LockManagerTest do
       # ends the request, and the second one, the answer of
       # `:gen_server.send_request/4`, can come after the rejection.
       manager = Process.whereis(Web.Internal.LockManager)
-      refute subscribing?(manager, signal.pid)
+      refute subscribing?(manager, signal_pid)
       release(pid, :held)
     end
 
@@ -1137,39 +1147,51 @@ defmodule Web.LockManagerTest do
       end
     end
 
-    # A process can make a signal with the reference of a different signal,
-    # and a process of its own. Its abort message, and its reason in the
-    # store, abort only the requests with that process.
-    test "an abort of a signal with a different process and the same reference is its own" do
+    # The calling process keeps the process of each source for the lock
+    # manager. An abort of one source in that time rejects the promise, and
+    # releases the other sources.
+    test "an abort before the keep of a source makes no request" do
       name = unique()
-      _held = LockManager.request(name, holding(:held))
-      {pid, _lock} = started(:held)
-      controller = AbortController.new()
-      real = LockManager.request(name, [signal: controller.signal], fn -> :real end)
+      [first, second] = for _ <- 1..2, do: AbortController.new()
+      signal = Web.AbortSignal.any([first.signal, second.signal])
       test = self()
-      signal = fake_signal(fn _request -> {:forward, test} end)
 
-      forged =
-        LockManager.request(name, [signal: %{signal | ref: controller.signal.ref}], fn -> :x end)
+      _pid =
+        Signals.register_process(first.signal, fn ->
+          receive do
+            {:"$gen_call", _from, {:keep, _keeper, _token}} -> send(test, :keep)
+          end
 
-      assert_receive {:subscription, from}
-      GenServer.reply(from, {:ok, make_ref()})
-      assert state(name) == %{held: ["exclusive"], pending: ["exclusive", "exclusive"]}
+          receive do: (:stop -> :ok)
+        end)
 
-      send(
-        signal.pid,
-        {:run,
-         fn ->
-           :ok = Reasons.put(controller.signal.ref, :forged)
-           send(Web.Internal.LockManager, {:abort, controller.signal.ref, :forged})
-         end}
-      )
+      {requester, monitor} =
+        spawn_monitor(fn ->
+          send(
+            test,
+            {:outcome, Web.Promise.wait(LockManager.request(name, [signal: signal], & &1))}
+          )
+        end)
 
-      assert Web.Promise.wait(forged) == {:rejected, :forged}
-      assert state(name) == %{held: ["exclusive"], pending: ["exclusive"]}
-      assert Web.Promise.peek(real) == :pending
-      release(pid, :held)
-      assert Web.await(real) == :real
+      # The process of the first source stops after the abort.
+      assert_receive :keep
+      pid = LazyProcess.whereis(first.signal)
+      :ok = Web.AbortSignal.subscribe(second.signal) |> elem(0)
+      spawn(fn -> AbortController.abort(first, :first) end)
+      Poll.eventually(fn -> Web.AbortSignal.aborted?(first.signal) end)
+      send(pid, :stop)
+
+      assert_receive {:outcome, {:rejected, :first}}
+      assert_receive {:DOWN, ^monitor, :process, ^requester, :normal}
+      assert LazyProcess.state(second.signal).keepers == %{}
+      assert state(name) == free()
+    end
+
+    test "a request keeps no process of a signal after its grant" do
+      controller = AbortController.new()
+      signal = Web.AbortSignal.any([controller.signal, Web.AbortSignal.timeout(1_000_000)])
+      assert Web.await(LockManager.request(unique(), [signal: signal], fn -> :done end)) == :done
+      for source <- Web.AbortSignal.__sources__(signal), do: LazyProcess.await_stop(source)
     end
 
     # The signal of a `Web.Request` has no process: the lock manager
@@ -1232,36 +1254,32 @@ defmodule Web.LockManagerTest do
   defp fake_answer(:aborted, _request), do: {:reply, {:error, :aborted}}
   defp fake_answer(answer, _request), do: answer
 
-  # A signal whose process answers the check of the calling process, and
+  # A signal whose process answers the keep of the calling process, and
   # gives `answer.(request)` to the subscription of the lock manager:
   # `{:reply, reply}`, `:no_answer`, `:stop`, or `{:forward, pid}`. With
   # `{:forward, pid}`, `pid` gets `{:subscription, from}` and answers, and
-  # gets each cast as `{:cast, request}`. The process runs each function of
-  # a message `{:run, fun}`.
+  # gets each cast as `{:cast, request}`.
   defp fake_signal(answer) do
-    pid = spawn(fn -> fake_signal_loop(answer) end)
-    %Web.AbortSignal{pid: pid, ref: make_ref()}
+    signal = AbortController.new().signal
+    _pid = Signals.register_process(signal, fn -> fake_signal_loop(answer) end)
+    signal
   end
 
   defp fake_signal_loop(answer) do
     receive do
-      {:"$gen_call", {pid, _tag} = from, :subscribe = request} ->
-        if pid == Process.whereis(Web.Internal.LockManager) do
-          case answer.(request) do
-            {:reply, reply} -> GenServer.reply(from, reply)
-            :no_answer -> :ok
-            :stop -> exit(:normal)
-            {:forward, to} -> send(to, {:subscription, from})
-          end
-        else
-          GenServer.reply(from, {:ok, make_ref()})
+      {:"$gen_call", from, {:keep, _keeper, _token}} ->
+        GenServer.reply(from, :ok)
+
+      {:"$gen_call", from, :subscribe = request} ->
+        case answer.(request) do
+          {:reply, reply} -> GenServer.reply(from, reply)
+          :no_answer -> :ok
+          :stop -> exit(:normal)
+          {:forward, to} -> send(to, {:subscription, from})
         end
 
       {:"$gen_cast", request} ->
         with {:forward, to} <- answer.(request), do: send(to, {:cast, request})
-
-      {:run, fun} ->
-        fun.()
 
       _other ->
         :ok

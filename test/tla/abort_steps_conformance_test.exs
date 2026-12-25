@@ -12,31 +12,17 @@ defmodule Web.TLA.AbortStepsConformanceTest do
   # and a listener of the dependent signal ("dep_event"). The listener of
   # the specification is a second listener of the signal.
   #
-  # The test sets the linger time for the application. Thus it cannot run at
-  # the same time as other tests.
-  use ExUnit.Case, async: false
+  # The first listener waits for the abort during the test: the process of
+  # the signal runs from the start.
+  use ExUnit.Case, async: true
   use ExUnitProperties
 
   alias Web.AbortController
   alias Web.AbortSignal
   alias Web.EventTarget
+  alias Web.Test.LazyProcess
   alias Web.Test.Signals
   alias Web.Test.SpecModel
-
-  @linger 15
-
-  setup do
-    previous = Application.get_env(:web, :linger)
-    Application.put_env(:web, :linger, @linger)
-
-    on_exit(fn ->
-      if previous == nil do
-        Application.delete_env(:web, :linger)
-      else
-        Application.put_env(:web, :linger, previous)
-      end
-    end)
-  end
 
   defp setup_step, do: member_of([:add_listener, :add_algorithm, :depend, :dep_expire])
 
@@ -127,18 +113,19 @@ defmodule Web.TLA.AbortStepsConformanceTest do
     end
   end
 
-  # The maker stops: after the linger time, the dependent signal stops with
-  # no abort, and the signal removes it.
+  # The maker stops, and its listener goes away: the process of the
+  # dependent signal has no use and stops with no abort, and the signal
+  # removes it.
   defp prepare(:dep_expire, model, system) do
     if SpecModel.enabled?(model, "DepExpire") do
       dep = Process.get({__MODULE__, :dep})
-      dep_pid = dep.pid
+      dep_pid = LazyProcess.whereis(dep)
       monitor = Process.monitor(dep_pid)
 
       # The signal removes the dependent signal when it gets the DOWN
       # message of its monitor.
       Signals.after_message(
-        system.signal.pid,
+        LazyProcess.whereis(system.signal),
         &match?({:DOWN, _ref, :process, ^dep_pid, _reason}, &1),
         fn ->
           Process.exit(Process.get({__MODULE__, :maker}), :kill)
@@ -146,7 +133,7 @@ defmodule Web.TLA.AbortStepsConformanceTest do
         end
       )
 
-      assert Signals.dependents(system.signal.pid) == []
+      assert Signals.dependents(system.signal) == []
       Process.delete({__MODULE__, :dep})
       SpecModel.step!(model, "DepExpire")
     else
@@ -154,12 +141,11 @@ defmodule Web.TLA.AbortStepsConformanceTest do
     end
   end
 
-  # The signal of `AbortSignal.any/1` is lazy: the listener starts its
-  # process. The test uses the struct with the pid of that process.
+  # The listener starts the process of the dependent signal.
   defp make_dependent(signal, test) do
     dep = AbortSignal.any([signal])
     EventTarget.add_event_listener(dep, "abort", fn -> send(test, {:step, "dep_event"}) end)
-    send(test, {:dependent, %{dep | pid: AbortSignal.__listener_pid__(dep)}})
+    send(test, {:dependent, dep})
     Process.sleep(:infinity)
   end
 
@@ -180,7 +166,8 @@ defmodule Web.TLA.AbortStepsConformanceTest do
   end
 
   defp abort(:later, model, system) do
-    :ok = AbortSignal.__signal_abort_later__(system.controller, :my_reason)
+    monitor = AbortSignal.__signal_abort_later__(system.controller, :my_reason)
+    assert is_reference(monitor)
 
     # The signal is aborted when the call returns. A new process does the
     # steps.
@@ -287,16 +274,11 @@ defmodule Web.TLA.AbortStepsConformanceTest do
   # the process that does them.
   defp assert_stopped(model, system) do
     dep = Process.get({__MODULE__, :dep})
-    assert_down(system.signal.pid)
-    if dep, do: assert_down(dep.pid)
+    assert LazyProcess.await_stop(system.signal) == :ok
+    if dep, do: assert(LazyProcess.await_stop(dep) == :ok)
 
     model = SpecModel.settle(model, [{"SignalStop", []}, {"DepStop", []}])
     refute SpecModel.get(model, "running")
     assert SpecModel.get(model, "dep") in ["none", "stopped"]
-  end
-
-  defp assert_down(pid) do
-    monitor = Process.monitor(pid)
-    assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}, 2_000
   end
 end

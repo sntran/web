@@ -35,6 +35,7 @@ defmodule Web.TLA.EventTargetConformanceTest do
   alias Web.Event
   alias Web.EventTarget
   alias Web.Internal.EventTarget.Listeners
+  alias Web.Test.LazyProcess
   alias Web.Test.Poll
   alias Web.Test.SpecModel
 
@@ -156,9 +157,8 @@ defmodule Web.TLA.EventTargetConformanceTest do
     Process.delete(@options)
   end
 
-  # The process that keeps the listeners.
+  # The process that keeps the listeners of a target that is not a signal.
   defp store(%{kind: :new, target: target}), do: target.pid
-  defp store(%{kind: :signal, target: signal}), do: signal.pid
   defp store(%{target: handle}), do: :sys.get_state(handle.address).target.store
 
   # The process p1 adds the listener l1 on request.
@@ -469,17 +469,31 @@ defmodule Web.TLA.EventTargetConformanceTest do
 
   defp assert_same_state(model, system) do
     state = SpecModel.to_map(model)
-    assert Process.alive?(store(system)) == state["running"], inspect(state)
+
+    if system.kind == :signal,
+      do: assert(state["running"]),
+      else: assert(Process.alive?(store(system)) == state["running"], inspect(state))
+
     if state["running"], do: assert(real_list(system) == expected_list(model, system))
   end
 
   # The listeners of the store, with their owners, in their sequence.
   defp real_list(system) do
-    for entry <- Listeners.entries(:sys.get_state(store(system)).listeners) do
+    for entry <- entries(system) do
       name = if entry.callback == (&__MODULE__.l1/1), do: "l1", else: "l2"
       {name, entry.owners}
     end
   end
+
+  # A signal with no listener has no process.
+  defp entries(%{kind: :signal, target: signal}) do
+    case LazyProcess.state(signal) do
+      nil -> []
+      state -> Listeners.entries(state.listeners)
+    end
+  end
+
+  defp entries(system), do: Listeners.entries(:sys.get_state(store(system)).listeners)
 
   defp expected_list(model, system) do
     owners = SpecModel.get(model, "owners")

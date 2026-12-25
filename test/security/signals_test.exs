@@ -12,15 +12,19 @@ defmodule Web.Security.SignalsTest do
 
   alias Web.AbortController
   alias Web.AbortSignal
-  alias Web.AbortSignal.Reasons
   alias Web.Event
   alias Web.EventTarget
+  alias Web.Internal.AbortStore
   alias Web.Internal.AbortTimeouts
   alias Web.Internal.EventTarget.Listeners
   alias Web.Internal.EventTarget.Store
+  alias Web.Internal.LazyStream
   alias Web.Internal.MessageTarget
+  alias Web.Internal.SignalProcess
   alias Web.Test.Cost
   alias Web.Test.EchoServer
+  alias Web.Test.LazyProcess
+  alias Web.Test.Poll
   alias Web.Test.Signals
 
   setup do
@@ -36,9 +40,6 @@ defmodule Web.Security.SignalsTest do
   # ---------------------------------------------------------------------------
   # Helpers
   # ---------------------------------------------------------------------------
-
-  # A process that stays until the test stops it.
-  defp stay, do: spawn(fn -> Process.sleep(:infinity) end)
 
   # Runs `fun` in a new process that stays, and returns the result.
   defp in_process(fun) do
@@ -81,10 +82,10 @@ defmodule Web.Security.SignalsTest do
     if System.monotonic_time(:millisecond) > end_time, do: :ok, else: pass_time(end_time)
   end
 
-  # The store of the reasons does a sweep now.
-  defp sweep_reasons do
-    store = Process.whereis(Reasons)
-    deliver(store, {:info, {:sweep, :sys.get_state(store)}})
+  # The store of the aborts does a sweep now.
+  defp sweep_aborts do
+    store = Process.whereis(AbortStore)
+    deliver(store, {:info, {:sweep, :sys.get_state(store).timer}})
   end
 
   # Runs `fun` while the process does not answer.
@@ -123,17 +124,17 @@ defmodule Web.Security.SignalsTest do
 
     one_of([
       tuple({constant(:call), tuple({constant(:abort), constant(:forged)})}),
-      tuple({constant(:call), tuple({constant(:abort), ref, constant(:forged)})}),
-      tuple({constant(:call), tuple({constant(:abort), ref, constant(:forged), pid})}),
+      tuple({constant(:call), tuple({constant(:abort_steps), pid})}),
+      tuple({constant(:call), tuple({constant(:abort_steps), constant(:forged)})}),
       tuple({constant(:call), tuple({constant(:abort_dependent), ref, constant(:forged), pid})}),
-      tuple({constant(:call), tuple({constant(:set_sources), ref, constant([])})}),
-      tuple({constant(:call), tuple({constant(:timeout_after), ref, constant([])})}),
+      tuple({constant(:info), tuple({constant(:signal_aborted), pid})}),
+      tuple({constant(:info), tuple({constant(:signal_aborted), constant(:forged)})}),
       tuple({constant(:call), tuple({constant(:listeners), constant(:unknown)})}),
       tuple({constant(:call), constant(:unknown)}),
       tuple({constant(:cast), constant(:abort_done)}),
       tuple({constant(:cast), tuple({constant(:abort_done), ref})}),
       tuple({constant(:cast), tuple({constant(:unsubscribe), pid, ref})}),
-      tuple({constant(:cast), tuple({constant(:release), pid, ref})}),
+      tuple({constant(:cast), tuple({constant(:release), ref})}),
       tuple({constant(:cast), tuple({constant(:remove_algorithm), ref})}),
       tuple({constant(:cast), tuple({constant(:remove_algorithm), constant(0)})}),
       tuple({constant(:call), tuple({constant(:add_algorithm), constant(:x), pid, ref})}),
@@ -142,7 +143,6 @@ defmodule Web.Security.SignalsTest do
         {constant(:info), tuple({constant(:DOWN), ref, constant(:process), pid, constant(:x)})}
       ),
       tuple({constant(:info), constant(:timeout)}),
-      tuple({constant(:info), tuple({constant(:abort_signal_timeout), constant(:forged)})}),
       tuple({constant(:info), constant(:unknown)})
     ])
   end
@@ -152,30 +152,37 @@ defmodule Web.Security.SignalsTest do
   # ---------------------------------------------------------------------------
 
   describe "a process that has only the signal" do
-    test "cannot abort it with the abort message of the controller" do
+    test "cannot abort it with a message to its process" do
       controller = AbortController.new()
       signal = controller.signal
+      {:ok, subscription} = AbortSignal.subscribe(signal)
+      pid = LazyProcess.whereis(signal)
 
-      assert GenServer.call(signal.pid, {:abort, :forged}) == :denied
-      assert GenServer.call(signal.pid, {:abort, make_ref(), :forged}) == :denied
-      assert GenServer.call(signal.pid, {:abort, make_ref(), :forged, self()}) == :denied
+      assert GenServer.call(pid, {:abort, :forged}) == :denied
+      # The process reads the state of the signal for each of these messages.
+      assert GenServer.call(pid, {:abort_steps, self()}) == :already
+      deliver(pid, {:info, {:signal_aborted, self()}})
       refute AbortSignal.aborted?(signal)
+      assert AbortSignal.receive_abort(subscription, 0, true) == :ok
 
       # A controller with a wrong key changes nothing.
-      forged = %AbortController{signal: signal, key: make_ref()}
-      assert AbortController.abort(forged, :forged) == :ok
-      assert AbortSignal.__signal_abort_later__(forged, :forged) == :ok
-      refute AbortSignal.aborted?(signal)
+      for key <- [nil, 0, make_ref(), controller.key + 1] do
+        forged = %AbortController{signal: signal, key: key}
+        assert AbortController.abort(forged, :forged) == :ok
+        assert is_reference(AbortSignal.__signal_abort_later__(forged, :forged))
+        refute AbortSignal.aborted?(signal)
+      end
 
       assert AbortController.abort(controller, :real) == :ok
       assert AbortSignal.reason(signal) == :real
+      assert AbortSignal.receive_abort(subscription, 2_000, true) == {:error, :aborted, :real}
     end
 
     test "cannot abort a signal of any/1 with the message of a source" do
       controller = AbortController.new()
       dependent = AbortSignal.any([controller.signal, AbortController.new().signal])
       EventTarget.add_event_listener(dependent, "abort", fn -> :ok end)
-      pid = AbortSignal.__listener_pid__(dependent)
+      pid = LazyProcess.whereis(dependent)
 
       assert GenServer.call(pid, {:abort_dependent, make_ref(), :forged, self()}) == :denied
       refute AbortSignal.aborted?(dependent)
@@ -196,8 +203,11 @@ defmodule Web.Security.SignalsTest do
       EventTarget.add_event_listener(signal, "abort", fn ->
         # The process of the signal gets a wrong message `:abort_done`
         # during the abort.
-        deliver(signal.pid, {:cast, :abort_done})
-        deliver(signal.pid, {:cast, {:abort_done, make_ref()}})
+        pid = LazyProcess.whereis(signal)
+        deliver(pid, {:cast, :abort_done})
+        deliver(pid, {:cast, {:abort_done, make_ref()}})
+        # The steps of the abort have one aborter.
+        :already = GenServer.call(pid, {:abort_steps, self()})
         send(test, :first)
       end)
 
@@ -206,6 +216,7 @@ defmodule Web.Security.SignalsTest do
       assert AbortController.abort(controller, :real) == :ok
       assert_received :first
       assert_received :second
+      refute_received :first
     end
 
     test "cannot remove the subscription of a different process" do
@@ -221,44 +232,30 @@ defmodule Web.Security.SignalsTest do
         end)
 
       assert_receive :subscribed
-      deliver(signal.pid, {:cast, {:unsubscribe, subscriber, make_ref()}})
-      deliver(signal.pid, {:cast, {:unsubscribe, subscriber}})
-      assert Map.has_key?(:sys.get_state(signal.pid).subscribers, subscriber)
+      deliver(LazyProcess.whereis(signal), {:cast, {:unsubscribe, subscriber, make_ref()}})
+      deliver(LazyProcess.whereis(signal), {:cast, {:unsubscribe, subscriber}})
+      assert Map.has_key?(LazyProcess.state(signal).subscribers, subscriber)
 
       assert AbortController.abort(controller, :real) == :ok
       assert_receive {:error, :aborted, :real}
     end
 
-    test "cannot release the keep of a lazy signal by a different process" do
+    test "cannot release the keep of a different process" do
       controller = AbortController.new()
-      lazy = AbortSignal.__dependent__(controller.signal)
+      signal = AbortSignal.__dependent__(controller.signal)
       test = self()
 
-      AbortSignal.__with_process__(lazy, :aborted, fn pid ->
-        deliver(pid, {:cast, {:release, self(), make_ref()}})
-        deliver(pid, {:cast, {:release, stay(), make_ref()}})
+      SignalProcess.with_process(signal, :aborted, fn pid ->
+        deliver(pid, {:cast, {:release, make_ref()}})
+        deliver(pid, {:cast, {:release, self()}})
+        deliver(pid, {:info, {{:keeper_down, make_ref()}, make_ref(), :process, self(), :x}})
         send(test, {:keepers, :sys.get_state(pid).keepers})
       end)
 
       assert_received {:keepers, keepers}
-      assert Map.has_key?(keepers, self())
+      assert map_size(keepers) == 1
+      assert LazyProcess.await_stop(signal) == :ok
       assert AbortController.abort(controller, :real) == :ok
-    end
-
-    test "cannot stop a signal with no use before the linger time" do
-      Application.put_env(:web, :linger, 100)
-      {owner, controller} = in_process(&AbortController.new/0)
-      signal = controller.signal
-      stop_owner(signal.pid, owner)
-
-      # The signal has no use when it got the stop of its owner. A message
-      # `:timeout` from a different process does not stop it.
-      assert :sys.get_state(signal.pid).owner_down?
-      deliver(signal.pid, {:info, :timeout})
-      assert Process.alive?(signal.pid)
-
-      # The signal stops after the linger time.
-      assert_down(signal.pid)
     end
 
     property "cannot change the state of the signal with a wrong message" do
@@ -287,14 +284,12 @@ defmodule Web.Security.SignalsTest do
         EventTarget.add_event_listener(target, "x", callback, signal: signal)
         names = %{owner: self(), listener: listener, subscriber: subscriber, target: target.pid}
 
-        for message <- messages do
-          message = put_in_pid(message, names)
-          deliver(signal.pid, message)
-        end
+        pid = LazyProcess.whereis(signal)
+        for message <- messages, do: deliver(pid, put_in_pid(message, names))
 
-        assert Process.alive?(signal.pid)
+        assert LazyProcess.whereis(signal) == pid
         refute AbortSignal.aborted?(signal)
-        state = :sys.get_state(signal.pid)
+        state = :sys.get_state(pid)
         assert Map.has_key?(state.subscribers, subscriber)
         assert Map.has_key?(state.monitors, listener)
         assert [{_token, {_number, owner}}] = Map.to_list(state.algorithm_tokens)
@@ -336,16 +331,35 @@ defmodule Web.Security.SignalsTest do
       assert large_size == small_size
     end
 
-    test "only the maker adds a timeout to its server" do
+    test "a timeout that a different process adds aborts no signal" do
       signal = AbortSignal.timeout(1_000_000)
-      server = Process.get({AbortTimeouts, :server})
+      EventTarget.add_event_listener(signal, "abort", fn -> :ok end)
       controller = AbortController.new()
-      request = {:add, controller, System.monotonic_time(:millisecond), :forged}
+      test = self()
+      EventTarget.add_event_listener(controller.signal, "abort", fn -> send(test, :listener) end)
+      victim = LazyProcess.whereis(controller.signal)
 
-      assert from_other_process(fn -> deliver(server, {:call, request}) end) == :denied
-      assert map_size(:sys.get_state(server).timers) == 1
+      # The end time of the forged timeout passed.
+      now = System.monotonic_time(:millisecond)
+      request = {:add, {{now, 0, victim}, self()}}
+      server = timeouts_server()
+      done? = &match?({:DOWN, _ref, :process, _aborter, _reason}, &1)
+
+      Signals.after_message(server, done?, fn ->
+        from_other_process(fn -> :ok = deliver(server, {:call, request}) end)
+      end)
+
       refute AbortSignal.aborted?(controller.signal)
-      Process.exit(signal.pid, :kill)
+      refute_received :listener
+      assert LazyProcess.whereis(controller.signal) == victim
+
+      # The timeout of the signal stays, and the server takes it one time.
+      assert [{key, %{ended: false}}] = :gb_trees.to_list(:sys.get_state(server).timeouts)
+      assert deliver(server, {:call, {:add, {key, self()}}}) == :denied
+      Signals.exit_process(signal)
+      assert_down(server)
+      assert AbortController.abort(controller, :real) == :ok
+      assert_received :listener
     end
 
     property "the server ignores each message that it does not know" do
@@ -366,7 +380,8 @@ defmodule Web.Security.SignalsTest do
         test = self()
         signal = AbortSignal.timeout(1_000_000)
         EventTarget.add_event_listener(signal, "abort", fn -> send(test, :listener) end)
-        server = Process.get({AbortTimeouts, :server})
+        server = timeouts_server()
+        pid = LazyProcess.whereis(signal)
 
         for message <- messages do
           case message do
@@ -377,7 +392,7 @@ defmodule Web.Security.SignalsTest do
               deliver(server, {:info, {:timeout, make_ref(), :end}})
 
             {:info, :down} ->
-              deliver(server, {:info, {:DOWN, make_ref(), :process, signal.pid, :forged}})
+              deliver(server, {:info, {:DOWN, make_ref(), :process, pid, :forged}})
 
             message ->
               deliver(server, message)
@@ -385,40 +400,42 @@ defmodule Web.Security.SignalsTest do
         end
 
         state = :sys.get_state(server)
-        assert [{_key, %{ended: false} = timeout}] = :gb_trees.to_list(state.timeouts)
+        assert [{_key, %{ended: false}}] = :gb_trees.to_list(state.timeouts)
         refute_received :listener
 
-        send(server, {:timeout, timeout.timer, :end})
-        assert_receive :listener
+        # The server stops with its last timeout.
+        Signals.exit_process(signal)
         assert_down(server)
       end
     end
   end
 
-  # The reductions of the process that makes `count` timeouts and of its
-  # server, and the size of the state of the last signal.
+  # The reductions of the process that makes `count` timeouts with a
+  # listener and of its server, and the size of the state of the last signal.
   defp timeouts_cost(count) do
     test = self()
 
     maker_cost =
       Cost.reductions(fn ->
-        signals =
-          for _ <- 1..count do
-            # A guard: the check stops before it uses too much memory.
-            true = :erlang.memory(:total) < 1_000_000_000
-            AbortSignal.timeout(1_000_000)
-          end
-
-        server = Process.get({AbortTimeouts, :server})
-        {:reductions, server_cost} = Process.info(server, :reductions)
-        size = :erts_debug.size(:sys.get_state(List.last(signals).pid))
-        send(test, {:timeouts, server_cost, size, signals})
+        signals = for _ <- 1..count, do: timeout_with_listener()
+        {:reductions, server_cost} = Process.info(timeouts_server(), :reductions)
+        size = :erts_debug.size(LazyProcess.state(List.last(signals)))
+        send(test, {:timeouts, server_cost, size})
       end)
 
-    assert_receive {:timeouts, server_cost, size, signals}
-    Enum.each(signals, &Process.exit(&1.pid, :kill))
+    assert_receive {:timeouts, server_cost, size}
     {maker_cost + server_cost, size}
   end
+
+  # A guard: the check stops before it uses too much memory.
+  defp timeout_with_listener do
+    true = :erlang.memory(:total) < 1_000_000_000
+    signal = AbortSignal.timeout(1_000_000)
+    EventTarget.add_event_listener(signal, "abort", fn -> :ok end)
+  end
+
+  # The server of the timeouts that the calling process made.
+  defp timeouts_server, do: LazyStream.whereis({AbortTimeouts, self()})
 
   defp from_other_process(fun), do: fun |> Task.async() |> Task.await()
 
@@ -472,7 +489,8 @@ defmodule Web.Security.SignalsTest do
 
     type = if kind == :signal, do: "abort", else: "x"
     counter = :counters.new(1, [])
-    start = reductions(target.pid)
+    # The process of a signal starts for the first listener.
+    start = if kind == :signal, do: 0, else: reductions(target.pid)
 
     for i <- 1..count do
       # A guard: the check stops before it uses too much memory.
@@ -490,17 +508,17 @@ defmodule Web.Security.SignalsTest do
             )
     end
 
-    added = reductions(target.pid)
+    pid = if kind == :signal, do: LazyProcess.whereis(target), else: target.pid
+    added = reductions(pid)
 
     # The last listener reads the reductions: the process of a signal
     # stops after its abort.
     test = self()
-    pid = target.pid
     EventTarget.add_event_listener(target, type, fn -> send(test, {:fired, reductions(pid)}) end)
     fire.()
     assert_received {:fired, fired}
     assert :counters.get(counter, 1) == div(count * (count + 1), 2)
-    Process.exit(target.pid, :kill)
+    Process.exit(pid, :kill)
     {added - start, fired - added}
   end
 
@@ -529,25 +547,26 @@ defmodule Web.Security.SignalsTest do
       source = AbortController.new().signal
       dependent = AbortSignal.any([source, AbortController.new().signal])
       EventTarget.add_event_listener(dependent, "abort", fn -> :ok end)
-      [handle] = Signals.dependents(source.pid)
-      assert GenServer.call(source.pid, {:add_dependent, handle, make_ref()}) == :ok
-      assert Signals.dependents(source.pid) == [handle]
+      [pid] = Signals.dependents(source)
+      add = {:add_dependent, pid, make_ref(), 0}
+      assert GenServer.call(LazyProcess.whereis(source), add) == :denied
+      assert Signals.dependents(source) == [pid]
     end
 
     property "abort in the sequence in which they were made" do
-      check all(kinds <- list_of(member_of([:any, :lazy]), min_length: 1, max_length: 8)) do
+      check all(kinds <- list_of(member_of([:any, :request]), min_length: 1, max_length: 8)) do
         controller = AbortController.new()
         source = controller.signal
         test = self()
 
-        # A lazy signal starts its process only for a listener: the test
-        # adds the listeners in the reverse sequence.
+        # The process of a signal starts for its listener: the test adds the
+        # listeners in the reverse sequence.
         signals =
           for {kind, index} <- Enum.with_index(kinds) do
             signal =
               case kind do
                 :any -> AbortSignal.any([source])
-                :lazy -> AbortSignal.__dependent__(source)
+                :request -> AbortSignal.__dependent__(source)
               end
 
             {index, signal}
@@ -570,6 +589,7 @@ defmodule Web.Security.SignalsTest do
     # process (38,952 bytes after 500 requests).
     @tag timeout: 120_000
     test "leave no process and no memory in a process that stays, after each request" do
+      # The promises of the requests stay for the linger time.
       Application.put_env(:web, :linger, 20)
       url = "http://127.0.0.1:#{EchoServer.start(self())}/echo"
 
@@ -586,14 +606,16 @@ defmodule Web.Security.SignalsTest do
           ] do
         caller = spawn_link(fn -> request_loop(signal_of, url) end)
         first = run_requests(caller, 1, sources)
-        small = run_requests(caller, 500, sources)
-        large = run_requests(caller, 1_500, sources)
 
-        message = "1, 501, 2,001 requests: #{inspect([first, small, large])}"
-        assert small.processes - first.processes < 50, message
-        assert large.processes - small.processes < 50, message
-        assert large.memory <= small.memory + 1_000, message
-        assert large.source_memory <= small.source_memory + 10_000, message
+        for count <- [500, 1_500] do
+          _size = run_requests(caller, count, sources)
+
+          Poll.eventually(fn -> no_growth?(size(caller), first) end,
+            message: fn ->
+              "after 1 request: #{inspect(first)}, after #{count} more: #{inspect(size(caller))}"
+            end
+          )
+        end
 
         Process.unlink(caller)
         Process.exit(caller, :kill)
@@ -632,33 +654,23 @@ defmodule Web.Security.SignalsTest do
     :ok = Web.await(Web.LockManager.request("audit M-11", [signal: signal], fn _lock -> :ok end))
   end
 
-  # Runs `count` requests in `caller`. Then each process of a signal of
-  # any/1 stops after the linger time. Returns the number of processes, the
-  # memory of `caller`, and the memory of the sources.
+  # Runs `count` requests in `caller`. Then no signal has a process.
   defp run_requests(caller, count, sources) do
     send(caller, {:run, count, self()})
     assert_receive {:ran, ^caller}, 100_000
-
-    for source <- sources do
-      Enum.each(Signals.dependents(source.pid), &assert_down(&1.pid))
-      no_dependents(source.pid, 1_000)
-      true = :erlang.garbage_collect(source.pid)
-    end
-
-    true = :erlang.garbage_collect(caller)
-    {:memory, memory} = Process.info(caller, :memory)
-    source_memory = sources |> Enum.map(&elem(Process.info(&1.pid, :memory), 1)) |> Enum.sum()
-    %{processes: length(Process.list()), memory: memory, source_memory: source_memory}
+    for source <- sources, do: assert(LazyProcess.await_stop(source) == :ok)
+    size(caller)
   end
 
-  # The source removes each dependent signal that stopped when it gets the
-  # message of the stop.
-  defp no_dependents(pid, attempts) do
-    cond do
-      Signals.dependents(pid) == [] -> :ok
-      attempts > 0 -> no_dependents(pid, attempts - 1)
-      true -> flunk("the source has dependent signals: #{inspect(Signals.dependents(pid))}")
-    end
+  # The number of processes, and the memory of `caller`.
+  defp size(caller) do
+    true = :erlang.garbage_collect(caller)
+    {:memory, memory} = Process.info(caller, :memory)
+    %{processes: length(Process.list()), memory: memory}
+  end
+
+  defp no_growth?(size, first) do
+    size.processes < first.processes + 50 and size.memory <= first.memory + 2_000
   end
 
   defp events do
@@ -672,21 +684,22 @@ defmodule Web.Security.SignalsTest do
   # The reductions of the source for `count` signals of any/1.
   defp dependents_cost(count) do
     source = AbortController.new().signal
-    start = reductions(source.pid)
 
     # The process of a signal of any/1 starts for a listener, and adds
-    # itself to the dependent signals of the source.
+    # itself to the dependent signals of the source. The first one starts
+    # the process of the source.
     pids =
       for _ <- 1..count do
         # A guard: the check stops before it uses too much memory.
         true = :erlang.memory(:total) < 1_000_000_000
         signal = AbortSignal.any([source])
         EventTarget.add_event_listener(signal, "abort", fn -> :ok end)
-        AbortSignal.__listener_pid__(signal)
+        LazyProcess.whereis(signal)
       end
 
-    cost = reductions(source.pid) - start
-    Enum.each([source.pid | pids], &Process.exit(&1, :kill))
+    pid = LazyProcess.whereis(source)
+    cost = reductions(pid)
+    Enum.each([pid | pids], &Process.exit(&1, :kill))
     cost
   end
 
@@ -699,51 +712,36 @@ defmodule Web.Security.SignalsTest do
     # the signal until the abort, or until the process that added the
     # listener stopped. In one process that stays, after 1, 501, and 2,001
     # listeners that left their targets, the signal that stays had 0, 100,
-    # and 400 algorithms, the lazy signal had 1, 101, and 401 algorithms,
-    # and 1, 101, and 401 more processes stayed (the lazy signal and the
-    # signals of any/1). At 2,001 listeners, the process of the signal used
-    # 401,248 bytes. After the fix: 0 algorithms, 0 more processes, and
-    # 2,792 bytes after each step.
+    # and 400 algorithms, a signal of any/1 had 1, 101, and 401
+    # algorithms, and 1, 101, and 401 more processes stayed (the processes of
+    # that signal and of the signals of any/1). At 2,001 listeners, the
+    # process of the signal used 401,248 bytes. After the fix: no algorithm
+    # and no more processes after each step.
     @tag timeout: 120_000
     test "leaves the signal when the listener leaves its target, in a process that stays" do
-      Application.put_env(:web, :linger, 20)
-
       {owner, {controller, target}} =
         in_process(fn -> {AbortController.new(), EventTarget.new()} end)
 
-      lazy = AbortSignal.any([controller.signal])
-      worker = spawn_link(fn -> listener_loop(controller.signal, lazy, target) end)
+      dependent = AbortSignal.any([controller.signal])
+      worker = spawn_link(fn -> listener_loop(controller.signal, dependent, target) end)
 
-      first = run_listeners(worker, 1, controller.signal, lazy, target)
-      small = run_listeners(worker, 500, controller.signal, lazy, target)
-      large = run_listeners(worker, 1_500, controller.signal, lazy, target)
+      first = run_listeners(worker, 1, controller.signal, dependent, target)
+      small = run_listeners(worker, 500, controller.signal, dependent, target)
+      large = run_listeners(worker, 1_500, controller.signal, dependent, target)
 
       message = "1, 501, 2,001 listeners: #{inspect([first, small, large])}"
 
-      for round <- [first, small, large] do
-        assert round.algorithms == 0, message
-        assert round.lazy == nil, message
-        assert round.handles == 0, message
-      end
-
+      for round <- [first, small, large], do: assert(round.handles == 0, message)
       assert small.processes - first.processes < 50, message
       assert large.processes - small.processes < 50, message
-
-      # After a garbage collection, the heap of a process has a size of the
-      # series of heap sizes of the VM (233, 376, 610, ... words). The data
-      # of the signal is near the border of two sizes: with the same data,
-      # the memory can be 2,792 or 3,936 bytes. Thus the limit is more than
-      # one step of the series. Before the fix, the 1,500 listeners of the
-      # last step added about 300,000 bytes.
-      assert large.memory <= small.memory + 10_000, message
 
       # The listeners that stay on a target keep their algorithms, and the
       # abort removes them.
       send(worker, {:keep, self()})
       assert_receive {:kept, ^worker}
 
-      for pid <- [controller.signal.pid, AbortSignal.__listener_pid__(lazy)],
-          do: assert(:gb_trees.size(:sys.get_state(pid).algorithms) == 1)
+      for signal <- [controller.signal, dependent],
+          do: assert(:gb_trees.size(LazyProcess.state(signal).algorithms) == 1)
 
       AbortController.abort(controller, :stop)
       {_target, true} = EventTarget.dispatch_event(target, Event.new("x"))
@@ -760,16 +758,11 @@ defmodule Web.Security.SignalsTest do
       signal = controller.signal
       target = EventTarget.new()
       EventTarget.add_event_listener(target, "x", fn -> :ok end, signal: signal)
-      assert :gb_trees.size(:sys.get_state(signal.pid).algorithms) == 1
+      assert :gb_trees.size(LazyProcess.state(signal).algorithms) == 1
 
-      target_pid = target.pid
-      down? = &match?({:DOWN, _ref, :process, ^target_pid, _reason}, &1)
-      Signals.after_message(signal.pid, down?, fn -> Process.exit(target_pid, :kill) end)
-
-      state = :sys.get_state(signal.pid)
-      assert :gb_trees.size(state.algorithms) == 0
-      assert state.algorithm_tokens == %{}
-      assert state.algorithm_owners == %{}
+      # The process of the signal then has no use.
+      Process.exit(target.pid, :kill)
+      assert LazyProcess.await_stop(signal) == :ok
       assert AbortController.abort(controller, :stop) == :ok
     end
 
@@ -782,39 +775,38 @@ defmodule Web.Security.SignalsTest do
       assert {:ok, handle} = AbortSignal.__add_algorithm__(signal, algorithm, self(), token)
       assert AbortSignal.__add_algorithm__(signal, algorithm, self(), token) == :aborted
 
-      :ok = AbortSignal.__remove_algorithm__({signal.pid, make_ref()})
-      assert :gb_trees.size(:sys.get_state(signal.pid).algorithms) == 1
-      :ok = AbortSignal.__remove_algorithm__({signal.pid, token})
-      assert :sys.get_state(signal.pid).algorithm_tokens == %{}
+      pid = LazyProcess.whereis(signal)
+      assert handle == {pid, token}
+      :ok = AbortSignal.__remove_algorithm__({pid, make_ref()})
+      assert :gb_trees.size(:sys.get_state(pid).algorithms) == 1
+      :ok = AbortSignal.__remove_algorithm__(handle)
+      assert LazyProcess.await_stop(signal) == :ok
       assert AbortController.abort(controller, :stop) == :ok
       assert :counters.get(counter, 1) == 0
-      assert elem(handle, 0) == signal.pid
     end
 
     test "ignores the remove of an algorithm during the abort" do
       controller = AbortController.new()
       signal = controller.signal
       token = make_ref()
-      algorithm = {__MODULE__, :remove_in_abort, [signal.pid, token, self()]}
+      algorithm = {__MODULE__, :remove_in_abort, [signal, token, self()]}
       assert {:ok, _handle} = AbortSignal.__add_algorithm__(signal, algorithm, self(), token)
       assert AbortController.abort(controller, :stop) == :ok
       assert_received {:tokens, tokens}
       assert tokens == %{}
     end
 
-    test "leaves the process of a lazy signal free to stop" do
-      Application.put_env(:web, :linger, 20)
+    test "leaves the process of a signal of any/1 free to stop" do
       controller = AbortController.new()
-      lazy = AbortSignal.any([controller.signal])
+      dependent = AbortSignal.any([controller.signal])
       target = EventTarget.new()
       callback = fn -> :ok end
-      EventTarget.add_event_listener(target, "x", callback, signal: lazy)
-      pid = AbortSignal.__listener_pid__(lazy)
-      assert is_pid(pid)
+      EventTarget.add_event_listener(target, "x", callback, signal: dependent)
+      assert is_pid(LazyProcess.whereis(dependent))
 
       EventTarget.remove_event_listener(target, "x", callback)
-      assert_down(pid)
-      assert AbortSignal.__listener_pid__(lazy) == nil
+      assert LazyProcess.await_stop(dependent) == :ok
+      assert LazyProcess.await_stop(controller.signal) == :ok
     end
 
     property "stays while the listener is on its target, for each order of the steps" do
@@ -858,10 +850,10 @@ defmodule Web.Security.SignalsTest do
     # kept it. Now the target reads the signal at the add, and adds no
     # listener.
     test "takes no listener of a signal that aborted in the add, on each kind of target" do
-      for kind <- [:event_target, :message_port, :abort_signal], lazy? <- [false, true] do
+      for kind <- [:event_target, :message_port, :abort_signal], dependent? <- [false, true] do
         {target, store, type, stop} = gap_target(kind)
         controller = AbortController.new()
-        signal = if lazy?, do: AbortSignal.any([controller.signal]), else: controller.signal
+        signal = if dependent?, do: AbortSignal.any([controller.signal]), else: controller.signal
         test = self()
         callback = fn -> send(test, :listener) end
         options = %{signal: signal}
@@ -878,7 +870,9 @@ defmodule Web.Security.SignalsTest do
         first_answer = add_and_stop(store, type, callback, options, first)
         second_answer = Store.request(store, {:add, type, callback, options, second}, :exists)
 
-        assert Listeners.entries(:sys.get_state(store).listeners) == [], inspect({kind, lazy?})
+        assert Listeners.entries(:sys.get_state(store).listeners) == [],
+               inspect({kind, dependent?})
+
         assert {first_answer, second_answer} == {:aborted, :aborted}
         {_target, true} = EventTarget.dispatch_event(target, Event.new(type))
         refute_received :listener
@@ -900,9 +894,11 @@ defmodule Web.Security.SignalsTest do
     {port1, store, "message", fn -> Enum.each([port1, port2], &Web.MessagePort.close/1) end}
   end
 
+  # A subscription keeps the process of the signal.
   defp gap_target(:abort_signal) do
-    controller = AbortController.new()
-    {controller.signal, controller.signal.pid, "x", fn -> AbortController.abort(controller) end}
+    %{signal: signal} = controller = AbortController.new()
+    {:ok, _subscription} = AbortSignal.subscribe(signal)
+    {signal, LazyProcess.whereis(signal), "x", fn -> AbortController.abort(controller) end}
   end
 
   # The first step of a process that adds a listener with a signal: the
@@ -928,15 +924,14 @@ defmodule Web.Security.SignalsTest do
   end
 
   # The number of algorithms of the signal, when the signal handled the
-  # casts of the target. A signal that stopped has no algorithm.
-  defp algorithms(%AbortSignal{pid: pid} = signal, expected, attempts) do
-    size = :gb_trees.size(:sys.get_state(pid).algorithms)
+  # casts of the target. A signal with no process has no algorithm.
+  defp algorithms(signal, expected, attempts) do
+    state = LazyProcess.state(signal)
+    size = if state, do: :gb_trees.size(state.algorithms), else: 0
 
     if size != expected and attempts > 0,
       do: algorithms(signal, expected, attempts - 1),
       else: size
-  catch
-    :exit, _reason -> 0
   end
 
   defp assert_listener(true, _steps), do: assert_received(:listener)
@@ -945,51 +940,52 @@ defmodule Web.Security.SignalsTest do
   # An abort algorithm: it removes itself from the signal, as the store of
   # a listener does, and sends the tokens of the signal to the test.
   @doc false
-  def remove_in_abort(pid, token, test) do
+  def remove_in_abort(signal, token, test) do
+    pid = LazyProcess.whereis(signal)
     :ok = AbortSignal.__remove_algorithm__({pid, token})
     send(test, {:tokens, :sys.get_state(pid).algorithm_tokens})
   end
 
   # A process that stays, and adds and removes `count` listeners with a
   # signal for each message `{:run, count, from}`, in five ways in turn.
-  defp listener_loop(signal, lazy, target) do
+  defp listener_loop(signal, dependent, target) do
     receive do
       {:run, count, from} ->
         for i <- 1..count do
           # A guard: the check stops before it uses too much memory.
           true = :erlang.memory(:total) < 1_000_000_000
-          add_and_leave(rem(i, 5), signal, lazy, target)
+          add_and_leave(rem(i, 5), signal, dependent, target)
         end
 
         send(from, {:ran, self()})
-        listener_loop(signal, lazy, target)
+        listener_loop(signal, dependent, target)
 
       {:keep, from} ->
         test = from
         callback = fn -> send(test, :listener) end
         EventTarget.add_event_listener(target, "x", callback, signal: signal)
-        EventTarget.add_event_listener(target, "x", callback, signal: lazy, capture: true)
+        EventTarget.add_event_listener(target, "x", callback, signal: dependent, capture: true)
         send(from, {:kept, self()})
-        listener_loop(signal, lazy, target)
+        listener_loop(signal, dependent, target)
     end
   end
 
   # A remove of the listener.
-  defp add_and_leave(0, signal, _lazy, target) do
+  defp add_and_leave(0, signal, _dependent, target) do
     callback = fn -> :ok end
     EventTarget.add_event_listener(target, "x", callback, signal: signal)
     EventTarget.remove_event_listener(target, "x", callback)
   end
 
-  # A listener with the option once that runs, with a lazy signal that stays.
-  defp add_and_leave(1, _signal, lazy, target) do
-    EventTarget.add_event_listener(target, "once", fn -> :ok end, signal: lazy, once: true)
+  # A listener with the option once that runs, with a dependent signal.
+  defp add_and_leave(1, _signal, dependent, target) do
+    EventTarget.add_event_listener(target, "once", fn -> :ok end, signal: dependent, once: true)
     {_target, true} = EventTarget.dispatch_event(target, Event.new("once"))
   end
 
   # A target that stops with the listener: the ports of a channel that
   # close.
-  defp add_and_leave(2, signal, _lazy, _target) do
+  defp add_and_leave(2, signal, _dependent, _target) do
     %Web.MessageChannel{port1: port1, port2: port2} = Web.MessageChannel.new()
     {:ok, store} = MessageTarget.call(port1, :store)
     EventTarget.add_event_listener(port1, "message", fn -> :ok end, signal: signal)
@@ -1005,14 +1001,14 @@ defmodule Web.Security.SignalsTest do
   end
 
   # A new signal of any/1 for each listener, and a remove.
-  defp add_and_leave(3, signal, _lazy, target) do
+  defp add_and_leave(3, signal, _dependent, target) do
     callback = fn -> :ok end
     EventTarget.add_event_listener(target, "x", callback, signal: AbortSignal.any([signal]))
     EventTarget.remove_event_listener(target, "x", callback)
   end
 
   # A process that adds the listener and stops: the listener goes away.
-  defp add_and_leave(4, signal, _lazy, target) do
+  defp add_and_leave(4, signal, _dependent, target) do
     {adder, monitor} =
       spawn_monitor(fn ->
         EventTarget.add_event_listener(target, "x", fn -> :ok end, signal: signal)
@@ -1023,35 +1019,19 @@ defmodule Web.Security.SignalsTest do
     end
   end
 
-  # Runs `count` listeners in `worker`. Then each message of the targets to
-  # the signal is handled, and each process of a signal of any/1 with no
-  # use stops after the linger time. Returns the number of algorithms of
-  # the signal, the process of the lazy signal, the number of processes,
-  # the memory of the signal, and the number of handles of the target.
-  defp run_listeners(worker, count, signal, lazy, target) do
+  # Runs `count` listeners in `worker`. Then no signal has a process: each
+  # algorithm left its signal. Returns the number of processes, and the
+  # number of handles of the target.
+  defp run_listeners(worker, count, signal, dependent, target) do
     send(worker, {:run, count, self()})
     assert_receive {:ran, ^worker}, 100_000
-    no_algorithms(signal.pid, 1_000)
-    Enum.each(Signals.dependents(signal.pid), &assert_down(&1.pid))
-    no_dependents(signal.pid, 1_000)
-    true = :erlang.garbage_collect(signal.pid)
-    {:memory, memory} = Process.info(signal.pid, :memory)
+    for signal <- [dependent, signal], do: assert(LazyProcess.await_stop(signal) == :ok)
 
     %{
-      algorithms: :gb_trees.size(:sys.get_state(signal.pid).algorithms),
-      lazy: AbortSignal.__listener_pid__(lazy),
       processes: length(Process.list()),
-      memory: memory,
       # The target keeps no handle of a listener that went away.
       handles: map_size(:sys.get_state(target.pid).listeners.watched)
     }
-  end
-
-  # The signal removes the algorithms when it gets the casts of the
-  # targets and the stops of the targets.
-  defp no_algorithms(pid, attempts) do
-    size = :gb_trees.size(:sys.get_state(pid).algorithms)
-    if size > 0 and attempts > 0, do: no_algorithms(pid, attempts - 1), else: size
   end
 
   # ---------------------------------------------------------------------------
@@ -1093,7 +1073,7 @@ defmodule Web.Security.SignalsTest do
       EventTarget.add_event_listener(signal, "abort", callback)
       AbortSignal.onabort(signal, handler)
 
-      stop_owner(signal.pid, first)
+      stop_owner(LazyProcess.whereis(signal), first)
       assert AbortController.abort(controller, :real) == :ok
       assert_received :listener
       assert_received :handler
@@ -1136,7 +1116,8 @@ defmodule Web.Security.SignalsTest do
 
       EventTarget.add_event_listener(target, "x", callback)
       down? = &match?({:DOWN, _ref, :process, ^first, _reason}, &1)
-      Signals.after_message(signal.pid, down?, fn -> stop_owner(target.pid, first) end)
+      pid = LazyProcess.whereis(signal)
+      Signals.after_message(pid, down?, fn -> stop_owner(target.pid, first) end)
 
       assert AbortController.abort(controller, :stop) == :ok
       {_target, true} = EventTarget.dispatch_event(target, Event.new("x"))
@@ -1145,74 +1126,52 @@ defmodule Web.Security.SignalsTest do
   end
 
   # ---------------------------------------------------------------------------
-  # The store of the reasons (audit L-32)
+  # The store of the aborts (audit L-32)
   # ---------------------------------------------------------------------------
 
-  describe "the store of the reasons" do
+  describe "the store of the aborts" do
     # Before the fix, the table was public: each process could change the
     # reason of each signal. With the linger time :infinity, each abort
     # added a row that stayed.
     test "does not let a different process change the reason of a signal" do
       controller = AbortController.new()
-      signal = controller.signal
-      assert Reasons.put(signal.ref, :forged) == :ok
+      %{signal: signal, key: key} = controller
+      assert AbortStore.abort(signal.ref, make_ref(), :forged, self()) == :already
+      refute AbortSignal.aborted?(signal)
       assert AbortController.abort(controller, :real) == :ok
-      assert_down(signal.pid)
-      assert Reasons.put(signal.ref, :forged) == :ok
+      assert AbortStore.abort(signal.ref, key, :forged, self()) == :already
 
       assert_raise ArgumentError, fn ->
-        :ets.insert(Reasons, {{signal.ref, signal.pid}, :forged, 0})
+        :ets.insert(AbortStore, {signal.ref, :forged, 0, 0})
       end
 
       assert AbortSignal.reason(signal) == :real
     end
 
     test "ignores each message that it does not know" do
-      store = Process.whereis(Reasons)
-      timer = :sys.get_state(store)
+      store = Process.whereis(AbortStore)
+      state = :sys.get_state(store)
       assert GenServer.call(store, :unknown) == :denied
-      assert GenServer.call(store, {:put, :not_a_reference, :forged}) == :denied
+      assert GenServer.call(store, {:abort, :not_a_flag, 0, :forged, self()}) == :denied
 
       for message <- [{:cast, :unknown}, {:info, :sweep}, {:info, {:sweep, make_ref()}}],
           do: deliver(store, message)
 
       # A wrong message does not start one more sweep.
-      assert :sys.get_state(store) == timer
-    end
-
-    # With the read of the state of a signal (audit M-8), a row stays while
-    # its process is alive. A process that writes many rows keeps only one
-    # of them after their end time.
-    test "keeps only one expired row of a process that is alive" do
-      Application.put_env(:web, :linger, 0)
-      refs = Enum.map(1..3, fn _index -> make_ref() end)
-      for ref <- refs, do: assert(Reasons.put(ref, :forged) == :ok)
-      gone_ref = make_ref()
-      {writer, :ok} = in_process(fn -> Reasons.put(gone_ref, :gone) end)
-      Process.exit(writer, :kill)
-      assert_down(writer)
-
-      [{_key, :gone, end_time, _order}] = :ets.lookup(Reasons, {gone_ref, writer})
-      pass_time(end_time)
-      sweep_reasons()
-
-      assert Enum.count(refs, &Reasons.member?(&1, self())) == 1
-      refute Reasons.member?(gone_ref, writer)
+      assert :sys.get_state(store) == state
     end
 
     property "keeps each reason for a limited time" do
       check all(linger <- one_of([integer(0..60_000), constant(:infinity)]), max_runs: 20) do
         Application.put_env(:web, :linger, linger)
         controller = AbortController.new()
-        signal = controller.signal
         start = System.monotonic_time(:millisecond)
         assert AbortController.abort(controller, :real) == :ok
-        assert_down(signal.pid)
         elapsed = System.monotonic_time(:millisecond) - start
         limit = if linger == :infinity, do: 5_000, else: linger
 
-        case :ets.lookup(Reasons, {signal.ref, signal.pid}) do
-          [{_key, :real, end_time, _order}] ->
+        case :ets.lookup(AbortStore, controller.signal.ref) do
+          [{_flag, :real, end_time, _order}] ->
             assert (end_time - start) in limit..(limit + elapsed)
 
           # A sweep removed the row of a short linger time.
@@ -1235,9 +1194,10 @@ defmodule Web.Security.SignalsTest do
     # and an "AbortError".
     test "does not wait for the process of a signal that does not answer" do
       signal = AbortController.new().signal
+      {:ok, subscription} = AbortSignal.subscribe(signal)
 
       {elapsed, results} =
-        while_suspended(signal.pid, fn ->
+        while_suspended(LazyProcess.whereis(signal), fn ->
           :timer.tc(
             fn ->
               {AbortSignal.throw_if_aborted(signal), AbortSignal.aborted?(signal),
@@ -1249,6 +1209,7 @@ defmodule Web.Security.SignalsTest do
 
       assert results == {:ok, false, nil}
       assert elapsed < 1_000
+      assert AbortSignal.unsubscribe(subscription) == :ok
     end
 
     test "gives the reason while the steps of the abort run, also after the linger time" do
@@ -1258,11 +1219,11 @@ defmodule Web.Security.SignalsTest do
       aborter = spawn(fn -> AbortController.abort(controller, :slow) end)
       assert_receive {:in_steps, ^aborter}
 
-      [{_key, :slow, end_time, _order}] = :ets.lookup(Reasons, {signal.ref, signal.pid})
+      [{_flag, :slow, end_time, _order}] = :ets.lookup(AbortStore, signal.ref)
       pass_time(end_time)
-      sweep_reasons()
+      sweep_aborts()
 
-      while_suspended(signal.pid, fn ->
+      while_suspended(LazyProcess.whereis(signal), fn ->
         assert AbortSignal.aborted?(signal)
         assert AbortSignal.reason(signal) == :slow
         assert catch_error(AbortSignal.throw_if_aborted(signal)) == :slow
@@ -1271,9 +1232,9 @@ defmodule Web.Security.SignalsTest do
       # The process of the signal stops after the steps. The store then
       # removes the reason, and the reason is the default reason.
       send(aborter, :go)
-      assert_down(signal.pid)
-      sweep_reasons()
-      refute Reasons.member?(signal.ref, signal.pid)
+      assert LazyProcess.await_stop(signal) == :ok
+      sweep_aborts()
+      assert :ets.lookup(AbortStore, signal.ref) == []
       assert AbortSignal.aborted?(signal)
       assert %Web.DOMException{name: "AbortError"} = AbortSignal.reason(signal)
     end
@@ -1284,19 +1245,16 @@ defmodule Web.Security.SignalsTest do
     # a different node needs a call: the read does not know its state.
     test "at the add of a listener, sends no message" do
       live = AbortController.new()
-      lazy = AbortSignal.any([live.signal, AbortController.new().signal])
+      any = AbortSignal.any([live.signal, AbortSignal.timeout(1_000_000)])
       source = AbortController.new()
-      lazy_aborted = AbortSignal.any([live.signal, source.signal])
+      any_aborted = AbortSignal.any([live.signal, source.signal])
       :ok = AbortController.abort(source, :stop)
-      killed = AbortController.new().signal
-      true = Process.exit(killed.pid, :kill)
-      stopped = AbortController.new()
-      monitor = Process.monitor(stopped.signal.pid)
-      :ok = AbortController.abort(stopped, :stop)
-      assert_receive {:DOWN, ^monitor, :process, _pid, _reason}
-      remote = %AbortSignal{pid: Signals.remote_pid(), ref: make_ref()}
-      with_remote = %{lazy | lazy: {0, [live.signal, remote]}}
-      aborted_with_remote = %{lazy | lazy: {0, [stopped.signal, remote]}}
+      remote = %{live.signal | ref: Signals.remote_ref()}
+      remote_timeout = %{remote | kind: {:timeout, 0, 0, self()}}
+      now = System.monotonic_time(:millisecond)
+      ended = %{AbortSignal.timeout(0) | kind: {:timeout, now, 0, self()}}
+      with_remote = %{any | kind: {:any, 0, [live.signal, remote]}}
+      aborted_with_remote = %{any | kind: {:any, 0, [source.signal, remote]}}
 
       # A signal whose process runs the steps of its abort.
       in_steps = controller_with_slow_steps()
@@ -1309,12 +1267,14 @@ defmodule Web.Security.SignalsTest do
             {AbortSignal.abort(:stop), true},
             {live.signal, false},
             {in_steps.signal, true},
-            {stopped.signal, true},
-            {killed, true},
-            {lazy, false},
-            {lazy_aborted, true},
+            {source.signal, true},
+            {AbortSignal.timeout(1_000_000), false},
+            {ended, true},
+            {any, false},
+            {any_aborted, true},
             {AbortSignal.__dependent__(nil), false},
             {remote, :unknown},
+            {remote_timeout, :unknown},
             {with_remote, :unknown},
             {aborted_with_remote, true}
           ] do
@@ -1325,16 +1285,15 @@ defmodule Web.Security.SignalsTest do
       send(aborter, :go)
     end
 
-    # The store of the reasons is on the node of the signal: a read makes one
-    # call to the process of a signal on a different node. After the stop of
-    # that process, the read makes one call to the store of that node.
+    # The state of a signal is on its node: a read of a signal of a different
+    # node makes one call to that node.
     @tag :cluster
-    test "reads a signal on a different node with a call to its process" do
+    test "reads a signal on a different node with a call to that node" do
       {_peer, node} = Web.TestCluster.start_peer()
       {:ok, owner} = :erpc.call(node, Agent, :start, [AbortController, :new, []])
       controller = :erpc.call(node, Agent, :get, [owner, Function, :identity, []])
       signal = controller.signal
-      assert node(signal.pid) == node
+      assert node(signal.ref) == node
 
       assert AbortSignal.throw_if_aborted(signal) == :ok
       refute AbortSignal.aborted?(signal)

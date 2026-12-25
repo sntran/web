@@ -68,13 +68,13 @@ defmodule Web.Internal.LockManager do
   #
   # The calling process does the check of an aborted signal: an aborted
   # signal rejects the promise at once, and makes no request. It also gets
-  # the process of each source with a flag: see `Web.Internal.SignalFlag`.
-  # The lock manager then subscribes to the signal of a request that waits,
-  # with no wait for the process of the signal: it sends the subscription
-  # with `:gen_server.send_request/4`, monitors the process of the signal,
-  # and puts the request in its queue at once. A lazy signal has no process:
-  # the lock manager subscribes to each of its sources in the same way, and
-  # starts no process. A node-wide process does not wait
+  # the process of each signal that can abort the signal of the request,
+  # its sources (see `Web.Internal.SignalProcess`), and keeps it for the
+  # lock manager: the process stays until the lock manager releases it. The
+  # lock manager then subscribes to these processes, with no wait: it sends
+  # the subscription with `:gen_server.send_request/4`, monitors the
+  # process, and puts the request in its queue at once. The release of the
+  # keep comes after the subscription. A node-wide process does not wait
   # for a process that a caller gave it: a signal that does not answer stops
   # only its own request. The answer of the signal comes later as a
   # message:
@@ -97,15 +97,13 @@ defmodule Web.Internal.LockManager do
   #
   # An abort message has the reference of the signal, and each process
   # that has the signal knows it. Thus the lock manager uses an abort
-  # message for a request only when the store of the reasons
-  # (`Web.AbortSignal.Reasons`) has the reason that the process of its
-  # signal wrote: the signal puts its reason there before it sends its
-  # abort messages, and only that process can write a reason with its pid.
-  # The promise rejects with the reason of the store. When the store has no
-  # reason, the monitor message of the process of the signal ends the
-  # request: the process stops after the abort. For a lazy signal with more
-  # sources, the reason is the reason of the source that aborted first:
-  # see `Web.AbortSignal.__abort_reason__/2`.
+  # message for a request only when the state of the source reads as aborted
+  # (see `Web.AbortSignal.__abort_reason__/2`): the state changes before the
+  # process of the source sends its abort messages. For a source on a
+  # different node, the lock manager does not read the state: the monitor
+  # message of the process ends the request, because the process stops after
+  # the abort. For a signal with more sources, the reason is the reason of
+  # the source that aborted first.
   #
   # ## The stops
   #
@@ -197,10 +195,11 @@ defmodule Web.Internal.LockManager do
 
   use GenServer
 
-  alias Web.AbortSignal.Reasons
+  alias Web.AbortSignal
   alias Web.AsyncContext.Snapshot
   alias Web.Internal.EventLoop
   alias Web.Internal.LazyStream
+  alias Web.Internal.SignalProcess
 
   # The outcome of a callback: `nil` when the lock manager settles no
   # promise.
@@ -211,11 +210,11 @@ defmodule Web.Internal.LockManager do
 
   @typedoc """
   A lock request. The fields `callback` to `snapshot` are the data of the
-  callback process, and `group_leader` is its group leader.
-  `subscriptions` are the subscriptions of the lock manager to the signal
-  while the request waits: for each process whose abort aborts the signal,
-  the process and the reference of its signal, and the monitor of the
-  process. `pid` and `monitor` are the callback process after the grant.
+  callback process, and `group_leader` is its group leader. `keeps` has,
+  for each source of the signal, the source, its process, and the token of
+  the keep for the lock manager. `subscriptions` are the subscriptions of
+  the lock manager to these processes while the request waits, each one with
+  its source. `pid` and `monitor` are the callback process after the grant.
   """
   @type request :: %{
           ref: reference(),
@@ -223,7 +222,8 @@ defmodule Web.Internal.LockManager do
           mode: String.t(),
           if_available: boolean(),
           steal: boolean(),
-          signal: Web.AbortSignal.t() | nil,
+          signal: AbortSignal.t() | nil,
+          keeps: [{AbortSignal.t(), pid(), reference()}],
           subscriptions: [map()],
           callback: fun(),
           owner: pid(),
@@ -247,16 +247,19 @@ defmodule Web.Internal.LockManager do
 
   @doc """
   The steps "request a lock", after the checks of the method: makes the
-  promise, and sends the request to the lock manager.
+  promise, and sends the request to the lock manager. For a signal that
+  aborts before this process has its process, throws `{:rejected, reason}`.
   """
-  @spec request(String.t(), String.t(), boolean(), boolean(), Web.AbortSignal.t() | nil, fun()) ::
+  @spec request(String.t(), String.t(), boolean(), boolean(), AbortSignal.t() | nil, fun()) ::
           Web.Promise.t()
   def request(name, mode, if_available, steal, signal, callback) do
+    manager = Process.whereis(__MODULE__) || LazyStream.not_started!()
+    keeps = keep(AbortSignal.__sources__(signal), manager, [])
     {promise, resolve, reject} = Web.Promise.__with_resolvers__([])
     owner = Web.Promise.owner()
     host = EventLoop.host()
 
-    send(__MODULE__, {
+    send(manager, {
       :request,
       %{
         ref: make_ref(),
@@ -265,6 +268,7 @@ defmodule Web.Internal.LockManager do
         if_available: if_available,
         steal: steal,
         signal: signal,
+        keeps: keeps,
         subscriptions: [],
         callback: callback,
         owner: owner,
@@ -282,6 +286,23 @@ defmodule Web.Internal.LockManager do
 
     promise
   end
+
+  # The process of each source stays for the lock manager: see "The signal".
+  defp keep([], _manager, keeps), do: keeps
+
+  defp keep([source | sources], manager, keeps) do
+    case SignalProcess.keep(source, manager) do
+      {:ok, pid, token} ->
+        keep(sources, manager, [{source, pid, token} | keeps])
+
+      :aborted ->
+        release_keeps(keeps)
+        throw({:rejected, AbortSignal.__end_reason__(source)})
+    end
+  end
+
+  defp release_keeps(keeps),
+    do: Enum.each(keeps, fn {_source, pid, token} -> SignalProcess.release(pid, token) end)
 
   # The client of a request: the event loop of the host, or the owner of
   # the promises of the calling process.
@@ -450,7 +471,7 @@ defmodule Web.Internal.LockManager do
   # request" for each of them, in the sequence of the requests. The abort
   # of one request can grant a lock to a later request of the same signal:
   # that request does not wait any more, and its abort has no effect, as an
-  # abort after the grant. The reason comes from the store of the reasons:
+  # abort after the grant. The reason comes from the state of the signal:
   # see "The signal".
   def handle_info({:abort, signal_ref, _reason}, state)
       when is_map_key(state.signals, signal_ref),
@@ -465,8 +486,8 @@ defmodule Web.Internal.LockManager do
         {:noreply, holder_down(state, Map.fetch!(state.index, ref), ref, reason)}
 
       # The process of the signal stopped with no message: the signal
-      # aborted, or no abort can come. The library reads a signal with no
-      # process as aborted.
+      # aborted, or a failure stopped the process. The request then gets the
+      # default reason, because no process tells it an abort any more.
       {:ok, {:signal, ref}} ->
         {:noreply, abort(state, ref, &stop_reason(&1, monitor, reason))}
 
@@ -513,7 +534,8 @@ defmodule Web.Internal.LockManager do
       mode: &(&1 in ["exclusive", "shared"]),
       if_available: &is_boolean/1,
       steal: &is_boolean/1,
-      signal: &(&1 == nil or is_struct(&1, Web.AbortSignal)),
+      signal: &(&1 == nil or is_struct(&1, AbortSignal)),
+      keeps: &keeps?/1,
       callback: &(is_function(&1, 0) or is_function(&1, 1)),
       owner: &is_pid/1,
       group_leader: &is_pid/1,
@@ -529,45 +551,32 @@ defmodule Web.Internal.LockManager do
     ]
   end
 
+  defp keeps?(keeps) when is_list(keeps) do
+    Enum.all?(keeps, fn keep ->
+      match?({%AbortSignal{}, pid, token} when is_pid(pid) and is_reference(token), keep)
+    end)
+  end
+
+  defp keeps?(_value), do: false
+
   defp any?(_value), do: true
 
   # The lock manager subscribes to the signal of a request that waits, with
-  # no wait: see "The signal". The process of each subscription gets the
-  # call `:subscribe` of `Web.AbortSignal.subscribe/1`, and answers with a
-  # token. The cast of `Web.AbortSignal.unsubscribe/1` with that token
-  # stops the subscription. The token is `nil` until the answer comes.
+  # no wait: see "The signal". The process of each source gets the call
+  # `:subscribe`, and answers with a token. The cast of
+  # `Web.AbortSignal.unsubscribe/1` with that token stops the subscription.
+  # The token is `nil` until the answer comes.
   defp subscribe(state, request) do
     {subscriptions, subscribing} =
-      request.signal
-      |> signal_processes()
-      |> Enum.map_reduce(state.subscribing, fn {pid, signal_ref}, subscribing ->
+      Enum.map_reduce(request.keeps, state.subscribing, fn {source, pid, _token}, subscribing ->
+        subscription = Map.put(SignalProcess.subscription(pid, source.ref, nil), :source, source)
         label = {request.ref, pid}
-
-        subscription = %{
-          type: :abort_signal,
-          pid: pid,
-          ref: signal_ref,
-          monitor_ref: Process.monitor(pid),
-          token: nil
-        }
-
         {subscription, :gen_server.send_request(pid, :subscribe, label, subscribing)}
       end)
 
-    {%{state | subscribing: subscribing}, %{request | subscriptions: subscriptions}}
+    :ok = release_keeps(request.keeps)
+    {%{state | subscribing: subscribing}, %{request | keeps: [], subscriptions: subscriptions}}
   end
-
-  # The processes and the references of the signals that give the abort: a
-  # lazy signal gets its abort from its sources, and each source has a
-  # process. A signal that no abort can reach has no process.
-  defp signal_processes(%Web.AbortSignal{lazy: {_sequence, sources}}),
-    do: Enum.flat_map(sources, &signal_processes/1)
-
-  defp signal_processes(%Web.AbortSignal{pid: pid, ref: ref})
-       when is_pid(pid) and is_reference(ref),
-       do: [{pid, ref}]
-
-  defp signal_processes(_signal), do: []
 
   # The answer of the signal. The token goes into the subscription of a
   # request that waits. For a request that does not wait any more, the
@@ -591,8 +600,8 @@ defmodule Web.Internal.LockManager do
     case Map.fetch(state.index, ref) do
       {:ok, {:queued, request, _previous, _next}} ->
         subscription = Enum.find(request.subscriptions, &(&1.pid == pid))
-        given = signal_reason(subscription) || default_reason()
-        abort(state, ref, &Web.AbortSignal.__abort_reason__(&1.signal, given))
+        given = signal_reason(subscription) || AbortSignal.default_reason()
+        abort(state, ref, &AbortSignal.__abort_reason__(&1.signal, given))
 
       _not_waiting ->
         state
@@ -616,23 +625,25 @@ defmodule Web.Internal.LockManager do
     |> Enum.reduce(state, fn {ref, _seq}, state -> abort_queued(state, ref, signal_ref) end)
   end
 
-  # A request that waits aborts only with the reason that the process of
-  # its signal wrote in the store.
+  # A request that waits aborts only when the state of the source reads as
+  # aborted.
   defp abort_queued(state, ref, signal_ref) do
     with {:ok, {:queued, request, _previous, _next}} <- Map.fetch(state.index, ref),
          %{} = subscription <- Enum.find(request.subscriptions, &(&1.ref == signal_ref)),
          reason when reason != nil <- signal_reason(subscription) do
-      abort(state, ref, &Web.AbortSignal.__abort_reason__(&1.signal, reason))
+      abort(state, ref, &AbortSignal.__abort_reason__(&1.signal, reason))
     else
       _no_abort -> state
     end
   end
 
-  # The reason that the process of the signal wrote in the store, or nil.
-  defp signal_reason(subscription), do: Reasons.get(subscription.ref, subscription.pid)
+  # The reason of a source of this node that aborted, or nil.
+  defp signal_reason(%{source: source}) do
+    if AbortSignal.__aborted_here__(source) == true, do: AbortSignal.reason(source)
+  end
 
   # The reason of a signal with a process that stopped: the exit reason of
-  # an abort, else the reason of the store, else the default reason. The
+  # an abort, else the state of the source, else the default reason. The
   # monitor tells the subscription.
   defp stop_reason(request, monitor, exit_reason) do
     given =
@@ -643,13 +654,11 @@ defmodule Web.Internal.LockManager do
         _no_abort ->
           request.subscriptions
           |> Enum.find(&(&1.monitor_ref == monitor))
-          |> signal_reason() || default_reason()
+          |> signal_reason() || AbortSignal.default_reason()
       end
 
-    Web.AbortSignal.__abort_reason__(request.signal, given)
+    AbortSignal.__abort_reason__(request.signal, given)
   end
-
-  defp default_reason, do: Web.AbortSignal.default_reason()
 
   # A request with no option waits in the queue of its name, with its
   # subscription to its signal.
@@ -957,7 +966,7 @@ defmodule Web.Internal.LockManager do
   defp unsubscribe(state, request) do
     Enum.reduce(request.subscriptions, state, fn subscription, state ->
       if subscription.token,
-        do: Web.AbortSignal.unsubscribe(subscription),
+        do: AbortSignal.unsubscribe(subscription),
         else: Process.demonitor(subscription.monitor_ref, [:flush])
 
       waiting = state.signals |> Map.fetch!(subscription.ref) |> Map.delete(request.ref)
@@ -1031,14 +1040,14 @@ defmodule Web.Internal.LockManager do
   # process subscribes to the signal until the task starts.
   defp run(holder) do
     holder =
-      case Web.AbortSignal.subscribe(holder.signal) do
+      case AbortSignal.subscribe(holder.signal) do
         {:ok, subscription} ->
           Map.merge(holder, %{subscription: subscription, aborted: false})
 
         {:error, :aborted} ->
           holder
           |> Map.merge(%{subscription: nil, aborted: false})
-          |> signal_aborted(Web.AbortSignal.reason(holder.signal))
+          |> signal_aborted(AbortSignal.__end_reason__(holder.signal))
       end
 
     wait_task(%{holder | loop: EventLoop.queue(holder.loop, :callback)})
@@ -1058,14 +1067,14 @@ defmodule Web.Internal.LockManager do
         wait_task(signal_aborted(holder, reason))
 
       {:DOWN, ^signal_monitor, :process, _pid, _reason} ->
-        wait_task(signal_aborted(holder, Web.AbortSignal.reason(holder.signal)))
+        wait_task(signal_aborted(holder, AbortSignal.__end_reason__(holder.signal)))
     end
   end
 
   # The signal aborted before the task: the promise rejects at once, as the
   # Standard specifies.
   defp signal_aborted(holder, reason) do
-    Web.AbortSignal.unsubscribe(holder.subscription)
+    AbortSignal.unsubscribe(holder.subscription)
     holder.reject.(reason)
     %{holder | subscription: nil, aborted: true}
   end
@@ -1079,7 +1088,7 @@ defmodule Web.Internal.LockManager do
   end
 
   defp run_task(holder) do
-    Web.AbortSignal.unsubscribe(holder.subscription)
+    AbortSignal.unsubscribe(holder.subscription)
     outcome = invoke(holder.callback, holder.lock)
     EventLoop.done(holder.loop)
     finish(holder, await(outcome))

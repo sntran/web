@@ -1,315 +1,398 @@
 ----------------------------- MODULE AbortSignal -----------------------------
-(* The lifetime of one signal of Web.AbortSignal.                           *)
+(* The signal of a Web.AbortController, from its constructor to its abort.  *)
 (*                                                                          *)
-(* A signal that is not aborted is a process. The clients are processes:   *)
-(* each one can subscribe to the signal, and can use it: add a listener of *)
-(* the event "abort", or an abort algorithm. One signal of                 *)
-(* AbortSignal.any/1 can depend on the signal: the dependent signal. A     *)
-(* different process, its maker, added a listener to it: thus the          *)
-(* dependent signal has a process while its maker is alive (see           *)
-(* LazyAny.tla).                                                           *)
+(* The signal is a value: its state is a flag that each process of the node *)
+(* can read with no message. It has a process only while something waits    *)
+(* for its abort: a subscriber, a listener, an abort algorithm, or a signal *)
+(* that depends on it. LazySignal.tla has the copies that start a process   *)
+(* at the same time.                                                        *)
 (*                                                                          *)
-(* The abort marks the signal and the dependent signal, and the            *)
-(* subscribers get it. The process that aborts then runs the steps of the  *)
-(* abort: see AbortSteps.tla. While it runs them, the process of the       *)
-(* signal stays, to answer the dispatch of the event. The processes stop   *)
-(* when the steps end, or when the process that runs them stops.           *)
+(* The operation of a client that waits for the abort:                      *)
+(*   1. With no process, the client starts one, which registers itself, and *)
+(*      then reads the flag. An aborted signal stops it at once. Else the   *)
+(*      client uses the process of the registry. The process stays for the  *)
+(*      operation.                                                          *)
+(*   2. The process gets the operation.                                     *)
 (*                                                                          *)
-(* A process reads the state of the signal with no call to its process:    *)
-(* aborted?/1, reason/1, and throw_if_aborted/1. The read uses the store   *)
-(* of the reasons and the life of the process of the signal: the store has *)
-(* the reason from the abort, and keeps it while the process is alive.     *)
-(* Thus a read does not wait for a process that does not answer.           *)
+(* One process of the node, the store, changes the flags. The process that  *)
+(* aborts the signal, the aborter, gives the abort to it. The store:        *)
+(*   1. claims the flag, and then takes the order of the abort (see         *)
+(*      AbortOrder.tla). A read waits for the store while the flag is       *)
+(*      claimed;                                                            *)
+(*   2. writes the reason in its table, and then the flag;                  *)
+(*   3. looks in the registry for the process of the signal, tells it the   *)
+(*      abort, and gives its pid to the aborter.                            *)
+(* The process registers itself before it reads the flag, and the store     *)
+(* changes the flag before it looks for the process. Thus the process finds *)
+(* the abort, or the store finds the process.                               *)
+(*                                                                          *)
+(* The process marks itself at the message of the store, or at the request  *)
+(* of the aborter for the steps of the abort: the first of the two. It      *)
+(* reads the flag first: a message of a different process has no effect.    *)
+(* It tells the clients that wait, and stays while the aborter runs the     *)
+(* steps (see AbortSteps.tla). It stops at their end, or at the stop of the *)
+(* aborter. The store keeps the reason for the linger time, and while the   *)
+(* signal has a process.                                                    *)
+(*                                                                          *)
+(* The store can stop at each step. The aborter then completes the abort    *)
+(* itself, with the default reason. The model has one fault at most: the    *)
+(* stop of the store, or the stop of the aborter.                           *)
 (*                                                                          *)
 (* The constant Bug is "none" for the design. Each other value removes one  *)
 (* rule of the design.                                                      *)
 EXTENDS Naturals
 
 CONSTANTS
-    Clients,    \* the processes that subscribe to the signal and use it
-    MaxSubs,    \* the largest number of subscriptions of one client
+    Clients,    \* the processes that wait for the abort
     Bug         \* "none", or the name of a rule to remove
 
 VARIABLES
-    aborted,      \* TRUE after the abort
-    running,      \* TRUE while the process of the signal is alive
-    owner_alive,  \* TRUE while the owner of the signal is alive
-    live,         \* the clients that are alive
-    subs,         \* subs[c] is the number of subscriptions that the signal
-                  \* has for client c
-    wants,        \* wants[c] is the number of subscriptions that client c
-                  \* has not ended
-    notified,     \* the clients that got the abort
-    dropped,      \* the clients that saw the signal stop with no abort
-    stored,       \* TRUE while the store has the reason of the abort
-    users,        \* the clients that added a listener or an abort algorithm,
-                  \* and did not remove it
-    dep,          \* the dependent signal: "none", "running", "aborted", or
-                  \* "stopped"
-    maker_alive,  \* TRUE while the maker of the dependent signal is alive
-    steps,        \* the steps of the abort: "idle", "run", or "ended"
-    seen          \* the result of the last read: "none", "right", or
-                  \* "wrong" when it did not agree with the signal
+    flag,       \* the state of the signal: "open", "claimed", or "aborted"
+    row,        \* TRUE while the store has the reason of the abort
+    store,      \* the step of the store: "idle", "claimed", "written", or
+                \* "down"
+    request,    \* TRUE while the store has the request of the aborter
+    looked,     \* TRUE when the first look of the store found the process:
+                \* only the bug "look_first" uses it
+    proc,       \* the process of the signal: "none", "hidden" (it is not in
+                \* the registry), "init", "run", or "marked"
+    msg,        \* TRUE while a message "aborted" is on its way to the
+                \* process
+    held,       \* TRUE while the process has the steps of the abort
+    live,       \* the clients that are alive
+    pc,         \* pc[c] is the step of client c: "idle", "look", "start",
+                \* "join", "wait", or "done"
+    keepers,    \* the clients whose operation keeps the process
+    users,      \* the clients that wait on the process for the abort
+    told,       \* the clients that got the abort
+    aborter,    \* the step of the aborter: "idle", "call", "alone",
+                \* "alone_look", "ask", "run", "done", or "stopped"
+    fault       \* TRUE after the fault
 
-vars == <<aborted, running, owner_alive, live, subs, wants, notified, dropped,
-          stored, users, dep, maker_alive, steps, seen>>
+vars == <<flag, row, store, request, looked, proc, msg, held, live, pc,
+          keepers, users, told, aborter, fault>>
 
-NoSubs == [c \in Clients |-> 0]
+signal == <<flag, row, store, request, looked>>
+process == <<proc, msg, held>>
+clients == <<live, pc, keepers, users, told>>
+others == <<aborter, fault>>
 
 Init ==
-    /\ aborted = FALSE
-    /\ running = TRUE
-    /\ owner_alive = TRUE
+    /\ flag = "open"
+    /\ row = FALSE
+    /\ store = "idle"
+    /\ request = FALSE
+    /\ looked = FALSE
+    /\ proc = "none"
+    /\ msg = FALSE
+    /\ held = FALSE
     /\ live = Clients
-    /\ subs = NoSubs
-    /\ wants = NoSubs
-    /\ notified = {}
-    /\ dropped = {}
-    /\ stored = FALSE
+    /\ pc = [c \in Clients |-> "idle"]
+    /\ keepers = {}
     /\ users = {}
-    /\ dep = "none"
-    /\ maker_alive = TRUE
-    /\ steps = "idle"
-    /\ seen = "none"
+    /\ told = {}
+    /\ aborter = "idle"
+    /\ fault = FALSE
 
-Subscribed == {c \in Clients : subs[c] > 0}
+Registered == proc \in {"init", "run", "marked"}
 
-\* The signal is not aborted, and its process runs.
-Open == running /\ ~aborted
+-----------------------------------------------------------------------------
+\* The clients
 
-\* The signal has no owner, and no process has a use for it.
-Unused ==
-    /\ ~owner_alive
-    /\ Subscribed = {}
-    /\ (Bug = "use_not_kept" \/ users = {})
-    /\ (Bug = "dependent_not_kept" \/ dep # "running")
+Begin(c) ==
+    /\ c \in live /\ pc[c] = "idle"
+    /\ pc' = [pc EXCEPT ![c] = "look"]
+    /\ UNCHANGED <<signal, process, live, keepers, users, told, others>>
 
-Subscribe(c) ==
-    /\ Open /\ c \in live /\ subs[c] < MaxSubs
-    /\ subs' = [subs EXCEPT ![c] = @ + 1]
-    /\ wants' = [wants EXCEPT ![c] = @ + 1]
-    /\ UNCHANGED <<seen, aborted, running, owner_alive, live, notified, dropped, stored,
-                   users, dep, maker_alive, steps>>
+\* With no process, the client starts one. With the bug "read_first", the
+\* new process reads the flag before it registers itself.
+Start(c) ==
+    /\ c \in live /\ pc[c] = "look" /\ proc = "none"
+    /\ proc' = IF Bug = "read_first" THEN "hidden" ELSE "init"
+    /\ pc' = [pc EXCEPT ![c] = "start"]
+    /\ keepers' = {c}
+    /\ UNCHANGED <<signal, msg, held, live, users, told, others>>
 
-Unsubscribe(c) ==
-    /\ running /\ c \in live /\ subs[c] > 0
-    /\ subs' = [subs EXCEPT ![c] = IF Bug = "unsubscribe_keeps_entry" THEN @ ELSE @ - 1]
-    /\ wants' = [wants EXCEPT ![c] = @ - 1]
-    /\ UNCHANGED <<seen, aborted, running, owner_alive, live, notified, dropped, stored,
-                   users, dep, maker_alive, steps>>
+Join(c) ==
+    /\ c \in live /\ pc[c] = "look" /\ Registered
+    /\ pc' = [pc EXCEPT ![c] = "join"]
+    /\ keepers' = keepers \cup {c}
+    /\ UNCHANGED <<signal, process, live, users, told, others>>
 
-\* Client c adds a listener or an abort algorithm.
-Use(c) ==
-    /\ Open /\ c \in live /\ c \notin users
-    /\ users' = users \cup {c}
-    /\ UNCHANGED <<seen, aborted, running, owner_alive, live, subs, wants, notified,
-                   dropped, stored, dep, maker_alive, steps>>
+\* The process gets the operation, and the client does not keep it any
+\* more. A process that marked itself refuses the operation.
+Add(c) ==
+    /\ c \in live /\ pc[c] \in {"start", "join"} /\ proc \in {"run", "marked"}
+    /\ IF proc = "run"
+          THEN /\ users' = users \cup {c}
+               /\ pc' = [pc EXCEPT ![c] = "wait"]
+          ELSE /\ pc' = [pc EXCEPT ![c] = "done"]
+               /\ UNCHANGED users
+    /\ keepers' = keepers \ {c}
+    /\ UNCHANGED <<signal, process, live, told, others>>
 
-\* Client c removes its listener.
-Unuse(c) ==
-    /\ Open /\ c \in users
+\* The client does not wait any more: it can wait again later.
+Leave(c) ==
+    /\ c \in live /\ pc[c] = "wait" /\ proc = "run"
     /\ users' = users \ {c}
-    /\ UNCHANGED <<seen, aborted, running, owner_alive, live, subs, wants, notified,
-                   dropped, stored, dep, maker_alive, steps>>
+    /\ pc' = [pc EXCEPT ![c] = "idle"]
+    /\ UNCHANGED <<signal, process, live, keepers, told, others>>
 
-\* AbortSignal.any/1 makes the dependent signal. The signal keeps it in its
-\* list of dependent signals.
-Depend ==
-    /\ Open /\ dep = "none"
-    /\ dep' = "running"
-    /\ UNCHANGED <<seen, aborted, running, owner_alive, live, subs, wants, notified,
-                   dropped, stored, users, maker_alive, steps>>
-
-\* The controller aborts the signal. Each subscriber gets the abort. The
-\* store keeps the reason. The process of the signal marks the dependent
-\* signal, and stays while the steps of the abort run.
-Abort ==
-    /\ Open
-    /\ aborted' = TRUE
-    /\ running' = (Bug # "stop_at_mark")
-    /\ notified' = IF Bug = "abort_skips_subscribers" THEN notified ELSE notified \cup Subscribed
-    /\ subs' = NoSubs
-    /\ wants' = NoSubs
-    /\ stored' = TRUE
-    /\ dep' = IF dep = "running" THEN "aborted" ELSE dep
-    /\ steps' = "run"
-    /\ UNCHANGED <<seen, owner_alive, live, dropped, users, maker_alive>>
-
-\* The steps of the abort end, or the process that runs them stops.
-StepsEnd ==
-    /\ steps = "run"
-    /\ steps' = "ended"
-    /\ UNCHANGED <<seen, aborted, running, owner_alive, live, subs, wants, notified,
-                   dropped, stored, users, dep, maker_alive>>
-
-\* After the steps, the process of the signal and the process of the
-\* dependent signal stop.
-SignalStop ==
-    /\ aborted /\ running /\ steps = "ended" /\ Bug # "keeps_after_abort"
-    /\ running' = FALSE
-    /\ UNCHANGED <<seen, aborted, owner_alive, live, subs, wants, notified, dropped,
-                   stored, users, dep, maker_alive, steps>>
-
-DepStop ==
-    /\ dep = "aborted" /\ steps = "ended"
-    /\ dep' = "stopped"
-    /\ UNCHANGED <<seen, aborted, running, owner_alive, live, subs, wants, notified,
-                   dropped, stored, users, maker_alive, steps>>
-
-OwnerStop ==
-    /\ owner_alive
-    /\ owner_alive' = FALSE
-    /\ UNCHANGED <<seen, aborted, running, live, subs, wants, notified, dropped, stored,
-                   users, dep, maker_alive, steps>>
-
-\* Client c stops. The signal removes its subscriptions, its listener, and
-\* its abort algorithm.
 ClientStop(c) ==
     /\ c \in live
     /\ live' = live \ {c}
-    /\ subs' = [subs EXCEPT ![c] = 0]
-    /\ wants' = [wants EXCEPT ![c] = 0]
+    /\ keepers' = keepers \ {c}
     /\ users' = users \ {c}
-    /\ UNCHANGED <<seen, aborted, running, owner_alive, notified, dropped, stored, dep,
-                   maker_alive, steps>>
+    /\ UNCHANGED <<signal, process, pc, told, others>>
 
-MakerStop ==
-    /\ maker_alive
-    /\ maker_alive' = FALSE
-    /\ UNCHANGED <<seen, aborted, running, owner_alive, live, subs, wants, notified,
-                   dropped, stored, users, dep, steps>>
+-----------------------------------------------------------------------------
+\* The process of the signal
 
-\* The linger time of the dependent signal is complete, after its maker
-\* stopped: it stops with no abort, and the signal removes it.
-DepExpire ==
-    /\ dep = "running" /\ ~maker_alive
-    /\ dep' = "stopped"
-    /\ UNCHANGED <<seen, aborted, running, owner_alive, live, subs, wants, notified,
-                   dropped, stored, users, maker_alive, steps>>
+\* The process stops. A client that started it knows that the signal
+\* aborted. A client that keeps it looks again. The aborter that asks it for
+\* the steps gets no answer: the abort has no steps.
+Stopped ==
+    /\ proc' = "none"
+    /\ msg' = FALSE
+    /\ held' = FALSE
+    /\ keepers' = {}
+    /\ users' = {}
+    /\ pc' = [c \in Clients |->
+                 IF pc[c] = "start" THEN "done"
+                 ELSE IF pc[c] = "join" THEN "look"
+                 ELSE IF pc[c] = "wait" THEN "done"
+                 ELSE pc[c]]
+    /\ aborter' = IF aborter = "ask" THEN "done" ELSE aborter
 
-\* The linger time of a signal that has no use is complete. The signal
-\* stops with no abort. A subscriber at that time sees the stop. A read
-\* finds a signal that stopped aborted, with the default reason: the store
-\* gets that reason before the stop, as at an abort. Thus the order of the
-\* rows of the store tells when each signal aborted (see LazyAny.tla).
-Expire ==
-    /\ Open
-    /\ IF Bug = "stop_with_subscribers"
-          THEN ~owner_alive /\ users = {} /\ dep # "running"
-          ELSE Unused
-    /\ running' = FALSE
-    /\ dropped' = dropped \cup Subscribed
-    /\ subs' = NoSubs
-    /\ wants' = NoSubs
-    /\ stored' = TRUE
-    /\ UNCHANGED <<seen, aborted, owner_alive, live, notified, users, dep, maker_alive,
-                   steps>>
+\* The end of the start: the process reads the flag. A claimed flag makes
+\* it wait.
+Ready ==
+    /\ proc \in {"hidden", "init"} /\ flag # "claimed"
+    /\ IF flag = "aborted" /\ Bug # "init_ignores_flag"
+          THEN Stopped
+          ELSE /\ proc' = IF proc = "hidden" THEN "late" ELSE "run"
+               /\ UNCHANGED <<msg, held, keepers, users, pc, aborter>>
+    /\ UNCHANGED <<signal, live, told, fault>>
 
-\* The store removes the reason after the linger time, and only after the
-\* process of the signal stopped. With the linger time :infinity, the
-\* linger time is 5000 ms. With the bug "reason_forever", it keeps the
-\* reason with no limit. With the bug "sweep_running", it removes the
-\* reason also while the process runs the steps of the abort.
+\* With the bug "read_first": the process registers itself.
+Register ==
+    /\ proc = "late"
+    /\ proc' = "run"
+    /\ UNCHANGED <<signal, msg, held, clients, others>>
+
+\* The process has no use.
+Unused ==
+    /\ proc = "run" /\ users = {} /\ Bug # "keep_unused"
+    /\ (keepers = {} \/ Bug = "stop_with_keeper")
+    /\ Stopped
+    /\ UNCHANGED <<signal, live, told, fault>>
+
+\* A different process sends the message of the store before the abort.
+Forge ==
+    /\ proc = "run" /\ flag = "open"
+    /\ msg' = TRUE
+    /\ UNCHANGED <<signal, proc, held, clients, others>>
+
+\* The process gets the message of the store: it reads the flag, and marks
+\* itself.
+Mark ==
+    /\ proc \in {"run", "marked"} /\ msg /\ flag # "claimed"
+    /\ msg' = FALSE
+    /\ IF proc = "run" /\ (flag = "aborted" \/ Bug = "trust_message")
+          THEN /\ proc' = "marked"
+               /\ told' = told \cup users
+               /\ held' = TRUE
+          ELSE UNCHANGED <<proc, told, held>>
+    /\ UNCHANGED <<signal, live, pc, keepers, users, others>>
+
+\* The steps of the abort ended, or the aborter stopped.
+End ==
+    /\ proc = "marked" /\ aborter \in {"done", "stopped"} /\ Bug # "keeps_after_abort"
+    /\ Stopped
+    /\ UNCHANGED <<signal, live, told, fault>>
+
+-----------------------------------------------------------------------------
+\* The store
+
+Claim ==
+    /\ store = "idle" /\ request /\ flag = "open"
+    /\ flag' = "claimed"
+    /\ store' = "claimed"
+    /\ UNCHANGED <<row, request, looked, process, clients, others>>
+
+Write ==
+    /\ store = "claimed"
+    /\ flag' = "aborted"
+    /\ row' = TRUE
+    /\ store' = "written"
+    /\ UNCHANGED <<request, looked, process, clients, others>>
+
+\* The look, the message to the process, and the answer to the aborter.
+\* With the bug "no_store_message", only the aborter tells the process the
+\* abort. With the bug "look_first", the look comes before the claim.
+Tell ==
+    /\ store = "written"
+    /\ LET found == IF Bug = "look_first" THEN looked ELSE Registered IN
+       /\ msg' = (msg \/ (found /\ Bug # "no_store_message"))
+       /\ aborter' = IF aborter # "call" THEN aborter
+                      ELSE IF found THEN "ask" ELSE "done"
+    /\ store' = "idle"
+    /\ request' = FALSE
+    /\ UNCHANGED <<flag, row, looked, proc, held, clients, fault>>
+
+\* The linger time of the reason is complete.
 Sweep ==
-    /\ stored /\ Bug # "reason_forever"
-    /\ (~running \/ Bug = "sweep_running")
-    /\ stored' = FALSE
-    /\ UNCHANGED <<seen, aborted, running, owner_alive, live, subs, wants, notified,
-                   dropped, users, dep, maker_alive, steps>>
+    /\ store = "idle" /\ row /\ Bug # "row_forever"
+    /\ (proc = "none" \/ Bug = "sweep_running")
+    /\ row' = FALSE
+    /\ UNCHANGED <<flag, store, request, looked, process, clients, others>>
 
-\* The result of a read: the signal aborted when the store has its reason,
-\* or when its process stopped. With the bug "read_no_alive_check", the
-\* read uses only the store.
-ReadResult ==
-    IF stored \/ (~running /\ Bug # "read_no_alive_check") THEN "aborted" ELSE "open"
+\* The store stops with its table. The call of the aborter fails.
+StoreStop ==
+    /\ ~fault /\ store # "down"
+    /\ fault' = TRUE
+    /\ store' = "down"
+    /\ row' = FALSE
+    /\ request' = FALSE
+    /\ aborter' = IF aborter = "call" THEN "alone" ELSE aborter
+    /\ UNCHANGED <<flag, looked, process, clients>>
 
-\* A process reads the state. The read is right when "open" comes only for
-\* a signal that did not abort, and "aborted" only for a signal that
-\* aborted or stopped. A signal that stopped has no abort: no process can
-\* abort it, and its reason is the default reason.
-Read ==
-    /\ seen' = IF ReadResult = "open"
-                   THEN IF aborted THEN "wrong" ELSE "right"
-                   ELSE IF aborted \/ ~running THEN "right" ELSE "wrong"
-    /\ UNCHANGED <<aborted, running, owner_alive, live, subs, wants, notified,
-                   dropped, stored, users, dep, maker_alive, steps>>
+StoreStart ==
+    /\ store = "down"
+    /\ store' = "idle"
+    /\ UNCHANGED <<flag, row, request, looked, process, clients, others>>
+
+-----------------------------------------------------------------------------
+\* The aborter
+
+\* The call to the store. With no store, the call fails at once.
+Call ==
+    /\ aborter = "idle"
+    /\ aborter' = IF store = "down" THEN "alone" ELSE "call"
+    /\ request' = (store # "down")
+    /\ looked' = (Bug = "look_first" /\ Registered)
+    /\ UNCHANGED <<flag, row, store, process, clients, fault>>
+
+\* With no store, the aborter completes the abort. With the bug
+\* "alone_already", it does nothing when the store claimed the flag before
+\* it stopped.
+Alone ==
+    /\ aborter = "alone"
+    /\ IF Bug = "alone_already" /\ flag # "open"
+          THEN /\ aborter' = "done"
+               /\ UNCHANGED flag
+          ELSE /\ flag' = "aborted"
+               /\ aborter' = "alone_look"
+    /\ UNCHANGED <<row, store, request, looked, process, clients, fault>>
+
+AloneLook ==
+    /\ aborter = "alone_look"
+    /\ aborter' = IF Registered THEN "ask" ELSE "done"
+    /\ UNCHANGED <<signal, process, clients, fault>>
+
+\* The aborter asks the process for the steps of the abort.
+Ask ==
+    /\ aborter = "ask" /\ proc \in {"run", "marked"} /\ flag # "claimed"
+    /\ aborter' = "run"
+    /\ proc' = "marked"
+    /\ told' = IF proc = "run" THEN told \cup users ELSE told
+    /\ held' = FALSE
+    /\ UNCHANGED <<signal, msg, live, pc, keepers, users, fault>>
+
+\* The aborter ran the steps.
+RunEnd ==
+    /\ aborter = "run"
+    /\ aborter' = "done"
+    /\ UNCHANGED <<signal, process, clients, fault>>
+
+AborterStop ==
+    /\ ~fault /\ aborter \in {"call", "ask", "run"}
+    /\ fault' = TRUE
+    /\ aborter' = "stopped"
+    /\ UNCHANGED <<signal, process, clients>>
+
+-----------------------------------------------------------------------------
+
+ClientSteps(c) == Start(c) \/ Join(c) \/ Add(c)
+AborterSteps == Alone \/ AloneLook \/ Ask \/ RunEnd
+StoreSteps == Claim \/ Write \/ Tell
 
 Next ==
-    \/ \E c \in Clients :
-          Subscribe(c) \/ Unsubscribe(c) \/ Use(c) \/ Unuse(c) \/ ClientStop(c)
-    \/ Depend \/ Abort \/ StepsEnd \/ SignalStop \/ DepStop
-    \/ OwnerStop \/ MakerStop \/ DepExpire \/ Expire \/ Sweep \/ Read
+    \/ \E c \in Clients : Begin(c) \/ ClientSteps(c) \/ Leave(c) \/ ClientStop(c)
+    \/ Ready \/ Register \/ Unused \/ Forge \/ Mark \/ End
+    \/ StoreSteps \/ Sweep \/ StoreStop \/ StoreStart
+    \/ Call \/ AborterSteps \/ AborterStop
     \/ UNCHANGED vars
 
 Spec ==
     /\ Init /\ [][Next]_vars
-    /\ WF_vars(Expire) /\ WF_vars(Sweep) /\ WF_vars(DepExpire)
-    /\ WF_vars(StepsEnd) /\ WF_vars(SignalStop) /\ WF_vars(DepStop)
+    /\ \A c \in Clients : WF_vars(ClientSteps(c))
+    /\ WF_vars(Ready) /\ WF_vars(Register) /\ WF_vars(Unused)
+    /\ WF_vars(Mark) /\ WF_vars(End)
+    /\ WF_vars(StoreSteps) /\ WF_vars(Sweep) /\ WF_vars(AborterSteps)
 
 -----------------------------------------------------------------------------
 \* Properties
 
 TypeOK ==
-    /\ aborted \in BOOLEAN
-    /\ running \in BOOLEAN
-    /\ owner_alive \in BOOLEAN
+    /\ flag \in {"open", "claimed", "aborted"}
+    /\ row \in BOOLEAN
+    /\ store \in {"idle", "claimed", "written", "down"}
+    /\ request \in BOOLEAN
+    /\ looked \in BOOLEAN
+    /\ proc \in {"none", "hidden", "late", "init", "run", "marked"}
+    /\ msg \in BOOLEAN
+    /\ held \in BOOLEAN
     /\ live \subseteq Clients
-    /\ subs \in [Clients -> 0..MaxSubs]
-    /\ wants \in [Clients -> 0..MaxSubs]
-    /\ notified \subseteq Clients
-    /\ dropped \subseteq Clients
-    /\ stored \in BOOLEAN
+    /\ pc \in [Clients -> {"idle", "look", "start", "join", "wait", "done"}]
+    /\ keepers \subseteq Clients
     /\ users \subseteq Clients
-    /\ dep \in {"none", "running", "aborted", "stopped"}
-    /\ maker_alive \in BOOLEAN
-    /\ steps \in {"idle", "run", "ended"}
-    /\ seen \in {"none", "right", "wrong"}
+    /\ told \subseteq Clients
+    /\ aborter \in {"idle", "call", "alone", "alone_look", "ask", "run", "done", "stopped"}
+    /\ fault \in BOOLEAN
 
-\* Only a client that is alive has a subscription, and only to a signal that
-\* runs.
-SubscriptionsAreValid == \A c \in Clients : subs[c] > 0 => c \in live /\ running
+\* A signal that aborted stays aborted.
+StaysAborted == [][flag = "aborted" => flag' = "aborted"]_vars
 
-\* The signal has a subscription for a client only while the client wants
-\* it. Thus an unsubscribe removes the subscription from the signal.
-SubscriptionsMatch == subs = wants
+\* A client gets the abort only of a signal that aborted: a message of a
+\* different process has no effect.
+NoFalseAbort == told # {} => flag = "aborted"
 
-\* Each client that is subscribed at the abort gets the abort.
-AbortReachesSubscribers ==
-    [][(~aborted /\ aborted') => Subscribed \subseteq notified']_vars
-
-\* No subscriber sees the signal stop with no abort. Thus a stream that
-\* another process reads does not get a false abort when the owner of the
-\* signal stops.
-NoFalseAbort == dropped = {}
-
-\* A signal that is not aborted stays while its owner is alive, while a
-\* client uses it, and while a signal depends on it.
+\* The process stays while a client waits on it, and until a client that
+\* waits gets the abort.
 KeptForUse ==
-    (~aborted /\ (owner_alive \/ users # {} \/ dep = "running")) => running
+    [][\A c \in Clients :
+         (c \in users /\ c \notin users' /\ c \in live')
+            => (pc'[c] = "idle" \/ c \in told')]_vars
 
-\* The process of the signal answers the dispatch of the event while the
-\* steps of the abort run.
-ServesSteps == steps = "run" => running
+\* Each client that waits gets the abort.
+AbortReaches ==
+    \A c \in Clients :
+        (flag = "aborted" /\ c \in users) ~> (c \in told \/ c \notin users)
 
-\* A signal that stopped does not start again.
-StaysStopped == [][~running => ~running']_vars
+\* Each operation ends: the client waits for the abort, or knows that the
+\* signal aborted.
+OperationEnds ==
+    \A c \in Clients :
+        (pc[c] \in {"look", "start", "join"}) ~> (pc[c] \in {"wait", "done"} \/ c \notin live)
 
-\* An aborted signal stops after the steps of the abort.
-AbortedStops == aborted ~> ~running
+\* An operation is refused only for a signal that aborted.
+RefusedIsRight ==
+    [][\A c \in Clients :
+         (c \in live /\ pc[c] \in {"start", "join"} /\ pc'[c] = "done")
+            => flag = "aborted"]_vars
 
-\* A signal does not continue after its owner and all its clients. This is
-\* false when an unsubscribe does not remove the subscription.
-NoOrphan == (~owner_alive /\ live = {} /\ ~maker_alive) ~> ~running
+\* The signal has no process while nothing waits for its abort.
+UnusedStops ==
+    (proc = "run" /\ users = {} /\ keepers = {})
+        ~> (proc # "run" \/ users # {} \/ keepers # {})
 
-\* A signal with no owner stops after its last subscriber unsubscribes, if
-\* no client subscribes again.
-NoInterest ==
-    /\ ~owner_alive /\ wants = NoSubs /\ users = {} /\ dep # "running"
-UnusedStops == NoInterest ~> (~running \/ ~NoInterest)
+\* The process stops after the abort.
+AbortedStops == (flag = "aborted") ~> (proc = "none")
 
-\* A read with no call to the process of the signal gives its state.
-ReadIsRight == seen # "wrong"
+\* The store has the reason while the steps of the abort run.
+StepsHaveReason == (aborter = "run" /\ ~fault) => row
 
-\* The store does not keep the reason of an abort with no limit.
-ReasonIsRemoved == stored ~> ~stored
+\* The store does not keep the reason with no limit.
+ReasonIsRemoved == row ~> ~row
 =============================================================================

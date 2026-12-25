@@ -7,6 +7,7 @@ defmodule Web.EventLoopTest do
   use ExUnit.Case, async: true
 
   alias Web.EventSource
+  alias Web.Internal.AbortStore
   alias Web.Internal.EventLoop
   alias Web.Test.EventStreamServer
   alias Web.Test.Poll
@@ -463,20 +464,14 @@ defmodule Web.EventLoopTest do
     test "an abort before the request starts rejects with the reason, with no task" do
       # A signal with no abort for the check of `Web.fetch/2`, and with an
       # abort when the process of the request subscribes.
-      source =
-        spawn_link(fn ->
-          receive do
-            {:"$gen_call", from, :subscribe} -> GenServer.reply(from, {:ok, make_ref()})
-          end
+      %{signal: signal, key: key} = Web.AbortController.new()
 
-          receive do: ({:"$gen_cast", {:unsubscribe, _pid, _token}} -> :ok)
-
-          receive do
-            {:"$gen_call", from, :subscribe} -> GenServer.reply(from, {:error, :aborted})
-          end
+      _pid =
+        Signals.fake_process(signal, fn :subscribe ->
+          {:ok, _process} = AbortStore.abort(signal.ref, key, :stop, self())
+          {:error, :aborted}
         end)
 
-      signal = %Web.AbortSignal{pid: source, ref: make_ref(), reason: :stop}
       promise = Web.fetch("http://127.0.0.1:1/", signal: signal)
       assert outcome(promise) == {:rejected, :stop}
       refute_received {:web_task, _engine}

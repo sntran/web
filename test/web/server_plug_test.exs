@@ -14,6 +14,7 @@ defmodule Web.ServerPlugTest do
 
   alias Web.Dispatcher.HTTP.Pool
   alias Web.Internal.LazyStream
+  alias Web.Internal.SignalProcess
   alias Web.Test.BanditServer
   alias Web.Test.PlugAdapter
   alias Web.Test.Poll
@@ -1496,12 +1497,12 @@ defmodule Web.ServerPlugTest do
   end
 
   # The signal has a process only for a use that needs one. See
-  # `tla/SignalFlag.tla`.
+  # `tla/AbortSignal.tla`.
   describe "the signal of the request" do
     defp signal_processes(tracked) do
       Enum.filter(Processes.list(tracked), fn pid ->
         case Process.info(pid, :dictionary) do
-          {:dictionary, dictionary} -> dictionary[:"$initial_call"] == {AbortSignal, :init, 1}
+          {:dictionary, dictionary} -> dictionary[:"$initial_call"] == {SignalProcess, :init, 1}
           nil -> false
         end
       end)
@@ -1532,7 +1533,9 @@ defmodule Web.ServerPlugTest do
           await_exchange_stop(tracked)
         end
 
-        assert {:ok, %{type: :token}} = AbortSignal.subscribe(signal)
+        assert {:ok, subscription} = AbortSignal.subscribe(signal)
+        assert AbortSignal.receive_abort(subscription, 0, true) == :ok
+        assert AbortSignal.unsubscribe(subscription) == :ok
       end
 
       assert signal_processes(tracked) == []

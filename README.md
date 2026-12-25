@@ -19,9 +19,9 @@ knowledge from the Web Platform thus apply to Elixir with few changes.
 
 The library is made for the BEAM:
 
-* **Processes**: a stream, an abort signal, a message port, a socket, and a
-  WebSocket are processes. Each process of the application can use them at
-  the same time.
+* **Processes**: a stream, a message port, a socket, and a WebSocket are
+  processes, and an abort signal has a process while something waits for its
+  abort. Each process of the application can use them at the same time.
 * **Streams with backpressure**: the body of a request or of a response is a
   stream. The library keeps a full body in memory only when the code asks
   for it, for example with `Web.Response.text/1`.
@@ -458,12 +458,17 @@ listener. `AbortSignal.timeout/1` aborts with a `TimeoutError`, and
 `AbortSignal.any/1` aborts when one of its signals aborts. A signal is an
 `EventTarget`: the listeners of its event `abort` run in the process that
 aborts it, before `AbortController.abort/2` returns. `AbortSignal.aborted?/1`,
-`AbortSignal.reason/1`, and `AbortSignal.throw_if_aborted/1` do not wait for
-the process of the signal. The signal of `AbortSignal.any/1` has the reason of
-the first abort. It is lazy, as the signal of a request: it gets a process only
-for an operation that needs one, and that process stops when it has no use.
-Thus a process that lives for a long time can call `AbortSignal.any/1` for each
-request.
+`AbortSignal.reason/1`, and `AbortSignal.throw_if_aborted/1` read a state and
+wait for no process. The signal of `AbortSignal.any/1` has the reason of the
+first abort.
+
+A controller and a signal are values. A signal has a process only while
+something waits for its abort, for example a request or a listener. Thus a
+process that lives for a long time, such as a `GenServer` or a LiveView, can
+make a controller, an `AbortSignal.timeout/1`, or an `AbortSignal.any/1` for
+each request: after the request, nothing stays for the signal. A reason that
+you give to `AbortController.abort/2` stays for the linger time (5000 ms by
+default). Then `AbortSignal.reason/1` gives an `AbortError`.
 
 ```elixir
 use Web
@@ -497,10 +502,37 @@ The abort of the `:signal` of a listener removes the listener. The signal
 keeps the abort algorithm only while the listener is on its target: a
 remove of the listener, or the stop of the target, removes the algorithm.
 Thus a signal that lives for a long time can be the signal of many
-listeners, and the process of a lazy signal stops after its last listener
-goes. The target reads the signal when it adds the listener, with no
+listeners. The target reads the signal when it adds the listener, with no
 message to the signal: a signal that aborted takes no listener, also when
 it aborts while a process adds the listener.
+
+### ⏳ A Process That Lives for a Long Time
+
+A `GenServer` or a LiveView does many pieces of work in one process. An
+object that stays until the stop of its owner then adds up:
+
+* `AbortController`, `AbortSignal`, and `CountingGovernor.new/1` give values.
+  They have a process only while something waits for them, and they leave
+  nothing after the work.
+* A promise that no code awaits, a target of `EventTarget.new/0`, and a
+  stream that is not read to its end have a process until their owner stops.
+  Await each promise, and read or cancel each stream.
+* A message port, a broadcast channel, a `WebSocket`, and an `EventSource`
+  stay until you close them, or until their owner stops.
+
+When you cannot do this, do the work in a `Task`: the task is then the owner,
+and all its objects go away when it stops.
+
+```elixir
+use Web
+
+Task.start(fn ->
+  target = EventTarget.new()
+  response = await fetch("https://example.com", signal: AbortSignal.timeout(5_000))
+  # Use the target and the response here.
+  {target, response.status}
+end)
+```
 
 ### 🌊 Zero-Buffer Streaming
 
@@ -2468,9 +2500,10 @@ easy to make and hard to find with an example test:
 | `EventTarget.tla`    | The listener steps of each event target, a dispatch, the owners of a listener, and the lifetime of a target of `EventTarget.new()`. |
 | `FormDataParser.tla` | The live parser of a multipart form: each call gets an answer and does not wait for the reader of a file, each file keeps its bytes, a file part ends, and a file stream starts only for a caller of the file and stops when the iteration goes past it. |
 | `TextDecoderState.tla` | The state process of a `Web.TextDecoder`: a decoder has a process only while its state is not the initial state. |
-| `AbortSignal.tla`    | Subscriptions, the abort message, and the stop of a signal. |
-| `LazySignal.tla`     | The signal of a request: no process until a listener needs one, one process for all the copies, and the listener of each copy runs at the abort. |
-| `LazyAny.tla`        | A signal of `AbortSignal.any/1` with no process: it has the reason of the source that aborted first. |
+| `AbortSignal.tla`    | The signal of an `AbortController`: its state is a flag, it has a process only while something waits for its abort, and each process that waits gets the abort, also when the store of the aborts or the process that aborts stops. |
+| `AbortOrder.tla`     | The order of the aborts: a signal of `AbortSignal.any/1` gives the reason of the source that aborted first, also when it reads its sources while they abort. |
+| `LazySignal.tla`     | The process of a signal of a request: no process until a listener needs one, one process for all the copies, and the listener of each copy runs at the abort. |
+| `LazyAny.tla`        | The process of a signal of `AbortSignal.any/1` with two sources: the sources have a process only while it needs them, it takes the reason of the source that aborted first, and two aborts at the same time end. |
 | `ListenerSignal.tla` | The abort algorithm of a listener with a signal: it stays only while the listener is on a live target, the abort removes the listener (also when the process that adds it stops in the add, for a signal on the node of the target), the process of a target never waits for a signal, and only the token of the algorithm removes the listener. |
 | `ResponseBody.tla`   | The body that a request holds: all its chunks, or an error, and no read of the body after the stop of the process of a read of all the bytes. |
 | `ConnectionPool.tla` | The connections of an origin, and the slots of a counting governor: the limit, the queue, the stops, the idle time, a request that comes after the stop of its pool, the time limit of a wait, and a pool that stops with a failure. |
@@ -2490,7 +2523,6 @@ easy to make and hard to find with an example test:
 | `Http2Tunnel.tla`    | The tunnels of the extended `CONNECT` on the shared HTTP/2 connection: the setting, the windows in the two directions, the half closes, the cancel, the stop of the owner, GOAWAY, and the connection errors. |
 | `WebSocketTunnel.tla` | The transport of a WebSocket handshake: the choice of HTTP/1.1 or a tunnel by the setting, the change to HTTP/1.1 when the server does not permit the extended `CONNECT`, one new attempt for a tunnel that the server did not process, and one time limit for all the attempts. |
 | `WebSocketAuth.tla`  | The authentication fetch of a WebSocket handshake on HTTP/1.1: the request with `Authorization` goes on the connection of the 401 only when the 401 is persistent and its body is complete and small, and goes on a new connection one time when the server closes the kept connection before it answers. |
-| `SignalFlag.tla`     | The source of the signal of a request of the plug `Web`: a flag, and a process only for the first use that needs one. |
 | `ServerExchange.tla` | One request of the plug `Web`: the response, the reads of the body, the abort of the signal, the next plug, and the work of `wait_until/2` after the response. |
 | `ServerListener.tla` | One connection of the listener of `connect/2`: the owner of the transport, the call of the handler, a failure, the work of `wait_until/2` after the close, and the stop of the listener. |
 | `Http2Settings.tla`  | The SETTINGS rules of an HTTP/2 connection: the time limit for the acknowledgement with no timer, the first value of SETTINGS_NO_RFC7540_PRIORITIES, and PRIORITY_UPDATE as an error. |

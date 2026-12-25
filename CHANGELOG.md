@@ -33,11 +33,9 @@ All notable changes to this project are documented in this file.
   event, as the promise of `respondWith()`. It continues when the client is
   gone, and the plug then cancels the body of the late response. Before, the
   promise stopped, and a write to that body could wait with no end.
-- The signal of a request of the plug `Web` has no process until a listener,
-  a `fetch`, or a different operation waits for its abort. A read of the
-  signal reads a flag. Before, each request started a process, which stayed
-  for the linger time (5 s). After a complete response, the signal never
-  reads as aborted. `tla/SignalFlag.tla` is the design.
+- The signal of a request of the plug `Web` aborts when the client goes away
+  before the end of the response. After a complete response, the signal
+  never reads as aborted.
 - `Web` is a `Plug` when the application has the package `plug`, which is
   now an optional dependency: `{Bandit, plug: {Web, MyApp}}`, or
   `forward "/api", Web, MyApp` in Phoenix. The request has the full URL,
@@ -156,8 +154,8 @@ All notable changes to this project are documented in this file.
   `bubbling_phase/0`, the 25 legacy codes of `Web.DOMException`
   (`index_size_err/0` to `data_clone_err/0`), and
   `Web.Uint8Array.bytes_per_element/0`.
-- `tla/LazySignal.tla`: the lazy signal of a request, its start by one of
-  the copies, and the sequence of the abort events, with a conformance
+- `tla/LazySignal.tla`: the process of the signal of a request, its start by
+  one of the copies, and the sequence of the abort events, with a conformance
   test. `tla/EventTarget.tla` has the listener steps of each target, with
   the old behaviors as values of `Bug`.
 - The WPT files `fetch/api/abort/general.any.js` and
@@ -1623,10 +1621,8 @@ All notable changes to this project are documented in this file.
   `signal: null`: the new request does not follow the signal of the input
   request, or the ambient signal. Thus `request.signal` is never `nil`,
   and it is not the signal of the option: use `aborted?/1`, `reason/1`, or
-  a listener, not `==`. `Web.Request.new(request)` gives a new request. The
-  signal is lazy: it has no process until a listener or `onabort/2` needs
-  one, and each copy of the struct uses the same process. A read of the
-  signal and `Web.fetch/2` start no process. `form_data/1` of a request
+  a listener, not `==`. `Web.Request.new(request)` gives a new request.
+  `form_data/1` of a request
   does not use the signal of the request, as "consume body" specifies. The
   abort events of the signals that depend on one signal come in the
   sequence in which the signals were made.
@@ -2254,13 +2250,29 @@ All notable changes to this project are documented in this file.
 - **Breaking:** a stream goes to the errored state when its ambient
   `Web.AbortSignal` aborts. Before, it closed. An enumeration of an errored
   stream raises the error of the stream when that error is an exception.
-- **Breaking:** a `Web.AbortSignal` that is not aborted has an owner. Its
-  process stops when the owner stops and no process is subscribed to it.
-  Before, the process of a signal that did not abort stayed. A signal that
-  stopped is the same as an aborted signal.
-- The reason of an aborted signal stays available for the linger time.
-  Before, each abort put one entry in `:persistent_term`, and nothing
-  removed it.
+- **Breaking:** a `Web.AbortController` and a `Web.AbortSignal` are values
+  with no owner. A signal has a process only while something waits for its
+  abort: a request, a listener, or a different operation. All the copies of
+  the signal use this process. Thus the controllers and the signals of
+  `Web.AbortSignal.timeout/1` and `Web.AbortSignal.any/1` that a `GenServer`
+  or a LiveView makes do not add up: after the work, no process and no memory
+  stay for them. The stop of the process that made a signal does not change
+  the signal. Before, each signal was a process, and the process of a signal
+  that did not abort stayed. `Web.AbortController.new/0` takes less than
+  1 µs, and a `Web.fetch/2` with a signal that nothing else waits for takes
+  approximately 50 to 100 µs more than before, for the start of that process.
+  The struct of a signal has no field `pid` now.
+  `tla/AbortSignal.tla`, `tla/LazySignal.tla`, and `tla/LazyAny.tla` are the
+  design.
+- **Breaking:** the reason of `Web.AbortController.abort/2` stays available
+  while the steps of the abort run, and for the linger time (5000 ms by
+  default). Then `Web.AbortSignal.reason/1` gives an `AbortError`, and the
+  signal stays aborted. Before, each abort put one entry in
+  `:persistent_term`, and nothing removed it.
+- The reason `nil` of `Web.AbortController.abort/2` and of
+  `Web.AbortSignal.abort/1` is `undefined`: the reason is then an
+  `AbortError`, as the DOM Standard specifies. Before, `abort/1` made a
+  signal with the reason `nil`.
 - **Breaking:** each stream has an owner, which is the process that made it,
   and each stream stops. Before, no stream process stopped, also after the
   stream was read to its end.
@@ -3438,24 +3450,25 @@ All notable changes to this project are documented in this file.
   process, with a reason that it selected. Now each message that changes
   the state of a signal, or of the store of an event target, has a
   reference that only the right process knows, or comes from a monitor of
-  that process: an abort, the end of an abort, an unsubscribe, the release
-  of a lazy signal, and a message `:DOWN`. Before, a wrong message `:DOWN`
-  removed the listeners of a live process, a wrong message `:abort_done`
-  stopped a signal before its listeners ran, and a stray message stopped
-  the store of an event target or a lazy signal. Now the signal and the
-  store ignore each message that they do not know, and a message
-  `:timeout` from a different process does not stop them before the end
-  of the linger time. The node has no trust boundary between its
+  that process: an abort, the end of an abort, an unsubscribe, and a message
+  `:DOWN`. Before, a wrong message `:DOWN` removed the listeners of a live
+  process, a wrong message `:abort_done` stopped a signal before its
+  listeners ran, and a stray message stopped the store of an event target.
+  Now the signal and the store ignore each message that they do not know,
+  and a message `:timeout` from a different process does not stop the store
+  before the end of the linger time. The node has no trust boundary between its
   processes: these rules make the processes robust against a wrong
   message, not against a process that wants to do harm (audit second-pass
   Informational 3).
 - `Web.AbortSignal.timeout/1` costs the same time and memory for each
   signal. Before, each new signal kept the list of the earlier timeouts of
   its process, and the process looked at each earlier timeout: 4,000
-  timeouts of one process took 570 ms and 174 MiB. Now one server for each
-  process keeps the timeouts that wait in a tree, in the sequence of their
-  end times, with one Erlang timer for each timeout: 4,000 timeouts take
-  46 ms and 17 MiB (the processes of the signals). The server aborts the
+  timeouts of one process took 570 ms and 174 MiB. Now the signal is a value
+  with its end time, and has no timer while nothing waits for its abort. One
+  server for each process keeps the timeouts of the other signals in a tree,
+  in the sequence of their end times, with one Erlang timer for each timeout:
+  4,000 timeouts take 1 ms and no process, and 4,000 timeouts with a listener
+  take 150 ms. The server aborts the
   signals one at a time, as the tasks of one event loop: a signal aborts
   after each signal that the process made before it with the same or a
   shorter time, as "run steps after a timeout" of the HTML Standard
@@ -3481,11 +3494,10 @@ All notable changes to this project are documented in this file.
 - `Web.AbortSignal.any/1` costs the same time for each number of signals
   that depend on a source. Before, the source put each new signal in its
   list in the sequence in which the signals were made: 8,000 calls on one
-  source took 3.2 s, 19.8 times the time of 2,000 calls. Now the source
-  keeps its dependent signals in a tree with that sequence: 8,000 calls
-  take 287 ms, 4.3 times the time of 2,000 calls. A source also ignores a
-  second add of the same signal. See also the lifetime of the signal of
-  `any/1` below (audit M-11).
+  source took 3.2 s, 19.8 times the time of 2,000 calls. Now a source has
+  only the signals that have a process, in a tree with that sequence: 8,000
+  signals with a listener take 380 ms, 4.6 times the time of 2,000 signals.
+  A source also refuses a second add of the same signal (audit M-11).
 - A listener of a target of `Web.EventTarget.new/0` or of a signal belongs
   to each process that added it. Before, a process that added a listener
   with the same type, callback, and capture as a listener of a different
@@ -3495,18 +3507,16 @@ All notable changes to this project are documented in this file.
   event handler, such as `onabort`, has the same rule.
   `tla/EventTarget.tla` has the owners of each listener, and the bug
   value "first_owner" (audit L-31).
-- The store of the reasons of the aborted signals is a protected table:
-  only its process writes to it. The process of a signal keeps its reason
-  with a call, and the key of the row has the pid of that process: a
-  different process cannot change the reason of a signal. Before, the
-  table was public, and each process could change the reason that
-  `Web.AbortSignal.reason/1` gives for each signal. Each row now has an
-  end time: with the linger time `:infinity`, the reason stays for
-  5000 ms, as a signal with no use does. Before, each abort with that
-  linger time added a row that stayed: 10,000 aborts left 10,001 rows.
-  The store ignores each message that it does not know, and only its own
-  timer starts a sweep. Each process can still read the table: the BEAM
-  has no boundary for a read in one node (audit L-32).
+- One process of each node, the store of the aborts, changes the state of the
+  signals, and keeps their reasons in a protected table: a different process
+  cannot change the reason of a signal. Before, the table was public, and
+  each process could change the reason that `Web.AbortSignal.reason/1` gives
+  for each signal. A reason has an end time: with the linger time
+  `:infinity`, the reason stays for 5000 ms, as a signal with no use did.
+  Before, each abort with that linger time added a row that stayed: 10,000
+  aborts left 10,001 rows. The store ignores each message that it does not
+  know, and only its own timer starts a sweep. Each process can still read
+  the table: the BEAM has no boundary for a read in one node (audit L-32).
 - The timers of `Web.set_timeout/3` and `Web.set_interval/3` have the
   timer nesting level of the HTML Standard: a timeout of less than 4 ms at
   a nesting level of more than 5 is 4 ms. Before, `set_interval(f, 0)` ran
@@ -3863,11 +3873,8 @@ All notable changes to this project are documented in this file.
   gives. When a request stops to wait before the answer, the lock manager
   sends the cast with the token when the answer comes: each subscription
   of the lock manager ends at the process of the signal. An abort message
-  ends a request that waits only when the store of the reasons has the
-  reason that the process of the signal of that request wrote. Thus a
-  process that makes a signal with the reference of a different signal,
-  and with a process of its own, aborts only the requests with its own
-  process. When the process of a signal stops before its answer, the lock
+  ends a request that waits only when the state of the signal of that request
+  is "aborted": a wrong message aborts no request. When the process of a signal stops before its answer, the lock
   manager removes the subscription from the subscriptions that wait for
   an answer: before, each one stayed in the state of the lock manager.
   `tla/WebLocks.tla` has the token, the property
@@ -3880,18 +3887,12 @@ All notable changes to this project are documented in this file.
   the caller for 10,001 ms, for example the caller of
   `Web.LockManager.request/3`, and then the call raised an "AbortError",
   but the signal did not abort. `aborted?/1` and `reason/1` waited
-  5,000 ms, and gave `true` and an "AbortError". Now each one reads the
-  store of the reasons and the life of the process, in less than 1 ms:
-  10,000 reads of a signal cost 1 ms, not 17 ms. The store keeps the
-  reason of a signal while its process is alive, thus also while the
-  steps of an abort run after the linger time, and it keeps only one
-  expired row of a process that is alive. A signal on a different node
-  gets one call. Also, an abort message of the signal in the mailbox of
+  5,000 ms, and gave `true` and an "AbortError". Now each one reads a flag,
+  in less than 1 ms: 10,000 reads of a signal cost 0.7 ms, not 17 ms. A
+  signal of a different node gets one call. Also, an abort message of the signal in the mailbox of
   the caller does not change the result, and stays there: before, the
   read took it, and a signal that did not abort gave the reason of the
-  message. `tla/AbortSignal.tla` has the action Read, the invariant
-  ReadIsRight, and the bug values "sweep_running" and
-  "read_no_alive_check" (audit M-8).
+  message (audit M-8).
 - The listener process of a `Web.MessagePort` and of a
   `Web.BroadcastChannel`, and the callback process of the
   `Web.PerformanceObserver` callbacks, run a task, and stop, only with the
@@ -3940,39 +3941,22 @@ All notable changes to this project are documented in this file.
   connect. Before, the error stopped the process of the request of
   `Web.fetch/2` with a crash report, and the promise rejected with "The
   promise is not available" (audit L-19).
-- The signal of `Web.AbortSignal.any/1` is lazy, as the signal of a
-  request: it has no process until an operation needs one, and that
-  process stops when it has no use, also while the process that called
-  `any/1` is alive. Before, each signal of `any/1` was a process that
+- The signal of `Web.AbortSignal.any/1` leaves nothing in a process that
+  lives for a long time. Before, each signal of `any/1` was a process that
   stayed while the process that called `any/1` was alive, in the list of
   each source. In one process that stays, 2,000 requests (each with
   `Web.fetch/2`, a lock request, a listener that it added and removed, and
   the reads) left 2,000 processes, 2,001 dependent signals of the shared
   source, and 146,952 bytes in that process (38,952 bytes after 500
-  requests). Now they leave no process and no dependent signal, and that
-  process has 2,880 bytes after 1, 501, and 2,001 requests. The signal
-  depends on the sources of the signals of the list, each one time: a
-  signal of `any/1` or of a request in the list gives its own sources. The
-  signal has the reason of the first abort, as the steps "signal abort"
-  specify. Before, with two aborts at the same time, it could get the
-  reason of the later abort. Now each row of the store of the reasons has
-  an order, and a signal process that stops with no use and no abort puts
-  the default reason first: a source that stopped with no abort still
-  reads as aborted, with the default reason, at the time of its stop. A
-  signal with more than one source starts its process for a subscription;
-  the lock manager watches each source of such a signal, and does not wait
-  for its process. A read of a signal on a different node whose process
-  stopped now reads the store of the reasons of that node with one more
-  call. Before, it gave the default reason. The lazy signal of `any/1`
-  reads its sources: thus it needs that call to keep the reason of a
-  source on a different node. For the abort algorithm of the option
-  `:signal` of a listener, see the next entry. `tla/LazyAny.tla` has the
-  design, with the bug values "last_reason", "no_row_last", "no_stop_row",
-  "mark_given_reason", "init_ignores_aborted", "order_by_start",
-  "unsorted_adds", "keep_with_owner", and "no_remove".
-  `tla/LazySignal.tla` has no owner now, and the bug value
-  "no_start_keep". In `tla/AbortSignal.tla`, the stop of a signal with no
-  use puts the default reason (audit M-11).
+  requests). Now they leave no process and no dependent signal, and the
+  memory of that process does not grow. The signal depends on the sources of
+  the signals of the list, each one time: a signal of `any/1` or of a request
+  in the list gives its own sources. The signal has the reason of the first
+  abort, as the steps "signal abort" specify. Before, with two aborts at the
+  same time, it could get the reason of the later abort. Now each abort has
+  an order. The lock manager watches each source of a signal, and does not
+  wait for a process. `tla/AbortOrder.tla` and `tla/LazyAny.tla` are the
+  design (audit M-11).
 - The abort algorithm of the option `:signal` of a listener stays on the
   signal only while the listener is on a target that is alive. Before, the
   algorithm stayed until the abort, or until the process that added the
@@ -3981,11 +3965,10 @@ All notable changes to this project are documented in this file.
   the option `:once`, with the close of a message port, with a new signal
   of `Web.AbortSignal.any/1`, and with the stop of the process that added
   the listener), a signal that stays had 0, 100, and 400 algorithms, a
-  lazy signal had 1, 101, and 401 algorithms, and 1, 101, and 401 more
-  processes stayed: the process of the lazy signal, and the processes of
-  the signals of `any/1`. At 2,001 listeners, the process of the signal
-  that stays used 401,248 bytes. Now the signals have no algorithm, no
-  process stays, and the process of the signal uses 2,792 bytes after 1,
+  signal of a request had 1, 101, and 401 algorithms, and 1, 101, and 401
+  more processes stayed: the processes of this signal and of the signals of
+  `any/1`. At 2,001 listeners, the process of the signal that stays used
+  401,248 bytes. Now the signals have no algorithm and no process after 1,
   501, and 2,001 listeners. The process that adds the listener adds the
   algorithm first, with the process of the target as its owner and a new
   token, and gives the handle of the algorithm to the target with the add.
@@ -4030,12 +4013,11 @@ All notable changes to this project are documented in this file.
   closed, and on a target of `Web.EventTarget.new/0` or a signal while a
   different process kept the listener. Now the abort removes each
   listener of a signal on the node of the target, as the DOM Standard
-  specifies. The read sends no message: it reads the store of the reasons
-  and the life of the process of the signal. Thus the process of a target
-  still never waits for a signal (audit M-8). The abort puts the reason
-  in the store before an abort algorithm runs: thus the read finds each
-  abort that comes before the add. A signal on a different node, or a
-  lazy signal with a source on a different node, needs a call for the
+  specifies. The read sends no message to the process of the signal. Thus the
+  process of a target still never waits for a signal (audit M-8). The abort
+  changes the state of the signal before an abort algorithm runs: thus the
+  read finds each abort that comes before the add. A signal on a different
+  node, or a signal with a source on a different node, needs a call for the
   read: for it, only the read of the process that added the listener
   removes the listener, as before. `tla/ListenerSignal.tla` has the read,
   the constant `Remote`, and the bug value "no_store_check" (follow-up of

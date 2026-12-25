@@ -2,8 +2,7 @@ defmodule Web.RequestSignalTest do
   # The signal of a `Web.Request`, as the `Request` constructor and
   # `clone()` of the Fetch Standard make it: a new signal that depends on a
   # source signal, with no process until an operation needs one. See
-  # "Lazy signals" in `Web.AbortSignal`, and
-  # `tla/LazySignal.tla`.
+  # `Web.Internal.SignalProcess`, and `tla/LazySignal.tla`.
   use ExUnit.Case, async: true
 
   import Web, only: [await: 1]
@@ -12,16 +11,16 @@ defmodule Web.RequestSignalTest do
   alias Web.AbortSignal
   alias Web.Event
   alias Web.EventTarget
+  alias Web.Internal.SignalProcess
   alias Web.Request
+  alias Web.Test.LazyProcess
   alias Web.Test.Poll
   alias Web.Test.Signals
 
   @url "https://example.com/"
 
-  # The live process of a lazy signal, with no start.
-  defp process_of(signal), do: AbortSignal.__listener_pid__(signal)
-
-  defp dependents(signal), do: Signals.dependents(signal.pid)
+  # The live process of a signal, with no start.
+  defp process_of(signal), do: SignalProcess.whereis(signal.ref)
 
   defp assert_down(pid) do
     ref = Process.monitor(pid)
@@ -58,7 +57,7 @@ defmodule Web.RequestSignalTest do
       request = Request.new(@url)
       signal = request.signal
 
-      assert %AbortSignal{pid: nil, lazy: {_sequence, []}} = signal
+      assert AbortSignal.__sources__(signal) == []
       assert signal != Request.new(@url).signal
       refute AbortSignal.aborted?(signal)
       assert AbortSignal.reason(signal) == nil
@@ -79,19 +78,16 @@ defmodule Web.RequestSignalTest do
       signal = request.signal
 
       assert signal != controller.signal
-      assert %AbortSignal{pid: nil, lazy: {_sequence, [source]}} = signal
-      assert source == controller.signal
+      assert AbortSignal.__sources__(signal) == [controller.signal]
 
       refute AbortSignal.aborted?(signal)
       assert AbortSignal.reason(signal) == nil
       assert AbortSignal.throw_if_aborted(signal) == :ok
       assert AbortSignal.onabort(signal) == nil
 
-      # The constructor and the reads start no process, and leave no
-      # subscription and no dependent signal at the source.
+      # The constructor and the reads start no process.
       assert process_of(signal) == nil
-      assert dependents(controller.signal) == []
-      assert :sys.get_state(controller.signal.pid).subscribers == %{}
+      assert process_of(controller.signal) == nil
 
       :ok = AbortController.abort(controller, :why)
       assert AbortSignal.aborted?(signal)
@@ -104,10 +100,10 @@ defmodule Web.RequestSignalTest do
       given = AbortSignal.abort(:early)
       signal = Request.new(@url, signal: given).signal
 
-      assert %AbortSignal{aborted: true, reason: :early, pid: nil, lazy: nil} = signal
+      assert %AbortSignal{aborted: true, reason: :early, kind: nil} = signal
       assert signal.ref != given.ref
 
-      # A signal with a process that aborted is aborted with its reason.
+      # A signal of a controller that aborted gives its reason.
       controller = AbortController.new()
       :ok = AbortController.abort(controller, :before)
       signal = Request.new(@url, signal: controller.signal).signal
@@ -148,7 +144,7 @@ defmodule Web.RequestSignalTest do
       # A subscription goes to the process of the source.
       signal = Request.new(@url, signal: controller.signal).signal
       assert {:ok, %{pid: pid} = subscription} = AbortSignal.subscribe(signal)
-      assert pid == controller.signal.pid
+      assert pid == process_of(controller.signal)
       :ok = AbortController.abort(controller, :why)
       assert AbortSignal.receive_abort(subscription, 1_000, true) == {:error, :aborted, :why}
       AbortSignal.unsubscribe(subscription)
@@ -205,7 +201,7 @@ defmodule Web.RequestSignalTest do
       assert EventTarget.add_event_listener(signal, "abort", recorder(:abort)) == signal
       pid = process_of(signal)
       assert is_pid(pid)
-      assert [%AbortSignal{pid: ^pid}] = dependents(controller.signal)
+      assert Signals.dependents(controller.signal) == [pid]
       assert :sys.get_state(pid).keepers == %{}
 
       :ok = AbortController.abort(controller, :why)
@@ -222,7 +218,7 @@ defmodule Web.RequestSignalTest do
       signal = Request.new(@url).signal
       EventTarget.add_event_listener(signal, "abort", recorder(:abort))
       pid = process_of(signal)
-      assert :sys.get_state(pid).sources == []
+      assert is_pid(pid)
 
       assert {^signal, true} = EventTarget.dispatch_event(signal, Event.new("abort"))
       assert_received {:abort, %Event{is_trusted: false, target: ^signal}}
@@ -261,7 +257,7 @@ defmodule Web.RequestSignalTest do
         end
 
       assert [pid] = Enum.uniq(pids)
-      assert [%AbortSignal{pid: ^pid}] = dependents(controller.signal)
+      assert Signals.dependents(controller.signal) == [pid]
 
       :ok = AbortController.abort(controller, :why)
       for index <- 0..3, do: assert_received({:fired, ^index})
@@ -380,7 +376,6 @@ defmodule Web.RequestSignalTest do
     test "starts no process that stays, and an operation has no effect" do
       controller = AbortController.new()
       :ok = AbortController.abort(controller, :why)
-      assert_down(controller.signal.pid)
       signal = Request.new(@url, signal: controller.signal).signal
 
       assert EventTarget.add_event_listener(signal, "abort", recorder(:abort)) == signal
@@ -416,7 +411,7 @@ defmodule Web.RequestSignalTest do
     end
   end
 
-  describe "the process of a lazy signal" do
+  describe "the process of a signal" do
     test "that stops before the keep of a copy is started again" do
       controller = AbortController.new()
       signal = Request.new(@url, signal: controller.signal).signal
@@ -458,33 +453,29 @@ defmodule Web.RequestSignalTest do
 
       keeper =
         spawn(fn ->
-          AbortSignal.__with_process__(signal, :ok, fn pid ->
+          SignalProcess.with_process(signal, :ok, fn pid ->
             send(test, {:kept, pid})
             Process.sleep(:infinity)
           end)
         end)
 
       assert_receive {:kept, pid}
-      assert Map.has_key?(:sys.get_state(pid).keepers, keeper)
+      assert map_size(:sys.get_state(pid).keepers) == 1
 
-      # The process removes the keeper when it gets the DOWN message of its
-      # monitor.
-      Signals.after_message(pid, &match?({:DOWN, _ref, :process, ^keeper, _reason}, &1), fn ->
-        Process.exit(keeper, :kill)
-      end)
-
-      assert :sys.get_state(pid).keepers == %{}
+      # The process has no other use: it stops.
+      Process.exit(keeper, :kill)
+      assert_down(pid)
+      assert LazyProcess.await_stop(controller.signal) == :ok
     end
   end
 
   describe "AbortSignal.any/1" do
-    test "depends on the source of a lazy signal" do
+    test "depends on the source of the signal of a request" do
       controller = AbortController.new()
       signal = Request.new(@url, signal: controller.signal).signal
-      any = AbortSignal.any([signal, Request.new(@url).signal, %AbortSignal{}])
+      any = AbortSignal.any([signal, Request.new(@url).signal])
 
-      assert %AbortSignal{pid: nil, lazy: {_sequence, [source]}} = any
-      assert source == controller.signal
+      assert AbortSignal.__sources__(any) == [controller.signal]
       refute AbortSignal.aborted?(any)
       :ok = AbortController.abort(controller, :why)
       assert AbortSignal.reason(any) == :why
@@ -498,7 +489,7 @@ defmodule Web.RequestSignalTest do
       controller = AbortController.new()
       response = await(Web.fetch("data:,body", signal: controller.signal))
       assert response.status == 200
-      assert dependents(controller.signal) == []
+      assert LazyProcess.await_stop(controller.signal) == :ok
 
       request = Request.new("data:,body", signal: controller.signal)
       :ok = AbortController.abort(controller, :why)
@@ -563,7 +554,7 @@ defmodule Web.RequestSignalTest do
       assert EventTarget.add_event_listener(signal, "abort", recorder(:abort)) == signal
       pid = process_of(signal)
       assert node(pid) == node
-      assert :erpc.call(node, AbortSignal, :__listener_pid__, [signal]) == pid
+      assert :erpc.call(node, SignalProcess, :whereis, [signal.ref]) == pid
 
       # The process that aborts runs the listener: it must be on this node,
       # because a function of a test file is not on the second node.

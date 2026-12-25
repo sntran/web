@@ -48,6 +48,7 @@ defmodule Web.TLA.LazyStreamConformanceTest do
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultReader
   alias Web.Test.Poll
+  alias Web.Test.Signals
   alias Web.Test.SpecModel
   alias Web.Uint8Array
 
@@ -1553,18 +1554,33 @@ defmodule Web.TLA.LazyStreamConformanceTest do
     if read?, do: actions ++ [{"Lock", [name]}, {"Read", [name]}], else: actions
   end
 
-  # An abort signal that does not abort. Its process holds the calls of a
-  # subscription with a number in `pauses`, and tells them to the test,
-  # which answers them later. The process answers each other call at once.
+  # An abort signal that does not abort. Its process gets a call for each
+  # read of the state of the signal, and for each subscription. It holds the
+  # calls with a number in `pauses`, and tells them to the test, which
+  # answers them later. The process answers each other call at once.
+  #
+  # The read of a dependent signal reads its sources. The sources of this
+  # signal are a function that makes the call, and that gives no source.
   defp holding_signal(pauses) do
     test = self()
-    pid = spawn_link(fn -> signal_loop(test, pauses, 1) end)
-    %AbortSignal{pid: pid, ref: make_ref()}
+    signal = AbortSignal.any([])
+    pid = Signals.register_process(signal, fn -> signal_loop(test, pauses, 1) end)
+
+    sources = fn {:cont, no_source}, _reducer ->
+      {:ok, _} = GenServer.call(pid, :read, :infinity)
+      {:done, no_source}
+    end
+
+    %{signal | kind: {:any, 0, sources}}
   end
 
   defp signal_loop(test, pauses, number) do
     receive do
-      {:"$gen_call", {caller, _tag} = from, :subscribe} ->
+      {:"$gen_call", from, {:keep, _keeper, _token}} ->
+        GenServer.reply(from, :ok)
+        signal_loop(test, pauses, number)
+
+      {:"$gen_call", {caller, _tag} = from, request} when request in [:read, :subscribe] ->
         if number in pauses do
           send(test, {:held, caller, from})
         else
@@ -1574,7 +1590,7 @@ defmodule Web.TLA.LazyStreamConformanceTest do
 
         signal_loop(test, pauses, number + 1)
 
-      {:"$gen_cast", {:unsubscribe, _pid, _token}} ->
+      {:"$gen_cast", _unsubscribe_or_release} ->
         signal_loop(test, pauses, number)
     end
   end

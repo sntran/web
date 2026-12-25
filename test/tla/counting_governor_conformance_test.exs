@@ -16,7 +16,6 @@ defmodule Web.TLA.CountingGovernorConformanceTest do
   alias Web.GovernorToken
   alias Web.Promise
   alias Web.Test.Poll
-  alias Web.Test.Signals
   alias Web.Test.SpecModel
 
   @procs ["a", "b", "c"]
@@ -83,21 +82,15 @@ defmodule Web.TLA.CountingGovernorConformanceTest do
     end
   end
 
-  defp status(state), do: %{holder: state.holder, token: state.token && state.token.ref}
+  # The reference of a token has the process that gave it.
+  defp status(%{token: nil} = state), do: %{holder: state.holder, token: nil}
 
-  # The governor knows the acquisition after this function: the promise of
-  # the acquisition sends it to the governor. A trace of the message tells
-  # when the governor handled it. Then the acquisition waits in the queue,
-  # or the governor sent its token to the promise.
+  defp status(%{token: %{ref: {_pid, ref}}} = state), do: %{holder: state.holder, token: ref}
+
+  # The governor has the acquisition after this function: it waits in the
+  # queue, or the governor sent its token to the promise.
   defp client_command("Checkout", governor, state) do
-    client = self()
-
-    acquisition =
-      Signals.after_message(
-        governor.pid,
-        &match?({:"$gen_cast", {:acquire, _pid, _ref, ^client, _flag}}, &1),
-        fn -> AbortableGovernor.acquire_abortable(governor) end
-      )
+    acquisition = AbortableGovernor.acquire_abortable(governor)
 
     if waits?(governor) do
       %{state | holder: "waiting", acquisition: acquisition}

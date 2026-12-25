@@ -141,14 +141,71 @@ defmodule Web.TLA.ModelCheck.PromiseTest do
     end
 
     test "a waiter that monitors a different governor than the governor of its message is found" do
+      assert_violates(acquisition_bug("two_lookups"), "EachSettles")
+    end
+
+    test "an acquisition with no governor that nothing tells to the waiter is found" do
+      assert_violates(acquisition_bug("no_answer"), "EachSettles")
+    end
+  end
+
+  describe "GovernorLife" do
+    defp governor_life(changes), do: SpecModel.check("GovernorLife", changes)
+
+    # Two callers show each fault.
+    defp governor_life_bug(name),
+      do: governor_life([{~s({"a", "b", "c"}), ~s({"a", "b"})}, bug(name)])
+
+    test "the design has all its properties" do
+      assert_holds(governor_life([]))
+    end
+
+    test "the design has all its properties with two acquisitions of each caller" do
+      assert_holds(
+        governor_life([
+          {~s({"a", "b", "c"}), ~s({"a", "b"})},
+          {"Calls = 1", "Calls = 2"},
+          {"MaxGen = 3", "MaxGen = 4"}
+        ])
+      )
+    end
+
+    test "a process for each caller is found" do
+      assert_violates(governor_life_bug("no_registry"), "OneProcess")
+    end
+
+    test "a stop with a token in use is found" do
+      assert_violates(governor_life_bug("stop_with_token"), "NoLostCaller")
+    end
+
+    test "a second process that gives a token more than the limit is found" do
       result =
-        SpecModel.check("Acquisition", [
-          {"Calls = 3", "Calls = 2"},
-          {"EachSettles WaitersStop NoLostToken", "NoLostToken"},
-          bug("two_lookups")
+        governor_life([
+          {~s({"a", "b", "c"}), ~s({"a", "b"})},
+          {"Limit LazyStart NoLostCaller", "Limit"},
+          bug("stop_with_token")
         ])
 
-      assert_violates(result, "NoLostToken")
+      assert_violates(result, "Limit")
+    end
+
+    test "a stop with an acquisition that waits is found" do
+      result =
+        governor_life([
+          {~s({"a", "b", "c"}), ~s({"a", "b"})},
+          {"Size = 1", "Size = 0"},
+          bug("stop_with_waiter")
+        ])
+
+      assert_violates(result, "NoLostCaller")
+    end
+
+    test "an acquisition that a process loses at its stop is found" do
+      assert_violates(governor_life_bug("no_answer"), "NoLostCaller")
+    end
+
+    test "a process that stays with no use is found" do
+      assert_violates(governor_life_bug("no_stop"), "UnusedStops")
     end
   end
 

@@ -10,6 +10,7 @@ defmodule Web.AsyncIteratorTest do
   alias Web.RangeError
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultController, as: Controller
+  alias Web.Test.LazyProcess
   alias Web.Test.Poll
   alias Web.Test.ScriptedIterator, as: Script
   alias Web.Test.Signals
@@ -1454,15 +1455,15 @@ defmodule Web.AsyncIteratorTest do
       first = AsyncIterator.next(iterator)
       second = AsyncIterator.next(iterator)
       read = Script.assert_next()
-      Script.settle([iterator.pid, governor.pid])
+      Poll.eventually(fn -> map_size(LazyProcess.state(governor).waiting) == 1 end)
+      Script.settle([iterator.pid])
       Script.refute_step()
 
       Script.give(read, :a)
       Script.give(Script.assert_next(), :b)
       assert await(first) == value(:a)
       assert await(second) == value(:b)
-      Script.settle([iterator.pid, governor.pid])
-      assert :sys.get_state(governor.pid).in_use == 0
+      assert LazyProcess.await_stop(governor) == :ok
     end
 
     test "the token goes back before the result of the call, as wrapIterator" do
@@ -1750,7 +1751,9 @@ defmodule Web.AsyncIteratorTest do
       first = AsyncIterator.to_array(Script.new(), governor)
       second = AsyncIterator.to_array(Script.new(), governor)
       read = Script.assert_next()
-      Script.settle([first.pid, second.pid, governor.pid])
+      # The first method has a token, and waits for its next one.
+      Poll.eventually(fn -> map_size(LazyProcess.state(governor).waiting) == 2 end)
+      Script.settle([first.pid, second.pid])
       Script.refute_step()
 
       Script.finish(read)
@@ -1767,11 +1770,11 @@ defmodule Web.AsyncIteratorTest do
       # The method acquires its next permit through a promise of
       # `Web.Governor.acquire/1`, a process that is not linked to the method:
       # the test waits until the governor has the acquisition.
-      Poll.eventually(fn -> map_size(:sys.get_state(governor.pid).waiting) == 1 end)
+      Poll.eventually(fn -> map_size(LazyProcess.state(governor).waiting) == 1 end)
 
       Script.finish(read)
       assert await(promise) == []
-      Poll.eventually(fn -> match?(%{in_use: 1, waiting: %{}}, :sys.get_state(governor.pid)) end)
+      Poll.eventually(fn -> match?(%{in_use: 1, waiting: %{}}, LazyProcess.state(governor)) end)
       Web.GovernorToken.release(held)
 
       # A governor that can abort: the method aborts the acquisition that it

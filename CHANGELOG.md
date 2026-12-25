@@ -2141,10 +2141,11 @@ All notable changes to this project are documented in this file.
   `Web.Request.new/2` refuses, and a request whose body is already read or
   locked, give a rejection with `Web.TypeError`, and `fetch` makes no
   connection. `fetch` with a request as its input applies `init`.
-- **Breaking:** a governor from `Web.CountingGovernor.new/1` has an owner,
-  as a stream or an abort signal. It stops after its owner stopped, when no
-  token is in use and no acquisition waits, and after the linger time.
-  Before, the process of a governor never stopped.
+- **Breaking:** a governor from `Web.CountingGovernor.new/1` has a process
+  only while a token is in use or an acquisition waits. Thus the governors
+  that a `GenServer` or a LiveView makes do not add up. Before, the process
+  of a governor started in `new/1` and never stopped.
+  `tla/GovernorLife.tla` is the design.
 - **Breaking:** a token of `Web.CountingGovernor` belongs to the owner of the
   process that acquired it. When that owner stops, the governor takes the
   token back. If you give a token to a different process, keep the owner

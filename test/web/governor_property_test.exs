@@ -6,6 +6,7 @@ defmodule Web.GovernorPropertyTest do
   alias Web.CountingGovernor
   alias Web.GovernorToken
   alias Web.Promise
+  alias Web.Test.LazyProcess
   alias Web.Test.Poll
 
   @clients [:a, :b, :c]
@@ -157,7 +158,7 @@ defmodule Web.GovernorPropertyTest do
 
   # The real state, in the form of the model.
   defp real_state(governor, clients, model) do
-    state = :sys.get_state(governor.pid)
+    state = governor_state(governor)
 
     %{
       model
@@ -175,6 +176,31 @@ defmodule Web.GovernorPropertyTest do
           end)
     }
   end
+
+  # A governor of `new/1` has a process only for a token in use or an
+  # acquisition that waits: with no process, it has the state of a new one.
+  defp governor_state(%{pid: nil} = governor) do
+    state = LazyProcess.state(governor) || new_state()
+    assert state.in_use > 0 or state.waiting != %{} or LazyProcess.await_stop(governor) == :ok
+    state
+  end
+
+  defp governor_state(%{pid: pid}), do: :sys.get_state(pid)
+
+  defp new_state do
+    {:ok, state} = CountingGovernor.init({:named, 0})
+    state
+  end
+
+  defp new_governor(:new, capacity), do: CountingGovernor.new(capacity)
+
+  defp new_governor(:start_link, capacity) do
+    {:ok, pid} = CountingGovernor.start_link(capacity: capacity)
+    CountingGovernor.get(pid)
+  end
+
+  defp stop_governor(%{pid: nil} = governor), do: LazyProcess.await_stop(governor)
+  defp stop_governor(%{pid: pid}), do: GenServer.stop(pid)
 
   # The grants and the stops come to the clients after some time: the
   # comparison waits for them.
@@ -207,11 +233,12 @@ defmodule Web.GovernorPropertyTest do
 
   property "the governor gives its tokens as a counter with a first-in, first-out queue" do
     check all(
+            form <- member_of([:new, :start_link]),
             capacity <- integer(0..3),
             commands <- list_of(command(), max_length: 40),
-            max_runs: 60
+            max_runs: 100
           ) do
-      governor = CountingGovernor.new(capacity)
+      governor = new_governor(form, capacity)
       clients = Map.new(@clients, &{&1, spawn(fn -> client_loop(governor, [], []) end)})
 
       try do
@@ -233,14 +260,14 @@ defmodule Web.GovernorPropertyTest do
         assert stopped.in_use == 0
         assert_same(governor, clients, stopped)
 
-        state = :sys.get_state(governor.pid)
+        state = governor_state(governor)
         assert state.active_tokens == %{}
         assert state.holder_monitors == %{}
         assert state.waiting == %{}
         assert state.waiter_monitors == %{}
       after
         for {_name, pid} <- clients, do: Process.exit(pid, :kill)
-        Process.exit(governor.pid, :kill)
+        stop_governor(governor)
       end
     end
   end
@@ -272,8 +299,7 @@ defmodule Web.GovernorPropertyTest do
       assert :counters.get(counter, 1) == 0
 
       # The promise settles before the work releases its token.
-      Poll.eventually(fn -> :sys.get_state(governor.pid).in_use == 0 end)
-      Process.exit(governor.pid, :kill)
+      assert LazyProcess.await_stop(governor) == :ok
     end
   end
 
@@ -290,7 +316,7 @@ defmodule Web.GovernorPropertyTest do
               ),
             max_runs: 100
           ) do
-      {:ok, state} = CountingGovernor.init(%{capacity: capacity, owner: nil, linger: nil})
+      {:ok, state} = CountingGovernor.init({:named, capacity})
 
       Enum.reduce(steps, {state, %{capacity: capacity, queue: [], tokens: []}}, fn step,
                                                                                    {state, model} ->
@@ -305,14 +331,20 @@ defmodule Web.GovernorPropertyTest do
   # the waiter and the holder of each acquisition.
   defp queue_step({:acquire, _index}, state, model) do
     ref = make_ref()
-    message = {:acquire, self(), ref, self(), :atomics.new(1, signed: false)}
-    {:noreply, state} = CountingGovernor.handle_cast(message, state)
+    request = {:acquire, {self(), ref, self()}}
+
+    {:reply, {:ok, _pid}, state} =
+      CountingGovernor.handle_call(request, {self(), make_ref()}, state)
+
+    if model.capacity == length(model.tokens),
+      do: assert_received({:governor_queued, ^ref, _pid})
+
     {state, grant(%{model | queue: model.queue ++ [ref]})}
   end
 
   defp queue_step({:release, index}, state, %{tokens: [_ | _] = tokens} = model) do
-    {_ref, token} = Enum.at(tokens, rem(index, length(tokens)))
-    {:noreply, state} = CountingGovernor.handle_cast({:release, token}, state)
+    {_ref, {_pid, token_ref} = token} = Enum.at(tokens, rem(index, length(tokens)))
+    {:noreply, state} = CountingGovernor.handle_cast({:release, token_ref}, state)
     {state, grant(%{model | tokens: List.keydelete(tokens, token, 1)})}
   end
 

@@ -52,9 +52,10 @@ defmodule Web.AbortSignal do
   ## Events
 
   A signal is an event target, as `AbortSignal : EventTarget` of the DOM
-  Standard: the functions of `Web.EventTarget` accept it. When the signal
-  aborts, it fires the event `abort`. `onabort/2` sets the event handler of
-  that event.
+  Standard. When the signal aborts, it fires the event `abort`.
+  `add_event_listener/4` adds a listener, and `onabort/2` sets the event
+  handler of that event. The functions of `Web.EventTarget` also accept a
+  signal.
 
   The process that aborts the signal runs the listeners, before
   `Web.AbortController.abort/2` returns, as the steps "signal abort"
@@ -137,6 +138,7 @@ defmodule Web.AbortSignal do
   """
 
   alias Web.DOMException
+  alias Web.EventTarget
   alias Web.Internal.AbortStore
   alias Web.Internal.AbortTimeouts
   alias Web.Internal.EventLoop
@@ -401,7 +403,7 @@ defmodule Web.AbortSignal do
   Returns the event handler of the event `abort`, as the attribute
   `onabort`, or `nil`.
   """
-  @spec onabort(t()) :: Web.EventTarget.callback() | nil
+  @spec onabort(t()) :: EventTarget.callback() | nil
   def onabort(%__MODULE__{} = signal) do
     case SignalProcess.whereis(signal.ref) do
       nil -> nil
@@ -414,7 +416,7 @@ defmodule Web.AbortSignal do
   attribute `onabort`. The value `nil` removes it. A signal that aborted
   fires no event again.
   """
-  @spec onabort(t(), Web.EventTarget.callback() | nil) :: t()
+  @spec onabort(t(), EventTarget.callback() | nil) :: t()
   def onabort(%__MODULE__{aborted: false} = signal, callback)
       when is_function(callback, 0) or is_function(callback, 1) do
     _ok = SignalProcess.with_process(signal, :ok, &set_handler(&1, callback))
@@ -429,6 +431,64 @@ defmodule Web.AbortSignal do
   end
 
   defp set_handler(pid, callback), do: Store.request(pid, {:set_handler, "abort", callback}, :ok)
+
+  @doc """
+  Adds a listener for an event of the signal, as `addEventListener()`.
+  Returns the signal.
+
+  The options are those of `Web.EventTarget.add_event_listener/4`:
+  `:capture`, `:passive`, `:once`, and `:signal`. A signal that aborted
+  fires no event again: it takes no listener. Thus read `aborted?/1` also.
+
+  ## Examples
+
+      iex> controller = Web.AbortController.new()
+      iex> test = self()
+      iex> Web.AbortSignal.add_event_listener(controller.signal, "abort", fn event ->
+      ...>   send(test, {:stopped, Web.AbortSignal.reason(event.target)})
+      ...> end)
+      iex> Web.AbortController.abort(controller, :enough)
+      iex> receive do: (message -> message)
+      {:stopped, :enough}
+  """
+  @spec add_event_listener(
+          t(),
+          String.t() | atom(),
+          EventTarget.callback(),
+          keyword() | map() | boolean()
+        ) :: t()
+  def add_event_listener(%__MODULE__{} = signal, type, callback, options \\ %{})
+      when is_function(callback, 0) or is_function(callback, 1) do
+    EventTarget.add_event_listener(signal, type, callback, options)
+  end
+
+  @doc """
+  Removes the listener with the type, the callback, and the capture of the
+  options, as `removeEventListener()`. Returns the signal.
+  """
+  @spec remove_event_listener(
+          t(),
+          String.t() | atom(),
+          EventTarget.callback(),
+          keyword() | map() | boolean()
+        ) :: t()
+  def remove_event_listener(%__MODULE__{} = signal, type, callback, options \\ %{})
+      when is_function(callback, 0) or is_function(callback, 1) do
+    EventTarget.remove_event_listener(signal, type, callback, options)
+  end
+
+  @doc """
+  Dispatches an event to the signal, as `dispatchEvent()`. Returns
+  `{signal, result}`: the result is `false` when a listener canceled the
+  event, and `true` in each other case.
+
+  An event `abort` of this function does not abort the signal, as in the
+  DOM Standard: use `Web.AbortController.abort/2`.
+  """
+  @spec dispatch_event(t(), Web.Event.event()) :: {t(), boolean()}
+  def dispatch_event(%__MODULE__{} = signal, event) when is_map(event) do
+    EventTarget.dispatch_event(signal, event)
+  end
 
   @doc false
   # The steps "add an algorithm": the abort of the signal calls `apply/3`

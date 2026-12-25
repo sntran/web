@@ -58,11 +58,22 @@ defmodule Web.URLPattern do
   A regular expression with a backreference (`\\1` or `\\k<name>`), a
   lookahead, a lookbehind, or a string of more or less than one character
   in a class (`[\\q{ab}]`) needs backtracking. A quantifier with a large
-  count, such as `(?:a{100}){100}`, also needs backtracking. For such a
-  pattern, a match has a limit of steps: the setting
-  `config :web, url_pattern_match_limit: steps`, 1,000,000 by default
-  (approximately 20 ms). A match that needs more steps raises
-  `Web.RangeError`. Thus `test/3` and `exec/3` never give a wrong result.
+  count, such as `(?:a{100}){100}`, also needs backtracking.
+
+  A match has a limit of steps: the setting
+  `config :web, url_pattern_match_limit: steps`, 1,000,000 by default. A match
+  that needs more steps raises `Web.RangeError`. Thus `test/3` and `exec/3`
+  never give a wrong result. The limit is for a pattern from a person that you
+  do not trust:
+
+    * With backtracking, 1,000,000 steps need approximately 20 ms.
+    * With no backtracking, a step is one state of the pattern at one character
+      of the input. `"/:a.:b"` needs approximately 11 steps for each
+      character, and a pattern with 500 quantifiers can need 1,000. The time
+      of 1,000,000 steps is from 50 ms to 1 second: a larger pattern needs more
+      time for a step. An input can always use 32 steps for each of its bytes,
+      also when this is more than the limit: a long input is no error for a
+      usual pattern.
 
   ## Examples
 

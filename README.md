@@ -2091,7 +2091,7 @@ at the limit. A match never gives a wrong result.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `config :web, url_pattern_match_limit: steps` | 1000000 | The largest count of backtracking steps of a match of `Web.URLPattern` with a regular expression that needs backtracking (approximately 20 ms). A match that needs more steps raises `Web.RangeError`. |
+| `config :web, url_pattern_match_limit: steps` | 1000000 | The largest count of steps of a match of `Web.URLPattern`: steps of backtracking (approximately 20 ms), or, for a pattern that needs no backtracking, the states of the pattern at each character. A match that needs more steps raises `Web.RangeError`. Use a smaller limit when the patterns come from persons that you do not trust. |
 
 `Web.Blob`, `Web.File`, and `Web.FormData` are the containers of the File
 API and of the XMLHttpRequest Standard. `URL.create_object_url/1` gives a

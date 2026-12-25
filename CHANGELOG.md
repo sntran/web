@@ -2469,6 +2469,14 @@ All notable changes to this project are documented in this file.
   are for the versions before this removal.
 
 ### Security
+
+- The setting `:url_pattern_match_limit` is also the limit for a pattern of
+  `Web.URLPattern` that needs no backtracking. The time of such a match grows
+  with the length of the input and with the count of the states of the pattern:
+  a pattern of 1,000 characters needed seconds, and one with nested quantifiers
+  needed minutes, for a path of 8,000 characters. A match that needs more steps
+  raises `Web.RangeError`. An input can always use 32 steps for each byte, thus
+  a long input is no error for a usual pattern.
 - `Web.URL` composes the Hangul of a domain itself. `:unicode` of Erlang/OTP 29
   removes U+11A7 after a syllable with no final consonant: the domain then
   had the ASCII form of a different domain, and a request could go to a

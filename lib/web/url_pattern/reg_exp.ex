@@ -43,6 +43,13 @@ defmodule Web.URLPattern.RegExp do
   # `url_pattern_match_limit`), and raises `Web.RangeError` at the limit.
   # It never gives a wrong result.
   #
+  # The Pike VM has the same limit: the time also grows with the count of the
+  # states of the pattern, and the pattern can come from a different person
+  # than the author of the program. A step of the Pike VM is one state at one
+  # character, and it takes more time than a step of `:re`. A usual pattern
+  # has some steps for each character, thus a long input, such as a `data:`
+  # URL of megabytes, can always use some steps for each byte.
+  #
   # A pattern where `:re` gives the same result as ECMAScript is "safe":
   # no quantifier repeats a group that captures, and no quantifier with an
   # optional iteration repeats an atom that can match the empty string.
@@ -87,6 +94,10 @@ defmodule Web.URLPattern.RegExp do
   # The default step limit of `:re` for a pattern that the Pike VM cannot
   # match. 1,000,000 steps take approximately 20 ms.
   @default_match_limit 1_000_000
+
+  # The steps of the Pike VM that a match can use for each byte of the input,
+  # when these are more than the limit.
+  @steps_for_each_byte 32
 
   @general_categories %{
     "Cased_Letter" => "LC",
@@ -216,21 +227,15 @@ defmodule Web.URLPattern.RegExp do
   # "RegExpBuiltinExec" from the index 0: returns the start and the length
   # (in bytes) of the match and of each group, with `{-1, 0}` for a group
   # that does not take part in the match. The list can end before the last
-  # groups that do not take part. Raises `Web.RangeError` when a pattern
-  # that the Pike VM cannot match needs more steps than the setting
-  # `url_pattern_match_limit`.
+  # groups that do not take part. Raises `Web.RangeError` when the match
+  # needs more steps than the setting `url_pattern_match_limit`.
   @spec exec(t(), String.t()) :: {:match, [{integer(), non_neg_integer()}]} | :nomatch
   def exec(%{program: nil, pcre: pcre}, input) do
-    limit = Application.get_env(:web, :url_pattern_match_limit, @default_match_limit)
+    limit = match_limit()
 
     case :re.run(input, pcre, [:report_errors, {:match_limit, limit}, {:capture, :all, :index}]) do
-      {:error, _limit} ->
-        raise Web.RangeError,
-              "The regular expression needs more than #{limit} steps of backtracking " <>
-                "for this input (the setting url_pattern_match_limit)."
-
-      result ->
-        result
+      {:error, _limit} -> too_many_steps(limit)
+      result -> result
     end
   end
 
@@ -238,12 +243,29 @@ defmodule Web.URLPattern.RegExp do
     options = [:report_errors, {:match_limit, @fast_match_limit}, {:capture, :all, :index}]
 
     case :re.run(input, pcre, options) do
-      {:error, _limit} -> PikeVM.run(regex.program, input)
+      {:error, _limit} -> pike(regex.program, input)
       result -> result
     end
   end
 
-  def exec(%{program: program}, input), do: PikeVM.run(program, input)
+  def exec(%{program: program}, input), do: pike(program, input)
+
+  defp pike(program, input) do
+    limit = max(match_limit(), @steps_for_each_byte * byte_size(input))
+
+    case PikeVM.run(program, input, limit) do
+      :limit -> too_many_steps(limit)
+      result -> result
+    end
+  end
+
+  defp match_limit, do: Application.get_env(:web, :url_pattern_match_limit, @default_match_limit)
+
+  defp too_many_steps(limit) do
+    raise Web.RangeError,
+          "The regular expression needs more than #{limit} steps for this input " <>
+            "(the setting url_pattern_match_limit)."
+  end
 
   @doc false
   # Returns the PCRE2 source text of an ECMAScript regular expression.

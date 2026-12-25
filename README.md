@@ -260,6 +260,14 @@ the callbacks `on_fulfilled` and `on_rejected`, and `nil` is `undefined`.
 `Promise.all/1`, `Promise.all_settled/1`, `Promise.any/1`, and
 `Promise.race/1` accept pending promises.
 
+The `await` of a promise that rejects exits with the reason. With two
+callbacks, the outcome is a value:
+
+```elixir
+await(Promise.then(fetch(url), &{:ok, &1}, &{:error, &1}))
+# => {:ok, %Response{}}, or {:error, %Web.TypeError{}}
+```
+
 The BEAM has one rule that the Web does not have: a pending promise has an
 owner, which is the process that made it. The promise stops when its owner
 stops. After a promise settles, it keeps its outcome until the first
@@ -1335,7 +1343,31 @@ children = [
 ```
 
 In a Phoenix router, `forward "/api", Web, MyApp` sends the requests of a
-path to the handler. A handler can also be a function: in a controller of
+path to the handler. Put it in a scope with no alias, or add `alias: false`:
+in `scope "/", MyAppWeb`, the name `Web` is `MyAppWeb.Web`.
+
+```elixir
+scope "/" do
+  forward "/api", Web, MyApp
+  # A limit for the body of a request: a larger one gets the status 413.
+  forward "/notes", Web, handler: MyApp.Notes, max_body_size: 1_000_000
+end
+```
+
+With no limit, `Request.json/1` and the other functions that read all the
+bytes keep a body of each size in memory. Give `:max_body_size` to the plug
+for a handler that uses them.
+
+The endpoint of a new Phoenix application has `Plug.Parsers`, which reads the
+bodies of forms and of JSON before the router. A read of such a body in the
+handler rejects with an error that names `Plug.Parsers`. Put `plug Web, MyApp`
+before `Plug.Parsers`, or take `:json` out of its parsers.
+
+The groups of a `URLPattern` stay percent-encoded, and the parameters of a
+route of Phoenix are decoded: see "The parts of the path" in `Web` for an
+example that decodes a group.
+
+A handler can also be a function: in a controller of
 Phoenix, `Web.call(conn, fn request, event -> ... end)` sends a `Response`.
 The request has the full URL, the headers with the
 guard "immutable", and a body that reads the conn when the handler reads

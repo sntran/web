@@ -112,11 +112,33 @@ defmodule Web do
   options of the plug are the handler. Thus a Phoenix application, or a
   server of Plug such as Bandit, can send its requests to a handler:
 
-      # A Phoenix router.
-      forward "/api", Web, MyApp
+      # A Phoenix router, in a scope with no alias.
+      scope "/" do
+        forward "/api", Web, MyApp
+      end
 
       # Bandit, with no Phoenix.
       children = [{Bandit, plug: {Web, MyApp}, port: 4000}]
+
+  A scope of Phoenix with an alias, such as `scope "/", MyAppWeb`, puts the
+  alias before the name of each plug: `Web` is then `MyAppWeb.Web`, and the
+  request fails with an `UndefinedFunctionError`. Use a scope with no alias,
+  or the option `alias: false`:
+
+      scope "/", MyAppWeb do
+        forward "/api", Web, MyApp, alias: false
+      end
+
+  The options of the plug can also be a keyword list:
+
+    * `:handler` - the handler. This option is necessary;
+    * `:max_body_size` - the largest number of bytes of the body of a request
+      that the handler can read. The default is `:infinity`. See "The size of
+      a body".
+
+  For example:
+
+      forward "/api", Web, handler: MyApp, max_body_size: 8_000_000
 
   A handler can also be a function with the arguments of `c:fetch/2`. Thus a
   controller of Phoenix can send a `Web.Response`:
@@ -139,9 +161,8 @@ defmodule Web do
       no process until a stream read needs one: a body function, such as
       `Web.Request.text/1`, reads the conn in the process of its promise.
       A reader, a pipe, and `Web.ReadableStream.tee/1` start the process.
-      The plug `Plug.Parsers` reads the body of a form: after it, for
-      example in a controller of Phoenix, the body of the request has no
-      bytes, and `conn.body_params` has the fields;
+      After `Plug.Parsers`, the handler cannot read the body of some
+      requests: see "After Plug.Parsers";
     * a signal that aborts when the response is not complete: the client
       went away, the handler failed, or the process of the conn stopped.
       Plug tells the plug that the client went away only at a read or a
@@ -195,6 +216,73 @@ defmodule Web do
       # In a Phoenix endpoint, before the router.
       plug Web, MyApp.Hello
       plug MyAppWeb.Router
+
+  #### After Plug.Parsers
+
+  A body can be read one time. `Plug.Parsers` reads the body of each content
+  type of its parsers, and puts the fields in `conn.body_params`. The
+  endpoint of a new Phoenix application has this plug with the parsers
+  `:urlencoded`, `:multipart`, and `:json`, before the router. A read of
+  such a body in the handler rejects with a `Web.TypeError` that names
+  `Plug.Parsers`. There are two solutions:
+
+    * put the plug `Web` before `Plug.Parsers` in the endpoint. The handler
+      gives `nil` for the requests of the router;
+    * take the parsers that your handlers need out of the list, for example
+      `:json`. The controllers of Phoenix then get no parameters from JSON.
+
+  #### The size of a body
+
+  With no limit, a client can send a body of each size. A handler that reads
+  the stream of the body keeps only a part of it in memory. A function that
+  reads all the bytes, such as `Web.Request.text/1`, keeps the full body: one
+  request can then use all the memory. Give the option `:max_body_size` to
+  the plug for such a handler.
+
+  A read of more bytes rejects with a `Web.TypeError`, and the handler can
+  send its own response. When the handler does not handle that error, the plug
+  raises a `Plug.Parsers.RequestTooLargeError`, and the server sends the
+  status 413. A request whose `Content-Length` is larger than the limit fails
+  at the first read, before the conn gives bytes. Each use of the plug has
+  its own limit, thus two paths can have different limits. The setting
+  `config :web, max_body_size: bytes` is a different limit: it also applies
+  to each response of `fetch/2`, and only to the functions that read all the
+  bytes.
+
+  #### The parts of the path
+
+  The groups of a `Web.URLPattern` stay percent-encoded, as the URL Pattern
+  Standard specifies. The parameters of a route of Phoenix are decoded. Decode
+  a group with `decode_uri_component/1`. It raises a `Web.URIError` for a text
+  that is not correct, such as `%zz`: the client is at fault, thus give the
+  status 400. A pattern is also more strict than a router: `/station/:id`
+  does not match `/station/a/` or `/station//a`. `{/}?` permits a slash at the
+  end.
+
+      defmodule MyApp.Station do
+        use Web
+
+        @station URLPattern.new(%{pathname: "/station/:id{/}?"})
+
+        @impl Web
+        def fetch(request, _event) do
+          with %{pathname: %{groups: groups}} <- URLPattern.exec(@station, Request.url(request)),
+               {:ok, id} <- decode(groups["id"]) do
+            Response.json(%{id: id})
+          else
+            nil -> Response.new("Not Found", status: 404)
+            :error -> Response.new("Bad Request", status: 400)
+          end
+        end
+
+        defp decode(text) do
+          {:ok, decode_uri_component(text)}
+        rescue
+          URIError -> :error
+        end
+      end
+
+  #### The next plug
 
   Read the body only for a request that the handler takes. The next plug
   cannot read the bytes that the handler read: a `nil` after a read of bytes
@@ -361,38 +449,64 @@ defmodule Web do
     # The alias is in this block: with no Plug, it has no use.
     alias Web.Internal.PlugExchange
 
-    @doc """
-    Returns the handler of the plug, as `c:Plug.init/1`: a module with the
-    callback `c:fetch/2`, or a function with the same arguments. See
-    "Handlers".
+    @typedoc """
+    A handler of HTTP requests: a module with the callback `c:fetch/2`, or a
+    function with the same arguments.
     """
-    @spec init(handler) :: handler
-          when handler:
-                 module()
-                 | (Web.Request.t(), Web.ExtendableEvent.t() ->
-                      Web.Response.t() | nil | Web.Promise.t())
-    def init(handler) when is_atom(handler) or is_function(handler, 2), do: handler
+    @type handler ::
+            module()
+            | (Web.Request.t(), Web.ExtendableEvent.t() ->
+                 Web.Response.t() | nil | Web.Promise.t())
 
-    def init(handler) do
+    @doc """
+    Returns the options of the plug, as `c:Plug.init/1`. The options are a
+    handler, or a keyword list with the options `:handler` and
+    `:max_body_size`. See "Handlers". Raises `ArgumentError` for an option
+    that is not valid.
+    """
+    @spec init(handler() | keyword()) :: handler() | keyword()
+    def init(options) do
+      _checked = plug_options!(options)
+      options
+    end
+
+    @doc """
+    Sends the request of `conn` to the callback `c:fetch/2` of the handler,
+    or to the function, and sends its response, as `c:Plug.call/2`. Returns
+    the conn, halted. When the handler gives `nil`, sends nothing, and
+    returns the conn for the next plug. The options are the options of
+    `init/1`. See "Handlers".
+    """
+    @spec call(Plug.Conn.t(), handler() | keyword()) :: Plug.Conn.t()
+    def call(%Plug.Conn{} = conn, options) do
+      {handler, limit} = plug_options!(options)
+      PlugExchange.run(conn, handler, limit)
+    end
+
+    # The handler, and the largest size of the body of a request.
+    defp plug_options!(options) when is_list(options) do
+      options = Keyword.validate!(options, [:handler, max_body_size: :infinity])
+      {handler, :infinity} = plug_options!(options[:handler])
+      limit = options[:max_body_size]
+
+      if limit == :infinity or (is_integer(limit) and limit > 0) do
+        {handler, limit}
+      else
+        raise ArgumentError,
+              "The option :max_body_size of the plug Web must be a positive integer or " <>
+                ":infinity, got: #{inspect(limit)}"
+      end
+    end
+
+    defp plug_options!(handler)
+         when (is_atom(handler) and handler not in [nil, true, false]) or is_function(handler, 2),
+         do: {handler, :infinity}
+
+    defp plug_options!(handler) do
       raise ArgumentError,
             "The handler of the plug Web must be a module, or a function with 2 arguments, " <>
               "got: #{inspect(handler)}"
     end
-
-    @doc """
-    Sends the request of `conn` to the callback `c:fetch/2` of `handler`, or
-    to the function `handler`, and sends its response, as `c:Plug.call/2`.
-    Returns the conn, halted. When the handler gives `nil`, sends nothing,
-    and returns the conn for the next plug. See "Handlers".
-    """
-    @spec call(
-            Plug.Conn.t(),
-            module()
-            | (Web.Request.t(), Web.ExtendableEvent.t() ->
-                 Web.Response.t() | nil | Web.Promise.t())
-          ) :: Plug.Conn.t()
-    def call(%Plug.Conn{} = conn, handler) when is_atom(handler) or is_function(handler, 2),
-      do: PlugExchange.run(conn, handler)
   end
 
   @doc """
@@ -424,7 +538,18 @@ defmodule Web do
   the await: see "The place of an exception" in `Web.Promise`. The reason
   is the same.
 
+  To get the outcome as a value, with no exit, give two callbacks to
+  `Web.Promise.then/3`: the first one gets the value, and the second one gets
+  the reason of the rejection. `Web.Promise.all_settled/1` does this for a
+  list of promises.
+
+      outcome = await(Promise.then(promise, &{:ok, &1}, &{:error, &1}))
+
   ## Examples
+
+      iex> promise = Web.Promise.reject(:not_found)
+      iex> Web.await(Web.Promise.then(promise, &{:ok, &1}, &{:error, &1}))
+      {:error, :not_found}
 
       iex> Web.await(Web.Promise.resolve("success"))
       "success"

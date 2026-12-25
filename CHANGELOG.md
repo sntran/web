@@ -6,6 +6,14 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- The options of the plug `Web` can be a keyword list with the options
+  `:handler` and `:max_body_size`. The second one is the largest number of
+  bytes of the body of a request that the handler can read. A larger body
+  rejects the read, and gives the status 413 when the handler does not handle
+  the error. The default is `:infinity`.
+- `Web.AbortSignal.add_event_listener/4`,
+  `Web.AbortSignal.remove_event_listener/4`, and
+  `Web.AbortSignal.dispatch_event/2`, as the other event targets have them.
 - Handlers: `use Web` adds the behaviour `Web`, with the optional
   callbacks `fetch/2` for HTTP and `connect/2` for TCP, as the handlers
   `fetch` and `connect` of a WinterTC runtime. The second argument has the
@@ -1051,6 +1059,10 @@ All notable changes to this project are documented in this file.
   the name `randomUUIDv7()` at this time. `tla/UUIDTime.tla` is the design.
 
 ### Changed
+- A read of the body of a request in a handler rejects with a
+  `Web.TypeError` that names `Plug.Parsers`, when a plug before `Web` read
+  the body. Before, the handler got an empty body: `Web.Request.json/1`
+  told only that the text is not JSON.
 - The package needs no other package at run time. The tables of the host
   names that are not ASCII are in the library, with the data of Unicode
   18.0.0: 57 KB in the place of the 750 KB of the package `idna`. The

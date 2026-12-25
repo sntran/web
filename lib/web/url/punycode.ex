@@ -28,6 +28,9 @@ defmodule Web.URL.Punycode do
             when char <= 0x20 or char == 0x7F or
                    char in [?#, ?%, ?/, ?:, ?<, ?>, ??, ?@, ?[, ?\\, ?], ?^, ?|]
 
+  # The conjoining jamo, and the syllables of Hangul.
+  defguardp hangul?(code_point) when code_point in 0x1100..0x11FF or code_point in 0xAC00..0xD7A3
+
   @doc false
   # The domain parser of the URL Standard with beStrict false: the ASCII
   # domain, or `:error`. `domain` is valid UTF-8.
@@ -78,8 +81,7 @@ defmodule Web.URL.Punycode do
 
   defp unicode_to_ascii(domain) do
     with {:ok, mapped} <- map_code_points(String.to_charlist(domain), []),
-         normalized when is_list(normalized) <- :unicode.characters_to_nfc_list(mapped),
-         {:ok, labels} <- normalized |> split_labels([], []) |> decode_labels([]),
+         {:ok, labels} <- mapped |> normalize() |> split_labels([], []) |> decode_labels([]),
          true <- valid_labels?(labels),
          {:ok, ascii} <- labels_to_ascii(labels, []) do
       {:ok, ascii}
@@ -102,6 +104,56 @@ defmodule Web.URL.Punycode do
       :disallowed -> :error
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # UTS #46 processing, step 2: normalize
+  # ---------------------------------------------------------------------------
+
+  @doc false
+  # The Normalization Form C of a list of code points.
+  #
+  # The function composes Hangul itself, with the arithmetic of the Unicode
+  # Standard (section 3.12), and `:unicode` gets only the parts between Hangul.
+  # `:unicode` is not correct for Hangul in some releases of Erlang/OTP 28 and
+  # 29. For example, it removes U+11A7 after a syllable with no final consonant:
+  # a domain then gets the ASCII form of a different domain. It also keeps a
+  # syllable decomposed after a different initial consonant.
+  #
+  # Each Hangul code point has the combining class 0, and composes only with
+  # Hangul. Thus a part is complete at a Hangul code point.
+  #
+  # The Unicode version of Erlang/OTP can be lower than the version of
+  # `Web.URL.IDNA`. The combining marks that `:unicode` does not know then keep
+  # their sequence. This makes no two different domains equal.
+  @spec normalize([non_neg_integer()]) :: [non_neg_integer()]
+  def normalize(code_points), do: normalize(code_points, [], [])
+
+  # `part` has the code points after the last Hangul code point, and `done` has
+  # the result. Both are in reverse sequence.
+  defp normalize([], part, done), do: part |> normalize_part(done) |> Enum.reverse()
+
+  defp normalize([code_point | rest], part, done) when hangul?(code_point),
+    do: normalize(rest, [], compose(code_point, normalize_part(part, done)))
+
+  defp normalize([code_point | rest], part, done), do: normalize(rest, [code_point | part], done)
+
+  defp normalize_part([], done), do: done
+
+  defp normalize_part(part, done),
+    do: part |> Enum.reverse() |> :unicode.characters_to_nfc_list() |> Enum.reverse(done)
+
+  # An initial consonant and a vowel, or a syllable with no final consonant and
+  # a final consonant.
+  defp compose(vowel, [initial | done])
+       when initial in 0x1100..0x1112 and vowel in 0x1161..0x1175,
+       do: [0xAC00 + ((initial - 0x1100) * 21 + vowel - 0x1161) * 28 | done]
+
+  defp compose(final, [syllable | done])
+       when syllable in 0xAC00..0xD7A3 and rem(syllable - 0xAC00, 28) == 0 and
+              final in 0x11A8..0x11C2,
+       do: [syllable + final - 0x11A7 | done]
+
+  defp compose(code_point, done), do: [code_point | done]
 
   # ---------------------------------------------------------------------------
   # UTS #46 processing, step 3: break into labels
@@ -140,7 +192,7 @@ defmodule Web.URL.Punycode do
          {:ok, decoded} <- punycode_decode(encoded),
          false <- decoded == [] or ascii?(decoded),
          true <- Enum.all?(decoded, &(IDNA.status(&1) == :valid)),
-         true <- :unicode.characters_to_nfc_list(decoded) == decoded do
+         true <- normalize(decoded) == decoded do
       {:ok, decoded}
     else
       _ -> :error

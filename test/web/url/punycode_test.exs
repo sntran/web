@@ -143,6 +143,63 @@ defmodule Web.URL.PunycodeTest do
     assert Punycode.to_ascii(<<0xAD::utf8>>) == :error
   end
 
+  # `:unicode.characters_to_nfc_list/1` of some releases of Erlang/OTP is not
+  # correct for Hangul. For example, it removes U+11A7 after a syllable with no
+  # final consonant: two different domains then had one ASCII form.
+  describe "a domain with Hangul" do
+    @first_syllable 0xAC00
+    # The vowel U+11A7, the first and the last final consonant, and the code
+    # point after them.
+    @jamo [0x11A7, 0x11A8, 0x11C2, 0x11C3]
+
+    test "composes only a final consonant with a syllable that has none" do
+      for syllable <- @first_syllable..0xD7A3, jamo <- @jamo do
+        open? = rem(syllable - @first_syllable, 28) == 0
+
+        expected =
+          if open? and jamo in 0x11A8..0x11C2,
+            do: [syllable + jamo - 0x11A7],
+            else: [syllable, jamo]
+
+        assert Punycode.normalize([syllable, jamo]) == expected
+      end
+    end
+
+    test "composes each initial consonant and each vowel" do
+      for {initial, i} <- Enum.with_index(0x1100..0x1112),
+          {vowel, v} <- Enum.with_index(0x1161..0x1175) do
+        assert Punycode.normalize([initial, vowel]) == [@first_syllable + (i * 21 + v) * 28]
+      end
+
+      # The code points before and after the ranges.
+      for {initial, vowel} <- [{0x1113, 0x1161}, {0x1100, 0x1160}, {0x1100, 0x1176}],
+          do: assert(Punycode.normalize([initial, vowel]) == [initial, vowel])
+    end
+
+    # The leads of the issue 11889 of Erlang/OTP: each one is in a grapheme
+    # cluster with the syllable.
+    test "keeps a syllable after a code point of the same grapheme cluster" do
+      for lead <- [0x1100, 0x1113, 0x115E, 0xA960, 0xA97C, 0x600, 0xD4E, 0x110CD, 0x111C2],
+          do: assert(Punycode.normalize([lead, 0xB3A0]) == [lead, 0xB3A0])
+    end
+
+    test "normalizes the parts between Hangul" do
+      assert Punycode.normalize(~c"e\u0301가\u0323\u0301\u11A8e\u0301") ==
+               ~c"é가\u0323\u0301\u11A8é"
+
+      # KANNADA VOWEL SIGN OO has a decomposition.
+      assert Punycode.normalize([0xAC00, 0xCCA]) == [0xAC00, 0xCCA]
+    end
+
+    test "gives a different ASCII form to a domain with U+11A7" do
+      assert Punycode.to_ascii("가.example") == {:ok, "xn--o39a.example"}
+      assert Punycode.to_ascii("가\u11A7.example") == {:ok, "xn--qud9310f.example"}
+      assert Punycode.to_ascii("\u1100\u1161\u11A7.example") == {:ok, "xn--qud9310f.example"}
+      # The label with the prefix xn-- is in the normalized form.
+      assert Punycode.to_ascii("xn--qud9310f.ü") == {:ok, "xn--qud9310f.xn--tda"}
+    end
+  end
+
   test "to_ascii/1 applies the rules for joiners" do
     # A joiner after a virama is valid.
     assert valid_host?(<<0x915::utf8, 0x94D::utf8, 0x200D::utf8, ".com">>)

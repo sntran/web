@@ -87,10 +87,12 @@ defmodule Web.Internal.PromiseCell do
   def settle(outcome) do
     case Process.get(@key) do
       %{status: :pending, waiters: waiters} = cell ->
+        # The look at the owner comes before the messages, as in
+        # `Web.Promise`: a process that gets one can stop the owner at once.
+        handled? = handled?(cell, outcome)
         for ref <- waiters, do: deliver(ref, outcome)
         for ref <- cell.watchers, do: deliver(ref, :settled)
-        cell = %{cell | status: outcome, waiters: [], watchers: []}
-        cell = %{cell | handled?: handled?(cell, outcome)}
+        cell = %{cell | status: outcome, waiters: [], watchers: [], handled?: handled?}
         Process.put(@key, start_expiry(cell, waiters != []))
         :ok
 

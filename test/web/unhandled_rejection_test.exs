@@ -11,6 +11,7 @@ defmodule Web.UnhandledRejectionTest do
   import ExUnit.CaptureLog
 
   alias Web.Internal.EventLoop
+  alias Web.Internal.PromiseCell
   alias Web.Promise
   alias Web.PromiseRejectionEvent
   alias Web.ReadableStream
@@ -253,6 +254,63 @@ defmodule Web.UnhandledRejectionTest do
       send(executor, :reject)
       assert_receive {:DOWN, ^ref, :process, _pid, _reason}
       refute_received {:report, %PromiseRejectionEvent{reason: ^reason}, _meta}
+    end
+
+    # A process that gets only the settlement, such as the keeper of a
+    # `Web.ExtendableEvent`, can stop the owner at once. The promise tells the
+    # test first, and then the many other references: thus the owner stops
+    # before the end of these messages. See the bug "tell_before_look" of
+    # `tla/Promise.tla`.
+    for kind <- [:promise, :cell] do
+      test "a rejection has a report when a watcher then stops the owner at once (#{kind})" do
+        reason = {:unhandled, make_ref()}
+        {owner, {promise, reject}} = start_owner(fn -> rejectable(unquote(kind)) end)
+
+        for _reference <- 1..100_000, do: send(promise.pid, {:subscribe, make_ref(), :settled})
+        watch = Promise.__watch__(promise)
+        ref = Signals.monitor(promise.pid)
+
+        log =
+          capture_log(fn ->
+            reject.(reason)
+            assert_receive {:web_promise, ^watch, :settled}, 5_000
+            Process.exit(owner, :kill)
+            assert_receive {:DOWN, ^ref, :process, _pid, _reason}, 5_000
+            assert_received {:report, %PromiseRejectionEvent{reason: ^reason}, _meta}
+          end)
+
+        assert log =~ "unhandled"
+      end
+    end
+
+    defp rejectable(:promise) do
+      {promise, _resolve, reject} = Promise.with_resolvers()
+      {promise, reject}
+    end
+
+    # The process is the promise, as the process of a request of `fetch`.
+    defp rejectable(:cell) do
+      owner = self()
+
+      pid =
+        spawn(fn ->
+          PromiseCell.start(owner, nil)
+          cell_loop()
+        end)
+
+      {PromiseCell.promise(pid), &send(pid, {:settle, {:rejected, &1}})}
+    end
+
+    defp cell_loop do
+      receive do
+        {:settle, outcome} ->
+          PromiseCell.settle(outcome)
+          PromiseCell.linger()
+
+        message ->
+          PromiseCell.handle(message)
+          cell_loop()
+      end
     end
 
     test "the promise closed of a reader is marked as handled" do

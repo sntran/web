@@ -55,6 +55,10 @@ defmodule Web.TLA.ModelCheck.PromiseTest do
       assert_violates(SpecModel.check("Promise", bug("watch_handles")), "ReportsUnhandled")
     end
 
+    test "a look at the owner after the message to the watcher is found" do
+      assert_violates(SpecModel.check("Promise", bug("tell_before_look")), "ReportsUnhandled")
+    end
+
     test "a settlement that does not tell the watcher is found" do
       assert_violates(SpecModel.check("Promise", bug("watcher_not_told")), "WatcherTold")
     end

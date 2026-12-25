@@ -943,13 +943,16 @@ defmodule Web.Promise do
 
   # The first delivery starts the linger time. A settlement with no delivery
   # starts the time of the setting `:unawaited_promise_timeout`. Only a
-  # rejection keeps a stack.
+  # rejection keeps a stack. The look at the owner comes before the messages:
+  # a process that gets the settlement can stop the owner at once, for example
+  # the keeper of a `Web.ExtendableEvent`.
   defp settle(cell, outcome, stack) do
     stack = if match?({:rejected, _}, outcome), do: stack
+    handled? = handled?(cell, outcome)
     Enum.each(cell.waiters, &deliver(&1, outcome, stack))
     Enum.each(cell.watchers, &tell_settled/1)
     settled = %{cell | status: outcome, stack: stack, adopt_ref: nil, waiters: [], watchers: []}
-    settled = %{settled | handled?: handled?(cell, outcome)}
+    settled = %{settled | handled?: handled?}
 
     if cell.waiters == [],
       do: start_unawaited_time(settled),

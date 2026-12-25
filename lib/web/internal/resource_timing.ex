@@ -188,6 +188,17 @@ defmodule Web.Internal.ResourceTiming do
   end
 
   @doc """
+  The service worker gave the response: the final service worker start time.
+  """
+  @spec worker_start(float()) :: :ok
+  def worker_start(time) do
+    case Process.get(@key) do
+      nil -> :ok
+      {buffer, info} -> put({buffer, Map.put(info, :worker_start, time)})
+    end
+  end
+
+  @doc """
   The end of the body of the response, or the end of a response with no
   body: the steps "processResponseEndOfBody" of "fetch response handover",
   and the report timing steps with the global object of the fetch. The
@@ -227,6 +238,7 @@ defmodule Web.Internal.ResourceTiming do
       duration: end_time - info.start_time,
       initiator_type: Map.get(info, :initiator_type, "fetch"),
       next_hop_protocol: connection.alpn,
+      worker_start: Map.get(info, :worker_start, 0.0),
       redirect_start: info.redirect_start,
       redirect_end: info.redirect_end,
       fetch_start: info.post_redirect_start,

@@ -436,6 +436,7 @@ defmodule Web.ResourceTimingTest do
 
       assert ResourceTiming.start(Web.Request.new("data:,x")) == nil
       assert ResourceTiming.put(nil) == :ok
+      assert ResourceTiming.worker_start(1.0) == :ok
     end
 
     test "goes to the global object of the process that called fetch", %{base: base} do

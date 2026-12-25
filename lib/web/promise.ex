@@ -295,7 +295,6 @@ defmodule Web.Promise do
   end
 
   # `wait/1` with the stack of a rejection, or `nil`: `{outcome, stack}`.
-  # A promise of `Web.Internal.PromiseCell` gives no stack.
   defp wait_stack(%__MODULE__{state: {status, _} = outcome, stack: stack})
        when status in [:fulfilled, :rejected],
        do: {outcome, stack}
@@ -305,7 +304,6 @@ defmodule Web.Promise do
 
     receive do
       {:web_promise, ^ref, outcome, stack} -> {outcome, stack}
-      {:web_promise, ^ref, outcome} -> {outcome, nil}
       {:DOWN, ^ref, :process, _pid, _reason} -> {{:rejected, released_error()}, nil}
     end
   end
@@ -735,9 +733,6 @@ defmodule Web.Promise do
       {:web_promise, ref, outcome, stack} when is_map_key(waiting, ref) ->
         combine_step({waiting, results}, decide, ref, {outcome, stack})
 
-      {:web_promise, ref, outcome} when is_map_key(waiting, ref) ->
-        combine_step({waiting, results}, decide, ref, {outcome, nil})
-
       {:DOWN, ref, :process, _pid, _reason} when is_map_key(waiting, ref) ->
         combine_step({waiting, results}, decide, ref, {{:rejected, released_error()}, nil})
 
@@ -881,9 +876,6 @@ defmodule Web.Promise do
 
       :web_promise_handled ->
         cell_loop(%{cell | handled?: true})
-
-      {:web_promise, ref, outcome} when ref == cell.adopt_ref ->
-        cell |> settle(outcome, nil) |> cell_loop()
 
       {:web_promise, ref, outcome, stack} when ref == cell.adopt_ref ->
         cell |> settle(outcome, stack) |> cell_loop()
@@ -1039,8 +1031,8 @@ defmodule Web.Promise do
   end
 
   # A subscription that gets the stack of a rejection also: the answer is
-  # `{:web_promise, ref, outcome, stack}`. A promise of
-  # `Web.Internal.PromiseCell` answers with no stack.
+  # `{:web_promise, ref, outcome, stack}`. The stack is `nil` for an outcome
+  # that has none.
   defp subscribe(pid, :stack) do
     ref = Process.monitor(pid, alias: :reply_demonitor)
     send(pid, {:subscribe, ref, :stack})

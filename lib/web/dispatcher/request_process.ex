@@ -80,8 +80,12 @@ defmodule Web.Dispatcher.RequestProcess do
   """
   @callback wait_time() :: timeout()
 
-  @doc "A time limit of the network is over: the request fails."
+  @doc """
+  A time limit of the network is over: the request fails. A network whose
+  `wait_time/0` is always `:infinity` does not have it.
+  """
   @callback expire() :: :ok
+  @optional_callbacks expire: 0
 
   @doc "Bytes of the body left the buffer of the process."
   @callback credit(non_neg_integer()) :: :ok

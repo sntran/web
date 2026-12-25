@@ -1,6 +1,9 @@
 --------------------------- MODULE ServerExchange ---------------------------
-(* One exchange of the Plug of the library: `Web.call/2` with a handler    *)
-(* that has the callback `fetch/2`. See `Web.Internal.PlugExchange`.        *)
+(* One event `fetch` of a handler of the library: a request to the callback *)
+(* `fetch/2`, and its response. See `Web.Internal.FetchEvent`. The request  *)
+(* comes from the Plug of the library (`Web.call/2`, see                    *)
+(* `Web.Internal.PlugExchange`), or from a `Web.fetch/2` with the setting   *)
+(* `:service_worker` (see `Web.Dispatcher.HTTP.ServiceWorker`).             *)
 (*                                                                          *)
 (* Three processes do the exchange:                                         *)
 (*                                                                          *)
@@ -34,6 +37,19 @@
 (* can come from the body of the request. Plug gives no event when the      *)
 (* client goes away: C sees it at its next read or write.                   *)
 (*                                                                          *)
+(* With the constant Fetch, C is the process of a request of `Web.fetch/2`. *)
+(* The client is the code that reads the response. There are four           *)
+(* differences:                                                             *)
+(*                                                                          *)
+(*   * the handler has a clone of the request, thus C serves no read of the *)
+(*     body of the request (ReqChunks is 0);                                *)
+(*   * the fetch can stop at each time, also while the code of the handler  *)
+(*     runs: its signal aborts, its owner stops, or the reader cancels the  *)
+(*     body. C then ends the exchange, and aborts the signal of the event;  *)
+(*   * C acknowledges a chunk when it has room for the next one: a reader   *)
+(*     that does not read stops the handler;                                *)
+(*   * the "next plug" is the network: the handler gave no response.        *)
+(*                                                                          *)
 (* The constant Bug is "none" for the design. Each other value removes one  *)
 (* rule of the design.                                                      *)
 EXTENDS Naturals
@@ -42,6 +58,7 @@ CONSTANTS
     ReqChunks,  \* the number of chunks of the body of the request
     ResChunks,  \* the number of chunks of a stream body of the response
     Promises,   \* the largest number of calls of `wait_until/2`
+    Fetch,      \* TRUE when the request comes from `Web.fetch/2`
     Bug         \* "none", or the name of a rule to remove
 
 VARIABLES
@@ -131,11 +148,27 @@ Init ==
 
 \* The client goes away: C sees it at its next read or write.
 ClientLeaves ==
+    /\ ~Fetch
     /\ client = "here"
     /\ c \in {"waiting", "streaming"}
     /\ client' = "gone"
     /\ UNCHANGED <<c, alive, h, w, wEnd, signal, heads, clientEnd, reqLeft, read,
                    resKind, resFails, resLeft, inflight, cancel, msg, endSent, event>>
+
+\* The fetch stops: C tells W and H. The code of the handler can run at this
+\* time: H finds the end of the exchange later. With the bug
+\* "silent_fetch_stop", C does not abort the signal.
+FetchStops ==
+    /\ Fetch
+    /\ alive
+    /\ c \in {"waiting", "streaming"}
+    /\ c' = "failed"
+    /\ signal' = IF Bug = "silent_fetch_stop" THEN signal ELSE "aborted"
+    /\ cancel' = TRUE
+    /\ wEnd' = TRUE
+    /\ client' = "gone"
+    /\ UNCHANGED <<alive, h, w, heads, clientEnd, reqLeft, read,
+                   resKind, resFails, resLeft, inflight, msg, endSent, event>>
 
 \* The server stops the process of C, during the exchange or after it.
 StopC ==
@@ -605,7 +638,7 @@ Finished == c \in Ends /\ h = "stopped" /\ w = "stopped"
 Done == Finished /\ UNCHANGED vars
 
 Next ==
-    \/ ClientLeaves \/ StopC
+    \/ ClientLeaves \/ FetchStops \/ StopC
     \/ AskRead \/ ServeRead \/ ReadFails \/ ReadGone \/ ReadEnds
     \/ Respond \/ GiveUp \/ Pass \/ Raise \/ StopH \/ PumpChunk \/ PumpEnd \/ PumpStops \/ EndH \/ StopIdle
     \/ WaitUntil \/ LearnH \/ Settle \/ StartListeners \/ EndListeners
@@ -619,7 +652,8 @@ Spec == Init /\ [][Next]_vars
 \* The steps of the library occur when they stay possible. The steps of the
 \* client, of the server, and of the code of the user (the response and the
 \* chunks of the handler, a lifetime promise, and an abort listener) have no
-\* such rule: that code can wait with no end.
+\* such rule: that code can wait with no end. The reader of a fetch also has
+\* no such rule.
 FairSpec ==
     /\ Spec
     /\ WF_vars(ServeRead) /\ WF_vars(ReadFails) /\ WF_vars(ReadGone)
@@ -627,7 +661,7 @@ FairSpec ==
     /\ WF_vars(PumpStops) /\ WF_vars(EndH) /\ WF_vars(StopIdle)
     /\ WF_vars(TakeHead) /\ WF_vars(TakeNext) /\ WF_vars(TakeFailure)
     /\ WF_vars(DownBeforeHead)
-    /\ WF_vars(TakeChunk) /\ WF_vars(TakeEnd) /\ WF_vars(TakeError)
+    /\ WF_vars(TakeChunk /\ ~Fetch) /\ WF_vars(TakeEnd) /\ WF_vars(TakeError)
     /\ WF_vars(DownWhileStreaming)
     /\ WF_vars(WatchAbort) /\ WF_vars(TellStop) /\ WF_vars(EndW)
     /\ WF_vars(StartListeners)
@@ -682,8 +716,13 @@ AbortWhenIncomplete ==
     Finished => (signal = "aborted" \/ clientEnd = "complete" \/ c = "next")
 
 \* C does not end the exchange while the code of the handler runs, unless the
-\* server stops C.
-HandlerFirst == c \in {"done", "next", "failed"} => h /= "handler"
+\* server stops C, or the fetch stops.
+HandlerFirst ==
+    c \in {"done", "next", "failed"} => (h /= "handler" \/ (Fetch /\ client = "gone"))
+
+\* The stop of a fetch ends the response for the handler: the signal aborts,
+\* and the pump of the stream body stops.
+StopSeen == (Fetch /\ client = "gone") => (signal = "aborted" /\ cancel)
 
 \* The next plug gets a conn with no response and the complete body, and the
 \* signal is open.

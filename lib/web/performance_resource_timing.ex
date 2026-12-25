@@ -27,7 +27,9 @@ defmodule Web.PerformanceResourceTiming do
     * `delivery_type` - `""`: the library has no HTTP cache;
     * `next_hop_protocol` - the ALPN protocol of the connection:
       `"http/1.1"`, `"h2"`, or `"h2c"` (HTTP/2 with no TLS);
-    * `worker_start` - 0: no service worker;
+    * `worker_start` - the time before the handler of the setting
+      `:service_worker` got the request, or 0 when the response came from the
+      network;
     * `redirect_start` and `redirect_end` - the start of the fetch and the
       start of the request after the last redirect, or 0 with no redirect;
     * `fetch_start` - the start of the last request: after the redirects;
@@ -52,7 +54,7 @@ defmodule Web.PerformanceResourceTiming do
     * `response_end` - the end of the body;
     * `worker_router_evaluation_start`, `worker_cache_lookup_start` - 0, and
       `worker_matched_router_source`, `worker_final_router_source` - `""`:
-      no service worker;
+      the service worker has no static routes;
     * `transfer_size` - `encoded_body_size` plus 300;
     * `encoded_body_size` - the bytes of the body, before the content
       decoding;

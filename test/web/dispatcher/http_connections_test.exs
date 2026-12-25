@@ -983,7 +983,7 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
     end
 
     defp step({:checkin, _slot, _conn}), do: :checkin
-    defp step({:web_promise, _ref, _outcome}), do: :settle
+    defp step({:web_promise, _ref, _outcome, _stack}), do: :settle
     defp step(_message), do: nil
   end
 

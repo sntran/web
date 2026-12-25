@@ -1180,6 +1180,40 @@ defmodule Web do
   error. A digest can be base64 or base64url, and options after `?` have
   no effect. Metadata with no known algorithm gives no check.
 
+  ## The service worker
+
+  The setting `config :web, service_worker: handler` gives each request of an
+  `http:` or `https:` URL to a handler before the network, as the event
+  `fetch` of a Service Worker: "HTTP fetch" of the Fetch Standard, and "Handle
+  Fetch" of the Service Workers Standard. The handler is a module with the
+  callback `c:fetch/2`, or a function with the same arguments. The default is
+  `nil`: no handler.
+
+    - The handler gets a clone of the request, and an event with no address.
+      The signal of that request aborts with the fetch.
+    - A `Web.Response`, or a promise of it, is the response of the fetch. It
+      goes through the same steps as a response of the network: the
+      redirects, the integrity metadata, and the backpressure of the body. A
+      redirect of the handler to a different URL goes to the handler again.
+    - `nil`, or a promise of `nil`, sends the request to the network. The
+      redirects of the network do not go to the handler.
+    - A failure rejects the promise: see "Result".
+    - A `fetch` of the handler goes to the network, also from a promise, a
+      `Task`, a stream, or a `Web.EventSource` of the handler. The list
+      `$callers` tells the library that the handler made the request: a
+      process of a raw `spawn/1` does not have this list.
+    - The work of `Web.ExtendableEvent.wait_until/2` continues after the
+      response.
+
+  `Web.Cache.add/2`, `Web.Cache.add_all/2`, and `Web.EventSource` also use the
+  handler. The URL of a response that the handler made is the URL of the
+  request. Its header `Location` must have a complete URL, as
+  `Web.Response.redirect/2` gives it.
+
+  In the process of the handler, the list `$callers` has the process that
+  called `fetch` and its callers, as in a `Task`. Thus a test can find its own
+  responses: see "Tests with no network" in the README.
+
   ## Result
 
   A `Web.Promise` that fulfils with a `Web.Response`. The function does
@@ -1209,6 +1243,14 @@ defmodule Web do
       (see "The header fields"), `:redirect_credentials` for a redirect to
       a URL with a user name or a password, and `:integrity_mismatch` for a
       body that does not match the integrity metadata.
+    - `Web.TypeError` with the cause `{:service_worker, reason}` for a failure
+      of the handler of the setting `:service_worker` (see "The service
+      worker"): an exception, a rejection, a stop of its process, a value that
+      is not a `Web.Response` or `nil`, a response with a body that a read
+      used, or the response of `Web.Response.error/0`. For a `Web.TypeError`,
+      the promise rejects with that error, for example the error of a `fetch`
+      of the handler. A redirected response for a request whose option
+      `:redirect` is not `"follow"` gives the cause `:service_worker_redirected`.
 
   ## Settings
 
@@ -1267,6 +1309,9 @@ defmodule Web do
   The setting `config :web, proxy: proxy` selects an HTTP proxy. The
   default `:system` reads the environment variables of the proxy. See the
   README for the other settings of the HTTP client.
+
+  The setting `config :web, service_worker: handler` puts a handler before the
+  network: see "The service worker".
 
   ## Examples
 
@@ -1370,6 +1415,10 @@ defmodule Web do
   defp fetch_error(%Web.WebSocketError{} = error, _request), do: error
   defp fetch_error(%TypeError{} = error, _request), do: error
 
+  # A handler of the setting `:service_worker` that gives the promise of its
+  # own `fetch` changes nothing: the error is the error of that `fetch`.
+  defp fetch_error({:service_worker, %TypeError{} = error}, _request), do: error
+
   defp fetch_error(reason, _request) do
     TypeError.exception(message: "fetch failed" <> fetch_error_detail(reason), cause: reason)
   end
@@ -1399,6 +1448,14 @@ defmodule Web do
 
   defp fetch_error_detail({:scheme_not_supported, scheme}),
     do: ": the library cannot fetch a URL with the scheme #{inspect(scheme)}"
+
+  defp fetch_error_detail({:service_worker, reason}) when is_exception(reason),
+    do: ": the service worker failed: #{Exception.message(reason)}"
+
+  defp fetch_error_detail({:service_worker, _reason}), do: ": the service worker failed"
+
+  defp fetch_error_detail(:service_worker_redirected),
+    do: ": the service worker gave a redirected response, and the redirect mode is not \"follow\""
 
   defp fetch_error_detail(:bad_port), do: ": the port of the URL is a bad port"
   defp fetch_error_detail(:data_url_not_valid), do: ": the data: URL is not valid"

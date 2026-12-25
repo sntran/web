@@ -6,6 +6,15 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- The setting `:service_worker`: a handler between `Web.fetch/2` and the
+  network, as the event `fetch` of a Service Worker ("HTTP fetch" of the Fetch
+  Standard). It is a module with the callback `c:Web.fetch/2`, or a function. A
+  `Web.Response` is the response of the fetch, and `nil` sends the request to
+  the network. A `Web.fetch/2` of the handler goes to the network. The list
+  `$callers` of the handler has the caller of the fetch: a test can give the
+  responses of its own requests, for example with Mox and `for: Web`, with no
+  network. `Web.PerformanceResourceTiming` has the field `worker_start`.
+  `tla/ServerExchange.tla` is the design.
 - The options of the plug `Web` can be a keyword list with the options
   `:handler` and `:max_body_size`. The second one is the largest number of
   bytes of the body of a request that the handler can read. A larger body

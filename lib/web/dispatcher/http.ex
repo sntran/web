@@ -20,11 +20,20 @@ defmodule Web.Dispatcher.HTTP do
   # records the redirects, and gives the entry of the fetch to the timeline
   # at the end of the body, before the reader gets the end, or at a network
   # error, before the promise rejects. See `Web.Internal.ResourceTiming`.
+  #
+  # ## The service worker
+  #
+  # With the setting `:service_worker`, a request goes first to the handler of
+  # the setting: see `Web.Dispatcher.HTTP.ServiceWorker`, which then has the
+  # place of `Exchange` in the context. The context has `:worker`, the handler
+  # of the fetch, or `nil`.
 
   alias Web.AsyncContext.Snapshot
   alias Web.Dispatcher.HTTP.Exchange
+  alias Web.Dispatcher.HTTP.ServiceWorker
   alias Web.Dispatcher.RequestProcess
   alias Web.Headers
+  alias Web.Internal.PromiseCell
   alias Web.Internal.Referrer
   alias Web.Internal.ResourceTiming
 
@@ -137,10 +146,11 @@ defmodule Web.Dispatcher.HTTP do
   @spec __start__(Web.Request.t(), (term() -> term())) :: Web.Promise.t()
   def __start__(%Web.Request{} = request, rejection) when is_function(rejection, 1) do
     timing = ResourceTiming.start(request)
+    worker = ServiceWorker.worker()
 
     RequestProcess.start(request, Exchange, rejection, fn request, context ->
       :ok = ResourceTiming.put(timing)
-      run_request(request, 0, context)
+      run_request(request, 0, Map.put(context, :worker, worker))
     end)
   end
 
@@ -155,7 +165,29 @@ defmodule Web.Dispatcher.HTTP do
   defp run_request(request, redirect_count, context) do
     if bad_port?(request.url),
       do: reject(context, :bad_port),
-      else: request |> Referrer.determine() |> send_request(redirect_count, context, false)
+      else: request |> Referrer.determine() |> http_fetch(redirect_count, context)
+  end
+
+  # The steps "HTTP fetch". The handler of the service worker gives the
+  # response, or no response: the request then goes to the network. The
+  # redirects of the network do not go to the handler, and the redirects of
+  # the handler do.
+  defp http_fetch(request, redirect_count, %{worker: nil} = context),
+    do: send_request(request, redirect_count, context, false)
+
+  defp http_fetch(request, redirect_count, context) do
+    request = ServiceWorker.start(request, context.worker)
+    context = %{context | network: ServiceWorker}
+
+    case await_head(context) do
+      :next ->
+        context = %{context | network: Exchange, worker: nil}
+        send_request(request, redirect_count, context, false)
+
+      head ->
+        :ok = ServiceWorker.cancel_body(request)
+        handle_head(head, request, redirect_count, context)
+    end
   end
 
   # The steps "HTTP-network-or-cache fetch". `new_connection?` is the
@@ -213,6 +245,7 @@ defmodule Web.Dispatcher.HTTP do
   defp await_head(context) do
     case next_event(context, :infinity) do
       {:head, _kind, _status, _headers, _location, _protocol} = head -> head
+      :next -> :next
       {:error, reason} -> {:error, reason}
       {:aborted, _reason} -> :aborted
       {:owner_down, _reason} -> :owner_down
@@ -222,8 +255,11 @@ defmodule Web.Dispatcher.HTTP do
 
   # "If response's status is 407": a fetch of the library has no
   # traversable for user prompts, thus the response is a network error, as
-  # the Fetch Standard specifies. The connection of the response closes.
-  defp handle_head({:head, _kind, 407, _headers, _location, _p}, _request, _count, context) do
+  # the Fetch Standard specifies. The connection of the response closes. This
+  # is a step of "HTTP-network-or-cache fetch": it does not apply to a
+  # response of the service worker.
+  defp handle_head({:head, _kind, 407, _headers, _location, protocol}, _request, _count, context)
+       when is_atom(protocol) do
     :ok = Exchange.close()
     reject(context, {:proxy, {:status, 407}})
   end
@@ -231,14 +267,14 @@ defmodule Web.Dispatcher.HTTP do
   # The end of the body gives the entry of the fetch: see `report/2`.
   defp handle_head({:head, :body, status, headers, _location, protocol}, request, count, context) do
     head = {request, count, status, headers, protocol}
-    context = Map.put(context, :report, fn -> report(status, headers) end)
+    context = Map.put(context, :report, fn -> report(status, headers, context) end)
     RequestProcess.hold_body(context, request, &response(head, &1))
   end
 
   defp handle_head({:head, :null, status, headers, _location, protocol}, request, count, context) do
     case await_end(context) do
       :ok ->
-        :ok = report(status, headers)
+        :ok = report(status, headers, context)
         resolve(context, response({request, count, status, headers, protocol}, nil))
 
       {:error, reason} ->
@@ -273,6 +309,13 @@ defmodule Web.Dispatcher.HTTP do
   defp handle_head({:head, :redirect_error, _status, _headers, _location, _p}, _r, _c, context),
     do: reject(context, :redirect_error)
 
+  # The promise keeps the place of an exception of the service worker.
+  defp handle_head({:error, {:service_worker, {reason, stack}}}, _request, _count, context)
+       when is_list(stack) do
+    :ok = PromiseCell.put_stack(stack)
+    reject(context, {:service_worker, reason})
+  end
+
   defp handle_head({:error, reason}, _request, _count, context), do: reject(context, reason)
   defp handle_head(:aborted, _request, _count, context), do: abort_request(context)
 
@@ -289,18 +332,41 @@ defmodule Web.Dispatcher.HTTP do
 
   # The steps "processResponseEndOfBody" and the report timing steps, with
   # the status and the headers of the final response.
-  defp report(status, headers), do: ResourceTiming.report(status, headers, Exchange.timing())
+  defp report(status, headers, context),
+    do: ResourceTiming.report(status, headers, context.network.timing())
 
   # The end of a body that the process does not give: a response with no
   # body, or the body of a redirect.
   defp await_end(context) do
     case next_event(context, :infinity) do
-      :done -> Exchange.finish()
+      :done -> finish(context)
       {:error, reason} -> {:error, reason}
       {:aborted, _reason} -> :aborted
       {:owner_down, _reason} -> RequestProcess.stop_request(context)
       _promise_network_or_other_message -> await_end(context)
     end
+  end
+
+  defp finish(context) do
+    _ok = context.network.finish()
+    :ok
+  end
+
+  # A response of the service worker. A response that the handler made has no
+  # URL: it gets the URL of the request. The other steps of "main fetch" make
+  # a response of the type "basic" from it, as for the network.
+  defp response({request, redirect_count, _status, _headers, %Web.Response{} = response}, body) do
+    made? = response.url == ""
+
+    Web.Response.__network__(
+      status: response.status,
+      status_text: response.status_text,
+      headers: response.headers,
+      body: body,
+      url: if(made?, do: url_without_fragment(request.url), else: response.url),
+      redirected: if(made?, do: redirect_count > 0, else: response.redirected),
+      snapshot: Snapshot.new()
+    )
   end
 
   defp response({request, redirect_count, status, headers, protocol}, body) do

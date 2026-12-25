@@ -13,9 +13,34 @@ defmodule Web.TLA.ModelCheck.ServerTest do
     ])
   end
 
+  # The process C is the process of a request of `Web.fetch/2`.
+  defp check_fetch(bug) do
+    SpecModel.check("ServerExchange", [
+      bug,
+      {"Fetch = FALSE", "Fetch = TRUE"},
+      {"ReqChunks = 2", "ReqChunks = 0"}
+    ])
+  end
+
   describe "ServerExchange" do
     test "the design has all its properties" do
       assert_holds(SpecModel.check("ServerExchange"))
+    end
+
+    test "the design has all its properties for the service worker of a fetch" do
+      assert_holds(check_fetch(bug("none")))
+    end
+
+    test "a fetch that stops with no abort of the signal is found" do
+      assert_violates(check_fetch(bug("silent_fetch_stop")), "StopSeen")
+    end
+
+    test "a handler that is not told to stop after a fetch is found" do
+      assert_violates(check_fetch(bug("no_stop")), "StopsAfterPromises")
+    end
+
+    test "a late stream body that stays open after a fetch is found" do
+      assert_violates(check_fetch(bug("drop_late")), "OutcomeTaken")
     end
 
     test "a failure that does not abort the signal is found" do

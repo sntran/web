@@ -56,6 +56,9 @@ defmodule Web.Internal.PromiseCell do
       owner_monitor: Process.monitor(owner),
       token: make_ref(),
       status: :pending,
+      # The stack of a rejection, or `nil`: see `put_stack/1`.
+      stack: nil,
+      # The references that get the outcome: `ref`, or `{ref, :stack}`.
       waiters: [],
       # The references that get the settlement, and not the outcome: see
       # `Web.Promise.__watch__/1`.
@@ -80,6 +83,17 @@ defmodule Web.Internal.PromiseCell do
   def promise(pid), do: %Web.Promise{pid: pid}
 
   @doc """
+  Keeps the stacktrace of an exception for a rejection of the promise: see
+  "The place of an exception" in `Web.Promise`. Call it before the
+  settlement.
+  """
+  @spec put_stack(Exception.stacktrace()) :: :ok
+  def put_stack(stack) do
+    Process.put(@key, %{Process.get(@key) | stack: stack})
+    :ok
+  end
+
+  @doc """
   Settles the promise, and gives the outcome to each process that awaits.
   A second outcome has no effect.
   """
@@ -90,7 +104,7 @@ defmodule Web.Internal.PromiseCell do
         # The look at the owner comes before the messages, as in
         # `Web.Promise`: a process that gets one can stop the owner at once.
         handled? = handled?(cell, outcome)
-        for ref <- waiters, do: deliver(ref, outcome)
+        for waiter <- waiters, do: deliver(waiter, outcome, cell.stack)
         for ref <- cell.watchers, do: deliver(ref, :settled)
         cell = %{cell | status: outcome, waiters: [], watchers: [], handled?: handled?}
         Process.put(@key, start_expiry(cell, waiters != []))
@@ -138,10 +152,9 @@ defmodule Web.Internal.PromiseCell do
         subscribe(cell, ref)
         :handled
 
-      # A subscription for the stack of a rejection: an outcome of this
-      # process has no stack, thus the answer is the same.
+      # A subscription for the outcome with the stack of a rejection.
       {:subscribe, ref, :stack} when is_reference(ref) ->
-        subscribe(cell, ref)
+        subscribe(cell, {ref, :stack})
         :handled
 
       {:subscribe, ref, :settled} when is_reference(ref) ->
@@ -235,12 +248,12 @@ defmodule Web.Internal.PromiseCell do
     end
   end
 
-  defp subscribe(%{status: :pending} = cell, ref) do
-    Process.put(@key, %{cell | waiters: [ref | cell.waiters], handled?: true})
+  defp subscribe(%{status: :pending} = cell, waiter) do
+    Process.put(@key, %{cell | waiters: [waiter | cell.waiters], handled?: true})
   end
 
-  defp subscribe(cell, ref) do
-    deliver(ref, cell.status)
+  defp subscribe(cell, waiter) do
+    deliver(waiter, cell.status, cell.stack)
     Process.put(@key, start_expiry(%{cell | handled?: true}, true))
   end
 
@@ -263,6 +276,10 @@ defmodule Web.Internal.PromiseCell do
 
   defp report_unhandled(_cell), do: :ok
 
+  defp deliver({ref, :stack}, outcome, stack),
+    do: send(ref, {:web_promise, ref, outcome, stack})
+
+  defp deliver(ref, outcome, _stack), do: deliver(ref, outcome)
   defp deliver(ref, outcome), do: send(ref, {:web_promise, ref, outcome})
 
   defp public_status(:pending), do: :pending

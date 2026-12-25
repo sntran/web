@@ -807,6 +807,7 @@ field `cause` has the failure:
 | An error of the socket | The reason of Erlang/OTP: for example `:econnrefused`, `:nxdomain`, `:timeout`, `:closed`, or `{:tls_alert, {alert, text}}` for an alert of TLS. |
 | An error of HTTP/1.1 | `{:http1, reason}`: for example `{:http1, :invalid_status_line}`. |
 | An error of HTTP/2 | `{:http2, reason}`: for example `{:http2, {:server_closed_request, :cancel}}` for a RST_STREAM frame of the server, `{:http2, {:server_closed_connection, code, text}}` for a GOAWAY frame with an error code, `{:http2, {:flow_control_error, text}}` for a server that sends more data than a window, `{:http2, :refused}` for the third connection of a request that ended before the server accepted a stream, or `{:http2, {:settings_timeout, text}}` when the server did not acknowledge the SETTINGS frame of the client in the connect time limit. |
+| A failure of the handler of the setting `:service_worker` | `{:service_worker, reason}`, with the exception, or the reason of the stop. For a `Web.TypeError` of the handler, `fetch` rejects with that error. See [A handler before the network](#a-handler-before-the-network). |
 | A failure of the proxy, or a response with the status 407 | `{:proxy, reason}`: for example `{:proxy, :econnrefused}` or `{:proxy, {:status, 407}}`. See [Proxy](#proxy). |
 
 An HTTP/2 connection of the client permits no server push. It gives the
@@ -1412,6 +1413,116 @@ this work.
 There is no WebSocket upgrade in a handler yet: each runtime has its own
 API for it (`WebSocketPair` of Cloudflare, `Deno.upgradeWebSocket`). Phoenix
 or `WebSock` serve WebSockets.
+
+#### A handler before the network
+
+In a browser, the event `fetch` of a Service Worker gets each request of a
+page before the network: "HTTP fetch" of the Fetch Standard. The setting
+`:service_worker` gives this place to a handler, for each `Web.fetch/2` of the
+node:
+
+| Setting | Default | Use |
+|---|---|---|
+| `config :web, service_worker: MyApp.Network` | `nil` (no handler) | The handler that gets each request of `Web.fetch/2` before the network: a module with `fetch/2`, or a function with the same two arguments. |
+
+```elixir
+defmodule MyApp.Network do
+  use Web
+
+  @impl Web
+  def fetch(request, _event) do
+    case URL.new(Request.url(request)) do
+      %{hostname: "old.example"} -> Response.redirect("https://new.example/", 308)
+      _other_host -> nil
+    end
+  end
+end
+```
+
+- A `Response` of the handler is the response of the fetch. The rules for a
+  redirect, for the integrity metadata, and for an abort are the same as for
+  a response of the network.
+- `nil` sends the request to the network.
+- A failure of the handler rejects the fetch with `Web.TypeError`. The field
+  `cause` is `{:service_worker, reason}`.
+- A `Web.fetch/2` of the handler goes to the network. Thus the handler can
+  make the request itself, and change the response.
+
+The handler also gets the requests of `Cache.add/2` and of an `EventSource`. A
+`WebSocket`, `Web.connect/2`, and a `data:` or `blob:` URL do not go through it.
+A relative `Location` of a response that the handler made is a network error,
+because that response has no URL: use `Response.redirect/2` with a complete URL.
+The entry of [Resource Timing](#resource-timing) has the start time of the
+handler in the field `worker_start`.
+
+#### Tests with no network
+
+With this setting, a test gives the responses, and no function of the
+application needs an argument for the HTTP client. The handler runs in its
+own process. The list `$callers` of that process has the process that called
+`fetch` and its callers, as in a `Task`. Thus [Mox](https://hex.pm/packages/mox)
+finds the expectations of the test, and the tests can run at the same time:
+
+```elixir
+# config/test.exs
+config :web, service_worker: MyApp.Network
+
+# test/test_helper.exs
+Mox.defmock(MyApp.Network, for: Web)
+```
+
+```elixir
+defmodule MyApp.WeatherTest do
+  use ExUnit.Case, async: true
+  use Web
+
+  setup {Mox, :verify_on_exit!}
+
+  test "gives the weather of a city" do
+    Mox.expect(MyApp.Network, :fetch, fn request, _event ->
+      assert Request.url(request) == "https://weather.example/today?city=Oslo"
+      Response.json(%{"rain" => true})
+    end)
+
+    assert MyApp.Weather.today("Oslo") == {:ok, %{"rain" => true}}
+  end
+end
+```
+
+With no library, a handler with a table does the same. A request with no
+handler rejects, and does not go to the network:
+
+```elixir
+defmodule MyApp.Network do
+  use Web
+
+  # In test/test_helper.exs.
+  def start, do: :ets.new(__MODULE__, [:named_table, :public])
+
+  # In a test: the handler for the requests to a host.
+  def stub(host, handler), do: :ets.insert(__MODULE__, {{self(), host}, handler})
+
+  @impl Web
+  def fetch(request, event) do
+    host = URL.hostname(URL.new(Request.url(request)))
+
+    handler =
+      Enum.find_value(Process.get(:"$callers"), fn pid ->
+        case :ets.lookup(__MODULE__, {pid, host}) do
+          [{_key, handler}] -> handler
+          [] -> nil
+        end
+      end)
+
+    if handler, do: handler.(request, event), else: raise("No handler for the host #{host}.")
+  end
+end
+```
+
+A process that is not a child of the test, for example a `GenServer` of the
+application, does not have the test in its list `$callers`. Use `Mox.allow/3`,
+or a handler for all the processes in a test with `async: false`. A handler
+that raises `Web.TypeError` is a network that fails.
 
 ### 📡 WebSockets
 
@@ -2556,7 +2667,7 @@ easy to make and hard to find with an example test:
 | `Http2Tunnel.tla`    | The tunnels of the extended `CONNECT` on the shared HTTP/2 connection: the setting, the windows in the two directions, the half closes, the cancel, the stop of the owner, GOAWAY, and the connection errors. |
 | `WebSocketTunnel.tla` | The transport of a WebSocket handshake: the choice of HTTP/1.1 or a tunnel by the setting, the change to HTTP/1.1 when the server does not permit the extended `CONNECT`, one new attempt for a tunnel that the server did not process, and one time limit for all the attempts. |
 | `WebSocketAuth.tla`  | The authentication fetch of a WebSocket handshake on HTTP/1.1: the request with `Authorization` goes on the connection of the 401 only when the 401 is persistent and its body is complete and small, and goes on a new connection one time when the server closes the kept connection before it answers. |
-| `ServerExchange.tla` | One request of the plug `Web`: the response, the reads of the body, the abort of the signal, the next plug, and the work of `wait_until/2` after the response. |
+| `ServerExchange.tla` | One request of the plug `Web`, or of `Web.fetch/2` with the setting `:service_worker`: the response, the reads of the body, the abort of the signal, the next plug or the network, and the work of `wait_until/2` after the response. |
 | `ServerListener.tla` | One connection of the listener of `connect/2`: the owner of the transport, the call of the handler, a failure, the work of `wait_until/2` after the close, and the stop of the listener. |
 | `Http2Settings.tla`  | The SETTINGS rules of an HTTP/2 connection: the time limit for the acknowledgement with no timer, the first value of SETTINGS_NO_RFC7540_PRIORITIES, and PRIORITY_UPDATE as an error. |
 | `MessagePort.tla`    | The port message queue, the start, the transfer, the close, and the answers of other processes to the server of a port. |

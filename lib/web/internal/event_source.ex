@@ -113,6 +113,7 @@ defmodule Web.Internal.EventSource do
   alias Web.Internal.EventStream
   alias Web.Internal.EventTarget.Dispatch
   alias Web.Internal.EventTarget.Store
+  alias Web.Internal.FetchEvent
   alias Web.Internal.LazyStream
   alias Web.Internal.MessageTarget
   alias Web.Internal.PerformanceTimeline
@@ -156,7 +157,10 @@ defmodule Web.Internal.EventSource do
     # timing buffer gets the entry of each fetch. Only an HTTP(S) fetch has
     # an entry.
     global = if url.protocol in ["http:", "https:"], do: PerformanceTimeline.resources(true)
-    argument = {url, with_credentials, ready, holder, global, EventLoop.host(), settings()}
+    # The list `$callers`, as in a `Task`: a fetch of the event source is a
+    # fetch of the code that made it. See `Web.Dispatcher.HTTP.ServiceWorker`.
+    settings = Map.put(settings(), :callers, FetchEvent.callers())
+    argument = {url, with_credentials, ready, holder, global, EventLoop.host(), settings}
     pid = MessageTarget.start_server(__MODULE__, argument)
     handle(pid, url, with_credentials, ready)
   end
@@ -205,6 +209,7 @@ defmodule Web.Internal.EventSource do
   @impl true
   def init({url, with_credentials, ready, holder, global, loop, settings}) do
     Process.flag(:message_queue_data, :off_heap)
+    Process.put(:"$callers", settings.callers)
     if global, do: ResourceTiming.act_for(global, "other")
     :ok = Store.start_local()
 

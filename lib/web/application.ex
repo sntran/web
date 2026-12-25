@@ -252,6 +252,25 @@ defmodule Web.Application do
   end
 
   @doc false
+  # The handler between `Web.fetch/2` and the network, from the setting
+  # `:service_worker`: a module with the callback `c:Web.fetch/2`, a function
+  # with the same arguments, or `nil` (the default). See
+  # `Web.Dispatcher.HTTP.ServiceWorker`. Raises `ArgumentError` for a
+  # different value.
+  @spec service_worker() :: module() | function() | nil
+  def service_worker do
+    case Application.get_env(:web, :service_worker) do
+      handler when is_function(handler, 2) or (is_atom(handler) and not is_boolean(handler)) ->
+        handler
+
+      handler ->
+        raise ArgumentError,
+              "The setting :service_worker of :web must be a module, or a function with " <>
+                "2 arguments, got: #{inspect(handler)}"
+    end
+  end
+
+  @doc false
   # The largest size in bytes of all the caches of `Web.CacheStorage`, from the
   # setting `:cache_quota`: 64 MiB by default, or `:infinity` (no limit). See
   # `Web.Internal.CacheStore`. Raises `ArgumentError` for a value that is not

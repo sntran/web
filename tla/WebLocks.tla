@@ -26,16 +26,18 @@
 (* it: the calling process, the lock manager while the request waits, and  *)
 (* the callback process until its task starts each see the abort.          *)
 (*                                                                          *)
-(* The calling process does the check of an aborted signal. The lock       *)
-(* manager sends its subscription to the process of the signal, and puts   *)
-(* the request in the queue at once: it does not wait for the answer. The  *)
-(* process of a signal in Silent does not answer (for example, it is       *)
-(* suspended). The answer "aborted" ends a request that waits, as an abort *)
-(* message does. The answer "ok" has the token of the subscription: the    *)
-(* cast that stops the subscription must have it. When the lock manager    *)
-(* stops a subscription before the answer, it sends that cast when the     *)
-(* answer "ok" comes: the request does not wait any more. Thus each        *)
-(* subscription of the lock manager ends at the process of the signal.     *)
+(* The calling process does the check of an aborted signal, and keeps the   *)
+(* process of the signal until the subscription of the lock manager (see    *)
+(* LazySignal.tla for the keep). The lock manager sends its subscription    *)
+(* to the process of the signal, and puts the request in the queue at       *)
+(* once: it does not wait for the answer. The process of a signal in        *)
+(* Silent does not answer (for example, it is suspended). The answer        *)
+(* "aborted" ends a request that waits, as an abort message does. The       *)
+(* answer "ok" has the token of the subscription: the cast that stops the   *)
+(* subscription must have it. When the lock manager stops a subscription    *)
+(* before the answer, it sends that cast when the answer "ok" comes: the    *)
+(* request does not wait any more. Thus each subscription of the lock       *)
+(* manager ends at the process of the signal.                               *)
 (*                                                                          *)
 (* A client can stop. The lock manager then removes the requests of the    *)
 (* client that wait, and stops the callback processes of the client. It    *)
@@ -555,8 +557,8 @@ MStray ==
     /\ UNCHANGED kvars
 
 \* An abort message of the signal of r from a different process, while the
-\* signal did not abort. The store of the reasons has no reason for the
-\* signal: the lock manager ignores the message.
+\* signal did not abort. The state of the signal is not "aborted": the lock
+\* manager ignores the message.
 MForgedAbort(r) ==
     /\ Forge /\ Ready /\ r \in Signal /\ ~aborted[r]
     /\ IF Bug = "forged_abort" /\ r \in Range(queue)

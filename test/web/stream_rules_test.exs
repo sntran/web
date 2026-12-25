@@ -552,7 +552,7 @@ defmodule Web.StreamRulesTest do
       stream = ambient_stream(controller)
       assert_receive {:controller, _stream_controller}
 
-      Process.exit(controller.signal.pid, :kill)
+      Signals.exit_process(controller.signal)
 
       reader = ReadableStream.get_reader(stream)
 

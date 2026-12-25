@@ -1,9 +1,9 @@
 ---------------------------- MODULE ListenerSignal ----------------------------
 (* The abort algorithm of a listener with the option signal, as the steps   *)
 (* "add an event listener" of the DOM Standard specify: the abort of the    *)
-(* signal removes the listener. The signal S is lazy (see LazySignal.tla):  *)
-(* it has no process until an operation needs one, and its process stops   *)
-(* when it has no use.                                                      *)
+(* signal removes the listener. The signal S has no process until an        *)
+(* operation needs one, and its process stops when it has no use (see      *)
+(* LazySignal.tla).                                                         *)
 (*                                                                          *)
 (* The adders add a listener with S to a target. All the adders give the    *)
 (* same type, callback, and capture: each target has one listener at most. *)
@@ -18,20 +18,20 @@
 (*      belongs to the target: S monitors the process of the target, and   *)
 (*      removes the algorithms of the target when it stops. S that aborted *)
 (*      takes no algorithm, and the add ends.                              *)
-(*   2. The adder gives the handle of the algorithm (the process of S and  *)
-(*      the token) to the store with the add of the listener. The store    *)
-(*      reads S first, with no message: the store of the reasons and the    *)
-(*      life of the process of S, on its node. S that aborted takes no      *)
-(*      listener. Else the store keeps the handle with a new listener. For  *)
-(*      S that aborted, for a listener that the store has already, and for  *)
-(*      a store that stopped, the adder removes the new algorithm.          *)
+(*   2. The adder gives the handle of the algorithm (the process of S and   *)
+(*      the token) to the store with the add of the listener. The store     *)
+(*      reads the state of S first, with no message to its process. S that  *)
+(*      aborted takes no listener. Else the store keeps the handle with a   *)
+(*      new listener. For S that aborted, for a listener that the store has *)
+(*      already, and for a store that stopped, the adder removes the new    *)
+(*      algorithm.                                                          *)
 (*   3. S can abort after step 1, and run the algorithm before step 2: the  *)
-(*      algorithm then finds no listener. The abort marks S in the store of *)
-(*      the reasons before a process runs an algorithm: thus the read of    *)
-(*      step 2 finds the abort, and the store takes no listener. S on a     *)
-(*      different node (the constant Remote) needs a call for a read: the   *)
-(*      store does not read it. Thus the adder also reads S after step 2,   *)
-(*      and removes the listener when S aborted.                            *)
+(*      algorithm then finds no listener. The abort changes the state of S  *)
+(*      before a process runs an algorithm: thus the read of step 2 finds   *)
+(*      the abort, and the store takes no listener. S on a different node   *)
+(*      (the constant Remote) needs a call for a read: the store does not   *)
+(*      read it. Thus the adder also reads S after step 2, and removes the  *)
+(*      listener when S aborted.                                            *)
 (*                                                                          *)
 (* Each remove of a listener in its store sends a cast with the token to S: *)
 (* a remove by a different process (removeEventListener, or a listener with *)
@@ -318,11 +318,11 @@ Guess(a) ==
                    aborted, proc, running, orphans>>
 
 \* The abort: S takes its algorithms and its monitors go away. With no
-\* process, S has no algorithm. The process of S marks S (the row of the
-\* store of the reasons) and takes the algorithms in one step: no add of an
-\* algorithm comes between them, and the mark is there before a process
-\* runs an algorithm. A lazy S with a process marks its source first: the
-\* reads of S read the source.
+\* process, S has no algorithm. The store of the aborts marks S before the
+\* process of S takes the algorithms: the mark is there before a process
+\* runs an algorithm. An algorithm that comes between these two steps runs
+\* also: thus the model has one step for both. The reads of a dependent S
+\* read its source, which has its mark first.
 Abort ==
     /\ ~aborted
     /\ aborted' = TRUE

@@ -23,14 +23,16 @@ defmodule Web.Application do
       # The servers of the message ports, the broadcast channels, and the
       # sockets.
       {DynamicSupervisor, name: Web.HandleSupervisor, strategy: :one_for_one},
-      Web.AbortSignal.Reasons,
       # The blob URL store of `Web.URL.create_object_url/1`.
       Web.Internal.BlobURLStore,
-      # The stream processes of the streams that started with no process,
-      # and the processes of the lazy signals of the requests: see
-      # `Web.Internal.LazyStream` and `Web.AbortSignal`.
+      # The processes of the objects that started with no process: the
+      # streams, the abort signals, and the governors. See
+      # `Web.Internal.LazyStream`, `Web.Internal.SignalProcess`, and
+      # `Web.CountingGovernor`.
       {Registry,
        keys: :unique, name: LazyStream.registry(), partitions: System.schedulers_online()},
+      # The aborts of the signals. It uses the registry.
+      Web.Internal.AbortStore,
       Web.URLPattern.Cache,
       # The caches of `Web.CacheStorage`: see `Web.Internal.CacheStore`.
       Web.Internal.CacheStore,

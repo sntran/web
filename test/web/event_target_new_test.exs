@@ -6,10 +6,10 @@ defmodule Web.EventTargetNewTest do
   import ExUnit.CaptureLog
 
   alias Web.AbortController
-  alias Web.AbortSignal.Reasons
   alias Web.Event
   alias Web.EventTarget
   alias Web.Internal.EventTarget.Listeners
+  alias Web.Test.Signals
 
   defp dispatch(target, event), do: elem(EventTarget.dispatch_event(target, event), 1)
 
@@ -212,8 +212,7 @@ defmodule Web.EventTargetNewTest do
     # The target reads the signal at the add of the listener, and adds no
     # listener.
     test "a signal that aborts after the add of its algorithm adds no listener" do
-      ref = make_ref()
-      signal = %Web.AbortSignal{pid: spawn_link(fn -> late_abort_signal(ref) end), ref: ref}
+      signal = Signals.aborts_in_add(:ok)
 
       target =
         EventTarget.add_event_listener(EventTarget.new(), "x", recorder(:a), signal: signal)
@@ -260,23 +259,6 @@ defmodule Web.EventTargetNewTest do
     controller = AbortController.new()
     :ok = AbortController.abort(controller)
     controller.signal
-  end
-
-  # A signal that is not aborted at the check of `add_event_listener/4`,
-  # and that aborts after the add of its abort algorithm: the algorithm
-  # runs before the add of the listener, and has no effect. The reason is
-  # in the store of the reasons before the answer: thus the target finds
-  # it at the add.
-  defp late_abort_signal(ref) do
-    receive do
-      {:"$gen_call", from, {:add_algorithm, _algorithm, _owner, _token}} ->
-        :ok = Reasons.put(ref, :late)
-        GenServer.reply(from, :ok)
-        late_abort_signal(ref)
-
-      {:"$gen_cast", {:remove_algorithm, _token}} ->
-        late_abort_signal(ref)
-    end
   end
 
   # A store that adds the listener, and aborts the signal before its

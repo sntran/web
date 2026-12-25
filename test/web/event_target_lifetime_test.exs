@@ -10,8 +10,8 @@ defmodule Web.EventTargetLifetimeTest do
   alias Web.Event
   alias Web.EventTarget
   alias Web.Internal.EventTarget.Listeners
+  alias Web.Test.LazyProcess
   alias Web.Test.Poll
-  alias Web.Test.Signals
 
   @linger 50
 
@@ -78,8 +78,10 @@ defmodule Web.EventTargetLifetimeTest do
   test "the listeners of a process that stopped go away" do
     target = EventTarget.new()
     signal = AbortController.new().signal
+    # The signal has a process while this process has a listener.
+    EventTarget.add_event_listener(signal, "y", fn -> :ok end)
 
-    for object <- [target, signal] do
+    for {object, count} <- [{target, 0}, {signal, 1}] do
       in_short_process(fn ->
         EventTarget.add_event_listener(object, "x", fn -> :ok end)
         AbortSignal.onabort(signal, fn -> :ok end)
@@ -87,52 +89,14 @@ defmodule Web.EventTargetLifetimeTest do
 
       # The process of the object removes the listeners when it gets the
       # stop of the short process from its monitor.
-      Poll.eventually(fn -> Listeners.empty?(:sys.get_state(object.pid).listeners) end)
+      Poll.eventually(fn -> length(Listeners.entries(listeners(object))) == count end)
     end
 
     assert AbortSignal.onabort(signal) == nil
   end
 
-  test "a signal with a listener, or with a dependent signal, stays after its owner stopped" do
-    listener = fn -> :ok end
-    signal = in_short_process(fn -> AbortController.new().signal end)
-    EventTarget.add_event_listener(signal, "abort", listener)
-    refute_down(signal.pid, 3 * @linger)
-
-    EventTarget.remove_event_listener(signal, "abort", listener)
-    assert_down(signal.pid)
-
-    # A signal of `AbortSignal.any/1` with a listener depends on the source:
-    # the source stays while the dependent signal stays.
-    source = in_short_process(fn -> AbortController.new().signal end)
-    dependent = AbortSignal.any([source])
-    EventTarget.add_event_listener(dependent, "abort", listener)
-    dependent_pid = AbortSignal.__listener_pid__(dependent)
-    refute_down(source.pid, 3 * @linger)
-
-    # The process with the listener of a second dependent signal stops: that
-    # signal has no use and stops, and the source removes it.
-    other =
-      in_short_process(fn ->
-        other = AbortSignal.any([source])
-        EventTarget.add_event_listener(other, "abort", listener)
-        AbortSignal.__listener_pid__(other)
-      end)
-
-    assert_down(other)
-
-    Poll.eventually(
-      fn -> Enum.map(Signals.dependents(source.pid), & &1.pid) == [dependent_pid] end,
-      message: fn ->
-        "the source has the dependent signals #{inspect(Signals.dependents(source.pid))}"
-      end
-    )
-
-    # The dependent signal with no listener stops, and then the source.
-    EventTarget.remove_event_listener(dependent, "abort", listener)
-    assert_down(dependent_pid)
-    assert_down(source.pid)
-  end
+  defp listeners(%AbortSignal{} = signal), do: LazyProcess.state(signal).listeners
+  defp listeners(target), do: :sys.get_state(target.pid).listeners
 
   test "a blob URL is revoked when the process that made it stops" do
     url = in_short_process(fn -> Web.URL.create_object_url(Web.Blob.new(["a"])) end)

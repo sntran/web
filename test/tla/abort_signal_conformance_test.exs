@@ -1,319 +1,309 @@
 defmodule Web.TLA.AbortSignalConformanceTest do
-  # Compares the real `Web.AbortSignal` with the specification
-  # `tla/AbortSignal.tla`.
+  # Compares the signal of a real `Web.AbortController` with the
+  # specification `tla/AbortSignal.tla`: its state, its process, and the
+  # store of the aborts.
   #
-  # The test makes a random list of operations. It does each operation on a
-  # real signal and on the specification, and it compares the two states.
+  # The test makes a random list of commands. It does each command on a real
+  # signal and on the specification, and it compares the two states. A
+  # command does its steps to their end. Thus the test does not control the
+  # steps of the start of a process and of the store: the last property lets
+  # processes wait for the abort while a different process aborts.
   #
-  # The test sets the linger time for the application. Thus it cannot run at
-  # the same time as other tests.
+  # The test stops the store of the node, and controls its sweeps. Thus it
+  # cannot run at the same time as other tests.
   use ExUnit.Case, async: false
   use ExUnitProperties
 
   alias Web.AbortController
   alias Web.AbortSignal
   alias Web.EventTarget
+  alias Web.Internal.AbortStore
   alias Web.Internal.EventTarget.Listeners
+  alias Web.Test.LazyProcess
   alias Web.Test.Poll
-  alias Web.Test.Signals
   alias Web.Test.SpecModel
 
   @clients [:c1, :c2]
-  @linger 15
 
+  # The linger time 0: the end time of a reason passes at once.
   setup do
     previous = Application.get_env(:web, :linger)
-    Application.put_env(:web, :linger, @linger)
+    Application.put_env(:web, :linger, 0)
+    stop_sweeps()
 
     on_exit(fn ->
-      if previous == nil do
-        Application.delete_env(:web, :linger)
-      else
-        Application.put_env(:web, :linger, previous)
-      end
+      if previous == nil,
+        do: Application.delete_env(:web, :linger),
+        else: Application.put_env(:web, :linger, previous)
+
+      # A sweep now, and the sweeps start again.
+      send(AbortStore, {:sweep, :sys.get_state(AbortStore).timer})
     end)
   end
+
+  # The store does a sweep only for the message with its timer: a new timer
+  # stops the sweeps.
+  defp stop_sweeps, do: :sys.replace_state(AbortStore, &%{&1 | timer: make_ref()})
 
   defp command do
     client = member_of(@clients)
 
     frequency([
-      {6, tuple({constant(:subscribe), client})},
-      {4, tuple({constant(:unsubscribe), client})},
-      {3, tuple({constant(:use), client, member_of([:listener, :algorithm])})},
-      {2, tuple({constant(:unuse), client})},
-      {3, constant(:depend)},
-      {1, constant(:maker_stop)},
-      {1, constant(:abort)},
-      {3, constant(:owner_stop)},
+      {8, tuple({constant(:wait), client, member_of([:subscribe, :listen, :algorithm])})},
+      {4, tuple({constant(:leave), client})},
       {1, tuple({constant(:client_stop), client})},
-      {2, constant(:pause)}
+      {2, constant(:forge)},
+      {2, constant(:abort)},
+      {2, constant(:ask)},
+      {2, constant(:run_end)},
+      {1, constant(:aborter_stop)},
+      {2, constant(:sweep)},
+      {1, constant(:store_stop)},
+      {1, constant(:store_start)}
     ])
   end
 
   property "the signal does each step as the specification permits" do
-    check all(commands <- list_of(command(), max_length: 16), max_runs: 100) do
+    check all(commands <- list_of(command(), max_length: 16), max_runs: 300) do
       run_commands(commands)
     end
   end
 
-  # Lists of operations that the random lists do not often give: each one
-  # needs a rule of the lifetime.
-  test "the signal does the steps of known lists of operations as the specification permits" do
+  # Lists of commands that the random lists do not often give.
+  test "the signal does the steps of known lists of commands as the specification permits" do
+    listen = {:wait, :c1, :listen}
+
     for commands <- [
-          [:depend, :owner_stop, :pause],
-          [{:use, :c1, :listener}, :owner_stop, :pause, {:unuse, :c1}, :pause],
-          [{:use, :c2, :algorithm}, :owner_stop, :pause, {:client_stop, :c2}, :pause],
-          [:depend, :maker_stop, :owner_stop, :pause, :pause],
-          [{:subscribe, :c1}, :depend, {:use, :c2, :listener}, :abort]
+          # No process at the abort, and a wait after the abort.
+          [:abort, :sweep, {:wait, :c1, :subscribe}],
+          [listen, {:leave, :c1}, :abort, listen],
+          # The process gets the abort of the store when the aborter stops.
+          [{:wait, :c1, :subscribe}, {:wait, :c2, :listen}, :abort, :aborter_stop, :sweep],
+          [listen, :abort, :ask, :sweep, {:wait, :c2, :subscribe}, :run_end, :sweep],
+          [listen, :abort, :ask, :aborter_stop, listen],
+          # An abort with no store has the default reason.
+          [listen, :store_stop, :abort, :ask, :run_end, :store_start],
+          [:store_stop, :abort, :store_start, listen],
+          # The reason of the store goes away when the store stops.
+          [listen, :abort, :store_stop, :ask, :run_end]
         ] do
       run_commands(commands)
     end
   end
 
+  # The processes start to wait while a different process aborts: each one
+  # that waits gets the abort, and each other one knows that the signal
+  # aborted.
+  property "each process that waits at the time of the abort gets it" do
+    check all(
+            kinds <- list_of(member_of([:subscribe, :listen, :algorithm]), length: 1..4),
+            first <- integer(0..4),
+            max_runs: 100
+          ) do
+      controller = AbortController.new()
+      test = self()
+
+      clients =
+        for kind <- kinds do
+          spawn_link(fn ->
+            receive do: (:go -> :ok)
+            outcome = wait(controller.signal, kind, test)
+            send(test, {:waits, self()})
+            if outcome != :aborted and kind == :subscribe, do: receive_abort(outcome, test)
+            send(test, {:outcome, self(), kind, outcome == :aborted})
+            receive do: (:stop -> :ok)
+          end)
+        end
+
+      {early, late} = Enum.split(clients, first)
+      Enum.each(early, &send(&1, :go))
+      for pid <- Enum.take(early, 1), do: assert_receive({:waits, ^pid})
+      Enum.each(late, &send(&1, :go))
+      assert AbortController.abort(controller, :why) == :ok
+
+      for {pid, kind} <- Enum.zip(clients, kinds) do
+        assert_receive {:outcome, ^pid, ^kind, refused?}, 2_000
+        # `add_event_listener/4` does not tell that the signal aborted.
+        if refused?, do: assert(AbortSignal.aborted?(controller.signal))
+        if not refused? and kind != :listen, do: assert_receive({:told, ^pid})
+      end
+
+      assert LazyProcess.await_stop(controller.signal) == :ok
+      Enum.each(clients, &send(&1, :stop))
+      flush()
+    end
+  end
+
+  defp receive_abort(subscription, test) do
+    {:error, :aborted, :why} = AbortSignal.receive_abort(subscription, 2_000, true)
+    send(test, {:told, self()})
+  end
+
+  defp flush do
+    receive do
+      _message -> flush()
+    after
+      0 -> :ok
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # The real system: the clients, and the process that aborts the signal
+  # ---------------------------------------------------------------------------
+
   defp run_commands(commands) do
     system = start_system()
 
     try do
-      Enum.reduce(commands, {SpecModel.start("AbortSignal"), system}, fn command,
-                                                                         {model, system} ->
-        {model, system} = run(command, model, system)
-        observed = observe(system)
-        model = follow_timers(model, observed)
-        assert_same_state(model, system, observed)
-        {model, system}
+      Enum.reduce(commands, SpecModel.start("AbortSignal"), fn command, model ->
+        model = command |> run(model, system) |> settle()
+        assert_same_state(model, system)
+        model
       end)
     after
-      stop_system(system)
+      for pid <- [system.aborter | Map.values(system.clients)], do: Process.exit(pid, :kill)
+      if Process.whereis(AbortStore) == nil, do: start_store()
     end
   end
 
-  # ---------------------------------------------------------------------------
-  # The real system: an owner that makes the signal, two clients, and the
-  # maker of the dependent signal
-  # ---------------------------------------------------------------------------
+  defp start_store do
+    {:ok, _pid} = Supervisor.restart_child(Web.Supervisor, AbortStore)
+    stop_sweeps()
+  end
 
   defp start_system do
+    controller = AbortController.new()
     test = self()
-
-    owner =
-      spawn(fn ->
-        send(test, {:controller, AbortController.new()})
-        Process.sleep(:infinity)
-      end)
-
-    assert_receive {:controller, controller}
-    signal = controller.signal
-
-    clients =
-      Map.new(@clients, fn name -> {name, spawn(fn -> client(name, signal, [], nil) end)} end)
-
-    %{
-      owner: owner,
-      controller: controller,
-      signal: signal,
-      clients: clients,
-      maker: nil,
-      dep: nil
-    }
+    clients = Map.new(@clients, &{&1, spawn(fn -> client(controller.signal, nil, test) end)})
+    aborter = spawn(fn -> aborter(controller, nil) end)
+    %{controller: controller, signal: controller.signal, clients: clients, aborter: aborter}
   end
 
-  defp stop_system(system) do
-    Process.exit(system.owner, :kill)
-    Enum.each(system.clients, fn {_name, pid} -> Process.exit(pid, :kill) end)
-    if system.maker, do: Process.exit(system.maker, :kill)
-  end
-
-  # A client keeps its subscriptions and its use, and does one request at a
-  # time. The listener and the abort algorithm send a message to the test.
-  defp client(name, signal, subscriptions, use) do
+  # A client waits for the abort, or not.
+  defp client(signal, waits, test) do
     receive do
-      {:subscribe, from} ->
-        case AbortSignal.subscribe(signal) do
-          {:ok, subscription} ->
-            send(from, {:reply, self(), :ok})
-            client(name, signal, [subscription | subscriptions], use)
-
-          {:error, :aborted} ->
+      {{:wait, kind}, from} ->
+        case wait(signal, kind, test) do
+          :aborted ->
             send(from, {:reply, self(), :aborted})
-            client(name, signal, subscriptions, use)
+            client(signal, nil, test)
+
+          wait ->
+            send(from, {:reply, self(), :ok})
+            client(signal, {kind, wait}, test)
         end
 
-      {:unsubscribe, from} ->
-        [subscription | rest] = subscriptions
-        :ok = AbortSignal.unsubscribe(subscription)
-        send(from, {:reply, self(), :ok})
-        client(name, signal, rest, use)
-
-      {{:use, :listener}, from} ->
-        listener = fn -> send(from, {:used, name}) end
-        EventTarget.add_event_listener(signal, "abort", listener)
-        send(from, {:reply, self(), :ok})
-        client(name, signal, subscriptions, {:listener, listener})
-
-      {{:use, :algorithm}, from} ->
-        {:ok, _handle} =
-          AbortSignal.__add_algorithm__(
-            signal,
-            {Kernel, :send, [from, {:used, name}]},
-            self(),
-            make_ref()
-          )
+      {:leave, from} ->
+        case waits do
+          {:subscribe, subscription} -> AbortSignal.unsubscribe(subscription)
+          {:listen, listener} -> EventTarget.remove_event_listener(signal, "abort", listener)
+          {:algorithm, handle} -> AbortSignal.__remove_algorithm__(handle)
+        end
 
         send(from, {:reply, self(), :ok})
-        client(name, signal, subscriptions, :algorithm)
+        client(signal, nil, test)
 
-      {:unuse, from} ->
-        {:listener, listener} = use
-        EventTarget.remove_event_listener(signal, "abort", listener)
-        send(from, {:reply, self(), :ok})
-        client(name, signal, subscriptions, nil)
-
-      {:use_kind, from} ->
-        send(from, {:reply, self(), use})
-        client(name, signal, subscriptions, use)
-
-      {:abort_seen, from} ->
-        results = Enum.map(subscriptions, &AbortSignal.receive_abort(&1, 500, true))
-        send(from, {:reply, self(), results})
-        client(name, signal, [], use)
+      # How the client waits, and if it has the message of the abort.
+      {:state, from} ->
+        ref = signal.ref
+        {:messages, messages} = Process.info(self(), :messages)
+        told? = Enum.any?(messages, &match?({:abort, ^ref, _reason}, &1))
+        send(from, {:reply, self(), {waits && elem(waits, 0), told?}})
+        client(signal, waits, test)
     end
   end
 
-  defp request(system, client, request) do
-    pid = system.clients[client]
+  defp wait(signal, :subscribe, _test) do
+    case AbortSignal.subscribe(signal) do
+      {:ok, subscription} -> subscription
+      {:error, :aborted} -> :aborted
+    end
+  end
+
+  defp wait(signal, :listen, _test) do
+    # A function of this client: the same function is the same listener.
+    client = self()
+    listener = fn -> client end
+    EventTarget.add_event_listener(signal, "abort", listener)
+    listener
+  end
+
+  defp wait(signal, :algorithm, test) do
+    algorithm = {Kernel, :send, [test, {:told, self()}]}
+
+    case AbortSignal.__add_algorithm__(signal, algorithm, self(), make_ref()) do
+      {:ok, handle} -> handle
+      :aborted -> :aborted
+    end
+  end
+
+  # The process that aborts does the steps of `Web.AbortController.abort/2`
+  # one at a time. See `Web.Internal.SignalProcess.run_abort/1`.
+  defp aborter(controller, state) do
+    receive do
+      {:abort, from} ->
+        {:ok, pid} =
+          AbortStore.abort(controller.signal.ref, controller.key, :my_reason, self())
+
+        send(from, {:reply, self(), pid})
+        aborter(controller, pid)
+
+      {:ask, from} ->
+        {:ok, [{_signal, ^state, _algorithms, done}]} =
+          GenServer.call(state, {:abort_steps, self()})
+
+        send(from, {:reply, self(), :ok})
+        aborter(controller, {state, done})
+
+      {:run_end, from} ->
+        {pid, done} = state
+        GenServer.cast(pid, {:abort_done, done})
+        send(from, {:reply, self(), :ok})
+        aborter(controller, nil)
+    end
+  end
+
+  defp request(pid, request) do
     send(pid, {request, self()})
 
     receive do
       {:reply, ^pid, reply} -> reply
     after
-      2_000 -> flunk("the client #{client} gave no reply to #{inspect(request)}")
+      2_000 -> flunk("no reply to #{inspect(request)}")
     end
   end
 
   # ---------------------------------------------------------------------------
-  # One operation, on the real signal and on the specification
+  # One command, on the real signal and on the specification
   # ---------------------------------------------------------------------------
 
-  defp run({:subscribe, client}, model, system) do
-    state = SpecModel.to_map(model)
+  defp run({:wait, client, kind}, model, system) do
+    if SpecModel.enabled?(model, "Begin", [client]) do
+      reply = request(system.clients[client], {:wait, kind})
 
-    cond do
-      to_string(client) not in state["live"] ->
-        {model, system}
+      model =
+        model
+        |> SpecModel.step!("Begin", [client])
+        |> SpecModel.settle([
+          {"Start", [client]},
+          {"Join", [client]},
+          {"Ready", []},
+          {"Add", [client]}
+        ])
 
-      SpecModel.enabled?(model, "Subscribe", [client]) ->
-        assert request(system, client, :subscribe) == :ok
-        {SpecModel.step!(model, "Subscribe", [client]), system}
-
-      not state["running"] or state["aborted"] ->
-        # A signal that stopped or aborted is an aborted signal.
-        assert request(system, client, :subscribe) == :aborted
-        {model, system}
-
-      true ->
-        # The client has the largest number of subscriptions of the model.
-        {model, system}
+      assert_reply(kind, reply, SpecModel.get(model, "pc")[to_string(client)])
+      model
+    else
+      model
     end
   end
 
-  defp run({:unsubscribe, client}, model, system) do
-    if SpecModel.enabled?(model, "Unsubscribe", [client]) do
-      assert request(system, client, :unsubscribe) == :ok
-      {SpecModel.step!(model, "Unsubscribe", [client]), system}
+  defp run({:leave, client}, model, system) do
+    if SpecModel.enabled?(model, "Leave", [client]) do
+      assert request(system.clients[client], :leave) == :ok
+      SpecModel.step!(model, "Leave", [client])
     else
-      {model, system}
-    end
-  end
-
-  defp run({:use, client, kind}, model, system) do
-    if SpecModel.enabled?(model, "Use", [client]) do
-      assert request(system, client, {:use, kind}) == :ok
-      {SpecModel.step!(model, "Use", [client]), system}
-    else
-      {model, system}
-    end
-  end
-
-  # An abort algorithm has no remove: only a listener is removed.
-  defp run({:unuse, client}, model, system) do
-    if SpecModel.enabled?(model, "Unuse", [client]) and
-         match?({:listener, _}, request(system, client, :use_kind)) do
-      assert request(system, client, :unuse) == :ok
-      {SpecModel.step!(model, "Unuse", [client]), system}
-    else
-      {model, system}
-    end
-  end
-
-  defp run(:depend, model, system) do
-    if SpecModel.enabled?(model, "Depend") and SpecModel.get(model, "maker_alive") do
-      test = self()
-
-      maker = spawn(fn -> make_dependent(system.signal, test) end)
-
-      assert_receive {:dependent, dep}
-      {SpecModel.step!(model, "Depend"), %{system | maker: maker, dep: dep}}
-    else
-      {model, system}
-    end
-  end
-
-  defp run(:maker_stop, model, system) do
-    if system.maker && SpecModel.enabled?(model, "MakerStop") do
-      monitor = Process.monitor(system.maker)
-      Process.exit(system.maker, :kill)
-      assert_receive {:DOWN, ^monitor, :process, _pid, :killed}
-      {SpecModel.step!(model, "MakerStop"), system}
-    else
-      {model, system}
-    end
-  end
-
-  defp run(:abort, model, system) do
-    if SpecModel.enabled?(model, "Abort") do
-      signal_monitor = Process.monitor(system.signal.pid)
-      dep_monitor = system.dep && Process.monitor(system.dep.pid)
-      users = SpecModel.get(model, "users")
-      subscriptions = SpecModel.get(model, "subs")
-      dep = SpecModel.get(model, "dep")
-
-      started = System.monotonic_time(:millisecond)
-      assert AbortController.abort(system.controller, :my_reason) == :ok
-      reason = AbortSignal.Reasons.get(system.signal.ref, system.signal.pid)
-      elapsed = System.monotonic_time(:millisecond) - started
-
-      # The steps ran before the abort returned: each listener and each
-      # abort algorithm of a client sent its message.
-      for name <- users, name = String.to_existing_atom(name), do: assert_received({:used, ^name})
-
-      # The store has the reason immediately after the abort. The store can
-      # remove it only after the linger time.
-      if elapsed < @linger, do: assert(reason == :my_reason)
-
-      # Each client that is subscribed gets the abort, one time for each of
-      # its subscriptions.
-      for {name, count} <- subscriptions, count > 0 do
-        results = request(system, String.to_existing_atom(name), :abort_seen)
-        assert results == List.duplicate({:error, :aborted, :my_reason}, count)
-      end
-
-      # The processes stop after the steps of the abort.
-      assert_receive {:DOWN, ^signal_monitor, :process, _pid, _reason}, 2_000
-      model = model |> SpecModel.step!("Abort") |> SpecModel.step!("StepsEnd")
-      model = model |> SpecModel.step!("SignalStop") |> stop_dependent(dep, dep_monitor)
-      {model, system}
-    else
-      {model, system}
-    end
-  end
-
-  defp run(:owner_stop, model, system) do
-    if SpecModel.enabled?(model, "OwnerStop") do
-      Process.exit(system.owner, :kill)
-      {SpecModel.step!(model, "OwnerStop"), system}
-    else
-      {model, system}
+      model
     end
   end
 
@@ -323,168 +313,187 @@ defmodule Web.TLA.AbortSignalConformanceTest do
       monitor = Process.monitor(pid)
       Process.exit(pid, :kill)
       assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}
-      {model |> SpecModel.step!("ClientStop", [client]) |> await_users(system), system}
+      SpecModel.step!(model, "ClientStop", [client])
     else
-      {model, system}
+      model
     end
   end
 
-  # The test waits for more than the linger time. After that time, a signal
-  # with no use has stopped, if, and only if, the specification permits the
-  # step.
-  defp run(:pause, model, system) do
-    Process.sleep(3 * @linger)
-
-    model =
-      if SpecModel.enabled?(model, "DepExpire") do
-        assert_down(system.dep.pid, "the dependent signal did not stop after the linger time")
-        SpecModel.step!(model, "DepExpire")
-      else
-        model
-      end
-
-    model =
-      if SpecModel.enabled?(model, "Expire") do
-        assert_down(system.signal.pid, "the signal did not stop after the linger time")
-        SpecModel.step!(model, "Expire")
-      else
-        model
-      end
-
-    {model, system}
+  # A message of a process that is not the store.
+  defp run(:forge, model, system) do
+    if SpecModel.enabled?(model, "Forge") do
+      send(LazyProcess.whereis(system.signal), {:signal_aborted, self()})
+      SpecModel.step!(model, "Forge")
+    else
+      model
+    end
   end
 
-  # The signal of `AbortSignal.any/1` is lazy: a listener of the maker
-  # starts its process, and keeps it while the maker is alive. The test uses
-  # the struct of the signal with the pid of that process.
-  defp make_dependent(signal, test) do
-    dep = AbortSignal.any([signal])
-    EventTarget.add_event_listener(dep, "abort", fn -> :ok end)
-    send(test, {:dependent, %{dep | pid: AbortSignal.__listener_pid__(dep)}})
-    Process.sleep(:infinity)
+  defp run(:abort, model, system) do
+    if SpecModel.enabled?(model, "Call") do
+      expected = LazyProcess.whereis(system.signal)
+      assert request(system.aborter, :abort) == expected
+
+      model
+      |> SpecModel.step!("Call")
+      |> SpecModel.settle([
+        {"Claim", []},
+        {"Write", []},
+        {"Tell", []},
+        {"Alone", []},
+        {"AloneLook", []}
+      ])
+    else
+      model
+    end
   end
 
-  # The signal gets the stop of the client from the system: the test waits
-  # until the signal removed the client.
-  defp await_users(model, system) do
-    if SpecModel.get(model, "running"),
-      do:
-        Poll.eventually(fn -> real_users(system) == SpecModel.get(model, "users") end,
-          message: fn ->
-            "the signal has the users #{inspect(real_users(system))}, and the specification " <>
-              "has #{inspect(SpecModel.get(model, "users"))}"
-          end
-        )
-
-    model
+  defp run(:ask, model, system) do
+    if SpecModel.enabled?(model, "Ask") do
+      assert request(system.aborter, :ask) == :ok
+      SpecModel.step!(model, "Ask")
+    else
+      model
+    end
   end
 
-  # A dependent signal that runs stops after the steps of the abort.
-  defp stop_dependent(model, "running", monitor) do
-    assert_receive {:DOWN, ^monitor, :process, _pid, _reason}, 2_000
-    SpecModel.step!(model, "DepStop")
+  defp run(:run_end, model, system) do
+    if SpecModel.enabled?(model, "RunEnd") do
+      assert request(system.aborter, :run_end) == :ok
+      SpecModel.step!(model, "RunEnd")
+    else
+      model
+    end
   end
 
-  defp stop_dependent(model, _dep, monitor) do
-    if monitor, do: Process.demonitor(monitor, [:flush])
-    model
+  defp run(:aborter_stop, model, system) do
+    if SpecModel.enabled?(model, "AborterStop") do
+      monitor = Process.monitor(system.aborter)
+      Process.exit(system.aborter, :kill)
+      assert_receive {:DOWN, ^monitor, :process, _pid, _reason}
+      SpecModel.step!(model, "AborterStop")
+    else
+      model
+    end
   end
 
-  defp assert_down(pid, message) do
-    # The stop can come late on a busy machine: the test waits for it.
-    monitor = Process.monitor(pid)
-    assert_receive {:DOWN, ^monitor, :process, _pid, _reason}, 2_000, message
+  # The sweep comes after the end time of the reason. It does not remove a
+  # reason when the specification does not permit it.
+  defp run(:sweep, model, system) do
+    if SpecModel.get(model, "store") == "idle" do
+      with [{_flag, _reason, end_time, _order}] <- :ets.lookup(AbortStore, system.signal.ref),
+           do: pass_time(end_time)
+
+      send(AbortStore, {:sweep, :sys.get_state(AbortStore).timer})
+      stop_sweeps()
+      if SpecModel.enabled?(model, "Sweep"), do: SpecModel.step!(model, "Sweep"), else: model
+    else
+      model
+    end
   end
 
-  # The facts that a timer can change: the linger time of a signal can end,
-  # and the store can remove a reason, at each moment. The test reads each
-  # of them one time after a command, and uses the same values for the steps
-  # of the timers and for the comparison: a second read could see a change
-  # that the first read did not see.
-  defp observe(system) do
-    %{
-      signal_alive: Process.alive?(system.signal.pid),
-      dep_alive: system.dep != nil and Process.alive?(system.dep.pid),
-      stored: stored?(system)
-    }
+  defp run(:store_stop, model, _system) do
+    if SpecModel.enabled?(model, "StoreStop") do
+      :ok = Supervisor.terminate_child(Web.Supervisor, AbortStore)
+      SpecModel.step!(model, "StoreStop")
+    else
+      model
+    end
   end
 
-  # The specification permits the steps of the timers at each time when
-  # they are possible. Thus the model does them when the real system did
-  # them.
-  defp follow_timers(model, observed) do
-    model
-    |> follow(not observed.signal_alive and SpecModel.get(model, "running"), "Expire")
-    |> follow(
-      not observed.dep_alive and SpecModel.get(model, "dep") == "running",
-      "DepExpire"
-    )
-    |> follow(not observed.stored and SpecModel.get(model, "stored"), "Sweep")
+  defp run(:store_start, model, _system) do
+    if SpecModel.enabled?(model, "StoreStart") do
+      start_store()
+      SpecModel.step!(model, "StoreStart")
+    else
+      model
+    end
   end
 
-  defp follow(model, true, action) do
-    if SpecModel.enabled?(model, action), do: SpecModel.step!(model, action), else: model
+  defp pass_time(end_time) do
+    if System.monotonic_time(:millisecond) > end_time, do: :ok, else: pass_time(end_time)
   end
 
-  defp follow(model, false, _action), do: model
-
-  defp stored?(system),
-    do: AbortSignal.Reasons.get(system.signal.ref, system.signal.pid) != nil
+  # The steps of the process of the signal, which it does with no command.
+  defp settle(model), do: SpecModel.settle(model, [{"Mark", []}, {"Unused", []}, {"End", []}])
 
   # ---------------------------------------------------------------------------
   # The comparison of the two states
   # ---------------------------------------------------------------------------
 
-  defp assert_same_state(model, system, observed) do
+  defp assert_same_state(model, system) do
     state = SpecModel.to_map(model)
-    pid = system.signal.pid
+    signal = system.signal
+    aborted? = state["flag"] == "aborted"
 
-    assert observed.signal_alive == state["running"],
-           "the signal is #{if observed.signal_alive, do: "alive", else: "stopped"}, " <>
-             "but the specification has #{inspect(state)}"
+    assert AbortSignal.aborted?(signal) == aborted?
 
-    assert observed.stored == state["stored"],
-           "the store #{if observed.stored, do: "has", else: "does not have"} the reason, " <>
-             "but the specification has #{inspect(state)}"
+    assert AbortSignal.reason(signal) ==
+             (cond do
+                not aborted? -> nil
+                state["row"] -> :my_reason
+                true -> AbortSignal.default_reason()
+              end)
 
-    if system.dep do
-      assert observed.dep_alive == state["dep"] in ["running", "aborted"]
-    end
+    if state["proc"] == "none" do
+      assert LazyProcess.await_stop(signal) == :ok
+    else
+      users = expected_users(state, system)
 
-    if state["running"] do
-      real = :sys.get_state(pid)
-      assert subscriptions(system, real) == state["subs"]
-      assert real_users(system) == state["users"]
-      assert real.aborted != nil == state["aborted"]
-
-      assert Enum.map(Signals.dependents(pid), & &1.pid) ==
-               if(state["dep"] == "running", do: [system.dep.pid], else: [])
-    end
-  end
-
-  # The number of subscriptions that the signal has for each client.
-  defp subscriptions(system, real) do
-    Map.new(system.clients, fn {name, pid} ->
-      count =
-        case real.subscribers do
-          %{^pid => {_monitor, count}} -> count
-          _ -> 0
+      # The process gets each stop of a client a short time later.
+      Poll.eventually(fn -> users(system) == users end,
+        message: fn ->
+          "the signal has the users #{inspect(users(system))}, and the specification has " <>
+            inspect(state)
         end
+      )
 
-      {to_string(name), count}
-    end)
+      real = LazyProcess.state(signal)
+      assert real.keepers == %{}
+      assert real.aborted != nil == (state["proc"] == "marked")
+      assert real.steps != nil == state["held"]
+    end
+
+    for client <- state["live"] do
+      with {:subscribe, told?} <- client_state(system, client),
+           do: assert(told? == client in state["told"])
+    end
   end
 
-  # The clients with a listener or an abort algorithm on the signal.
-  defp real_users(system) do
-    real = :sys.get_state(system.signal.pid)
+  defp client_state(system, client),
+    do: request(system.clients[String.to_existing_atom(client)], :state)
 
-    owners =
-      MapSet.union(Listeners.owners(real.listeners), MapSet.new(Map.keys(real.algorithm_owners)))
-
-    for {name, pid} <- system.clients,
-        MapSet.member?(owners, pid),
+  # The process of a signal that aborted keeps its algorithms in the steps
+  # for the aborter: a client with an algorithm is then not a user of the
+  # process any more. The process also takes a new listener until it stops:
+  # the DOM Standard permits a listener on a signal that aborted.
+  defp expected_users(%{"proc" => "marked"} = state, system) do
+    for client <- state["live"],
+        {kind, _told?} = client_state(system, client),
+        kind == :listen or (kind == :subscribe and client in state["users"]),
         into: MapSet.new(),
-        do: to_string(name)
+        do: client
   end
+
+  defp expected_users(state, _system), do: state["users"]
+
+  # The clients that wait on the process of the signal.
+  defp users(system) do
+    case LazyProcess.state(system.signal) do
+      nil ->
+        MapSet.new()
+
+      real ->
+        pids =
+          Map.keys(real.subscribers) ++
+            Map.keys(real.algorithm_owners) ++ MapSet.to_list(Listeners.owners(real.listeners))
+
+        for {name, pid} <- system.clients, pid in pids, into: MapSet.new(), do: to_string(name)
+    end
+  end
+
+  # `add_event_listener/4` does not tell that the signal aborted.
+  defp assert_reply(:listen, _reply, outcome), do: assert(outcome in ["wait", "done"])
+  defp assert_reply(_kind, reply, "wait"), do: assert(reply == :ok)
+  defp assert_reply(_kind, reply, "done"), do: assert(reply == :aborted)
 end

@@ -4,57 +4,82 @@ defmodule Web.TLA.ModelCheck.AbortTest do
   use Web.Test.ModelCheckCase, async: true
 
   describe "AbortSignal" do
+    defp abort_signal_bug(name), do: SpecModel.check("AbortSignal", bug(name))
+
     test "the design has all its properties" do
       assert_holds(SpecModel.check("AbortSignal"))
     end
 
-    test "an abort that does not go to the subscribers is found" do
-      assert_violates(
-        SpecModel.check("AbortSignal", bug("abort_skips_subscribers")),
-        "AbortReachesSubscribers"
-      )
+    test "a process that reads the state before it registers itself is found" do
+      assert_violates(abort_signal_bug("read_first"), "AbortReaches")
     end
 
-    test "a signal that stops while a process is subscribed is found" do
-      assert_violates(
-        SpecModel.check("AbortSignal", bug("stop_with_subscribers")),
-        "NoFalseAbort"
-      )
+    test "a store that looks for the process before it changes the state is found" do
+      assert_violates(abort_signal_bug("look_first"), "AbortReaches")
     end
 
-    test "an unsubscribe that keeps the subscription is found" do
-      assert_violates(
-        SpecModel.check("AbortSignal", bug("unsubscribe_keeps_entry")),
-        "SubscriptionsMatch"
-      )
+    test "a process that does not read the state in its start is found" do
+      assert_violates(abort_signal_bug("init_ignores_flag"), "AbortReaches")
     end
 
-    test "a signal that stops at the abort, before the steps of the abort, is found" do
-      assert_violates(SpecModel.check("AbortSignal", bug("stop_at_mark")), "ServesSteps")
+    test "a store that does not tell the process the abort is found" do
+      assert_violates(abort_signal_bug("no_store_message"), "AbortReaches")
     end
 
-    test "a signal that a listener or an abort algorithm does not keep is found" do
-      assert_violates(SpecModel.check("AbortSignal", bug("use_not_kept")), "KeptForUse")
+    test "an aborter that does not complete the abort of a store that stopped is found" do
+      assert_violates(abort_signal_bug("alone_already"), "AbortReaches")
     end
 
-    test "a signal that a dependent signal does not keep is found" do
-      assert_violates(SpecModel.check("AbortSignal", bug("dependent_not_kept")), "KeptForUse")
+    test "a process that uses the message of a different process is found" do
+      assert_violates(abort_signal_bug("trust_message"), "NoFalseAbort")
+    end
+
+    test "a process that stops while an operation keeps it is found" do
+      assert_violates(abort_signal_bug("stop_with_keeper"), "RefusedIsRight")
+    end
+
+    test "a process that stays with no use is found" do
+      assert_violates(abort_signal_bug("keep_unused"), "UnusedStops")
+    end
+
+    test "a process that stays after the steps of the abort is found" do
+      assert_violates(abort_signal_bug("keeps_after_abort"), "AbortedStops")
     end
 
     test "a store that keeps the reason of an abort with no limit is found" do
-      assert_violates(SpecModel.check("AbortSignal", bug("reason_forever")), "ReasonIsRemoved")
-    end
-
-    test "a signal that stays after the steps of the abort is found" do
-      assert_violates(SpecModel.check("AbortSignal", bug("keeps_after_abort")), "AbortedStops")
+      assert_violates(abort_signal_bug("row_forever"), "ReasonIsRemoved")
     end
 
     test "a store that removes the reason while the steps of the abort run is found" do
-      assert_violates(SpecModel.check("AbortSignal", bug("sweep_running")), "ReadIsRight")
+      assert_violates(abort_signal_bug("sweep_running"), "StepsHaveReason")
+    end
+  end
+
+  describe "AbortOrder" do
+    defp abort_order_bug(name), do: SpecModel.check("AbortOrder", bug(name))
+
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("AbortOrder"))
     end
 
-    test "a read that does not look at the life of the process of the signal is found" do
-      assert_violates(SpecModel.check("AbortSignal", bug("read_no_alive_check")), "ReadIsRight")
+    test "two aborts with the same order are found" do
+      assert_violates(abort_order_bug("same_order"), "ReasonIsFirst")
+    end
+
+    test "a store that takes the time before it claims the signal is found" do
+      assert_violates(abort_order_bug("time_before_claim"), "ReasonIsFirst")
+    end
+
+    test "a read that takes a claimed signal as open is found" do
+      assert_violates(abort_order_bug("claimed_is_open"), "ReasonIsFirst")
+    end
+
+    test "a read that compares a timeout with the time of the read only is found" do
+      assert_violates(abort_order_bug("time_of_read"), "ReasonIsFirst")
+    end
+
+    test "a read with one look at the sources is found" do
+      assert_violates(abort_order_bug("one_look"), "ReasonIsFirst")
     end
   end
 
@@ -86,10 +111,6 @@ defmodule Web.TLA.ModelCheck.AbortTest do
       assert_violates(lazy_signal_bug("no_retry"), "OpTakesEffect")
     end
 
-    test "a copy that looks again after the abort is found" do
-      assert_violates(lazy_signal_bug("retry_when_aborted"), "AddEnds")
-    end
-
     test "a process that does not stop when it finds the source aborted is found" do
       assert_violates(lazy_signal_bug("init_ignores_aborted"), "RunningIsDependent")
 
@@ -116,59 +137,11 @@ defmodule Web.TLA.ModelCheck.AbortTest do
     end
   end
 
-  describe "SignalFlag" do
-    defp signal_flag_bug(name), do: SpecModel.check("SignalFlag", bug(name))
-
-    test "the design has all its properties" do
-      assert_holds(SpecModel.check("SignalFlag"))
-    end
-
-    test "an exchange that starts the process of the signal with no use is found" do
-      assert_violates(signal_flag_bug("eager"), "LazyStart")
-    end
-
-    test "a user that does not see the stop of the watcher is found" do
-      assert_violates(signal_flag_bug("no_monitor"), "AskEnds")
-    end
-
-    test "a user that takes the stop of the watcher as an abort is found" do
-      assert_violates(signal_flag_bug("stop_is_abort"), "AbortIsRead")
-    end
-
-    test "a user that takes the stop of the watcher as the end with no abort is found" do
-      assert_violates(signal_flag_bug("stop_is_open"), "NeverIsRight")
-    end
-
-    test "a user that reads the flag before the answer of the watcher is found" do
-      assert_violates(signal_flag_bug("read_before_answer"), "NeverIsRight")
-    end
-
-    test "a watcher that starts the signal after the abort is found" do
-      assert_violates(signal_flag_bug("start_after_abort"), "AbortReachesUsers")
-    end
-
-    test "a watcher that sets the flag after the abort of the signal is found" do
-      assert_violates(signal_flag_bug("flag_last"), "NeverIsRight")
-    end
-  end
-
   describe "LazyAny (audit M-11)" do
     defp lazy_any_bug(name), do: SpecModel.check("LazyAny", bug(name))
 
     test "the design has all its properties" do
       assert_holds(SpecModel.check("LazyAny"))
-    end
-
-    test "a read that gives the reason of the last abort is found" do
-      assert_violates(lazy_any_bug("last_reason"), "FirstReason")
-    end
-
-    test "a read that puts a stopped source with no row after the rows is found" do
-      assert_violates(lazy_any_bug("no_row_last"), "FirstReason")
-    end
-
-    test "a source that stops with no row in the store is found" do
-      assert_violates(lazy_any_bug("no_stop_row"), "ReasonStable")
     end
 
     test "a process that takes the reason of the source that marks it is found" do
@@ -193,6 +166,10 @@ defmodule Web.TLA.ModelCheck.AbortTest do
 
     test "a source that keeps a stopped process in its list is found" do
       assert_violates(lazy_any_bug("no_remove"), "NoStaleDependent")
+    end
+
+    test "a source whose process stays with no use is found" do
+      assert_violates(lazy_any_bug("keep_source"), "UnusedStops")
     end
   end
 
@@ -316,6 +293,10 @@ defmodule Web.TLA.ModelCheck.AbortTest do
 
     test "a server that does not look at the sequence after a signal stopped is found" do
       assert_violates(SpecModel.check("AbortTimeouts", bug("no_check_after_drop")), "Aborts")
+    end
+
+    test "a server that refuses a timeout of the old process of the signal is found" do
+      assert_violates(SpecModel.check("AbortTimeouts", bug("same_key")), "InSequence")
     end
 
     test "a server that stays with no timeout is found" do

@@ -1,54 +1,38 @@
 defmodule Web.TLA.LazySignalConformanceTest do
-  # Compares the lazy signal of a real `Web.Request` with the specification
-  # `tla/LazySignal.tla`.
+  # Compares the process of the signal of a real `Web.Request` with the
+  # specification `tla/LazySignal.tla`.
   #
   # The first property makes a random list of commands. A command is the
   # operation of a copy of the struct in a different process (a listener),
   # a read of a copy, the stop of a copy, the signal E of
-  # `Web.AbortSignal.any/1`, the abort of the source, or a pause longer than
-  # the linger time. The test does each command on the real system and on
-  # the specification, and it compares the two states. An operation of a
-  # copy is one call of the real code: the specification does all the steps
-  # of the copy and of the process of the signal.
+  # `Web.AbortSignal.any/1`, or the abort of the source. The test does each
+  # command on the real system and on the specification, and it compares the
+  # two states. An operation of a copy is one call of the real code: the
+  # specification does all the steps of the copy and of the process of the
+  # signal.
   #
   # The second property lets copies do their operations at the same time,
   # while the source aborts. The test cannot control the steps of the
   # processes, thus it checks the properties of the specification on the
   # results: one process, and each listener that a copy added before it
   # saw the abort runs.
-  #
-  # The test sets the linger time for the application. Thus it cannot run
-  # at the same time as other tests.
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   use ExUnitProperties
 
   alias Web.AbortController
   alias Web.AbortSignal
   alias Web.EventTarget
   alias Web.Internal.EventTarget.Listeners
+  alias Web.Test.LazyProcess
   alias Web.Test.Poll
   alias Web.Test.Signals
   alias Web.Test.SpecModel
 
   @copies ["c1", "c2", "c3"]
-  @linger 15
   @config [
     {~s(Copies = {"c1", "c2"}), ~s(Copies = {"c1", "c2", "c3"})},
     {"MaxGen = 2", "MaxGen = 3"}
   ]
-
-  setup do
-    previous = Application.get_env(:web, :linger)
-    Application.put_env(:web, :linger, @linger)
-
-    on_exit(fn ->
-      if previous == nil do
-        Application.delete_env(:web, :linger)
-      else
-        Application.put_env(:web, :linger, previous)
-      end
-    end)
-  end
 
   defp command do
     copy = member_of(@copies)
@@ -58,8 +42,7 @@ defmodule Web.TLA.LazySignalConformanceTest do
       {3, tuple({constant(:read), copy})},
       {2, tuple({constant(:stop), copy})},
       {2, constant(:make_e)},
-      {2, constant(:abort)},
-      {2, constant(:pause)}
+      {2, constant(:abort)}
     ])
   end
 
@@ -72,15 +55,15 @@ defmodule Web.TLA.LazySignalConformanceTest do
   # Lists of commands that the random lists do not often give.
   test "the signal does the steps of known lists of commands as the specification permits" do
     for commands <- [
-          # The process of a copy that stopped expires, and a different copy
+          # The process stops with its last copy, and a different copy
           # starts a new one.
-          [{:op, "c1"}, {:stop, "c1"}, :pause, {:op, "c2"}, :abort],
-          # The signal E is made before the process of the lazy signal.
+          [{:op, "c1"}, {:stop, "c1"}, {:op, "c2"}, :abort],
+          # The signal E is made before the process of the signal.
           [:make_e, {:op, "c1"}, {:op, "c2"}, :abort],
           # An operation after the abort starts a process that stops at once.
           [:abort, {:op, "c1"}, {:read, "c2"}],
-          # A copy that stops removes its listener; the owner stays.
-          [{:op, "c1"}, {:op, "c2"}, {:stop, "c2"}, :pause, :abort]
+          # A copy that stops removes its listener only.
+          [{:op, "c1"}, {:op, "c2"}, {:stop, "c2"}, :abort]
         ] do
       run_commands(commands)
     end
@@ -108,7 +91,7 @@ defmodule Web.TLA.LazySignalConformanceTest do
 
             send(
               test,
-              {:done, index, AbortSignal.__listener_pid__(signal), AbortSignal.aborted?(signal)}
+              {:done, index, LazyProcess.whereis(signal), AbortSignal.aborted?(signal)}
             )
 
             receive do
@@ -134,7 +117,7 @@ defmodule Web.TLA.LazySignalConformanceTest do
 
       # Each process stops: the source aborted.
       for {_index, pid, _aborted} <- results, is_pid(pid), do: assert_down(pid)
-      Poll.eventually(fn -> AbortSignal.__listener_pid__(signal) == nil end)
+      assert LazyProcess.await_stop(signal) == :ok
       Enum.each(copies, &send(&1, :stop))
       flush_fired()
     end
@@ -171,9 +154,7 @@ defmodule Web.TLA.LazySignalConformanceTest do
 
     try do
       Enum.reduce(commands, model, fn command, model ->
-        model = follow_expire(model, system)
-        model = run(command, model, system)
-        model = follow_expire(model, system)
+        model = command |> run(model, system) |> follow_expire(system)
         assert_same_state(model, system)
         model
       end)
@@ -183,30 +164,22 @@ defmodule Web.TLA.LazySignalConformanceTest do
   end
 
   # ---------------------------------------------------------------------------
-  # The real system: the owner of the source, the copies, and the maker of
-  # the signal E. A process table keeps the real process of each process of
-  # the specification.
+  # The real system: the copies, and the maker of the signal E. A table keeps
+  # the real process of each process of the specification.
   # ---------------------------------------------------------------------------
 
   defp start_system do
     test = self()
-
-    owner =
-      spawn(fn ->
-        send(test, {:controller, AbortController.new()})
-        Process.sleep(:infinity)
-      end)
-
-    assert_receive {:controller, controller}
+    controller = AbortController.new()
     signal = Web.Request.new("https://example.com/", signal: controller.signal).signal
     copies = Map.new(@copies, &{&1, spawn(fn -> copy(&1, signal, test) end)})
     table = :ets.new(:lazy_signal_processes, [:public])
 
-    %{owner: owner, controller: controller, signal: signal, copies: copies, table: table}
+    %{controller: controller, signal: signal, copies: copies, table: table}
   end
 
   defp stop_system(system) do
-    for pid <- [system.owner | Map.values(system.copies)], do: Process.exit(pid, :kill)
+    for pid <- Map.values(system.copies), do: Process.exit(pid, :kill)
 
     case maker(system) do
       nil -> :ok
@@ -220,7 +193,7 @@ defmodule Web.TLA.LazySignalConformanceTest do
     receive do
       {:op, from} ->
         EventTarget.add_event_listener(signal, "abort", fn -> send(test, {:event, "L", name}) end)
-        send(from, {:reply, self(), AbortSignal.__listener_pid__(signal)})
+        send(from, {:reply, self(), LazyProcess.whereis(signal)})
 
       {:read, from} ->
         reply =
@@ -286,18 +259,13 @@ defmodule Web.TLA.LazySignalConformanceTest do
 
   defp run({:read, name}, model, system) do
     if name in SpecModel.get(model, "live") do
-      before = AbortSignal.__listener_pid__(system.signal)
+      before = LazyProcess.whereis(system.signal)
       aborted = SpecModel.get(model, "src") == "aborted"
+      reason = if aborted, do: :why
 
-      # The store keeps the reason of a signal whose process stopped for the
-      # linger time: after that time, the reason is the default reason. See
-      # `tla/AbortSignal.tla`.
-      reasons = if aborted, do: [:why, AbortSignal.default_reason()], else: [nil]
-
-      assert {^aborted, reason, nil} = request(system, name, :read)
-      assert reason in reasons
+      assert request(system, name, :read) == {aborted, reason, nil}
       # A read starts no process.
-      assert AbortSignal.__listener_pid__(system.signal) == before
+      assert LazyProcess.whereis(system.signal) == before
     end
 
     model
@@ -356,25 +324,6 @@ defmodule Web.TLA.LazySignalConformanceTest do
     end
   end
 
-  # The test waits for more than the linger time. After that time, a process
-  # with no use has stopped, if, and only if, the specification permits the
-  # step.
-  defp run(:pause, model, system) do
-    Process.sleep(3 * @linger)
-
-    model
-    |> SpecModel.to_map()
-    |> gens()
-    |> Enum.reduce(model, fn gen, model ->
-      if SpecModel.enabled?(model, "Expire", [gen]) do
-        assert_down(real_pid(system, gen))
-        SpecModel.step!(model, "Expire", [gen])
-      else
-        model
-      end
-    end)
-  end
-
   defp record(system, state, gen, reply) do
     if alive?(state, gen) do
       assert is_pid(reply)
@@ -385,8 +334,7 @@ defmodule Web.TLA.LazySignalConformanceTest do
   end
 
   # The maker of the signal E keeps it, with a listener that tells the test.
-  # The signal of `AbortSignal.any/1` is lazy: the listener starts its
-  # process. The test uses the pid of that process.
+  # The listener starts the process of E.
   defp start_maker(source) do
     test = self()
 
@@ -394,11 +342,12 @@ defmodule Web.TLA.LazySignalConformanceTest do
       spawn(fn ->
         e = AbortSignal.any([source])
         EventTarget.add_event_listener(e, "abort", fn -> send(test, {:event, "E"}) end)
-        send(test, {:e, %{e | pid: AbortSignal.__listener_pid__(e)}})
+        send(test, {:e, LazyProcess.whereis(e)})
         Process.sleep(:infinity)
       end)
 
     assert_receive {:e, e}
+    assert is_pid(e)
     {maker, e}
   end
 
@@ -418,17 +367,14 @@ defmodule Web.TLA.LazySignalConformanceTest do
     end
   end
 
-  # A process with no use stops after the linger time, at each moment: the
-  # specification permits the step at each time when it is possible. Thus
-  # the model does it when the real process stopped.
+  # A process with no use stops, and a process with a use does not stop.
   defp follow_expire(model, system) do
     model
     |> SpecModel.to_map()
     |> gens()
     |> Enum.reduce(model, fn gen, model ->
-      pid = real_pid(system, gen)
-
-      if at(SpecModel.to_map(model), "pstate", gen) == "run" and not Process.alive?(pid) do
+      if SpecModel.enabled?(model, "Expire", [gen]) do
+        assert_down(real_pid(system, gen))
         SpecModel.step!(model, "Expire", [gen])
       else
         model
@@ -453,7 +399,7 @@ defmodule Web.TLA.LazySignalConformanceTest do
     alive = for gen <- gens(state), alive?(state, gen), do: gen
     assert length(alive) <= 1
 
-    Enum.each(started(state), &assert_same_process(model, state, system, &1))
+    Enum.each(started(state), &assert_same_process(state, system, &1))
 
     if state["src"] == "open" do
       expected = state["deps"]
@@ -469,27 +415,23 @@ defmodule Web.TLA.LazySignalConformanceTest do
     # A process that stopped does not start again: only a stop needs a wait.
     with {_maker, e} <- maker(system) do
       if state["e"] in ["run", "aborted"],
-        do: assert(Process.alive?(e.pid), "the process of E stopped: #{inspect(state)}"),
-        else: assert_down(e.pid)
+        do: assert(Process.alive?(e), "the process of E stopped: #{inspect(state)}"),
+        else: assert_down(e)
     end
   end
 
-  defp assert_same_process(model, state, system, gen) do
+  defp assert_same_process(state, system, gen) do
     pid = real_pid(system, gen)
 
-    cond do
-      not alive?(state, gen) ->
-        if pid, do: assert_down(pid)
-
-      # A process with no use can stop at each time: the test examines it
-      # only after the stop.
-      SpecModel.enabled?(model, "Expire", [gen]) ->
-        :ok
-
-      true ->
+    if alive?(state, gen) do
+      assert LazyProcess.whereis(system.signal) == pid
+      # The process gets the stop of a copy a short time later.
+      Poll.eventually(fn ->
         real = :sys.get_state(pid)
-        assert real.keepers == %{}
-        assert owner_names(system, real) == at(state, "listeners", gen)
+        real.keepers == %{} and owner_names(system, real) == at(state, "listeners", gen)
+      end)
+    else
+      if pid, do: assert_down(pid)
     end
   end
 
@@ -502,10 +444,10 @@ defmodule Web.TLA.LazySignalConformanceTest do
   defp real_deps(system, state) do
     e = maker(system)
 
-    for dependent <- Signals.dependents(system.controller.signal.pid) do
-      if e && dependent.pid == elem(e, 1).pid,
+    for pid <- Signals.dependents(system.controller.signal) do
+      if e && pid == elem(e, 1),
         do: 0,
-        else: Enum.find(started(state), &(real_pid(system, &1) == dependent.pid))
+        else: Enum.find(started(state), &(real_pid(system, &1) == pid))
     end
   end
 

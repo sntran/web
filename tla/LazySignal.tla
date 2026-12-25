@@ -1,13 +1,14 @@
 ----------------------------- MODULE LazySignal -----------------------------
-(* The signal of a Web.Request: a lazy signal that depends on a source     *)
-(* signal, for example the signal of an AbortController.                   *)
+(* The process of a signal. The model has the signal L of a Web.Request,   *)
+(* which depends on a source signal, for example the signal of an          *)
+(* AbortController. The process of each other signal has the same life.    *)
 (*                                                                          *)
 (* The Request constructor and clone() give each request a new signal, as  *)
-(* the steps "create a dependent abort signal" of the DOM Standard. The    *)
-(* struct of that signal has no process. A read (aborted?, reason, and     *)
-(* onabort) reads the source, and a subscription goes to the process of    *)
-(* the source. Thus Request.new and fetch start no process, and the model  *)
-(* has no step for them.                                                   *)
+(* the steps "create a dependent abort signal" of the DOM Standard. A      *)
+(* signal is a value with no process. A read (aborted?, reason, and        *)
+(* onabort) reads the state of the source, and a subscription goes to the  *)
+(* process of the source. Thus Request.new and fetch start no process for  *)
+(* L, and the model has no step for them.                                  *)
 (*                                                                          *)
 (* An operation that keeps a state, such as a listener, needs a process.   *)
 (* Each copy of the struct can be in a different process, and all the     *)
@@ -17,18 +18,19 @@
 (*      one. The new process registers the key before its start continues: *)
 (*      thus one start wins, and each other start gets the process of the  *)
 (*      winner.                                                            *)
-(*   2. The copy keeps the process. The process answers the keep only      *)
-(*      after its start, and the lifetime rules do not stop a process that *)
-(*      a copy keeps. A process that stopped before the keep did not get   *)
-(*      the operation: the copy looks again, while the source is not       *)
-(*      aborted.                                                           *)
+(*   2. The copy keeps the process. A process stays while a copy keeps    *)
+(*      it. The start of a process includes the keep of the copy that      *)
+(*      started it. A different copy asks the process for the keep, and    *)
+(*      gets the answer after the start of the process. A process that     *)
+(*      stopped before the keep did not get the operation: the copy looks  *)
+(*      again.                                                             *)
 (*   3. The copy adds its listener, and then it releases the process.      *)
 (* In its start, the process adds itself to the dependent signals of the   *)
 (* source, and only then it answers a copy. A process that finds the       *)
 (* source aborted stops at once: no listener can fire on it.               *)
 (*                                                                          *)
 (* The source keeps its dependent signals in the sequence in which they     *)
-(* were made, as the Standard specifies. The lazy signal L was made before  *)
+(* were made, as the Standard specifies. The signal L was made before       *)
 (* the signal E of AbortSignal.any/1, which the model can make at each     *)
 (* time. Thus the process of L goes before E in the list, also when it      *)
 (* starts after E.                                                         *)
@@ -40,7 +42,8 @@
 (* The process has no owner. It stops when it has no listener and no copy  *)
 (* keeps it, also while the copy that started it is alive; or after its    *)
 (* abort. A process with no use has the state of a new process: the next   *)
-(* operation starts a new one. See also LazyAny.tla.                       *)
+(* operation starts a new one. See also LazyAny.tla for a signal with more *)
+(* sources, and AbortSignal.tla for the source.                            *)
 (*                                                                          *)
 (* The constant Bug is "none" for the design. Each other value removes one *)
 (* rule of the design. The value "eager" is the simple design that the     *)
@@ -120,28 +123,29 @@ Look(c) ==
 
 \* The start of a process. The new process registers the key before its
 \* start continues. When a live process has the key, the start gives that
-\* process. A new process is kept for the copy that started it: the keep
-\* of that copy completes this keep. Thus the process does not stop before
-\* the keep of its copy. With the bug "no_start_keep", it can stop then,
-\* and the copy starts a new process.
+\* process, and the copy asks for the keep. The start of a new process
+\* includes the keep of its copy. With the bug "no_start_keep", the copy
+\* asks a new process for the keep: the process can stop before that, and
+\* the copy starts a new one.
 Start(c) ==
     /\ c \in live /\ pc[c] = "start"
     /\ IF UsesRegistry /\ Alive(key)
           THEN /\ found' = [found EXCEPT ![c] = key]
+               /\ pc' = [pc EXCEPT ![c] = "keep"]
                /\ UNCHANGED <<pstate, key, keepers>>
           ELSE LET g == Cardinality(Started) + 1 IN
                /\ g <= MaxGen
                /\ pstate' = [pstate EXCEPT ![g] = "init"]
                /\ key' = g
                /\ found' = [found EXCEPT ![c] = g]
-               /\ keepers' = IF Bug = "no_start_keep" THEN keepers
+               /\ keepers' = IF Bug \in {"no_start_keep", "no_keep"} THEN keepers
                               ELSE [keepers EXCEPT ![g] = {c}]
-    /\ pc' = [pc EXCEPT ![c] = "keep"]
+               /\ pc' = [pc EXCEPT ![c] =
+                            IF Bug = "no_start_keep" THEN "keep" ELSE "add"]
     /\ UNCHANGED <<src, deps, e, live, listeners, steps, fired, log>>
 
 \* The keep. The call waits for the end of the start of the process. A
-\* process that stopped did not get the keep: the copy looks again, while
-\* the source is not aborted.
+\* process that stopped did not get the keep: the copy looks again.
 Keep(c) ==
     /\ c \in live /\ pc[c] = "keep"
     /\ LET g == found[c] IN
@@ -152,15 +156,13 @@ Keep(c) ==
           ELSE IF pstate[g] \in {"run", "aborted"}
              THEN /\ keepers' = [keepers EXCEPT ![g] = @ \cup {c}]
                   /\ pc' = [pc EXCEPT ![c] = "add"]
-          ELSE /\ pc' = [pc EXCEPT ![c] =
-                    IF Bug = "no_retry" \/ (src = "aborted" /\ Bug # "retry_when_aborted")
-                       THEN "done"
-                       ELSE "look"]
+          ELSE /\ pc' = [pc EXCEPT ![c] = IF Bug = "no_retry" THEN "done" ELSE "look"]
                /\ UNCHANGED keepers
     /\ UNCHANGED <<src, pstate, key, deps, e, live, found, listeners, steps,
                    fired, log>>
 
-\* The add of the listener. A process that stopped does not get it.
+\* The add of the listener. A process that stopped does not get it: with
+\* the design, only a process that found the source aborted in its start.
 Add(c) ==
     /\ c \in live /\ pc[c] = "add"
     /\ LET g == found[c] IN

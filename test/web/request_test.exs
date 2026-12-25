@@ -30,7 +30,7 @@ defmodule Web.RequestTest do
           assert req.dispatcher == nil
           assert req.redirect == "follow"
           # A request with no signal gets a signal that no abort can reach.
-          assert %Web.AbortSignal{pid: nil, lazy: {_sequence, []}} = req.signal
+          assert Web.AbortSignal.__sources__(req.signal) == []
           refute Web.AbortSignal.aborted?(req.signal)
           assert req.options[:redirect] == "follow"
           assert req.options[:signal] == req.signal
@@ -64,7 +64,7 @@ defmodule Web.RequestTest do
     assert req.dispatcher == nil
     assert req.redirect == "manual"
     # An aborted signal gives a new aborted signal with the same reason.
-    assert %Web.AbortSignal{aborted: true, reason: :stop, pid: nil} = req.signal
+    assert %Web.AbortSignal{aborted: true, reason: :stop} = req.signal
     assert req.signal != signal
     assert req.options[:extra_option] == true
     assert req.options[:redirect] == "manual"
@@ -105,8 +105,9 @@ defmodule Web.RequestTest do
     request = Request.new("http://example.com", signal: controller.signal)
     removed = Request.new(request, signal: nil)
     kept = Request.new(request, method: "POST")
-    assert removed.signal.lazy == {0, []}
-    assert Request.new("http://example.com", signal: nil).signal.lazy == {0, []}
+    assert Web.AbortSignal.__sources__(removed.signal) == []
+    signal = Request.new("http://example.com", signal: nil).signal
+    assert Web.AbortSignal.__sources__(signal) == []
     Web.AbortController.abort(controller, :stop)
     refute Web.AbortSignal.aborted?(removed.signal)
     assert Web.AbortSignal.reason(kept.signal) == :stop

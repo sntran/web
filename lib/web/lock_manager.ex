@@ -183,7 +183,7 @@ defmodule Web.LockManager do
     name = convert_name(name)
     {mode, if_available, steal, signal} = convert_options(options)
     callback = convert_callback(callback)
-    signal = check!(name, mode, if_available, steal, signal)
+    :ok = check!(name, mode, if_available, steal, signal)
     Manager.request(name, mode, if_available, steal, signal, callback)
   catch
     {:rejected, reason} -> Web.Promise.reject(reason)
@@ -262,9 +262,7 @@ defmodule Web.LockManager do
 
   # The checks of the method `request()`, then the check of an aborted
   # signal. The calling process does the check of the signal, thus the lock
-  # manager does not wait for the process of a signal. For the same reason,
-  # it gets the process of each source of the signal. Returns the signal
-  # for the lock manager.
+  # manager does not wait for the node of a signal.
   defp check!(name, mode, if_available, steal, signal) do
     if String.starts_with?(name, "-"),
       do: not_supported("A name that starts with \"-\" is reserved."),
@@ -274,9 +272,7 @@ defmodule Web.LockManager do
   end
 
   defp check_signal!(signal) do
-    signal = Web.AbortSignal.__with_processes__(signal)
-    :ok = Web.AbortSignal.throw_if_aborted(signal)
-    signal
+    Web.AbortSignal.throw_if_aborted(signal)
   catch
     :error, reason -> throw({:rejected, reason})
   end

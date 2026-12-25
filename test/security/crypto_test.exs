@@ -16,7 +16,6 @@ defmodule Web.Security.CryptoTest do
   import Bitwise
   import ExUnit.CaptureLog
 
-  alias Web.AsyncContext.Snapshot
   alias Web.Internal.Crypto.DER
   alias Web.Internal.LockManager, as: Manager
   alias Web.SubtleCrypto
@@ -284,32 +283,16 @@ defmodule Web.Security.CryptoTest do
 
     requests =
       for index <- 1..count do
-        %{
-          ref: make_ref(),
-          name: "audit",
-          mode: "exclusive",
-          if_available: false,
-          steal: false,
-          signal: nil,
-          subscriptions: [],
+        LockRequest.new("audit", test,
+          seq: index,
           callback: fn _lock ->
             send(test, {:holder, self()})
 
             receive do
               :release -> :ok
             end
-          end,
-          owner: test,
-          group_leader: Process.group_leader(),
-          loop: nil,
-          client: test,
-          snapshot: Snapshot.new(),
-          resolve: fn _value -> :ok end,
-          reject: fn _reason -> :ok end,
-          pid: nil,
-          monitor: nil,
-          seq: index
-        }
+          end
+        )
       end
 
     {:ok, state, {:continue, :fence}} = Manager.init(nil)

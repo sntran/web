@@ -1195,7 +1195,7 @@ defmodule Web.FormDataTest do
     form = Web.FormData.parse(stream, boundary, signal: controller.signal)
 
     stream = form |> Web.FormData.get("upload") |> Web.File.stream()
-    Process.exit(controller.signal.pid, :signal_process_down)
+    Signals.exit_process(controller.signal, :signal_process_down)
 
     assert_down(form.coordinator)
     assert_down(stream.controller_pid)
@@ -1217,7 +1217,7 @@ defmodule Web.FormDataTest do
     form = Web.FormData.parse(stream, boundary, signal: controller.signal)
 
     stream = form |> Web.FormData.get("upload") |> Web.File.stream()
-    Process.exit(controller.signal.pid, {:shutdown, {:aborted, :signal_shutdown}})
+    Signals.exit_process(controller.signal, {:shutdown, {:aborted, :signal_shutdown}})
 
     assert_down(form.coordinator)
     assert_down(stream.controller_pid)

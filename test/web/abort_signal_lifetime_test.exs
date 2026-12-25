@@ -6,8 +6,9 @@ defmodule Web.AbortSignalLifetimeTest do
 
   use Web
 
-  alias Web.AbortSignal.Reasons
   alias Web.EventTarget
+  alias Web.Internal.AbortStore
+  alias Web.Test.LazyProcess
   alias Web.Test.Poll
   alias Web.Test.Processes
   alias Web.Test.Signals
@@ -33,12 +34,6 @@ defmodule Web.AbortSignalLifetimeTest do
     assert_receive {:DOWN, ^ref, :process, ^pid, _reason}, timeout
   end
 
-  defp refute_down(pid, time) do
-    ref = Process.monitor(pid)
-    refute_receive {:DOWN, ^ref, :process, ^pid, _reason}, time
-    Process.demonitor(ref, [:flush])
-  end
-
   defp in_short_process(fun) do
     parent = self()
     pid = spawn(fn -> send(parent, {:result, self(), fun.()}) end)
@@ -47,12 +42,17 @@ defmodule Web.AbortSignalLifetimeTest do
     result
   end
 
-  defp subscribers(signal), do: :sys.get_state(signal.pid).subscribers
+  defp subscribers(signal) do
+    case LazyProcess.state(signal) do
+      nil -> %{}
+      state -> state.subscribers
+    end
+  end
 
-  # Waits until the store of the reasons did one sweep. The store sends
+  # Waits until the store of the aborts did one sweep. The store sends
   # `:sweep` to itself one time each second.
   defp await_sweep do
-    store = Process.whereis(Reasons)
+    store = Process.whereis(AbortStore)
     :erlang.trace(store, true, [:receive])
 
     try do
@@ -66,54 +66,78 @@ defmodule Web.AbortSignalLifetimeTest do
   end
 
   describe "a signal that is not aborted" do
-    test "stays while its owner is alive" do
-      controller = AbortController.new()
-      refute_down(controller.signal.pid, 4 * @linger)
+    test "has no process, also after the stop of the process that made it" do
+      processes = Processes.track()
+
+      for make <- [&AbortController.new/0, fn -> %{signal: AbortSignal.timeout(60_000)} end] do
+        %{signal: signal} = in_short_process(make)
+        refute AbortSignal.aborted?(signal)
+        assert AbortSignal.reason(signal) == nil
+        assert AbortSignal.throw_if_aborted(signal) == :ok
+        assert LazyProcess.whereis(signal) == nil
+      end
+
+      assert Processes.list(processes) == []
     end
 
-    test "stops after the linger time when its owner stops" do
-      controller = in_short_process(fn -> AbortController.new() end)
-      assert_down(controller.signal.pid)
+    test "has a process while a process is subscribed" do
+      processes = Processes.track()
 
-      # A signal that stopped is the same as an aborted signal.
-      assert AbortSignal.aborted?(controller.signal)
-      assert AbortSignal.subscribe(controller.signal) == {:error, :aborted}
+      for make <- [&AbortController.new/0, fn -> %{signal: AbortSignal.timeout(60_000)} end] do
+        %{signal: signal} = in_short_process(make)
+        assert {:ok, subscription} = AbortSignal.subscribe(signal)
+        assert LazyProcess.whereis(signal) == subscription.pid
+
+        assert AbortSignal.unsubscribe(subscription) == :ok
+        assert LazyProcess.await_stop(signal) == :ok
+        refute AbortSignal.aborted?(signal)
+      end
+
+      Processes.assert_stopped(processes)
     end
 
-    test "stays while a process is subscribed, and stops after the last one goes" do
-      controller = in_short_process(fn -> AbortController.new() end)
-      signal = controller.signal
-
-      assert {:ok, subscription} = AbortSignal.subscribe(signal)
-      refute_down(signal.pid, 4 * @linger)
-
-      assert AbortSignal.unsubscribe(subscription) == :ok
-      assert_down(signal.pid)
-    end
-
-    test "can abort after its owner stops, while a process is subscribed" do
+    test "can abort after the process that made it stopped" do
       controller = in_short_process(fn -> AbortController.new() end)
       assert {:ok, subscription} = AbortSignal.subscribe(controller.signal)
-
       assert AbortController.abort(controller, :late_abort) == :ok
 
       assert AbortSignal.receive_abort(subscription, 1_000, true) ==
                {:error, :aborted, :late_abort}
+
+      signal = in_short_process(fn -> AbortSignal.timeout(50) end)
+      assert {:ok, subscription} = AbortSignal.subscribe(signal)
+
+      assert {:error, :aborted, %DOMException{name: "TimeoutError"}} =
+               AbortSignal.receive_abort(subscription, 2_000, true)
     end
 
-    test "with a timeout stops with no abort when its owner stops" do
-      signal = in_short_process(fn -> AbortSignal.timeout(60_000) end)
-      assert_down(signal.pid)
+    test "is not aborted after a failure of its process: the next use starts a new one" do
+      controller = AbortController.new()
+      signal = controller.signal
+      test = self()
+      assert {:ok, first} = AbortSignal.subscribe(signal)
+      Process.exit(first.pid, :kill)
+
+      # The subscriber can wait for nothing any more.
+      assert {:error, :aborted, %DOMException{name: "AbortError"}} =
+               AbortSignal.receive_abort(first, 1_000, true)
+
+      refute AbortSignal.aborted?(signal)
+      EventTarget.add_event_listener(signal, "abort", fn -> send(test, :fired) end)
+      assert LazyProcess.whereis(signal) != first.pid
+      assert AbortController.abort(controller) == :ok
+      assert_received :fired
     end
   end
 
   describe "a subscription" do
     test "is removed by unsubscribe" do
       signal = AbortController.new().signal
+      # The listener keeps the process of the signal.
+      EventTarget.add_event_listener(signal, "abort", fn -> :ok end)
 
       assert {:ok, first} = AbortSignal.subscribe(signal)
       assert {:ok, second} = AbortSignal.subscribe(signal)
-      assert %{} = subscribers(signal)
       assert {_monitor, 2} = subscribers(signal)[self()]
 
       assert AbortSignal.unsubscribe(first) == :ok
@@ -129,15 +153,8 @@ defmodule Web.AbortSignalLifetimeTest do
 
     test "is removed when the subscribed process stops" do
       signal = AbortController.new().signal
-
-      # The signal removes the subscriber when it gets the DOWN message of
-      # its monitor. Only the subscriber stops: the owner of the signal is
-      # the test process.
-      Signals.after_message(signal.pid, &match?({:DOWN, _ref, :process, _pid, _reason}, &1), fn ->
-        in_short_process(fn -> AbortSignal.subscribe(signal) end)
-      end)
-
-      assert subscribers(signal) == %{}
+      in_short_process(fn -> AbortSignal.subscribe(signal) end)
+      assert LazyProcess.await_stop(signal) == :ok
     end
   end
 
@@ -147,13 +164,45 @@ defmodule Web.AbortSignalLifetimeTest do
       signal = controller.signal
 
       assert AbortController.abort(controller, :my_reason) == :ok
-      assert_down(signal.pid)
       assert AbortSignal.reason(signal) == :my_reason
 
       # The store removes old reasons one time each second.
       Poll.eventually(fn ->
         match?(%DOMException{name: "AbortError"}, AbortSignal.reason(signal))
       end)
+
+      assert AbortSignal.aborted?(signal)
+      assert AbortController.abort(controller, :again) == :ok
+      assert %DOMException{name: "AbortError"} = AbortSignal.reason(signal)
+    end
+
+    test "stays while the listeners of the abort run" do
+      test = self()
+      controller = AbortController.new()
+
+      EventTarget.add_event_listener(controller.signal, "abort", fn ->
+        for _sweep <- 1..2, do: await_sweep()
+        send(test, {:reason, AbortSignal.reason(controller.signal)})
+      end)
+
+      assert AbortController.abort(controller, :my_reason) == :ok
+      assert_received {:reason, :my_reason}
+    end
+
+    test "is not a row of the store for the default reasons, which stay" do
+      default = AbortController.new()
+      timeout = AbortController.new()
+      assert AbortController.abort(default) == :ok
+      error = DOMException.timeout_error()
+      assert AbortController.abort(timeout, error) == :ok
+
+      for {signal, reason} <- [
+            {default.signal, DOMException.abort_error()},
+            {timeout.signal, error}
+          ] do
+        assert :ets.lookup(AbortStore, signal.ref) == []
+        assert AbortSignal.reason(signal) == reason
+      end
     end
 
     test "stays for 5000 ms when the linger time is :infinity" do
@@ -163,45 +212,11 @@ defmodule Web.AbortSignalLifetimeTest do
       signal = controller.signal
       start = System.monotonic_time(:millisecond)
       assert AbortController.abort(controller, :kept_reason) == :ok
-      assert_down(signal.pid)
 
       await_sweep()
       assert AbortSignal.reason(signal) == :kept_reason
-      [{_key, :kept_reason, end_time, _order}] = :ets.lookup(Reasons, {signal.ref, signal.pid})
+      [{_key, :kept_reason, end_time, _order}] = :ets.lookup(AbortStore, signal.ref)
       assert (end_time - start) in 5_000..(System.monotonic_time(:millisecond) - start + 5_000)
-    end
-
-    test "a signal with no use stays for the handoff time when the linger time is :infinity" do
-      Application.put_env(:web, :linger, :infinity)
-
-      signal = in_short_process(fn -> AbortController.new().signal end)
-
-      # The owner stopped, and no process is subscribed. The signal waits
-      # for a process that got it in a message.
-      refute_down(signal.pid, 300)
-      assert {:ok, subscription} = AbortSignal.subscribe(signal)
-      assert AbortSignal.unsubscribe(subscription) == :ok
-      Process.exit(signal.pid, :kill)
-    end
-
-    test "is not kept, and gives no error, when the store of the reasons does not run" do
-      # The application stops the store before the other processes.
-      :ok = Supervisor.terminate_child(Web.Supervisor, Reasons)
-
-      try do
-        ref = make_ref()
-        assert Reasons.put(ref, :not_kept) == :ok
-        assert Reasons.get(ref, self()) == nil
-        refute Reasons.member?(ref, self())
-        refute AbortSignal.aborted?(AbortController.new().signal)
-      after
-        {:ok, _pid} = Supervisor.restart_child(Web.Supervisor, Reasons)
-      end
-
-      controller = AbortController.new()
-      assert AbortController.abort(controller, :kept_again) == :ok
-      assert_down(controller.signal.pid)
-      assert AbortSignal.reason(controller.signal) == :kept_again
     end
 
     test "does not stay in persistent_term" do
@@ -217,26 +232,34 @@ defmodule Web.AbortSignalLifetimeTest do
   end
 
   describe "processes" do
-    test "do not stay for signals whose owner stopped" do
+    test "are not necessary for controllers, timeouts, and signals of any/1" do
       processes = Processes.track()
 
-      for _ <- 1..@count do
-        in_short_process(fn -> AbortController.new() end)
-        in_short_process(fn -> AbortSignal.timeout(60_000) end)
-      end
+      signals =
+        for _ <- 1..@count do
+          controller = AbortController.new()
+          timeout = AbortSignal.timeout(60_000)
+          AbortSignal.any([controller.signal, timeout])
+        end
 
-      Processes.assert_stopped(processes)
+      refute Enum.any?(signals, &AbortSignal.aborted?/1)
+      assert Processes.list(processes) == []
     end
 
-    test "do not stay for AbortSignal.any/1 when the owner stopped" do
+    test "do not stay after a wait of a process that lives for a long time" do
       processes = Processes.track()
 
       for _ <- 1..div(@count, 4) do
-        in_short_process(fn ->
-          first = AbortController.new().signal
-          second = AbortSignal.timeout(60_000)
-          AbortSignal.any([first, second])
-        end)
+        controller = AbortController.new()
+        signal = AbortSignal.any([controller.signal, AbortSignal.timeout(60_000)])
+        listener = fn -> :ok end
+        EventTarget.add_event_listener(signal, "abort", listener)
+        assert {:ok, subscription} = AbortSignal.subscribe(signal)
+        AbortSignal.unsubscribe(subscription)
+        EventTarget.remove_event_listener(signal, "abort", listener)
+
+        EventTarget.add_event_listener(signal, "abort", listener)
+        assert AbortController.abort(controller) == :ok
       end
 
       Processes.assert_stopped(processes)
@@ -287,70 +310,29 @@ defmodule Web.AbortSignalLifetimeTest do
       controller = AbortController.new()
       signal = request_signal(controller.signal)
       copy = start_copy(signal, fn -> :ok end)
-      pid = AbortSignal.__listener_pid__(signal)
+      pid = LazyProcess.whereis(signal)
+      assert Signals.dependents(controller.signal) == [pid]
 
-      # The owner is the copy: the process stays while the copy is alive.
-      refute_down(pid, 4 * @linger)
-
-      # The source removes the dependent signal when it gets the DOWN
-      # message of its monitor.
-      Signals.after_message(
-        controller.signal.pid,
-        &match?({:DOWN, _ref, :process, ^pid, _reason}, &1),
-        fn ->
-          Process.exit(copy, :kill)
-          assert_down(pid)
-        end
-      )
-
-      assert AbortSignal.__listener_pid__(signal) == nil
-      assert Signals.dependents(controller.signal.pid) == []
+      Process.exit(copy, :kill)
+      assert_down(pid)
+      # The source has no other use.
+      assert LazyProcess.await_stop(controller.signal) == :ok
+      refute AbortSignal.aborted?(signal)
     end
 
-    test "stops after the linger time when its owner stops and it has no listener" do
+    test "stops when its last listener goes, and the next listener starts a new one" do
       controller = AbortController.new()
       signal = request_signal(controller.signal)
       listener = fn -> :ok end
-
-      in_short_process(fn ->
-        EventTarget.add_event_listener(signal, "abort", listener)
-        EventTarget.remove_event_listener(signal, "abort", listener)
-      end)
-
-      pid = AbortSignal.__listener_pid__(signal)
-      assert is_pid(pid)
+      EventTarget.add_event_listener(signal, "abort", listener)
+      pid = LazyProcess.whereis(signal)
+      EventTarget.remove_event_listener(signal, "abort", listener)
       assert_down(pid)
-      refute AbortSignal.aborted?(signal)
 
-      # The next listener starts a new process.
       test = self()
       EventTarget.add_event_listener(signal, "abort", fn -> send(test, :fired) end)
       :ok = AbortController.abort(controller)
       assert_received :fired
-    end
-
-    test "stays while a copy keeps it, also when its owner stopped" do
-      controller = AbortController.new()
-      signal = request_signal(controller.signal)
-      in_short_process(fn -> EventTarget.add_event_listener(signal, "x", fn -> :ok end) end)
-      pid = AbortSignal.__listener_pid__(signal)
-      test = self()
-
-      keeper =
-        spawn(fn ->
-          AbortSignal.__with_process__(signal, :ok, fn _pid ->
-            send(test, :kept)
-
-            receive do
-              :release -> :ok
-            end
-          end)
-        end)
-
-      assert_receive :kept
-      refute_down(pid, 4 * @linger)
-      send(keeper, :release)
-      assert_down(pid)
     end
 
     test "keeps a source of any/1 that has no other use" do
@@ -359,29 +341,11 @@ defmodule Web.AbortSignalLifetimeTest do
       signal = request_signal(any)
       test = self()
       copy = start_copy(signal, fn -> send(test, {:fired, AbortSignal.reason(signal)}) end)
-
-      # The owner of the source stopped: the process of the signal of the
-      # request keeps it.
-      refute_down(controller.signal.pid, 4 * @linger)
+      assert Signals.dependents(controller.signal) == [LazyProcess.whereis(signal)]
 
       :ok = AbortController.abort(controller, :why)
       assert_receive {:fired, :why}
       Process.exit(copy, :kill)
-    end
-
-    test "stops with the source of any/1 when the copies stop" do
-      controller = in_short_process(fn -> AbortController.new() end)
-      any = AbortSignal.any([controller.signal])
-      signal = request_signal(any)
-      copy = start_copy(signal, fn -> :ok end)
-      pid = AbortSignal.__listener_pid__(signal)
-
-      Process.exit(copy, :kill)
-      assert_down(pid)
-      assert_down(controller.signal.pid)
-
-      # A signal whose process stopped is aborted.
-      assert AbortSignal.aborted?(signal)
     end
   end
 end

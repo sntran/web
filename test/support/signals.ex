@@ -1,6 +1,11 @@
 defmodule Web.Test.Signals do
   @moduledoc false
 
+  alias Web.Internal.AbortStore
+  alias Web.Internal.LazyStream
+  alias Web.Test.LazyProcess
+  alias Web.Test.Poll
+
   # Erlang keeps the sequence of the signals from one process to one
   # process. It does not keep a sequence between the signals of two
   # different processes. Thus a test that monitors a process, and then
@@ -100,14 +105,17 @@ defmodule Web.Test.Signals do
   end
 
   @doc """
-  A pid of a process on a different node, which is not connected: a test
-  can give it to a read that must not send a message to it. The pid is in
-  the external term format (`NEW_PID_EXT`).
+  A reference of a different node, which is not connected: a test can give
+  a signal with it to a read that must not send a message. The reference is
+  in the external term format (`NEWER_REFERENCE_EXT`).
   """
-  @spec remote_pid() :: pid()
-  def remote_pid do
+  @spec remote_ref() :: reference()
+  def remote_ref do
     node = "elsewhere@127.0.0.1"
-    :erlang.binary_to_term(<<131, 88, 119, byte_size(node), node::binary, 1::32, 0::32, 1::32>>)
+
+    :erlang.binary_to_term(
+      <<131, 90, 2::16, 119, byte_size(node), node::binary, 1::32, 1::32, 2::32>>
+    )
   end
 
   @doc """
@@ -154,10 +162,97 @@ defmodule Web.Test.Signals do
   end
 
   @doc """
-  The signals that depend on the signal of the process `pid`, in their
-  sequence, from the state of the process.
+  The processes of the signals that depend on `signal`, in their sequence,
+  from the state of its process.
   """
-  @spec dependents(pid()) :: [Web.AbortSignal.t()]
-  def dependents(pid),
-    do: for({signal, _key} <- :gb_trees.values(:sys.get_state(pid).dependents), do: signal)
+  @spec dependents(Web.AbortSignal.t()) :: [pid()]
+  def dependents(signal) do
+    case LazyProcess.state(signal) do
+      nil -> []
+      state -> for {pid, _key} <- :gb_trees.values(state.dependents), do: pid
+    end
+  end
+
+  @doc """
+  Stops the process of `signal` with `reason`, when an operation started it.
+  """
+  @spec exit_process(Web.AbortSignal.t(), term()) :: :ok
+  def exit_process(signal, reason \\ :kill) do
+    Poll.eventually(fn -> LazyProcess.whereis(signal) != nil end,
+      message: "the signal has no process"
+    )
+
+    true = Process.exit(LazyProcess.whereis(signal), reason)
+    :ok
+  end
+
+  @doc """
+  Starts a process with the role of the process of `signal`, with a link.
+  It answers the keep of each operation. `fun` gets each other call, and
+  gives the answer, or `:stop`: the process then stops with the reason
+  `:normal` before the answer.
+  """
+  @spec fake_process(Web.AbortSignal.t(), (term() -> term() | :stop)) :: pid()
+  def fake_process(signal, fun) do
+    register_process(signal, fn -> fake_loop(fun) end)
+  end
+
+  @doc """
+  Starts a process that runs `fun`, with a link, as the process of `signal`
+  in the registry.
+  """
+  @spec register_process(Web.AbortSignal.t(), (-> term())) :: pid()
+  def register_process(%Web.AbortSignal{ref: ref}, fun) do
+    test = self()
+
+    pid =
+      spawn_link(fn ->
+        key = {Web.AbortSignal, ref}
+        {:ok, _registry} = Registry.register(LazyStream.registry(), key, nil)
+        send(test, {:registered, self()})
+        fun.()
+      end)
+
+    receive do
+      {:registered, ^pid} -> pid
+    end
+  end
+
+  @doc """
+  A signal that is not aborted at a first read, and that aborts in the add
+  of an abort algorithm, before the answer `reply` of its process.
+  """
+  @spec aborts_in_add(:ok | :aborted) :: Web.AbortSignal.t()
+  def aborts_in_add(reply) do
+    %{signal: signal, key: key} = Web.AbortController.new()
+
+    _pid =
+      fake_process(signal, fn {:add_algorithm, _algorithm, _owner, _token} ->
+        {:ok, _process} = AbortStore.abort(signal.ref, key, :late, self())
+        reply
+      end)
+
+    signal
+  end
+
+  defp fake_loop(fun) do
+    receive do
+      {:"$gen_call", from, {:keep, _keeper, _token}} ->
+        GenServer.reply(from, :ok)
+        fake_loop(fun)
+
+      {:"$gen_call", from, request} ->
+        case fun.(request) do
+          :stop ->
+            :ok
+
+          reply ->
+            GenServer.reply(from, reply)
+            fake_loop(fun)
+        end
+
+      _message ->
+        fake_loop(fun)
+    end
+  end
 end

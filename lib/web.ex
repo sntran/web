@@ -1238,7 +1238,7 @@ defmodule Web do
   # `TypeError` has the failure of the dispatcher.
   # The signal of a request is a `Web.AbortSignal`: see `Web.Request.new/2`.
   defp fetch_error(:aborted, %Web.Request{signal: signal}) do
-    Web.AbortSignal.reason(signal) || Web.AbortSignal.default_reason()
+    Web.AbortSignal.__end_reason__(signal)
   end
 
   defp fetch_error(%Web.DOMException{} = error, _request), do: error

@@ -93,7 +93,7 @@ defmodule Web.Internal.ReadableStreamPipe do
     case AbortSignal.subscribe(state.signal) do
       # The signal aborted before the pipe: only the abort applies.
       {:error, :aborted} ->
-        state |> abort_algorithm(signal_reason(state.signal)) |> loop()
+        state |> abort_algorithm(AbortSignal.__end_reason__(state.signal)) |> loop()
 
       {:ok, subscription} ->
         dest_state = answer(dest_state, state.dest_monitor, :closing)
@@ -107,8 +107,6 @@ defmodule Web.Internal.ReadableStreamPipe do
 
   # A member of the dictionary `StreamPipeOptions`.
   defp option(options, name), do: Keyword.get(options, name, false) == true
-
-  defp signal_reason(signal), do: AbortSignal.reason(signal) || AbortSignal.default_reason()
 
   # The promises `closed` of the reader and of the writer.
   defp watch_closed(state) do

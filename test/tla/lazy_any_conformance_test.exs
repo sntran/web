@@ -5,30 +5,21 @@ defmodule Web.TLA.LazyAnyConformanceTest do
   # The property makes a random list of commands. A command is the add of a
   # listener by a copy of the signal L of `any/1` in a different process,
   # the remove of that listener, a read of L, the signal E of `any/1` with
-  # the same sources, the abort of a source, the stop of the owner of a
-  # source, the end of the linger time of a row in the store of the
-  # reasons, or the end of the linger time of the process of L. The test
-  # does each command on the real system and on the specification, and it
-  # compares the two states.
+  # the same sources, or the abort of a source. The test does each command
+  # on the real system and on the specification, and it compares the two
+  # states.
   #
-  # The specification has the sources in the sequence of their pids: "a" is
-  # the source with the smaller pid. The test gives the sources to `any/1`
-  # in a random sequence, and to E in the other sequence.
-  #
-  # The store of the reasons removes a row only for the command that ends
-  # its linger time: the test stops the sweeps of the store at each other
-  # time. Thus the test knows each row of the store.
-  #
-  # The test sets the linger time for the application. Thus it cannot run
-  # at the same time as other tests.
-  use ExUnit.Case, async: false
+  # The specification has the sources in the sequence of their references:
+  # "a" is the source with the smaller reference. The test gives the sources
+  # to `any/1` in a random sequence, and to E in the other sequence.
+  use ExUnit.Case, async: true
   use ExUnitProperties
 
   alias Web.AbortController
   alias Web.AbortSignal
-  alias Web.AbortSignal.Reasons
   alias Web.EventTarget
   alias Web.Internal.EventTarget.Listeners
+  alias Web.Test.LazyProcess
   alias Web.Test.Poll
   alias Web.Test.Signals
   alias Web.Test.SpecModel
@@ -36,49 +27,15 @@ defmodule Web.TLA.LazyAnyConformanceTest do
   @sources ["a", "b"]
   @reasons %{"a" => :a, "b" => :b}
   @max_gen 4
-  @linger 15
   @config [{"MaxGen = 2", "MaxGen = #{@max_gen}"}]
 
-  setup do
-    previous = Application.get_env(:web, :linger)
-    Application.put_env(:web, :linger, @linger)
-
-    store = Process.whereis(Reasons)
-    stop_sweeps(store)
-
-    on_exit(fn ->
-      if previous == nil do
-        Application.delete_env(:web, :linger)
-      else
-        Application.put_env(:web, :linger, previous)
-      end
-
-      # A sweep now, and the sweeps start again.
-      send(store, {:sweep, :sys.get_state(store)})
-    end)
-  end
-
-  # The store does a sweep only for the message with its timer: a new
-  # timer stops the sweeps.
-  defp stop_sweeps(store), do: :sys.replace_state(store, fn _timer -> make_ref() end)
-
-  defp sweep(store) do
-    send(store, {:sweep, :sys.get_state(store)})
-    stop_sweeps(store)
-  end
-
   defp command do
-    source = member_of(@sources)
-
     frequency([
       {5, constant(:op)},
       {3, constant(:remove)},
       {3, constant(:read)},
       {2, constant(:make_e)},
-      {3, tuple({constant(:abort), source})},
-      {2, tuple({constant(:stop), source})},
-      {2, tuple({constant(:expire), source})},
-      {2, constant(:wait)}
+      {2, tuple({constant(:abort), member_of(@sources)})}
     ])
   end
 
@@ -86,7 +43,7 @@ defmodule Web.TLA.LazyAnyConformanceTest do
     check all(
             commands <- list_of(command(), max_length: 12),
             swap <- boolean(),
-            max_runs: 60
+            max_runs: 200
           ) do
       run_commands(commands, swap)
     end
@@ -97,22 +54,18 @@ defmodule Web.TLA.LazyAnyConformanceTest do
     for commands <- [
           # The reason of the first abort stays after the second abort.
           [:op, {:abort, "a"}, :read, {:abort, "b"}, :read],
+          [:op, {:abort, "b"}, :read, {:abort, "a"}, :read],
           # The event fires at L before E, also when the process of E
           # started first.
           [:make_e, :op, {:abort, "b"}, :read],
-          # A source that stopped with no abort: L reads as aborted, with
-          # the default reason, and an operation starts no process.
-          [{:stop, "a"}, :read, :op, :make_e, {:abort, "b"}, :read],
-          # After the linger time of the row of the first abort, the reason
-          # is the default reason, also after a later abort.
-          [{:abort, "a"}, {:expire, "a"}, :read, {:abort, "b"}, :read],
-          # An abort before the stop of a different source: the reason of
-          # the abort.
-          [{:abort, "b"}, {:stop, "a"}, :read, {:expire, "b"}, :read],
+          # An operation after the abort starts a process that stops at
+          # once. The other source then has no process.
+          [{:abort, "a"}, :read, :op, :make_e, {:abort, "b"}, :read],
+          [{:abort, "b"}, :op, :read, :make_e],
           # The process of L with no use stops, and the next operation
           # starts a new process.
-          [:op, :remove, :wait, {:stop, "b"}, :read, :op],
-          [:op, :remove, :wait, :op, :make_e, {:abort, "a"}, :remove, :op]
+          [:op, :remove, :read, :op],
+          [:op, :remove, :op, :make_e, {:abort, "a"}, :remove, :op]
         ],
         swap <- [false, true] do
       run_commands(commands, swap)
@@ -131,33 +84,31 @@ defmodule Web.TLA.LazyAnyConformanceTest do
     l = AbortSignal.any([a.signal, b.signal])
 
     EventTarget.add_event_listener(l, "abort", fn ->
-      send(test, {:mark, Reasons.get(l.ref, AbortSignal.__listener_pid__(l))})
+      send(test, {:mark, LazyProcess.state(l).aborted})
     end)
 
-    d_pid = AbortSignal.__listener_pid__(d)
+    d_pid = LazyProcess.whereis(d)
     true = :erlang.suspend_process(d_pid)
     spawn(fn -> send(test, {:aborted, AbortController.abort(a, :first)}) end)
 
-    # The row of a is in the store before the abort of a marks D. The row
-    # stays: the abort of a waits for D, which is suspended.
-    Poll.eventually(fn -> Reasons.member?(a.signal.ref, a.signal.pid) end)
+    # The state of a changes before the abort of a marks D. The abort of a
+    # waits for D, which is suspended.
+    Poll.eventually(fn -> AbortSignal.aborted?(a.signal) end)
     assert AbortController.abort(b, :second) == :ok
-    assert_received {:mark, :first}
+    assert_received {:mark, {:aborted, :first}}
 
     true = :erlang.resume_process(d_pid)
     assert_receive {:aborted, :ok}
     assert AbortSignal.reason(l) == :first
+    refute_received {:mark, _again}
   end
 
   defp run_commands(commands, swap) do
     system = start_system(swap)
-    model = SpecModel.start("LazyAny", @config)
 
     try do
-      Enum.reduce(commands, model, fn command, model ->
-        model = follow(model, system)
-        model = run(command, model, system)
-        model = follow(model, system)
+      Enum.reduce(commands, SpecModel.start("LazyAny", @config), fn command, model ->
+        model = command |> run(model, system) |> SpecModel.settle(unused_actions())
         assert_same_state(model, system)
         model
       end)
@@ -167,29 +118,20 @@ defmodule Web.TLA.LazyAnyConformanceTest do
   end
 
   # ---------------------------------------------------------------------------
-  # The real system: the owners of the sources, the copy of L, and the maker
-  # of the signal E. A table keeps the real process of each process of the
-  # specification.
+  # The real system: the copy of L, and the maker of the signal E. A table
+  # keeps the real process of each process of the specification.
   # ---------------------------------------------------------------------------
 
   defp start_system(swap) do
     test = self()
-    owners = for _ <- @sources, do: spawn(fn -> owner(test) end)
 
-    controllers =
-      for owner <- owners do
-        assert_receive {:controller, ^owner, controller}
-        {owner, controller}
-      end
-
-    [{owner_a, a}, {owner_b, b}] = Enum.sort_by(controllers, fn {_owner, c} -> c.signal.pid end)
+    [a, b] = Enum.sort_by([AbortController.new(), AbortController.new()], & &1.signal.ref)
     signals = if swap, do: [b.signal, a.signal], else: [a.signal, b.signal]
     l = AbortSignal.any(signals)
     copy = spawn(fn -> copy(l, test) end)
 
     %{
       sources: %{"a" => a, "b" => b},
-      owners: %{"a" => owner_a, "b" => owner_b},
       e_sources: Enum.reverse(signals),
       l: l,
       copy: copy,
@@ -197,24 +139,9 @@ defmodule Web.TLA.LazyAnyConformanceTest do
     }
   end
 
-  defp owner(test) do
-    send(test, {:controller, self(), AbortController.new()})
-
-    receive do
-      :stop -> :ok
-    end
-  end
-
   defp stop_system(system) do
-    pids = [system.copy | Map.values(system.owners)]
-
-    pids =
-      case maker(system) do
-        nil -> pids
-        {maker, _pid} -> [maker | pids]
-      end
-
-    Enum.each(pids, &Process.exit(&1, :kill))
+    Process.exit(system.copy, :kill)
+    with {maker, _pid} <- maker(system), do: Process.exit(maker, :kill)
     :ets.delete(system.table)
   end
 
@@ -222,18 +149,14 @@ defmodule Web.TLA.LazyAnyConformanceTest do
   # the abort of a source marked: the process is alive while the event
   # runs.
   defp copy(l, test) do
-    listener = fn ->
-      send(test, {:event, "L", Reasons.get(l.ref, AbortSignal.__listener_pid__(l))})
-    end
-
-    copy_loop(l, listener)
+    copy_loop(l, fn -> send(test, {:event, "L", LazyProcess.state(l).aborted}) end)
   end
 
   defp copy_loop(l, listener) do
     receive do
       {:op, from} ->
         EventTarget.add_event_listener(l, "abort", listener)
-        send(from, {:reply, self(), AbortSignal.__listener_pid__(l)})
+        send(from, {:reply, self(), LazyProcess.whereis(l)})
 
       {:remove, from} ->
         EventTarget.remove_event_listener(l, "abort", listener)
@@ -268,9 +191,6 @@ defmodule Web.TLA.LazyAnyConformanceTest do
     end
   end
 
-  defp source_pid(system, source), do: system.sources[source].signal.pid
-  defp source_ref(system, source), do: system.sources[source].signal.ref
-
   # ---------------------------------------------------------------------------
   # One command, on the real system and on the specification
   # ---------------------------------------------------------------------------
@@ -278,15 +198,7 @@ defmodule Web.TLA.LazyAnyConformanceTest do
   defp run(:op, model, system) do
     if SpecModel.enabled?(model, "Want") do
       reply = request(system, :op)
-
-      # A process of L with no use can stop before the operation: the copy
-      # then starts a new one.
-      model =
-        model
-        |> follow(system)
-        |> SpecModel.step!("Want")
-        |> SpecModel.settle(start_actions())
-
+      model = model |> SpecModel.step!("Want") |> SpecModel.settle(start_actions())
       record(system, SpecModel.to_map(model), reply)
       model
     else
@@ -304,18 +216,14 @@ defmodule Web.TLA.LazyAnyConformanceTest do
   end
 
   defp run(:read, model, system) do
-    before = AbortSignal.__listener_pid__(system.l)
-    expected = read_reason(SpecModel.to_map(model))
-    aborted = AbortSignal.aborted?(system.l)
-    reason = AbortSignal.reason(system.l)
-    again = AbortSignal.reason(system.l)
+    before = LazyProcess.whereis(system.l)
+    first = first_source(SpecModel.to_map(model))
 
-    assert aborted == (expected != "none")
-    assert reason == value(expected)
-    assert again == reason
+    assert AbortSignal.aborted?(system.l) == (first != nil)
+    assert AbortSignal.reason(system.l) == @reasons[first]
 
     # A read starts no process.
-    if before == nil, do: assert(AbortSignal.__listener_pid__(system.l) == nil)
+    assert LazyProcess.whereis(system.l) == before
     model
   end
 
@@ -333,80 +241,22 @@ defmodule Web.TLA.LazyAnyConformanceTest do
 
   defp run({:abort, source}, model, system) do
     if SpecModel.enabled?(model, "Abort", [source]) do
-      state = SpecModel.to_map(model)
-      live = for gen <- gens(), alive?(state, gen), do: real_pid(system, gen)
-      e = if state["e"] == "run", do: [elem(maker(system), 1)], else: []
-      pids = [source_pid(system, source) | live ++ e]
-      monitors = Enum.map(pids, &{&1, Process.monitor(&1)})
-
+      before = SpecModel.to_map(model)
       assert AbortController.abort(system.sources[source], @reasons[source]) == :ok
 
       model =
         model
         |> SpecModel.step!("Abort", [source])
-        |> SpecModel.settle([{"Mark", [source]}])
+        |> SpecModel.settle([{"See", [source]}, {"Mark", [source]}])
 
-      assert_events(SpecModel.to_map(model), state, source)
-      model = SpecModel.step!(model, "AbortEnd", [source])
+      assert_events(SpecModel.to_map(model), before, source)
 
-      # The source and each marked process stop when the steps end.
-      for {pid, monitor} <- monitors do
-        assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}, 2_000
-      end
-
-      model
+      # Each marked process, and the process of the source, stop when the
+      # steps end.
+      SpecModel.settle(model, [{"AbortEnd", [source]}])
     else
       model
     end
-  end
-
-  defp run({:stop, source}, model, system) do
-    if SpecModel.enabled?(model, "StopUnused", [source]) do
-      pid = source_pid(system, source)
-      monitor = Process.monitor(pid)
-      send(system.owners[source], :stop)
-      assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}, 2_000
-      SpecModel.step!(model, "StopUnused", [source])
-    else
-      model
-    end
-  end
-
-  # The test waits until the end time of the row, and then the store does
-  # a sweep.
-  defp run({:expire, source}, model, system) do
-    if SpecModel.enabled?(model, "RowExpire", [source]) do
-      key = {source_ref(system, source), source_pid(system, source)}
-
-      [{^key, _reason, end_time, _order}] = :ets.lookup(Reasons, key)
-      pass_time(end_time)
-      sweep(Process.whereis(Reasons))
-      refute Reasons.member?(elem(key, 0), elem(key, 1))
-
-      # The sweep also removes each other row whose end time passed.
-      Enum.reduce(@sources, model, &follow_row(&2, system, &1))
-    else
-      model
-    end
-  end
-
-  # The process of L with no use stops after the linger time.
-  defp run(:wait, model, system) do
-    Enum.reduce(gens(), model, fn gen, model ->
-      if SpecModel.enabled?(model, "Expire", [gen]) do
-        assert_down(real_pid(system, gen))
-        SpecModel.step!(model, "Expire", [gen])
-      else
-        model
-      end
-    end)
-  end
-
-  defp follow_row(model, system, source) do
-    if SpecModel.get(model, "row")[source] != 0 and
-         not Reasons.member?(source_ref(system, source), source_pid(system, source)),
-       do: SpecModel.step!(model, "RowExpire", [source]),
-       else: model
   end
 
   # The real copy found the process of the specification, or no process
@@ -424,6 +274,10 @@ defmodule Web.TLA.LazyAnyConformanceTest do
       Enum.map(gens(), &{"InitAdd", [&1]}) ++ [{"Got", []}]
   end
 
+  # A process with no use stops.
+  defp unused_actions,
+    do: Enum.map(gens(), &{"Expire", [&1]}) ++ Enum.map(@sources, &{"SourceStop", [&1]})
+
   # The maker of the signal E keeps it, with a listener that tells the test.
   # The listener starts the process of E.
   defp start_maker(sources) do
@@ -433,7 +287,7 @@ defmodule Web.TLA.LazyAnyConformanceTest do
       spawn(fn ->
         e = AbortSignal.any(sources)
         EventTarget.add_event_listener(e, "abort", fn -> send(test, {:event, "E"}) end)
-        send(test, {:e, self(), AbortSignal.__listener_pid__(e)})
+        send(test, {:e, self(), LazyProcess.whereis(e)})
         Process.sleep(:infinity)
       end)
 
@@ -456,40 +310,18 @@ defmodule Web.TLA.LazyAnyConformanceTest do
     assert Enum.map(events, &elem(&1, 1)) == expected
 
     # The process of L has the reason of the first abort.
-    for {:event, "L", reason} <- events do
-      assert reason == value(at(state, "preason", listener))
+    for {:event, "L", aborted} <- events do
+      assert aborted == {:aborted, @reasons[at(state, "preason", listener)]}
     end
   end
 
   defp events do
     receive do
-      {:event, _signal, _reason} = event -> [event | events()]
+      {:event, _signal, _aborted} = event -> [event | events()]
       {:event, _signal} = event -> [event | events()]
     after
       0 -> []
     end
-  end
-
-  # A process of L with no use stops after the linger time, at each time:
-  # the model does the step when the real process stopped.
-  defp follow(model, system) do
-    Enum.reduce(gens(), model, fn gen, model ->
-      pid = real_pid(system, gen)
-
-      if at(SpecModel.to_map(model), "pstate", gen) == "run" and pid != nil and
-           not Process.alive?(pid),
-         do: SpecModel.step!(model, "Expire", [gen]),
-         else: model
-    end)
-  end
-
-  defp assert_down(pid) do
-    monitor = Process.monitor(pid)
-    assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}, 2_000
-  end
-
-  defp pass_time(end_time) do
-    if System.monotonic_time(:millisecond) > end_time, do: :ok, else: pass_time(end_time)
   end
 
   # ---------------------------------------------------------------------------
@@ -499,101 +331,73 @@ defmodule Web.TLA.LazyAnyConformanceTest do
   defp assert_same_state(model, system) do
     state = SpecModel.to_map(model)
     Enum.each(@sources, &assert_same_source(state, system, &1))
-
-    entries = Enum.map(@sources, &Reasons.entry(source_ref(system, &1), source_pid(system, &1)))
-
-    with [{order_a, _}, {order_b, _}] <- entries do
-      assert order_a < order_b == state["row"]["a"] < state["row"]["b"]
-    end
-
-    assert_same_process(model, state, system)
+    assert_same_process(state, system)
 
     with {_maker, pid} when is_pid(pid) <- maker(system) do
-      assert Process.alive?(pid) == state["e"] in ["init", "run", "aborted"]
+      if state["e"] == "run", do: assert(Process.alive?(pid)), else: assert_down(pid)
     end
   end
 
   defp assert_same_source(state, system, source) do
-    pid = source_pid(system, source)
-    assert Process.alive?(pid) == state["alive"][source]
+    signal = system.sources[source].signal
+    assert AbortSignal.aborted?(signal) == state["order"][source] > 0
 
-    case Reasons.entry(source_ref(system, source), pid) do
-      nil -> assert state["row"][source] == 0
-      {_order, reason} -> assert reason == value(state["why"][source])
-    end
-
-    # A source removes a dependent signal that stopped when it gets the
-    # message of the stop.
     if state["alive"][source] do
       expected = state["deps"][source]
 
-      Poll.eventually(fn -> real_deps(system, state, source) == expected end,
+      # A source removes a dependent signal that stopped when it gets the
+      # message of the stop.
+      Poll.eventually(fn -> real_deps(system, state, signal) == expected end,
         message: fn ->
           "the source #{source} has the dependent signals " <>
-            "#{inspect(real_deps(system, state, source))}, and the specification has " <>
+            "#{inspect(real_deps(system, state, signal))}, and the specification has " <>
             inspect(expected)
         end
       )
+    else
+      assert LazyProcess.await_stop(signal) == :ok
     end
   end
 
-  defp assert_same_process(model, state, system) do
-    live = for gen <- gens(), alive?(state, gen), do: gen
-    real = AbortSignal.__listener_pid__(system.l)
-
-    case live do
+  defp assert_same_process(state, system) do
+    case for gen <- gens(), at(state, "pstate", gen) == "run", do: gen do
       [] ->
-        assert real == nil
+        assert LazyProcess.await_stop(system.l) == :ok
 
       [gen] ->
         pid = real_pid(system, gen)
-
-        # A process with no use can stop at each time.
-        if SpecModel.enabled?(model, "Expire", [gen]),
-          do: assert(real in [pid, nil]),
-          else: assert(real == pid)
-
-        if real != nil and Process.alive?(real) do
-          real_state = :sys.get_state(real)
-          assert real_state.keepers == %{}
-          listener = state["use"] == "listener" and state["lgen"] == gen
-          assert MapSet.member?(Listeners.owners(real_state.listeners), system.copy) == listener
-        end
+        assert LazyProcess.whereis(system.l) == pid
+        real = :sys.get_state(pid)
+        assert real.keepers == %{}
+        assert Listeners.owners(real.listeners) == MapSet.new([system.copy])
     end
   end
 
   # The dependent signals of the source, as the numbers of the specification.
-  defp real_deps(system, state, source) do
+  defp real_deps(system, state, signal) do
     e = maker(system)
 
-    for dependent <- Signals.dependents(source_pid(system, source)) do
-      if e && dependent.pid == elem(e, 1),
+    for pid <- Signals.dependents(signal) do
+      if e && pid == elem(e, 1),
         do: 0,
-        else: Enum.find(started(state), &(real_pid(system, &1) == dependent.pid))
+        else: Enum.find(started(state), &(real_pid(system, &1) == pid))
     end
   end
 
-  # The reason that a read of L gives in the state: ReadReason of the
-  # specification.
-  defp read_reason(state) do
-    no_row = Enum.filter(@sources, &(not state["alive"][&1] and state["row"][&1] == 0))
-    rows = Enum.filter(@sources, &(state["row"][&1] != 0))
-
-    cond do
-      no_row != [] -> "default"
-      rows != [] -> state["why"][Enum.min_by(rows, &state["row"][&1])]
-      true -> "none"
-    end
+  defp assert_down(pid) do
+    monitor = Process.monitor(pid)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}, 2_000
   end
 
-  defp value("none"), do: nil
-  defp value("default"), do: AbortSignal.default_reason()
-  defp value(source), do: Map.fetch!(@reasons, source)
+  # The source that aborted first: FirstSource of the specification.
+  defp first_source(state) do
+    @sources
+    |> Enum.filter(&(state["order"][&1] > 0))
+    |> Enum.min_by(&state["order"][&1], fn -> nil end)
+  end
 
   defp gens, do: Enum.to_list(1..@max_gen)
   defp started(state), do: for(gen <- gens(), at(state, "pstate", gen) != "none", do: gen)
-  defp alive?(state, gen), do: at(state, "pstate", gen) in ["init", "run", "aborted"]
-
   defp at(state, variable, gen), do: indexed(state[variable])[gen]
 
   # A function with the domain 1..n can come as a list.

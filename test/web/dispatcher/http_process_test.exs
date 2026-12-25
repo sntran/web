@@ -27,6 +27,7 @@ defmodule Web.Dispatcher.HTTPProcessTest do
   alias Web.ReadableStream
   alias Web.Request
   alias Web.Test.Poll
+  alias Web.Test.Signals
 
   # Runs the request in a different process, and returns that process with
   # the process of the request: the process that `HTTP.fetch/1` makes. That
@@ -701,7 +702,7 @@ defmodule Web.Dispatcher.HTTPProcessTest do
 
       # The request starts after the subscription to the signal.
       Poll.eventually(fn -> exchange(request) != nil end)
-      Process.exit(controller.signal.pid, :kill)
+      Signals.exit_process(controller.signal)
       assert await_fetch(task) == {:error, :aborted}
     end
   end

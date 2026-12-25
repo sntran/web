@@ -14,8 +14,8 @@ defmodule Web.AbortSignalAnyTest do
 
   alias Web.AbortController
   alias Web.AbortSignal
-  alias Web.AbortSignal.Reasons
   alias Web.EventTarget
+  alias Web.Test.LazyProcess
   alias Web.Test.Signals
 
   # The sources, the sequence of their aborts, the sequence of the list of
@@ -85,16 +85,13 @@ defmodule Web.AbortSignalAnyTest do
         nil ->
           refute AbortSignal.aborted?(signal)
 
-          # The signal depends on each root source one time. The field
-          # `lazy` is private: it keeps the root sources.
-          {_sequence, sources} = signal.lazy
-
-          assert Enum.sort(Enum.map(sources, & &1.pid)) ==
-                   Enum.sort(Enum.map(controllers, & &1.signal.pid))
+          # The signal depends on each root source one time.
+          assert Enum.sort(AbortSignal.__sources__(signal)) ==
+                   Enum.sort(Enum.map(controllers, & &1.signal))
 
           if data.listener do
             for controller <- controllers do
-              assert [_dependent] = Signals.dependents(controller.signal.pid)
+              assert [_dependent] = Signals.dependents(controller.signal)
             end
           end
 
@@ -113,6 +110,28 @@ defmodule Web.AbortSignalAnyTest do
     end
   end
 
+  # With a different sequence for each signal, two aborts at the same time
+  # could wait for each other: see the bug "unsorted_adds" of
+  # `tla/LazyAny.tla`.
+  test "the process of a signal adds itself to its sources in the same sequence for each list" do
+    {:ok, added} = Agent.start_link(fn -> [] end)
+    sources = for _source <- 1..4, do: AbortController.new().signal
+
+    for source <- sources do
+      Signals.fake_process(source, fn {:add_dependent, _pid, _key, _sequence} ->
+        Agent.update(added, &[source.ref | &1])
+      end)
+    end
+
+    for list <- [sources, Enum.reverse(sources)] do
+      {:ok, subscription} = AbortSignal.subscribe(AbortSignal.any(list))
+      assert Agent.get_and_update(added, &{Enum.reverse(&1), []}) == Enum.sort(refs(sources))
+      :ok = AbortSignal.unsubscribe(subscription)
+    end
+  end
+
+  defp refs(signals), do: Enum.map(signals, & &1.ref)
+
   test "a fetch with a signal of any/1 rejects with the reason of the first abort" do
     [first, second] = [AbortController.new(), AbortController.new()]
     signal = AbortSignal.any([first.signal, second.signal])
@@ -122,7 +141,7 @@ defmodule Web.AbortSignalAnyTest do
     # The check of the fetch reads the sources, with no process.
     assert catch_throw(AbortSignal.check!(signal)) == {:abort, :second}
     assert catch_exit(Web.await(Web.fetch("https://example.com/", signal: signal))) == :second
-    assert AbortSignal.__listener_pid__(signal) == nil
+    assert LazyProcess.whereis(signal) == nil
   end
 
   describe "sources on a different node" do
@@ -141,18 +160,17 @@ defmodule Web.AbortSignalAnyTest do
       signal = AbortSignal.any([first.signal, second.signal])
       test = self()
       EventTarget.add_event_listener(signal, "abort", fn -> send(test, :event) end)
-      pid = AbortSignal.__listener_pid__(signal)
+      {:ok, subscription} = AbortSignal.subscribe(signal)
       refute AbortSignal.aborted?(signal)
 
-      # The store of this node has no reason of the sources: the process
-      # takes the reason of the source that marks it.
+      # The process of the signal does not read the sources: it takes the
+      # reason of the source that marks it.
       :ok = AbortController.abort(second, :why)
       assert_received :event
-      assert Reasons.get(signal.ref, pid) == :why
+      assert AbortSignal.receive_abort(subscription, 0, true) == {:error, :aborted, :why}
       assert AbortSignal.aborted?(signal)
 
-      # The process of the source stopped: a read of the source reads the
-      # store of its node.
+      # A read of a source reads its state on its node.
       assert AbortSignal.reason(second.signal) == :why
       assert AbortSignal.reason(signal) == :why
 

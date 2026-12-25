@@ -385,33 +385,26 @@ defmodule Web.Internal.EventTarget.Listeners do
   # the process that adds the listener to remove the new algorithm.
   #
   # The read finds each abort that comes before the add, for a signal on
-  # this node. The abort marks the signal before an abort algorithm runs:
-  # in one request to the process of the signal, `mark/3` of
-  # `Web.AbortSignal` puts the row of the reason in the store of the
-  # reasons, and then gives the algorithms to the process that runs them.
-  # The abort of a source marks the source, and then each lazy signal that
-  # depends on it: the algorithms of a lazy signal run after the mark of
-  # its source, and the read of a lazy signal reads its sources. The
+  # this node. The abort changes the state of the signal before the process
+  # of the signal gives its algorithms to the process that runs them. The
+  # algorithms of a signal that depends on others run after the state of its
+  # source changed, and the read of such a signal reads its sources. The
   # algorithm of a listener removes the listener with a request to the
   # process of the target, and the read and the add are in one request of
   # that process. Thus:
   #
-  #   * when the process of the target does the add before the mark, the
-  #     request of the algorithm comes after the mark, thus after the add,
-  #     and removes the listener;
+  #   * when the process of the target does the add before the change of the
+  #     state, the request of the algorithm comes after that change, thus
+  #     after the add, and removes the listener;
   #   * when the process of the target does the request of the algorithm
   #     first (the list has no listener with its token, and the request
-  #     changes nothing), the mark is in the store at the add: the read
-  #     finds it, and the list adds no listener.
+  #     changes nothing), the state changed before the add: the read finds
+  #     the abort, and the list adds no listener.
   #
-  # A signal whose process stopped with no abort, for example a process
-  # that was killed, reads as aborted, and runs no algorithm. Thus the list
-  # adds no listener for it. A listener that the list has at the stop
-  # stays: no algorithm removes it. The read needs the store of the
-  # reasons, thus the application `:web` must run, as for
-  # `Web.AbortSignal.aborted?/1`.
+  # A process of a signal that was killed runs no algorithm: a listener that
+  # the list has at that time stays.
   #
-  # A signal on a different node, and a lazy signal with a source on a
+  # A signal on a different node, and a signal with a source on a
   # different node, need a call for the read: the answer of the read is
   # `:unknown`, and the list adds the listener. Then only the second read
   # of the process that adds the listener removes it after an abort that

@@ -6,6 +6,7 @@ defmodule Web.WebSocketStreamTest do
   alias Web.Internal.WebSocket, as: Engine
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultReader, as: Reader
+  alias Web.Test.LazyProcess
   alias Web.Test.Signals
   alias Web.TestWebSocketServer, as: Server
   alias Web.WebSocketError
@@ -182,12 +183,16 @@ defmodule Web.WebSocketStreamTest do
   # The number of algorithms of the signal, when the signal handled the
   # casts of the engine.
   defp algorithms(signal, expected, attempts) do
-    size = :gb_trees.size(:sys.get_state(signal.pid).algorithms)
+    size = algorithm_count(LazyProcess.state(signal))
 
     if size != expected and attempts > 0,
       do: algorithms(signal, expected, attempts - 1),
       else: size
   end
+
+  # A signal with no algorithm has no process.
+  defp algorithm_count(nil), do: 0
+  defp algorithm_count(state), do: :gb_trees.size(state.algorithms)
 
   describe "the readable side" do
     test "gives one chunk for each message", %{url: url} do

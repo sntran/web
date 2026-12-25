@@ -15,6 +15,7 @@ defmodule Web.PipeRulesTest do
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultController, as: Source
   alias Web.Test.Poll
+  alias Web.Test.Signals
   alias Web.Test.StreamEngine
   alias Web.TypeError
   alias Web.WritableStream
@@ -565,7 +566,7 @@ defmodule Web.PipeRulesTest do
       pipe = ReadableStream.pipe_to(source, dest, signal: abort_controller.signal)
       waits_for_read(source)
 
-      Process.exit(abort_controller.signal.pid, :kill)
+      Signals.exit_process(abort_controller.signal)
       assert %Web.DOMException{name: "AbortError"} = rejection(pipe)
     end
 

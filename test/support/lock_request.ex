@@ -5,17 +5,26 @@ defmodule Web.Test.LockRequest do
   # test that runs the steps of the lock manager in its own process. Thus
   # the test controls the state, and counts the work of each step.
 
+  alias Web.AbortSignal
   alias Web.AsyncContext.Snapshot
   alias Web.Internal.LockManager
+  alias Web.Internal.SignalProcess
 
   @doc """
   A request of `owner` for the lock `name`. Its callback holds the lock
   until `owner` stops, and its promise functions do nothing. `options`
   replaces fields of the request, for example `mode: "shared"`, `client:`,
-  `signal:`, or `reject:`.
+  `signal:`, or `reject:`. The calling process is the lock manager: a signal
+  that is not aborted keeps its process for it.
   """
   @spec new(String.t(), pid(), keyword()) :: map()
   def new(name, owner, options \\ []) do
+    keeps =
+      for source <- AbortSignal.__sources__(options[:signal]) do
+        {:ok, pid, token} = SignalProcess.keep(source, self())
+        {source, pid, token}
+      end
+
     Map.merge(
       %{
         ref: make_ref(),
@@ -24,6 +33,7 @@ defmodule Web.Test.LockRequest do
         if_available: false,
         steal: false,
         signal: nil,
+        keeps: keeps,
         subscriptions: [],
         callback: fn _lock ->
           monitor = Process.monitor(owner)

@@ -275,7 +275,9 @@ defmodule Web.Platform.TestTest do
   defp await_acquires(_governor, 0), do: :ok
 
   defp await_acquires(governor, count) do
-    assert_receive {:trace, ^governor, :receive, {:"$gen_cast", {:acquire, _, _, _, _}}}, 5_000
+    assert_receive {:trace, ^governor, :receive, {:"$gen_call", _from, {:acquire, _acquisition}}},
+                   5_000
+
     await_acquires(governor, count - 1)
   end
 

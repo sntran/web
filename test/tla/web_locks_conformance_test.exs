@@ -26,6 +26,7 @@ defmodule Web.TLA.WebLocksConformanceTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  alias Web.Test.LazyProcess
   alias Web.Test.Signals
   alias Web.Test.SpecModel
 
@@ -148,10 +149,7 @@ defmodule Web.TLA.WebLocksConformanceTest do
     clients = Map.new(["c1", "c2"], &{&1, spawn(fn -> receive(do: (:stop -> :ok)) end)})
     controller = Web.AbortController.new()
 
-    signal =
-      if config == @silent,
-        do: %Web.AbortSignal{pid: spawn(&silent_signal/0), ref: make_ref()},
-        else: controller.signal
+    silent = if config == @silent, do: silent_process(controller.signal)
 
     # A callback process, and a client, is a request when the mode and the
     # client tell it.
@@ -167,7 +165,8 @@ defmodule Web.TLA.WebLocksConformanceTest do
       config: config,
       clients: clients,
       controller: controller,
-      signal: signal,
+      signal: controller.signal,
+      silent: silent,
       ids: ids,
       promises: %{},
       pids: %{}
@@ -177,7 +176,7 @@ defmodule Web.TLA.WebLocksConformanceTest do
   # The stop of the clients ends each request of the run: the lock manager
   # then keeps no request and no monitor of the run.
   defp stop_system(system) do
-    if system.signal != system.controller.signal, do: Process.exit(system.signal.pid, :kill)
+    if system.silent, do: Process.exit(system.silent, :kill)
     Enum.each(system.clients, fn {_c, pid} -> Process.exit(pid, :kill) end)
     Enum.each(system.pids, fn {_r, {pid, _monitor}} -> Process.exit(pid, :kill) end)
     clients = Map.values(system.clients)
@@ -371,19 +370,21 @@ defmodule Web.TLA.WebLocksConformanceTest do
     assert kind(Web.Promise.wait(system.promises[r])) == expected
   end
 
-  # The process of a signal that answers the check of a calling process,
-  # and does not answer the subscription of the lock manager.
-  defp silent_signal do
-    receive do
-      {:"$gen_call", {pid, _tag} = from, :subscribe} ->
-        if pid != Process.whereis(Web.Internal.LockManager),
-          do: GenServer.reply(from, {:ok, make_ref()})
+  # A process of the signal that answers the keep of a calling process, and
+  # does not answer the subscription of the lock manager.
+  defp silent_process(signal) do
+    pid = Signals.register_process(signal, &silent_loop/0)
+    Process.unlink(pid)
+    pid
+  end
 
-      _other ->
-        :ok
+  defp silent_loop do
+    receive do
+      {:"$gen_call", from, {:keep, _keeper, _token}} -> GenServer.reply(from, :ok)
+      _other -> :ok
     end
 
-    silent_signal()
+    silent_loop()
   end
 
   defp kind({:fulfilled, _value}), do: "fulfilled"
@@ -403,9 +404,9 @@ defmodule Web.TLA.WebLocksConformanceTest do
 
   # The specification has the subscription of the lock manager at the
   # process of the real signal, until the signal aborts: the process of an
-  # aborted signal stops. The fake signal of `@silent` has no subscriber.
+  # aborted signal stops. The process of `@silent` has no subscriber.
   defp subscribed(model, system) do
-    if system.signal == system.controller.signal and
+    if system.silent == nil and
          SpecModel.get(model, "aborted")["r1"] == false,
        do: SpecModel.get(model, "sub")["r1"]
   end
@@ -420,13 +421,15 @@ defmodule Web.TLA.WebLocksConformanceTest do
       pending: pending |> Enum.filter(&(&1.name == system.name)) |> Enum.map(id),
       shared: state.held |> Map.get(system.name, %{shared: 0}) |> Map.fetch!(:shared),
       known: Map.new(system.clients, fn {c, pid} -> {c, known(state, pid, system.ids)} end),
-      subscribed: if(subscribed != nil, do: subscriber?(system.signal.pid))
+      subscribed: if(subscribed != nil, do: subscriber?(system.signal))
     }
   end
 
-  defp subscriber?(signal_pid) do
+  # A signal with no process has no subscriber.
+  defp subscriber?(signal) do
     manager = Process.whereis(Web.Internal.LockManager)
-    is_map_key(:sys.get_state(signal_pid).subscribers, manager)
+    state = LazyProcess.state(signal)
+    state != nil and is_map_key(state.subscribers, manager)
   end
 
   # The requests that the lock manager keeps for the client `pid`, as the

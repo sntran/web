@@ -5,8 +5,10 @@
 (* lifetime of the signal.                                                 *)
 (*                                                                          *)
 (* The steps run in the process that aborts, the caller:                   *)
-(*   1. Mark: the process of the signal marks the signal and the dependent  *)
-(*      signal aborted, and gives the abort algorithms to the caller.       *)
+(*   1. Mark: the state of the signal changes. The process of the signal    *)
+(*      marks itself and the process of the dependent signal, and gives the *)
+(*      abort algorithms to the caller. AbortSignal.tla has the parts of    *)
+(*      this step.                                                          *)
 (*   2. The caller runs the abort algorithms.                               *)
 (*   3. The caller fires the event "abort" at the signal, then at the       *)
 (*      dependent signal. The process of each signal answers the requests   *)
@@ -16,6 +18,10 @@
 (* process does steps 2 to 4. When the process that does the steps stops,  *)
 (* for example in a listener, the processes of the signals stop. A second  *)
 (* abort finds the signal aborted, and does nothing.                       *)
+(*                                                                          *)
+(* A signal has a process only while something waits for its abort. In the  *)
+(* model, a subscriber that is not in the variables waits: thus the process *)
+(* of the signal runs from the start.                                       *)
 (*                                                                          *)
 (* The constant Bug is "none" for the design. Each other value removes one  *)
 (* rule of the design.                                                      *)
@@ -60,8 +66,8 @@ Init ==
 InLog(e) == \E i \in 1..Len(log) : log[i] = e
 
 \* Before the abort: a client adds a listener and an abort algorithm, and
-\* AbortSignal.any/1 makes a signal that depends on the signal. That signal
-\* can stop with no abort, when its maker stopped.
+\* a signal of AbortSignal.any/1 that depends on the signal gets a process.
+\* That process can stop with no abort, when nothing waits for it.
 AddListener ==
     /\ caller = "idle" /\ ~listener
     /\ listener' = TRUE

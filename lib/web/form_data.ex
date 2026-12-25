@@ -1610,7 +1610,7 @@ defmodule Web.FormData do
             type: :token,
             token: make_ref(),
             aborted: true,
-            reason: AbortSignal.reason(signal) || AbortSignal.default_reason()
+            reason: AbortSignal.__end_reason__(signal)
           }
       end
     end

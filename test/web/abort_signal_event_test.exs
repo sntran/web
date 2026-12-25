@@ -8,6 +8,8 @@ defmodule Web.AbortSignalEventTest do
   alias Web.AbortSignal
   alias Web.Event
   alias Web.EventTarget
+  alias Web.Internal.LazyStream
+  alias Web.Test.LazyProcess
   alias Web.Test.Poll
   alias Web.Test.Signals
   alias Web.Test.StreamEngine
@@ -43,11 +45,11 @@ defmodule Web.AbortSignalEventTest do
 
     :ok = AbortController.abort(controller, :why)
     assert_received {:listener, "abort", ^signal, true, :why}
+    assert LazyProcess.await_stop(signal) == :ok
 
-    # A second abort fires no event, and the process of the signal stops.
+    # A second abort fires no event.
     :ok = AbortController.abort(controller, :again)
     refute_received {:listener, _type, _target, _trusted, _reason}
-    assert_down(signal.pid)
   end
 
   test "onabort/2 sets and removes the event handler, in its place among the listeners" do
@@ -112,7 +114,10 @@ defmodule Web.AbortSignalEventTest do
         AbortSignal.aborted?(signal),
         AbortSignal.reason(signal),
         AbortSignal.__add_algorithm__(signal, {Kernel, :send, [me, :algorithm]}, me, make_ref()),
-        GenServer.call(signal.pid, {:add_dependent, AbortController.new().signal, make_ref()})
+        GenServer.call(
+          LazyProcess.whereis(signal),
+          {:add_dependent, self(), make_ref(), 1}
+        )
       })
     end)
 
@@ -180,7 +185,7 @@ defmodule Web.AbortSignalEventTest do
     {pid, monitor} = spawn_monitor(fn -> AbortController.abort(controller, :why) end)
     assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
 
-    assert_down(signal.pid)
+    assert LazyProcess.await_stop(signal) == :ok
     assert AbortSignal.reason(signal) == :why
   end
 
@@ -240,7 +245,8 @@ defmodule Web.AbortSignalEventTest do
 
     # A controller whose signal has no process changes nothing.
     controller = %AbortController{signal: AbortSignal.abort()}
-    assert AbortSignal.__signal_abort_later__(controller, :x) == :ok
+    monitor = AbortSignal.__signal_abort_later__(controller, :x)
+    assert_receive {:DOWN, ^monitor, :process, _pid, :normal}
     assert AbortSignal.__signal_abort__(controller, :x) == :ok
   end
 
@@ -270,16 +276,15 @@ defmodule Web.AbortSignalEventTest do
       controller = AbortController.new()
       first = AbortSignal.any([controller.signal, controller.signal])
       second = AbortSignal.any([first])
-      assert {_sequence, [source]} = second.lazy
-      assert source == controller.signal
+      assert AbortSignal.__sources__(second) == [controller.signal]
 
       # The processes start in the reverse sequence: the source keeps them
       # in the sequence in which the signals were made.
       listen(second, :second)
       listen(first, :first)
 
-      assert Signals.dependents(controller.signal.pid) |> Enum.map(& &1.ref) ==
-               [first.ref, second.ref]
+      assert Signals.dependents(controller.signal) ==
+               Enum.map([first, second], &LazyProcess.whereis/1)
     end
 
     test "a reentrant abort of a second source does not abort the dependent signal again" do
@@ -298,30 +303,30 @@ defmodule Web.AbortSignalEventTest do
       assert AbortSignal.reason(signal) == :first
     end
 
-    # The process of a lazy signal starts for a listener. A source that
+    # The process of a signal starts for a listener. A source that
     # aborted gives its answer to the start: the process stops, and the
     # listener is not added.
     test "a process of the signal that finds a source aborted at its start stops" do
-      source = %AbortSignal{pid: spawn_link(fn -> fake_source({:aborted, :late}) end)}
+      source = AbortController.new().signal
+      _pid = Signals.fake_process(source, &fake_source(&1, {:aborted, :late}))
       signal = AbortSignal.any([source, AbortController.new().signal])
 
       listen(signal, :signal)
-      assert AbortSignal.__listener_pid__(signal) == nil
+      assert LazyProcess.whereis(signal) == nil
       assert AbortSignal.subscribe(signal) == {:error, :aborted}
     end
 
-    test "a source that stops at the start of the process of the signal aborts the signal" do
-      source = %AbortSignal{pid: spawn(fn -> fake_source(:stop) end), ref: make_ref()}
+    test "a process of a source that stops at the start of the process of the signal" do
+      source = AbortController.new().signal
+      pid = Signals.fake_process(source, &fake_source(&1, :stop))
       signal = AbortSignal.any([source, AbortController.new().signal])
-      # The source stops on the call of the process of the signal, not on a
-      # signal of the test.
-      monitor = Signals.monitor(source.pid)
+      monitor = Signals.monitor(pid)
 
-      listen(signal, :signal)
+      # Nothing can tell the signal the abort of the source: the operation
+      # ends as for an aborted signal.
+      assert AbortSignal.subscribe(signal) == {:error, :aborted}
       assert_receive {:DOWN, ^monitor, :process, _pid, :normal}
-      assert AbortSignal.__listener_pid__(signal) == nil
-      assert AbortSignal.aborted?(signal)
-      assert %Web.DOMException{name: "AbortError"} = AbortSignal.reason(signal)
+      assert LazyProcess.whereis(signal) == nil
     end
 
     test "a dependent signal that stopped before the abort of its source" do
@@ -330,82 +335,63 @@ defmodule Web.AbortSignalEventTest do
       dependent = AbortSignal.any([source])
       listen(dependent, :dependent)
       listen(source, :source)
+      pid = LazyProcess.whereis(source)
 
       # The source gets the abort before the stop of the dependent signal:
       # it asks the dependent signal, which stopped, to abort. The source is
       # suspended: no message tells the test that a message is in its queue.
-      :erlang.suspend_process(source.pid)
+      # The messages of the abort are the message of the store and the
+      # request of the aborter.
+      :erlang.suspend_process(pid)
       aborter = spawn(fn -> AbortController.abort(controller) end)
 
-      Poll.eventually(fn -> queue_length(source.pid) == 1 end,
+      Poll.eventually(fn -> queue_length(pid) == 2 end,
         message: "the abort is not in the queue of the source"
       )
 
-      Process.exit(AbortSignal.__listener_pid__(dependent), :kill)
+      Process.exit(LazyProcess.whereis(dependent), :kill)
 
-      Poll.eventually(fn -> queue_length(source.pid) == 2 end,
+      Poll.eventually(fn -> queue_length(pid) == 3 end,
         message: "the stop of the dependent signal is not in the queue of the source"
       )
 
       monitor = Signals.monitor(aborter)
-      :erlang.resume_process(source.pid)
+      :erlang.resume_process(pid)
 
       assert_receive {:DOWN, ^monitor, :process, ^aborter, :normal}
       assert AbortSignal.aborted?(source)
     end
-
-    test "a source whose process stopped gives an aborted signal" do
-      source = %AbortSignal{pid: spawn(fn -> :ok end), ref: make_ref()}
-      monitor = Process.monitor(source.pid)
-      assert_receive {:DOWN, ^monitor, :process, _pid, _reason}
-      signal = AbortSignal.any([AbortController.new().signal, source])
-
-      assert signal.aborted
-      assert %Web.DOMException{name: "AbortError"} = signal.reason
-    end
   end
 
   describe "AbortSignal.timeout/1" do
-    # The times of these timeouts are long: the test sends the message of a
-    # timer to the server of the timeouts itself. Thus no time limit is in
-    # the test.
+    # A test adds its listeners before this time ends.
+    @time 200
+
     test "a new process runs the listeners, in the sequence of the end times" do
       test = self()
-      first = AbortSignal.timeout(1_000_000)
-      second = AbortSignal.timeout(1_000_000)
-      longer = AbortSignal.timeout(2_000_000)
-      shorter = AbortSignal.timeout(500_000)
+      longer = AbortSignal.timeout(1_000_000)
+      [first, second] = for _ <- 1..2, do: AbortSignal.timeout(@time + 20)
+      shorter = AbortSignal.timeout(@time)
 
-      for {name, signal} <- [first: first, second: second, shorter: shorter] do
+      # The listeners are added in a different sequence.
+      for {name, signal} <- [second: second, first: first, shorter: shorter, longer: longer] do
         EventTarget.add_event_listener(signal, "abort", fn ->
-          send(test, {name, self()})
+          send(test, {name, self(), AbortSignal.reason(signal).name})
         end)
       end
 
-      # A timeout that started later, with an earlier end time, does not
-      # wait for the earlier timeouts.
-      end_timeout(shorter)
-      assert_receive {:shorter, _runner}
+      for name <- [:shorter, :first, :second] do
+        assert_receive {next, runner, "TimeoutError"}, 2_000
+        assert next == name
+        assert runner != test
+      end
 
-      # The time of the second timeout ended, but the first timeout with
-      # the same time did not abort yet: the second one waits for it.
-      end_timeout(second)
-      refute AbortSignal.aborted?(second)
-
-      end_timeout(first)
-      assert_receive {:first, first_runner}
-      assert_receive {:second, second_runner}
-      refute first_runner in [test, first.pid]
-      refute second_runner in [test, second.pid]
-      assert AbortSignal.reason(first).name == "TimeoutError"
       refute AbortSignal.aborted?(longer)
-      Process.exit(longer.pid, :kill)
     end
 
     test "a timeout waits until the listeners of the timeout before it returned" do
       test = self()
-      first = AbortSignal.timeout(1_000_000)
-      second = AbortSignal.timeout(1_000_000)
+      [first, second] = for _ <- 1..2, do: AbortSignal.timeout(@time)
 
       EventTarget.add_event_listener(first, "abort", fn ->
         send(test, {:first, self()})
@@ -416,47 +402,87 @@ defmodule Web.AbortSignalEventTest do
       end)
 
       EventTarget.add_event_listener(second, "abort", fn -> send(test, :second) end)
+      server = server()
 
-      end_timeout(first)
-      assert_receive {:first, runner}
-      end_timeout(second)
+      # The time of the second timeout ended, and its listener waits.
+      assert_receive {:first, runner}, 2_000
+      Poll.eventually(fn -> ended_timeouts(server) == 1 end)
       refute_received :second
-      refute AbortSignal.aborted?(second)
 
       send(runner, :continue)
-      assert_receive :second
+      assert_receive :second, 2_000
+      assert_down(server)
     end
 
-    test "a timeout does not wait for a signal that stopped with no abort" do
+    test "a timeout does not wait for a signal whose listener left" do
       test = self()
-      first = AbortSignal.timeout(1_000_000)
-      second = AbortSignal.timeout(1_000_000)
+      listener = fn -> send(test, :first) end
+      [first, second] = for _ <- 1..2, do: AbortSignal.timeout(@time)
+      EventTarget.add_event_listener(first, "abort", listener)
       EventTarget.add_event_listener(second, "abort", fn -> send(test, :second) end)
 
-      end_timeout(second)
-      refute_received :second
-      Process.exit(first.pid, :kill)
-      assert_receive :second
+      # The server gets the end of the times, and then the stop of the
+      # process of the first signal.
+      server = server()
+      :ok = :sys.suspend(server)
+      EventTarget.remove_event_listener(first, "abort", listener)
+      assert LazyProcess.await_stop(first) == :ok
+      Poll.eventually(fn -> queue_length(server) == 3 end)
+      :ok = :sys.resume(server)
+
+      assert_receive :second, 2_000
+      refute_received :first
+    end
+
+    test "a signal can get a new process before the server knows the stop of the old one" do
+      test = self()
+      listener = fn -> send(test, :old) end
+      signal = AbortSignal.timeout(@time)
+      other = AbortSignal.timeout(1_000_000)
+      for one <- [signal, other], do: EventTarget.add_event_listener(one, "abort", listener)
+
+      server = server()
+      :ok = :sys.suspend(server)
+      EventTarget.remove_event_listener(signal, "abort", listener)
+      assert LazyProcess.await_stop(signal) == :ok
+
+      task =
+        Task.async(fn ->
+          EventTarget.add_event_listener(signal, "abort", fn -> send(test, :new) end)
+
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+      Poll.eventually(fn -> queue_length(server) == 2 end)
+      :ok = :sys.resume(server)
+      assert_receive :new, 2_000
+      refute_received :old
+      send(task.pid, :stop)
+      Task.await(task)
     end
 
     test "the timers end in the sequence of their end times" do
       test = self()
 
-      for {name, ms} <- [later: 20, first: 0, second: 0] do
-        signal = AbortSignal.timeout(ms)
+      for {name, ms} <- [later: 30, first: 0, second: 0] do
+        signal = AbortSignal.timeout(@time + ms)
         EventTarget.add_event_listener(signal, "abort", fn -> send(test, name) end)
       end
 
-      assert_receive :first
-      assert_receive :second
+      assert_receive :first, 2_000
+      assert_receive :second, 2_000
       refute_received :later
-      assert_receive :later
+      assert_receive :later, 2_000
     end
 
     test "a timeout does not end before its time" do
       test = self()
 
-      for ms <- [0, 1, 2, 3, 5, 8] do
+      times = for ms <- [0, 1, 2, 3, 5, 8], do: @time + ms
+
+      for ms <- times do
         start = System.monotonic_time()
         signal = AbortSignal.timeout(ms)
 
@@ -465,22 +491,54 @@ defmodule Web.AbortSignalEventTest do
         end)
       end
 
-      for ms <- [0, 1, 2, 3, 5, 8] do
-        assert_receive {:ended, ^ms, elapsed}
+      for ms <- times do
+        assert_receive {:ended, ^ms, elapsed}, 2_000
         assert elapsed >= System.convert_time_unit(ms, :millisecond, :native)
       end
     end
 
-    test "the server stops with no timeout, and the next timeout starts a new one" do
-      signal = AbortSignal.timeout(0)
-      server = server()
-      assert_down(server)
-      assert AbortSignal.aborted?(signal)
+    test "the server runs only while a signal with a listener waits" do
+      listener = fn -> :ok end
+      signal = AbortSignal.timeout(1_000_000)
+      assert server() == nil
 
+      servers =
+        for _ <- 1..2 do
+          EventTarget.add_event_listener(signal, "abort", listener)
+          server = server()
+          EventTarget.remove_event_listener(signal, "abort", listener)
+          assert LazyProcess.await_stop(signal) == :ok
+          assert_down(server)
+          server
+        end
+
+      assert [_first, _second] = Enum.uniq(servers)
+      refute AbortSignal.aborted?(signal)
+    end
+
+    test "a time of 0 gives a signal that is aborted" do
       signal = AbortSignal.timeout(0)
-      assert server() != server
-      assert_down(server())
-      assert AbortSignal.aborted?(signal)
+      Poll.eventually(fn -> AbortSignal.aborted?(signal) end)
+      listen(signal, :late)
+      assert LazyProcess.whereis(signal) == nil
+      refute_received {:late, _type, _target, _trusted, _reason}
+    end
+
+    test "a listener writes to the group leader of the process that added it" do
+      {:ok, device} = StringIO.open("")
+      test = self()
+
+      spawn(fn ->
+        Process.group_leader(self(), device)
+        signal = AbortSignal.timeout(@time)
+        EventTarget.add_event_listener(signal, "abort", fn -> IO.write("in the listener") end)
+        {:ok, subscription} = AbortSignal.subscribe(signal)
+        {:error, :aborted, _reason} = AbortSignal.receive_abort(subscription, 2_000, true)
+        send(test, {:aborted, LazyProcess.await_stop(signal)})
+      end)
+
+      assert_receive {:aborted, :ok}, 2_000
+      assert StringIO.contents(device) == {"", "in the listener"}
     end
 
     test "the timeouts of a process do not wait for the timeouts of a different process" do
@@ -488,7 +546,7 @@ defmodule Web.AbortSignalEventTest do
 
       {other, _signal} =
         spawn_with_result(fn ->
-          signal = AbortSignal.timeout(0)
+          signal = AbortSignal.timeout(@time)
 
           EventTarget.add_event_listener(signal, "abort", fn ->
             send(test, {:other, self()})
@@ -499,32 +557,25 @@ defmodule Web.AbortSignalEventTest do
           end)
         end)
 
-      assert_receive {:other, runner}
-      signal = AbortSignal.timeout(0)
+      assert_receive {:other, runner}, 2_000
+      signal = AbortSignal.timeout(@time)
       EventTarget.add_event_listener(signal, "abort", fn -> send(test, :mine) end)
-      assert_receive :mine
+      assert_receive :mine, 2_000
       send(runner, :continue)
       Process.exit(other, :kill)
     end
   end
 
-  defp server, do: Process.get({Web.Internal.AbortTimeouts, :server})
+  # The server of the timeouts of this process.
+  defp server, do: LazyStream.whereis({Web.Internal.AbortTimeouts, self()})
 
-  # The time of the timeout of the signal ended: the test sends the message
-  # of its timer to the server, and waits until the server handled it.
-  defp end_timeout(signal) do
-    server = server()
-
-    {_key, timeout} =
-      server
-      |> :sys.get_state()
-      |> Map.fetch!(:timeouts)
-      |> :gb_trees.to_list()
-      |> Enum.find(fn {_key, timeout} -> timeout.controller.signal.pid == signal.pid end)
-
-    send(server, {:timeout, timeout.timer, :end})
-    _state = :sys.get_state(server)
-    :ok
+  # The count of the timeouts that ended, and whose listeners wait.
+  defp ended_timeouts(server) do
+    server
+    |> :sys.get_state()
+    |> Map.fetch!(:timeouts)
+    |> :gb_trees.values()
+    |> Enum.count(& &1.ended)
   end
 
   defp spawn_with_result(fun) do
@@ -548,23 +599,6 @@ defmodule Web.AbortSignalEventTest do
     length
   end
 
-  # A process with the role of the process of a source signal.
-  defp fake_source(add_dependent_reply) do
-    receive do
-      {:"$gen_call", from, :subscribe} ->
-        GenServer.reply(from, {:ok, make_ref()})
-        fake_source(add_dependent_reply)
-
-      {:"$gen_cast", {:unsubscribe, _pid, _token}} ->
-        fake_source(add_dependent_reply)
-
-      {:"$gen_call", _from, {:add_dependent, _signal, _key, _sequence}}
-      when add_dependent_reply == :stop ->
-        exit(:normal)
-
-      {:"$gen_call", from, {:add_dependent, _signal, _key, _sequence}} ->
-        GenServer.reply(from, add_dependent_reply)
-        fake_source(add_dependent_reply)
-    end
-  end
+  # The answers of a process with the role of the process of a source.
+  defp fake_source({:add_dependent, _pid, _key, _sequence}, reply), do: reply
 end

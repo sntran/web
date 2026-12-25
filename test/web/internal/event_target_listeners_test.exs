@@ -24,7 +24,7 @@ defmodule Web.Internal.EventTargetListenersTest do
   @callbacks [&__MODULE__.first/1, &__MODULE__.second/1]
 
   # The names of the signals of the adds with a handle: see `signals/0`.
-  @signals [:none, :live, :lazy, :remote, :aborted, :stopped, :lazy_aborted]
+  @signals [:none, :live, :lazy, :remote, :aborted, :aborted_flag, :lazy_aborted]
 
   # ---------------------------------------------------------------------------
   # The model
@@ -243,26 +243,21 @@ defmodule Web.Internal.EventTargetListenersTest do
   end
 
   # The signals of the adds with a handle, by name, and if each one aborted.
-  # A signal whose process stopped reads as aborted. A signal on a
-  # different node cannot be read with no message: the list adds its
-  # listener.
+  # A signal on a different node cannot be read with no message: the list
+  # adds its listener.
   defp signals do
     live = AbortController.new()
     source = AbortController.new()
     lazy_aborted = AbortSignal.any([live.signal, source.signal])
     :ok = AbortController.abort(source, :stop)
-    stopped = AbortController.new().signal
-    # `Process.alive?/1` returns after the exit signal of this process.
-    true = Process.exit(stopped.pid, :kill)
-    false = Process.alive?(stopped.pid)
 
     %{
       none: {nil, false},
       live: {live.signal, false},
       lazy: {AbortSignal.any([live.signal, AbortController.new().signal]), false},
-      remote: {%AbortSignal{pid: Signals.remote_pid(), ref: make_ref()}, false},
+      remote: {%{live.signal | ref: Signals.remote_ref()}, false},
       aborted: {AbortSignal.abort(:stop), true},
-      stopped: {stopped, true},
+      aborted_flag: {source.signal, true},
       lazy_aborted: {lazy_aborted, true}
     }
   end

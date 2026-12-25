@@ -14,10 +14,10 @@ if Code.ensure_loaded?(Plug.Conn) do
     #     exchange: all the messages of the exchange go to an alias of C. At
     #     the end, C removes the alias, and the messages that come after it
     #     have no effect.
-    #   * W, the watcher. It owns the signal of the request. When C stops
-    #     before the end of the exchange, or when C tells it, W aborts the
-    #     signal. The signal has a process only when the handler uses it for
-    #     more than a read: see `Web.Internal.SignalFlag`. The abort
+    #   * W, the watcher. It has the controller of the signal of the
+    #     request. When C stops before the end of the exchange, or when C
+    #     tells it, W aborts the signal. The signal has a process only when
+    #     something waits for the abort: see `Web.AbortSignal`. The abort
     #     listeners run in a new process: W runs no code of the user, thus it
     #     answers each message at once.
     #   * H, the handler process. It makes the request, and calls `fetch/2`.
@@ -42,6 +42,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     alias Plug.Conn
     alias Plug.Conn.WrapperError
     alias Web.AbortController
+    alias Web.AbortSignal
     alias Web.DOMException
     alias Web.ExtendableEvent
     alias Web.Internal.Address
@@ -49,7 +50,6 @@ if Code.ensure_loaded?(Plug.Conn) do
     alias Web.Internal.LazyStream
     alias Web.Internal.Lifetime
     alias Web.Internal.Secret
-    alias Web.Internal.SignalFlag
     alias Web.ReadableStream
     alias Web.ReadableStreamDefaultReader
     alias Web.TypeError
@@ -137,10 +137,11 @@ if Code.ensure_loaded?(Plug.Conn) do
       {init, conn} = request_init(conn, url)
       c = self()
       context = {[c | Process.get(:"$callers", [])], Logger.metadata()}
-      flag = SignalFlag.new()
-      h = spawn(fn -> handle(c, exchange, handler, init, flag, context) end)
+      controller = AbortController.new()
+      signal = controller.signal
+      h = spawn(fn -> handle(c, exchange, handler, init, signal, context) end)
       h_monitor = Process.monitor(h)
-      w = spawn(fn -> watch(c, h, exchange, flag, context) end)
+      w = spawn(fn -> watch(c, h, exchange, controller, context) end)
       send(h, {exchange, :start, w})
 
       %{
@@ -448,18 +449,16 @@ if Code.ensure_loaded?(Plug.Conn) do
     # W
     # -------------------------------------------------------------------------
 
-    # W is the owner of the signal of the request: see
-    # `Web.Internal.SignalFlag`. Most handlers do not use that signal: then
-    # it has no process.
+    # W has the controller of the signal of the request. Most handlers do not
+    # use that signal: then it has no process.
     #
     # The state of H: `:running`, `:idle` (it did all its work), `:stopping`
     # (W told it to stop), or `:stopped`.
-    defp watch(c, h, exchange, flag, context) do
+    defp watch(c, h, exchange, controller, context) do
       watch_loop(%{
         exchange: exchange,
         context: context,
-        flag: flag,
-        signal: SignalFlag.owner(flag),
+        controller: controller,
         c_monitor: Process.monitor(c),
         h: h,
         h_monitor: Process.monitor(h),
@@ -500,15 +499,9 @@ if Code.ensure_loaded?(Plug.Conn) do
     end
 
     defp watch_next(%{exchange: exchange, c_monitor: c_monitor, h_monitor: h_monitor} = w) do
-      %{listeners: listeners, promises: promises, flag: flag} = w
+      %{listeners: listeners, promises: promises} = w
 
       receive do
-        # A use of the signal that needs a process. No abort comes after the
-        # end of the exchange.
-        {^flag, :signal, reply} ->
-          open? = not (w.aborted or w.ended)
-          watch_loop(%{w | signal: SignalFlag.answer(w.signal, reply, open?)})
-
         {^exchange, :abort} ->
           w |> abort() |> watch_loop()
 
@@ -560,29 +553,21 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     defp watch_read(w, reply), do: %{w | read: reply}
 
-    # W sets the flag first: thus a listener of the abort reads the signal
-    # as aborted. A signal with no process has no listener. The abort
+    # The signal is aborted before W continues: thus the handler that finds
+    # the end of the exchange reads the signal as aborted. The abort
     # listeners run in a new process, with the context of C. The promises
     # that they make belong to H, as the promises of the handler: thus a
     # listener can give them to the event.
     defp abort(%{aborted: true} = w), do: w
 
-    defp abort(w) do
-      :ok = SignalFlag.set(w.signal)
-      run_listeners(%{w | aborted: true})
-    end
-
-    defp run_listeners(%{signal: %{controller: nil}} = w), do: w
-
-    defp run_listeners(%{signal: %{controller: controller}, context: context, h: h} = w) do
-      {_pid, monitor} =
-        spawn_monitor(fn ->
+    defp abort(%{context: context, h: h} = w) do
+      monitor =
+        AbortSignal.__signal_abort_later__(w.controller, DOMException.abort_error(), fn ->
           put_context(context)
           Web.Promise.put_owner(h)
-          AbortController.abort(controller)
         end)
 
-      %{w | listeners: monitor}
+      %{w | aborted: true, listeners: monitor}
     end
 
     # The event is active until W tells H to stop.
@@ -604,14 +589,14 @@ if Code.ensure_loaded?(Plug.Conn) do
     # -------------------------------------------------------------------------
 
     # When C stops before it starts H, the handler gets no call.
-    defp handle(c, exchange, handler, init, flag, context) do
+    defp handle(c, exchange, handler, init, signal, context) do
       c_monitor = Process.monitor(c)
 
       receive do
         {^exchange, :start, w} ->
           put_context(context)
           s = %{exchange: exchange, w: w, c_monitor: c_monitor}
-          handle(handler, init, SignalFlag.source(w, flag), s)
+          handle(handler, init, signal, s)
 
         {:DOWN, ^c_monitor, :process, _pid, _reason} ->
           :ok

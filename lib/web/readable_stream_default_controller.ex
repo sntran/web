@@ -1,14 +1,20 @@
 defmodule Web.ReadableStreamDefaultController do
   @moduledoc """
-  The interface passed to ReadableStream user-defined callbacks.
-  Reflects the WHATWG ReadableStreamDefaultController API.
+  The controller that the functions `start` and `pull` of the underlying
+  source of a `Web.ReadableStream` get, as `ReadableStreamDefaultController`
+  of the Streams Standard.
   """
   defstruct [:pid]
+
+  @typedoc "A controller. The field is private."
+  @type t :: %__MODULE__{pid: pid()}
 
   alias Web.ReadableStream
 
   @doc """
-  Enqueues a chunk into the stream's internal queue.
+  Puts a chunk in the queue of the stream, as `enqueue(chunk)` of the
+  Streams Standard. The chunk is optional: the default is `nil`, as
+  `undefined` in the Standard.
 
   ## Examples
 
@@ -21,39 +27,42 @@ defmodule Web.ReadableStreamDefaultController do
       iex> stream = Web.ReadableStream.new(source)
       iex> Enum.to_list(stream)
       ["data"]
+
+  Raises `Web.TypeError` when the stream has a close request, and when the
+  stream is closed or errored, as the Streams Standard specifies.
   """
-  def enqueue(%__MODULE__{pid: pid}, chunk) do
-    ReadableStream.enqueue(pid, chunk)
+  def enqueue(%_{pid: pid}, chunk \\ nil) do
+    ReadableStream.controller_enqueue(pid, chunk)
   end
 
   @doc """
-  Closes the stream.
+  Closes the stream, as `close()`. A reader reads the chunks in the queue
+  before the end.
 
-  Once closed, no more data can be enqueued.
+  After the close, `enqueue/2` raises `Web.TypeError`. Raises
+  `Web.TypeError` when the stream has a close request, and when the stream
+  is closed or errored, as the Streams Standard specifies.
   """
-  def close(%__MODULE__{pid: pid}) do
-    ReadableStream.close(pid)
+  def close(%_{pid: pid}) do
+    ReadableStream.controller_close(pid)
   end
 
   @doc """
-  Errors the stream with a reason.
+  Puts the stream in the errored state, as `error(e)`. The chunks in the
+  queue are discarded. The default reason is `nil`, as `undefined` in the
+  Streams Standard.
   """
-  def error(%__MODULE__{pid: pid}, reason) do
+  def error(%_{pid: pid}, reason \\ nil) do
     ReadableStream.error(pid, reason)
   end
 
-  @doc """
-  Blocks the calling process until the stream's readable queue has capacity.
-
-  Used by `TransformStream` implementations that produce multiple output chunks
-  per input to implement signal-driven (non-polling) backpressure. Returns `:ok`
-  immediately if capacity is already available, or parks the caller until a
-  reader drains the queue below the High-Water Mark.
-
-  If the stream is closed or errored the call also returns `:ok` so the
-  transform task can complete cleanly.
-  """
-  def wait_for_capacity(%__MODULE__{pid: pid}) do
+  @doc false
+  # Blocks the calling process until the queue of the stream has space: the
+  # backpressure of `Web.DecompressionStream`, which gives many chunks for
+  # one input chunk. Returns `:ok` at once when the queue has space, and
+  # also when the stream is closed or errored, thus the transform can
+  # complete.
+  def wait_for_capacity(%_{pid: pid}) do
     ref = make_ref()
     Web.Stream.control_cast(pid, {:register_enqueue_waiter, self(), ref})
 
@@ -67,21 +76,32 @@ defmodule Web.ReadableStreamDefaultController do
   end
 
   @doc """
-  Returns the desired size to fill the stream's internal queue.
+  Returns the desired size to fill the queue of the stream, as the
+  attribute `desiredSize`. It is `nil` for an errored stream, and 0 for a
+  closed stream.
+
+  The sizes add as doubles, as in the Streams Standard: a total above the
+  range of a double is Infinity, and the desired size is then
+  `:neg_infinity`. A high water mark of `:infinity` gives `:infinity`, or
+  `:nan` when the total is also Infinity.
 
   ## Examples
 
+  The function `start` runs in the process that makes the stream:
+
+      iex> test = self()
       iex> source = %{
       ...>   start: fn controller ->
-      ...>     # Desired size is positive by default
-      ...>     _size = Web.ReadableStreamDefaultController.desired_size(controller)
+      ...>     send(test, {:desired_size, Web.ReadableStreamDefaultController.desired_size(controller)})
       ...>   end
       ...> }
-      iex> _stream = Web.ReadableStream.new(source)
-      iex> :ok
-      :ok
+      iex> _stream = Web.ReadableStream.new(source, high_water_mark: 2)
+      iex> receive do
+      ...>   {:desired_size, size} -> size
+      ...> end
+      2
   """
-  def desired_size(%__MODULE__{pid: pid}) do
+  def desired_size(%_{pid: pid}) do
     ReadableStream.get_desired_size(pid)
   end
 end

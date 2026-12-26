@@ -1,0 +1,17 @@
+{
+  "harness": "OK",
+  "failures": {
+    "ML-KEM-1024 vector-based sampleCiphertext decapsulation": "library: :crypto cannot make an ML-KEM key from a seed",
+    "ML-KEM-512 vector-based sampleCiphertext decapsulation": "library: :crypto cannot make an ML-KEM key from a seed",
+    "ML-KEM-768 vector-based sampleCiphertext decapsulation": "library: :crypto cannot make an ML-KEM key from a seed",
+    "MLKEM1024-P384 encapsulateBits basic functionality": "library: no hybrid KEM, because :crypto cannot make an ML-KEM key from a seed",
+    "MLKEM1024-P384 encapsulateBits/decapsulateBits round-trip compatibility": "library: no hybrid KEM, because :crypto cannot make an ML-KEM key from a seed",
+    "MLKEM1024-P384 vector-based sampleCiphertext decapsulation": "library: no hybrid KEM, because :crypto cannot make an ML-KEM key from a seed",
+    "MLKEM768-P256 encapsulateBits basic functionality": "library: no hybrid KEM, because :crypto cannot make an ML-KEM key from a seed",
+    "MLKEM768-P256 encapsulateBits/decapsulateBits round-trip compatibility": "library: no hybrid KEM, because :crypto cannot make an ML-KEM key from a seed",
+    "MLKEM768-P256 vector-based sampleCiphertext decapsulation": "library: no hybrid KEM, because :crypto cannot make an ML-KEM key from a seed",
+    "MLKEM768-X25519 encapsulateBits basic functionality": "library: no hybrid KEM, because :crypto cannot make an ML-KEM key from a seed",
+    "MLKEM768-X25519 encapsulateBits/decapsulateBits round-trip compatibility": "library: no hybrid KEM, because :crypto cannot make an ML-KEM key from a seed",
+    "MLKEM768-X25519 vector-based sampleCiphertext decapsulation": "library: no hybrid KEM, because :crypto cannot make an ML-KEM key from a seed"
+  }
+}

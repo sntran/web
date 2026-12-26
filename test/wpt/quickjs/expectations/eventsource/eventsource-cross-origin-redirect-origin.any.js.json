@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "MessageEvent.origin is the origin of the final URL after a cross-origin redirect": "scope: a library has no document, thus no origin and no header Origin"
+  }
+}

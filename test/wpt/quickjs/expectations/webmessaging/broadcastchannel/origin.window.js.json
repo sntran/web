@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Serialization of BroadcastChannel origin": "runner: the document of a window file has only a title, thus no elements"
+  }
+}

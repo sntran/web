@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "[keepalive][iframe][load] mixed content redirect; setting up": "scope: a server runtime has no other window"
+  }
+}

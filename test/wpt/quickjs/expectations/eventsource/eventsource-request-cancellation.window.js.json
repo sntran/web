@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "EventSource: request cancellation": "runner: no event load, and no window.stop()"
+  }
+}

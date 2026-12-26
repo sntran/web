@@ -9,41 +9,63 @@ on:
 env:
   MIX_ENV: test
 
+# The jobs only read the repository. The token of each job thus has no
+# write permission. Each action has a full commit SHA, not a tag: a tag
+# can move to a different commit, but a commit SHA cannot. The comment
+# after the SHA gives the release. To update an action, change the SHA
+# and the comment together.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
+    # The oldest versions that the package accepts, and the newest ones.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - elixir: "1.19"
+            otp: "28"
+          - elixir: "1.20"
+            otp: "29"
+            newest: true
+
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Setup BEAM
-        uses: erlef/setup-beam@v1
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
-          elixir-version: "1.19"
-          otp-version: "28"
+          elixir-version: ${{ matrix.elixir }}
+          otp-version: ${{ matrix.otp }}
 
+      # Each job and each version has its own cache. Only the same key
+      # restores it: no `restore-keys`, thus no cache of a different
+      # `mix.lock`.
       - name: Cache dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: deps
-          key: ${{ runner.os }}-mix-deps-${{ hashFiles('mix.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-mix-deps-
+          key: ${{ runner.os }}-${{ github.job }}-otp${{ matrix.otp }}-elixir${{ matrix.elixir }}-mix-deps-${{ hashFiles('mix.lock') }}
 
       - name: Restore WPT cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: tmp/wpt_cache
-          key: ${{ runner.os }}-wpt-cache-${{ github.run_id }}
-          restore-keys: |
-            ${{ runner.os }}-wpt-cache-
+          key: ${{ runner.os }}-wpt-cache-${{ hashFiles('test/support/wpt.ex') }}
 
       - name: Install dependencies
         run: mix deps.get
 
+      # The format can be different between two versions of Elixir.
       - name: Check formatting
+        if: matrix.newest
         run: mix format --check-formatted
 
       - name: Static analysis
@@ -52,7 +74,83 @@ jobs:
       - name: Compile with warnings as errors
         run: mix compile --warnings-as-errors
 
+      - name: Test
+        if: ${{ !matrix.newest }}
+        run: mix test --warnings-as-errors
+
       - name: Test and coverage
+        if: matrix.newest
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: mix coveralls.github
+
+      # A link to a module or a function that does not exist gives a
+      # warning, and the warning stops the job.
+      - name: Documents
+        if: matrix.newest
+        env:
+          MIX_ENV: dev
+        run: mix docs --warnings-as-errors
+
+  # BEAM.com has Erlang/OTP and Elixir in one file, with OpenSSL 4. Its
+  # `:crypto` has ML-KEM and ML-DSA: the OpenSSL of the runner does not
+  # give them, thus only this job runs their tests. The job uses a release
+  # of BEAM.com with a fixed SHA-256. To use a different release, change
+  # the tag and the SHA-256 together.
+  beam-com:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      BEAM_COM_TAG: v0.1.0-rc.8
+      BEAM_COM_SHA256: 6f0898976b4c51b0e7d4079bc421072c82e3c8c6d0334eb7becc17a1787dbc72
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # The file is an APE file. `--assimilate` changes it into an ELF file
+      # of the runner: the kernel then starts it with no APE loader, and
+      # each link keeps its name (`mix`, `erl`, and the others).
+      - name: Setup BEAM.com
+        run: |
+          dir="$RUNNER_TEMP/beam.com"
+          mkdir -p "$dir/bin"
+          curl -fsSL --retry 5 -o "$dir/beam.com" \
+            "https://github.com/sntran/BEAM.com/releases/download/$BEAM_COM_TAG/beam.com"
+          echo "$BEAM_COM_SHA256  $dir/beam.com" | sha256sum --check --strict
+          sh "$dir/beam.com" --assimilate
+          chmod +x "$dir/beam.com"
+          for name in elixir erl iex mix epmd; do ln -s ../beam.com "$dir/bin/$name"; done
+          echo "$dir/bin" >> "$GITHUB_PATH"
+
+      - name: Install Hex and rebar3
+        run: |
+          mix local.hex --force
+          mix local.rebar --force
+          elixir --version
+
+      # The key has the job and the release of BEAM.com: see the job
+      # `test`.
+      - name: Cache dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: deps
+          key: ${{ runner.os }}-${{ github.job }}-${{ env.BEAM_COM_TAG }}-mix-deps-${{ hashFiles('mix.lock') }}
+
+      - name: Restore WPT cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: tmp/wpt_cache
+          key: ${{ runner.os }}-wpt-cache-${{ hashFiles('test/support/wpt.ex') }}
+
+      - name: Install dependencies
+        run: mix deps.get
+
+      - name: Compile with warnings as errors
+        run: mix compile --warnings-as-errors
+
+      - name: Test
+        run: mix test --warnings-as-errors

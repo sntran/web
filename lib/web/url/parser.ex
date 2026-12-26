@@ -1,25 +1,42 @@
 defmodule Web.URL.Parser do
   @moduledoc false
 
-  alias Web.URL.{Encoding, IP}
+  defguardp alpha?(char) when char in ?A..?Z or char in ?a..?z
+  defguardp upper?(char) when char in ?A..?Z
 
-  @special_schemes MapSet.new(["file", "ftp", "http", "https", "ws", "wss"])
+  alias Web.Internal.Ascii
+  alias Web.URL.{Encoding, IP, URIParser}
 
   @spec parse(String.t(), String.t() | map() | nil) :: {:ok, map()} | {:error, String.t()}
   def parse(input, base \\ nil) when is_binary(input) do
     source =
       input
       |> Encoding.trim_c0_whitespace()
-      |> Encoding.strip_ascii_tab_and_newline()
+      |> Encoding.strip_tab_newline()
 
-    do_parse(source, base)
+    with {:ok, base} <- parse_base(base) do
+      do_parse(source, base)
+    end
   end
+
+  # The URL Standard parses the text of the base first: a base that is not
+  # a valid URL is a failure. Thus the steps below get the serialization
+  # of a valid URL, for example "http://a.example/" for the base
+  # " HTTP://A.example".
+  defp parse_base(base) when is_binary(base) do
+    case Web.URL.parse(base) do
+      nil -> {:error, "Invalid base URL"}
+      url -> {:ok, url}
+    end
+  end
+
+  defp parse_base(base), do: {:ok, base}
 
   @spec parse!(String.t(), String.t() | map() | nil) :: map()
   def parse!(input, base \\ nil) do
     case parse(input, base) do
       {:ok, fields} -> fields
-      {:error, reason} -> raise ArgumentError, reason
+      {:error, reason} -> raise Web.TypeError, reason
     end
   end
 
@@ -28,9 +45,11 @@ defmodule Web.URL.Parser do
     scheme
     |> to_string()
     |> String.trim_trailing(":")
-    |> String.downcase()
-    |> then(&MapSet.member?(@special_schemes, &1))
+    |> Ascii.downcase()
+    |> special_name?()
   end
+
+  defp special_name?(name), do: name in ["file", "ftp", "http", "https", "ws", "wss"]
 
   defp do_parse("", base) when base != nil, do: build_relative("", base)
   defp do_parse("", _base), do: {:error, "Invalid URL"}
@@ -43,7 +62,11 @@ defmodule Web.URL.Parser do
     end
   end
 
-  defp build_absolute(source, scheme, rest, base) do
+  # The scheme is in lower case from here: the parser examines the input
+  # with the lower-case scheme. Before, an input such as "HTTP://host" lost
+  # its host, because a prefix "http:" was not found in it.
+  defp build_absolute(_source, scheme, rest, base) do
+    source = scheme <> ":" <> rest
     normalized = normalize_for_scheme(source, scheme)
     authority_present? = authority_present_in_input?(normalized)
     normalized_rest = String.replace_prefix(normalized, scheme <> ":", "")
@@ -66,32 +89,21 @@ defmodule Web.URL.Parser do
     end
   end
 
+  # An input with a special scheme, and a base. When the base has the same
+  # scheme, the URL Standard reads the rest of the input as a URL relative
+  # to the base: the file state for "file", and the special relative or
+  # authority state for each other special scheme. Thus the rest goes to
+  # the steps of an input with no scheme, which read it as a reference
+  # with no scheme: a second scheme in it is a part of the path. For
+  # example, "http:https://evil.example/" with the base
+  # "http://good.example/dir/" gives
+  # "http://good.example/dir/https://evil.example/".
   defp build_special_relative(rest, scheme, base) do
     base_href = href_from_base(base)
 
-    with {:ok, base_scheme, _rest} <- split_scheme(base_href),
-         true <- String.downcase(base_scheme) == String.downcase(scheme) do
-      if scheme == "file" and file_windows_drive_reference?(rest) do
-        build_file_drive_reference(rest, base_file_host(base_href))
-      else
-        normalized_base = normalize_for_scheme(base_href, base_scheme)
-        normalized_rest = Encoding.normalize_special_path_separators(rest, true)
-        merged = URI.merge(URI.parse(normalized_base), normalized_rest)
-
-        authority_present? =
-          Enum.any?([
-            not is_nil(merged.host),
-            not is_nil(merged.authority),
-            authority_present_in_input?(normalized_rest),
-            authority_present_in_input?(normalized_base)
-          ])
-
-        merged
-        |> build_fields(scheme, authority_present?, URI.to_string(merged))
-      end
-    else
-      _ ->
-        build_special_relative_fallback(rest, scheme)
+    case split_scheme(base_href) do
+      {:ok, ^scheme, _rest} -> build_relative(rest, base_href)
+      _other -> build_special_relative_fallback(rest, scheme)
     end
   end
 
@@ -107,7 +119,7 @@ defmodule Web.URL.Parser do
         build_empty_authority_fields("", scheme)
 
       _ ->
-        source |> URI.parse() |> build_fields(scheme, true, source)
+        source |> URIParser.parse() |> build_fields(scheme, true, source)
     end
   end
 
@@ -121,16 +133,15 @@ defmodule Web.URL.Parser do
 
     {:ok,
      %{
-       kind: :standard,
        protocol: protocol,
        username: "",
        password: "",
        hostname: "",
        port: "",
-       pathname: Encoding.percent_encode_non_ascii(pathname),
+       pathname: normalize_path("", protocol, pathname),
        search: normalized_search,
        fragment: normalized_fragment,
-       search_params: Web.URLSearchParams.new(normalized_search || ""),
+       search_params: Web.URLSearchParams.__parse__(normalized_search || ""),
        hash: hash_value(normalized_fragment),
        authority_present?: true,
        search_present?: search_present?,
@@ -160,7 +171,6 @@ defmodule Web.URL.Parser do
 
     {:ok,
      %{
-       kind: :standard,
        protocol: protocol,
        username: "",
        password: "",
@@ -169,7 +179,7 @@ defmodule Web.URL.Parser do
        pathname: normalized_pathname,
        search: normalized_search,
        fragment: normalized_fragment,
-       search_params: Web.URLSearchParams.new(normalized_search || ""),
+       search_params: Web.URLSearchParams.__parse__(normalized_search || ""),
        hash: hash_value(normalized_fragment),
        authority_present?: false,
        search_present?: search_present?,
@@ -190,20 +200,23 @@ defmodule Web.URL.Parser do
   defp split_scheme(<<?#, _rest::binary>>, _acc, _at_start), do: :error
   defp split_scheme(<<"\\", _rest::binary>>, _acc, _at_start), do: :error
 
-  defp split_scheme(<<char::utf8, rest::binary>>, acc, at_start) do
+  # A scheme is ASCII, thus the function examines bytes. A byte of a
+  # character that is not ASCII is not a scheme character.
+  defp split_scheme(<<char, rest::binary>>, acc, at_start) do
     if scheme_char?(char, at_start) do
-      split_scheme(rest, [String.downcase(<<char::utf8>>) | acc], false)
+      split_scheme(rest, [lower(char) | acc], false)
     else
       :error
     end
   end
 
-  defp scheme_char?(char, true) do
-    (char >= ?a and char <= ?z) or (char >= ?A and char <= ?Z)
-  end
+  defp lower(char) when upper?(char), do: char + 32
+  defp lower(char), do: char
+
+  defp scheme_char?(char, true), do: alpha?(char)
 
   defp scheme_char?(char, false) do
-    scheme_char?(char, true) or (char >= ?0 and char <= ?9) or char in [?+, ?-, ?.]
+    alpha?(char) or (char >= ?0 and char <= ?9) or char in [?+, ?-, ?.]
   end
 
   defp normalize_for_scheme(source, scheme) do
@@ -213,13 +226,13 @@ defmodule Web.URL.Parser do
   defp normalize_opaque_path(pathname, search, fragment) do
     normalized = percent_encode_opaque_path(pathname)
 
-    case Regex.run(~r/( +)$/u, normalized, capture: :all_but_first) do
-      [spaces] when search != nil or fragment != nil ->
-        String.trim_trailing(normalized, " ") <>
-          String.duplicate(" ", String.length(spaces) - 1) <> "%20"
+    trimmed = String.trim_trailing(normalized, " ")
+    spaces = byte_size(normalized) - byte_size(trimmed)
 
-      _ ->
-        String.trim_trailing(normalized, " ")
+    if spaces > 0 and (search != nil or fragment != nil) do
+      trimmed <> String.duplicate(" ", spaces - 1) <> "%20"
+    else
+      trimmed
     end
   end
 
@@ -230,14 +243,14 @@ defmodule Web.URL.Parser do
 
     cond do
       String.contains?(host_port, ["[", "]"]) ->
-        String.match?(host_port, ~r/^\[[^\]]+\](?::\d+)?$/)
+        bracketed_host_port?(host_port)
 
-      String.graphemes(host_port) |> Enum.count(&(&1 == ":")) > 1 ->
+      length(:binary.matches(host_port, ":")) > 1 ->
         false
 
       String.contains?(host_port, ":") ->
         [_host, port] = String.split(host_port, ":", parts: 2)
-        port == "" or Regex.match?(~r/^\d+$/, port)
+        port_text?(port)
 
       true ->
         true
@@ -359,11 +372,10 @@ defmodule Web.URL.Parser do
     )
   end
 
+  # `input` starts with a scheme.
   defp authority_present_in_input?(input) do
-    case split_scheme(input) do
-      {:ok, _scheme, rest} -> String.starts_with?(rest, "//")
-      :error -> String.starts_with?(input, "//")
-    end
+    {:ok, _scheme, rest} = split_scheme(input)
+    String.starts_with?(rest, "//")
   end
 
   defp search_present_in_input?(input) do
@@ -402,7 +414,6 @@ defmodule Web.URL.Parser do
     end
   end
 
-  defp extract_explicit_port(_port, "file:", _normalize_default?), do: :error
   defp extract_explicit_port(port, _protocol, _normalize_default?) when port > 65_535, do: :error
 
   defp extract_explicit_port(port, protocol, normalize_default?) do
@@ -413,20 +424,45 @@ defmodule Web.URL.Parser do
   defp build_relative_with_base_scheme(source, base_href, scheme) do
     normalized_base = normalize_for_scheme(base_href, scheme)
     normalized_source = normalize_for_scheme(source, scheme)
-    base_uri = URI.parse(normalized_base)
+    base_uri = URIParser.parse(normalized_base)
 
-    merged =
-      base_uri
-      |> URI.merge(normalized_source)
-      |> preserve_file_drive_root(base_uri, normalized_source, scheme)
+    reference = normalized_source |> literal_dot_segments() |> URIParser.parse_reference()
+    merged = URI.merge(base_uri, reference)
 
     authority_present? =
-      authority_present_in_input?(normalized_source) or
-        authority_present_in_input?(normalized_base) or
+      authority_present_in_input?(normalized_base) or
         not is_nil(merged.host) or not is_nil(merged.authority)
 
     merged
     |> build_fields(scheme, authority_present?, URI.to_string(merged))
+  end
+
+  # URI.merge removes only the dot segments "." and "..". In the URL
+  # Standard, "%2e" is also a dot in a path segment, thus each dot segment
+  # of the reference path changes to "." or ".." first. For example,
+  # "b/%2e/../c" with the base "http://h/a/" gives "http://h/a/c".
+  defp literal_dot_segments(reference) do
+    {path, tail} =
+      case :binary.match(reference, ["?", "#"]) do
+        :nomatch ->
+          {reference, ""}
+
+        {at, _length} ->
+          {binary_part(reference, 0, at), binary_part(reference, at, byte_size(reference) - at)}
+      end
+
+    path
+    |> String.split("/")
+    |> Enum.map_join("/", &literal_dot_segment/1)
+    |> Kernel.<>(tail)
+  end
+
+  defp literal_dot_segment(segment) do
+    case dot_segment_type(segment) do
+      :single -> "."
+      :double -> ".."
+      :none -> segment
+    end
   end
 
   defp build_file_drive_reference(source, base_host) do
@@ -440,12 +476,11 @@ defmodule Web.URL.Parser do
       if String.starts_with?(normalized_source, "//") do
         ""
       else
-        IP.normalize_host(base_host || "", "file:")
+        base_host
       end
 
     {:ok,
      %{
-       kind: :standard,
        protocol: "file:",
        username: "",
        password: "",
@@ -454,7 +489,7 @@ defmodule Web.URL.Parser do
        pathname: normalize_path(hostname, "file:", pathname),
        search: normalized_search,
        fragment: normalized_fragment,
-       search_params: Web.URLSearchParams.new(normalized_search || ""),
+       search_params: Web.URLSearchParams.__parse__(normalized_search || ""),
        hash: hash_value(normalized_fragment),
        authority_present?: true,
        search_present?: search_present?,
@@ -469,14 +504,23 @@ defmodule Web.URL.Parser do
     |> starts_with_windows_drive_letter?()
   end
 
-  defp starts_with_windows_drive_letter?(value) do
-    String.match?(value, ~r/^[A-Za-z](?::|\|)(?:$|[\/\\?#])/)
+  # A letter, ":" or "|", then the end or one of "/", "\\", "?", "#".
+  defp starts_with_windows_drive_letter?(<<letter, mark, rest::binary>>)
+       when alpha?(letter) and mark in [?:, ?|] do
+    case rest do
+      <<>> -> true
+      <<char, _rest::binary>> -> char in [?/, ?\\, ??, ?#]
+    end
   end
 
+  defp starts_with_windows_drive_letter?(_value), do: false
+
+  # The host of a file base URL. The base is the serialization of a valid
+  # URL, thus its host is valid.
   defp base_file_host(base_href) do
-    base_href
-    |> URI.parse()
-    |> Map.get(:host, "")
+    host = authority_host(URIParser.parse(base_href).authority || "", "file:")
+    {:ok, hostname} = IP.parse_host(host, "file:")
+    hostname
   end
 
   defp search_from_uri(%URI{} = uri, source, protocol) do
@@ -500,28 +544,6 @@ defmodule Web.URL.Parser do
   defp normalize_fragment_value(nil), do: nil
   defp normalize_fragment_value(fragment), do: Encoding.encode_fragment_component(fragment)
 
-  defp preserve_file_drive_root(%URI{} = merged, %URI{} = base_uri, source, "file") do
-    base_path = base_uri.path || ""
-
-    case file_drive_root_mode(merged.path, base_path, source) do
-      :base_path ->
-        %{merged | host: base_uri.host, authority: base_uri.authority, path: base_path}
-
-      :drive_root ->
-        %{
-          merged
-          | host: base_uri.host,
-            authority: base_uri.authority,
-            path: windows_drive_root(base_path)
-        }
-
-      :unchanged ->
-        merged
-    end
-  end
-
-  defp preserve_file_drive_root(%URI{} = merged, _base_uri, _source, _scheme), do: merged
-
   defp build_absolute_for_scheme(
          rest,
          "file",
@@ -530,16 +552,20 @@ defmodule Web.URL.Parser do
          normalized_rest,
          authority_present?
        ) do
+    base = file_base(base)
+
     cond do
       file_windows_drive_reference?(rest) and
-          (is_nil(base) or String.starts_with?(rest, "//")) ->
+          (is_nil(base) or String.starts_with?(normalized_rest, "//")) ->
         build_file_drive_reference(rest, "")
 
-      String.starts_with?(normalized_rest, ".//") ->
-        build_empty_authority_fields(String.slice(normalized_rest, 1..-1//1), "file")
-
       not is_nil(base) and not String.starts_with?(rest, "//") ->
-        build_special_relative(rest, "file", base)
+        build_relative(rest, base)
+
+      # With no file base, the file state goes to the path state, with the
+      # empty host. Thus "file:..//b" gives the same URL as "file:///..//b".
+      not String.starts_with?(normalized_rest, "/") ->
+        parse("file:///" <> normalized_rest)
 
       true ->
         parse_and_build_fields(normalized, "file", authority_present?)
@@ -561,13 +587,27 @@ defmodule Web.URL.Parser do
     end
   end
 
+  # The file state of the URL Standard uses the base only when the base is
+  # a file URL. With a base of a different scheme, the parse of a file URL
+  # is the same as with no base. For example, "file:.//b" with the base
+  # "file:///x/y" gives "file:///x//b", and with the base "http://h/x" it
+  # gives "file:////b".
+  defp file_base(nil), do: nil
+
+  defp file_base(base) do
+    case split_scheme(href_from_base(base)) do
+      {:ok, "file", _rest} -> base
+      _other -> nil
+    end
+  end
+
   defp build_special_absolute(rest, scheme, base, normalized, normalized_rest, authority_present?) do
     cond do
-      is_nil(base) and special_authority_repair_needed?(normalized_rest) ->
-        build_repaired_special_source(scheme, normalized_rest)
-
       not is_nil(base) and not String.starts_with?(rest, "//") ->
         build_special_relative(rest, scheme, base)
+
+      special_authority_repair_needed?(normalized_rest) ->
+        build_repaired_special_source(scheme, normalized_rest)
 
       true ->
         parse_and_build_fields(normalized, scheme, authority_present?)
@@ -587,23 +627,64 @@ defmodule Web.URL.Parser do
     end
   end
 
+  # A reference that starts with two slashes has a host: the file slash
+  # state goes to the file host state, and the base gives nothing to it.
   defp build_file_relative(source, base_href) do
-    if file_windows_drive_reference?(source) do
-      build_file_drive_reference(source, base_file_host(base_href))
-    else
-      build_relative_with_base_scheme(source, base_href, "file")
+    normalized_source = normalize_for_scheme(source, "file")
+
+    cond do
+      String.starts_with?(normalized_source, "//") ->
+        parse("file:" <> normalized_source)
+
+      file_windows_drive_reference?(source) ->
+        build_file_drive_reference(source, base_file_host(base_href))
+
+      drive_path = file_drive_path(normalized_source, URIParser.parse(base_href).path) ->
+        build_file_drive_reference(drive_path, base_file_host(base_href))
+
+      true ->
+        build_relative_with_base_scheme(source, base_href, "file")
     end
+  end
+
+  # The file state and the file slash state of the URL Standard, with a
+  # base path that starts with a normalized Windows drive letter, as in
+  # "file:///c:/x". A reference that starts with one slash keeps the drive
+  # letter: "/b" gives "/c:/b". A path-relative reference starts in the
+  # directory of the base: "b" gives "/c:/b", and ".." does not remove the
+  # drive letter. The reference does not start with a drive letter here.
+  defp file_drive_path(source, base_path) do
+    drive = base_drive_letter(base_path)
+
+    cond do
+      is_nil(drive) or source == "" or String.starts_with?(source, ["?", "#"]) -> nil
+      String.starts_with?(source, "/") -> "/" <> drive <> source
+      true -> base_directory(base_path) <> source
+    end
+  end
+
+  defp base_drive_letter(<<?/, letter, ?:>>) when alpha?(letter), do: <<letter, ?:>>
+
+  defp base_drive_letter(<<?/, letter, ?:, ?/, _rest::binary>>) when alpha?(letter),
+    do: <<letter, ?:>>
+
+  defp base_drive_letter(_path), do: nil
+
+  # The shorten step of the URL Standard: the base path with no last
+  # segment, but a path of one drive letter stays. "/c:/x/y" gives
+  # "/c:/x/", and "/c:" gives "/c:/".
+  defp base_directory(base_path) do
+    segments = String.split(base_path, "/")
+    kept = if length(segments) > 2, do: Enum.drop(segments, -1), else: segments
+    Enum.join(kept, "/") <> "/"
   end
 
   defp build_relative_for_scheme(source, base_href, scheme) do
     normalized_source = normalize_for_scheme(source, scheme)
 
-    case relative_resolution_mode(base_href, normalized_source, scheme) do
-      :repair_special ->
-        build_repaired_special_source(scheme, normalized_source)
-
-      :opaque_self ->
-        parse(base_href)
+    case relative_resolution_mode(base_href, normalized_source) do
+      :authority ->
+        parse(scheme <> ":" <> normalized_source)
 
       :opaque_fragment ->
         build_opaque_fragment_reference(normalized_source, base_href)
@@ -616,20 +697,22 @@ defmodule Web.URL.Parser do
     end
   end
 
-  defp relative_resolution_mode(base_href, normalized_source, scheme) do
+  # A reference that starts with "//" has an authority: the relative slash
+  # state of the URL Standard goes to the authority state. Thus the
+  # reference gives the URL of the scheme and the reference, and a host
+  # that is not valid, such as the empty host after "@" in "//@", is a
+  # failure. The base gives nothing to it.
+  defp relative_resolution_mode(base_href, normalized_source) do
     cond do
-      special_scheme?(scheme) and String.starts_with?(normalized_source, "///") ->
-        :repair_special
-
-      opaque_base_reference?(base_href) ->
-        opaque_relative_mode(normalized_source)
-
-      true ->
-        :merge
+      opaque_base_reference?(base_href) -> opaque_relative_mode(normalized_source)
+      String.starts_with?(normalized_source, "//") -> :authority
+      true -> :merge
     end
   end
 
-  defp opaque_relative_mode(""), do: :opaque_self
+  # The no scheme state of the URL Standard: with a base that has an
+  # opaque path, only a fragment is valid. Thus the empty input, such as
+  # "" with the base "about:blank", is a failure.
   defp opaque_relative_mode("#" <> _rest), do: :opaque_fragment
   defp opaque_relative_mode(_source), do: :opaque_invalid
 
@@ -637,14 +720,6 @@ defmodule Web.URL.Parser do
     normalized = normalize_for_scheme(scheme <> ":" <> rest, scheme)
     normalized_rest = String.replace_prefix(normalized, scheme <> ":", "")
 
-    if scheme == "file" do
-      parse_and_build_fields(normalized, scheme, authority_present_in_input?(normalized))
-    else
-      build_special_relative_fallback_for_scheme(scheme, normalized, normalized_rest)
-    end
-  end
-
-  defp build_special_relative_fallback_for_scheme(scheme, normalized, normalized_rest) do
     if special_authority_repair_needed?(normalized_rest) do
       build_repaired_special_source(scheme, normalized_rest)
     else
@@ -652,9 +727,12 @@ defmodule Web.URL.Parser do
     end
   end
 
+  # The special authority slashes state and the special authority ignore
+  # slashes state of the URL Standard skip each "/" and "\\" after the
+  # scheme. An input with no authority after them, such as "http:" or
+  # "http:?x", stays: the host parser gives a failure.
   defp special_authority_repair_needed?(normalized_rest) do
-    normalized_rest != "" and not String.starts_with?(normalized_rest, "//") and
-      not String.starts_with?(normalized_rest, "?") and
+    normalized_rest != "" and not String.starts_with?(normalized_rest, "?") and
       not String.starts_with?(normalized_rest, "#")
   end
 
@@ -665,7 +743,7 @@ defmodule Web.URL.Parser do
 
   defp parse_and_build_fields(source, scheme, authority_present?) do
     source
-    |> URI.parse()
+    |> URIParser.parse()
     |> build_fields(scheme, authority_present?, source)
   end
 
@@ -682,11 +760,34 @@ defmodule Web.URL.Parser do
       fragment: fragment_from_uri(uri, source),
       username: username,
       password: password,
-      host: uri.host || "",
       authority: uri.authority || "",
+      host: authority_host(uri.authority || "", protocol),
       authority_present?: authority_present?
     }
   end
+
+  # The host of an authority, as the URL Standard reads it. The file host
+  # state reads all the authority: a file URL has no credentials and no
+  # port, thus "@" and ":" go to the host parser, which gives a failure.
+  # For each other scheme, the host state reads the text after the last
+  # "@", up to the first ":" that is not in brackets. An IPv6 address keeps
+  # its brackets: only a host that starts with "[" is an IPv6 address.
+  defp authority_host(authority, "file:"), do: authority
+  defp authority_host(authority, _protocol), do: authority_host(authority)
+
+  defp authority_host(authority) do
+    host_port = authority |> String.split("@") |> List.last()
+    binary_part(host_port, 0, host_end(host_port, false, 0))
+  end
+
+  defp host_end(<<?:, _rest::binary>>, false, index), do: index
+  defp host_end(<<?[, rest::binary>>, _brackets?, index), do: host_end(rest, true, index + 1)
+  defp host_end(<<?], rest::binary>>, _brackets?, index), do: host_end(rest, false, index + 1)
+
+  defp host_end(<<_char, rest::binary>>, brackets?, index),
+    do: host_end(rest, brackets?, index + 1)
+
+  defp host_end(<<>>, _brackets?, index), do: index
 
   defp encode_userinfo(userinfo) do
     userinfo
@@ -720,26 +821,21 @@ defmodule Web.URL.Parser do
          host: host,
          protocol: protocol
        }) do
-    if valid_special_authority?(authority) and valid_bracketed_special_host?(authority, host) and
-         (protocol == "file:" or host != "") and IP.valid_host?(host, protocol) do
-      {:ok, IP.normalize_host(host, protocol), true}
+    with true <- valid_special_authority?(authority),
+         {:ok, hostname} <- IP.parse_host(host, protocol),
+         true <- protocol == "file:" or hostname != "" do
+      {:ok, hostname, true}
     else
-      :error
+      _failure -> :error
     end
   end
 
   defp resolve_non_special_field_hostname(%{authority: authority, host: host, protocol: protocol}) do
-    valid_authority? = valid_non_special_authority?(authority, host)
-
-    cond do
-      valid_authority? and ipv6_host?(host) ->
-        {:ok, IP.normalize_host(host, protocol), false}
-
-      valid_authority? and IP.valid_opaque_host?(host) ->
-        {:ok, IP.normalize_opaque_host(host), false}
-
-      true ->
-        :error
+    with true <- valid_non_special_authority?(authority),
+         {:ok, hostname} <- IP.parse_host(host, protocol) do
+      {:ok, hostname, false}
+    else
+      _failure -> :error
     end
   end
 
@@ -759,7 +855,6 @@ defmodule Web.URL.Parser do
 
   defp standard_uri_fields(%{uri: uri} = context, hostname, port) do
     %{
-      kind: :standard,
       protocol: context.protocol,
       username: context.username,
       password: context.password,
@@ -768,7 +863,7 @@ defmodule Web.URL.Parser do
       pathname: normalize_path(hostname, context.protocol, uri.path || ""),
       search: context.search,
       fragment: context.fragment,
-      search_params: Web.URLSearchParams.new(context.search || ""),
+      search_params: Web.URLSearchParams.__parse__(context.search || ""),
       hash: hash_value(context.fragment),
       authority_present?: context.authority_present?,
       search_present?: not is_nil(context.search),
@@ -776,36 +871,11 @@ defmodule Web.URL.Parser do
     }
   end
 
-  defp file_drive_root_mode("/", base_path, source) do
-    cond do
-      windows_drive_root_path?(base_path) and (String.starts_with?(source, ".") or source == "/") ->
-        :base_path
+  # The port state of the URL Standard: digits, or no digits. With no
+  # digits, the port stays null, as in "foo://h:/".
+  defp port_text?(port), do: port == "" or Ascii.digits?(port)
 
-      source == "/" and windows_drive_prefix?(base_path) ->
-        :drive_root
-
-      true ->
-        :unchanged
-    end
-  end
-
-  defp file_drive_root_mode(_merged_path, _base_path, _source), do: :unchanged
-
-  defp ipv6_host?(host) do
-    match?({:ok, _}, :inet.parse_ipv6strict_address(String.to_charlist(host)))
-  end
-
-  defp valid_bracketed_special_host?(authority, host) do
-    host_port = authority |> String.split("@") |> List.last()
-
-    if String.contains?(host_port, ["[", "]"]) do
-      match?({:ok, _}, :inet.parse_ipv6strict_address(String.to_charlist(host)))
-    else
-      true
-    end
-  end
-
-  defp valid_non_special_authority?(authority, host) do
+  defp valid_non_special_authority?(authority) do
     host_port = authority |> String.split("@") |> List.last()
 
     cond do
@@ -813,11 +883,11 @@ defmodule Web.URL.Parser do
         not String.contains?(authority, "@")
 
       String.contains?(host_port, ["[", "]"]) ->
-        String.match?(host_port, ~r/^\[[^\]]+\](?::\d+)?$/) and host != ""
+        bracketed_host_port?(host_port)
 
       String.contains?(host_port, ":") ->
         [host_part, port] = String.split(host_port, ":", parts: 2)
-        host_part != "" and Regex.match?(~r/^\d+$/, port)
+        host_part != "" and port_text?(port)
 
       true ->
         true
@@ -833,7 +903,7 @@ defmodule Web.URL.Parser do
       value
       |> Kernel.||("")
       |> to_string()
-      |> String.downcase()
+      |> Ascii.downcase()
       |> String.trim_trailing(":")
 
     if protocol == "", do: "", else: protocol <> ":"
@@ -843,8 +913,16 @@ defmodule Web.URL.Parser do
     if port == IP.default_port(protocol), do: "", else: port
   end
 
+  # The authority ends with ":" and one or more digits.
   defp explicit_port?(%URI{authority: authority}) when is_binary(authority) do
-    String.match?(authority, ~r/:\d+$/)
+    case :binary.matches(authority, ":") do
+      [] ->
+        false
+
+      matches ->
+        {index, 1} = List.last(matches)
+        Ascii.digits?(binary_part(authority, index + 1, byte_size(authority) - index - 1))
+    end
   end
 
   defp explicit_port?(_uri), do: false
@@ -855,7 +933,6 @@ defmodule Web.URL.Parser do
     |> String.replace("\\", "/")
     |> remove_dot_segments(true)
     |> Encoding.encode_path_component()
-    |> normalize_file_drive_path()
     |> ensure_leading_slash()
   end
 
@@ -870,77 +947,61 @@ defmodule Web.URL.Parser do
     end
   end
 
-  defp normalize_file_drive_path(path) do
-    case path do
-      <<drive::utf8, separator::utf8, rest::binary>>
-      when ((drive >= ?A and drive <= ?Z) or (drive >= ?a and drive <= ?z)) and
-             separator in [?:, ?|] ->
-        if rest == "" or String.starts_with?(rest, ["/", "\\", "?", "#"]) do
-          "/" <> <<drive::utf8, ?:>> <> rest
-        else
-          path
-        end
+  # A path that is not opaque starts with a slash. A file path that starts
+  # with a Windows drive letter has no slash here: "C:/x" gives "/C:/x".
+  # The dot segment step already changed "C|" to "C:". The empty path
+  # gives "/".
+  defp ensure_leading_slash("/" <> _rest = path), do: path
+  defp ensure_leading_slash(path), do: "/" <> path
 
-      _ ->
-        path
-    end
-  end
-
-  defp ensure_leading_slash(""), do: "/"
-
-  defp ensure_leading_slash(path) do
-    if String.starts_with?(path, "/") do
-      path
-    else
-      "/" <> path
-    end
-  end
-
-  defp remove_dot_segments(path, preserve_drive_root?) do
+  @doc false
+  # Removes the dot segments of a path, as the path state of the URL
+  # Standard. For a file URL (`file?` is true), a Windows drive letter
+  # "C|" or "C:" as the first segment changes to "C:", and ".." does not
+  # remove it.
+  #
+  # The segments stay in a list with the last segment first: an append and
+  # a pop cost constant time. Before, each segment copied the list, and the
+  # cost was quadratic in the count of the segments.
+  @spec remove_dot_segments(String.t(), boolean()) :: String.t()
+  def remove_dot_segments(path, file?) do
     raw_segments = String.split(path, "/", trim: false)
 
-    trailing_directory? = dot_segment_type(List.last(raw_segments) || "") in [:single, :double]
+    trailing_directory? = dot_segment_type(List.last(raw_segments)) in [:single, :double]
 
-    segments =
-      raw_segments
-      |> Enum.reduce([], fn
-        segment, acc ->
-          case dot_segment_type(segment) do
-            :single -> acc
-            :double -> pop_path_segment(acc, preserve_drive_root?)
-            :none -> acc ++ [segment]
-          end
+    reversed =
+      Enum.reduce(raw_segments, [], fn segment, acc ->
+        case dot_segment_type(segment) do
+          :single -> acc
+          :double -> pop_path_segment(acc, file?)
+          :none -> [path_segment(segment, acc, file?) | acc]
+        end
       end)
 
-    segments = if trailing_directory?, do: segments ++ [""], else: segments
-    Enum.join(segments, "/")
+    reversed = if trailing_directory?, do: ["" | reversed], else: reversed
+    reversed |> Enum.reverse() |> Enum.join("/")
   end
 
-  defp pop_path_segment([], _preserve_drive_root?), do: []
-  defp pop_path_segment([""], _preserve_drive_root?), do: [""]
+  # `segments` has the last segment first.
+  defguardp first_segment?(segments) when segments in [[], [""]]
+  defguardp drive_letter?(letter) when letter in ?A..?Z or letter in ?a..?z
 
-  defp pop_path_segment(segments, true) do
-    drive = List.last(segments) || ""
+  defp path_segment(<<letter, ?|>>, segments, true)
+       when drive_letter?(letter) and first_segment?(segments),
+       do: <<letter, ?:>>
 
-    if byte_size(drive) == 2 and binary_part(drive, 1, 1) == ":" and
-         (match?([_drive], segments) or match?(["", _drive], segments)) do
-      segments
-    else
-      Enum.drop(segments, -1)
-    end
-  end
+  defp path_segment(segment, _segments, _file?), do: segment
 
-  defp pop_path_segment(segments, _preserve_drive_root?), do: Enum.drop(segments, -1)
+  defp pop_path_segment([], _file?), do: []
+  defp pop_path_segment([""], _file?), do: [""]
 
-  defp dot_segment_type(segment) do
-    normalized = Regex.replace(~r/%2e/i, segment, ".")
+  defp pop_path_segment([<<letter, ?:>> | rest] = segments, true)
+       when drive_letter?(letter) and first_segment?(rest),
+       do: segments
 
-    case normalized do
-      "." -> :single
-      ".." -> :double
-      _ -> :none
-    end
-  end
+  defp pop_path_segment([_last | rest], _file?), do: rest
+
+  defp dot_segment_type(segment), do: Encoding.dot_segment_type(segment)
 
   defp percent_encode_opaque_path(path) do
     path
@@ -968,19 +1029,6 @@ defmodule Web.URL.Parser do
     do_percent_encode_opaque_path(rest, [<<char::utf8>> | acc])
   end
 
-  defp windows_drive_root_path?(path) do
-    String.match?(path, ~r/^\/[A-Za-z]:\/$/)
-  end
-
-  defp windows_drive_prefix?(path) do
-    String.match?(path, ~r/^\/[A-Za-z]:\//)
-  end
-
-  defp windows_drive_root(path) do
-    [prefix | _rest] = Regex.run(~r/^\/[A-Za-z]:\//, path)
-    prefix
-  end
-
   defp parse_userinfo(nil), do: {"", ""}
 
   defp parse_userinfo(userinfo) do
@@ -990,6 +1038,8 @@ defmodule Web.URL.Parser do
     end
   end
 
+  # The base is a `Web.URL`, or the serialization of a valid URL from the
+  # steps above.
   defp href_from_base(%{__struct__: Web.URL} = base), do: Web.URL.href(base)
   defp href_from_base(base) when is_binary(base), do: base
   defp href_from_base(_base), do: ""
@@ -1004,4 +1054,22 @@ defmodule Web.URL.Parser do
         false
     end
   end
+
+  # `[` and one or more characters that are not `]`, then `]`, then an
+  # optional ":" with one or more digits. Nothing comes after.
+  defp bracketed_host_port?("[" <> rest) do
+    case :binary.split(rest, "]") do
+      [inside, tail] when inside != "" ->
+        case tail do
+          "" -> true
+          ":" <> port -> port_text?(port)
+          _other -> false
+        end
+
+      _other ->
+        false
+    end
+  end
+
+  defp bracketed_host_port?(_host_port), do: false
 end

@@ -1,0 +1,9 @@
+{
+  "harness": "OK",
+  "failures": {
+    "origin-when-cross-origin policy on a cross-origin URL": "scope: a library has no document, thus no URL for the header Referer",
+    "origin-when-cross-origin policy on a cross-origin URL after same-origin redirection": "scope: a library has no document, thus no URL for the header Referer",
+    "origin-when-cross-origin policy on a same-origin URL": "scope: a library has no document, thus no URL for the header Referer",
+    "origin-when-cross-origin policy on a same-origin URL after cross-origin redirection": "scope: a library has no document, thus no URL for the header Referer"
+  }
+}

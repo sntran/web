@@ -1,0 +1,9 @@
+{
+  "harness": "OK",
+  "failures": {
+    "DOMString: 0xD800": "runner: no lone surrogate in a string",
+    "DOMString: 0xDC00": "runner: no lone surrogate in a string",
+    "DOMString: 0xDC00 0xD800": "runner: no lone surrogate in a string",
+    "Resource names that are not valid UTF-16 are not mangled": "runner: no lone surrogate in a string"
+  }
+}

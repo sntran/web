@@ -13,7 +13,13 @@ defmodule Web.Platform.TestTest do
       {:ok, pid} =
         Task.start_link(fn ->
           {:ok, listen_socket} =
-            :gen_tcp.listen(0, [:binary, packet: :raw, active: false, reuseaddr: true])
+            :gen_tcp.listen(0, [
+              :binary,
+              packet: :raw,
+              active: false,
+              reuseaddr: true,
+              ip: {127, 0, 0, 1}
+            ])
 
           {:ok, port} = :inet.port(listen_socket)
           send(parent, {:port, port})
@@ -48,22 +54,25 @@ defmodule Web.Platform.TestTest do
       end
     end
 
-    defp serve_script(socket, {:tracked_response, tracker, delay_ms, status, headers, body}) do
+    # The server keeps the request until the process `gate` releases it,
+    # thus the requests of the test run at the same time. The tracker counts
+    # the requests that the servers keep. The count goes down before the
+    # response, thus before the fetch can end and the next fetch can start.
+    defp serve_script(socket, {:gated_response, tracker, gate, status, headers, body}) do
       Agent.update(tracker, fn %{current: current, max: max} = state ->
         next = current + 1
         %{state | current: next, max: Kernel.max(max, next)}
       end)
 
-      try do
-        Process.sleep(delay_ms)
-        send_response(socket, status, headers, body)
-      after
-        Agent.update(tracker, fn %{current: current} = state ->
-          %{state | current: Kernel.max(current - 1, 0)}
-        end)
+      send(gate, {:held, self()})
 
-        :gen_tcp.close(socket)
+      receive do
+        :release -> :ok
       end
+
+      Agent.update(tracker, fn %{current: current} = state -> %{state | current: current - 1} end)
+      send_response(socket, status, headers, body)
+      :gen_tcp.close(socket)
     end
 
     defp serve_script(socket, {:response, status, headers, body}) do
@@ -71,6 +80,7 @@ defmodule Web.Platform.TestTest do
       :gen_tcp.close(socket)
     end
 
+    # A slow server.
     defp serve_script(socket, {:response, status, headers, body, delay_ms}) do
       Process.sleep(delay_ms)
       send_response(socket, status, headers, body)
@@ -82,6 +92,7 @@ defmodule Web.Platform.TestTest do
            {:partial_response, status, headers, partial_body, total_length, delay_ms}
          ) do
       send_partial_response(socket, status, headers, partial_body, total_length)
+      # The rest of the body does not come during this time: the body stalls.
       Process.sleep(delay_ms)
       :gen_tcp.close(socket)
     end
@@ -198,6 +209,7 @@ defmodule Web.Platform.TestTest do
 
   test "load_json!/1 shares a global governor capped at five concurrent fetches" do
     {:ok, tracker} = Agent.start_link(fn -> %{current: 0, max: 0} end)
+    test = self()
 
     urls =
       for index <- 1..8 do
@@ -205,7 +217,7 @@ defmodule Web.Platform.TestTest do
 
         server =
           ScriptedHTTPServer.start_link([
-            {:tracked_response, tracker, 150, 200, [{"content-type", "application/json"}],
+            {:gated_response, tracker, test, 200, [{"content-type", "application/json"}],
              ~s({"index":#{index}})}
           ])
 
@@ -214,24 +226,65 @@ defmodule Web.Platform.TestTest do
         url
       end
 
-    try do
-      results =
-        urls
-        |> Task.async_stream(&PlatformTest.load_json!/1,
-          max_concurrency: 8,
-          ordered: false,
-          timeout: 5_000
-        )
-        |> Enum.map(fn {:ok, result} -> result end)
+    # A trace of the messages of the governor tells when it got the
+    # requests for a token of the eight fetches.
+    :ok = PlatformTest.ensure_fetch_governor()
+    %{pid: governor} = :persistent_term.get({PlatformTest, :fetch_governor})
+    session = :trace.session_create(:fetch_governor, self(), [])
 
-      assert Enum.sort_by(results, & &1["index"]) ==
+    try do
+      1 = :trace.process(session, governor, true, [:receive])
+
+      loads =
+        Task.async(fn ->
+          urls
+          |> Task.async_stream(&PlatformTest.load_json!/1,
+            max_concurrency: 8,
+            ordered: false,
+            timeout: 5_000
+          )
+          |> Enum.map(fn {:ok, result} -> result end)
+        end)
+
+      # Five fetches get a token, and their servers keep the requests. The
+      # three other fetches wait in the governor.
+      await_acquires(governor, 8)
+      state = :sys.get_state(governor)
+      assert state.in_use == 5
+      assert map_size(state.waiting) == 3
+      held = for _index <- 1..5, do: assert_held()
+      assert Agent.get(tracker, & &1.current) == 5
+
+      # After its response, a fetch releases its token, and a fetch that
+      # waits gets it.
+      Enum.each(held, &send(&1, :release))
+      for _index <- 1..3, do: send(assert_held(), :release)
+
+      assert Enum.sort_by(Task.await(loads, 10_000), & &1["index"]) ==
                Enum.map(1..8, fn index -> %{"index" => index} end)
 
       assert Agent.get(tracker, & &1.max) == 5
     after
+      :trace.session_destroy(session)
       Enum.each(urls, &clear_cache/1)
       Agent.stop(tracker)
     end
+  end
+
+  # Waits until the governor got `count` requests for a token.
+  defp await_acquires(_governor, 0), do: :ok
+
+  defp await_acquires(governor, count) do
+    assert_receive {:trace, ^governor, :receive, {:"$gen_call", _from, {:acquire, _acquisition}}},
+                   5_000
+
+    await_acquires(governor, count - 1)
+  end
+
+  # Waits until a server keeps a request, and returns the server.
+  defp assert_held do
+    assert_receive {:held, server}, 5_000
+    server
   end
 
   test "load_json!/1 fails promptly when a response body stalls after headers" do
@@ -387,6 +440,51 @@ defmodule Web.Platform.TestTest do
       assert Enum.any?(cases, &(&1["kind"] == "transfer_blob_error"))
     after
       clear_cache(url)
+    end
+  end
+
+  # A file of the tree of WPT, and a file that WPT does not have. These
+  # tests use the network when the cache does not have the files.
+  test "tree_file/1 gives the local path of a file of WPT" do
+    path = PlatformTest.tree_file("resources/testharness.js")
+
+    assert Elixir.File.regular?(path)
+    assert path == PlatformTest.tree_file!("resources/testharness.js")
+    assert Elixir.File.read!(path) =~ "function test("
+  end
+
+  test "tree_file/1 gives nil for a file that WPT does not have, and keeps a marker" do
+    path = "fetch/api/resources/no-such-file-of-the-test.txt"
+    markers = fn -> Path.wildcard("tmp/wpt_cache/missing/*/#{path}.missing") end
+    Enum.each(markers.(), &Elixir.File.rm!/1)
+
+    assert PlatformTest.tree_file(path) == nil
+    assert [_marker] = markers.()
+    assert PlatformTest.tree_file(path) == nil
+    assert_raise RuntimeError, ~r/gave the status 404/, fn -> PlatformTest.tree_file!(path) end
+  end
+
+  test "tree_file/1 does not download a file that has a marker" do
+    # The revision is the name of the folder of the tree in the cache.
+    revision =
+      "resources/testharness.js"
+      |> PlatformTest.tree_file()
+      |> Path.dirname()
+      |> Path.dirname()
+      |> Path.basename()
+
+    path = "LICENSE.md"
+    target = Path.expand("tmp/wpt_cache/tree/#{revision}/#{path}")
+    marker = Path.expand("tmp/wpt_cache/missing/#{revision}/#{path}.missing")
+    Elixir.File.rm_rf!(target)
+    Elixir.File.mkdir_p!(Path.dirname(marker))
+    Elixir.File.write!(marker, "")
+
+    try do
+      assert PlatformTest.tree_file(path) == nil
+      refute Elixir.File.exists?(target)
+    after
+      Elixir.File.rm!(marker)
     end
   end
 

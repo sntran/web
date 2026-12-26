@@ -1,0 +1,7 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Fetch http://web-platform.test:<port>/fetch/api/resources/top.txt with no-cors mode (2)": "scope: a library has no document, thus no origin and no header Origin",
+    "Fetch https://web-platform.test:<port>/fetch/api/resources/top.txt with no-cors mode": "runner: the server of the run has no HTTPS port"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Fetching URL.createObjectURL(invalid_type_blob) is OK": "standard: the Standard gives each type of a blob in the header Content-Type"
+  }
+}

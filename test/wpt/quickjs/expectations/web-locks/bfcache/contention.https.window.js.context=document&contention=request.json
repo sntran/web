@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "A held lock on the main thread should cause eviction on navigator.locks.request()": "scope: a server runtime has no back/forward cache"
+  }
+}

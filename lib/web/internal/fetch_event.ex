@@ -1,0 +1,601 @@
+defmodule Web.Internal.FetchEvent do
+  @moduledoc false
+  # One event `fetch` of a handler: a request to the callback `c:Web.fetch/2`,
+  # and the response of the handler. See `tla/ServerExchange.tla`.
+  #
+  # Three processes do the exchange:
+  #
+  #   * C, the process that calls `start/1`. It has the other end of the
+  #     request: `Web.Internal.PlugExchange` (the process of a conn of
+  #     Plug), or `Web.Dispatcher.HTTP.ServiceWorker` (the process of a
+  #     request of `Web.fetch/2`, for the setting `:service_worker`). All the
+  #     messages of the exchange go to an alias of C. At the end, `stop/2`
+  #     removes the alias, and the messages that come after it have no
+  #     effect.
+  #   * W, the watcher. It has the controller of the signal of the
+  #     request. When C stops before the end of the exchange, or when C
+  #     tells it, W aborts the signal. The signal has a process only when
+  #     something waits for the abort: see `Web.AbortSignal`. The abort
+  #     listeners run in a new process: W runs no code of the user, thus it
+  #     answers each message at once.
+  #   * H, the handler process. It makes the request, and calls `fetch/2`.
+  #     It owns the streams and the promises of the handler. It sends the
+  #     head of the response to C. For a stream body, it reads the chunks,
+  #     and sends each chunk to C. It waits for the acknowledgement of C
+  #     before the next chunk.
+  #
+  # W is also the keeper of the event of the handler: it has the promises
+  # of `Web.ExtendableEvent.wait_until/2`. The promises stop with their
+  # owner H. Thus H does not stop at the end of the exchange: it tells W
+  # that it is idle, and W tells it to stop. W does this when the exchange
+  # ended, the abort listeners ended, and each promise settled. The event
+  # is active until then. C does not wait for the promises: it can do
+  # different work. See `Web.Internal.Lifetime`.
+  #
+  # C starts H, which waits, and then W, which knows H from its start.
+  # Then C tells H to call the handler. Thus W knows H before the handler
+  # uses the event or the signal. The three processes have no links. Each
+  # one monitors the others that it needs.
+  #
+  # ## The messages to C
+  #
+  # `exchange` is the alias of C:
+  #
+  #   * `{exchange, :head, head, body}`: the response. `head` is the result of
+  #     the option `:head`. `body` is `{:bytes, bytes}`, `{:bytes, nil}` for
+  #     a response with no body, or `:stream`. After a body of bytes, H sends
+  #     nothing;
+  #   * `{exchange, :next}`: the handler gave `nil`, thus no response;
+  #   * `{exchange, :failure, kind, reason, stacktrace}`: the handler failed;
+  #   * `{exchange, :chunk, data}`: a chunk of the stream body, as iodata. H
+  #     waits for `ack/1`;
+  #   * `{exchange, :read, reply}`: a read of the body of the request, from
+  #     `read/1`. C answers it with `answer/2`, also while it takes the
+  #     response: a response body can come from the body of the request;
+  #   * `{exchange, :end}`, or `{exchange, :error, kind, reason, stacktrace}`:
+  #     the end of the stream body;
+  #   * `{:DOWN, h_monitor, :process, pid, reason}`: H stopped. Its messages
+  #     come before this message.
+
+  alias Web.AbortController
+  alias Web.AbortSignal
+  alias Web.DOMException
+  alias Web.ExtendableEvent
+  alias Web.Internal.Bytes
+  alias Web.Internal.LazyStream
+  alias Web.Internal.Lifetime
+  alias Web.Internal.Secret
+  alias Web.Promise
+  alias Web.ReadableStream
+  alias Web.ReadableStreamDefaultReader
+  alias Web.TypeError
+
+  # The pump takes the chunks of the stream body in its queue, up to this
+  # number, and sends them to C in one message.
+  @batch 64
+
+  @typedoc "The process W, and the alias of C."
+  @type keeper :: {pid(), reference()}
+
+  @typedoc """
+  The options of `start/1`:
+
+    * `:handler` - the module, or the function;
+    * `:request` - makes the request for the handler, in H. It gets the
+      signal of the request, and the keeper;
+    * `:info` - the members of the `SocketInfo` for the event;
+    * `:head` - makes the head of the message to C from the response, in H;
+    * `:context` - the context of the code of the handler: see `context/0`.
+  """
+  @type options :: %{
+          handler: module() | (Web.Request.t(), ExtendableEvent.t() -> term()),
+          request: (AbortSignal.t(), keeper() -> Web.Request.t()),
+          info: map(),
+          head: (Web.Response.t() -> term()),
+          context: context()
+        }
+
+  @typedoc "The list `$callers`, and the metadata of `Logger`."
+  @type context :: {[pid()], keyword()}
+
+  @typedoc "The exchange, for the functions of C."
+  @type t :: %{exchange: reference(), w: pid(), h: pid(), h_monitor: reference()}
+
+  # ---------------------------------------------------------------------------
+  # C
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  Starts the handler for a request. The calling process is C: it gets the
+  messages.
+  """
+  @spec start(options()) :: t()
+  def start(options) do
+    exchange = :erlang.alias([:explicit_unalias])
+    c = self()
+    controller = AbortController.new()
+    signal = controller.signal
+    h = spawn(fn -> handle(c, exchange, options, signal) end)
+    h_monitor = Process.monitor(h)
+    w = spawn(fn -> watch(c, h, exchange, controller, options.context) end)
+    send(h, {exchange, :start, w})
+    %{exchange: exchange, w: w, h: h, h_monitor: h_monitor}
+  end
+
+  @doc "C used the last chunk: H sends the next one."
+  @spec ack(t()) :: :ok
+  def ack(%{h: h, exchange: exchange}) do
+    send(h, {exchange, :ack})
+    :ok
+  end
+
+  @doc "C answers a read of `read/1`."
+  # A message to an alias does not have the alias: the answer has it, thus
+  # the reader takes only the answer to its read.
+  @spec answer(reference(), term()) :: :ok
+  def answer(reply, answer) do
+    send(reply, {reply, answer})
+    :ok
+  end
+
+  @doc "Aborts the signal of the request. The exchange continues."
+  @spec abort(t()) :: :ok
+  def abort(%{w: w, exchange: exchange}) do
+    send(w, {exchange, :abort})
+    :ok
+  end
+
+  @doc """
+  The end of the exchange: C tells W and H, removes its alias and its
+  monitor, and takes the messages of the exchange from its mailbox. When the
+  response is not complete, `{:abort, reason}` aborts the signal of the
+  request.
+  """
+  @spec stop(t(), {:abort, term()} | nil) :: :ok
+  def stop(%{exchange: exchange} = event, abort) do
+    send(event.w, {exchange, :ended, abort})
+    send(event.h, {exchange, :ended})
+    :erlang.unalias(exchange)
+    Process.demonitor(event.h_monitor, [:flush])
+    flush(exchange)
+  end
+
+  defp flush(exchange) do
+    receive do
+      message when is_tuple(message) and elem(message, 0) == exchange ->
+        flush(exchange)
+    after
+      0 -> :ok
+    end
+  end
+
+  @doc """
+  Reads the next part of the body of the request from C, in the process of
+  the reader. Returns the answer of C, or `{:error, :closed}` after the end
+  of the exchange.
+
+  The read goes to C, which answers it, and to W, which answers it at the
+  end of the exchange. The first answer removes the alias.
+  """
+  @spec read(keeper()) :: term()
+  def read({w, exchange}) do
+    reply = Process.monitor(w, alias: :reply_demonitor)
+    send(w, {exchange, :read, reply})
+    send(exchange, {exchange, :read, reply})
+
+    receive do
+      {^reply, answer} -> answer
+      {:DOWN, ^reply, :process, _pid, _reason} -> {:error, :closed}
+    end
+  end
+
+  @doc """
+  The context of a process that does work for the calling process: the list
+  `$callers`, as a `Task` makes it, and the metadata of `Logger`. A callback
+  of a promise runs in the process of the promise: the list also has the
+  owner of that promise.
+  """
+  @spec context() :: context()
+  def context, do: {callers(), Logger.metadata()}
+
+  @doc "The list `$callers` of `context/0`."
+  @spec callers() :: [pid()]
+  def callers, do: Enum.uniq([self(), Promise.owner() | Process.get(:"$callers", [])])
+
+  @doc """
+  The context of the code of the service worker, from the context of the
+  process that started the event. The list `$callers` has the supervisor of the
+  library: it tells `worker?/1` that this code makes a request.
+  """
+  @spec worker_context(context()) :: context()
+  def worker_context({callers, metadata}),
+    do: {callers ++ [Process.whereis(Web.Supervisor)], metadata}
+
+  @doc "TRUE when the code of the service worker has these callers."
+  @spec worker?([pid()]) :: boolean()
+  def worker?(callers), do: Process.whereis(Web.Supervisor) in callers
+
+  # ---------------------------------------------------------------------------
+  # W
+  # ---------------------------------------------------------------------------
+
+  # W has the controller of the signal of the request. Most handlers do not
+  # use that signal: then it has no process.
+  #
+  # The state of H: `:running`, `:idle` (it did all its work), `:stopping`
+  # (W told it to stop), or `:stopped`.
+  defp watch(c, h, exchange, controller, context) do
+    watch_loop(%{
+      exchange: exchange,
+      context: context,
+      controller: controller,
+      c_monitor: Process.monitor(c),
+      h: h,
+      h_monitor: Process.monitor(h),
+      h_state: :running,
+      # TRUE after the end of the exchange, or the stop of C.
+      ended: false,
+      aborted: false,
+      # The monitor of the process that runs the abort listeners.
+      listeners: nil,
+      # The references of the promises of the event that did not settle,
+      # as the keys.
+      promises: %{},
+      # The last read of the body of the request, or `nil`.
+      read: nil
+    })
+  end
+
+  # W stops after H, when the exchange ended and no abort listener runs.
+  # An H that a process stopped has no promises: they stopped with it.
+  defp watch_loop(%{ended: true, listeners: nil} = w) do
+    case w do
+      %{h_state: :idle, promises: promises} ->
+        if promises == %{}, do: stop_handler(w), else: watch_next(w)
+
+      %{h_state: :stopped} ->
+        :ok
+
+      _running_or_stopping ->
+        watch_next(w)
+    end
+  end
+
+  defp watch_loop(w), do: watch_next(w)
+
+  defp stop_handler(w) do
+    send(w.h, {w.exchange, :stop})
+    watch_next(%{w | h_state: :stopping})
+  end
+
+  defp watch_next(%{exchange: exchange, c_monitor: c_monitor, h_monitor: h_monitor} = w) do
+    %{listeners: listeners, promises: promises} = w
+
+    receive do
+      {^exchange, :abort} ->
+        w |> abort(DOMException.abort_error()) |> watch_loop()
+
+      {^exchange, :ended, abort} ->
+        Process.demonitor(c_monitor, [:flush])
+
+        w =
+          case abort do
+            {:abort, reason} -> abort(w, reason)
+            nil -> w
+          end
+
+        w |> ended() |> watch_loop()
+
+      {^exchange, :add, reply, promise} ->
+        w |> add_promise(reply, promise) |> watch_loop()
+
+      {^exchange, :idle} ->
+        watch_loop(%{w | h_state: :idle})
+
+      {^exchange, :read, reply} ->
+        w |> watch_read(reply) |> watch_loop()
+
+      {:web_promise, ref, :settled} ->
+        watch_loop(%{w | promises: Map.delete(promises, ref)})
+
+      # C stopped before the end of the exchange.
+      {:DOWN, ^c_monitor, :process, _pid, _reason} ->
+        w |> abort(DOMException.abort_error()) |> ended() |> watch_loop()
+
+      {:DOWN, ^h_monitor, :process, _pid, _reason} ->
+        watch_loop(%{w | h_state: :stopped})
+
+      {:DOWN, ^listeners, :process, _pid, _reason} ->
+        watch_loop(%{w | listeners: nil})
+
+      # A promise stopped, for example with its owner.
+      {:DOWN, ref, :process, _pid, _reason} ->
+        watch_loop(%{w | promises: Map.delete(promises, ref)})
+    end
+  end
+
+  # The end of the exchange, or the stop of C: C answers no read any more.
+  # The body has one read at a time: W keeps the last read, and answers it
+  # now. When C answered it before, the answer of W has no effect.
+  defp ended(w) do
+    if w.read, do: answer(w.read, {:error, :closed})
+    %{w | ended: true, read: nil}
+  end
+
+  defp watch_read(%{ended: true} = w, reply) do
+    answer(reply, {:error, :closed})
+    w
+  end
+
+  defp watch_read(w, reply), do: %{w | read: reply}
+
+  # The signal is aborted before W continues: thus the handler that finds
+  # the end of the exchange reads the signal as aborted. The abort
+  # listeners run in a new process, with the context of C. The promises
+  # that they make belong to H, as the promises of the handler: thus a
+  # listener can give them to the event.
+  defp abort(%{aborted: true} = w, _reason), do: w
+
+  defp abort(%{context: context, h: h} = w, reason) do
+    monitor =
+      AbortSignal.__signal_abort_later__(w.controller, reason, fn ->
+        put_context(context)
+        Promise.put_owner(h)
+      end)
+
+    %{w | aborted: true, listeners: monitor}
+  end
+
+  # The event is active until W tells H to stop.
+  defp add_promise(%{h_state: state} = w, reply, promise) when state in [:running, :idle],
+    do: %{w | promises: Lifetime.add(w.promises, reply, promise)}
+
+  defp add_promise(w, reply, _promise) do
+    Lifetime.refuse(reply)
+    w
+  end
+
+  defp put_context({callers, metadata}) do
+    Process.put(:"$callers", callers)
+    Logger.metadata(metadata)
+  end
+
+  # ---------------------------------------------------------------------------
+  # H
+  # ---------------------------------------------------------------------------
+
+  # When C stops before it starts H, the handler gets no call.
+  defp handle(c, exchange, options, signal) do
+    c_monitor = Process.monitor(c)
+
+    receive do
+      {^exchange, :start, w} ->
+        put_context(options.context)
+        s = %{exchange: exchange, w: w, c_monitor: c_monitor, head: options.head}
+        handle(options, signal, s)
+
+      {:DOWN, ^c_monitor, :process, _pid, _reason} ->
+        :ok
+    end
+  end
+
+  defp handle(options, signal, %{w: w, exchange: exchange} = s) do
+    event = ExtendableEvent.__create__("fetch", options.info, {w, exchange})
+
+    outcome =
+      try do
+        request = options.request.(signal, {w, exchange})
+        {:fulfilled, call(options.handler, request, event)}
+      catch
+        kind, reason -> {:failure, kind, reason, __STACKTRACE__}
+      end
+
+    outcome |> settle() |> respond(s)
+    # H did all its work, and the exchange ended. It stays until W tells it
+    # to stop, because it owns the promises of the event.
+    Lifetime.finish({w, exchange})
+  end
+
+  defp call(handler, request, event) when is_atom(handler), do: handler.fetch(request, event)
+  defp call(handler, request, event), do: handler.(request, event)
+
+  # The outcome of the handler. A promise gives its outcome. The promise is
+  # a lifetime promise of the event, as the promise of `respondWith()` in
+  # the Service Workers Standard: H also waits for it after the stop of C,
+  # and then cancels the body of the late response (see `pump/2`).
+  defp settle({:fulfilled, %Promise{state: {status, _value} = outcome}})
+       when status in [:fulfilled, :rejected],
+       do: outcome
+
+  defp settle({:fulfilled, %Promise{pid: pid} = promise}) when is_pid(pid) do
+    ref = Promise.__subscribe__(promise)
+
+    receive do
+      {:web_promise, ^ref, outcome} -> outcome
+      {:DOWN, ^ref, :process, _pid, _reason} -> Promise.wait(promise)
+    end
+  end
+
+  defp settle(outcome), do: outcome
+
+  defp respond({:failure, kind, reason, stacktrace}, s) do
+    send(s.exchange, {s.exchange, :failure, kind, reason, stacktrace})
+    wait_end(s)
+  end
+
+  defp respond({:rejected, reason}, s), do: respond({:failure, kind(reason), reason, []}, s)
+
+  # As a listener of `fetch` in a Service Worker that does not call
+  # `respondWith()`: the request goes on to its default handling.
+  defp respond({:fulfilled, nil}, s) do
+    send(s.exchange, {s.exchange, :next})
+    wait_end(s)
+  end
+
+  defp respond({:fulfilled, %Web.Response{type: "error"}}, s),
+    do: respond_error("The handler gave a network error.", s)
+
+  defp respond({:fulfilled, %Web.Response{} = response}, s) do
+    case response_body(response.body) do
+      {:bytes, bytes} ->
+        send_head(response, {:bytes, bytes}, s)
+        wait_end(s)
+
+      {:reader, reader} ->
+        send_head(response, :stream, s)
+        pump(reader, s)
+
+      {:error, message} ->
+        respond_error(message, s)
+    end
+  end
+
+  defp respond({:fulfilled, other}, s) do
+    respond_error(
+      "The handler must give a Web.Response or nil, got: #{Secret.shown(other)}.",
+      s
+    )
+  end
+
+  defp respond_error(message, s) do
+    respond({:failure, :error, %TypeError{message: message}, []}, s)
+  end
+
+  defp kind(reason) when is_exception(reason), do: :error
+  defp kind(_reason), do: :throw
+
+  defp send_head(response, body, %{exchange: exchange} = s) do
+    send(exchange, {exchange, :head, s.head.(response), body})
+  end
+
+  # A body of known bytes goes with the head, with no stream process. A
+  # body that a read used, or that has a reader, cannot be sent.
+  defp response_body(nil), do: {:bytes, nil}
+
+  defp response_body(%ReadableStream{controller_pid: nil, lazy: %LazyStream{} = lazy} = body) do
+    with {:bytes, bytes} <- lazy.source,
+         :ok <- LazyStream.claim(lazy, :consumed) do
+      {:bytes, bytes}
+    else
+      _other -> response_reader(body)
+    end
+  end
+
+  defp response_body(body), do: response_reader(body)
+
+  defp response_reader(body) do
+    cond do
+      ReadableStream.disturbed?(body) -> {:error, "The body of the response is already used."}
+      ReadableStream.__locked__(body) -> {:error, "The body of the response is locked."}
+      true -> {:reader, ReadableStream.get_reader(body)}
+    end
+  end
+
+  # The pump reads the chunks of the stream body, and sends them to C. It
+  # waits for the acknowledgement of C before the next read. When the
+  # exchange ends first, or C stops, the pump cancels the stream.
+  defp pump(reader, s) do
+    read = Web.Stream.send_request(reader.controller_pid, {:read_batch, reader.lock, @batch})
+    wait_read(read, reader, s)
+  end
+
+  defp wait_read(read, reader, s) do
+    receive do
+      {^read, reply} ->
+        Process.demonitor(read, [:flush])
+        reply |> ReadableStreamDefaultReader.batch_result() |> pumped(reader, s)
+
+      {:DOWN, ^read, :process, _pid, reason} ->
+        stream_error(
+          %TypeError{message: "The body of the response stopped: #{inspect(reason)}"},
+          s
+        )
+
+      message ->
+        pump_message(message, reader, s, fn -> wait_read(read, reader, s) end)
+    end
+  end
+
+  defp pumped({:ok, chunks}, reader, s) do
+    case chunk_data(chunks) do
+      {:ok, []} ->
+        pump(reader, s)
+
+      {:ok, data} ->
+        send(s.exchange, {s.exchange, :chunk, data})
+        wait_ack(reader, s)
+
+      {:error, error} ->
+        cancel(reader, error)
+        stream_error(error, s)
+    end
+  end
+
+  defp pumped(:done, _reader, s) do
+    send(s.exchange, {s.exchange, :end})
+    wait_end(s)
+  end
+
+  defp pumped({:error, reason}, _reader, s), do: stream_error(reason, s)
+
+  defp stream_error(reason, s) do
+    send(s.exchange, {s.exchange, :error, kind(reason), reason, []})
+    wait_end(s)
+  end
+
+  # The chunks as iodata, with no chunk of no bytes.
+  defp chunk_data(chunks) do
+    Enum.reduce_while(chunks, {:ok, []}, fn chunk, {:ok, data} ->
+      case Bytes.to_binary(chunk) do
+        {:ok, ""} -> {:cont, {:ok, data}}
+        {:ok, bytes} -> {:cont, {:ok, [data | bytes]}}
+        :error -> {:halt, {:error, chunk_error(chunk)}}
+      end
+    end)
+    |> case do
+      {:ok, data} -> {:ok, if(IO.iodata_length(data) == 0, do: [], else: data)}
+      error -> error
+    end
+  end
+
+  defp chunk_error(chunk) do
+    %TypeError{
+      message:
+        "A chunk of the body of the response must be a Web.Uint8Array, got: " <>
+          "#{Secret.shown(chunk)}."
+    }
+  end
+
+  defp wait_ack(reader, %{exchange: exchange} = s) do
+    receive do
+      {^exchange, :ack} -> pump(reader, s)
+      message -> pump_message(message, reader, s, fn -> wait_ack(reader, s) end)
+    end
+  end
+
+  # A message of the exchange while the pump reads, or waits: the end of
+  # the exchange, or the stop of C, stops the pump. H ignores the other
+  # messages.
+  defp pump_message(message, reader, %{exchange: exchange, c_monitor: c_monitor}, again) do
+    case message do
+      {^exchange, :ended} -> cancel(reader)
+      {:DOWN, ^c_monitor, :process, _pid, _reason} -> cancel(reader)
+      _other -> again.()
+    end
+  end
+
+  defp cancel(reader), do: cancel(reader, DOMException.abort_error())
+
+  # The pump does not need the outcome: a rejection has no report.
+  defp cancel(reader, reason),
+    do: reader |> ReadableStreamDefaultReader.cancel(reason) |> Promise.__forget__()
+
+  # H waits for the end of the exchange. Its objects stay until C sent the
+  # response.
+  defp wait_end(%{exchange: exchange, c_monitor: c_monitor}) do
+    receive do
+      {^exchange, :ended} -> :ok
+      {:DOWN, ^c_monitor, :process, _pid, _reason} -> :ok
+    end
+  end
+end

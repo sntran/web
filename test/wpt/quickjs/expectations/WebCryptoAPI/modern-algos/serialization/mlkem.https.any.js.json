@@ -1,0 +1,11 @@
+{
+  "harness": "OK",
+  "failures": {
+    "serialization test ML-KEM-1024": "library: :crypto does not give the seed of an ML-KEM key that it generates",
+    "serialization test ML-KEM-512": "library: :crypto does not give the seed of an ML-KEM key that it generates",
+    "serialization test ML-KEM-768": "library: :crypto does not give the seed of an ML-KEM key that it generates",
+    "serialization test {name: ML-KEM-1024}": "library: :crypto does not give the seed of an ML-KEM key that it generates",
+    "serialization test {name: ML-KEM-512}": "library: :crypto does not give the seed of an ML-KEM key that it generates",
+    "serialization test {name: ML-KEM-768}": "library: :crypto does not give the seed of an ML-KEM key that it generates"
+  }
+}

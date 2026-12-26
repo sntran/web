@@ -1,0 +1,10 @@
+{
+  "harness": "OK",
+  "failures": {
+    "controller.error(), writer.abort() while there is an in-flight close, and then finish the close": "runner: the promises settle in the sequence of their creation",
+    "controller.error(), writer.abort() while there is an in-flight write, and then finish the write": "runner: the promises settle in the sequence of their creation",
+    "writer.abort() while there is an in-flight write, and then finish the write with rejection": "runner: the promises settle in the sequence of their creation",
+    "writer.abort(), controller.error() while there is an in-flight close, and then finish the close": "runner: the promises settle in the sequence of their creation",
+    "writer.abort(), controller.error() while there is an in-flight write, and then finish the write": "runner: the promises settle in the sequence of their creation"
+  }
+}

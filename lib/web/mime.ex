@@ -1,39 +1,88 @@
 defmodule Web.MIME do
   @moduledoc false
 
+  # The MIME types of the MIME Sniffing Standard.
+  #
+  # A header value is bytes. The Fetch Standard parses the isomorphic
+  # decode of these bytes: each byte is one code point, from U+0000 to
+  # U+00FF. Thus this module reads each byte as one code point, and a
+  # serialization gives the same bytes again (the isomorphic encode). Each
+  # binary is a valid input, also a binary that is not UTF-8: RFC 9110,
+  # section 5.5, permits the bytes 0x80 to 0xFF (obs-text) in a field
+  # value. These bytes are not valid in a type or a subtype, and they are
+  # valid in a parameter value. A code point above U+00FF cannot come from
+  # a header: each byte of its UTF-8 form is from 0x80 to 0xFF.
+
+  alias Web.Internal.Ascii
+
   @sniff_bytes 1445
-  @token_re ~r/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
 
-  @spec parse(String.t() | nil) :: String.t() | nil
-  def parse(nil), do: nil
+  @typedoc """
+  A MIME type record: the type and the subtype in ASCII lower case, and
+  the parameters in their sequence. Each parameter name is in ASCII lower
+  case, and comes one time: the first parameter with a name wins.
+  """
+  @type t :: %{type: binary(), subtype: binary(), parameters: [{binary(), binary()}]}
 
-  def parse(value) do
-    raw = trim_http_whitespace(to_string(value))
-    {essence, rest} = split_essence_and_params(raw)
+  @doc "The serialization of the parse of `value`, or `nil` for a failure."
+  @spec parse(binary() | nil) :: binary() | nil
+  def parse(value), do: value |> record() |> serialize()
 
-    case parse_essence(essence) do
-      {:ok, type, subtype} ->
-        serialized =
-          rest
-          |> parse_parameters(MapSet.new(), [])
-          |> Enum.reverse()
-          |> Enum.map_join(fn {name, val} -> ";" <> name <> "=" <> serialize_value(val) end)
+  @doc """
+  The steps "parse a MIME type" of the MIME Sniffing Standard, on the bytes
+  of `value`. Returns `nil` for a failure.
+  """
+  @spec record(binary() | nil) :: t() | nil
+  def record(nil), do: nil
 
-        String.downcase(type) <> "/" <> String.downcase(subtype) <> serialized
+  def record(value) when is_binary(value) do
+    input = trim_http_whitespace(value)
 
-      _ ->
-        nil
+    with [type, rest] <- :binary.split(input, "/"),
+         true <- Ascii.token?(type),
+         {subtype, rest} = collect_until_semicolon(rest),
+         subtype = trim_http_whitespace_trailing(subtype),
+         true <- Ascii.token?(subtype) do
+      %{
+        type: Ascii.downcase(type),
+        subtype: Ascii.downcase(subtype),
+        parameters: next_parameter(rest, MapSet.new(), [])
+      }
+    else
+      _failure -> nil
     end
   end
 
-  @spec essence(String.t() | nil) :: String.t() | nil
+  @doc "The essence of a MIME type: the type, \"/\", and the subtype."
+  @spec essence(t() | binary() | nil) :: binary() | nil
   def essence(nil), do: nil
+  def essence(%{type: type, subtype: subtype}), do: type <> "/" <> subtype
+  def essence(value) when is_binary(value), do: value |> record() |> essence()
 
-  def essence(value) do
-    case parse(value) do
+  @doc "The value of the parameter `name` of a record, or `nil`."
+  @spec parameter(t(), binary()) :: binary() | nil
+  def parameter(%{parameters: parameters}, name) do
+    case List.keyfind(parameters, name, 0) do
+      {^name, value} -> value
       nil -> nil
-      parsed -> parsed |> String.split(";", parts: 2) |> hd() |> String.trim()
     end
+  end
+
+  @doc """
+  The steps "serialize a MIME type" of the MIME Sniffing Standard. A value
+  that is empty, or that is not a token, goes in quotation marks, with a
+  backslash before each quotation mark and each backslash.
+  """
+  @spec serialize(t() | nil) :: binary() | nil
+  def serialize(nil), do: nil
+
+  def serialize(%{type: type, subtype: subtype, parameters: parameters}) do
+    IO.iodata_to_binary([
+      type,
+      ?/,
+      subtype,
+      for({name, value} <- parameters, do: [?;, name, ?=, serialize_value(value)])
+    ])
   end
 
   @spec sniff(binary() | iodata()) :: String.t()
@@ -69,202 +118,99 @@ defmodule Web.MIME do
     normalized in ["", "application/octet-stream"]
   end
 
-  defp split_essence_and_params(raw) do
-    case String.split(raw, ";", parts: 2) do
-      [essence, rest] -> {essence, rest}
-      [essence] -> {essence, ""}
-    end
-  end
+  # Step 11 of "parse a MIME type": the input after a ";", or the end of
+  # the input. A backslash has no special meaning here: only a value in
+  # quotation marks has escapes. `seen` has the names of the parameters.
+  defp next_parameter(<<>>, _seen, acc), do: :lists.reverse(acc)
+  defp next_parameter(";" <> rest, seen, acc), do: parameter_name(rest, seen, acc)
 
-  defp parse_essence(essence) do
-    case String.split(trim_http_whitespace(essence), "/", parts: 2) do
-      [type, subtype] when type != "" and subtype != "" ->
-        if valid_token?(type) and valid_token?(subtype) do
-          {:ok, type, subtype}
-        else
-          :error
-        end
-
-      _ ->
-        :error
-    end
-  end
-
-  defp parse_parameters("", _seen, acc), do: acc
-
-  defp parse_parameters(rest, seen, acc) do
-    rest = rest |> String.trim_leading(";") |> trim_http_whitespace_leading()
+  defp parameter_name(input, seen, acc) do
+    {name, rest} = input |> trim_http_whitespace_leading() |> collect_until([";", "="])
 
     case rest do
-      "" ->
-        acc
-
-      _ ->
-        {segment, tail} = split_segment(rest)
-        advance_parameters(parse_parameter(segment), tail, seen, acc)
+      ";" <> _rest -> next_parameter(rest, seen, acc)
+      "=" <> value -> parameter_value(Ascii.downcase(name), value, seen, acc)
+      <<>> -> :lists.reverse(acc)
     end
   end
 
-  defp advance_parameters({:ok, name, value}, tail, seen, acc) do
-    if MapSet.member?(seen, name) do
-      parse_parameters(tail, seen, acc)
-    else
-      parse_parameters(tail, MapSet.put(seen, name), [{name, value} | acc])
+  defp parameter_value(_name, <<>>, _seen, acc), do: :lists.reverse(acc)
+
+  defp parameter_value(name, "\"" <> rest, seen, acc) do
+    {value, rest} = collect_quoted(rest, [])
+    {_ignored, rest} = collect_until_semicolon(rest)
+    add_parameter(name, value, rest, seen, acc)
+  end
+
+  defp parameter_value(name, input, seen, acc) do
+    {value, rest} = collect_until_semicolon(input)
+
+    case trim_http_whitespace_trailing(value) do
+      <<>> -> next_parameter(rest, seen, acc)
+      value -> add_parameter(name, value, rest, seen, acc)
     end
   end
 
-  defp advance_parameters(_result, tail, seen, acc), do: parse_parameters(tail, seen, acc)
+  # The first parameter with a name wins. A name that is not a token, and
+  # a value with a byte that is not an HTTP quoted-string token code point,
+  # give no parameter.
+  defp add_parameter(name, value, rest, seen, acc) do
+    if Ascii.token?(name) and quoted_string_token?(value) and not MapSet.member?(seen, name),
+      do: next_parameter(rest, MapSet.put(seen, name), [{name, value} | acc]),
+      else: next_parameter(rest, seen, acc)
+  end
 
-  defp split_segment(rest), do: split_segment(rest, "", false, false, false)
-  defp split_segment("", acc, _quoted, _seen_equals, _value_quote_eligible), do: {acc, ""}
+  # "Collect a sequence of code points that are not U+003B (;)": the bytes
+  # before the first ";", and the rest from that ";".
+  defp collect_until_semicolon(input), do: collect_until(input, ";")
 
-  defp split_segment("\\" <> rest, acc, quoted, seen_equals, value_quote_eligible) do
-    case rest do
-      <<char::utf8, tail::binary>> ->
-        split_segment(
-          tail,
-          acc <> "\\" <> <<char::utf8>>,
-          quoted,
-          seen_equals,
-          value_quote_eligible
-        )
-
-      "" ->
-        {acc <> "\\", ""}
+  # The bytes before the first of `stops`, and the rest from that byte.
+  defp collect_until(input, stops) do
+    case :binary.match(input, stops) do
+      {at, _size} -> {binary_part(input, 0, at), binary_part(input, at, byte_size(input) - at)}
+      :nomatch -> {input, <<>>}
     end
   end
 
-  defp split_segment("=" <> rest, acc, quoted, _seen_equals, _value_quote_eligible),
-    do: split_segment(rest, acc <> "=", quoted, true, true)
+  # "Collect an HTTP quoted string" with the extract-value flag, after the
+  # first quotation mark. A backslash takes the next byte as it is. A
+  # backslash at the end of the input stays.
+  defp collect_quoted(<<?", rest::binary>>, acc), do: {quoted_value(acc), rest}
+  defp collect_quoted(<<?\\, char, rest::binary>>, acc), do: collect_quoted(rest, [char | acc])
+  defp collect_quoted(<<?\\>>, acc), do: {quoted_value([?\\ | acc]), <<>>}
+  defp collect_quoted(<<char, rest::binary>>, acc), do: collect_quoted(rest, [char | acc])
+  defp collect_quoted(<<>>, acc), do: {quoted_value(acc), <<>>}
 
-  defp split_segment("\"" <> rest, acc, true, seen_equals, value_quote_eligible),
-    do: split_segment(rest, acc <> "\"", false, seen_equals, value_quote_eligible)
-
-  defp split_segment("\"" <> rest, acc, false, true, true),
-    do: split_segment(rest, acc <> "\"", true, true, false)
-
-  defp split_segment("\"" <> rest, acc, false, seen_equals, value_quote_eligible),
-    do: split_segment(rest, acc <> "\"", false, seen_equals, value_quote_eligible)
-
-  defp split_segment(";" <> rest, acc, false, _seen_equals, _value_quote_eligible),
-    do: {acc, rest}
-
-  defp split_segment(
-         <<char::utf8, tail::binary>>,
-         acc,
-         quoted,
-         seen_equals,
-         _value_quote_eligible
-       ) do
-    split_segment(tail, acc <> <<char::utf8>>, quoted, seen_equals, false)
-  end
-
-  defp parse_parameter(""), do: :skip
-
-  defp parse_parameter(segment) do
-    case String.split(segment, "=", parts: 2) do
-      [raw_name, raw_value] ->
-        parse_named_parameter(raw_name, raw_value)
-
-      _ ->
-        :skip
-    end
-  end
-
-  defp parse_named_parameter(raw_name, raw_value) do
-    name = String.downcase(raw_name)
-
-    cond do
-      raw_name != String.trim_trailing(raw_name) ->
-        :skip
-
-      not valid_token?(name) ->
-        :skip
-
-      true ->
-        build_parameter_result(name, parse_parameter_value(raw_value))
-    end
-  end
-
-  defp build_parameter_result(name, {:ok, parsed}), do: {:ok, name, parsed}
-  defp build_parameter_result(_name, :skip), do: :skip
-
-  defp parse_parameter_value("\"" <> rest) do
-    value = parse_quoted_value(rest, [])
-
-    if contains_forbidden_controls?(value) do
-      :skip
-    else
-      {:ok, value}
-    end
-  end
-
-  defp parse_parameter_value(value) do
-    parsed = trim_http_whitespace_trailing(value)
-
-    cond do
-      parsed == "" ->
-        :skip
-
-      String.contains?(parsed, ["\v", "\f"]) ->
-        :skip
-
-      contains_forbidden_controls?(parsed) ->
-        :skip
-
-      String.contains?(parsed, "�") ->
-        :skip
-
-      true ->
-        {:ok, parsed}
-    end
-  end
-
-  defp parse_quoted_value("", acc), do: acc |> Enum.reverse() |> IO.iodata_to_binary()
-
-  defp parse_quoted_value("\\" <> rest, acc) do
-    case rest do
-      <<char::utf8, tail::binary>> -> parse_quoted_value(tail, [<<char::utf8>> | acc])
-      "" -> parse_quoted_value("", ["\\" | acc])
-    end
-  end
-
-  defp parse_quoted_value("\"" <> _rest, acc), do: acc |> Enum.reverse() |> IO.iodata_to_binary()
-
-  defp parse_quoted_value(<<char::utf8, rest::binary>>, acc) do
-    parse_quoted_value(rest, [<<char::utf8>> | acc])
-  end
+  defp quoted_value(acc), do: acc |> :lists.reverse() |> :erlang.list_to_binary()
 
   defp serialize_value(value) do
-    if valid_token?(value) do
+    if Ascii.token?(value) do
       value
     else
-      escaped =
-        value
-        |> String.replace("\\", "\\\\")
-        |> String.replace("\"", "\\\"")
-
-      "\"" <> escaped <> "\""
+      [?", value |> :binary.replace("\\", "\\\\", [:global]) |> escape_quotes(), ?"]
     end
   end
 
-  defp valid_token?(value), do: value != "" and Regex.match?(@token_re, value)
+  defp escape_quotes(value), do: :binary.replace(value, "\"", "\\\"", [:global])
 
-  defp contains_forbidden_controls?(value) do
-    String.match?(value, ~r/[\x00-\x08\x0A-\x1F\x7F]/u)
-  end
+  # The HTTP quoted-string token code points: tab, U+0020 to U+007E, and
+  # U+0080 to U+00FF. Thus each byte but a C0 control other than tab, and
+  # the delete character.
+  defp quoted_string_token?(<<char, _rest::binary>>)
+       when char in 0x00..0x08 or char in 0x0A..0x1F or char == 0x7F,
+       do: false
+
+  defp quoted_string_token?(<<_char, rest::binary>>), do: quoted_string_token?(rest)
+  defp quoted_string_token?(<<>>), do: true
 
   defp trim_http_whitespace(value) do
     value |> trim_http_whitespace_leading() |> trim_http_whitespace_trailing()
   end
 
-  defp trim_http_whitespace_leading(value) do
-    String.replace(value, ~r/^[\x09\x0A\x0D\x20]+/u, "")
-  end
+  defp trim_http_whitespace_leading(value), do: Ascii.trim_leading(value, &http_whitespace?/1)
+  defp trim_http_whitespace_trailing(value), do: Ascii.trim_trailing(value, &http_whitespace?/1)
 
-  defp trim_http_whitespace_trailing(value) do
-    String.replace(value, ~r/[\x09\x0A\x0D\x20]+$/u, "")
-  end
+  defp http_whitespace?(char), do: char in [0x09, 0x0A, 0x0D, 0x20]
 
   defp html_signature?(sample) do
     if String.valid?(sample) do

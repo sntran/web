@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Cache.addAll should succeed when an entry matches an earlier entry only under its own vary header": "scope: the library has no cookie store"
+  }
+}

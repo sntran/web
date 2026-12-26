@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "about:client referrer": "scope: a library has no document, thus no URL for the header Referer"
+  }
+}

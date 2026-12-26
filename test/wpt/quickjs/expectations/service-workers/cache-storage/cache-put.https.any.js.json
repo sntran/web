@@ -1,0 +1,7 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Cache.put with a VARY:* opaque response should not reject": "runner: the server of the run has no HTTPS port",
+    "Cache.put with opaque-filtered HTTP 206 response": "scope: a server runtime does no CORS check"
+  }
+}

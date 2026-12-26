@@ -1,14 +1,26 @@
 defmodule Web.URL.IP do
   @moduledoc false
 
+  # The host parser of the URL Standard ("3.5. Host parsing"), and the
+  # serialization of a host.
+  #
+  # The input of `parse_host/2` is the host as the URL has it: an IPv6
+  # address has its brackets. Only an input that starts with "[" is an
+  # IPv6 address. Thus a percent-encoded address, such as "%3A%3A1", is a
+  # domain, and its ":" makes it a failure. An IPv6 address in the result
+  # has no brackets: `Web.URL.hostname/1` adds them.
+
   import Bitwise
 
+  alias Web.Internal.Ascii
   alias Web.URL.{Encoding, Punycode}
 
-  @default_ports %{"ftp" => "21", "http" => "80", "https" => "443", "ws" => "80", "wss" => "443"}
-  @host_cache_table :web_url_host_cache
-  @host_cache_owner :web_url_host_cache_owner
+  defguardp hex?(char) when char in ?0..?9 or char in ?a..?f or char in ?A..?F
 
+  @default_ports %{"ftp" => "21", "http" => "80", "https" => "443", "ws" => "80", "wss" => "443"}
+
+  # The host and the port of the value of the setter `host`. The host keeps
+  # the brackets of an IPv6 address: the host parser needs them.
   @spec split_host_and_port(String.t()) :: {String.t(), String.t()}
   def split_host_and_port(host_port) do
     host_port
@@ -16,48 +28,36 @@ defmodule Web.URL.IP do
     |> split_host_port_value()
   end
 
-  @spec normalize_host(String.t(), String.t()) :: String.t()
-  def normalize_host(hostname, protocol) do
-    cache_key = {protocol, hostname}
+  @doc false
+  # The host parser of the URL Standard, for a URL with the scheme of
+  # `protocol`. A special scheme gives a domain, an IPv4 address, or an
+  # IPv6 address. Each other scheme gives an opaque host or an IPv6
+  # address. For a file URL, the host "localhost" is the empty host, as
+  # the file host state specifies. The empty input gives the empty host:
+  # the caller decides if a URL can have it.
+  @spec parse_host(String.t(), String.t()) :: {:ok, String.t()} | :error
+  def parse_host("", _protocol), do: {:ok, ""}
 
-    case host_cache_get(cache_key) do
-      {:ok, cached} ->
-        cached
-
-      :miss ->
-        normalized = do_normalize_host(hostname, protocol)
-        host_cache_put(cache_key, normalized)
-        normalized
+  def parse_host("[" <> rest, _protocol) do
+    with true <- String.ends_with?(rest, "]"),
+         {:ok, address} <- parse_ipv6(binary_part(rest, 0, byte_size(rest) - 1)) do
+      {:ok, serialize_ipv6(address)}
+    else
+      _failure -> :error
     end
   end
 
-  @spec valid_host?(String.t(), String.t()) :: boolean()
-  def valid_host?(hostname, protocol) do
-    host = decoded_special_host(hostname, protocol)
-
-    case valid_host_kind(host, protocol) do
-      :empty -> true
-      :file_localhost -> true
-      :file_dot -> true
-      :dot -> true
-      :bracketed_ipv6 -> valid_bracketed_ipv6?(host)
-      :ipv6 -> ipv6_address?(host)
-      :domain -> valid_domain_host?(host)
+  def parse_host(input, "file:") do
+    case parse_domain_host(input) do
+      {:ok, "localhost"} -> {:ok, ""}
+      result -> result
     end
   end
 
-  @spec valid_opaque_host?(String.t()) :: boolean()
-  def valid_opaque_host?(hostname) do
-    not String.match?(to_string(hostname), ~r/[\x00\x09\x0A\x0D\x20#\/:<>?@\[\\\]\^|]/u)
-  end
-
-  @spec normalize_opaque_host(String.t()) :: String.t()
-  def normalize_opaque_host(hostname) do
-    hostname
-    |> to_string()
-    |> do_normalize_opaque_host([])
-    |> Enum.reverse()
-    |> IO.iodata_to_binary()
+  def parse_host(input, protocol) do
+    if special_protocol?(protocol),
+      do: parse_domain_host(input),
+      else: parse_opaque_host(input)
   end
 
   @spec default_port(String.t()) :: String.t() | nil
@@ -65,21 +65,8 @@ defmodule Web.URL.IP do
     protocol
     |> to_string()
     |> String.trim_trailing(":")
-    |> String.downcase()
+    |> Ascii.downcase()
     |> then(&Map.get(@default_ports, &1))
-  end
-
-  defp do_normalize_host(hostname, protocol) do
-    host = normalized_special_host(hostname, protocol)
-
-    case normalize_host_kind(host, protocol) do
-      :empty -> ""
-      :file_localhost -> ""
-      :file_dot -> ""
-      :dot -> host
-      :ipv6 -> normalize_ipv6(host)
-      :domain -> normalize_domain_host(host)
-    end
   end
 
   defp host_port_value(host_port) do
@@ -92,19 +79,13 @@ defmodule Web.URL.IP do
   defp split_host_port_value("[" <> _ = value), do: split_bracketed_host_port(value)
   defp split_host_port_value(value), do: split_regular_host_port(value)
 
-  defp split_bracketed_host_port(value) do
-    case Regex.run(~r/^\[([^\]]+)\](?::(.*))?$/, value, capture: :all_but_first) do
-      [host, port] -> maybe_split_ipv6_host_port(host, port, value)
-      [host] -> maybe_split_ipv6_host_port(host, "", value)
-      _ -> {value, ""}
-    end
-  end
-
-  defp maybe_split_ipv6_host_port(host, port, value) do
-    if ipv6_address?(host) do
-      {host, port}
-    else
-      {value, ""}
+  # "[", one or more characters that are not "]", "]", then the end or ":"
+  # and a port.
+  defp split_bracketed_host_port("[" <> rest = value) do
+    case :binary.split(rest, "]") do
+      [host, ""] when host != "" -> {"[" <> host <> "]", ""}
+      [host, ":" <> port] when host != "" -> {"[" <> host <> "]", port}
+      _other -> {value, ""}
     end
   end
 
@@ -115,118 +96,65 @@ defmodule Web.URL.IP do
     end
   end
 
-  defp decoded_special_host(hostname, protocol) do
-    hostname
-    |> to_string()
-    |> maybe_percent_decode_special_host(protocol)
-  end
+  # The steps of the host parser after the steps for an IPv6 address: the
+  # percent-decode, the UTF-8 decode, the domain to ASCII, and the IPv4
+  # parser for a domain that ends in a number. A byte sequence that is not
+  # valid UTF-8 decodes to U+FFFD, which the domain to ASCII does not
+  # accept: thus such a sequence is a failure.
+  defp parse_domain_host(input) do
+    domain = Encoding.percent_decode(input)
 
-  defp normalized_special_host(hostname, protocol) do
-    hostname
-    |> decoded_special_host(protocol)
-    |> String.trim_leading("[")
-    |> String.trim_trailing("]")
-  end
-
-  defp valid_host_kind("", _protocol), do: :empty
-  defp valid_host_kind(host, "file:") when host in [".", ".."], do: :file_dot
-
-  defp valid_host_kind(host, "file:") do
-    if file_localhost?(host), do: :file_localhost, else: valid_non_file_host_kind(host)
-  end
-
-  defp valid_host_kind(host, _protocol), do: valid_non_file_host_kind(host)
-
-  defp valid_non_file_host_kind(host) when host in [".", ".."], do: :dot
-
-  defp valid_non_file_host_kind(host) do
-    cond do
-      String.starts_with?(host, "[") and String.ends_with?(host, "]") -> :bracketed_ipv6
-      String.contains?(host, ":") -> :ipv6
-      true -> :domain
+    with true <- String.valid?(domain),
+         {:ok, ascii} <- Punycode.to_ascii(domain) do
+      if ends_in_number?(ascii), do: parse_ipv4(ascii), else: {:ok, ascii}
+    else
+      _failure -> :error
     end
   end
 
-  defp normalize_host_kind("", _protocol), do: :empty
-  defp normalize_host_kind(host, "file:") when host in [".", ".."], do: :file_dot
-
-  defp normalize_host_kind(host, "file:") do
-    if file_localhost?(host), do: :file_localhost, else: normalize_non_file_host_kind(host)
+  # The opaque-host parser: a forbidden host code point is a failure. The
+  # other code points get the C0 control percent-encode set.
+  defp parse_opaque_host(input) do
+    if has_byte?(input, &forbidden_host_byte?/1),
+      do: :error,
+      else: {:ok, Encoding.percent_encode_c0_control(input)}
   end
 
-  defp normalize_host_kind(host, _protocol), do: normalize_non_file_host_kind(host)
+  # The forbidden host code points of the URL Standard.
+  defp forbidden_host_byte?(char),
+    do: char in [0x00, 0x09, 0x0A, 0x0D, 0x20, ?#, ?/, ?:, ?<, ?>, ??, ?@, ?[, ?\\, ?], ?^, ?|]
 
-  defp normalize_non_file_host_kind(host) when host in [".", ".."], do: :dot
+  defp has_byte?(<<char, rest::binary>>, member?),
+    do: member?.(char) or has_byte?(rest, member?)
 
-  defp normalize_non_file_host_kind(host) do
-    if String.contains?(host, ":"), do: :ipv6, else: :domain
+  defp has_byte?(<<>>, _member?), do: false
+
+  # The IPv6 parser. A zone identifier ("%") is not in the syntax of the URL
+  # Standard, thus only hex digits, ":", and "." go to the parser of
+  # Erlang/OTP.
+  defp parse_ipv6(input) do
+    if ipv6_text?(input),
+      do: :inet.parse_ipv6strict_address(String.to_charlist(input)),
+      else: :error
   end
 
-  defp valid_bracketed_ipv6?(host) do
-    host
-    |> String.trim_leading("[")
-    |> String.trim_trailing("]")
-    |> ipv6_address?()
-  end
+  defp ipv6_text?(<<char, rest::binary>>) when hex?(char) or char in [?:, ?.],
+    do: ipv6_text?(rest)
 
-  defp valid_domain_host?(host) do
-    not String.match?(host, ~r/[\x00\x09\x0A\x0D\x20#%\/:?@\[\\\]]/u) and
-      (normalize_ipv4(host) != nil or
-         (not numeric_ipv4_candidate?(host) and Punycode.valid_host?(host)))
-  end
+  defp ipv6_text?(<<>>), do: true
+  defp ipv6_text?(_input), do: false
 
-  defp normalize_domain_host(host) do
-    ascii_host = Punycode.host_to_ascii(host)
-
-    normalize_ipv4(host) ||
-      if(numeric_ipv4_candidate?(host),
-        do: host,
-        else: normalize_ipv4(ascii_host) || ascii_host
-      )
-  end
-
-  defp do_normalize_opaque_host("", acc), do: acc
-
-  defp do_normalize_opaque_host(<<"%", a::utf8, b::utf8, rest::binary>>, acc)
-       when a in ?0..?9 or a in ?a..?f or a in ?A..?F do
-    do_normalize_opaque_host(rest, [<<"%", a::utf8, b::utf8>> | acc])
-  end
-
-  defp do_normalize_opaque_host(<<char::utf8, rest::binary>>, acc)
-       when char <= 0x20 or char == 0x7F or char > 0x7F do
-    encoded =
-      <<char::utf8>>
-      |> :binary.bin_to_list()
-      |> Enum.map_join("", fn byte ->
-        "%" <> String.upcase(Integer.to_string(byte, 16) |> String.pad_leading(2, "0"))
-      end)
-
-    do_normalize_opaque_host(rest, [encoded | acc])
-  end
-
-  defp do_normalize_opaque_host(<<char::utf8, rest::binary>>, acc) do
-    do_normalize_opaque_host(rest, [<<char::utf8>> | acc])
-  end
-
-  defp normalize_ipv6(host) do
-    case :inet.parse_ipv6strict_address(String.to_charlist(host)) do
-      {:ok, ipv6} -> ipv6 |> Tuple.to_list() |> serialize_ipv6()
-      _ -> String.downcase(host)
-    end
-  end
-
-  defp normalize_ipv4(host) do
+  # The IPv4 parser. The result is the serialization of the address.
+  defp parse_ipv4(host) do
     parts = host |> String.split(".", trim: false) |> trim_single_trailing_empty_ipv4_part()
 
-    with true <- parts != [] and length(parts) <= 4,
-         true <- Enum.all?(parts, &(&1 != "")),
+    with true <- length(parts) <= 4,
          {:ok, numbers} <- parse_ipv4_numbers(parts),
-         true <- valid_ipv4_number_list?(numbers),
-         integer when is_integer(integer) <- ipv4_numbers_to_integer(numbers) do
-      <<a::8, b::8, c::8, d::8>> = <<integer::32>>
-      "#{a}.#{b}.#{c}.#{d}"
+         true <- valid_ipv4_number_list?(numbers) do
+      <<a::8, b::8, c::8, d::8>> = <<ipv4_numbers_to_integer(numbers)::32>>
+      {:ok, "#{a}.#{b}.#{c}.#{d}"}
     else
-      _ -> nil
+      _failure -> :error
     end
   end
 
@@ -244,32 +172,26 @@ defmodule Web.URL.IP do
     end
   end
 
+  # A part of an IPv4 address: "0x" and hexadecimal digits, "0" and octal
+  # digits, or decimal digits. A number that is more than 2^32 - 1 is a
+  # failure of the IPv4 parser: thus a part with more digits gives the
+  # value 2^32, and not a conversion of all its digits.
+  defp parse_ipv4_part(<<?0, x, digits::binary>>) when x in [?x, ?X] do
+    if Ascii.hex_digits?(digits), do: ipv4_number(digits, 16, 8), else: :error
+  end
+
+  defp parse_ipv4_part(<<?0, _next, _rest::binary>> = part) do
+    if Ascii.octal_digits?(part), do: ipv4_number(part, 8, 11), else: :error
+  end
+
   defp parse_ipv4_part(part) do
-    cond do
-      Regex.match?(~r/^0[xX][0-9A-Fa-f]*$/, part) ->
-        digits = String.slice(part, 2..-1//1)
+    if Ascii.digits?(part), do: ipv4_number(part, 10, 10), else: :error
+  end
 
-        if digits == "" do
-          {:ok, 0}
-        else
-          {int, ""} = Integer.parse(digits, 16)
-          {:ok, int}
-        end
-
-      String.length(part) > 1 and String.starts_with?(part, "0") ->
-        if Regex.match?(~r/^[0-7]+$/, part) do
-          {int, ""} = Integer.parse(part, 8)
-          {:ok, int}
-        else
-          :error
-        end
-
-      Regex.match?(~r/^\d+$/, part) ->
-        {int, ""} = Integer.parse(part, 10)
-        {:ok, int}
-
-      true ->
-        :error
+  defp ipv4_number(digits, base, size) do
+    case Ascii.bounded_integer(digits, base, size) do
+      :overflow -> {:ok, 0x1_0000_0000}
+      number -> {:ok, number}
     end
   end
 
@@ -301,7 +223,8 @@ defmodule Web.URL.IP do
     prefix + last
   end
 
-  defp serialize_ipv6(segments) do
+  defp serialize_ipv6(address) do
+    segments = Tuple.to_list(address)
     {run_start, run_length} = longest_zero_run(segments)
 
     if run_length >= 2 do
@@ -312,12 +235,7 @@ defmodule Web.URL.IP do
         |> Enum.drop(run_start + run_length)
         |> Enum.map_join(":", &hex_segment/1)
 
-      cond do
-        left == "" and right == "" -> "::"
-        left == "" -> "::" <> right
-        right == "" -> left <> "::"
-        true -> left <> "::" <> right
-      end
+      left <> "::" <> right
     else
       Enum.map_join(segments, ":", &hex_segment/1)
     end
@@ -354,22 +272,18 @@ defmodule Web.URL.IP do
   defp hex_segment(segment) do
     segment
     |> Integer.to_string(16)
-    |> String.downcase()
+    |> Ascii.downcase()
   end
 
-  defp numeric_ipv4_candidate?(host) do
-    host
-    |> String.split(".", trim: false)
-    |> trim_single_trailing_empty_ipv4_part()
-    |> List.last()
-    |> Kernel.||("")
-    |> case do
-      "" ->
-        false
+  # The ends in a number checker. The input is ASCII.
+  defp ends_in_number?(host) do
+    last =
+      host
+      |> String.split(".", trim: false)
+      |> trim_single_trailing_empty_ipv4_part()
+      |> List.last()
 
-      label ->
-        String.match?(label, ~r/^\d+$/) or match?({:ok, _}, parse_ipv4_part(label))
-    end
+    Ascii.digits?(last) or match?({:ok, _}, parse_ipv4_part(last))
   end
 
   defp trim_single_trailing_empty_ipv4_part(parts) do
@@ -380,87 +294,6 @@ defmodule Web.URL.IP do
     end
   end
 
-  defp file_localhost?(host) do
-    decoded = maybe_percent_decode_special_host(host, "file:")
-
-    if is_binary(decoded) and String.valid?(decoded) do
-      ascii = Punycode.host_to_ascii(decoded)
-
-      String.downcase(decoded) == "localhost" or
-        (is_binary(ascii) and String.valid?(ascii) and String.downcase(ascii) == "localhost")
-    else
-      false
-    end
-  end
-
-  defp maybe_percent_decode_special_host(host, protocol) do
-    if special_protocol?(protocol) and is_binary(host) and String.valid?(host) do
-      URI.decode(host)
-    else
-      host
-    end
-  end
-
-  defp special_protocol?(protocol) do
-    protocol == "file:" or Map.has_key?(@default_ports, String.trim_trailing(protocol, ":"))
-  end
-
-  defp host_cache_get(key) do
-    table = ensure_host_cache_table!()
-
-    case :ets.lookup(table, key) do
-      [{^key, value}] -> {:ok, value}
-      [] -> :miss
-    end
-  end
-
-  defp host_cache_put(key, value) do
-    table = ensure_host_cache_table!()
-
-    true = :ets.insert(table, {key, value})
-
-    value
-  end
-
-  defp ensure_host_cache_table! do
-    case :ets.whereis(@host_cache_table) do
-      :undefined ->
-        :global.trans(
-          {__MODULE__, @host_cache_table},
-          &ensure_host_cache_table_inside_transaction/0
-        )
-
-      table ->
-        table
-    end
-  end
-
-  defp ensure_host_cache_table_inside_transaction do
-    case :ets.whereis(@host_cache_table) do
-      :undefined ->
-        start_host_cache_owner!()
-        @host_cache_table
-
-      table ->
-        table
-    end
-  end
-
-  defp start_host_cache_owner! do
-    if is_nil(Process.whereis(@host_cache_owner)) do
-      _ =
-        Agent.start(
-          fn ->
-            :ets.new(@host_cache_table, [:named_table, :set, :public, read_concurrency: true])
-          end,
-          name: @host_cache_owner
-        )
-    end
-
-    :ok
-  end
-
-  defp ipv6_address?(host) do
-    match?({:ok, _}, :inet.parse_ipv6strict_address(String.to_charlist(host)))
-  end
+  defp special_protocol?(protocol),
+    do: Map.has_key?(@default_ports, String.trim_trailing(protocol, ":"))
 end

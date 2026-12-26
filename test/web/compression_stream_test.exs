@@ -2,21 +2,28 @@ defmodule Web.CompressionPBTTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  import ExUnit.CaptureLog
   import Web, only: [await: 1]
+  import Web.Test.Dynamic, only: [dynamic: 1]
 
   alias Web.ArrayBuffer
-  alias Web.AsyncContext
   alias Web.CompressionStream
-  alias Web.Console
   alias Web.DecompressionStream
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultController
+  alias Web.ReadableStreamDefaultReader
+  alias Web.Test.Poll
   alias Web.Uint8Array
   alias Web.WritableStream
   alias Web.WritableStreamDefaultWriter
 
-  @formats ~w[gzip deflate deflate-raw]
+  @formats ~w[brotli gzip deflate deflate-raw zstd]
+
+  # The readable side has the high water mark 0, as the Compression Standard
+  # specifies. Thus the transform of a chunk starts only when a read waits,
+  # and a test starts a read before it waits for a write.
+  defp start_read(stream) do
+    stream.readable |> ReadableStream.get_reader() |> ReadableStreamDefaultReader.read()
+  end
 
   # ---------------------------------------------------------------------------
   # Basic unit tests: construction and validation
@@ -32,13 +39,13 @@ defmodule Web.CompressionPBTTest do
 
     test "rejects unknown format string with TypeError" do
       assert_raise Web.TypeError, ~r/Unsupported compression format/, fn ->
-        CompressionStream.new("brotli")
+        CompressionStream.new("br")
       end
     end
 
     test "rejects non-string format with TypeError" do
       assert_raise Web.TypeError, ~r/must be a string/, fn ->
-        CompressionStream.new(:gzip)
+        CompressionStream.new(dynamic(:gzip))
       end
     end
   end
@@ -59,7 +66,7 @@ defmodule Web.CompressionPBTTest do
 
     test "rejects non-string format with TypeError" do
       assert_raise Web.TypeError, ~r/must be a string/, fn ->
-        DecompressionStream.new(42)
+        DecompressionStream.new(dynamic(42))
       end
     end
   end
@@ -69,7 +76,7 @@ defmodule Web.CompressionPBTTest do
   # ---------------------------------------------------------------------------
 
   describe "basic compress/decompress smoke tests" do
-    for format <- ~w[gzip deflate deflate-raw] do
+    for format <- ~w[brotli gzip deflate deflate-raw] do
       @format format
       test "#{format}: round-trip empty binary" do
         assert round_trip(<<>>, @format) == <<>>
@@ -130,45 +137,42 @@ defmodule Web.CompressionPBTTest do
   # PBT Property 3: Backpressure Gating
   # ---------------------------------------------------------------------------
 
-  # This test verifies that the backpressure engine's enqueue_waiters queue
-  # suspends the transform task when the readable queue is saturated. The test
-  # is structurally deterministic: it polls for the invariant (enqueue_waiters ≥ 1)
-  # rather than relying on a fixed sleep, then verifies the write is still in-flight.
-  test "Backpressure Gating: transform task is suspended by enqueue_waiters mechanism" do
-    # Incompressible (random) data ensures zlib emits multiple ~4 KB output
-    # buffers for a single 100 KB deflate call. With the readable hwm=1, the
-    # second buffer triggers wait_for_capacity → enqueue_waiters park.
-    large_data = :crypto.strong_rand_bytes(100_000)
-
+  # The backpressure of the Streams Standard for a transform with the
+  # readable high water mark 0: a write starts only when a read asks for a
+  # chunk, and the output of a write goes to the queue at once.
+  test "Backpressure Gating: the next write starts only when a read waits for a chunk" do
     cs = CompressionStream.new("deflate-raw")
     writer = WritableStream.get_writer(cs.writable)
+    reader = ReadableStream.get_reader(cs.readable)
     pid = cs.readable.controller_pid
 
-    # Start writing in the background. Once the readable queue is full the
-    # transform task parks itself in :enqueue_waiters and does NOT complete.
-    write_task =
-      Task.async(fn ->
-        await(WritableStreamDefaultWriter.write(writer, large_data))
-      end)
+    first_read = ReadableStreamDefaultReader.read(reader)
+    first = WritableStreamDefaultWriter.write(writer, :crypto.strong_rand_bytes(100_000))
+    second = WritableStreamDefaultWriter.write(writer, :crypto.strong_rand_bytes(100_000))
 
-    # Structurally wait for the engine to park the transform task (up to 5s).
-    # Polling the gen_statem state is deterministic — no fixed sleep required.
-    assert wait_until(5_000, fn ->
-             slots = :gen_statem.call(pid, :get_slots)
-             :queue.len(slots.enqueue_waiters) >= 1
-           end),
-           "enqueue_waiters never reached ≥ 1 within 5s — backpressure not gating"
+    # The first read starts the first write. Random data does not compress:
+    # zlib gives more than one output buffer for one deflate call of 100 KB.
+    # The read gets all the buffers as one chunk.
+    assert :ok = await(first)
+    assert %{done: false, value: %Uint8Array{} = value} = await(first_read)
+    assert value.byte_length > 50_000
 
-    # With the queue saturated the write_task must still be running.
-    assert nil == Task.yield(write_task, 0),
-           "Write completed before readable was drained — backpressure not holding"
+    # No read waits for a chunk, thus the second write does not start.
+    slots = ReadableStream.__get_slots__(pid)
+    assert slots.active_task == nil
+    assert :queue.is_empty(slots.queue)
+    assert :queue.len(slots.queued_write_requests) == 1
+    assert :queue.is_empty(slots.enqueue_waiters)
+    assert Web.Promise.peek(second) == :pending
 
-    # Drain the readable side to release all parked tasks, then close.
-    close_task = Task.async(fn -> await(WritableStreamDefaultWriter.close(writer)) end)
-    _chunks = Enum.to_list(cs.readable)
+    # A read that waits for a chunk starts the second write.
+    next_read = ReadableStreamDefaultReader.read(reader)
+    assert :ok = await(second)
+    assert %{done: false, value: %Uint8Array{}} = await(next_read)
 
-    assert :ok == Task.await(write_task, 5_000)
-    Task.await(close_task, 5_000)
+    close = WritableStreamDefaultWriter.close(writer)
+    _chunks = read_all(reader)
+    assert :ok = await(close)
   end
 
   # ---------------------------------------------------------------------------
@@ -179,6 +183,7 @@ defmodule Web.CompressionPBTTest do
     test "completely invalid bytes trigger TypeError during write (gzip)" do
       ds = DecompressionStream.new("gzip")
       writer = WritableStream.get_writer(ds.writable)
+      read = start_read(ds)
 
       # Write data that is not a valid gzip stream.
       error =
@@ -188,11 +193,14 @@ defmodule Web.CompressionPBTTest do
 
       assert %Web.TypeError{} = error,
              "Expected Web.TypeError from invalid gzip input, got: #{inspect(error)}"
+
+      assert %Web.TypeError{} = catch_exit(await(read))
     end
 
     test "invalid deflate bytes trigger TypeError (deflate)" do
       ds = DecompressionStream.new("deflate")
       writer = WritableStream.get_writer(ds.writable)
+      read = start_read(ds)
 
       error =
         catch_exit(
@@ -200,16 +208,19 @@ defmodule Web.CompressionPBTTest do
         )
 
       assert %Web.TypeError{} = error
+      assert %Web.TypeError{} = catch_exit(await(read))
     end
 
     test "invalid raw deflate bytes trigger TypeError (deflate-raw)" do
       ds = DecompressionStream.new("deflate-raw")
       writer = WritableStream.get_writer(ds.writable)
+      read = start_read(ds)
 
       error =
         catch_exit(await(WritableStreamDefaultWriter.write(writer, <<0xFF, 0xFE, 0xFD, 0xFC>>)))
 
       assert %Web.TypeError{} = error
+      assert %Web.TypeError{} = catch_exit(await(read))
     end
 
     property "random garbage data always triggers TypeError on decompression" do
@@ -228,11 +239,14 @@ defmodule Web.CompressionPBTTest do
             ) do
         ds = DecompressionStream.new(format)
         writer = WritableStream.get_writer(ds.writable)
+        read = start_read(ds)
 
         result = catch_exit(await(WritableStreamDefaultWriter.write(writer, garbage)))
 
         assert %Web.TypeError{} = result,
                "Expected TypeError for garbage #{format} input, got: #{inspect(result)}"
+
+        assert %Web.TypeError{} = catch_exit(await(read))
       end
     end
   end
@@ -246,136 +260,43 @@ defmodule Web.CompressionPBTTest do
   # ---------------------------------------------------------------------------
 
   describe "Uint8Array and invalid chunk inputs" do
-    test "runtime observation logs inherit async context metadata and console depth" do
-      user = AsyncContext.Variable.new("user")
-
-      log =
-        capture_log(fn ->
-          AsyncContext.Variable.run(user, "alice", fn ->
-            :logger.update_process_metadata(%{
-              request_id: "req-compress",
-              user: AsyncContext.Variable.get(user),
-              web_runtime_observe: true
-            })
-
-            Console.group("secure proxy")
-
-            try do
-              ReadableStream.from(["hello"])
-              |> ReadableStream.pipe_through(CompressionStream.new("gzip"))
-              |> Enum.to_list()
-            after
-              Console.group_end()
-              :logger.set_process_metadata(%{})
-            end
-          end)
-        end)
-
-      assert log =~ "secure proxy"
-      assert log =~ "  CompressionStream write 5B user=alice"
-      assert log =~ "request_id: \"req-compress\""
-      assert log =~ "group_depth: 1"
-    end
-
-    test "CompressionStream logs runtime observation events with default user and no context suffix" do
-      log =
-        capture_log(fn ->
-          :logger.update_process_metadata(%{web_runtime_observe: true})
-
-          try do
-            ReadableStream.from(["hello world"])
-            |> ReadableStream.pipe_through(CompressionStream.new("gzip"))
-            |> ReadableStream.pipe_through(DecompressionStream.new("gzip"))
-            |> Enum.to_list()
-          after
-            :logger.set_process_metadata(%{})
-          end
-        end)
-
-      assert log =~ "CompressionStream write"
-      assert log =~ "user=unknown"
-      refute log =~ "metadata="
-    end
-
     test "CompressionStream accepts Uint8Array chunk" do
-      # Use pipe_through so the consumer drives the pipeline concurrently;
-      # a sequential write→close→read deadlocks because the flush task parks
-      # in enqueue_waiters until the reader drains the queue.
+      # The pipe reads while it writes. The readable side has the high water
+      # mark 0: a write waits for a read.
       arr = Uint8Array.new(ArrayBuffer.new("hello world"))
       cs = CompressionStream.new("gzip")
       ds = DecompressionStream.new("gzip")
       source = ReadableStream.from([arr])
       decompressed = source |> ReadableStream.pipe_through(cs) |> ReadableStream.pipe_through(ds)
-      assert Enum.join(decompressed, "") == "hello world"
+      assert Web.TestBytes.join(decompressed) == "hello world"
     end
 
     test "CompressionStream raises TypeError for non-binary non-Uint8Array chunk" do
       cs = CompressionStream.new("gzip")
       writer = WritableStream.get_writer(cs.writable)
+      read = start_read(cs)
       error = catch_exit(await(WritableStreamDefaultWriter.write(writer, 42)))
       assert %Web.TypeError{} = error
+      assert %Web.TypeError{} = catch_exit(await(read))
     end
 
     test "DecompressionStream accepts Uint8Array chunk" do
-      # DecompressionStream flush produces no output (inflate(<<>>) returns [])
-      # so the sequential write→close→read pattern is safe here.
+      # The pipe reads while it writes. The readable side has the high water
+      # mark 0: a write waits for a read.
       compressed = :zlib.gzip("hello world")
       arr = Uint8Array.new(ArrayBuffer.new(compressed))
       ds = DecompressionStream.new("gzip")
       source = ReadableStream.from([arr])
-      assert Enum.join(ReadableStream.pipe_through(source, ds), "") == "hello world"
+      assert Web.TestBytes.join(ReadableStream.pipe_through(source, ds)) == "hello world"
     end
 
     test "DecompressionStream raises TypeError for non-binary non-Uint8Array chunk" do
       ds = DecompressionStream.new("gzip")
       writer = WritableStream.get_writer(ds.writable)
+      read = start_read(ds)
       error = catch_exit(await(WritableStreamDefaultWriter.write(writer, :not_a_binary)))
       assert %Web.TypeError{} = error
-    end
-
-    test "DecompressionStream logs runtime observation events with default user and no context suffix" do
-      log =
-        capture_log(fn ->
-          :logger.update_process_metadata(%{web_runtime_observe: true})
-
-          try do
-            compressed = :zlib.gzip("hello world")
-            source = ReadableStream.from([compressed])
-            decompressed = ReadableStream.pipe_through(source, DecompressionStream.new("gzip"))
-            assert Enum.join(decompressed, "") == "hello world"
-          after
-            :logger.set_process_metadata(%{})
-          end
-        end)
-
-      assert log =~ "DecompressionStream write"
-      assert log =~ "user=unknown"
-      refute log =~ "metadata="
-    end
-
-    test "DecompressionStream logs zlib failures when runtime observation is enabled" do
-      log =
-        capture_log(fn ->
-          :logger.update_process_metadata(%{
-            group_depth: 1,
-            request_id: "req-decompress-error",
-            user: "alice",
-            web_runtime_observe: true
-          })
-
-          try do
-            ds = DecompressionStream.new("gzip")
-            writer = WritableStream.get_writer(ds.writable)
-            error = catch_exit(await(WritableStreamDefaultWriter.write(writer, "not gzip")))
-            assert %Web.TypeError{} = error
-          after
-            :logger.set_process_metadata(%{})
-          end
-        end)
-
-      assert log =~ "DecompressionStream zlib failure"
-      assert log =~ "request_id: \"req-decompress-error\""
-      assert log =~ "group_depth: 1"
+      assert %Web.TypeError{} = catch_exit(await(read))
     end
   end
 
@@ -383,25 +304,125 @@ defmodule Web.CompressionPBTTest do
   # Flush-error and cancel coverage
   # ---------------------------------------------------------------------------
 
+  describe "DecompressionStream with data that expands much" do
+    test "decodes only as the reader takes the chunks, in small chunks" do
+      # 20 MB of zeros are approximately 20 KB with gzip.
+      size = 20 * 1_048_576
+      compressed = :zlib.gzip(:binary.copy(<<0>>, size))
+      ds = DecompressionStream.new("gzip")
+      writer = WritableStream.get_writer(ds.writable)
+      reader = ReadableStream.get_reader(ds.readable)
+      first_read = ReadableStreamDefaultReader.read(reader)
+      write = WritableStreamDefaultWriter.write(writer, compressed)
+
+      # The first read gets one small piece of the output. Then the write
+      # waits for the next read, and the queue of the readable side is
+      # empty: the readable side has the high water mark 0.
+      wait_for_full_readable_side(ds.readable.controller_pid)
+      assert %{done: false, value: first} = await(first_read)
+      assert first.byte_length < 200_000
+      assert Web.Promise.peek(write) == :pending
+      assert ReadableStream.get_desired_size(ds.readable.controller_pid) == 0
+
+      # The worker of the stream, which runs the write, keeps less than 1 MB
+      # of the output: the decoder makes the next piece only when the
+      # readable side has space.
+      {:dictionary, dictionary} = Process.info(ds.readable.controller_pid, :dictionary)
+      worker = :proplists.get_value({Web.Stream, :worker}, dictionary)
+      {:binary, binaries} = Process.info(worker, :binary)
+      assert binaries |> Enum.map(&elem(&1, 1)) |> Enum.sum() < 1_048_576
+
+      close = WritableStreamDefaultWriter.close(writer)
+      sizes = read_sizes(reader, [first.byte_length])
+
+      assert Enum.sum(sizes) == size
+      assert Enum.max(sizes) < 200_000
+      assert :ok = await(write)
+      assert :ok = await(close)
+    end
+
+    # A metadata block of 4 MiB gives no output: the decoder skips it in
+    # parts, and each part is a pull of limited work.
+    test "decodes a chunk whose decode gives no output for long" do
+      stream =
+        IO.iodata_to_binary([
+          Web.TestBrotliWriter.bytes([
+            Web.TestBrotliWriter.window(16),
+            [{0, 1}, {3, 2}, {0, 1}, {3, 2}, {4 * 1_048_576 - 1, 24}, :align]
+          ]),
+          :binary.copy(<<0>>, 4 * 1_048_576),
+          Web.TestBrotliWriter.bytes([
+            Web.TestBrotliWriter.header(false, 5, true),
+            :align,
+            {:bytes, "hello"},
+            Web.TestBrotliWriter.last_empty()
+          ])
+        ])
+
+      ds = DecompressionStream.new("brotli")
+      writer = WritableStream.get_writer(ds.writable)
+      reader = ReadableStream.get_reader(ds.readable)
+      write = WritableStreamDefaultWriter.write(writer, stream)
+      close = WritableStreamDefaultWriter.close(writer)
+
+      assert %{done: false, value: hello} = await(ReadableStreamDefaultReader.read(reader))
+      assert Uint8Array.to_binary(hello) == "hello"
+      assert %{done: true} = await(ReadableStreamDefaultReader.read(reader))
+      assert {await(write), await(close)} == {:ok, :ok}
+    end
+
+    defp read_sizes(reader, sizes) do
+      case await(ReadableStreamDefaultReader.read(reader)) do
+        %{done: true} -> sizes
+        %{value: chunk} -> read_sizes(reader, [chunk.byte_length | sizes])
+      end
+    end
+  end
+
   describe "DecompressionStream flush errors and cancel" do
     test "DecompressionStream cancel closes the zlib port without raising" do
       ds = DecompressionStream.new("gzip")
       writer = WritableStream.get_writer(ds.writable)
+      read = start_read(ds)
       compressed = :zlib.gzip("hello")
       await(WritableStreamDefaultWriter.write(writer, compressed))
+      assert %{done: false, value: chunk} = await(read)
+      assert Uint8Array.to_binary(chunk) == "hello"
       # Aborting invokes the cancel: callback which calls stop_agent.
       await(WritableStreamDefaultWriter.abort(writer, :test_cancel))
       :ok
     end
 
-    test "DecompressionStream terminate closes the zlib agent" do
-      ds = DecompressionStream.new("gzip")
-      pid = ds.readable.controller_pid
-      agent = Web.ReadableStream.__get_slots__(pid).impl_state.zlib_agent
+    # The callbacks run in one process, as the worker of a stream runs
+    # them: the handle of the first chunk closes at a cancel.
+    test "the terminate callback closes the handle of each stream" do
+      state = %{format: "gzip", decoder: nil}
+      partial = binary_part(:zlib.gzip(:binary.copy("hello", 1_000)), 0, 10)
+      ctrl = %ReadableStreamDefaultController{pid: self()}
 
-      Web.Stream.terminate(pid, :cancel, :manual)
+      assert {:ok, %{decoder: [%{zlib: zlib}]} = state} =
+               DecompressionStream.write(partial, ctrl, state)
 
-      assert wait_until(2_000, fn -> not Process.alive?(agent) end)
+      assert :ok = DecompressionStream.terminate({:cancel, :manual}, state)
+      assert_raise ErlangError, fn -> :zlib.inflate(zlib, "x") end
+      assert :ok = DecompressionStream.terminate({:cancel, :manual}, %{state | decoder: nil})
+
+      zlib = :zlib.open()
+      :ok = :zlib.deflateInit(zlib)
+      state = %{format: "gzip", level: nil, encoder: {:zlib, zlib}}
+      assert :ok = CompressionStream.terminate({:cancel, :manual}, state)
+      assert_raise ErlangError, fn -> :zlib.deflate(zlib, "x") end
+
+      # A second close has no effect, as a close of a handle of a worker that
+      # stopped.
+      assert :ok = CompressionStream.terminate({:cancel, :manual}, state)
+      assert :ok = CompressionStream.terminate({:cancel, :manual}, %{state | encoder: nil})
+
+      {:ok, context} = :zstd.context(:compress)
+      state = %{format: "zstd", level: nil, encoder: {:zstd, context}}
+      assert :ok = CompressionStream.terminate({:cancel, :manual}, state)
+      assert_raise ArgumentError, fn -> :zstd.stream(context, "x") end
+      assert :ok = CompressionStream.terminate({:cancel, :manual}, state)
     end
   end
 
@@ -410,10 +431,24 @@ defmodule Web.CompressionPBTTest do
   # ---------------------------------------------------------------------------
 
   describe "wait_for_capacity error branch" do
-    test "returns :ok immediately when readable capacity is already available" do
+    test "waits for a read, and returns :ok at once while a read waits" do
       cs = CompressionStream.new("gzip")
-      ctrl = %ReadableStreamDefaultController{pid: cs.readable.controller_pid}
+      pid = cs.readable.controller_pid
+      ctrl = %ReadableStreamDefaultController{pid: pid}
 
+      # The readable side has the high water mark 0: with no read, it has no
+      # space.
+      waiter = Task.async(fn -> ReadableStreamDefaultController.wait_for_capacity(ctrl) end)
+
+      Poll.eventually(
+        fn -> :queue.len(:gen_statem.call(pid, :get_slots).enqueue_waiters) >= 1 end,
+        message: "the waiter is not in the queue enqueue_waiters"
+      )
+
+      _read = start_read(cs)
+      assert :ok == Task.await(waiter, 2_000)
+
+      # The read still waits for a chunk. Thus the readable side has space.
       assert :ok == ReadableStreamDefaultController.wait_for_capacity(ctrl)
     end
 
@@ -424,17 +459,16 @@ defmodule Web.CompressionPBTTest do
 
       Web.Stream.terminate(pid, :close)
 
-      assert wait_until(2_000, fn ->
-               Web.ReadableStream.__get_slots__(pid).state == :closed
-             end),
-             "stream did not transition to :closed in time"
+      Poll.eventually(fn -> Web.ReadableStream.__get_slots__(pid).state == :closed end,
+        message: "the stream is not closed"
+      )
 
       assert :ok == ReadableStreamDefaultController.wait_for_capacity(ctrl)
     end
 
     test "returns :ok when the stream errors while a waiter is parked" do
       # Build an errored-stream scenario:
-      #   1. Fill the readable queue to HWM=1.
+      #   1. Put a chunk in the readable queue (the high water mark is 0).
       #   2. Park a task in wait_for_capacity (queue full, no drain).
       #   3. Error the stream → fail_stream fires enqueue_error_actions →
       #      parked task receives {:error, _} instead of :ok.
@@ -451,10 +485,10 @@ defmodule Web.CompressionPBTTest do
       waiter = Task.async(fn -> ReadableStreamDefaultController.wait_for_capacity(ctrl) end)
 
       # Give the waiter time to register in enqueue_waiters.
-      assert wait_until(2_000, fn ->
-               :queue.len(:gen_statem.call(pid, :get_slots).enqueue_waiters) >= 1
-             end),
-             "Waiter did not park in enqueue_waiters within 2s"
+      Poll.eventually(
+        fn -> :queue.len(:gen_statem.call(pid, :get_slots).enqueue_waiters) >= 1 end,
+        message: "the waiter is not in the queue enqueue_waiters"
+      )
 
       # Error the stream — enqueue_error_actions replies {:error, _} to the waiter.
       Web.ReadableStream.error(pid, :test_error)
@@ -481,12 +515,18 @@ defmodule Web.CompressionPBTTest do
     test "cancel closes the zlib port without raising" do
       cs = CompressionStream.new("gzip")
       writer = WritableStream.get_writer(cs.writable)
+      reader = ReadableStream.get_reader(cs.readable)
+      read = ReadableStreamDefaultReader.read(reader)
 
       await(WritableStreamDefaultWriter.write(writer, "hello"))
 
-      # Abort the stream — should close the zlib port safely.
+      # The first output of gzip is its header.
+      assert %{done: false, value: %Uint8Array{}} = await(read)
+
+      # Abort the stream — should close the zlib port safely. A read after
+      # the abort gets the reason of the abort.
       await(WritableStreamDefaultWriter.abort(writer, :test_cancel))
-      :ok
+      assert catch_exit(await(ReadableStreamDefaultReader.read(reader))) == :test_cancel
     end
   end
 
@@ -502,7 +542,7 @@ defmodule Web.CompressionPBTTest do
         compressed = ReadableStream.pipe_through(source, cs)
         decompressed = ReadableStream.pipe_through(compressed, ds)
 
-        assert Enum.join(decompressed, "") == data,
+        assert Web.TestBytes.join(decompressed) == data,
                "Pipeline round-trip failed for #{format}"
       end
     end
@@ -518,7 +558,7 @@ defmodule Web.CompressionPBTTest do
       source = ReadableStream.from(chunks)
       decompressed = source |> ReadableStream.pipe_through(cs) |> ReadableStream.pipe_through(ds)
 
-      assert IO.iodata_to_binary(Enum.to_list(decompressed)) == data
+      assert Web.TestBytes.join(decompressed) == data
     end
   end
 
@@ -535,7 +575,7 @@ defmodule Web.CompressionPBTTest do
     compressed = ReadableStream.pipe_through(source, cs)
     decompressed = ReadableStream.pipe_through(compressed, ds)
 
-    IO.iodata_to_binary(Enum.to_list(decompressed))
+    Web.TestBytes.join(decompressed)
   end
 
   # End-to-end compress + decompress of `data`, writing in `chunk_size`-byte pieces.
@@ -548,7 +588,7 @@ defmodule Web.CompressionPBTTest do
     compressed = ReadableStream.pipe_through(source, cs)
     decompressed = ReadableStream.pipe_through(compressed, ds)
 
-    IO.iodata_to_binary(Enum.to_list(decompressed))
+    Web.TestBytes.join(decompressed)
   end
 
   defp chunk_binary(binary, size), do: do_chunk(binary, size, [])
@@ -556,35 +596,64 @@ defmodule Web.CompressionPBTTest do
 
   defp do_chunk(binary, size, acc) do
     take = min(byte_size(binary), size)
-    <<chunk::binary-size(take), rest::binary>> = binary
+    <<chunk::binary-size(^take), rest::binary>> = binary
     do_chunk(rest, size, [chunk | acc])
   end
 
   # Returns true if `data` looks like a valid header for the given format.
   # Used to filter out accidentally-valid generator output in the error PBT.
+  # A zlib header is valid when its method is deflate (8), its window is at
+  # most 32 KB, and its two bytes are a multiple of 31. Garbage with a valid
+  # header can be the start of a valid deflate stream.
   defp valid_compressed_prefix?(data, "gzip"), do: match?(<<0x1F, 0x8B, _::binary>>, data)
-  defp valid_compressed_prefix?(data, "deflate"), do: match?(<<0x78, _::binary>>, data)
+
+  defp valid_compressed_prefix?(<<cinfo::4, cm::4, flg, _::binary>>, "deflate"),
+    do: cm == 8 and cinfo <= 7 and rem((cinfo * 16 + cm) * 256 + flg, 31) == 0
+
+  defp valid_compressed_prefix?(_data, "deflate"), do: false
   defp valid_compressed_prefix?(_data, "deflate-raw"), do: false
 
-  # Polls `predicate.()` every 10 ms until it returns truthy or `timeout_ms` expires.
-  # Returns true if the predicate became truthy; false if the deadline was reached.
-  defp wait_until(timeout_ms, predicate) do
-    deadline = System.monotonic_time(:millisecond) + timeout_ms
-    do_wait_until(deadline, predicate)
+  # Reads the chunks until the end of the stream.
+  defp read_all(reader) do
+    case await(ReadableStreamDefaultReader.read(reader)) do
+      %{done: true} -> []
+      %{value: chunk} -> [chunk | read_all(reader)]
+    end
   end
 
-  defp do_wait_until(deadline, predicate) do
-    if predicate.() do
-      true
-    else
-      now = System.monotonic_time(:millisecond)
+  # Waits until the transform waits for space on the readable side. Then
+  # the stream does no more work before a read.
+  defp wait_for_full_readable_side(pid) do
+    Poll.eventually(
+      fn -> not :queue.is_empty(ReadableStream.__get_slots__(pid).enqueue_waiters) end,
+      message: "the transform does not wait for space on the readable side"
+    )
+  end
+end
 
-      if now >= deadline do
-        false
-      else
-        Process.sleep(10)
-        do_wait_until(deadline, predicate)
-      end
+defmodule Web.DecompressionStreamFailureTest do
+  use ExUnit.Case, async: true
+
+  import Web, only: [await: 1]
+
+  alias Web.DecompressionStream
+  alias Web.ReadableStream
+  alias Web.ReadableStreamDefaultReader
+  alias Web.WritableStream
+  alias Web.WritableStreamDefaultWriter
+
+  describe "a failure of zlib" do
+    test "DecompressionStream gives a zlib failure to the writer and to the reader" do
+      ds = DecompressionStream.new("gzip")
+      writer = WritableStream.get_writer(ds.writable)
+
+      # The transform of a chunk starts only when a read waits.
+      read = ds.readable |> ReadableStream.get_reader() |> ReadableStreamDefaultReader.read()
+
+      error = catch_exit(await(WritableStreamDefaultWriter.write(writer, "not gzip")))
+      assert %Web.TypeError{} = error
+      # The read gets the error of the stream.
+      assert catch_exit(await(read)) == error
     end
   end
 end

@@ -903,11 +903,13 @@ All notable changes to this project are documented in this file.
   the process of a callback stops, its lock is released. The errors are
   those of the Standard. `tla/WebLocks.tla` specifies the lock manager,
   with a model check and a conformance test.
-- `Web.report_error/1`: the steps "report an exception" of the HTML
-  Standard, with `Web.ErrorEvent` and `Web.PromiseRejectionEvent`. A
-  listener, a `PerformanceObserver` callback, a task of an event loop, and
-  a timer callback that raise are reported in the same way. A process is a
-  global object, not an `EventTarget`: as the WinterTC Minimum Common API
+- `Web.report_error/2`: the steps "report an exception" of the HTML
+  Standard, with `Web.ErrorEvent` and `Web.PromiseRejectionEvent`. The
+  optional second argument is the stacktrace of the exception, because an
+  exception of Elixir has no stack: the report then has the place of the
+  error, and not the place of the call. A listener, a `PerformanceObserver`
+  callback, a task of an event loop, and a timer callback that raise are
+  reported in the same way. A process is a global object, not an `EventTarget`: as the WinterTC Minimum Common API
   permits, the report goes to `Logger` at the level `:error`, with the
   event in the metadata `:event` and the metadata `:crash_reason`. The
   library has no `on*` global property. A host with its own global object
@@ -1179,7 +1181,7 @@ All notable changes to this project are documented in this file.
   `compression-with-detach.any.js` makes its input with
   `crypto.getRandomValues()`.
 
-- **Breaking:** `use Web` imports `report_error/1`, `set_timeout/1,2,3`,
+- **Breaking:** `use Web` imports `report_error/1,2`, `set_timeout/1,2,3`,
   `set_interval/1,2,3`, `clear_timeout/1`, and `clear_interval/1`, and
   aliases `Web.ErrorEvent`, `Web.PromiseRejectionEvent`, `Web.Navigator`,
   `Web.LockManager`, `Web.Lock`, `Web.Crypto`, `Web.SubtleCrypto`, and

@@ -145,6 +145,114 @@ defmodule Web.ErrorEventTest do
     end
   end
 
+  describe "report_error/2" do
+    # A function with a known place, for the first frame of a stacktrace.
+    defp fail(error), do: raise(error)
+    @fail_line __ENV__.line - 1
+
+    defp caught(fun) do
+      fun.()
+    rescue
+      error -> {error, __STACKTRACE__}
+    end
+
+    test "with a stacktrace, the report has the place of the error" do
+      error = %RuntimeError{message: "boom #{inspect(make_ref())}"}
+      {^error, stacktrace} = caught(fn -> fail(error) end)
+
+      log =
+        capture_log(fn ->
+          assert Web.report_error(error, stacktrace) == :ok
+          assert_received {:report, %ErrorEvent{error: ^error} = event, meta}
+          assert event.message == "(RuntimeError) " <> error.message
+          assert event.filename == Path.relative_to_cwd(__ENV__.file)
+          assert event.lineno == @fail_line
+          assert meta.crash_reason == {error, stacktrace}
+        end)
+
+      assert log =~ "[error] Code reported an exception."
+      assert log =~ Exception.format(:error, error, stacktrace)
+      assert log =~ "error_event_test.exs:#{@fail_line}: "
+    end
+
+    test "a frame with no file is not the place, and an empty stacktrace has none" do
+      value = {:reported, make_ref()}
+
+      # The first frame is a built-in function of Erlang.
+      {%ArgumentError{}, stacktrace} =
+        caught(fn -> :erlang.binary_to_atom(Process.get(:none, 1)) end)
+
+      assert [{:erlang, _function, _arguments, _location} | _frames] = stacktrace
+
+      capture_log(fn ->
+        :ok = Web.report_error(value, stacktrace)
+        assert_received {:report, %ErrorEvent{error: ^value} = event, meta}
+        assert event.message == "(throw) " <> inspect(value)
+        assert event.filename == Path.relative_to_cwd(__ENV__.file)
+        assert event.lineno > 0
+        assert meta.crash_reason == {{:nocatch, value}, stacktrace}
+
+        :ok = Web.report_error(value, [])
+        assert_received {:report, %ErrorEvent{error: ^value} = event, meta}
+        assert {event.filename, event.lineno} == {"", 0}
+        assert meta.crash_reason == {{:nocatch, value}, []}
+      end)
+    end
+
+    test "keeps each frame of the stacktrace, also a frame of the library" do
+      value = {:reported, make_ref()}
+      stacktrace = [{Web, :atob, 1, [file: ~c"lib/web.ex", line: 7]}, {Process, :info, 2, []}]
+
+      capture_log(fn ->
+        :ok = Web.report_error(value, stacktrace)
+        assert_received {:report, %ErrorEvent{error: ^value} = event, meta}
+        assert {event.filename, event.lineno} == {"lib/web.ex", 7}
+        assert meta.crash_reason == {{:nocatch, value}, stacktrace}
+      end)
+    end
+
+    test "with nil, the report has the place of the call" do
+      value = {:reported, make_ref()}
+
+      capture_log(fn ->
+        line = __ENV__.line + 1
+        :ok = Web.report_error(value, nil)
+        assert_received {:report, %ErrorEvent{error: ^value, lineno: ^line}, _meta}
+      end)
+    end
+
+    test "a stacktrace that is not a list is an error" do
+      [stacktrace] = Enum.shuffle([:not_a_stacktrace])
+      assert_raise FunctionClauseError, fn -> Web.report_error(:value, stacktrace) end
+    end
+
+    test "with a host, the event has the place of the error" do
+      test = self()
+      :ok = EventLoop.enter(self(), fn event -> send(test, {:fired, event}) end)
+      {error, stacktrace} = caught(fn -> fail(%RuntimeError{message: "boom"}) end)
+
+      assert Web.report_error(error, stacktrace) == :ok
+      assert_received {:fired, %ErrorEvent{error: ^error, lineno: @fail_line} = event}
+      assert event.filename == Path.relative_to_cwd(__ENV__.file)
+    end
+
+    test "use Web imports it with one and with two arguments" do
+      value = {:reported, make_ref()}
+
+      capture_log(fn ->
+        assert {:ok, _binding} =
+                 {:ok,
+                  Code.eval_string(
+                    "use Web; report_error(value); report_error(value, [])",
+                    value: value
+                  )}
+
+        assert_received {:report, %ErrorEvent{error: ^value}, _meta}
+        assert_received {:report, %ErrorEvent{error: ^value, filename: ""}, _meta}
+      end)
+    end
+  end
+
   describe "a listener that fails" do
     test "is reported, and the other listeners run" do
       test = self()

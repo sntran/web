@@ -22,6 +22,7 @@ defmodule Web.Internal.Names do
         structured_clone: 1,
         structured_clone: 2,
         report_error: 1,
+        report_error: 2,
         set_timeout: 1,
         set_timeout: 2,
         set_timeout: 3,

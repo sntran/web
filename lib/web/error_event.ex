@@ -3,7 +3,7 @@ defmodule Web.ErrorEvent do
   The event of an exception that no code caught, as `ErrorEvent` of the
   HTML Standard.
 
-  The steps "report an exception" make this event: `Web.report_error/1`,
+  The steps "report an exception" make this event: `Web.report_error/2`,
   a listener of an event that raises, throws, or exits, and a callback of
   `Web.set_timeout/3` or `Web.set_interval/3` that fails. The event has the
   fields of `Web.Event`, and the functions of `Web.Event` accept it. The
@@ -15,7 +15,7 @@ defmodule Web.ErrorEvent do
     * `colno` - the column in that line, or 0. A stacktrace of Erlang has
       no column, thus an event of the library has 0;
     * `error` - the value that the code raised, threw, or gave to
-      `Web.report_error/1`.
+      `Web.report_error/2`.
 
   ## Where the event goes
 

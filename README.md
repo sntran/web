@@ -64,7 +64,7 @@ The library is made for the BEAM:
   and the async iterator helpers, `Symbol.dispose` with a `using` macro,
   and `Governor` of the proposal "concurrency control".
 * **Timers, errors, and locks**: `set_timeout/3`, `set_interval/3`,
-  `report_error/1`, the Web Locks API (`navigator.locks`), and
+  `report_error/2`, the Web Locks API (`navigator.locks`), and
   `navigator.userAgent`.
 * **Times**: `Console` for `Logger`, `Performance` with marks and measures,
   `PerformanceObserver`, and the Resource Timing of each fetch.
@@ -111,7 +111,7 @@ in snake_case, and the object is the first argument. For example,
 struct is a value: a function that changes an object returns a new struct.
 
 `use Web` imports `fetch/2`, `await/1`, `using/2`, `structured_clone/2`,
-`report_error/1`, `connect/2`, `atob/1`, `btoa/1`, the timers, and the URI
+`report_error/2`, `connect/2`, `atob/1`, `btoa/1`, the timers, and the URI
 functions, for example `encode_uri_component/1`. It also gives an alias to
 the modules of the interfaces, for example `URL` for `Web.URL`.
 `Web.SyntaxError` has no alias: the alias would hide the `SyntaxError` of
@@ -2254,11 +2254,13 @@ the WinterTC Minimum Common API permits, the events `error` and
 `unhandledrejection` go to `Logger`, at the level `:error`, with the
 `Web.ErrorEvent` or the `Web.PromiseRejectionEvent` in the metadata
 `:event`. The library has no `onerror` and no other `on*` global property.
-`report_error/1` reports an exception. A listener, a timer callback, or an
-observer callback that raises is reported in the same way. A rejected
-promise that no code handled is reported when its owner stops. Until then,
-code can await it. A promise of `Promise.reject/1` is data, and has no
-report.
+`report_error/2` reports an exception. An exception of Elixir has no stack,
+thus `report_error(error, __STACKTRACE__)` in a `rescue` tells the place of the
+error, and `report_error(error)` tells the place of the call. The Standard
+does not have the second argument. A listener, a timer callback, or an observer
+callback that raises is reported in the same way. A rejected promise that no
+code handled is reported when its owner stops. Until then, code can await it. A
+promise of `Promise.reject/1` is data, and has no report.
 
 The library has no `queue_microtask/1`, although the WinterTC Minimum Common
 API lists `queueMicrotask()`. In JavaScript, a microtask runs after the

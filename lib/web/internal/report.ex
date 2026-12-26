@@ -53,17 +53,21 @@ defmodule Web.Internal.Report do
 
   @doc """
   The steps of `reportError(e)`: `value` is reported as an exception that
-  no code caught. The location of the report is the caller.
+  no code caught. The location of the report is the first place of
+  `stacktrace`. With `nil`, it is the caller.
   """
-  @spec error(term()) :: :ok
-  def error(value) do
+  @spec error(term(), Exception.stacktrace() | nil) :: :ok
+  def error(value, stacktrace) do
     kind = if is_exception(value), do: :error, else: :throw
-    {:current_stacktrace, stacktrace} = Process.info(self(), :current_stacktrace)
-    stacktrace = Enum.drop_while(stacktrace, &own_frame?/1)
-    report(kind, value, stacktrace, "Code reported an exception.")
+    report(kind, value, stacktrace || caller(), "Code reported an exception.")
   end
 
-  # The frames of the report itself, and of `Web.report_error/1`.
+  defp caller do
+    {:current_stacktrace, stacktrace} = Process.info(self(), :current_stacktrace)
+    Enum.drop_while(stacktrace, &own_frame?/1)
+  end
+
+  # The frames of the report itself, and of `Web.report_error/2`.
   defp own_frame?({module, _function, _arity, _location}),
     do: module in [Process, __MODULE__, Web]
 

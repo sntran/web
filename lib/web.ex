@@ -7,7 +7,7 @@ defmodule Web do
 
     * `fetch/2` of the Fetch Standard, and `connect/2` of the Sockets API
       of WinterTC;
-    * `structured_clone/2`, `report_error/1`, `atob/1`, `btoa/1`, and the
+    * `structured_clone/2`, `report_error/2`, `atob/1`, `btoa/1`, and the
       timers `set_timeout/3`, `set_interval/3`, `clear_timeout/1`, and
       `clear_interval/1` of the HTML Standard;
     * `await/1` and `using/2`, for `await` and the declaration `using` of
@@ -845,11 +845,27 @@ defmodule Web do
   of the HTML Standard. `error` can be each term, as JavaScript can throw
   each value. Returns `:ok`.
 
+  An `Error` of JavaScript has its own stack: the report shows the place where
+  the error occurred. An exception of Elixir has none. Give the stacktrace as
+  the second argument:
+
+      try do
+        MyApp.work()
+      rescue
+        error -> Web.report_error(error, __STACKTRACE__)
+      end
+
+  Without the stacktrace, or with `nil`, the report shows the place of the
+  call. The Standard does not have this argument.
+
+  A stacktrace of Erlang can have the arguments of the function that failed,
+  for example for a `FunctionClauseError`, and the report shows them.
+
   The steps "report an exception" make a `Web.ErrorEvent` with the type
   `"error"`. Its `error` is `error`, and its `filename` and `lineno` are
-  the place of the call. The library uses the same steps for a listener of
-  an event that raises, throws, or exits, and for a callback of a timer
-  that fails.
+  the first place of the stacktrace that has a file. The library uses the same
+  steps for a listener of an event that raises, throws, or exits, and for a
+  callback of a timer that fails.
 
   A process is a global object, but not an `EventTarget`: the library has
   no event `error` on the global object, and no `onerror` property. Thus
@@ -866,8 +882,9 @@ defmodule Web do
       iex> log =~ "(RuntimeError) boom"
       true
   """
-  @spec report_error(term()) :: :ok
-  def report_error(error), do: Report.error(error)
+  @spec report_error(term(), Exception.stacktrace() | nil) :: :ok
+  def report_error(error, stacktrace \\ nil) when is_list(stacktrace) or is_nil(stacktrace),
+    do: Report.error(error, stacktrace)
 
   @typedoc """
   The handle of a timer of `set_timeout/3` or `set_interval/3`.

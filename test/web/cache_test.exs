@@ -581,9 +581,9 @@ defmodule Web.CacheTest do
       for name <- names, do: await(CacheStorage.open(name))
       assert Enum.filter(await(CacheStorage.keys()), &(&1 in names)) == names
       # A new cache of a deleted name goes to the end.
-      assert await(CacheStorage.delete(hd(names)))
-      await(CacheStorage.open(hd(names)))
       [first | rest] = names
+      assert await(CacheStorage.delete(first))
+      await(CacheStorage.open(first))
       assert Enum.filter(await(CacheStorage.keys()), &(&1 in names)) == rest ++ [first]
       for name <- names, do: assert(await(CacheStorage.delete(name)))
       assert Enum.filter(await(CacheStorage.keys()), &(&1 in names)) == []

@@ -138,5 +138,7 @@ Application.put_env(:web, :event_source_min_reconnection_time, 0)
 :ok = Web.Test.ReportForwarder.start()
 
 # A machine that is busy can be slow, thus a message has more time to
-# arrive than the default 100 ms. A test that passes does not wait.
-ExUnit.start(exclude: exclude, assert_receive_timeout: 1_000)
+# arrive than the default 100 ms: a test that uses much memory can stop a
+# scheduler for some seconds, and the messages of the other tests then come
+# late. A test that passes does not wait.
+ExUnit.start(exclude: exclude, assert_receive_timeout: 5_000)

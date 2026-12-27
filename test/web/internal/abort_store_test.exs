@@ -21,7 +21,7 @@ defmodule Web.Internal.AbortStoreTest do
       try do
         AbortSignal.throw_if_aborted(signal)
       catch
-        :error, reason -> reason
+        _kind, reason -> reason
       end
 
     checked =

@@ -1226,7 +1226,7 @@ defmodule Web.Security.SignalsTest do
       while_suspended(LazyProcess.whereis(signal), fn ->
         assert AbortSignal.aborted?(signal)
         assert AbortSignal.reason(signal) == :slow
-        assert catch_error(AbortSignal.throw_if_aborted(signal)) == :slow
+        assert catch_throw(AbortSignal.throw_if_aborted(signal)) == :slow
       end)
 
       # The process of the signal stops after the steps. The store then
@@ -1301,7 +1301,7 @@ defmodule Web.Security.SignalsTest do
 
       assert :erpc.call(node, AbortController, :abort, [controller, :remote]) == :ok
       assert AbortSignal.aborted?(signal)
-      assert catch_error(AbortSignal.throw_if_aborted(signal)) == :remote
+      assert catch_throw(AbortSignal.throw_if_aborted(signal)) == :remote
       assert AbortSignal.reason(signal) == :remote
     end
   end

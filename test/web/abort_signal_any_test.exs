@@ -100,7 +100,7 @@ defmodule Web.AbortSignalAnyTest do
           assert AbortSignal.aborted?(signal)
           assert AbortSignal.reason(signal) == {:reason, first}
           assert AbortSignal.reason(signal) == {:reason, first}
-          assert catch_error(AbortSignal.throw_if_aborted(signal)) == {:reason, first}
+          assert catch_throw(AbortSignal.throw_if_aborted(signal)) == {:reason, first}
 
           if data.listener do
             assert_received :event

@@ -1468,9 +1468,10 @@ All notable changes to this project are documented in this file.
   entry of a `Web.FormData`, not a field of the file. A file part of a
   parsed form with no `Content-Type` has the type `text/plain`, as the
   steps of `formData()` specify.
-- **Breaking:** `Web.AbortSignal.throw_if_aborted/1` raises the reason of
-  the signal, also a reason that is not an exception, as `throwIfAborted()`
-  throws. It put the reason in an `AbortError` before.
+- **Breaking:** `Web.AbortSignal.throw_if_aborted/1` gives the reason of
+  the signal itself, as `throwIfAborted()` throws: it raises an exception, and
+  it throws a value that is not an exception. It put such a value in an
+  `AbortError` before.
 - **Breaking:** two `Web.Event` structs of the same type are not equal: each
   one has its own flags.
 - **Breaking:** a callback of a source, a sink, or a transformer has no

@@ -2101,14 +2101,6 @@ defmodule Web.Test.QuickJS.Bridge do
   defp adapt("Window", "setter", "on" <> type, %Web.EventTarget{pid: store}, [callback]),
     do: {:ok, Store.request(store, {:set_handler, type, callback}, :ok)}
 
-  # `throw_if_aborted/1` raises the reason as an error of Erlang, also a
-  # reason that is not an exception. JavaScript throws that value.
-  defp adapt("AbortSignal", "operation", "throwIfAborted", self, []) do
-    {:ok, Web.AbortSignal.throw_if_aborted(self)}
-  catch
-    :error, reason when not is_exception(reason) -> throw(reason)
-  end
-
   # `performance` of the global object, and its members: the functions of
   # `Web.Performance` act on the timeline of the global object of the
   # executor. The dictionaries of options are keyword lists in the library.

@@ -616,8 +616,9 @@ defmodule Web.AbortSignal do
   `throwIfAborted()`: "throw this's abort reason". Returns `:ok` for a
   signal that did not abort, and for `nil`.
 
-  The reason is the error itself, also when it is not an exception:
-  `catch :error, reason` gives it.
+  A reason that is not an exception is the value of a `throw`, because Elixir
+  raises only exceptions: `catch :throw, reason` gives it. In a promise or in a
+  callback of a stream, each reason is the reason of the rejection.
 
   ## Examples
 
@@ -629,7 +630,7 @@ defmodule Web.AbortSignal do
       iex> try do
       ...>   Web.AbortSignal.throw_if_aborted(controller.signal)
       ...> catch
-      ...>   :error, reason -> reason
+      ...>   :throw, reason -> reason
       ...> end
       :stop
   """
@@ -638,7 +639,8 @@ defmodule Web.AbortSignal do
 
   def throw_if_aborted(%__MODULE__{} = signal) do
     case __read__(signal) do
-      {:aborted, reason} -> :erlang.error(reason)
+      {:aborted, reason} when is_exception(reason) -> raise(reason)
+      {:aborted, reason} -> throw(reason)
       nil -> :ok
     end
   end

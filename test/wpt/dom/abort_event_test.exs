@@ -221,13 +221,13 @@ defmodule Web.WPT.DOM.AbortEventTest do
   end
 
   # The DOM Standard, the throwIfAborted() method steps: "throw this's abort
-  # reason, if this is aborted". Erlang can raise each term as an error
-  # (`:erlang.error/1`), thus the library raises the reason itself.
+  # reason, if this is aborted". Elixir raises only exceptions, thus the library
+  # throws a different value with `throw/1`.
   test "throwIfAborted() should throw primitive abort.reason if signal aborted" do
     signal = AbortSignal.abort("hello")
 
     assert AbortSignal.aborted?(signal)
-    assert catch_error(AbortSignal.throw_if_aborted(signal)) == "hello"
+    assert catch_throw(AbortSignal.throw_if_aborted(signal)) == "hello"
   end
 
   test "throwIfAborted() should not throw if signal not aborted" do

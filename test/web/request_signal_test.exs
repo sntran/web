@@ -92,7 +92,7 @@ defmodule Web.RequestSignalTest do
       :ok = AbortController.abort(controller, :why)
       assert AbortSignal.aborted?(signal)
       assert AbortSignal.reason(signal) == :why
-      assert catch_error(AbortSignal.throw_if_aborted(signal)) == :why
+      assert catch_throw(AbortSignal.throw_if_aborted(signal)) == :why
       assert process_of(signal) == nil
     end
 

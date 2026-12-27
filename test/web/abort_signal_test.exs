@@ -177,8 +177,8 @@ defmodule Web.AbortSignalTest do
       Web.AbortSignal.throw_if_aborted(dynamic(Web.AbortSignal.abort()))
     end
 
-    # A reason that is not an exception is the error itself.
-    assert catch_error(Web.AbortSignal.throw_if_aborted(Web.AbortSignal.abort(:my_atom))) ==
+    # A reason that is not an exception is the value of a throw.
+    assert catch_throw(Web.AbortSignal.throw_if_aborted(Web.AbortSignal.abort(:my_atom))) ==
              :my_atom
   end
 
@@ -300,16 +300,16 @@ defmodule Web.AbortSignalTest do
     assert :ok = Web.AbortSignal.throw_if_aborted(controller.signal)
   end
 
-  test "throw_if_aborted/1 raises the reason of a pre-aborted signal itself" do
-    assert catch_error(Web.AbortSignal.throw_if_aborted(Web.AbortSignal.abort(:manual))) ==
+  test "throw_if_aborted/1 throws the reason of a pre-aborted signal itself" do
+    assert catch_throw(Web.AbortSignal.throw_if_aborted(Web.AbortSignal.abort(:manual))) ==
              :manual
   end
 
-  test "throw_if_aborted/1 raises the reason of a live aborted signal itself" do
+  test "throw_if_aborted/1 throws the reason of a live aborted signal itself" do
     controller = Web.AbortController.new()
     assert :ok = Web.AbortController.abort(controller, :boom)
 
-    assert catch_error(Web.AbortSignal.throw_if_aborted(controller.signal)) == :boom
+    assert catch_throw(Web.AbortSignal.throw_if_aborted(controller.signal)) == :boom
   end
 
   test "throw_if_aborted/1 does not take an abort message from the mailbox of the caller" do

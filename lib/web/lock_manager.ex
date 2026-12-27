@@ -274,7 +274,7 @@ defmodule Web.LockManager do
   defp check_signal!(signal) do
     Web.AbortSignal.throw_if_aborted(signal)
   catch
-    :error, reason -> throw({:rejected, reason})
+    _kind, reason -> throw({:rejected, reason})
   end
 
   defp check_options!(mode, if_available, steal, signal) do

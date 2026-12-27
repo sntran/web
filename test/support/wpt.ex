@@ -13,6 +13,7 @@ defmodule Web.Platform.Test do
   # commit, thus a change upstream cannot change the test results. To update
   # the fixtures, change this value and correct the new failures.
   @wpt_revision "61ad038e419a0bfacee26801e584b5057c3fbd60"
+  @tree_url "https://raw.githubusercontent.com/web-platform-tests/wpt"
   @cache_dir Path.expand("tmp/wpt_cache", Elixir.File.cwd!())
   # The infrastructure uses an AsyncContext.Variable (referenced via
   # @context_key) to store the URL of the remote spec being processed.
@@ -152,8 +153,9 @@ defmodule Web.Platform.Test do
     end
   end
 
-  defp tree_url(path),
-    do: "https://raw.githubusercontent.com/web-platform-tests/wpt/#{@wpt_revision}/#{path}"
+  # The option `:tree_url` is the URL of a different server, for the tests of
+  # the loader.
+  defp tree_url(path), do: "#{runtime_option(:tree_url, @tree_url)}/#{@wpt_revision}/#{path}"
 
   # A write to a temporary file, then a rename: a different test that reads
   # the file at the same time sees all of it, or nothing.
@@ -164,9 +166,13 @@ defmodule Web.Platform.Test do
     Elixir.File.rename!(part, target)
   end
 
-  defp fetch_tree_file(url, started_at) do
-    response = fetch_with_retry([], url, started_at)
+  # The read of the body is a part of each attempt: a connection that closes
+  # in the body is a failure of the network, as one that closes before the
+  # headers.
+  defp fetch_tree_file(url, started_at),
+    do: fetch_with_retry([], url, started_at, 1, &read_tree_file(&1, url))
 
+  defp read_tree_file(response, url) do
     case response.status do
       200 ->
         {:ok, Web.await(Web.Response.bytes(response)) |> Web.Uint8Array.to_binary()}
@@ -302,9 +308,11 @@ defmodule Web.Platform.Test do
       )
   end
 
-  defp fetch_with_retry(headers, url, started_at, attempt \\ 1)
+  # The function `read` gets the response that needs no other attempt. Its
+  # result is the result of the function.
+  defp fetch_with_retry(headers, url, started_at, attempt \\ 1, read \\ &Function.identity/1)
 
-  defp fetch_with_retry(headers, url, started_at, attempt) do
+  defp fetch_with_retry(headers, url, started_at, attempt, read) do
     signal = fetch_timeout_signal(started_at)
     response = Web.await(Web.fetch(url, headers: headers, signal: signal))
 
@@ -318,9 +326,9 @@ defmodule Web.Platform.Test do
       |> min(retry_delay_ms(response, attempt))
       |> sleep_if_needed()
 
-      fetch_with_retry(headers, url, started_at, attempt + 1)
+      fetch_with_retry(headers, url, started_at, attempt + 1, read)
     else
-      response
+      read.(response)
     end
   catch
     :exit, reason ->
@@ -331,7 +339,7 @@ defmodule Web.Platform.Test do
         |> min(backoff_delay_ms(attempt))
         |> sleep_if_needed()
 
-        fetch_with_retry(headers, url, started_at, attempt + 1)
+        fetch_with_retry(headers, url, started_at, attempt + 1, read)
       else
         exit(reason)
       end
@@ -516,7 +524,14 @@ defmodule Web.Platform.Test do
     true
   end
 
-  defp transient_network_error?({:failed_connect, _details}), do: true
+  defp transient_network_error?(reason)
+       when reason in [:connect_timeout, :headers_timeout, :pool_timeout] do
+    true
+  end
+
+  # The server stopped the HTTP/2 stream or the connection.
+  defp transient_network_error?({:http2, _reason}), do: true
+  defp transient_network_error?({:connection_process_stopped, _reason}), do: true
   defp transient_network_error?(_reason), do: false
 
   defp remaining_budget_ms(started_at) do

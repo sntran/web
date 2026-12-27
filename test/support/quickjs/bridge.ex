@@ -416,7 +416,8 @@ defmodule Web.Test.QuickJS.Bridge do
   starts with `local/` is a test of the bridge: see `test_file!/1`. Returns
   `%{status: status, message: message, results: results, log: log}`:
   the status of the harness, and a map from the name of each test to
-  `{status, message}`.
+  `{status, message}`. The field `server_errors` has the errors of the
+  handlers of the server.
   """
   def run!(path) do
     :ok = __load_code__()
@@ -525,7 +526,8 @@ defmodule Web.Test.QuickJS.Bridge do
     send_line(start)
 
     try do
-      PAC.use(proxy, fn ->
+      proxy
+      |> PAC.use(fn ->
         loop(%{
           port: port,
           line: "",
@@ -537,6 +539,7 @@ defmodule Web.Test.QuickJS.Bridge do
           at: now()
         })
       end)
+      |> Map.put(:server_errors, if(server, do: Server.errors(server), else: []))
     after
       if server, do: Server.stop(server)
       stop_group(group)

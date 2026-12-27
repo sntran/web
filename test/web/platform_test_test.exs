@@ -464,6 +464,60 @@ defmodule Web.Platform.TestTest do
     assert_raise RuntimeError, ~r/gave the status 404/, fn -> PlatformTest.tree_file!(path) end
   end
 
+  # The server closes the connection before the headers, then in the body.
+  test "tree_file/1 downloads a file again when the connection closes, also in the body" do
+    content = [{"content-type", "text/plain"}]
+
+    server =
+      ScriptedHTTPServer.start_link([
+        {:partial_response, 200, content, "hal", 8, 0},
+        :close,
+        {:partial_response, 200, content, "", 8, 0},
+        {:response, 503, [], ""},
+        {:response, 200, content, "all of it"}
+      ])
+
+    path = "local-tree/#{System.unique_integer([:positive])}.txt"
+    files = fn -> Path.wildcard("tmp/wpt_cache/{tree,missing}/*/#{path}*") end
+
+    options = [
+      tree_url: "http://127.0.0.1:#{server.port}",
+      base_backoff_ms: 1,
+      max_backoff_ms: 1
+    ]
+
+    try do
+      with_wpt_options(options, fn ->
+        assert path |> PlatformTest.tree_file() |> Elixir.File.read!() == "all of it"
+      end)
+
+      assert [_file] = files.()
+    after
+      Enum.each(files.(), &Elixir.File.rm!/1)
+    end
+  end
+
+  test "tree_file/1 fails after the last attempt, and keeps no file" do
+    part = {:partial_response, 200, [{"content-type", "text/plain"}], "hal", 8, 0}
+    server = ScriptedHTTPServer.start_link([part, part])
+    path = "local-tree/#{System.unique_integer([:positive])}.txt"
+
+    options = [
+      tree_url: "http://127.0.0.1:#{server.port}",
+      base_backoff_ms: 1,
+      max_backoff_ms: 1,
+      max_fetch_attempts: 2
+    ]
+
+    with_wpt_options(options, fn ->
+      assert %Web.TypeError{cause: :closed} = catch_exit(PlatformTest.tree_file(path))
+    end)
+
+    assert_receive {:scripted_http_request, _path}
+    assert_receive {:scripted_http_request, _path}
+    assert Path.wildcard("tmp/wpt_cache/{tree,missing}/*/#{path}*") == []
+  end
+
   test "tree_file/1 does not download a file that has a marker" do
     # The revision is the name of the folder of the tree in the cache.
     revision =

@@ -211,6 +211,25 @@ defmodule Web.WPT.QuickJS.ServerTest do
       assert %{"error" => %{"code" => 500}} = JSON.decode!(response.body)
     end
 
+    test "keeps the errors of the handlers, in their sequence" do
+      read = fn
+        "first.txt" -> raise "The download failed."
+        "second.txt" -> exit(:closed)
+        _path -> :error
+      end
+
+      server = Server.start(read: read)
+      on_exit(fn -> Server.stop(server) end)
+      assert Server.errors(server) == []
+
+      for path <- ["/first.txt", "/none.txt", "/second.txt"], do: get(server, path)
+
+      assert Server.errors(server) == [
+               "GET /first.txt: The download failed.",
+               "GET /second.txt: exit: :closed"
+             ]
+    end
+
     test "reads the query and the headers as wptserve does" do
       assert Substitution.query("http://h/p?a=1&b&a=2&c=%E2%82%AC+x#f") ==
                [{"a", "1"}, {"b", ""}, {"a", "2"}, {"c", "€ x"}]

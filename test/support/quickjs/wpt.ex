@@ -103,7 +103,8 @@ defmodule Web.Test.QuickJS.WPT do
       raise ExUnit.AssertionError,
         message:
           "#{length(problems)} results of #{path} differ from #{relative(file(path))}:\n" <>
-            Enum.join(Enum.take(problems, 20), "\n") <> "\n" <> log(run)
+            Enum.join(Enum.take(problems, 20), "\n") <>
+            "\n" <> server_errors(run) <> log(run)
     end
 
     :ok
@@ -126,6 +127,13 @@ defmodule Web.Test.QuickJS.WPT do
       do: nil,
       else: "  #{status}: #{name}: #{message}"
   end
+
+  # A test of WPT sees only the status 500 of a handler that fails, for
+  # example because a download failed. The text of the error tells the cause.
+  defp server_errors(%{server_errors: []}), do: ""
+
+  defp server_errors(%{server_errors: errors}),
+    do: "The errors of the server:\n" <> Enum.map_join(Enum.take(errors, 20), &"  #{&1}\n")
 
   defp log(%{log: ""}), do: ""
   defp log(%{log: log}), do: "The output of QuickJS:\n" <> String.slice(log, 0, 2_000)

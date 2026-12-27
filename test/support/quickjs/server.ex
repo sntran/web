@@ -132,6 +132,17 @@ defmodule Web.Test.QuickJS.Server do
   end
 
   @doc """
+  The errors of the handlers of the server, in their sequence. A test of WPT
+  sees only the status 500: the errors tell the cause of its failure.
+  """
+  def errors(%__MODULE__{stash: stash}) do
+    stash
+    |> :ets.match_object({{:error, :_}, :_})
+    |> Enum.sort()
+    |> Enum.map(fn {_key, text} -> text end)
+  end
+
+  @doc """
   True when the server has no request in progress. A request is in
   progress from its head to the end of its response, also while its
   handler waits.
@@ -590,18 +601,21 @@ defmodule Web.Test.QuickJS.Server do
       try do
         route(path, request, response)
       rescue
-        error ->
-          if response.content_written,
-            do: %{response | close: true},
-            else: Response.set_error(response, 500, Exception.message(error))
+        error -> failed(request, response, Exception.message(error))
       catch
-        kind, reason ->
-          if response.content_written,
-            do: %{response | close: true},
-            else: Response.set_error(response, 500, "#{kind}: #{inspect(reason)}")
+        kind, reason -> failed(request, response, "#{kind}: #{inspect(reason)}")
       end
 
     if response.content_written, do: response, else: Response.write(response)
+  end
+
+  defp failed(request, response, message) do
+    key = {:error, System.unique_integer([:monotonic])}
+    :ets.insert(request.server.stash, {key, "#{request.method} #{request.path}: #{message}"})
+
+    if response.content_written,
+      do: %{response | close: true},
+      else: Response.set_error(response, 500, message)
   end
 
   @rewrites %{"resources/WebIDLParser.js" => "resources/webidl2/lib/webidl2.js"}

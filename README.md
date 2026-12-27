@@ -260,8 +260,10 @@ the callbacks `on_fulfilled` and `on_rejected`, and `nil` is `undefined`.
 `Promise.all/1`, `Promise.all_settled/1`, `Promise.any/1`, and
 `Promise.race/1` accept pending promises.
 
-The `await` of a promise that rejects exits with the reason. With two
-callbacks, the outcome is a value:
+The `await` of a promise that rejects exits with the reason. For a function
+that raises, the reason is the exception that `rescue` gives, also for an error
+of Erlang: `KeyError`, not `{:badkey, key}`. With two callbacks, the outcome is
+a value:
 
 ```elixir
 await(Promise.then(fetch(url), &{:ok, &1}, &{:error, &1}))

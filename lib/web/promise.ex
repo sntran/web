@@ -23,8 +23,12 @@ defmodule Web.Promise do
   ## The place of an exception
 
   An exception in the executor, or in a callback of `then/3`, `catch/2`,
-  `finally/2`, or `try/2`, rejects the promise with the exception. In
-  ECMAScript, the error keeps its place in its `stack`. An exception of the
+  `finally/2`, or `try/2`, rejects the promise with the exception. The
+  exception is the one that `rescue` gives, also for an error of Erlang: a
+  `Map.fetch!/2` that fails gives a `KeyError`, not `{:badkey, key}`. A `throw`
+  or an `exit` rejects the promise with its value.
+
+  In ECMAScript, the error keeps its place in its `stack`. An exception of the
   BEAM has no stacktrace, thus the promise keeps it. A rejection that passes
   through a chained promise, a resolve with the promise, `all/1`, or
   `race/1` keeps it also.
@@ -238,7 +242,8 @@ defmodule Web.Promise do
   Calls `fun` with the arguments `args` now, in the calling process, and
   returns a promise of its result, as `Promise.try(callbackfn, ...args)`.
 
-  If `fun` raises, throws, or exits, the promise rejects with that value.
+  If `fun` raises, the promise rejects with the exception. If `fun` throws or
+  exits, the promise rejects with that value.
   If `fun` returns a promise, the result is that promise.
 
   ## Examples
@@ -252,7 +257,9 @@ defmodule Web.Promise do
   def unquote(:try)(fun, args \\ []) when is_function(fun, length(args)) do
     resolve(apply(fun, args))
   catch
-    _kind, reason -> %__MODULE__{state: {:rejected, reason}, stack: __STACKTRACE__}
+    kind, reason ->
+      stack = __STACKTRACE__
+      %__MODULE__{state: {:rejected, Exception.normalize(kind, reason, stack)}, stack: stack}
   end
 
   # ---------------------------------------------------------------------------
@@ -858,8 +865,10 @@ defmodule Web.Promise do
         try do
           executor.(resolve, reject)
         catch
-          _kind, reason ->
-            send(cell_pid, {:settle, token, {:rejected, reason}, __STACKTRACE__})
+          kind, reason ->
+            stack = __STACKTRACE__
+            reason = Exception.normalize(kind, reason, stack)
+            send(cell_pid, {:settle, token, {:rejected, reason}, stack})
             :ok
         end
       end)

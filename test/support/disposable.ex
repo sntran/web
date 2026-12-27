@@ -8,6 +8,7 @@ defmodule Web.TestSupport.Disposable do
   #   * `:promise` - returns a promise;
   #   * `:async_only` - has only the function of `:async_dispose`;
   #   * `:raise`, `:throw`, `:exit` - fails;
+  #   * a function - calls the function;
   #   * `:rejected` - returns a promise that rejects;
   #   * `:unsupported` - has no function of disposal.
 
@@ -30,6 +31,7 @@ defmodule Web.TestSupport.Disposable do
         :throw -> throw({:disposal, resource.name})
         :exit -> exit({:disposal, resource.name})
         :rejected -> Web.Promise.reject({:disposal, resource.name})
+        fun when is_function(fun, 0) -> fun.()
       end
     end
 

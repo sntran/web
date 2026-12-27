@@ -221,15 +221,19 @@ defmodule Web.Dispatcher.HTTP.ServiceWorker do
       {^exchange, :next} -> end_exchange(s, nil, [:next])
       {^exchange, :chunk, data} -> take_chunk(s, IO.iodata_to_binary(data))
       {^exchange, :end} -> end_exchange(s, nil, [:done])
-      {^exchange, :failure, _kind, reason, stack} -> fail(s, {reason, stack})
+      {^exchange, :failure, kind, reason, stack} -> fail(s, failure(kind, reason, stack))
       {^exchange, :error, _kind, reason, _stack} -> fail(s, reason)
       {:DOWN, ^h_monitor, :process, _pid, reason} -> fail(s, reason)
       _other -> :unknown
     end
   end
 
-  # A handler that fails before the response: the reason is a pair with the
-  # stacktrace.
+  # A handler that fails before the response: the reason is a pair of the
+  # exception that `rescue` gives, or the value of a throw or an exit, and the
+  # stacktrace. The body of a response is a stream: its error is an exception
+  # already.
+  defp failure(kind, reason, stack), do: {Exception.normalize(kind, reason, stack), stack}
+
   defp fail(s, reason), do: end_exchange(s, abort(), [{:error, {:service_worker, reason}}])
 
   defp abort, do: {:abort, DOMException.abort_error()}

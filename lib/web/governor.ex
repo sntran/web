@@ -66,8 +66,8 @@ defmodule Web.Governor do
             |> await_settled()
             |> settle(resolve, reject)
           catch
-            _, reason ->
-              reject.(reason)
+            kind, reason ->
+              reject.(Exception.normalize(kind, reason, __STACKTRACE__))
           after
             GovernorToken.release(token)
           end

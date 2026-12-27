@@ -100,8 +100,9 @@ defmodule Web.Symbol do
       {{kind, reason, stacktrace}, {:ok, _result}} ->
         :erlang.raise(kind, reason, stacktrace)
 
-      {{_kind, suppressed, _stacktrace}, {_disposal_kind, error, stacktrace}} ->
-        reraise %Web.SuppressedError{error: error, suppressed: suppressed}, stacktrace
+      {suppressed, {_kind, _reason, stacktrace} = error} ->
+        reraise %Web.SuppressedError{error: error(error), suppressed: error(suppressed)},
+                stacktrace
     end
   end
 
@@ -110,6 +111,9 @@ defmodule Web.Symbol do
   catch
     kind, reason -> {kind, reason, __STACKTRACE__}
   end
+
+  # The exception that `rescue` gives, or the value of a throw or an exit.
+  defp error({kind, reason, stacktrace}), do: Exception.normalize(kind, reason, stacktrace)
 
   # Uses the function of `:dispose`. A resource that has only the function
   # of `:async_dispose` uses that one. A promise is awaited.

@@ -394,6 +394,9 @@ defmodule Web.FetchServiceWorkerTest do
             {fn -> Promise.reject(:secret) end, ": the service worker failed"},
             {fn -> Promise.reject(%RuntimeError{message: "b"}) end,
              ": the service worker failed: b"},
+            {fn -> hd(Process.get(make_ref(), [])) end,
+             ": the service worker failed: errors were found at the given arguments:\n\n" <>
+               "  * 1st argument: not a nonempty list\n"},
             {&kill/0, ": the service worker failed"}
           ] do
         put_worker(fn _request, _event -> fun.() end)

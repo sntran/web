@@ -4734,6 +4734,14 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- **Breaking:** an error of Erlang in a promise, in the callback of
+  `Web.Governor.with/2`, or in the callback of `Web.LockManager.request/3`
+  rejects the promise with the exception that `rescue` gives, as the callbacks
+  of a stream do. For example, a `Map.fetch!/2` that fails gives a `KeyError`.
+  The reason was `{:badkey, key}` before. The two errors of a
+  `Web.SuppressedError`, and the cause of a `Web.fetch/2` whose service worker
+  fails, are also these exceptions. A `throw` or an `exit` gives its value, as
+  before.
 - `README.md` now documents governor-based concurrency limiting and notes
   that `web` keeps `Web.fetch/2` unchanged instead of adding a custom
   `fetch(..., governor: ...)` option, matching the Stage 1 TC39

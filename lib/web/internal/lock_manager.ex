@@ -1126,7 +1126,7 @@ defmodule Web.Internal.LockManager do
   defp invoke(callback, argument) do
     {:fulfilled, if(is_function(callback, 1), do: callback.(argument), else: callback.())}
   catch
-    _kind, reason -> {:rejected, reason}
+    kind, reason -> {:rejected, Exception.normalize(kind, reason, __STACKTRACE__)}
   end
 
   # The result of the callback: a promise settles the lock later.

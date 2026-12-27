@@ -15,6 +15,7 @@ defmodule Web.Security.WireTest do
   alias Web.Dispatcher.HTTP.HTTP2.Frame
   alias Web.Dispatcher.HTTP.Multiplex
   alias Web.Socket.Proxy
+  alias Web.Test.Poll
   alias Web.Test.Signals
 
   @moduletag timeout: 60_000
@@ -1159,8 +1160,14 @@ defmodule Web.Security.WireTest do
 
       for index <- 0..7, do: assert(fetch_text("http://#{host(index)}:#{port}/") == "ok")
 
+      # A connection goes back to its pool after the caller got the body.
+      [conn | _idle] =
+        Poll.eventually(fn ->
+          idle = idle_connections(pools())
+          length(idle) == 8 and idle
+        end)
+
       per_connection = div(:erlang.memory(:binary) - binary_before, 8)
-      [conn | _idle] = idle_connections(pools())
       {:ok, options} = :inet.getopts(conn.socket, [:buffer, :recbuf, :sndbuf])
 
       assert options[:buffer] <= max(options[:recbuf], 65_536) and per_connection < 524_288,

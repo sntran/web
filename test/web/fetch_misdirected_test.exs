@@ -6,7 +6,9 @@ defmodule Web.FetchMisdirectedTest do
   use Web
 
   alias Web.Dispatcher.HTTP.Multiplex
+  alias Web.Dispatcher.HTTP.Pool
   alias Web.Test.HTTP2ScriptServer
+  alias Web.Test.Poll
   alias Web.Test.RequestServer
 
   # The answers to the requests of each target, in their sequence. The last
@@ -35,6 +37,13 @@ defmodule Web.FetchMisdirectedTest do
   end
 
   defp result(response), do: {response.status, await(Response.text(response))}
+
+  # The connection goes back to the pool after the caller got the end of the
+  # body. A request before that time opens a new connection.
+  defp wait_idle("http://127.0.0.1:" <> port) do
+    pool = Pool.get({:http, "127.0.0.1", String.to_integer(port)})
+    Poll.eventually(fn -> match?([_connection], :sys.get_state(pool).idle) end)
+  end
 
   describe "the status 421" do
     test "sends the request again on a new connection" do
@@ -175,11 +184,13 @@ defmodule Web.FetchMisdirectedTest do
       url = server([answer(200), answer(421), answer(200)])
       assert result(await(fetch(url))) == {200, "200"}
       assert {1, _request} = request()
+      wait_idle(url)
       # The status comes on the idle connection.
       assert result(await(fetch(url))) == {200, "200"}
       assert {1, _request} = request()
       assert {2, _request} = request()
       # The connection of the new attempt goes to the pool.
+      wait_idle(url)
       assert result(await(fetch(url))) == {200, "200"}
       assert {2, _request} = request()
     end

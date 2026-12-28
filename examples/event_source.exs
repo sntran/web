@@ -9,40 +9,45 @@
 use Web
 
 defmodule EventSourceExample.Server do
-  # A plug for Bandit. The first request gets two events, and then the end
-  # of the body. The next request continues after the header
-  # `Last-Event-ID`.
-  import Plug.Conn
+  # A handler. The first request gets two events, and then the end of the
+  # body. The next request continues after the header `Last-Event-ID`.
+  use Web
 
-  def init(options), do: options
+  alias Web.ReadableStreamDefaultController
 
-  def call(conn, _options) do
-    last_id = conn |> get_req_header("last-event-id") |> List.first()
+  @impl Web
+  def fetch(request, _event) do
+    last_id = Headers.get(request.headers, "last-event-id")
     IO.puts("server: a request with Last-Event-ID #{inspect(last_id)}")
+    Response.new(events(last_id), headers: %{"content-type" => "text/event-stream"})
+  end
 
-    conn =
-      conn
-      |> put_resp_header("content-type", "text/event-stream")
-      |> send_chunked(200)
+  # `retry` sets the time before the next connection, in ms.
+  defp events(nil) do
+    ReadableStream.from([
+      "retry: 200\n\nid: 1\ndata: first\n\n",
+      "event: price\nid: 2\ndata: 42.5\n\n"
+    ])
+  end
 
-    case last_id do
-      nil ->
-        # `retry` sets the time before the next connection, in ms.
-        {:ok, conn} = chunk(conn, "retry: 200\n\nid: 1\ndata: first\n\n")
-        {:ok, conn} = chunk(conn, "event: price\nid: 2\ndata: 42.5\n\n")
-        conn
-
-      "2" ->
-        {:ok, conn} = chunk(conn, "id: 3\ndata: line one\ndata: line two\n\n")
-        # Keep the stream open until the client closes it.
-        Process.sleep(1_000)
-        conn
-    end
+  # The stream has no end: it stays open until the client closes it.
+  defp events("2") do
+    ReadableStream.new(%{
+      start: fn controller ->
+        event = "id: 3\ndata: line one\ndata: line two\n\n"
+        ReadableStreamDefaultController.enqueue(controller, event)
+      end
+    })
   end
 end
 
 {:ok, server} =
-  Bandit.start_link(plug: EventSourceExample.Server, ip: :loopback, port: 0, startup_log: false)
+  Bandit.start_link(
+    plug: {Web, EventSourceExample.Server},
+    ip: :loopback,
+    port: 0,
+    startup_log: false
+  )
 
 {:ok, {_address, port}} = ThousandIsland.listener_info(server)
 parent = self()

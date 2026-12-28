@@ -352,6 +352,11 @@ All notable changes to this project are documented in this file.
   two versions.
 - `examples/README.md`, an index of the examples, and a new
   `examples/demo.exs`: a short tour that needs no network.
+- `examples/handler.exs` and `examples/tcp_listener.exs`, the handlers of HTTP
+  and of TCP; `examples/service_worker.exs`, the setting `:service_worker` with
+  a `Web.Cache`; and `examples/web_locks.exs`. The HTTP servers of the other
+  examples are handlers too, and `examples/stream/live_round_trip.exs` compares
+  the compression formats and their levels.
 - `bench/http_clients.exs`, which compares `Web.fetch/2` with Finch and
   Req on one server of the machine. The clients run in turns, in 8 rounds.
   Req and Finch are dependencies only in the environment `:dev`.

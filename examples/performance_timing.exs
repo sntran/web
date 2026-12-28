@@ -10,24 +10,25 @@
 use Web
 
 defmodule PerformanceExample.Server do
-  # A plug for Bandit. It waits 50 ms, and tells the time of its database
-  # in the header `Server-Timing`.
-  import Plug.Conn
+  # A handler. It waits 50 ms, and tells the time of its database in the
+  # header `Server-Timing`.
+  use Web
 
-  def init(options), do: options
-
-  def call(conn, _options) do
+  @impl Web
+  def fetch(_request, _event) do
     Process.sleep(50)
-
-    conn
-    |> put_resp_header("server-timing", ~s(db;dur=42.5;desc="Database"))
-    |> put_resp_content_type("application/json")
-    |> send_resp(200, ~s({"books": []}))
+    headers = %{"server-timing" => ~s(db;dur=42.5;desc="Database")}
+    Response.json(%{books: []}, headers: headers)
   end
 end
 
 {:ok, server} =
-  Bandit.start_link(plug: PerformanceExample.Server, ip: :loopback, port: 0, startup_log: false)
+  Bandit.start_link(
+    plug: {Web, PerformanceExample.Server},
+    ip: :loopback,
+    port: 0,
+    startup_log: false
+  )
 
 {:ok, {_address, port}} = ThousandIsland.listener_info(server)
 parent = self()

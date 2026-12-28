@@ -11,18 +11,15 @@ use Web
 alias Web.TransformStreamDefaultController
 
 defmodule ByteCounter.Server do
-  # A plug for Bandit: each request gets five chunks of 1000 bytes.
-  import Plug.Conn
+  # A handler: each request gets a stream of five chunks of 1000 bytes.
+  use Web
 
-  def init(options), do: options
-
-  def call(conn, _options) do
-    conn = send_chunked(conn, 200)
-
-    Enum.reduce(1..5, conn, fn _index, conn ->
-      {:ok, conn} = chunk(conn, String.duplicate("x", 1000))
-      conn
-    end)
+  @impl Web
+  def fetch(_request, _event) do
+    1..5
+    |> Stream.map(fn _index -> String.duplicate("x", 1000) end)
+    |> ReadableStream.from()
+    |> Response.new()
   end
 end
 
@@ -33,7 +30,12 @@ url =
 
     [] ->
       {:ok, server} =
-        Bandit.start_link(plug: ByteCounter.Server, ip: :loopback, port: 0, startup_log: false)
+        Bandit.start_link(
+          plug: {Web, ByteCounter.Server},
+          ip: :loopback,
+          port: 0,
+          startup_log: false
+        )
 
       {:ok, {_address, port}} = ThousandIsland.listener_info(server)
       "http://127.0.0.1:#{port}/"

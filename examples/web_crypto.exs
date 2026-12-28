@@ -16,6 +16,8 @@ new_iv = fn -> Crypto.get_random_values(Uint8Array.new(12)) end
 
 # 1. Random values, and a digest.
 IO.puts("random UUID: #{Crypto.random_uuid()}")
+# The first bits of version 7 are the time: the UUIDs sort by their time.
+IO.puts("UUID of version 7: #{Crypto.random_uuid(version: 7)}")
 IO.puts("SHA-256 of \"hello\": #{hex.(await(SubtleCrypto.digest("SHA-256", "hello")))}")
 
 # 2. Encrypt and decrypt with AES-GCM. Use a new random IV for each

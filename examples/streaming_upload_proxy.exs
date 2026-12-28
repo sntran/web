@@ -12,22 +12,14 @@ use Web
 alias Web.TransformStreamDefaultController
 
 defmodule UploadProxy.Upstream do
-  # A plug for Bandit: it reads the body of the request in parts of 1 MiB,
-  # and answers with the number of bytes.
-  import Plug.Conn
+  # A handler: it reads the body of the request chunk by chunk, and answers
+  # with the number of bytes.
+  use Web
 
-  def init(options), do: options
-
-  def call(conn, _options) do
-    {conn, bytes} = count(conn, 0)
-    send_resp(conn, 200, Integer.to_string(bytes))
-  end
-
-  defp count(conn, bytes) do
-    case read_body(conn, length: 1_048_576) do
-      {:more, data, conn} -> count(conn, bytes + byte_size(data))
-      {:ok, data, conn} -> {conn, bytes + byte_size(data)}
-    end
+  @impl Web
+  def fetch(request, _event) do
+    bytes = Enum.reduce(request.body, 0, fn chunk, bytes -> bytes + chunk.byte_length end)
+    Response.new(Integer.to_string(bytes))
   end
 end
 
@@ -83,7 +75,7 @@ defmodule UploadProxy do
 end
 
 {:ok, server} =
-  Bandit.start_link(plug: UploadProxy.Upstream, ip: :loopback, port: 0, startup_log: false)
+  Bandit.start_link(plug: {Web, UploadProxy.Upstream}, ip: :loopback, port: 0, startup_log: false)
 
 {:ok, {_address, port}} = ThousandIsland.listener_info(server)
 IO.puts("start: memory #{UploadProxy.memory()}")
@@ -111,10 +103,10 @@ IO.puts("file: #{file.name}, type #{file.type}")
 
 # 3. The proxy sends the stream of the file as the body of a new request.
 #    The destination comes from the client: the proxy encodes it as one
-#    path segment, as `encodeURIComponent`, and refuses "." and "..".
+#    path segment, and refuses "." and "..".
 #    Without this, a value such as "../admin?x=1" changes the path and the
 #    query of the request to the upstream server.
-segment = URI.encode(destination, &URI.char_unreserved?/1)
+segment = encode_uri_component(destination)
 
 if segment in ["", ".", ".."] do
   raise ArgumentError, "the destination #{inspect(destination)} is not one path segment"

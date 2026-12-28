@@ -34,3 +34,21 @@ IO.write(text)
 IO.puts("input:      #{IO.iodata_length(lines)} bytes")
 IO.puts("compressed: #{Task.await(count)} bytes")
 IO.puts("same text:  #{text == Enum.join(lines)}")
+
+# The formats, and the option `:level`: a high level gives a smaller output,
+# and takes more time.
+for {format, options} <- [
+      {"gzip", []},
+      {"gzip", [level: 9]},
+      {"brotli", [level: 11]},
+      {"zstd", []},
+      {"zstd", [level: 19]}
+    ] do
+  bytes =
+    lines
+    |> ReadableStream.from()
+    |> ReadableStream.pipe_through(CompressionStream.new(format, options))
+    |> Enum.reduce(0, &(&1.byte_length + &2))
+
+  IO.puts("#{format} #{inspect(options)}: #{bytes} bytes")
+end

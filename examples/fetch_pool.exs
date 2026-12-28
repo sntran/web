@@ -8,19 +8,21 @@
 use Web
 
 defmodule FetchPool.Server do
-  # A plug for Bandit: "/delay/MS" waits MS milliseconds, and then answers.
-  import Plug.Conn
+  # A handler: "/delay/MS" waits MS milliseconds, and then answers.
+  use Web
 
-  def init(options), do: options
+  @delay URLPattern.new(%{pathname: "/delay/:ms(\\d+)"})
 
-  def call(%Plug.Conn{path_info: ["delay", ms]} = conn, _options) do
+  @impl Web
+  def fetch(request, _event) do
+    ms = URLPattern.exec(@delay, Request.url(request)).pathname.groups["ms"]
     Process.sleep(String.to_integer(ms))
-    send_resp(conn, 200, "waited #{ms} ms")
+    Response.new("waited #{ms} ms")
   end
 end
 
 {:ok, server} =
-  Bandit.start_link(plug: FetchPool.Server, ip: :loopback, port: 0, startup_log: false)
+  Bandit.start_link(plug: {Web, FetchPool.Server}, ip: :loopback, port: 0, startup_log: false)
 
 {:ok, {_address, port}} = ThousandIsland.listener_info(server)
 base = "http://127.0.0.1:#{port}"

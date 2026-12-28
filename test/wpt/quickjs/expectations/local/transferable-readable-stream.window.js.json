@@ -1,0 +1,7 @@
+{
+  "harness": "OK",
+  "failures": {
+    "race between cancel() and close() should be benign": "runner: the library does the steps of a later task before the call returns",
+    "race between cancel() and enqueue() should be benign": "runner: the library does the steps of a later task before the call returns"
+  }
+}

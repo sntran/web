@@ -1,0 +1,8 @@
+{
+  "harness": "OK",
+  "failures": {
+    "a write that was incomplete at close time should reject": "runner: the server ends a connection with a TCP close, not a reset, thus the library sees a clean close",
+    "garbage collection after close with a pending write promise should not crash": "runner: the server ends a connection with a TCP close, not a reset, thus the library sees a clean close",
+    "writing a view on a shared buffer should be rejected": "runner: a buffer goes to the library as its bytes, with no shared flag"
+  }
+}

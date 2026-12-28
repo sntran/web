@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "WorkerNavigator interface: attribute locks": "runner: no WorkerNavigator"
+  }
+}

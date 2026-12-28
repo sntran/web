@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "WebSocket created after a worker self.close()": "runner: no Worker"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Call text() twice on aborted response": "standard: the Standard rejects a second read of an aborted body with TypeError"
+  }
+}

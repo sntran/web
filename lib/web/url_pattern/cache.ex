@@ -12,6 +12,10 @@ defmodule Web.URLPattern.Cache do
   #
   # This GenServer serialises writes while reads bypass the process (ETS
   # concurrent reads).
+  #
+  # The cache is not necessary: when the application does not run, as at
+  # the compile time of a module attribute, `get/1` gives `:miss`, and
+  # `put/2` keeps nothing.
 
   use GenServer
 
@@ -31,6 +35,10 @@ defmodule Web.URLPattern.Cache do
   @doc "Fetch a compiled pattern from cache. Returns `{:ok, pattern}` or `:miss`."
   @spec get(term()) :: {:ok, term()} | :miss
   def get(key) do
+    if :ets.whereis(@table) == :undefined, do: :miss, else: lookup(key)
+  end
+
+  defp lookup(key) do
     case :ets.lookup(@table, key) do
       [{^key, value, _seq}] ->
         # Update access order asynchronously (cast to avoid blocking the caller)
@@ -45,7 +53,9 @@ defmodule Web.URLPattern.Cache do
   @doc "Insert a compiled pattern. Evicts LRU entry if at capacity."
   @spec put(term(), term()) :: :ok
   def put(key, value) do
-    GenServer.call(__MODULE__, {:put, key, value})
+    if GenServer.whereis(__MODULE__),
+      do: GenServer.call(__MODULE__, {:put, key, value}),
+      else: :ok
   end
 
   # ---------------------------------------------------------------------------
@@ -92,14 +102,15 @@ defmodule Web.URLPattern.Cache do
   def handle_cast({:touch, key}, state) do
     seq = state.seq + 1
 
-    case :ets.lookup(@table, key) do
-      [{^key, value, old_seq}] ->
-        :ets.delete(@order_table, old_seq)
-        :ets.insert(@table, {key, value, seq})
-        :ets.insert(@order_table, {seq, key})
-
-      [] ->
+    # The pattern stays in its table: this process does not copy it.
+    case :ets.lookup_element(@table, key, 3, nil) do
+      nil ->
         :ok
+
+      old_seq ->
+        :ets.delete(@order_table, old_seq)
+        :ets.update_element(@table, key, {3, seq})
+        :ets.insert(@order_table, {seq, key})
     end
 
     {:noreply, %{state | seq: seq}}

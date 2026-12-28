@@ -1,0 +1,6 @@
+{
+  "harness": "ERROR",
+  "failures": {
+    "Interaction of setTimeout and WebIDL": "scope: the library does not run a string of code"
+  }
+}

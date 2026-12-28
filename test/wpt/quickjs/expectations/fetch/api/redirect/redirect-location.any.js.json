@@ -1,0 +1,25 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Redirect 301 in \"manual\" mode with data location": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "Redirect 301 in \"manual\" mode with invalid location": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "Redirect 301 in \"manual\" mode with valid location": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "Redirect 301 in \"manual\" mode without location": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "Redirect 302 in \"manual\" mode with data location": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "Redirect 302 in \"manual\" mode with invalid location": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "Redirect 302 in \"manual\" mode with valid location": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "Redirect 302 in \"manual\" mode without location": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "Redirect 303 in \"manual\" mode with data location": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "Redirect 303 in \"manual\" mode with invalid location": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "Redirect 303 in \"manual\" mode with valid location": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "Redirect 303 in \"manual\" mode without location": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "Redirect 307 in \"manual\" mode with data location": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "Redirect 307 in \"manual\" mode with invalid location": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "Redirect 307 in \"manual\" mode with valid location": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "Redirect 307 in \"manual\" mode without location": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "Redirect 308 in \"manual\" mode with data location": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "Redirect 308 in \"manual\" mode with invalid location": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "Redirect 308 in \"manual\" mode with valid location": "scope: a server runtime gives the response of a manual redirect, not an opaque response",
+    "Redirect 308 in \"manual\" mode without location": "scope: a server runtime gives the response of a manual redirect, not an opaque response"
+  }
+}

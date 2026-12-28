@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "A 0ms timeout should not be clamped to 1ms": "runner: each call takes some milliseconds, thus a short timer can end before the next statement starts the next timer"
+  }
+}

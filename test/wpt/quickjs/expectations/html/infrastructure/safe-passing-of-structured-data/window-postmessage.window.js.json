@@ -1,0 +1,22 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Array FileList object, FileList empty": "scope: the library has no FileList",
+    "Array ImageBitmap object, ImageBitmap 1x1 transparent black": "scope: the library has no canvas and no images of HTML",
+    "Array ImageBitmap object, ImageBitmap 1x1 transparent non-black": "scope: the library has no canvas and no images of HTML",
+    "Array ImageData object, ImageData 1x1 non-transparent non-black": "scope: the library has no canvas and no images of HTML",
+    "Array ImageData object, ImageData 1x1 transparent black": "scope: the library has no canvas and no images of HTML",
+    "FileList empty": "scope: the library has no FileList",
+    "ImageBitmap": "scope: the library has no canvas and no images of HTML",
+    "ImageBitmap 1x1 non-transparent non-black": "scope: the library has no canvas and no images of HTML",
+    "ImageBitmap 1x1 transparent black": "scope: the library has no canvas and no images of HTML",
+    "ImageData 1x1 non-transparent non-black": "scope: the library has no canvas and no images of HTML",
+    "ImageData 1x1 transparent black": "scope: the library has no canvas and no images of HTML",
+    "Object FileList object, FileList empty": "scope: the library has no FileList",
+    "Object ImageBitmap object, ImageBitmap 1x1 transparent black": "scope: the library has no canvas and no images of HTML",
+    "Object ImageBitmap object, ImageBitmap 1x1 transparent non-black": "scope: the library has no canvas and no images of HTML",
+    "Object ImageData object, ImageData 1x1 non-transparent non-black": "scope: the library has no canvas and no images of HTML",
+    "Object ImageData object, ImageData 1x1 transparent black": "scope: the library has no canvas and no images of HTML",
+    "OffscreenCanvas": "scope: the library has no canvas and no images of HTML"
+  }
+}

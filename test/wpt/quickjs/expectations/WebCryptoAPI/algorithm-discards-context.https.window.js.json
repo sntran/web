@@ -1,0 +1,18 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Context is discarded in decrypt": "runner: the document of a window file has only a title, thus no elements",
+    "Context is discarded in deriveBits": "runner: the document of a window file has only a title, thus no elements",
+    "Context is discarded in deriveKey": "runner: the document of a window file has only a title, thus no elements",
+    "Context is discarded in deriveKey (2)": "runner: the document of a window file has only a title, thus no elements",
+    "Context is discarded in digest": "runner: the document of a window file has only a title, thus no elements",
+    "Context is discarded in encrypt": "runner: the document of a window file has only a title, thus no elements",
+    "Context is discarded in generateKey": "runner: the document of a window file has only a title, thus no elements",
+    "Context is discarded in importKey": "runner: the document of a window file has only a title, thus no elements",
+    "Context is discarded in sign": "runner: the document of a window file has only a title, thus no elements",
+    "Context is discarded in unwrapKey": "runner: the document of a window file has only a title, thus no elements",
+    "Context is discarded in unwrapKey (2)": "runner: the document of a window file has only a title, thus no elements",
+    "Context is discarded in verify": "runner: the document of a window file has only a title, thus no elements",
+    "Context is discarded in wrapKey": "runner: the document of a window file has only a title, thus no elements"
+  }
+}

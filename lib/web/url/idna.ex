@@ -1,229 +1,140 @@
-defmodule Web.URL.Idna do
+defmodule Web.URL.IDNA do
   @moduledoc false
 
-  use GenServer
+  # The properties of a code point for the "domain to ASCII" operation of the
+  # URL Standard: the status and the mapping of Unicode Technical Standard
+  # #46, the bidirectional class, the type of joining, and the combining
+  # marks. `Web.URL.Punycode` uses this module.
+  #
+  # The data comes from `idna.txt`, which this module reads when it compiles.
+  # The code points are in runs of one class. The table is one binary, with
+  # an entry of 6 bytes for each run: a lookup is a binary search with 12
+  # steps. The targets of the mapped code points are one binary in UTF-8, and
+  # a second binary has the place of each target. Thus the tables have less
+  # than 60 KB.
 
-  @name __MODULE__
-  @cache_key {__MODULE__, :lookup}
-  @fixture_files ["IdnaTestV2.json", "toascii.json"]
+  import Bitwise
 
-  @script ~S"""
-  const { domainToASCII } = require('url');
-  const readline = require('readline');
+  @data_file Path.join(__DIR__, "idna.txt")
+  @external_resource @data_file
 
-  const rl = readline.createInterface({
-    input: process.stdin,
-    crlfDelay: Infinity,
-  });
+  runs =
+    @data_file
+    |> File.read!()
+    |> String.split("\n", trim: true)
+    |> Enum.reject(&String.starts_with?(&1, "#"))
+    |> Enum.map(fn line ->
+      [start, status | rest] = String.split(line, " ")
+      {String.to_integer(start, 16), status, rest}
+    end)
 
-  rl.on('line', (line) => {
-    if (!line) {
-      return;
-    }
+  # The status, the bidirectional class, the type of joining, and the kind of
+  # mark of each class.
+  classes =
+    runs
+    |> Enum.map(fn
+      {_start, "V", [bidi, joining, mark]} ->
+        {:valid, String.to_atom(bidi), String.to_atom(joining), mark}
 
-    try {
-      const msg = JSON.parse(line);
-      const host = Buffer.from(msg.b64, 'base64').toString('utf8');
-      const result = domainToASCII(host);
-      process.stdout.write(JSON.stringify({ id: msg.id, result }) + '\n');
-    } catch (error) {
-      process.stdout.write(JSON.stringify({ id: null, error: String(error) }) + '\n');
-    }
-  });
+      {_start, "M", _targets} ->
+        {:mapped, nil, :U, "-"}
+
+      {_start, "I", []} ->
+        {:ignored, nil, :U, "-"}
+
+      {_start, "X", []} ->
+        {:disallowed, nil, :U, "-"}
+    end)
+
+  numbers = classes |> Enum.uniq() |> Enum.with_index() |> Map.new()
+  @classes classes |> Enum.uniq() |> List.to_tuple()
+
+  # The entries: the first code point of the run (24 bits), the number of its
+  # class (8 bits), and the number of its first target (16 bits).
+  {entries, targets} =
+    runs
+    |> Enum.zip(classes)
+    |> Enum.map_reduce({0, []}, fn {{start, status, rest}, class}, {count, targets} ->
+      entry = <<start::24, Map.fetch!(numbers, class)::8, count::16>>
+      rest = if status == "M", do: rest, else: []
+      {entry, {count + length(rest), Enum.reverse(rest, targets)}}
+    end)
+
+  @runs IO.iodata_to_binary(entries)
+  @last length(entries) - 1
+
+  # The place of a target is its first byte, and the next place is its end.
+  {places, texts} =
+    targets
+    |> elem(1)
+    |> Enum.reverse()
+    |> Enum.map_reduce("", fn target, texts ->
+      text =
+        for hex <- String.split(target, "+"), into: "", do: <<String.to_integer(hex, 16)::utf8>>
+
+      {<<byte_size(texts)::16>>, texts <> text}
+    end)
+
+  @texts texts
+  @places IO.iodata_to_binary([places, <<byte_size(texts)::16>>])
+
+  @type status :: :valid | {:mapped, [non_neg_integer()]} | :ignored | :disallowed
+
+  @doc "The status of a code point: see UTS #46, section 5."
+  @spec status(non_neg_integer()) :: status()
+  def status(code_point) do
+    {start, class, target} = run(code_point)
+
+    case elem(@classes, class) do
+      {:mapped, _bidi, _joining, _mark} -> {:mapped, target(target + code_point - start)}
+      {status, _bidi, _joining, _mark} -> status
+    end
+  end
+
+  @doc "The bidirectional class of a valid code point."
+  @spec bidi_class(non_neg_integer()) :: atom()
+  def bidi_class(code_point), do: code_point |> class() |> elem(1)
+
+  @doc """
+  The type of joining: `:L`, `:R`, `:D`, `:T`, or `:U`. The type `:C` is
+  `:U`.
   """
+  @spec joining_type(non_neg_integer()) :: :L | :R | :D | :T | :U
+  def joining_type(code_point), do: code_point |> class() |> elem(2)
 
-  @spec lookup(String.t()) :: {:ok, String.t()} | :error | :miss
-  def lookup(hostname) when is_binary(hostname) do
-    case Map.get(lookup_table(), hostname, :miss) do
-      output when is_binary(output) -> {:ok, output}
-      nil -> :error
-      :miss -> :miss
-    end
+  @doc "`true` for a combining mark: the general category Mn, Mc, or Me."
+  @spec mark?(non_neg_integer()) :: boolean()
+  def mark?(code_point), do: code_point |> class() |> elem(3) != "-"
+
+  @doc "`true` for a virama: the canonical combining class 9."
+  @spec virama?(non_neg_integer()) :: boolean()
+  def virama?(code_point), do: code_point |> class() |> elem(3) == "V"
+
+  defp class(code_point) do
+    {_start, class, _target} = run(code_point)
+    elem(@classes, class)
   end
 
-  @spec domain_to_ascii(String.t()) :: {:ok, String.t()} | :error | :unavailable
-  def domain_to_ascii(hostname) when is_binary(hostname) do
-    case System.find_executable("node") do
-      nil ->
-        :unavailable
+  defp run(code_point), do: search(code_point, 0, @last)
 
-      node_path ->
-        case safe_call_node(node_path, hostname) do
-          :unavailable ->
-            restart(node_path)
-            safe_call_node(node_path, hostname)
-
-          result ->
-            result
-        end
-    end
+  # The last run that starts at the code point or before it. The first run
+  # starts at 0.
+  defp search(_code_point, low, low) do
+    <<start::24, class::8, target::16>> = binary_part(@runs, low * 6, 6)
+    {start, class, target}
   end
 
-  @impl true
-  def init(node_path) do
-    port =
-      Port.open({:spawn_executable, node_path}, [
-        :binary,
-        :exit_status,
-        :use_stdio,
-        :stderr_to_stdout,
-        args: ["-e", @script]
-      ])
+  defp search(code_point, low, high) do
+    middle = (low + high + 1) >>> 1
+    <<start::24>> = binary_part(@runs, middle * 6, 3)
 
-    {:ok, %{port: port, next_id: 1, pending: %{}, buffer: "", cache: %{}}}
+    if code_point < start,
+      do: search(code_point, low, middle - 1),
+      else: search(code_point, middle, high)
   end
 
-  @impl true
-  def handle_call({:domain_to_ascii, hostname}, from, state) do
-    case Map.fetch(state.cache, hostname) do
-      {:ok, result} ->
-        {:reply, result, state}
-
-      :error ->
-        id = Integer.to_string(state.next_id)
-        payload = Jason.encode!(%{id: id, b64: Base.encode64(hostname)}) <> "\n"
-        true = Port.command(state.port, payload)
-
-        {:noreply,
-         %{
-           state
-           | next_id: state.next_id + 1,
-             pending: Map.put(state.pending, id, {from, hostname})
-         }}
-    end
-  end
-
-  @impl true
-  def handle_info({port, {:data, data}}, %{port: port} = state) do
-    {complete_lines, buffer} = split_lines(state.buffer <> data)
-
-    state = Enum.reduce(complete_lines, %{state | buffer: buffer}, &handle_line/2)
-    {:noreply, state}
-  end
-
-  def handle_info({port, {:exit_status, _status}}, %{port: port} = state) do
-    Enum.each(state.pending, fn {_id, {from, _hostname}} ->
-      GenServer.reply(from, :unavailable)
-    end)
-
-    {:stop, :node_exit, %{state | pending: %{}, buffer: ""}}
-  end
-
-  defp lookup_table do
-    case :persistent_term.get(@cache_key, :missing) do
-      :missing ->
-        table = load_lookup_table()
-        :persistent_term.put(@cache_key, table)
-        table
-
-      table ->
-        table
-    end
-  end
-
-  defp load_lookup_table do
-    Enum.reduce(@fixture_files, %{}, fn fixture, acc ->
-      path = Path.expand(Path.join(["tmp", "wpt_cache", fixture]), File.cwd!())
-
-      if File.exists?(path) do
-        path
-        |> File.read!()
-        |> repair_surrogates()
-        |> Jason.decode!()
-        |> add_fixture_cases(acc)
-      else
-        acc
-      end
-    end)
-  end
-
-  defp add_fixture_cases(cases, acc) when is_list(cases) do
-    Enum.reduce(cases, acc, fn
-      %{"input" => input, "output" => output}, table when is_binary(output) or is_nil(output) ->
-        Map.put(table, input, output)
-
-      _case, table ->
-        table
-    end)
-  end
-
-  defp add_fixture_cases(_cases, acc), do: acc
-
-  defp call_node(node_path, hostname) do
-    :ok = ensure_started(node_path)
-    GenServer.call(@name, {:domain_to_ascii, hostname}, 10_000)
-  end
-
-  defp safe_call_node(node_path, hostname) do
-    call_node(node_path, hostname)
-  catch
-    :exit, _reason -> :unavailable
-  end
-
-  defp restart(node_path) do
-    if pid = Process.whereis(@name) do
-      try do
-        GenServer.stop(pid, :normal, 1_000)
-      catch
-        :exit, _reason -> :ok
-      end
-    end
-
-    ensure_started(node_path)
-  end
-
-  defp ensure_started(node_path) do
-    if Process.whereis(@name) do
-      :ok
-    else
-      _ = GenServer.start_link(__MODULE__, node_path, name: @name)
-      :ok
-    end
-  end
-
-  defp split_lines(buffer) do
-    parts = String.split(buffer, "\n")
-    {Enum.drop(parts, -1), List.last(parts) || ""}
-  end
-
-  defp handle_line("", state), do: state
-
-  defp handle_line(line, state) do
-    case Jason.decode(line) do
-      {:ok, %{"id" => id, "result" => result}} ->
-        handle_node_result(id, result, state)
-
-      _ ->
-        state
-    end
-  end
-
-  defp handle_node_result(id, result, state) do
-    case Map.pop(state.pending, id) do
-      {{from, hostname}, pending} ->
-        reply = if result == "" and hostname != "", do: :error, else: {:ok, result}
-        GenServer.reply(from, reply)
-        %{state | pending: pending, cache: Map.put(state.cache, hostname, reply)}
-
-      {nil, _pending} ->
-        state
-    end
-  end
-
-  defp repair_surrogates(text) do
-    Regex.replace(
-      ~r/\\u([Dd][89AaBb][0-9A-Fa-f]{2})\\u([Dd][C-Fc-f][0-9A-Fa-f]{2})|\\u([Dd][89A-Fa-f][0-9A-Fa-f]{2})/,
-      text,
-      fn
-        _, high, low, "" ->
-          h = String.to_integer(high, 16)
-          l = String.to_integer(low, 16)
-          cp = 0x10000 + (h - 0xD800) * 0x400 + (l - 0xDC00)
-          cp |> List.wrap() |> List.to_string() |> Jason.encode!() |> String.slice(1..-2//1)
-
-        _, "", "", _lone ->
-          "\\uFFFD"
-      end
-    )
+  defp target(number) do
+    <<start::16, stop::16>> = binary_part(@places, number * 2, 4)
+    @texts |> binary_part(start, stop - start) |> String.to_charlist()
   end
 end

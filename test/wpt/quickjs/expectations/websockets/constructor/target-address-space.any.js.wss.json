@@ -1,0 +1,11 @@
+{
+  "harness": "OK",
+  "failures": {
+    "WebSocket constructor with invalid targetAddressSpace throws TypeError": "scope: a server runtime has no Local Network Access (targetAddressSpace)",
+    "WebSocket constructor with matching targetAddressSpace 'loopback' succeeds": "scope: a server runtime has no Local Network Access (targetAddressSpace)",
+    "WebSocket constructor with mismatched targetAddressSpace 'local' fails connection": "scope: a server runtime has no Local Network Access (targetAddressSpace)",
+    "WebSocket constructor with mismatched targetAddressSpace 'public' fails connection": "scope: a server runtime has no Local Network Access (targetAddressSpace)",
+    "WebSocket constructor with targetAddressSpace 'private' throws TypeError as it is an unsupported legacy alias": "scope: a server runtime has no Local Network Access (targetAddressSpace)",
+    "WebSocket constructor with targetAddressSpace 'unknown' throws TypeError": "scope: a server runtime has no Local Network Access (targetAddressSpace)"
+  }
+}

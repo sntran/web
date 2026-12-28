@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "redirect response with empty Location, manual mode": "scope: a server runtime gives the response of a manual redirect, not an opaque response"
+  }
+}

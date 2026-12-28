@@ -1,0 +1,7 @@
+{
+  "harness": "OK",
+  "failures": {
+    "messages aren't delivered to a port closed after calling postMessage.": "runner: the library does the steps of a later task before the call returns",
+    "postMessage results in correct event": "scope: a library has no document, thus no origin and no header Origin"
+  }
+}

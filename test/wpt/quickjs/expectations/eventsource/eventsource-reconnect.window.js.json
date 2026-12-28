@@ -1,0 +1,7 @@
+{
+  "harness": "OK",
+  "failures": {
+    "EventSource: reconnection 200": "scope: the library has no cookie store",
+    "EventSource: reconnection, test reconnection events": "scope: the library has no cookie store"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "harness": "OK",
+  "failures": {
+    "query() can observe a deadlock": "runner: no Worker",
+    "query() reports different ids for held locks from different contexts": "runner: no Worker"
+  }
+}

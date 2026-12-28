@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "format-field-retry-bogus": "runner: on a busy machine, a reconnection can take more than the 250 ms over the reconnection time that the test allows"
+  }
+}

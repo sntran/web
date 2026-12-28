@@ -1,0 +1,11 @@
+{
+  "harness": "OK",
+  "failures": {
+    "[keepalive][new window][unload] cross-origin redirect + preflight; setting up": "scope: a server runtime has no other window",
+    "[keepalive][new window][unload] cross-origin redirect; setting up": "scope: a server runtime has no other window",
+    "[keepalive][new window][unload] redirect to data URL; setting up": "scope: a server runtime has no other window",
+    "[keepalive][new window][unload] redirect to file URL; setting up": "scope: a server runtime has no other window",
+    "[keepalive][new window][unload] same-origin redirect + preflight; setting up": "scope: a server runtime has no other window",
+    "[keepalive][new window][unload] same-origin redirect; setting up": "scope: a server runtime has no other window"
+  }
+}

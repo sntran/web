@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "bufferedAmount should not be updated during a sync XHR": "scope: the library has no XMLHttpRequest"
+  }
+}

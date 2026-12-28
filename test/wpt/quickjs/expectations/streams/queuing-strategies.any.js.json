@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "ByteLengthQueuingStrategy: size behaves as expected with strange arguments": "library: a binary has a byte length, and an object is not a map"
+  }
+}

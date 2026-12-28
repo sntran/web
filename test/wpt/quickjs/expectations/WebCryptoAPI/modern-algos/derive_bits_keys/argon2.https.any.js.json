@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "setup - define tests": "library: no Argon2, because :crypto has no Argon2"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "close with unwritten data should not be considered clean": "runner: the server ends a connection with a TCP close, not a reset, thus the library sees a clean close"
+  }
+}

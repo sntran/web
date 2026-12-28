@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "CacheStorage names are DOMStrings not USVStrings": "runner: no lone surrogate in a string"
+  }
+}

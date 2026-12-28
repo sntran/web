@@ -1,0 +1,11 @@
+{
+  "harness": "OK",
+  "failures": {
+    "appCodeName": "scope: navigator has only userAgent and locks",
+    "appName": "scope: navigator has only userAgent and locks",
+    "appVersion": "scope: navigator has only userAgent and locks",
+    "platform": "scope: navigator has only userAgent and locks",
+    "product": "scope: navigator has only userAgent and locks",
+    "userAgent value": "scope: the library has no XMLHttpRequest"
+  }
+}

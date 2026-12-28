@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "backpressure should be applied to sent messages": "library: a write is complete when the socket takes the bytes, and a socket of the VM takes the 8 MiB of the message at once"
+  }
+}

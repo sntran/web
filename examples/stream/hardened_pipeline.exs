@@ -1,47 +1,51 @@
+# An abort signal stops a pipeline whose source has no end.
+#
+# The script needs no network.
+#
+# Usage: mix run examples/stream/hardened_pipeline.exs
+
 use Web
 
-# 1. Create an "Infinite" producer of log lines
-source =
-  ReadableStream.from(
-    Stream.repeatedly(fn ->
-      "LOG EVENT: #{DateTime.utc_now()} - System healthy\n"
-    end)
-  )
+parent = self()
+lines = :counters.new(1, [])
 
-# 2. Setup an AbortController for the "Emergency Stop"
+# 1. A source with no end: each pull gives one more log line. The function
+#    `cancel` runs when a consumer or a pipe stops the source.
+source =
+  ReadableStream.new(%{
+    pull: fn controller ->
+      :counters.add(lines, 1, 1)
+      ReadableStreamDefaultController.enqueue(controller, "#{DateTime.utc_now()} healthy\n")
+    end,
+    cancel: fn reason -> send(parent, {:source_cancelled, reason}) end
+  })
+
+# 2. The pipe from the source to the compression stream has a signal.
 controller = AbortController.new()
 
-# 3. Define the pipeline: Source -> Compression (Gzip) -> Screen
-# We use pipe_through to demonstrate how backpressure propagates
-# through the compression Agent.
-task =
+consumer =
   Task.async(fn ->
     try do
       source
       |> ReadableStream.pipe_through(CompressionStream.new("gzip"), signal: controller.signal)
-      |> Enum.each(fn _chunk ->
-        # In a real app, this would be a socket or file.
-        # Here, we just show that data is flowing.
-        IO.write(".")
-      end)
-
-      :ok
+      |> Enum.reduce(0, fn chunk, bytes -> bytes + chunk.byte_length end)
     rescue
-      Web.TypeError ->
-        :aborted
+      # The stream gives the reason of the abort to its reader.
+      error in DOMException -> {:stopped, error.name}
     end
   end)
 
-# 4. Simulate a sudden system overload or user intervention
-Process.sleep(2000)
-IO.puts("\n\n[MAIN] TRIGGERING EMERGENCY ABORT...")
+# 3. The abort cancels the source and aborts the compression stream, with
+#    the reason of the signal. With no reason, the reason is a
+#    `DOMException` with the name "AbortError".
+Process.sleep(300)
+AbortController.abort(controller)
 
-# Thanks to OTP 28 Priority Messaging, this signal jumps to the head
-# of the mailbox even if the stream is saturated with Gzip chunks.
-AbortController.abort(controller, "Operator shutdown")
+IO.puts("consumer: #{inspect(Task.await(consumer))}")
 
-case Task.yield(task, 500) do
-  {:ok, :ok} -> IO.puts("[MAIN] Pipeline shut down gracefully and instantly.")
-  {:ok, :aborted} -> IO.puts("[MAIN] Pipeline aborted cleanly after the emergency stop.")
-  nil -> IO.puts("[MAIN] ERROR: Pipeline did not respond to high-priority signal!")
+receive do
+  {:source_cancelled, reason} ->
+    IO.puts("source cancelled: #{reason.name}, after #{:counters.get(lines, 1)} lines")
+after
+  1_000 -> IO.puts("the source was not cancelled")
 end

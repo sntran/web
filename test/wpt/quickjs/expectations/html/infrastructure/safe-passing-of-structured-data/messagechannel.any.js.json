@@ -1,0 +1,7 @@
+{
+  "harness": "OK",
+  "failures": {
+    "ImageBitmap": "scope: the library has no canvas and no images of HTML",
+    "OffscreenCanvas": "scope: the library has no canvas and no images of HTML"
+  }
+}

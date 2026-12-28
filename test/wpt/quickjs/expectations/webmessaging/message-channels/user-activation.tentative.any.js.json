@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "user-activation": "scope: a server runtime has no user activation"
+  }
+}

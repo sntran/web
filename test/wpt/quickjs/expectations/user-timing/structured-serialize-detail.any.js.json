@@ -1,0 +1,7 @@
+{
+  "harness": "OK",
+  "failures": {
+    "When accessing detail from a mark entry and the detail is not provided, just return a null value.": "runner: nil is undefined in JavaScript, and an entry with no detail has null",
+    "When accessing detail from a measure entry and the detail is not provided, just return a null value.": "runner: nil is undefined in JavaScript, and an entry with no detail has null"
+  }
+}

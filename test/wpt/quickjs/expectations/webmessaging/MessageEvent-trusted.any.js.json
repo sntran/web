@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "With a BroadcastChannel": "runner: no Worker"
+  }
+}

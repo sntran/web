@@ -1,0 +1,6 @@
+{
+  "harness": "OK",
+  "failures": {
+    "A held lock on a shared worker should cause eviction on navigator.locks.query()": "scope: a server runtime has no back/forward cache"
+  }
+}

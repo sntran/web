@@ -1,0 +1,7 @@
+{
+  "harness": "OK",
+  "failures": {
+    "Closed window with worker holding lock": "scope: a server runtime has no other window",
+    "Refreshed window with worker holding lock": "scope: a server runtime has no other window"
+  }
+}

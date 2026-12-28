@@ -1,0 +1,9 @@
+{
+  "harness": "OK",
+  "failures": {
+    "EventSource: cross-origin No allow-origin should fail": "scope: a server runtime does no CORS check",
+    "EventSource: cross-origin basic use": "scope: a library has no document, thus no origin and no header Origin",
+    "EventSource: cross-origin redirect use": "scope: a library has no document, thus no origin and no header Origin",
+    "EventSource: cross-origin redirect use recon": "scope: a library has no document, thus no origin and no header Origin"
+  }
+}

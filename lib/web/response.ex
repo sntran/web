@@ -11,7 +11,8 @@ defmodule Web.Response do
   The fields of the struct are the attributes of the `Response` class of the
   Fetch Standard, in snake case: `type`, `url`, `redirected`, `status`, `ok`,
   `status_text`, `headers`, and `body`. The function `body_used?/1` is the
-  attribute `bodyUsed`. The other fields are internal.
+  attribute `bodyUsed`. The other fields are internal. The field `url` has no
+  fragment.
 
   ## Inspect
 

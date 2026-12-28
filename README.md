@@ -1357,6 +1357,9 @@ scope "/" do
 end
 ```
 
+The URL of the request keeps the path of the `forward`: the pattern for
+`/api/hello/Ann` is `/api/hello/:name`.
+
 With no limit, `Request.json/1` and the other functions that read all the
 bytes keep a body of each size in memory. Give `:max_body_size` to the plug
 for a handler that uses them.
@@ -2017,16 +2020,17 @@ Performance.add_event_listener("resourcetimingbufferfull", fn _event ->
 end)
 ```
 
-A server library has no source for these values. The entry has the value
+A server library has no source for some values. The entry then has the value
 that the Standard gives for a fetch with no such step:
 
 | Value | In the entry | The cause |
 | --- | --- | --- |
-| `worker_start`, `worker_router_evaluation_start`, `worker_cache_lookup_start` | 0 | No service worker. |
-| `worker_matched_router_source`, `worker_final_router_source` | `""` | No service worker. |
+| `worker_start` | 0 | The response came from the network. For a response of the handler of the setting `:service_worker`, it is the start time of the handler. |
+| `worker_router_evaluation_start`, `worker_cache_lookup_start` | 0 | The setting `:service_worker` has no static routes. |
+| `worker_matched_router_source`, `worker_final_router_source` | `""` | The setting `:service_worker` has no static routes. |
 | `delivery_type` | `""` | No HTTP cache. |
 | `render_blocking_status` | `"non-blocking"` | No document. |
-| `initiator_type` | `"fetch"` | Only `fetch/2` makes a request. |
+| `initiator_type` | `"fetch"`, or `"other"` for an `EventSource` | No document. |
 | `secure_connection_start` | `connect_start` with TLS | `:ssl.connect/4` does the TCP connect and the TLS handshake in one call. |
 | `domain_lookup_start`, `domain_lookup_end` | `connect_start` for an IP address, or when the connect does the look-up | The connect does the look-up for the transport options `:ip`, `:ifaddr`, `:tcp_module`, and `:inet_backend`, and for a different TCP module or backend of `:kernel`. |
 | `next_hop_protocol` of HTTP/2 with no TLS | `"h2c"` | No ALPN: the identifier of HTTP/2 over TCP. |

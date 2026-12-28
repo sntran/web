@@ -129,6 +129,9 @@ defmodule Web do
         forward "/api", Web, MyApp, alias: false
       end
 
+  The URL of the request keeps the path of the `forward`: the pattern for
+  `/api/hello/Ann` is `/api/hello/:name`.
+
   The options of the plug can also be a keyword list:
 
     * `:handler` - the handler. The default is the handler of the setting

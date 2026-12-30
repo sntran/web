@@ -28,7 +28,7 @@ The library is made for the BEAM:
 * **An own HTTP client**: HTTP/1.1 and HTTP/2 on `gen_tcp` and `ssl`, with a
   pool of connections. The package needs no other package at run time.
 * **Tests from the browsers**: the tests run the JavaScript files of
-  web-platform-tests in QuickJS against the library: 53302 of 58757 tests
+  web-platform-tests in QuickJS against the library: 53433 of 58877 tests
   pass. See [Web Platform Tests](guides/web-platform-tests.md).
 * **Specifications of the concurrency**: TLA+ specifications model the
   concurrent parts, and property tests compare the code with them. See
@@ -204,6 +204,8 @@ details of its functions.
   the bodies as streams. The limits of a body, the redirects, and the errors.
 * **[The HTTP client](guides/http-client.md)**: HTTP/1.1 and HTTP/2, the time
   limits, the pool of connections, and the content codings.
+* **[The HTTP cache](guides/http-cache.md)**: `Cache-Control`, the validation of
+  a stale response, and the cache modes of `fetch`. It is off by default.
 * **[Caches](guides/caches.md)**: `CacheStorage` and `Cache` of the Service
   Workers Standard, which keep responses in memory.
 * **[Proxy](guides/proxy.md)**: the HTTP proxy of `fetch`, of the sockets, and

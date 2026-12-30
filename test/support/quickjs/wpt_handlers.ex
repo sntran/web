@@ -30,6 +30,12 @@ defmodule Web.Test.QuickJS.Handlers do
   def handle("fetch/connection-pool/resources/" <> name, request, response),
     do: connection_pool(name, request, response)
 
+  def handle("fetch/http-cache/resources/http-cache.py", request, response),
+    do: http_cache(request, response)
+
+  def handle("fetch/stale-while-revalidate/resources/stale-script.py", request, response),
+    do: stale_script(request, response)
+
   def handle(path, %Request{} = request, %Response{} = response) do
     case path do
       "fetch/api/resources/" <> name -> fetch(name, request, response)
@@ -580,6 +586,135 @@ defmodule Web.Test.QuickJS.Handlers do
 
   defp set_present(response, _name, nil), do: response
   defp set_present(response, name, value), do: Response.set_header(response, name, value)
+
+  # ---------------------------------------------------------------------------
+  # fetch/http-cache/resources/http-cache.py
+  # ---------------------------------------------------------------------------
+
+  # The page gives the list of the responses in the header `Test-Requests` of
+  # each request. The stash keeps the requests that the server got: a request
+  # that the cache answers is not there. The page has the origin of the server,
+  # thus the library sends no preflight, and the handler has no steps for it.
+  defp http_cache(request, response) do
+    uuid = Request.first(request, "uuid")
+    response = Response.set_header(response, "Access-Control-Allow-Credentials", "true")
+
+    case Request.first(request, "dispatch") do
+      "test" ->
+        http_cache_test(request, response, uuid)
+
+      "state" ->
+        state = for {state, _noted} <- Server.stash_take(request, uuid) || [], do: state
+        {Response.set_header(response, "Content-Type", "text/plain"), json(state)}
+    end
+  end
+
+  defp http_cache_test(request, response, uuid) do
+    server_state = Server.stash_take(request, uuid) || []
+
+    config =
+      request
+      |> Request.header("Test-Requests")
+      |> Base.decode64!()
+      |> JSON.decode!()
+      |> Enum.at(length(server_state))
+
+    fields =
+      for [name, value | _checked] <- Map.get(config, "response_headers", []), do: {name, value}
+
+    fields = Enum.map(fields, &magic_field(&1, request.url, DateTime.utc_now()))
+
+    noted =
+      for {name, value} <- fields,
+          key = String.downcase(name),
+          key in ["content-type", "access-control-allow-origin", "last-modified", "etag"],
+          into: %{},
+          do: {key, value}
+
+    headers = for {name, value} <- request.headers, do: {String.downcase(name), latin1(value)}
+
+    state =
+      {:object, [{"request_method", request.method}, {"request_headers", {:object, headers}}]}
+
+    server_state = server_state ++ [{state, noted}]
+    Server.stash_put(request, uuid, server_state)
+
+    response =
+      [{"Access-Control-Allow-Origin", "*"}, {"Content-Type", "text/plain"} | fields]
+      |> Enum.reduce(response, fn {name, value}, acc -> Response.set_header(acc, name, value) end)
+      |> Response.set_header("Server-Request-Count", Integer.to_string(length(server_state)))
+
+    {code, message} = http_cache_status(config, request, hd(server_state))
+    content = if code in [204, 304], do: "", else: Map.get(config, "response_body", uuid)
+    {Response.status(response, code, message), content}
+  end
+
+  # A number is a date: the count of seconds from now. A location is a target of
+  # the handler.
+  defp magic_field({name, value}, url, now) do
+    case {String.downcase(name), value} do
+      {key, ""} when key in ["location", "content-location"] ->
+        {name, url}
+
+      {key, target} when key in ["location", "content-location"] ->
+        {name, "#{url}&target=#{target}"}
+
+      {key, seconds} when key in ["date", "expires", "last-modified"] and is_integer(seconds) ->
+        date = DateTime.add(now, seconds, :second)
+        {name, Calendar.strftime(date, "%a, %d %b %Y %H:%M:%S GMT")}
+
+      _other ->
+        {name, value}
+    end
+  end
+
+  # The test expects a validation: a request with no correct validator gets the
+  # status 999.
+  defp http_cache_status(config, request, {_state, noted}) do
+    validated? = String.ends_with?(Map.get(config, "expected_type", ""), "validated")
+
+    same? = fn name, field ->
+      noted[field] not in [nil, ""] and Request.header(request, name) == noted[field]
+    end
+
+    cond do
+      not validated? ->
+        [code, message] = Map.get(config, "response_status", [200, "OK"])
+        {code, message}
+
+      same?.("If-Modified-Since", "last-modified") or same?.("If-None-Match", "etag") ->
+        {304, "Not Modified"}
+
+      true ->
+        {999, "304 Not Generated"}
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # fetch/stale-while-revalidate/resources/stale-script.py
+  # ---------------------------------------------------------------------------
+
+  # The stash has the count of the requests. A request with `query` reads it.
+  defp stale_script(request, response) do
+    token = Request.first(request, "token")
+    count = Server.stash_take(request, token) || 0
+
+    if Request.has?(request, "query") do
+      if count < 2, do: Server.stash_put(request, token, count)
+      {response, {200, [{"Count", Integer.to_string(count)}], ""}}
+    else
+      Server.stash_put(request, token, count + 1)
+      id = Base.encode32(:crypto.strong_rand_bytes(10), case: :lower)
+
+      headers = [
+        {"Content-Type", "text/javascript"},
+        {"Cache-Control", "private, max-age=0, stale-while-revalidate=60"},
+        {"Unique-Id", id}
+      ]
+
+      {response, {200, headers, "report('#{id}')"}}
+    end
+  end
 
   # ---------------------------------------------------------------------------
   # xhr/resources/

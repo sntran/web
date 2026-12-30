@@ -1,6 +1,0 @@
-{
-  "harness": "OK",
-  "failures": {
-    "PerformanceResourceTiming sizes caching test": "scope: the library has no HTTP cache"
-  }
-}

@@ -138,7 +138,7 @@ that the Standard gives for a fetch with no such step:
 | `worker_start` | 0 | The response came from the network. For a response of the handler of the setting `:service_worker`, it is the start time of the handler. |
 | `worker_router_evaluation_start`, `worker_cache_lookup_start` | 0 | The setting `:service_worker` has no static routes. |
 | `worker_matched_router_source`, `worker_final_router_source` | `""` | The setting `:service_worker` has no static routes. |
-| `delivery_type` | `""` | No HTTP cache. |
+| `delivery_type` | `""` | The HTTP cache is off by default. With the setting `:http_cache`, a response of the cache has `"cache"`: see [The HTTP cache](http-cache.md). |
 | `render_blocking_status` | `"non-blocking"` | No document. |
 | `initiator_type` | `"fetch"`, or `"other"` for an `EventSource` | No document. |
 | `secure_connection_start` | `connect_start` with TLS | `:ssl.connect/4` does the TCP connect and the TLS handshake in one call. |
@@ -147,7 +147,8 @@ that the Standard gives for a fetch with no such step:
 | The timing allow check | passes | No origin: each response is a "basic" response. |
 
 The `transfer_size` is `encoded_body_size` plus 300, as the Standard specifies
-for a response that did not come from a cache.
+for a response that did not come from a cache. For a response of the HTTP cache,
+it is 0, or 300 after a validation.
 
 A fetch starts no process for its entry. The resource timing buffer of a global
 object is an ETS table that the global object owns: the process of the request

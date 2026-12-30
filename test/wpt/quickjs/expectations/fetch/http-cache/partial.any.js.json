@@ -1,0 +1,14 @@
+{
+  "harness": "OK",
+  "failures": {
+    "HTTP cache stores complete response and serves smaller ranges from it (absent last-byte-pos)": "scope: the HTTP cache stores no part of a response, and gives none",
+    "HTTP cache stores complete response and serves smaller ranges from it (byte-range-spec)": "scope: the HTTP cache stores no part of a response, and gives none",
+    "HTTP cache stores complete response and serves smaller ranges from it (suffix-byte-range-spec)": "scope: the HTTP cache stores no part of a response, and gives none",
+    "HTTP cache stores complete response and serves smaller ranges from it with only-if-cached": "scope: the HTTP cache stores no part of a response, and gives none",
+    "HTTP cache stores partial content and completes it": "scope: the HTTP cache stores no part of a response, and gives none",
+    "HTTP cache stores partial content and reuses it": "scope: the HTTP cache stores no part of a response, and gives none",
+    "HTTP cache stores partial response and serves smaller ranges from it (absent last-byte-pos)": "scope: the HTTP cache stores no part of a response, and gives none",
+    "HTTP cache stores partial response and serves smaller ranges from it (byte-range-spec)": "scope: the HTTP cache stores no part of a response, and gives none",
+    "HTTP cache stores partial response and serves smaller ranges from it (suffix-byte-range-spec)": "scope: the HTTP cache stores no part of a response, and gives none"
+  }
+}

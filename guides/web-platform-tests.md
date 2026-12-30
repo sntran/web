@@ -16,13 +16,14 @@ the processes: see [Specifications](specifications.md). The line coverage is 100
 | `URLPattern` | 373 | 373 | 0 | 0 | 0 | 0 |
 | The streams, the readers, the writers, and the strategies | 1226 | 1188 | 20 | 1 | 0 | 17 |
 | `CompressionStream` and `DecompressionStream` | 318 | 310 | 0 | 0 | 0 | 8 |
-| `Request`, `Response`, the body, and `data:` URLs | 930 | 838 | 6 | 6 | 3 | 77 |
-| `fetch` and its redirects | 755 | 437 | 2 | 0 | 8 | 308 |
+| `Request`, `Response`, the body, and `data:` URLs | 930 | 860 | 6 | 6 | 3 | 55 |
+| `fetch` and its redirects | 755 | 438 | 2 | 0 | 8 | 307 |
+| The HTTP cache of `fetch` | 120 | 107 | 0 | 0 | 0 | 13 |
 | `CacheStorage` and `Cache` | 151 | 142 | 4 | 0 | 0 | 5 |
 | `Blob`, `File`, and `FormData` | 647 | 508 | 0 | 0 | 0 | 139 |
 | `AbortController`, `AbortSignal`, `Event`, and `EventTarget` | 76 | 76 | 0 | 0 | 0 | 0 |
 | `performance`, its marks and measures, and `PerformanceObserver` | 218 | 208 | 10 | 0 | 0 | 0 |
-| The "resource" entries of Resource Timing | 89 | 86 | 0 | 0 | 0 | 3 |
+| The "resource" entries of Resource Timing | 89 | 87 | 0 | 0 | 0 | 2 |
 | `EventSource` | 84 | 69 | 2 | 0 | 0 | 13 |
 | `WebSocket` | 306 | 286 | 1 | 0 | 4 | 15 |
 | `CloseEvent` | 14 | 14 | 0 | 0 | 0 | 0 |
@@ -34,17 +35,18 @@ the processes: see [Specifications](specifications.md). The line coverage is 100
 | `navigator.locks`: `LockManager` and `Lock` | 134 | 112 | 7 | 0 | 0 | 15 |
 | `crypto`, `Crypto`, `SubtleCrypto`, and `CryptoKey` | 35487 | 31141 | 14 | 4329 | 0 | 3 |
 
-53302 of 58757 tests pass. The tests that are not in the scope of the library
+53433 of 58877 tests pass. The tests that are not in the scope of the library
 use `XMLHttpRequest` or `FileReader`, a typed array other than `Uint8Array` or a
-`DataView`, the guard of the forbidden headers of a browser, an HTTP cache, the
-`FileList` of HTML, the shared memory of JavaScript, the conversion of
-JavaScript of a value to a string, the origin of a document and the header
-`Origin`, the URL of a document in the header `Referer`, the opaque response of
-a manual redirect, the CORS check, media elements, Local Network Access
-(`targetAddressSpace`), the mixed content check of a secure context, a cookie
-store, a canvas or an image of HTML, `Notification`, IndexedDB, user activation,
-the members of `navigator` for a browser, other windows, the back/forward cache,
-storage buckets, or a string of code as the handler of a timer.
+`DataView`, the guard of the forbidden headers of a browser, a part of a response
+or the response of a `POST` request in the HTTP cache, the `FileList` of HTML, the
+shared memory of JavaScript, the conversion of JavaScript of a value to a string,
+the origin of a document and the header `Origin`, the URL of a document in the
+header `Referer`, the opaque response of a manual redirect, the CORS check, media
+elements, Local Network Access (`targetAddressSpace`), the mixed content check of
+a secure context, a cookie store, a canvas or an image of HTML, `Notification`,
+IndexedDB, user activation, the members of `navigator` for a browser, other
+windows, the back/forward cache, storage buckets, or a string of code as the
+handler of a timer.
 
 The library will not have them: `Web.fetch/2` and the functions of `Web.Blob`
 replace `XMLHttpRequest` and `FileReader`, and a server runtime, such as Node.js
@@ -179,7 +181,8 @@ run, and the server stops at the end of the run.
 
 The `fetch` of that file goes to `Web.fetch/2`, which sends each request over
 HTTP to the server. The other files start no server: their `fetch` reads a file
-of WPT next to the test.
+of WPT next to the test. The files for the HTTP cache run with the setting
+`http_cache: :private`, because the cache of a browser is a private cache.
 
 A file of the suite of `EventSource` that makes an `EventSource` also starts a
 server. The server holds the request of a new `EventSource` until the JavaScript

@@ -637,7 +637,6 @@ defmodule Web.Test.QuickJS.WPT do
       {:test, basic <> "accept-header.any.js",
        "Request through fetch should have a 'accept-language' header",
        "standard: the Standard adds no header Accept-Language"},
-      {:path, basic <> "conditional-get.any.js", "scope: the library has no HTTP cache"},
       # The head of these responses ends with the close of the connection,
       # with no empty line. RFC 9112 (section 8): such a response is not
       # complete. `llhttp` of Node.js also refuses it.
@@ -675,21 +674,31 @@ defmodule Web.Test.QuickJS.WPT do
   # The rules of the files whose `fetch` goes to the library and to the
   # server of WPT of the run: see `server/4` in the bridge.
   defp server_causes do
-    no_cache = "scope: the library has no HTTP cache"
+    no_origin = "scope: a library has no document, thus no origin and no header Origin"
 
     [
-      # The library has no HTTP cache: each request goes to the server. With
-      # no cache, the steps "HTTP-network-or-cache fetch" set the cache mode
-      # to "no-store" (step 8.24), thus also "only-if-cached" goes to the
-      # network, with no network error.
-      {:path, "fetch/api/request/request-cache-", no_cache},
-      {:test, "resource-timing/sizes-cache.any.js",
-       "PerformanceResourceTiming sizes caching test", no_cache},
-      # The second response of these tests comes from the cache: its
-      # `deliveryType` is "cache". With no cache, it is "".
+      # The mode "same-origin" compares the origin of the URL with the origin of
+      # the page. The library has no origin, thus it follows the redirect.
+      {:test, "fetch/api/request/request-cache-only-if-cached.any.js",
+       ~r/does not follow redirects across origins and rejects/, no_origin},
+      # RFC 9111 (section 3.3) permits a cache to store and to join parts. The
+      # cache of the library stores full responses only.
+      {:path, "fetch/http-cache/partial.any.js",
+       "scope: the HTTP cache stores no part of a response, and gives none"},
+      # RFC 9110 (section 9.3.3) permits a cache to store the response of a POST
+      # request for a later GET request. No known browser does this.
+      {:path, "fetch/http-cache/post-patch.any.js",
+       "scope: the HTTP cache stores the responses of GET requests only"},
+      # The library has no cookie store: the option `credentials` changes no
+      # header, thus the two requests of these tests are the same. The Standard
+      # has no such rule: see the issue 1253 of the Fetch Standard.
+      {:path, "fetch/http-cache/credentials.tentative.any.js",
+       "scope: a library has no cookie store, thus the credentials mode has no effect"},
+      # The library has no origin, thus the timing allow check passes for each
+      # response, and its entry has the delivery type of the cache.
       {:test, "resource-timing/delivery-type.tentative.any.js",
-       ~r/^PerformanceResourceTiming deliveryType test, (same origin|cross origin, TAO passes)\.$/,
-       no_cache},
+       ~r/^PerformanceResourceTiming deliveryType test, cross origin, TAO (fails|passes on the final response but fails on the redirect)\.$/,
+       no_origin},
       # The abort errors the body. The first read disturbs the stream:
       # "consume body" then rejects a second read with `TypeError`, as the
       # body is unusable. The test expects the abort reason two times.
@@ -699,8 +708,7 @@ defmodule Web.Test.QuickJS.WPT do
       # origin, thus each response is a "basic" response: a request in the
       # mode "no-cors" to a different origin gets no "opaque" response.
       {:test, "fetch/api/request/request-bad-port.any.js",
-       "Request on a port that is not bad should succeed through the proxy.",
-       "scope: a library has no document, thus no origin and no header Origin"},
+       "Request on a port that is not bad should succeed through the proxy.", no_origin},
       # `idlharness.js` tests each interface of the IDL of the File API. The
       # library has no `FileReader` and no `FileReaderSync`: the promises of
       # `Blob` replace them. The HTML Standard makes a `FileList` for an

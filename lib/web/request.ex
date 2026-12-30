@@ -18,8 +18,10 @@ defmodule Web.Request do
   A server runtime has no page and no CORS, as Node.js and Deno. Thus the
   values of `mode`, `credentials`, and `keepalive` do not change what
   `Web.fetch/2` sends. The constructor examines them as the Standard
-  specifies. The library has no HTTP cache: a value of `cache` can only add
-  the headers `Pragma` and `Cache-Control`. `referrer` and
+  specifies. `cache` is the cache mode of the request for the HTTP cache of the
+  setting `:http_cache`: see [The HTTP cache](http-cache.md). With no HTTP cache,
+  the default, it can only add the headers `Pragma` and `Cache-Control`.
+  `referrer` and
   `referrer_policy` give the header `Referer`: see "The referrer" in
   `Web.fetch/2`. `integrity` is the integrity
   metadata: `Web.fetch/2` reads the full body of the response, and gives a

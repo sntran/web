@@ -1064,6 +1064,8 @@ defmodule Web do
       - `:headers` - a `Web.Headers`, a map, or a list of pairs.
       - `:body` - the body of the request: see `Web.Request.new/2`.
       - `:redirect` - `"follow"` (the default), `"error"`, or `"manual"`.
+      - `:cache` - the cache mode for the HTTP cache of the setting
+        `:http_cache`: see "Settings".
       - `:referrer` and `:referrer_policy` - see "The referrer".
       - `:integrity` - the integrity metadata: see "Integrity".
       - `:signal` - a `Web.AbortSignal`. `nil` is `null`: the fetch does
@@ -1320,8 +1322,9 @@ defmodule Web do
     - `Web.TypeError` with the cause `{:invalid_request_header, name}` or
       `:content_length_mismatch` for a header field that `fetch` refuses
       (see "The header fields"), `:redirect_credentials` for a redirect to
-      a URL with a user name or a password, and `:integrity_mismatch` for a
-      body that does not match the integrity metadata.
+      a URL with a user name or a password, `:integrity_mismatch` for a
+      body that does not match the integrity metadata, and `:not_cached` for
+      the cache mode `"only-if-cached"` with no stored response.
     - `Web.TypeError` with the cause `{:service_worker, reason}` for a failure
       of the handler of the setting `:service_worker` (see "The service
       worker"): an exception, a rejection, a stop of its process, a value that
@@ -1359,6 +1362,15 @@ defmodule Web do
       message of the network: a part of the response head or of the body.
       Each message starts the time again. The default is 300000 ms. The
       cause is `:timeout`.
+
+  These settings are for the HTTP cache of the Fetch Standard: see [The HTTP
+  cache](http-cache.md):
+
+    - `config :web, http_cache: kind` - `false` (the default) for no cache,
+      `:private` for a program with one user, or `:shared` for a server that
+      does requests for more than one user.
+    - `config :web, http_cache_quota: bytes` - the largest size of the stored
+      responses. The default is 64 MiB, and `:infinity` gives no limit.
 
   These settings limit the memory of a response body:
 
@@ -1533,6 +1545,9 @@ defmodule Web do
     do: ": the service worker failed: #{Exception.message(reason)}"
 
   defp fetch_error_detail({:service_worker, _reason}), do: ": the service worker failed"
+
+  defp fetch_error_detail(:not_cached),
+    do: ": the cache mode is \"only-if-cached\", and the HTTP cache has no response"
 
   defp fetch_error_detail(:service_worker_redirected),
     do: ": the service worker gave a redirected response, and the redirect mode is not \"follow\""

@@ -1,6 +1,0 @@
-{
-  "harness": "OK",
-  "failures": {
-    "Testing conditional GET with ETags": "scope: the library has no HTTP cache"
-  }
-}

@@ -24,7 +24,8 @@ defmodule Web.PerformanceResourceTiming do
     * `duration` - `response_end` minus `start_time`;
     * `initiator_type` - `"fetch"`, or `"other"` for a fetch of a
       `Web.EventSource`;
-    * `delivery_type` - `""`: the library has no HTTP cache;
+    * `delivery_type` - `"cache"` for a response of the HTTP cache (the setting
+      `:http_cache`), also after a validation, or `""`;
     * `next_hop_protocol` - the ALPN protocol of the connection:
       `"http/1.1"`, `"h2"`, or `"h2c"` (HTTP/2 with no TLS);
     * `worker_start` - the time before the handler of the setting
@@ -55,7 +56,8 @@ defmodule Web.PerformanceResourceTiming do
     * `worker_router_evaluation_start`, `worker_cache_lookup_start` - 0, and
       `worker_matched_router_source`, `worker_final_router_source` - `""`:
       the service worker has no static routes;
-    * `transfer_size` - `encoded_body_size` plus 300;
+    * `transfer_size` - `encoded_body_size` plus 300. For a response of the HTTP
+      cache, it is 0, or 300 after a validation;
     * `encoded_body_size` - the bytes of the body, before the content
       decoding;
     * `decoded_body_size` - the bytes of the body, after the content

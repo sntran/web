@@ -36,6 +36,9 @@ defmodule Web.Application do
       Web.URLPattern.Cache,
       # The caches of `Web.CacheStorage`: see `Web.Internal.CacheStore`.
       Web.Internal.CacheStore,
+      # The responses of the HTTP cache of `Web.fetch/2`: see
+      # `Web.Internal.HTTPCache.Store`. It is empty with no `:http_cache`.
+      Web.Internal.HTTPCache.Store,
       # The lock manager of the Web Locks API, one for the node. A request
       # sends one message to its name: see `Web.Internal.LockManager`.
       Web.Internal.LockManager,
@@ -55,6 +58,7 @@ defmodule Web.Application do
   @default_max_array_buffer_length 4_294_967_296
   @default_max_brotli_windows 33_554_432
   @default_cache_quota 67_108_864
+  @default_http_cache_quota 67_108_864
   @default_http_protocols [:http1]
   @http_protocols_key {__MODULE__, :http_protocols}
 
@@ -337,6 +341,42 @@ defmodule Web.Application do
       size ->
         raise ArgumentError,
               "The setting :cache_quota of :web must be a positive integer or " <>
+                ":infinity, got: #{inspect(size)}"
+    end
+  end
+
+  @doc false
+  # The kind of the HTTP cache of `Web.fetch/2`, from the setting `:http_cache`:
+  # `:shared` or `:private`, the two kinds of RFC 9111, or `false` for no cache
+  # (the default). See `Web.Dispatcher.HTTP.Cache`. Raises `ArgumentError` for a
+  # different value.
+  @spec http_cache() :: :shared | :private | false
+  def http_cache do
+    case Application.get_env(:web, :http_cache, false) do
+      kind when kind in [false, :shared, :private] ->
+        kind
+
+      kind ->
+        raise ArgumentError,
+              "The setting :http_cache of :web must be :shared, :private, or false, " <>
+                "got: #{inspect(kind)}"
+    end
+  end
+
+  @doc false
+  # The largest size in bytes of the HTTP cache of `Web.fetch/2`, from the
+  # setting `:http_cache_quota`: 64 MiB by default, or `:infinity` (no limit).
+  # See `Web.Internal.HTTPCache.Store`. Raises `ArgumentError` for a value that
+  # is not a positive integer or `:infinity`.
+  @spec http_cache_quota() :: pos_integer() | :infinity
+  def http_cache_quota do
+    case Application.get_env(:web, :http_cache_quota, @default_http_cache_quota) do
+      size when (is_integer(size) and size > 0) or size == :infinity ->
+        size
+
+      size ->
+        raise ArgumentError,
+              "The setting :http_cache_quota of :web must be a positive integer or " <>
                 ":infinity, got: #{inspect(size)}"
     end
   end

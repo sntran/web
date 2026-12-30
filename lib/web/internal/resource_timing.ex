@@ -29,8 +29,9 @@ defmodule Web.Internal.ResourceTiming do
   # client can be a part of a larger binary.
   #
   # The library has no page: the response tainting is "basic", thus the
-  # TAO check passes and the timing allow passed flag is set. The library
-  # has no HTTP cache: the cache state is the empty string.
+  # TAO check passes and the timing allow passed flag is set. The cache state
+  # is the empty string, other than for a response of the HTTP cache: "local",
+  # or "validated" after an answer 304.
 
   alias Web.Internal.Ascii
   alias Web.Internal.PerformanceTimeline
@@ -85,9 +86,11 @@ defmodule Web.Internal.ResourceTiming do
 
   @typedoc """
   The parts of the timing info that the last request on the network gives:
-  see `Web.Dispatcher.HTTP.Exchange.timing/0`.
+  see `Web.Dispatcher.HTTP.Exchange.timing/0`. A response of the HTTP cache has
+  its cache state in `:cache`.
   """
   @type network :: %{
+          optional(:cache) => String.t(),
           connection: connection() | nil,
           request_start: float(),
           first_interim_start: float(),
@@ -231,6 +234,7 @@ defmodule Web.Internal.ResourceTiming do
     connection = clamp(network.connection, info.post_redirect_start)
     first_interim = network.first_interim_start
     final_response = network.final_response_start
+    cache = Map.get(network, :cache, "")
 
     %PerformanceResourceTiming{
       name: Web.URL.href(info.url),
@@ -253,8 +257,8 @@ defmodule Web.Internal.ResourceTiming do
       # The getter of `responseStart`.
       response_start: if(first_interim != 0.0, do: first_interim, else: final_response),
       response_end: end_time,
-      # The getter of `transferSize`: the cache mode is the empty string.
-      transfer_size: network.encoded_size + 300,
+      delivery_type: if(cache == "", do: "", else: "cache"),
+      transfer_size: transfer_size(cache, network.encoded_size),
       encoded_body_size: network.encoded_size,
       decoded_body_size: network.decoded_size,
       response_status: status,
@@ -266,6 +270,7 @@ defmodule Web.Internal.ResourceTiming do
     }
   end
 
+  # A network error: see `report_error/0`.
   def entry({:error, info, end_time}) do
     %PerformanceResourceTiming{
       name: Web.URL.href(info.url),
@@ -276,6 +281,12 @@ defmodule Web.Internal.ResourceTiming do
       response_end: end_time
     }
   end
+
+  # The getter of `transferSize`: the size of a header list is 300. An answer
+  # 304 has only a header list.
+  defp transfer_size("local", _encoded_size), do: 0
+  defp transfer_size("validated", _encoded_size), do: 300
+  defp transfer_size("", encoded_size), do: encoded_size + 300
 
   @doc """
   The values of the header `name` in a header list of names in lowercase,

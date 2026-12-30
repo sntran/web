@@ -9,6 +9,7 @@ to make and hard to find with an example test:
 | `StreamLifetime.tla` | When a stream process stops, and when it must stay.        |
 | `CacheStore.tla`     | The table of the caches: a match with no message sees all of a write or nothing, and a write that fails changes nothing. |
 | `CacheLifetime.tla`  | A cache with no name: it keeps its items for the full linger time after the last write, and then they go away. The quota counts each item, and a write fails only when the caches with a name have no space. |
+| `HTTPCache.tla`      | The HTTP cache of `fetch`: a response from before a write never comes back, an older response does not replace a newer one, and one refresh of a response at a time, also when its process stops. |
 | `StreamWorker.tla`   | The process of the callbacks of a stream: it stops after the last callback, a cancel of a closed stream with chunks finds the state of its source, and a callback that causes the error of its stream continues to its end. |
 | `ReleasedLock.tla`   | The promises of a reader or a writer after the release of its lock: each request gives the same promise while that promise is alive, and the stream keeps no entry for it after its stop. |
 | `TransformStream.tla` | The backpressure of the two sides, and one finish of the transformer. |

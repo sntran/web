@@ -832,16 +832,12 @@ defmodule Web.Test.QuickJS.Bridge do
   defp extra_idls("html/webappapis/system-state-and-capabilities/the-navigator-object/" <> _rest),
     do: html_definitions() ++ navigator_definitions()
 
+  # `http-cache.js` puts the list of the responses in a header with `btoa()`.
+  defp extra_idls("fetch/http-cache/" <> _rest), do: [btoa_definition() | html_definitions()]
   defp extra_idls(_path), do: html_definitions()
 
   defp crypto_definitions do
     files = ["webcrypto", "webcrypto-secure-curves", "webcrypto-modern-algos"]
-
-    [btoa] =
-      Regex.run(
-        ~r/^\s*DOMString btoa\(.*\);$/m,
-        File.read!(WPT.tree_file!("interfaces/html.idl"))
-      )
 
     [quota] =
       Regex.run(
@@ -849,10 +845,21 @@ defmodule Web.Test.QuickJS.Bridge do
         File.read!(WPT.tree_file!("interfaces/webidl.idl"))
       )
 
-    btoa = %{text: "partial interface mixin WindowOrWorkerGlobalScope {\n" <> btoa <> "\n};"}
-
     html_definitions() ++
-      [btoa, %{text: quota} | Enum.map(files, &WPT.tree_file!("interfaces/#{&1}.idl"))]
+      [
+        btoa_definition(),
+        %{text: quota} | Enum.map(files, &WPT.tree_file!("interfaces/#{&1}.idl"))
+      ]
+  end
+
+  defp btoa_definition do
+    [btoa] =
+      Regex.run(
+        ~r/^\s*DOMString btoa\(.*\);$/m,
+        File.read!(WPT.tree_file!("interfaces/html.idl"))
+      )
+
+    %{text: "partial interface mixin WindowOrWorkerGlobalScope {\n" <> btoa <> "\n};"}
   end
 
   defp html_definitions do

@@ -33,12 +33,12 @@ defmodule Web.WPT.QuickJS.FetchTest do
   alias Web.Test.QuickJS.WPT
 
   # Not here: the three `.h2.any.js` files of `fetch/api/basic/` and
-  # `fetch/api/redirect/`. The server of the run has no HTTP/2.
+  # `fetch/api/redirect/`. The server of the run has no HTTP/2. The files for the
+  # HTTP cache are in `Web.WPT.QuickJS.FetchHTTPCacheTest`.
   @files [
     "fetch/api/abort/general.any.js",
     "fetch/api/abort/request.any.js",
     "fetch/api/basic/accept-header.any.js",
-    "fetch/api/basic/conditional-get.any.js",
     "fetch/api/basic/error-after-response.any.js",
     "fetch/api/basic/gc.any.js",
     "fetch/api/basic/header-value-combining.any.js",
@@ -85,13 +85,6 @@ defmodule Web.WPT.QuickJS.FetchTest do
     "fetch/api/redirect/redirect-to-dataurl.any.js",
     "fetch/api/request/forbidden-method.any.js",
     "fetch/api/request/request-bad-port.any.js",
-    "fetch/api/request/request-cache-default-conditional.any.js",
-    "fetch/api/request/request-cache-default.any.js",
-    "fetch/api/request/request-cache-force-cache.any.js",
-    "fetch/api/request/request-cache-no-cache.any.js",
-    "fetch/api/request/request-cache-no-store.any.js",
-    "fetch/api/request/request-cache-only-if-cached.any.js",
-    "fetch/api/request/request-cache-reload.any.js",
     "fetch/api/request/request-clone-readable-stream-body.any.js",
     "fetch/api/request/request-constructor-init-body-override.any.js",
     "fetch/api/request/request-consume-empty.any.js",

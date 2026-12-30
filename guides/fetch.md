@@ -159,6 +159,12 @@ After the status 421 (Misdirected Request), `fetch` sends the request again one
 time, on a new connection, as the Fetch Standard specifies. A body from a stream
 cannot go again: the caller then gets the 421.
 
+## The HTTP cache
+
+Each request goes to the server by default. With the setting `:http_cache`,
+`fetch` keeps the responses that `Cache-Control` permits, and the option `:cache`
+is the cache mode of a request. See [The HTTP cache](http-cache.md).
+
 ## Integrity
 
 The option `:integrity` is the integrity metadata of the Fetch Standard (W3C
@@ -189,6 +195,7 @@ A request that fails on the network rejects with `Web.TypeError`, and the field
 | An error of HTTP/2 | `{:http2, reason}`: for example `{:http2, {:server_closed_request, :cancel}}` for a RST_STREAM frame of the server, `{:http2, {:server_closed_connection, code, text}}` for a GOAWAY frame with an error code, `{:http2, {:flow_control_error, text}}` for a server that sends more data than a window, `{:http2, :refused}` for the third connection of a request that ended before the server accepted a stream, or `{:http2, {:settings_timeout, text}}` when the server did not acknowledge the SETTINGS frame of the client in the connect time limit. |
 | A failure of the handler of the setting `:service_worker` | `{:service_worker, reason}`, with the exception, or the reason of the stop. For a `Web.TypeError` of the handler, `fetch` rejects with that error. See [The service worker](service-worker.md). |
 | A failure of the proxy, or a response with the status 407 | `{:proxy, reason}`: for example `{:proxy, :econnrefused}` or `{:proxy, {:status, 407}}`. See [Proxy](proxy.md). |
+| No stored response for a request with `cache: "only-if-cached"` | `:not_cached`. See [The HTTP cache](http-cache.md). |
 
 ## The status text
 

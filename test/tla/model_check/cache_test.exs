@@ -48,6 +48,66 @@ defmodule Web.TLA.ModelCheck.CacheTest do
     end
   end
 
+  describe "HTTPCache" do
+    # The counts of the fetches, the writes, the changes, and the refreshes. With
+    # no refresh, the property of the claims has no meaning, and it makes the
+    # check slow.
+    defp http_cache(bug, fetches, writes, changes, refreshes \\ 0) do
+      claims = {"PROPERTIES\n    ClaimEnds\n", ""}
+
+      SpecModel.check("HTTPCache", [
+        bug(bug),
+        {"MaxFetches = 2", "MaxFetches = #{fetches}"},
+        {"MaxWrites = 1", "MaxWrites = #{writes}"},
+        {"MaxChanges = 1", "MaxChanges = #{changes}"},
+        {"MaxRefresh = 1", "MaxRefresh = #{refreshes}"}
+        | if(refreshes == 0, do: [claims, {"Refreshers = {1, 2}", "Refreshers = {}"}], else: [])
+      ])
+    end
+
+    test "the design has all its properties" do
+      assert_holds(http_cache("none", 2, 1, 1))
+    end
+
+    test "the design has all its properties with three fetches" do
+      assert_holds(http_cache("none", 3, 0, 1))
+      assert_holds(http_cache("none", 3, 1, 0))
+    end
+
+    test "the design has all its properties with refreshers" do
+      assert_holds(http_cache("none", 1, 0, 0, 2))
+      assert_holds(http_cache("none", 1, 1, 1, 1))
+    end
+
+    test "a store of an answer from before a write is found" do
+      assert_violates(http_cache("no_barrier", 2, 1, 0), "NoOldItem")
+    end
+
+    test "an answer whose time is the time of its receipt is found" do
+      assert_violates(http_cache("late_start", 2, 1, 0), "NoOldItem")
+    end
+
+    test "an answer \"not modified\" that makes an item again is found" do
+      assert_violates(http_cache("update_missing", 2, 1, 0), "NoOldItem")
+    end
+
+    test "a store that does not compare the dates is found" do
+      assert_violates(http_cache("no_date", 3, 0, 1), "Monotonic")
+    end
+
+    test "an item that goes away with no time in the store is found" do
+      assert_violates(http_cache("quiet_evict", 3, 0, 1), "Monotonic")
+    end
+
+    test "a refresh with no claim is found" do
+      assert_violates(http_cache("no_claim", 1, 0, 0, 2), "OneRefresh")
+    end
+
+    test "a store that does not monitor the refresher is found" do
+      assert_violates(http_cache("no_monitor", 1, 0, 0, 2), "ClaimEnds")
+    end
+  end
+
   describe "CacheLifetime" do
     test "the design has all its properties" do
       assert_holds(SpecModel.check("CacheLifetime"))

@@ -12,7 +12,8 @@ defmodule Web.WPT.QuickJS.ResourceTimingTest do
   # `idlharness.any.js` loads `idlharness.js`: for such a file, the global
   # object of the runner is a dedicated worker (see `runner.js`).
   #
-  # Not in the list: the files for a window or a worker only.
+  # Not in the list: the files for a window or a worker only. The files for the
+  # HTTP cache are in `Web.WPT.QuickJS.FetchHTTPCacheTest`.
   use ExUnit.Case, async: true
 
   @moduletag timeout: 300_000
@@ -23,9 +24,7 @@ defmodule Web.WPT.QuickJS.ResourceTimingTest do
   @files [
     "resource-timing/buffered-flag.any.js",
     "resource-timing/cors-preflight.any.js",
-    "resource-timing/delivery-type.tentative.any.js",
     "resource-timing/idlharness.any.js",
-    "resource-timing/sizes-cache.any.js",
     "resource-timing/sizes-redirect.any.js",
     "resource-timing/supported_resource_type.any.js"
   ]

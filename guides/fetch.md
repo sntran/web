@@ -195,7 +195,7 @@ A request that fails on the network rejects with `Web.TypeError`, and the field
 | An error of HTTP/2 | `{:http2, reason}`: for example `{:http2, {:server_closed_request, :cancel}}` for a RST_STREAM frame of the server, `{:http2, {:server_closed_connection, code, text}}` for a GOAWAY frame with an error code, `{:http2, {:flow_control_error, text}}` for a server that sends more data than a window, `{:http2, :refused}` for the third connection of a request that ended before the server accepted a stream, or `{:http2, {:settings_timeout, text}}` when the server did not acknowledge the SETTINGS frame of the client in the connect time limit. |
 | A failure of the handler of the setting `:service_worker` | `{:service_worker, reason}`, with the exception, or the reason of the stop. For a `Web.TypeError` of the handler, `fetch` rejects with that error. See [The service worker](service-worker.md). |
 | A failure of the proxy, or a response with the status 407 | `{:proxy, reason}`: for example `{:proxy, :econnrefused}` or `{:proxy, {:status, 407}}`. See [Proxy](proxy.md). |
-| No stored response for a request with `cache: "only-if-cached"` | `:not_cached`. See [The HTTP cache](http-cache.md). |
+| No stored response for a request with `cache: "only-if-cached"` | `:not_cached`, also when the cache is off. See [The HTTP cache](http-cache.md). |
 
 ## The status text
 

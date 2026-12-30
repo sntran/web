@@ -1,9 +1,10 @@
 defmodule Web.FetchCacheModeTest do
   # The headers that the cache mode of a request adds, as the steps of
-  # "HTTP-network-or-cache fetch" of the Fetch Standard specify. The library
-  # has no HTTP cache, but these steps come before the step "If httpCache is
-  # null, then set httpRequest's cache mode to no-store". The server is
-  # Bandit: it gives the headers of the request.
+  # "HTTP-network-or-cache fetch" of the Fetch Standard specify. The setting
+  # `:http_cache` is off: these steps are the same with and without a cache. A
+  # request with "only-if-cached" does not go to the network: see
+  # `Web.FetchHTTPCacheTest`. The server is Bandit: it gives the headers of the
+  # request.
   use ExUnit.Case, async: true
   use ExUnitProperties
 
@@ -24,7 +25,7 @@ defmodule Web.FetchCacheModeTest do
     end
   end
 
-  @modes ["default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"]
+  @modes ["default", "no-store", "reload", "no-cache", "force-cache"]
 
   @conditional [
     {"if-modified-since", "Sat, 01 Jan 2000 00:00:00 GMT"},
@@ -44,9 +45,7 @@ defmodule Web.FetchCacheModeTest do
 
   # The headers `pragma` and `cache-control` that the server gets.
   defp sent(url, cache, headers) do
-    # "only-if-cached" permits only the mode "same-origin".
-    mode = if cache == "only-if-cached", do: "same-origin", else: "cors"
-    response = await(fetch(url, cache: cache, mode: mode, headers: headers))
+    response = await(fetch(url, cache: cache, headers: headers))
     Map.take(await(Response.json(response)), ["pragma", "cache-control"])
   end
 

@@ -96,6 +96,17 @@ defmodule Web.FetchHTTPCacheTest do
   end
 
   defp text(url, options \\ []), do: url |> get(options) |> elem(1)
+
+  # TRUE when a request with the mode "only-if-cached" rejects as the Standard
+  # specifies.
+  defp not_cached?(url, options) do
+    error =
+      catch_exit(await(fetch(url, [cache: "only-if-cached", mode: "same-origin"] ++ options)))
+
+    assert %Web.TypeError{cause: :not_cached, message: message} = elem(reason(error), 0)
+    message =~ "the HTTP cache has no response"
+  end
+
   defp cached?(url), do: Store.find({url, {:private, ""}}, fn _names -> "" end) != nil
 
   defp requests do
@@ -116,8 +127,17 @@ defmodule Web.FetchHTTPCacheTest do
     test "with no cache, each fetch goes to the server" do
       url = numbers([@fresh])
       assert [text(url), text(url), text(url, cache: "force-cache")] == ["1", "2", "3"]
-      assert text(url, cache: "only-if-cached", mode: "same-origin") == "4"
       refute cached?(url)
+    end
+
+    @tag http_cache: false
+    test "with no cache, only-if-cached does not use the network" do
+      url = numbers([@fresh])
+      assert not_cached?(url, [])
+      assert not_cached?(url, method: "POST", body: "a")
+      assert requests() == []
+      assert text(url) == "1"
+      assert not_cached?(url, [])
     end
 
     test "a wrong value raises" do
@@ -590,12 +610,21 @@ defmodule Web.FetchHTTPCacheTest do
 
     test "only-if-cached does not use the network" do
       url = numbers([@stale, @tag_a])
-      only = [cache: "only-if-cached", mode: "same-origin"]
-      error = catch_exit(await(fetch(url, only)))
-      assert %Web.TypeError{cause: :not_cached, message: message} = elem(reason(error), 0)
-      assert message =~ "the HTTP cache has no response"
+      assert not_cached?(url, [])
       assert requests() == []
+      only = [cache: "only-if-cached", mode: "same-origin"]
       assert [text(url), text(url, only)] == ["1", "1"]
+    end
+
+    test "only-if-cached does not use the network for a request that the cache cannot answer" do
+      url = numbers([@fresh])
+      assert text(url) == "1"
+      assert requests() == ["GET"]
+      assert not_cached?(url, method: "POST", body: "a")
+      assert not_cached?(url, headers: %{"range" => "bytes=0-0"})
+      assert requests() == []
+      # The POST did not go to the server: the response stays.
+      assert text(url) == "1"
     end
 
     test "a conditional header of the caller gives the default mode the mode no-store" do

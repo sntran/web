@@ -95,6 +95,11 @@ await(fetch(url, cache: "only-if-cached", mode: "same-origin"))
 A request with a conditional header field of your code, such as `If-None-Match`,
 has the mode `"no-store"` in place of `"default"`: your code gets the answer 304.
 
+The mode `"only-if-cached"` never uses the network. Thus a request with this mode
+rejects also when the setting `:http_cache` is `false`, when its method is not
+`GET` or `HEAD`, and when it has the header field `Range`: the cache has no
+response for it.
+
 The directives of a header field `Cache-Control` of the request have their effect
 in the mode `"default"`: `no-cache`, `no-store`, `max-age`, `max-stale`,
 `min-fresh`, and `only-if-cached`, which gives the status 504 with no stored
@@ -116,7 +121,7 @@ its responses until they are stale.
 * The response to a request with a method that is not `GET`. A `HEAD` request can
   get the header fields of a stored response.
 * A part of a response (the status 206). A request with `Range` goes to the
-  server.
+  server, other than with the mode `"only-if-cached"`.
 * A body that your code did not read to its end. The response goes in the cache
   when the last byte comes: before that, a second request goes to the server.
 * A body that is larger than an eighth of the quota: 8 MiB by default.

@@ -89,12 +89,17 @@ defmodule MyApp do
     end
   end
 
-  # Each message goes to the sockets of all the users of the room.
+  # Each message goes to the other users of the room: a channel does not send to
+  # itself. The socket must be open for a send, thus it joins the room then.
   defp chat(request) do
     socket = WebSocket.new(request, ["chat.v1"])
     room = BroadcastChannel.new("chat")
     WebSocket.onmessage(socket, fn event -> BroadcastChannel.post_message(room, event.data) end)
-    BroadcastChannel.onmessage(room, fn event -> WebSocket.send(socket, event.data) end)
+
+    WebSocket.onopen(socket, fn _event ->
+      BroadcastChannel.onmessage(room, fn event -> WebSocket.send(socket, event.data) end)
+    end)
+
     socket
   end
 
@@ -129,8 +134,10 @@ raises an error.
 ### The opening handshake
 
 The connection opens after the handler gave the socket: a listener that the
-handler adds gets each event. A handler that gives a different response closes
-the socket. The socket has the first subprotocol of the client that is in the
+handler adds gets each event. A `send/2` before the event `open` throws a
+`Web.DOMException` with the name `"InvalidStateError"`, as the Standard
+specifies: start the code that sends in the listener of `open`. A handler that
+gives a different response closes the socket. The socket has the first subprotocol of the client that is in the
 list of the handler. With no such subprotocol, the response has none, and a
 browser fails the connection.
 

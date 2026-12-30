@@ -229,12 +229,15 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   status 421. A request that shares an HTTP/2 connection goes on a
   connection that is not the one of the status 421: see
   `Web.Dispatcher.HTTP.Multiplex`.
+
+  The HTTP cache gives `headers`: the result of `request_headers/2`, with the
+  validators of a stored response.
   """
-  @spec start(Web.Request.t(), boolean()) :: :ok | {:error, term()}
-  def start(%Web.Request{} = request, new_connection? \\ false) do
+  @spec start(Web.Request.t(), boolean(), Web.Headers.t() | nil) :: :ok | {:error, term()}
+  def start(%Web.Request{} = request, new_connection? \\ false, headers \\ nil) do
     Process.put(@new_connection, new_connection?)
     body = request_body(request)
-    headers = request_headers(request, body)
+    headers = headers || request_headers(request, body)
 
     with {:ok, fields, framing} <- headers |> Web.Headers.to_list() |> Fields.check(body),
          do: start(request, Web.Headers.__fields__(headers, fields), body, framing)
@@ -1525,17 +1528,8 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   defp response_event({:headers, headers}, %{kind: :head} = state) do
     Process.put(@head, :off)
 
-    # "Extract header list values": the field `Location` has one value
-    # only. Two fields or more give failure, and the redirect is a network
-    # error, as the Fetch Standard specifies.
-    location =
-      case for({"location", value} <- headers, do: value) do
-        [] -> nil
-        [value] -> value
-        _values -> :failure
-      end
-
-    kind = response_kind(state, location)
+    location = location(headers)
+    kind = kind(state, location)
 
     # A response with more content codings than the setting
     # `:max_content_codings` is a network error: the request gets no head.
@@ -1736,23 +1730,46 @@ defmodule Web.Dispatcher.HTTP.Exchange do
 
   defp emit(event), do: Process.put(@events, :queue.in(event, Process.get(@events)))
 
+  @doc """
+  The kind of a response with the status `status` and the header list `headers`,
+  and its location, as in the event of the head.
+  """
+  @spec response_kind(Web.Request.t(), non_neg_integer(), [{String.t(), String.t()}]) ::
+          {:body | :null | :discard | :redirect_error, String.t() | :failure | nil}
+  def response_kind(request, status, headers) do
+    location = location(headers)
+    response = %{status: status, method: request.method, redirect: redirect_mode(request)}
+    {kind(response, location), location}
+  end
+
+  # "Extract header list values": the field `Location` has one value only. Two
+  # fields or more give failure, and the redirect is a network error, as the
+  # Fetch Standard specifies.
+  defp location(headers) do
+    case for({"location", value} <- headers, do: value) do
+      [] -> nil
+      [value] -> value
+      _values -> :failure
+    end
+  end
+
   # "HTTP fetch" of the Fetch Standard: in the redirect mode "error", a
   # redirect status is a network error, also with no `Location`. Only
   # "HTTP-redirect fetch" (the mode "follow") gives the response when it has
   # no `Location`.
-  defp response_kind(%{status: status, redirect: "error"}, _location)
+  defp kind(%{status: status, redirect: "error"}, _location)
        when status in @redirect_statuses,
        do: :redirect_error
 
-  defp response_kind(%{status: status, redirect: "follow"}, location)
+  defp kind(%{status: status, redirect: "follow"}, location)
        when status in @redirect_statuses and location != nil,
        do: :discard
 
-  defp response_kind(%{status: status, method: method}, _location)
+  defp kind(%{status: status, method: method}, _location)
        when method == "HEAD" or status in @null_body_statuses,
        do: :null
 
-  defp response_kind(_state, _location), do: :body
+  defp kind(_state, _location), do: :body
 
   # ---------------------------------------------------------------------------
   # The time limits
@@ -1882,7 +1899,8 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   #
   # Then the headers of the cache mode. These steps come before the step
   # "If httpCache is null, then set httpRequest's cache mode to no-store":
-  # thus they use the cache mode of the request, also with no HTTP cache.
+  # thus they use the cache mode of the request, also with no HTTP cache. See
+  # `Web.Dispatcher.HTTP.Cache` for the cache.
   #
   # Then the request with no header `accept-encoding`: it gets the codings
   # that the body decoder knows. A request with the header `range` gets
@@ -1891,7 +1909,9 @@ defmodule Web.Dispatcher.HTTP.Exchange do
   #
   # The priority of the request is not a step of "HTTP-network-or-cache
   # fetch": see `priority_header/2`.
-  defp request_headers(request, body) do
+  @doc false
+  @spec request_headers(Web.Request.t(), term()) :: Web.Headers.t()
+  def request_headers(request, body) do
     headers =
       request.headers
       |> Web.Headers.__put_new__("Accept", "*/*")

@@ -6,6 +6,21 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- An HTTP cache for `Web.fetch/2`, as the Fetch Standard and RFC 9111 specify.
+  The setting `:http_cache` is `false` by default: `:private` is for a program
+  with one user, and `:shared` is for a server that does requests for more than
+  one user. The setting `:http_cache_quota` is the limit of its memory (64 MiB).
+  See the new guide "The HTTP cache".
+  - The response headers `Cache-Control`, `Expires`, `ETag`, `Last-Modified`,
+    `Vary`, and `Age` control the cache, also `stale-while-revalidate` (RFC 5861).
+  - The option `:cache` of a request is the cache mode of the Standard. With the
+    mode `"only-if-cached"` and no stored response, the cause is `:not_cached`.
+  - A write, such as `POST`, removes the stored responses of its URL before its
+    promise fulfils. A response from before the write cannot come back.
+  - A `Web.PerformanceResourceTiming` of a response of the cache has the
+    `delivery_type` `"cache"`.
+  - `tla/HTTPCache.tla` is the design. 107 of 120 tests of WPT for the cache
+    pass, and also 24 tests of `fetch` and of Resource Timing that needed it.
 - A handler can accept a WebSocket: `Web.WebSocket.new(request, protocols)` and
   `Web.WebSocketStream.new(request, options)` take the request of `c:Web.fetch/2`
   in the place of the URL, and the handler gives the object as its response. The
@@ -22,13 +37,6 @@ All notable changes to this project are documented in this file.
     bytes: 60 seconds by default. The server sends pings.
   - `tla/WebSocketServer.tla` is the design, with a `Bug` value for each rule.
 
-### Fixed
-
-- A `Web.WebSocket` answers the close frame of a server that closes its side of
-  the TCP connection directly after it, such as Bandit (RFC 6455, section 5.5.1).
-  Before, the client read the end of the connection before its own close frame
-  went, and the server got no close frame.
-
 ### Changed
 
 - The documents: the topics of `README.md` are now guides, one page for each
@@ -39,6 +47,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A `Web.WebSocket` answers the close frame of a server that closes its side of
+  the TCP connection directly after it, such as Bandit (RFC 6455, section 5.5.1).
+  Before, the client read the end of the connection before its own close frame
+  went, and the server got no close frame.
 - `Web.SubtleCrypto.import_key/5` accepts a JSON Web Key with text keys, thus a
   key from `Web.Response.json/1` needs no change. Before, the import failed with
   the `DataError` "The JWK has no member k". A member with a text key and an atom

@@ -27,8 +27,15 @@ defmodule Web.Dispatcher.HTTP do
   # the setting: see `Web.Dispatcher.HTTP.ServiceWorker`, which then has the
   # place of `Exchange` in the context. The context has `:worker`, the handler
   # of the fetch, or `nil`.
+  #
+  # ## The HTTP cache
+  #
+  # With the setting `:http_cache`, a request to the network goes first to the
+  # HTTP cache: see `Web.Dispatcher.HTTP.Cache`. The context has `:cache`, the
+  # settings of the cache at the start of the fetch, or `nil`.
 
   alias Web.AsyncContext.Snapshot
+  alias Web.Dispatcher.HTTP.Cache
   alias Web.Dispatcher.HTTP.Exchange
   alias Web.Dispatcher.HTTP.ServiceWorker
   alias Web.Dispatcher.RequestProcess
@@ -146,11 +153,11 @@ defmodule Web.Dispatcher.HTTP do
   @spec __start__(Web.Request.t(), (term() -> term())) :: Web.Promise.t()
   def __start__(%Web.Request{} = request, rejection) when is_function(rejection, 1) do
     timing = ResourceTiming.start(request)
-    worker = ServiceWorker.worker()
+    settings = %{worker: ServiceWorker.worker(), cache: Cache.settings()}
 
     RequestProcess.start(request, Exchange, rejection, fn request, context ->
       :ok = ResourceTiming.put(timing)
-      run_request(request, 0, Map.put(context, :worker, worker))
+      run_request(request, 0, Map.merge(context, settings))
     end)
   end
 
@@ -173,7 +180,7 @@ defmodule Web.Dispatcher.HTTP do
   # redirects of the network do not go to the handler, and the redirects of
   # the handler do.
   defp http_fetch(request, redirect_count, %{worker: nil} = context),
-    do: send_request(request, redirect_count, context, false)
+    do: send_request(request, redirect_count, context)
 
   defp http_fetch(request, redirect_count, context) do
     request = ServiceWorker.start(request, context.worker)
@@ -181,8 +188,7 @@ defmodule Web.Dispatcher.HTTP do
 
     case await_head(context) do
       :next ->
-        context = %{context | network: Exchange, worker: nil}
-        send_request(request, redirect_count, context, false)
+        send_request(request, redirect_count, %{context | worker: nil})
 
       head ->
         :ok = ServiceWorker.cancel_body(request)
@@ -190,25 +196,74 @@ defmodule Web.Dispatcher.HTTP do
     end
   end
 
-  # The steps "HTTP-network-or-cache fetch". `new_connection?` is the
-  # "isNewConnectionFetch" of the Fetch Standard. After the status 421
-  # (Misdirected Request), the request goes again one time, on a new
-  # connection. A body from a stream cannot go again: then the caller gets
+  # The steps "HTTP-network-or-cache fetch": a response of the HTTP cache, or a
+  # request on the network with the header fields that the cache gives.
+  defp send_request(request, redirect_count, context) do
+    case Cache.select(request, context.cache) do
+      :stored ->
+        stored_response(request, redirect_count, context)
+
+      {:network, headers} ->
+        context = %{context | network: Exchange}
+        network_request(request, redirect_count, context, headers, false)
+
+      {:error, reason} ->
+        reject(context, reason)
+    end
+  end
+
+  defp stored_response(request, redirect_count, context) do
+    context = %{context | network: Cache.Stored}
+    context |> await_head() |> handle_head(request, redirect_count, context)
+  end
+
+  # `new_connection?` is the "isNewConnectionFetch" of the Fetch Standard. After
+  # the status 421 (Misdirected Request), the request goes again one time, on a
+  # new connection. A body from a stream cannot go again: then the caller gets
   # the response 421. See `tla/Misdirected.tla`.
-  defp send_request(request, redirect_count, context, new_connection?) do
-    case Exchange.start(request, new_connection?) do
+  defp network_request(request, redirect_count, context, headers, new_connection?) do
+    case Exchange.start(request, new_connection?, headers) do
       :ok ->
         head = await_head(context)
 
         if not new_connection? and misdirected?(head) and repeatable?(request) do
           :ok = Exchange.close()
-          request |> same_request() |> send_request(redirect_count, context, true)
+          request |> same_request() |> network_request(redirect_count, context, headers, true)
         else
-          handle_head(head, request, redirect_count, context)
+          network_response(head, request, redirect_count, context)
         end
 
       {:error, reason} ->
         reject(context, reason)
+    end
+  end
+
+  # The HTTP cache gets the head first: see `Web.Dispatcher.HTTP.Cache`.
+  defp network_response(head, request, redirect_count, context) do
+    case Cache.response(head) do
+      :forward ->
+        handle_head(head, request, redirect_count, context)
+
+      :record ->
+        handle_head(head, request, redirect_count, %{context | network: Cache.Recorder})
+
+      :validated ->
+        validated_response(request, redirect_count, context)
+    end
+  end
+
+  # The server gave the answer 304 for a stored response.
+  defp validated_response(request, redirect_count, context) do
+    case await_end(context) do
+      :ok ->
+        :stored = Cache.validated()
+        stored_response(request, redirect_count, context)
+
+      {:error, reason} ->
+        reject(context, reason)
+
+      :aborted ->
+        abort_request(context)
     end
   end
 

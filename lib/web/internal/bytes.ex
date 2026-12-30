@@ -50,4 +50,23 @@ defmodule Web.Internal.Bytes do
   @spec chunk(term()) :: term()
   def chunk(binary) when is_binary(binary), do: Uint8Array.from(binary)
   def chunk(other), do: other
+
+  @doc """
+  A term with no part of a larger binary: a copy replaces each binary that
+  refers to one, for example to the buffer of a connection. A cache keeps its
+  items for a long time, and a part would keep all of the larger binary.
+  """
+  @spec own(term()) :: term()
+  def own(binary) when is_binary(binary) do
+    if :binary.referenced_byte_size(binary) > byte_size(binary),
+      do: :binary.copy(binary),
+      else: binary
+  end
+
+  def own(map) when is_map(map),
+    do: map |> :maps.to_list() |> own() |> :maps.from_list()
+
+  def own(list) when is_list(list), do: Enum.map(list, &own/1)
+  def own(tuple) when is_tuple(tuple), do: tuple |> Tuple.to_list() |> own() |> List.to_tuple()
+  def own(term), do: term
 end

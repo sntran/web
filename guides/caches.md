@@ -20,10 +20,10 @@ await(CacheStorage.delete("pages v1"))
 # => true
 ```
 
-A cache is not an HTTP cache: the items do not expire, `Cache-Control` has no
-effect, and `Web.fetch/2` does not use a cache. The header `Vary` of a response
-has its effect. A new version of the application opens a cache with a new name,
-and deletes the old one.
+A cache is not [the HTTP cache](http-cache.md) of `Web.fetch/2`: the items do not
+expire, `Cache-Control` has no effect, and `Web.fetch/2` does not use a cache. The
+header `Vary` of a response has its effect. A new version of the application opens
+a cache with a new name, and deletes the old one.
 
 All the processes of the node share the caches, which are in memory. A match of
 a URL reads a table and sends no message: many processes can read at the same

@@ -137,9 +137,11 @@ The connection opens after the handler gave the socket: a listener that the
 handler adds gets each event. A `send/2` before the event `open` throws a
 `Web.DOMException` with the name `"InvalidStateError"`, as the Standard
 specifies: start the code that sends in the listener of `open`. A handler that
-gives a different response closes the socket. The socket has the first subprotocol of the client that is in the
-list of the handler. With no such subprotocol, the response has none, and a
-browser fails the connection.
+gives a different response closes the socket.
+
+The socket has the first subprotocol of the client that is in the list of the
+handler. With no such subprotocol, the response has none, and a browser fails the
+connection.
 
 The constructor throws for a request that cannot open a socket. When the handler
 does not catch the error, the client gets this response:

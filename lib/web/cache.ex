@@ -32,7 +32,8 @@ defmodule Web.Cache do
 
   ## The items
 
-  A cache is not an HTTP cache. As the Standard specifies:
+  A cache is not the HTTP cache of `Web.fetch/2` (the setting `:http_cache`). As
+  the Standard specifies:
 
     * the items do not expire, and `Cache-Control` has no effect. An item stays
       until a `put/3` or an `add/2` of the same request replaces it, or until

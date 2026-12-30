@@ -56,6 +56,7 @@ defmodule Web.Internal.CacheStore do
 
   use GenServer
 
+  alias Web.Internal.Bytes
   alias Web.Internal.LazyStream
   alias Web.Internal.Secret
 
@@ -172,11 +173,11 @@ defmodule Web.Internal.CacheStore do
   """
   @spec put(Web.Request.t(), Web.Response.t()) :: operation()
   def put(%Web.Request{} = request, %Web.Response{} = response) do
-    query = own(query(request))
+    query = Bytes.own(query(request))
     shape = vary(response.headers)
 
     request =
-      own(%{
+      Bytes.own(%{
         request
         | signal: nil,
           snapshot: nil,
@@ -184,7 +185,7 @@ defmodule Web.Internal.CacheStore do
           options: [redirect: request.redirect]
       })
 
-    response = own(%{response | snapshot: nil})
+    response = Bytes.own(%{response | snapshot: nil})
     item = {shape, values(shape, request.headers)}
 
     {:put, query, item, request, response,
@@ -253,19 +254,6 @@ defmodule Web.Internal.CacheStore do
     |> List.keysort(0)
     |> Enum.map(fn {_order, request, response} -> {request, response} end)
   end
-
-  defp own(binary) when is_binary(binary) do
-    if :binary.referenced_byte_size(binary) > byte_size(binary),
-      do: :binary.copy(binary),
-      else: binary
-  end
-
-  defp own(map) when is_map(map),
-    do: map |> :maps.to_list() |> own() |> :maps.from_list()
-
-  defp own(list) when is_list(list), do: Enum.map(list, &own/1)
-  defp own(tuple) when is_tuple(tuple), do: tuple |> Tuple.to_list() |> own() |> List.to_tuple()
-  defp own(term), do: term
 
   # ---------------------------------------------------------------------------
   # The store

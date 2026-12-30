@@ -56,7 +56,8 @@ outside in the options of the plug: `plug Web, MyApp`.
   a response of the network.
 - A failure of the handler rejects the fetch with `Web.TypeError`. The field
   `cause` is `{:service_worker, reason}`.
-- A `Web.fetch/2` of this handler goes to the network. Thus the handler can
+- A `Web.fetch/2` of this handler goes to the network, with [the HTTP
+  cache](http-cache.md) of the setting `:http_cache`. Thus the handler can
   make the request itself, and change the response.
 
 The handler also gets the requests of `Cache.add/2` and of an `EventSource`. A

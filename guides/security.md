@@ -43,6 +43,16 @@ site. The library refuses a page of a different origin: see the setting
 field `Origin` with the field `Host` of the request. A server that a browser can
 reach with a name that is not yours (DNS rebinding) must also check the host.
 
+## The HTTP cache
+
+The setting `:http_cache` is `false` by default, because all the processes of the
+node share the cache. Use `:shared` in a server that does requests for more than
+one user: with `:private`, a response for one user can go to a different user. A
+shared cache selects a response with the header fields of the request, thus put
+the credentials of a user in a header field, and not in a value that only the
+server knows, such as the address of the client. See [The HTTP
+cache](http-cache.md).
+
 ## TLS
 
 `fetch`, `Web.connect/2`, a WebSocket, and an event source verify the

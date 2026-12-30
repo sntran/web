@@ -20,6 +20,8 @@ The library reads `:http_protocols` and `:user_agent` when the application
 | Setting | Default | What it sets | Guide |
 | --- | --- | --- | --- |
 | `:brotli` | `:elixir` | The decoder of brotli: `:elixir`, `:native`, or `:not_requested`. | [The HTTP client](http-client.md) |
+| `:http_cache` | `false` | The HTTP cache of `Web.fetch/2`: `false`, `:private`, or `:shared`. | [The HTTP cache](http-cache.md) |
+| `:http_cache_quota` | 67108864 (64 MiB) | The largest size of the HTTP cache. | [The HTTP cache](http-cache.md) |
 | `:http_protocols` | `[:http1]` | The versions of HTTP: `:http1`, `:http2`, or the two. | [The HTTP client](http-client.md) |
 | `:max_body_size` | `:infinity` | The largest body that a read of all the bytes takes. | [Fetch](fetch.md) |
 | `:max_brotli_windows` | 33554432 (32 MiB) | The largest sum of the windows of the `br` codings of a response. | [Fetch](fetch.md) |

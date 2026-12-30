@@ -1,0 +1,7 @@
+{
+  "harness": "OK",
+  "failures": {
+    "HTTP cache uses content after PATCH request with response containing Content-Location and cache-allowing header": "scope: the HTTP cache stores the responses of GET requests only",
+    "HTTP cache uses content after POST request with response containing Content-Location and cache-allowing header": "scope: the HTTP cache stores the responses of GET requests only"
+  }
+}

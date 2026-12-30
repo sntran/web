@@ -46,6 +46,17 @@ SubtleCrypto.supports("generateKey", %{name: "AES-GCM", length: 100})
 # => false
 ```
 
+A JSON Web Key of a server works as it comes from `Response.json/1`, with its
+text keys. For example, this code reads the first public key of a JWK Set:
+
+```elixir
+def verification_key(url) do
+  %{"keys" => [jwk | _others]} = await(Response.json(await(fetch(url))))
+  algorithm = %{name: "RSASSA-PKCS1-v1_5", hash: "SHA-256"}
+  await(SubtleCrypto.import_key("jwk", jwk, algorithm, false, ["verify"]))
+end
+```
+
 `SubtleCrypto.supports/3` returns a boolean, not a promise: it tells if the
 library can do an operation with an algorithm and its parameters.
 `SubtleCrypto.get_public_key/2` gives the public key of a private key.

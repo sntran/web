@@ -147,22 +147,62 @@ defmodule Web.Internal.Crypto do
 
   @string_members [:kty, :use, :alg, :crv, :x, :y, :d, :n, :e, :p, :q, :dp, :dq, :qi, :k] ++
                     [:pub, :priv]
+  @prime_members [:r, :d, :t]
+
+  # The members of the two dictionaries, with their names in a JSON text.
+  @jwk_names Enum.map(@string_members ++ [:key_ops, :ext, :oth], &{&1, Atom.to_string(&1)})
+  @prime_names Enum.map(@prime_members, &{&1, Atom.to_string(&1)})
 
   @doc """
-  The conversion of WebIDL to the dictionary `JsonWebKey`: each member
-  that is present has its type. Raises `Web.TypeError` for a member with a
-  value of a wrong type.
+  The conversion of WebIDL to the dictionary `JsonWebKey`: the members of
+  the dictionary that are present, with atom keys. Each one has its type.
+
+  A key of `map` is an atom, or a text as in a map from a JSON text. `nil`
+  is a member that is not present. Raises `Web.TypeError` for a member with
+  a value of a wrong type, and for a member with the two forms of its key:
+  the function does not select one of two values.
   """
   @spec jwk!(map()) :: map()
-  def jwk!(jwk) do
-    for member <- @string_members, value = Map.get(jwk, member), not is_binary(value) do
-      raise TypeError, "The member #{member} of a JsonWebKey must be a string."
-    end
-
+  def jwk!(map) do
+    jwk = members!(map, @jwk_names, "JsonWebKey")
+    strings!(jwk, @string_members, "JsonWebKey")
     ext!(Map.get(jwk, :ext))
     key_ops!(Map.get(jwk, :key_ops))
-    oth!(Map.get(jwk, :oth))
-    jwk
+
+    case jwk do
+      %{oth: oth} -> %{jwk | oth: oth!(oth)}
+      _no_oth -> jwk
+    end
+  end
+
+  defp members!(map, names, dictionary) do
+    for {member, name} <- names, value <- member!(map, member, name, dictionary), into: %{} do
+      {member, value}
+    end
+  end
+
+  defp member!(map, member, name, dictionary) do
+    case {Map.get(map, member), Map.get(map, name)} do
+      {nil, nil} ->
+        []
+
+      {value, nil} ->
+        [value]
+
+      {nil, value} ->
+        [value]
+
+      _two_values ->
+        raise TypeError,
+              "The #{dictionary} has the member #{name} two times: with an atom key and " <>
+                "with a text key."
+    end
+  end
+
+  defp strings!(map, members, dictionary) do
+    for member <- members, is_map_key(map, member), not is_binary(Map.fetch!(map, member)) do
+      raise TypeError, "The member #{member} of a #{dictionary} must be a string."
+    end
   end
 
   defp ext!(value) when is_boolean(value) or is_nil(value), do: :ok
@@ -174,14 +214,13 @@ defmodule Web.Internal.Crypto do
     end
   end
 
-  defp oth!(nil), do: :ok
-  defp oth!(oth) when is_list(oth), do: Enum.each(oth, &other_prime!/1)
+  defp oth!(oth) when is_list(oth), do: Enum.map(oth, &other_prime!/1)
   defp oth!(_oth), do: raise(TypeError, "The member oth of a JsonWebKey must be a list.")
 
   defp other_prime!(%{} = info) when not is_struct(info) do
-    for member <- [:r, :d, :t], value = Map.get(info, member), not is_binary(value) do
-      raise TypeError, "The member #{member} of a RsaOtherPrimesInfo must be a string."
-    end
+    info = members!(info, @prime_names, "RsaOtherPrimesInfo")
+    strings!(info, @prime_members, "RsaOtherPrimesInfo")
+    info
   end
 
   defp other_prime!(_info),

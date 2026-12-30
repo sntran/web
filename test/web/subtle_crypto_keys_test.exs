@@ -91,6 +91,74 @@ defmodule Web.SubtleCryptoKeysTest do
       )
     end
 
+    # A JWK of a server, for example of a JWK Set, is JSON: its map has text
+    # keys.
+    test "a key from the JSON of a response needs no change", context do
+      ec = &await(SubtleCrypto.generate_key(%{name: "ECDSA", named_curve: &1}, true, &2))
+      rsa = %{name: "RSA-PSS", hash: "SHA-256"}
+      hmac = %{name: "HMAC", hash: "SHA-256"}
+      secret = await(SubtleCrypto.generate_key(hmac, true, ["sign", "verify"]))
+      ed = await(SubtleCrypto.generate_key("Ed25519", true, ["sign", "verify"]))
+      p256 = ec.("P-256", ["sign", "verify"])
+
+      for {key, algorithm} <- [
+            {secret, hmac},
+            {context.pss.public_key, rsa},
+            {context.pss.private_key, rsa},
+            {p256.public_key, %{name: "ECDSA", named_curve: "P-256"}},
+            {p256.private_key, %{name: "ECDSA", named_curve: "P-256"}},
+            {ed.public_key, "Ed25519"},
+            {ed.private_key, "Ed25519"}
+          ] do
+        jwk = await(SubtleCrypto.export_key("jwk", key))
+        json = await(Web.Response.json(Web.Response.json(jwk)))
+        assert is_binary(json["kty"])
+
+        copy = await(SubtleCrypto.import_key("jwk", json, algorithm, true, key.usages))
+        assert copy.type == key.type
+        assert inspect(copy.algorithm) == inspect(key.algorithm)
+        assert await(SubtleCrypto.export_key("jwk", copy)) == jwk
+      end
+    end
+
+    test "a member with an atom key and a text key is a TypeError" do
+      import = &SubtleCrypto.import_key("jwk", &1, "AES-CBC", true, ["encrypt"])
+
+      error =
+        assert_raise Web.TypeError, fn -> import.(%{:kty => "oct", :k => @k, "k" => @k}) end
+
+      assert error.message ==
+               "The JsonWebKey has the member k two times: with an atom key and with a text key."
+
+      # The message does not have the value of the key.
+      refute error.message =~ @k
+
+      assert_raise Web.TypeError, ~r/RsaOtherPrimesInfo has the member d two times/, fn ->
+        import.(%{"kty" => "oct", "k" => @k, "oth" => [%{:d => "AQ", "d" => "AQ"}]})
+      end
+    end
+
+    test "nil is a member that is not present, and an unknown member has no effect" do
+      import = &await(SubtleCrypto.import_key("jwk", &1, "AES-CBC", true, ["encrypt"]))
+
+      for jwk <- [
+            %{kty: "oct", k: @k, use: nil, alg: nil, ext: nil, key_ops: nil, oth: nil},
+            %{"kty" => "oct", "k" => @k, "use" => nil, "alg" => nil, "kid" => "2026-12"},
+            %{"kty" => "oct", :k => @k, "k" => nil, :kid => 1}
+          ] do
+        assert to_string(await(SubtleCrypto.export_key("raw", import.(jwk)))) ==
+                 "0123456789abcdef"
+      end
+    end
+
+    test "a member with the value false is a TypeError" do
+      for jwk <- [%{kty: "oct", k: false}, %{"kty" => false}, %{"oth" => [%{"r" => false}]}] do
+        assert_raise Web.TypeError, fn ->
+          SubtleCrypto.import_key("jwk", jwk, "AES-CBC", true, ["encrypt"])
+        end
+      end
+    end
+
     test "a JWK of another key type gives a DataError", %{pss: pss} do
       oct = %{kty: "oct", k: Base.url_encode64(:binary.copy(<<7>>, 32), padding: false)}
       ec = %{name: "ECDSA", named_curve: "P-256"}

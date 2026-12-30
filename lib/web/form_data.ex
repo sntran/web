@@ -84,7 +84,8 @@ defmodule Web.FormData do
 
   The default is `:infinity`. With no setting, the process can keep in
   memory up to the size of the body for entries that a caller did not ask
-  for yet. See the setting in the README.
+  for yet. See [Files and forms](files-and-forms.md) and
+  [Fetch](fetch.md).
 
   The value of a field is the UTF-8 decode without BOM of its bytes, as
   the Fetch Standard specifies: each sequence of bytes that is not valid

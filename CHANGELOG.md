@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+### Changed
+
+- The documents: the topics of `README.md` are now guides, one page for each
+  topic, in the directory `guides/` and on HexDocs. `README.md` has the first
+  steps and the list of the guides. The new page "Settings" has the table of all
+  the settings, and the new page "Security" has the limits that an application
+  must set itself.
+
 ## [0.5.0] - 2026-12-27
 
 ### Added

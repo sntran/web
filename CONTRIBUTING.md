@@ -135,8 +135,8 @@ connections of an origin, and the reads of a socket.
 
 ## Web Platform Tests
 
-- Run the files of WPT with no change where possible: see "Web Platform
-  Tests in QuickJS" in `README.md`.
+- Run the files of WPT with no change where possible: see
+  [Web Platform Tests](guides/web-platform-tests.md).
 - Put no logic of a Standard in the WebIDL layer of the runner. The layer
   converts values as WebIDL specifies, and calls the library. Thus a test
   examines the library, not the layer.
@@ -278,4 +278,9 @@ plain process in its own queue, and gives it to the logger later: a call to
 - Write each commit message as `type(scope): text`, for example
   `fix(stream): ...`, `perf(fetch): ...`, `test(fetch): ...`, or `docs: ...`.
 - Record each change that a user can see in `CHANGELOG.md`.
-- Update `README.md` when a setting or a behavior changes.
+- Update the guide of the topic in `guides/` when a setting or a behavior
+  changes. A new setting also has a row in `guides/settings.md`. `README.md`
+  has only the first steps and the list of the guides: add a new guide to
+  that list and to `mix.exs`.
+- Give a heading of a guide letters, digits, and spaces only: GitHub and
+  HexDocs then make the same anchor.

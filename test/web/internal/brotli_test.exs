@@ -882,6 +882,13 @@ defmodule Web.Internal.BrotliTest do
 
     defp size(data, level), do: byte_size(checked([data], level))
 
+    # The end of the change log: 146 KB of text about old versions, which does
+    # not change.
+    defp text do
+      log = File.read!("CHANGELOG.md")
+      binary_part(log, byte_size(log), -146_000)
+    end
+
     # Encodes, and makes sure that the decoder gives the input.
     defp checked(chunks, level) do
       encoded = encode(chunks, Encoder.new(level))
@@ -898,7 +905,7 @@ defmodule Web.Internal.BrotliTest do
     end
 
     test "gives a smaller output for text at a higher level" do
-      text = File.read!("README.md")
+      text = text()
       sizes = for level <- [0, 2, 3, 4, 5, 7, 9], do: size(text, level)
       assert sizes == sizes |> Enum.uniq() |> Enum.sort(:desc)
       assert List.last(sizes) < 0.85 * hd(sizes)
@@ -908,7 +915,7 @@ defmodule Web.Internal.BrotliTest do
     end
 
     test "has the default level 5" do
-      data = File.read!("README.md")
+      data = text()
       assert encode([data]) == encode([data], Encoder.new(5))
       assert encode([data]) != encode([data], Encoder.new(4))
       assert encode([data]) != encode([data], Encoder.new(6))

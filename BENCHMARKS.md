@@ -251,7 +251,8 @@ time, median of 5):
 
 On one core, the decoder in Elixir takes less than a link of 100 Mbit/s
 gives. An application that needs more selects `config :web, brotli:
-:native` or `:not_requested`: see `README.md`.
+:native` or `:not_requested`: see
+[The HTTP client](guides/http-client.md).
 
 ## Garbage collection of a stream process
 
@@ -289,8 +290,8 @@ dependencies only in the environment `:dev`.
 | 256 MiB body, read as a stream | — | 1472–1918 MiB/s | 2508–2830 MiB/s, +0–9 MiB |
 | 256 MiB body, read into memory | — | 777–778 MiB/s | 916–933 MiB/s |
 
-Each `fetch` in this table adds an entry of Resource Timing (see "Resource
-Timing" in README.md). A comparison with the build before these entries
+Each `fetch` in this table adds an entry of Resource Timing (see
+[Console and performance](guides/performance.md)). A comparison with the build before these entries
 ran the two builds in turns on the same machine, in 3 rounds, and divided
 the time of `fetch` by the time of Req in the same run, because the speed
 of the machine changed between the runs. With the entries, a small request

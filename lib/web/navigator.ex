@@ -28,7 +28,7 @@ defmodule Web.Navigator do
   `Web.fetch/2` sends when the request has no such header.
 
   The value is the name and the version of the package, as RFC 9110 gives
-  for the header `User-Agent`: for example `"web/0.5.0"`. It does not tell
+  for the header `User-Agent`: for example `"web/0.6.0"`. It does not tell
   the versions of Elixir and Erlang/OTP: a request to a server on the
   Internet must not give them to an attacker. The setting `config :web, user_agent: "MyApp/1.0"` gives another value. The
   application reads the setting at its start, and stops with an

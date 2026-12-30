@@ -1,7 +1,7 @@
 defmodule Web.MixProject do
   use Mix.Project
 
-  @version "0.5.0"
+  @version "0.6.0"
   @repo_url "https://github.com/sntran/web"
   @description "The APIs of the WHATWG, W3C, WinterTC, and TC39 Standards for Elixir: " <>
                  "fetch, streams, URL, WebSocket, the Web Cryptography API, and more."

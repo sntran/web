@@ -9,7 +9,7 @@ TLS client of `Web.connect/2`: the library has one client for `connect` and for
 ## The default header fields
 
 A request with no header `User-Agent` gets the name and the version of the
-package, as RFC 9110 gives for the header: for example `web/0.5.0`. The value
+package, as RFC 9110 gives for the header: for example `web/0.6.0`. The value
 does not tell the versions of Elixir and Erlang/OTP: a request to a server on
 the Internet must not give them to an attacker. `navigator.userAgent`
 (`Web.Navigator.user_agent/0`) has the same value. The setting

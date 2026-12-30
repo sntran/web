@@ -143,7 +143,7 @@ defmodule Web.Application do
   @doc false
   # The default `User-Agent` value of `Web.fetch/2`, and the value of
   # `navigator.userAgent`: the setting `:user_agent`, or the name and the
-  # version of the package, for example "web/0.6.0". The value does not
+  # version of the package, for example "web/0.5.0". The value does not
   # tell the versions of Elixir and Erlang/OTP: a request to a server on
   # the Internet must not give them to an attacker. A read of
   # `:persistent_term` does not copy the value. Before the start of the

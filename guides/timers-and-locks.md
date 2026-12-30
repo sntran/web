@@ -82,5 +82,5 @@ await(LockManager.request("report", [mode: "shared"], fn lock -> lock.mode end))
 # => "shared"
 
 Navigator.user_agent()
-# => "web/0.6.0"
+# => "web/0.5.0"
 ```

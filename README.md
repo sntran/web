@@ -43,7 +43,7 @@ Add `web` to the dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:web, "~> 0.6.0"}
+    {:web, "~> 0.5.0"}
   ]
 end
 ```

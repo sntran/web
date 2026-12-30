@@ -79,6 +79,10 @@ defmodule Web.TLA.ModelCheck.WebSocketTest do
       )
     end
 
+    test "an end of the connection before the close frame of the client is found" do
+      assert_violates(SpecModel.check("WebSocket", bug("read_before_reply")), "ReplyBeforeEnd")
+    end
+
     test "a process that does not see the stop of its holder is found" do
       assert_violates(SpecModel.check("WebSocket", bug("holder_ignored")), "HolderStopEnds")
     end

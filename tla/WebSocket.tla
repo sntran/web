@@ -274,9 +274,12 @@ Lost ==
 
 \* The engine reads the next frame. After the close frame of the server, or
 \* after a failure, the frames go: the engine reads only to see the close
-\* of the TCP connection.
+\* of the TCP connection. The server can close its side directly after its
+\* close frame, and a read of "eof" closes the socket: thus the engine reads
+\* only after the writer sent the close frame of the client.
 ReadFrame ==
     /\ phase = "open" /\ wire # <<>>
+    /\ ~receivedClose \/ Count(out, "close") = 0 \/ Bug = "read_before_reply"
     /\ receivedClose \/ failed \/ WantsFrame
     /\ wire' = Tail(wire)
     /\ LET f == Head(wire) IN
@@ -523,6 +526,12 @@ NoMessageAfterOpen ==
 \* No event open after a close/3 that changed the ready state.
 NoOpenAfterClose ==
     [][closeCalled /\ Len(events') > Len(events) => events'[Len(events) + 1] # "open"]_vars
+
+\* The client answers the close frame of the server before it sees the end of
+\* the TCP connection.
+ReplyBeforeEnd ==
+    [][receivedClose /\ Running /\ phase' = "stopped" /\ wire' # wire
+       => Count(sent, "close") = 1]_vars
 
 \* The closing handshake ends: the timers close a connection that the
 \* server does not close.

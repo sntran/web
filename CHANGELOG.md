@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+- A `Web.WebSocket` answers the close frame of a server that closes its side of
+  the TCP connection directly after it, such as Bandit (RFC 6455, section 5.5.1).
+  Before, the client read the end of the connection before its own close frame
+  went, and the server got no close frame.
+
 ### Changed
 
 - The documents: the topics of `README.md` are now guides, one page for each

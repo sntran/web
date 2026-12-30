@@ -580,6 +580,23 @@ defmodule Web.WebSocketTest do
       assert_receive {:client_closed, ^conn}
     end
 
+    # Bandit closes its side of the TCP connection directly after its close
+    # frame: RFC 6455, section 5.5.1, tells the client to answer it.
+    test "answers the close frame of a server that closes its side directly", %{url: url} do
+      {socket, conn} = open(url)
+      # The writer waits as for a slow peer: the test stops it.
+      writer = :sys.get_state(socket.address).conn.pid
+      true = :erlang.suspend_process(writer)
+      :ok = Server.send_last(conn, close_frame(3000))
+      _timer = wait_timer(socket, :linger)
+      refute :sys.get_state(socket.address).active
+      refute_received {:event, "close", _event, _state}
+      true = :erlang.resume_process(writer)
+      assert_receive {:client_frame, ^conn, %{opcode: 0x8, payload: <<3000::16>>}}
+      assert_receive {:event, "close", %{was_clean: true, code: 3000}, 3}
+      assert_receive {:client_closed, ^conn}
+    end
+
     test "closes the connection when the server sends no close frame", %{url: url} do
       {socket, conn} = open(url)
       :ok = WebSocket.close(socket)

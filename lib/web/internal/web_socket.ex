@@ -94,7 +94,11 @@ defmodule Web.Internal.WebSocket do
   # went. The engine sends no frame after its close frame. After the two
   # close frames, the server closes the TCP connection (RFC 6455, section
   # 7.1.1): the engine waits `@linger` ms for it, then closes the
-  # connection. The engine waits `@closing_timeout` ms for the close frame
+  # connection. A server can close its side of the connection directly after
+  # its close frame: a read that finds this end closes the socket. Thus,
+  # after the close frame of the server, the engine reads only when the
+  # writer sent the close frame of the client (the field `close_written`).
+  # The engine waits `@closing_timeout` ms for the close frame
   # of the server, as Chromium does. When it fails the connection, it
   # sends a close frame with the status code, and closes the connection
   # when the writer sent it, or after `@linger` ms.
@@ -533,6 +537,7 @@ defmodule Web.Internal.WebSocket do
       conn: nil,
       phase: :connecting,
       sent_close: false,
+      close_written: false,
       received_close: nil,
       failed: false,
       decoder: Frame.new(),
@@ -705,6 +710,9 @@ defmodule Web.Internal.WebSocket do
 
       {:done, :pong} ->
         finish(pong_sent(state))
+
+      {:done, :close} ->
+        finish(process(%{state | close_written: true}))
 
       :unknown ->
         {:noreply, state}
@@ -1040,6 +1048,9 @@ defmodule Web.Internal.WebSocket do
   defp wants_frame?(%{stream: stream, cells: cells}),
     do: stream.pull != nil or ready_state(cells) != @open
 
+  # The client did not send its close frame yet: see "The closing handshake".
+  defp read(%{received_close: {_code, _reason}, close_written: false} = state), do: state
+
   defp read(%{active: false, conn: %{socket: socket} = conn} = state) when socket != nil do
     %{state | conn: Connection.read(conn), active: true}
   end
@@ -1211,7 +1222,8 @@ defmodule Web.Internal.WebSocket do
   end
 
   defp send_close(state, payload) do
-    conn = Connection.write(state.conn, Frame.encode(Frame.opcode(:close), payload), nil)
+    frame = Frame.encode(Frame.opcode(:close), payload)
+    conn = Connection.write(state.conn, frame, {:notify, :close})
     %{state | conn: conn, sent_close: true}
   end
 

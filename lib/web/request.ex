@@ -120,8 +120,9 @@ defmodule Web.Request do
     :snapshot,
     :options,
     :blob_url_entry,
-    # For a request of the plug `Web`: the exchange, the HTTP version, and the
-    # process of the handler. See `Web.Internal.WebSocket.Accept`.
+    # For a request of the plug `Web`: the exchange, the HTTP version, the
+    # process of the handler, and the options of the plug for the WebSockets.
+    # See `Web.Internal.WebSocket.Accept`.
     :upgrade,
     headers: Web.Headers.new(),
     destination: "",
@@ -150,7 +151,7 @@ defmodule Web.Request do
           snapshot: AsyncContext.Snapshot.t() | nil,
           options: keyword(),
           blob_url_entry: {Web.URL.t(), Web.Blob.t() | Web.File.t()} | nil,
-          upgrade: {reference(), atom(), pid()} | nil,
+          upgrade: {reference(), atom(), pid(), keyword()} | nil,
           destination: String.t(),
           referrer: String.t(),
           referrer_policy: String.t(),

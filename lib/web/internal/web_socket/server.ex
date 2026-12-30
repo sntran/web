@@ -49,6 +49,7 @@ defmodule Web.Internal.WebSocket.Server do
   alias Web.Internal.FetchEvent
   alias Web.Internal.WebSocket.Connection
   alias Web.Internal.WebSocket.Frame
+  alias Web.Internal.WebSocket.Upgraded
 
   # The bytes of the queue that do not stop the reads of the connection.
   @soft 65_536
@@ -302,12 +303,8 @@ defmodule Web.Internal.WebSocket.Server do
   defp sent_later(_s, []), do: :ok
   defp sent_later(s, steps), do: send(self(), {s.ref, {:sent, steps}})
 
-  # The engine stopped before the end of the connection: 1001 is "going
-  # away", and 1011 an error of the server.
-  defp engine_down(s, reason) do
-    code = if reason in [:normal, :noproc, :shutdown], do: 1001, else: 1011
-    {:stop, :normal, code, s}
-  end
+  # The engine stopped before the end of the connection.
+  defp engine_down(s, reason), do: {:stop, :normal, Upgraded.stop_code(reason), s}
 
   defp ping_later(%{idle_timeout: :infinity} = s), do: s
 

@@ -167,6 +167,9 @@ Give the origins of your other sites in the setting `:web_socket_origins`:
 config :web, web_socket_origins: ["https://app.example.com"]
 ```
 
+Such a list can also be an option of the plug, for the sockets of one handler: see
+[The settings of a handler](#the-settings-of-a-handler).
+
 `:all` permits each origin. Use it only for a socket that does not use cookies.
 Behind a proxy that changes the field `Host`, give the public origin of your
 site in the setting. A page with `https:` can open a socket when the server gets
@@ -191,6 +194,45 @@ clients that you do not trust. The connection has no compression.
 | `config :web, web_socket_origins: origins` | `[]` | The origins, other than the origin of the server, whose pages can open a WebSocket: a list such as `["https://example.com"]`, or `:all`. |
 | `config :web, web_socket_idle_timeout: ms` | 60000 ms | The time with no bytes from the client after which the server closes the connection. `:infinity` gives no limit and no pings. |
 
+### The settings of a handler
+
+The three settings of the sockets are also options of the plug, with the same
+names and the same values. An option is for the sockets of its handler, and has
+precedence over the setting. A handler can have more than one path, each with its
+own options:
+
+```elixir
+scope "/" do
+  forward "/chess", Web, handler: MyApp, web_socket_idle_timeout: 300_000
+  forward "/race", Web,
+    handler: MyApp,
+    web_socket_idle_timeout: 5_000,
+    web_socket_max_message_size: 4_096,
+    web_socket_origins: ["https://app.example.com"]
+end
+```
+
+When the sockets of one path need different values, a plug of your application can
+select the options for each request:
+
+```elixir
+defmodule MyApp.Games do
+  @behaviour Plug
+
+  def init(options), do: options
+
+  def call(conn, _options) do
+    Web.call(conn, handler: MyApp, web_socket_idle_timeout: idle_timeout(conn.path_info))
+  end
+
+  defp idle_timeout(["games", "chess" | _rest]), do: 300_000
+  defp idle_timeout(_path), do: 30_000
+end
+```
+
+The WebSockets Standard has no such options: the constructor in the handler does
+not take them.
+
 ### The close
 
 Bandit does not tell the status code and the reason of the close frame of the
@@ -204,7 +246,20 @@ closes with no close frame. With streams, the messages that came before the
 close stay in the readable side: give the promise of your loop to
 `ExtendableEvent.wait_until/2`, then the process of the handler waits for it.
 
-The stop of the server closes each connection with the code 1000.
+The status code tells the client why the server closed the connection:
+
+| Code | The reason |
+| --- | --- |
+| 1000 | Your code called `close` with no code, or the server stopped. |
+| 1001 | The process of the handler stopped with the reason `:shutdown` or `{:shutdown, reason}`, for example with its supervisor. |
+| 1008 | The handler reads nothing, and too many messages wait. |
+| 1009 | A message of the client is larger than the limit. |
+| 1011 | A fault: the process of the handler, or the process of the socket, stopped with a different reason. |
+
+The process of the handler stops when a process with a link to it, such as a
+`Task`, has a fault. A page can open a new socket after the code 1011. An error
+that a listener raises does not close the socket: the library reports it, as the
+DOM Standard specifies.
 
 ### The cost of a connection
 
@@ -226,7 +281,8 @@ pings.
 
 A socket stays until its connection closed, or until its holder (the process
 that made it) stops. When the holder stops, an open socket starts the closing
-handshake, and then stops. Close a socket when the work is complete, or use
+handshake, and then stops. On the client side, its close frame has no status code,
+as the Standard specifies. Close a socket when the work is complete, or use
 `Web.using/2`.
 
 | Setting | Default | Effect |

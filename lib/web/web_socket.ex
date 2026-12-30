@@ -142,19 +142,23 @@ defmodule Web.WebSocket do
       `protocols`, or an empty string. There are no extensions.
     * `url/1` is the URL of the request, with `ws:` or `wss:`.
     * The holder of the socket is the process of the handler, which stays
-      until the connection closed.
+      until the connection closed. When it stops before, the client gets the
+      code 1011, or the code 1001 for a stop with the reason `:shutdown`.
     * The server does not get the status code and the reason of the close
       frame of the client: the event `close` has the code 1005. After
       `close/3`, it has the code of `close/3`. `close/1` sends the code 1000.
     * The settings of a client have no effect, other than
-      `web_socket_max_message_size`.
+      `web_socket_max_message_size`. The three settings with the prefix
+      `web_socket_` are also options of the plug `Web`, for the sockets of
+      one handler: an option has precedence over its setting.
 
   `new/2` checks the opening handshake, and the origin of the page:
 
     * `Web.TypeError` for a request that does not ask for a WebSocket, that is
       not valid, or that did not come from a server;
     * `Web.DOMException` with the name `SecurityError` for a page of a
-      different origin. The setting `web_socket_origins` permits an origin.
+      different origin. The setting `web_socket_origins`, or the option of the
+      plug with this name, permits an origin.
 
   A handler that does not catch the error gives the status 426, 400, or 403.
   The guide [WebSockets](websockets.md) has the details.
@@ -167,7 +171,8 @@ defmodule Web.WebSocket do
   holder stops, the socket fires no more events: a connection that is not
   established closes, and an open connection starts the closing handshake
   with no status code, as the section "Garbage collection" of the Standard
-  says. After the close, the process of the socket stops: a listener that
+  says. A socket of a handler sends a status code: see "The socket of a
+  handler". After the close, the process of the socket stops: a listener that
   is added then never runs, and the attributes keep their last values.
   Close a socket when the work is complete, or use `Web.using/2`.
 

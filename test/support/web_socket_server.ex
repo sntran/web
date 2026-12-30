@@ -149,6 +149,11 @@ defmodule Web.TestWebSocketServer do
         _result = transport_send(state.socket, data)
         loop(state)
 
+      {:send_last, data} ->
+        _result = transport_send(state.socket, data)
+        :ok = :gen_tcp.shutdown(state.socket, :write)
+        loop(state)
+
       :close ->
         close(state.socket)
 
@@ -279,6 +284,16 @@ defmodule Web.TestWebSocketServer do
   @spec respond(%{pid: pid()}, iodata()) :: :ok
   def respond(%{pid: pid}, data) do
     send(pid, {:respond, data})
+    :ok
+  end
+
+  @doc """
+  Sends the last bytes of the server, and closes its side of the TCP
+  connection. The server reads the frames of the client after it.
+  """
+  @spec send_last(%{pid: pid()}, iodata()) :: :ok
+  def send_last(%{pid: pid}, data) do
+    send(pid, {:send_last, data})
     :ok
   end
 

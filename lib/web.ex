@@ -335,6 +335,20 @@ defmodule Web do
   does not get a body that looks complete. For example, Bandit closes the
   HTTP/1.1 connection.
 
+  #### WebSockets
+
+  A handler accepts a WebSocket with its request in the place of the URL, and
+  gives the socket as its response:
+
+      def fetch(request, _event) do
+        socket = WebSocket.new(request)
+        WebSocket.onmessage(socket, &WebSocket.send(socket, &1.data))
+        socket
+      end
+
+  The server must be Bandit, with HTTP/1.1. A page of a different origin gets
+  the status 403: see "The server side" in `Web.WebSocket`.
+
   ### TCP
 
   `{Web, options}` is a child spec of a TCP or TLS listener for
@@ -416,13 +430,19 @@ defmodule Web do
 
   @doc """
   Gives the response to an HTTP request, as the handler `fetch` of a
-  WinterTC runtime. With `nil`, the request goes to the next plug. The event
+  WinterTC runtime. With `nil`, the request goes to the next plug. A
+  `Web.WebSocket` or a `Web.WebSocketStream` of the request is the response
+  to the opening handshake of a WebSocket. The event
   has the `SocketInfo` of the connection, and
   `Web.ExtendableEvent.wait_until/2` keeps it active for work after the
   response. See "Handlers".
   """
   @callback fetch(request :: Web.Request.t(), event :: Web.ExtendableEvent.t()) ::
-              Web.Response.t() | nil | Web.Promise.t()
+              Web.Response.t()
+              | Web.WebSocket.t()
+              | Web.WebSocketStream.t()
+              | nil
+              | Web.Promise.t()
 
   @doc """
   Gets a TCP connection, as the handler `connect` of a WinterTC runtime. The

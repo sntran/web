@@ -1,0 +1,149 @@
+defmodule Web.Internal.WebSocket.Upgraded do
+  @moduledoc false
+
+  # The connection of a WebSocket that a handler accepted, for the engine
+  # (`Web.Internal.WebSocket`). It has the functions `write/3`, `read/1`,
+  # `event/2`, and `close/1` of `Web.Internal.WebSocket.Connection`. The
+  # HTTP server has the connection, and does the frames, the pongs, and the
+  # reply to a close frame. Its process C runs the callbacks of
+  # `Web.Internal.WebSocket.Server`. Thus C and the engine send messages of
+  # the WebSocket, not frames. See `tla/WebSocketServer.tla`.
+  #
+  # ## The messages
+  #
+  # `ref` is the reference of the connection. To C:
+  #
+  #   * `{ref, :read}`: the engine wants the next message;
+  #   * `{ref, {:send, {opcode, bytes}, done}}`: a message for the client. C
+  #     does the step `done` when the bytes left: see
+  #     `Web.Internal.WebSocket.Connection.complete/1`;
+  #   * `{ref, {:close, {code, reason}}}`: the start of the closing handshake.
+  #
+  # To the engine:
+  #
+  #   * `{ref, :open}`: the server sent the response 101;
+  #   * `{ref, :failed}`: the server cannot do the upgrade;
+  #   * `{ref, {:message, opcode, bytes}}`: a message, for one `:read`;
+  #   * `{ref, {:end, messages, cause}}`: C gives no more messages. `messages`
+  #     are the messages that no `:read` took. `cause` is `:remote` (the
+  #     client sent its close frame), `{:local, code}` (the server sent its
+  #     close frame), `:lost` (no close frame), or `:failed` (an error of the
+  #     protocol, or no bytes for a long time).
+  #
+  # The engine monitors C: the connection is closed when C stopped. C
+  # monitors the engine.
+  #
+  # ## What Bandit does not tell
+  #
+  # The callbacks do not get the status code and the reason of the close
+  # frame of the client. The code is thus 1005 ("no status code"). When the
+  # server started the closing handshake, the client sends the same code
+  # back (RFC 6455, section 5.5.1): the code is the code of the server. C
+  # then stops with the reason `{:shutdown, :local_closed}` after the close
+  # frame of the client.
+
+  alias Web.Internal.WebSocket.Accept
+  alias Web.Internal.WebSocket.Frame
+
+  # `socket` is C, or `nil` before the handler gave the WebSocket as its
+  # response. `code` is the code of the close frame of the server.
+  @enforce_keys [:exchange, :protocol, :idle_timeout, :ref]
+  defstruct [:exchange, :protocol, :idle_timeout, :ref, :socket, :monitor, :code, open?: false]
+
+  @type t :: %__MODULE__{}
+
+  # The largest time for the close frame of the client.
+  @closing_timeout 30_000
+
+  @doc "The connection before the response of the handler."
+  @spec new(Accept.handshake(), timeout()) :: t()
+  def new(%{exchange: exchange, protocol: protocol}, idle_timeout) do
+    %__MODULE__{
+      exchange: exchange,
+      protocol: protocol,
+      idle_timeout: idle_timeout,
+      ref: make_ref()
+    }
+  end
+
+  @doc "The handler gave the WebSocket as its response: `pid` is C."
+  @spec attach(t(), pid()) :: t()
+  def attach(conn, pid), do: %{conn | socket: pid, monitor: Process.monitor(pid)}
+
+  @doc """
+  The time for the close frame of the client. C has the idle time as its
+  limit: the time of the engine is shorter, thus a stop of C before it is
+  the close frame of the client.
+  """
+  @spec closing_timeout(t()) :: pos_integer()
+  def closing_timeout(%{idle_timeout: :infinity}), do: @closing_timeout
+
+  def closing_timeout(%{idle_timeout: time}),
+    do: time |> div(2) |> max(1) |> min(@closing_timeout)
+
+  @doc "Sends a message to the client."
+  @spec write(t(), {1 | 2, binary()}, term()) :: t()
+  def write(conn, {opcode, bytes}, done) do
+    kind = if opcode == Frame.opcode(:text), do: :text, else: :binary
+    send(conn.socket, {conn.ref, {:send, {kind, bytes}, done}})
+    conn
+  end
+
+  @doc """
+  Starts the closing handshake with the payload of a close frame. The
+  server cannot send a close frame with no status code: it sends 1000.
+  """
+  @spec shut(t(), binary()) :: t()
+  def shut(conn, payload) do
+    {code, _reason} = detail = detail(payload)
+    send(conn.socket, {conn.ref, {:close, detail}})
+    %{conn | code: code}
+  end
+
+  defp detail(""), do: {1000, ""}
+  defp detail(<<code::16, reason::binary>>), do: {code, reason}
+
+  @doc "Asks for the next message."
+  @spec read(t()) :: t()
+  def read(conn) do
+    send(conn.socket, {conn.ref, :read})
+    conn
+  end
+
+  @doc "The meaning of a message for the engine."
+  @spec event(t(), term()) :: {term(), t()}
+  def event(%{ref: ref} = conn, {ref, message}) do
+    case message do
+      :open ->
+        {{:open, %{protocol: conn.protocol, extensions: nil, rest: ""}}, %{conn | open?: true}}
+
+      :failed ->
+        {{:error, :upgrade}, conn}
+
+      {:end, _messages, {:local, code}} ->
+        {message, %{conn | code: conn.code || code}}
+
+      _message_or_end ->
+        {message, conn}
+    end
+  end
+
+  def event(%{monitor: monitor} = conn, {:DOWN, monitor, :process, _pid, reason}) do
+    case {reason, conn} do
+      {{:shutdown, :local_closed}, %{open?: true, code: nil}} -> {:closed, conn}
+      {{:shutdown, :local_closed}, %{open?: true, code: code}} -> {{:closed, code}, conn}
+      _lost -> {{:error, {:down, reason}}, conn}
+    end
+  end
+
+  def event(conn, _message), do: {:unknown, conn}
+
+  @doc "The engine does not need C any more."
+  @spec close(t()) :: :ok
+  def close(%{monitor: nil}), do: :ok
+
+  def close(%{monitor: monitor}) do
+    Process.demonitor(monitor, [:flush])
+    :ok
+  end
+end

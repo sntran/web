@@ -183,15 +183,13 @@ defmodule Web.Internal.WebSocket.Connection do
   @type t :: http1() | tunnel()
 
   @typedoc """
-  The step after a write: `nil`, `{:sent, cells, index, bytes}` (the
-  writer subtracts the bytes from the `:atomics` cell when the send
-  succeeded), `{:reply, from}` (the writer answers the call of a writable
-  stream), or `{:notify, tag}` (the engine gets `{:done, tag}` from
-  `event/2`).
+  The step after a write: `{:sent, cells, index, bytes}` (the writer
+  subtracts the bytes from the `:atomics` cell when the send succeeded),
+  `{:reply, from}` (the writer answers the call of a writable stream), or
+  `{:notify, tag}` (the engine gets `{:done, tag}` from `event/2`).
   """
   @type done ::
-          nil
-          | {:sent, :atomics.atomics_ref(), pos_integer(), non_neg_integer()}
+          {:sent, :atomics.atomics_ref(), pos_integer(), non_neg_integer()}
           | {:reply, GenServer.from()}
           | {:notify, term()}
 
@@ -702,8 +700,6 @@ defmodule Web.Internal.WebSocket.Connection do
   # The bytes of `send/2` stay in `bufferedAmount` when they did not leave
   # the process. A write of a writable stream completes in each case: the
   # engine errors the stream when the connection fails.
-  defp complete(nil, _ok?, _engine, _ref), do: :ok
-
   defp complete({:sent, cells, index, bytes}, true, _engine, _ref),
     do: subtract(cells, index, bytes)
 
@@ -711,11 +707,15 @@ defmodule Web.Internal.WebSocket.Connection do
   defp complete({:reply, from}, _ok?, _engine, _ref), do: GenServer.reply(from, :ok)
   defp complete({:notify, tag}, _ok?, engine, ref), do: send(engine, {ref, {:done, tag}})
 
-  # The same steps for a write of a tunnel, in the engine: the tunnel
-  # tells `:sent` when the bytes left the process of the connection.
-  defp complete({:notify, tag}), do: {:done, tag}
+  @doc """
+  The same steps for a write of a tunnel, in the engine: the tunnel tells
+  `:sent` when the bytes left the process of the connection. Also for a
+  write of `Web.Internal.WebSocket.Server`, in the process of the server.
+  """
+  @spec complete(done()) :: :unknown | {:done, atom()}
+  def complete({:notify, tag}), do: {:done, tag}
 
-  defp complete(done) do
+  def complete(done) do
     complete(done, true, self(), nil)
     :unknown
   end

@@ -46,6 +46,11 @@ defmodule Web.Internal.FetchEvent do
   #     a response with no body, or `:stream`. After a body of bytes, H sends
   #     nothing;
   #   * `{exchange, :next}`: the handler gave `nil`, thus no response;
+  #   * `{exchange, :upgrade, upgrade}`: the handler gave a WebSocket of the
+  #     request. `upgrade` is the result of `Web.Internal.WebSocket.accept/4`.
+  #     Only a request with the field `upgrade` can give this message. The
+  #     exchange then ends with the connection of the WebSocket: see
+  #     `Web.Internal.WebSocket.Server`;
   #   * `{exchange, :failure, kind, reason, stacktrace}`: the handler failed;
   #   * `{exchange, :chunk, data}`: a chunk of the stream body, as iodata. H
   #     waits for `ack/1`;
@@ -65,6 +70,7 @@ defmodule Web.Internal.FetchEvent do
   alias Web.Internal.LazyStream
   alias Web.Internal.Lifetime
   alias Web.Internal.Secret
+  alias Web.Internal.WebSocket
   alias Web.Promise
   alias Web.ReadableStream
   alias Web.ReadableStreamDefaultReader
@@ -73,6 +79,9 @@ defmodule Web.Internal.FetchEvent do
   # The pump takes the chunks of the stream body in its queue, up to this
   # number, and sends them to C in one message.
   @batch 64
+
+  # The objects of a WebSocket that a handler can give as its response.
+  @web_sockets [Web.WebSocket, Web.WebSocketStream]
 
   @typedoc "The process W, and the alias of C."
   @type keeper :: {pid(), reference()}
@@ -371,7 +380,7 @@ defmodule Web.Internal.FetchEvent do
     receive do
       {^exchange, :start, w} ->
         put_context(options.context)
-        s = %{exchange: exchange, w: w, c_monitor: c_monitor, head: options.head}
+        s = %{exchange: exchange, w: w, c: c, c_monitor: c_monitor, head: options.head}
         handle(options, signal, s)
 
       {:DOWN, ^c_monitor, :process, _pid, _reason} ->
@@ -450,9 +459,31 @@ defmodule Web.Internal.FetchEvent do
     end
   end
 
+  # A WebSocket of the request: C does the upgrade. H stays until the engine
+  # of the socket stopped, because it is the holder of the socket: without
+  # this wait, the listeners would not get the last events.
+  defp respond({:fulfilled, %module{} = socket}, s) when module in @web_sockets do
+    case WebSocket.accept(socket.address, socket.cells, s.exchange, s.c) do
+      {:ok, upgrade} ->
+        monitor = Process.monitor(socket.address)
+        send(s.exchange, {s.exchange, :upgrade, upgrade})
+
+        receive do
+          {:DOWN, ^monitor, :process, _pid, _reason} -> wait_end(s)
+        end
+
+      :error ->
+        respond_error(
+          "The WebSocket of the handler is closed, or it is not a WebSocket of this request.",
+          s
+        )
+    end
+  end
+
   defp respond({:fulfilled, other}, s) do
     respond_error(
-      "The handler must give a Web.Response or nil, got: #{Secret.shown(other)}.",
+      "The handler must give a Web.Response, a WebSocket of the request, or nil, " <>
+        "got: #{Secret.shown(other)}.",
       s
     )
   end

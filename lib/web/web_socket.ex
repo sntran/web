@@ -1,7 +1,8 @@
 defmodule Web.WebSocket do
   @moduledoc ~S"""
   A client of the WebSocket protocol (RFC 6455), as `WebSocket` of the
-  WebSockets Standard.
+  WebSockets Standard. In a handler, it is also the server side of a
+  connection: see "The server side".
 
       socket = Web.WebSocket.new("wss://example.com/chat", ["chat.v1"])
 
@@ -116,6 +117,48 @@ defmodule Web.WebSocket do
   close frame, and 2 seconds at most for the TCP close. A close during
   the connect fails the connection.
 
+  ## The server side
+
+  A handler of the plug `Web` accepts a WebSocket with its request in the
+  place of the URL, and gives the socket as its response:
+
+      def fetch(request, _event) do
+        socket = Web.WebSocket.new(request, ["chat.v1"])
+
+        Web.WebSocket.onmessage(socket, fn event ->
+          Web.WebSocket.send(socket, event.data)
+        end)
+
+        socket
+      end
+
+  The Standard has no server side: the socket has the same functions and
+  events. The differences are:
+
+    * The connection opens after the handler gave the socket. A handler that
+      gives a different response closes the socket.
+    * The HTTP server must be Bandit, with HTTP/1.1.
+    * `protocol/1` is the first subprotocol of the client that is in
+      `protocols`, or an empty string. There are no extensions.
+    * `url/1` is the URL of the request, with `ws:` or `wss:`.
+    * The holder of the socket is the process of the handler, which stays
+      until the connection closed.
+    * The server does not get the status code and the reason of the close
+      frame of the client: the event `close` has the code 1005. After
+      `close/3`, it has the code of `close/3`. `close/1` sends the code 1000.
+    * The settings of a client have no effect, other than
+      `web_socket_max_message_size`.
+
+  `new/2` checks the opening handshake, and the origin of the page:
+
+    * `Web.TypeError` for a request that does not ask for a WebSocket, that is
+      not valid, or that did not come from a server;
+    * `Web.DOMException` with the name `SecurityError` for a page of a
+      different origin. The setting `web_socket_origins` permits an origin.
+
+  A handler that does not catch the error gives the status 426, 400, or 403.
+  The guide [WebSockets](websockets.md) has the details.
+
   ## Lifetime
 
   The VM cannot tell when a socket has no more references. A socket stays
@@ -162,7 +205,15 @@ defmodule Web.WebSocket do
       and `close` (with the code 1006). The socket does not keep the bytes
       of such a message: it refuses a frame at its header, and it stops
       the decompression at the limit. The socket reads the setting when it
-      starts. The messages that the client sends have no limit.
+      starts. The messages that the client sends have no limit. For a
+      socket of a handler, it is the limit of the messages of the client;
+    * `config :web, web_socket_origins: [...]` - for the sockets of the
+      handlers: the origins, other than the origin of the server, whose
+      pages can open a socket, or `:all`. The default is `[]`;
+    * `config :web, web_socket_idle_timeout: ms` - for the sockets of the
+      handlers: the time with no bytes from the client that closes the
+      connection, or `:infinity`. The default is 60000. The server sends a
+      ping two times in this time.
   """
 
   import Kernel, except: [send: 2]
@@ -171,6 +222,7 @@ defmodule Web.WebSocket do
 
   alias Web.Internal.EventTarget.Store
   alias Web.Internal.WebSocket, as: Engine
+  alias Web.Internal.WebSocket.Accept
   alias Web.Internal.WebSocket.Frame
   alias Web.Internal.WebSocket.Handshake
 
@@ -201,6 +253,9 @@ defmodule Web.WebSocket do
   becomes `wss:`. `protocols` is a subprotocol, or a list of subprotocols.
   The process that calls this function is the holder of the socket.
 
+  With the `Web.Request` of a handler in the place of the URL, the socket is
+  the server side of the connection: see "The server side".
+
   Raises `Web.DOMException` with the name `SyntaxError` for a URL that is
   not valid, for a scheme that is not `ws:` or `wss:`, for a URL with a
   fragment, and for a subprotocol that is not a token or that occurs two
@@ -220,8 +275,18 @@ defmodule Web.WebSocket do
       iex> Web.WebSocket.new("/chat")
       ** (Web.DOMException) The URL is not valid: "/chat"
   """
-  @spec new(String.t() | Web.URL.t(), String.t() | [String.t()]) :: t()
-  def new(url, protocols \\ []) do
+  @spec new(String.t() | Web.URL.t() | Web.Request.t(), String.t() | [String.t()]) :: t()
+  def new(url, protocols \\ [])
+
+  def new(%Web.Request{} = request, protocols) do
+    protocols = Handshake.protocols!(protocols!(protocols))
+    handshake = Accept.handshake!(request, protocols)
+    url = Handshake.url!(request.url)
+    {pid, cells} = Engine.start_accepted(:socket, url, protocols, handshake)
+    Engine.handle(pid, url, protocols, cells)
+  end
+
+  def new(url, protocols) do
     url = Handshake.url!(url)
     protocols = Handshake.protocols!(protocols!(protocols))
     {pid, cells} = Engine.start(:socket, url, protocols, self())

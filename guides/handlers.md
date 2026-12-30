@@ -126,6 +126,23 @@ The stop of the listener closes each connection, and stops this work.
 
 ## WebSockets
 
-There is no WebSocket upgrade in a handler yet: each runtime has its own API for
-it (`WebSocketPair` of Cloudflare, `Deno.upgradeWebSocket`). Phoenix or
-`WebSock` serve WebSockets.
+A handler accepts a WebSocket with `WebSocket.new(request)`, and gives the
+socket as its response. The connection opens after that: a listener that the
+handler adds gets each event.
+
+```elixir
+defmodule MyApp.Echo do
+  use Web
+
+  @impl Web
+  def fetch(request, _event) do
+    socket = WebSocket.new(request, ["echo.v1"])
+    WebSocket.onmessage(socket, fn event -> WebSocket.send(socket, event.data) end)
+    socket
+  end
+end
+```
+
+See [WebSockets](websockets.md) for the subprotocols, the streams, the check of
+the origin, and the limits. The server must be Bandit, with HTTP/1.1: a browser
+uses HTTP/1.1 for a WebSocket when the server does not have it on HTTP/2.

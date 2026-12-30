@@ -33,6 +33,7 @@ defmodule Web.Internal.WebSocket.Handshake do
   alias Web.Dispatcher.HTTP.HTTP1.Request
   alias Web.Dispatcher.HTTP.HTTP1.Response
   alias Web.Internal.Ascii
+  alias Web.Internal.Bytes
   alias Web.Internal.Secret
   alias Web.Internal.WebSocket.Deflate
 
@@ -75,7 +76,7 @@ defmodule Web.Internal.WebSocket.Handshake do
 
   defp parse!(%Web.URL{} = url), do: url
   defp parse!(nil), do: parse_string!("null")
-  defp parse!(url), do: url |> to_string() |> String.replace_invalid("�") |> parse_string!()
+  defp parse!(url), do: url |> to_string() |> Bytes.usv_string() |> parse_string!()
 
   defp parse_string!(url) do
     Web.URL.new(url)

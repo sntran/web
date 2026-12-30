@@ -153,6 +153,7 @@ defmodule Web.Internal.WebSocket do
 
   import Bitwise
 
+  alias Web.Internal.Bytes
   alias Web.Internal.EventLoop
   alias Web.Internal.EventTarget.Dispatch
   alias Web.Internal.EventTarget.Store
@@ -192,6 +193,9 @@ defmodule Web.Internal.WebSocket do
 
   # The largest size of a message from the server: 64 MiB.
   @default_max_message_size 67_108_864
+
+  # The time with no message after which the engine hibernates.
+  @hibernate_after 1_000
 
   @text Frame.opcode(:text)
   @binary Frame.opcode(:binary)
@@ -443,7 +447,7 @@ defmodule Web.Internal.WebSocket do
   end
 
   defp reason!(nil), do: ""
-  defp reason!(reason) when is_binary(reason), do: String.replace_invalid(reason, "\uFFFD")
+  defp reason!(reason) when is_binary(reason), do: Bytes.usv_string(reason)
 
   defp reason!(reason) do
     raise Web.TypeError, "The close reason must be a string, got: #{inspect(reason)}"
@@ -517,7 +521,7 @@ defmodule Web.Internal.WebSocket do
   @spec write(pid(), :atomics.atomics_ref(), term()) :: :ok | Promise.t()
   def write(pid, cells, chunk) do
     case chunk do
-      text when is_binary(text) -> write(pid, cells, @text, String.replace_invalid(text, "�"))
+      text when is_binary(text) -> write(pid, cells, @text, Bytes.usv_string(text))
       # The conversion of WebIDL refuses a resizable buffer, and a view of
       # one.
       %Web.Uint8Array{buffer: %Web.ArrayBuffer{id: {_flag, _max}}} -> resizable()
@@ -556,7 +560,10 @@ defmodule Web.Internal.WebSocket do
   # The server
   # ---------------------------------------------------------------------------
 
-  def start_link(argument), do: GenServer.start_link(__MODULE__, argument)
+  # A socket can be open for a long time with no message: then the engine
+  # gives its garbage back.
+  def start_link(argument),
+    do: GenServer.start_link(__MODULE__, argument, hibernate_after: @hibernate_after)
 
   @impl true
   def init({mode, url, protocols, cells, holder, promises, limit, loop, conn}) do

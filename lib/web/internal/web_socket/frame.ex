@@ -39,6 +39,8 @@ defmodule Web.Internal.WebSocket.Frame do
 
   import Bitwise
 
+  alias Web.Internal.Bytes
+
   @continuation 0x0
   @text 0x1
   @binary 0x2
@@ -254,13 +256,13 @@ defmodule Web.Internal.WebSocket.Frame do
     size = byte_size(data)
     cut = incomplete(data, size)
 
-    if String.valid?(binary_part(data, 0, size - cut)),
+    if Bytes.utf8?(binary_part(data, 0, size - cut)),
       do: {:ok, binary_part(data, size - cut, cut)},
       else: :error
   end
 
   # The number of bytes at the end that start a character with more bytes.
-  # A byte that is not valid stays in the part that `String.valid?/1`
+  # A byte that is not valid stays in the part that `Bytes.utf8?/1`
   # examines.
   defp incomplete(data, size) do
     Enum.find_value(1..min(3, size)//1, 0, fn back ->

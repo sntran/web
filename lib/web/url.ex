@@ -31,6 +31,7 @@ defmodule Web.URL do
   defguardp digit?(char) when char in ?0..?9
 
   alias Web.Internal.Ascii
+  alias Web.Internal.Bytes
   alias Web.Internal.Secret
   alias Web.URL.{Encoding, FastPath, IP, Parser}
 
@@ -633,7 +634,7 @@ defmodule Web.URL do
   # that is not valid UTF-8 becomes U+FFFD, as a lone surrogate does in
   # JavaScript.
   defp usv_string(nil), do: "null"
-  defp usv_string(value), do: value |> to_string() |> String.replace_invalid("\uFFFD")
+  defp usv_string(value), do: value |> to_string() |> Bytes.usv_string()
 
   # A lower-case letter, then lower-case letters, digits, "+", "-", and ".".
   defp scheme_name?(<<char, rest::binary>>) when char in ?a..?z, do: scheme_rest?(rest)

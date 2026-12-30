@@ -1202,6 +1202,43 @@ defmodule Web.WebSocketServerTest do
       assert_receive {:event, "close", %{code: 1006, was_clean: false}}
     end
 
+    defp heap(pid), do: pid |> Process.info(:total_heap_size) |> elem(1)
+
+    # The size of the heap with no garbage.
+    defp live(pid) do
+      true = :erlang.garbage_collect(pid)
+      heap(pid)
+    end
+
+    # A connection waits most of the time. Each of its processes then keeps
+    # little more than its own data.
+    test "a connection that waits gives its garbage back" do
+      set_env(:web_socket_idle_timeout, 400)
+      port = serve(accept())
+      client = WebSocket.new("ws://localhost:#{port}/")
+      assert_receive {:event, "open", _event}
+      assert_receive {:handler, h, %{address: engine}, _request}
+
+      # The process of the handler waits until the end of the connection.
+      assert Poll.eventually(fn -> Process.info(h, :status) == {:status, :waiting} end)
+      assert heap(h) <= 2 * live(h)
+
+      # After some messages: the process of the connection at a ping, and the
+      # engine after a time with no message.
+      c = :sys.get_state(engine).conn.socket
+      sizes = for pid <- [c, engine], do: {pid, live(pid)}
+
+      for number <- 1..50 do
+        text = "message #{number}"
+        WebSocket.send(client, text)
+        assert_receive {:event, "message", %{data: ^text}}
+      end
+
+      for {pid, size} <- sizes, do: assert(Poll.eventually(fn -> heap(pid) <= 2 * size end))
+      WebSocket.send(client, "last")
+      assert_receive {:event, "message", %{data: "last"}}
+    end
+
     test "a server without the upgrade gives the status 500, and the socket closes" do
       port = serve(accept(), websocket_options: [enabled: false])
       socket = tcp(port)

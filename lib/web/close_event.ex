@@ -23,6 +23,8 @@ defmodule Web.CloseEvent do
       {"close", true, 1000, "done"}
   """
 
+  alias Web.Internal.Bytes
+
   defstruct type: "close",
             was_clean: false,
             code: 0,
@@ -95,7 +97,7 @@ defmodule Web.CloseEvent do
 
   defp reason!(opts) do
     case Keyword.get(opts, :reason, "") do
-      reason when is_binary(reason) -> String.replace_invalid(reason, "�")
+      reason when is_binary(reason) -> Bytes.usv_string(reason)
       reason -> raise Web.TypeError, "The reason must be a string, got: #{inspect(reason)}"
     end
   end

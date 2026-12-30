@@ -35,6 +35,13 @@ defmodule Web.Internal.WebSocket.Server do
   # The server closes a connection that gives no bytes for the idle time.
   # A browser sends no ping of its own. Thus C sends a ping two times in the
   # idle time: a client that is there answers it.
+  #
+  # ## The memory
+  #
+  # Most connections of a server wait. A process that waits keeps the garbage
+  # of its last messages, but its own state has only approximately 3 KB. A
+  # callback cannot make the server hibernate C. Thus C collects its garbage
+  # at each ping, which is seldom.
 
   alias Web.DOMException
   alias Web.Internal.FetchEvent
@@ -155,6 +162,7 @@ defmodule Web.Internal.WebSocket.Server do
         {:stop, :normal, detail, s}
 
       :ping ->
+        :erlang.garbage_collect()
         {:push, {:ping, ""}, ping_later(s)}
     end
   end

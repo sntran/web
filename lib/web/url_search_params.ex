@@ -29,6 +29,7 @@ defmodule Web.URLSearchParams do
 
   import Kernel, except: [to_string: 1]
 
+  alias Web.Internal.Bytes
   alias Web.Internal.Iterable
   alias Web.URL.Encoding
 
@@ -393,10 +394,7 @@ defmodule Web.URLSearchParams do
   # bytes that are not UTF-8: each sequence of such bytes becomes U+FFFD,
   # as the UTF-8 decode of the Encoding Standard gives.
   defp usv_string(nil), do: "null"
-  defp usv_string(value), do: value |> Kernel.to_string() |> replace_invalid()
-
-  defp replace_invalid(text),
-    do: if(String.valid?(text), do: text, else: String.replace_invalid(text, "\uFFFD"))
+  defp usv_string(value), do: value |> Kernel.to_string() |> Bytes.usv_string()
 
   # A change of the list: the list is not the query of its URL now.
   defp update(params, pairs), do: %{params | pairs: pairs, url_query: nil}
@@ -404,7 +402,7 @@ defmodule Web.URLSearchParams do
   # A query string is a `USVString`: the conversion occurs before the
   # parse, as in the constructor of the Standard.
   defp normalize_init(init) when is_binary(init) do
-    case replace_invalid(init) do
+    case Bytes.usv_string(init) do
       "?" <> query -> form_parse(query)
       query -> form_parse(query)
     end
@@ -450,7 +448,7 @@ defmodule Web.URLSearchParams do
     bytes
     |> :binary.replace("+", " ", [:global])
     |> Encoding.percent_decode()
-    |> replace_invalid()
+    |> Bytes.usv_string()
   end
 
   # The serializer of `application/x-www-form-urlencoded`, with the

@@ -467,6 +467,8 @@ defmodule Web.Internal.FetchEvent do
       {:ok, upgrade} ->
         monitor = Process.monitor(socket.address)
         send(s.exchange, {s.exchange, :upgrade, upgrade})
+        # The wait is as long as the connection: H gives its garbage back.
+        :erlang.hibernate()
 
         receive do
           {:DOWN, ^monitor, :process, _pid, _reason} -> wait_end(s)

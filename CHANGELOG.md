@@ -39,6 +39,16 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- A string that is valid UTF-8 costs less at each place where the Standards
+  convert it to a `USVString`: the check uses the function of the runtime. For a
+  text of 10 KB, `Web.TextEncoder.encode/2` needs 5 µs in place of 127 µs, and
+  `Web.TextDecoder.decode/3` needs 9 µs in place of 63 µs when the text is not
+  ASCII. `Web.WebSocket.send/2`, `Web.FormData`, `Web.URLSearchParams`, `Web.URL`,
+  and `Web.EventSource` use the same check. A server that sends a text of 2 KB to
+  8 sockets needs less than half of the time and of the processor.
+- A `Web.WebSocket` and a `Web.WebSocketStream` that wait give the memory of their
+  last messages back. A connection of a handler that waits needs approximately
+  18 KB for its four processes, in place of 42 KB.
 - The documents: the topics of `README.md` are now guides, one page for each
   topic, in the directory `guides/` and on HexDocs. `README.md` has the first
   steps and the list of the guides. The new page "Settings" has the table of all

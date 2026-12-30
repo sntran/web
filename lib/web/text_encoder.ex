@@ -14,6 +14,7 @@ defmodule Web.TextEncoder do
   """
 
   alias Web.ArrayBuffer
+  alias Web.Internal.Bytes
   alias Web.TypeError
   alias Web.Uint8Array
 
@@ -47,7 +48,7 @@ defmodule Web.TextEncoder do
     # A string of the BEAM can contain bytes that are not valid UTF-8. They
     # become U+FFFD, as the Encoding Standard does for a lone surrogate.
     input
-    |> String.replace_invalid()
+    |> Bytes.usv_string()
     |> ArrayBuffer.new()
     |> Uint8Array.new()
   end
@@ -109,7 +110,7 @@ defmodule Web.TextEncoder do
     end
 
     # Bytes that are not valid UTF-8 become U+FFFD, as in `encode/2`.
-    source = String.replace_invalid(source)
+    source = Bytes.usv_string(source)
     %Uint8Array{buffer: buffer, byte_offset: offset, byte_length: length} = destination
     space = if ArrayBuffer.detached?(buffer), do: 0, else: length
     {read, written} = fit(source, space, 0, 0)

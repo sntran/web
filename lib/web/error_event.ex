@@ -41,6 +41,8 @@ defmodule Web.ErrorEvent do
       {"error", "boom", "", 7, 0, :boom}
   """
 
+  alias Web.Internal.Bytes
+
   defstruct type: "error",
             message: "",
             filename: "",
@@ -109,7 +111,7 @@ defmodule Web.ErrorEvent do
       type,
       Keyword.merge(opts,
         message: string!(opts, :message),
-        filename: opts |> string!(:filename) |> String.replace_invalid("�"),
+        filename: opts |> string!(:filename) |> Bytes.usv_string(),
         lineno: unsigned_long!(opts, :lineno),
         colno: unsigned_long!(opts, :colno)
       )

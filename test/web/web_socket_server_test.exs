@@ -744,6 +744,51 @@ defmodule Web.WebSocketServerTest do
       assert {:ok, ^state} = Server.handle_info(:other, state)
       refute_received {_ref, :ping}
     end
+
+    # The number of the full collections that `fun` starts in a new process.
+    defp collections(fun) do
+      test = self()
+
+      pid =
+        spawn_link(fn ->
+          receive do: (:start -> fun.())
+          send(test, {:done, self()})
+          receive do: (:stop -> :ok)
+        end)
+
+      1 = :erlang.trace(pid, true, [:garbage_collection])
+      send(pid, :start)
+      assert_receive {:done, ^pid}
+      marker = :erlang.trace_delivered(pid)
+      assert_receive {:trace_delivered, ^pid, ^marker}
+      send(pid, :stop)
+      count(pid, 0)
+    end
+
+    defp count(pid, number) do
+      receive do
+        {:trace, ^pid, :gc_major_start, _info} -> count(pid, number + 1)
+      after
+        0 -> number
+      end
+    end
+
+    test "only the first pong after a ping starts a collection" do
+      state = server(idle_timeout: :infinity)
+      {:push, _ping, pinged} = Server.handle_info({state.ref, :ping}, state)
+      pong = {"", opcode: :pong}
+
+      assert collections(fn -> {:ok, ^state} = Server.handle_control(pong, state) end) == 0
+
+      assert collections(fn ->
+               {:ok, ^state} = Server.handle_control(pong, pinged)
+               {:ok, ^state} = Server.handle_control(pong, state)
+             end) == 1
+
+      # The server answers a ping of the client.
+      ping = {"", opcode: :ping}
+      assert collections(fn -> {:ok, ^pinged} = Server.handle_control(ping, pinged) end) == 0
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -1200,6 +1245,47 @@ defmodule Web.WebSocketServerTest do
       ping = rest <> if(rest == "", do: elem(:gen_tcp.recv(socket, 2, 5_000), 1), else: "")
       assert <<0x89, 0, _more::binary>> = ping
       assert_receive {:event, "close", %{code: 1006, was_clean: false}}
+    end
+
+    defp heap(pid), do: pid |> Process.info(:total_heap_size) |> elem(1)
+
+    # The size of the heap with no garbage.
+    defp live(pid) do
+      true = :erlang.garbage_collect(pid)
+      heap(pid)
+    end
+
+    # A connection waits most of the time. Each of its processes then keeps
+    # little more than its own data.
+    test "a connection that waits gives its garbage back" do
+      port = serve(accept())
+      socket = tcp(port)
+      :ok = :gen_tcp.send(socket, request(port))
+      assert {"HTTP/1.1 101 " <> _head, ""} = response(socket)
+      assert_receive {:event, "open", _event}
+      assert_receive {:handler, h, %{address: engine}, _request}
+
+      # The process of the handler waits until the end of the connection.
+      assert Poll.eventually(fn -> Process.info(h, :status) == {:status, :waiting} end)
+      assert heap(h) <= 2 * live(h)
+
+      # After some messages: the process of the connection when the client
+      # answers a ping, and the engine after a time with no message.
+      %{conn: %{socket: c, ref: ref}} = :sys.get_state(engine)
+      sizes = for pid <- [c, engine], do: {pid, live(pid)}
+
+      for number <- 1..50 do
+        text = "message #{number}"
+        :ok = :gen_tcp.send(socket, Frame.encode(1, text))
+        assert_receive {:event, "message", %{data: ^text}}
+      end
+
+      send(c, {ref, :ping})
+      assert {:ok, <<0x89, 0>>} = :gen_tcp.recv(socket, 2, 5_000)
+      :ok = :gen_tcp.send(socket, Frame.encode(10, ""))
+      for {pid, size} <- sizes, do: assert(Poll.eventually(fn -> heap(pid) <= 2 * size end))
+      :ok = :gen_tcp.send(socket, Frame.encode(1, "last"))
+      assert_receive {:event, "message", %{data: "last"}}
     end
 
     test "a server without the upgrade gives the status 500, and the socket closes" do

@@ -145,6 +145,7 @@ defmodule Web.FormData do
 
   alias __MODULE__.Parser
   alias Web.File
+  alias Web.Internal.Bytes
   alias Web.Internal.Iterable
 
   @typedoc "The name of an entry."
@@ -529,10 +530,7 @@ defmodule Web.FormData do
   # `utf8_decode_without_bom/1`): thus `append/4` and a parse give the same
   # entries, and the encoding of the form sends valid UTF-8.
   defp usv_string(nil), do: "null"
-  defp usv_string(value), do: value |> to_string() |> replace_invalid()
-
-  defp replace_invalid(text),
-    do: if(String.valid?(text), do: text, else: String.replace_invalid(text, "\uFFFD"))
+  defp usv_string(value), do: value |> to_string() |> Bytes.usv_string()
 
   # A live form reads the rest of its body, and its parser stops: the form
   # has its entries in memory, and no process. A change of the form
@@ -1361,9 +1359,7 @@ defmodule Web.FormData do
     # the steps of `formData()` of the Fetch Standard specify: each
     # sequence of bytes that is not valid UTF-8 becomes U+FFFD, and a byte
     # order mark stays.
-    defp utf8_decode_without_bom(bytes) do
-      if String.valid?(bytes), do: bytes, else: String.replace_invalid(bytes, "\uFFFD")
-    end
+    defp utf8_decode_without_bom(bytes), do: Bytes.usv_string(bytes)
 
     # Finds the first delimiter in the buffer: "\r\n--" and the boundary,
     # and then "--" (the close delimiter) or "\r\n". The bytes before it are

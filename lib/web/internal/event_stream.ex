@@ -60,6 +60,7 @@ defmodule Web.Internal.EventStream do
   # appends a value.
 
   alias Web.Internal.Ascii
+  alias Web.Internal.Bytes
 
   defstruct phase: :bom,
             pending: "",
@@ -90,7 +91,6 @@ defmodule Web.Internal.EventStream do
           | :too_large
 
   @bom <<0xEF, 0xBB, 0xBF>>
-  @replacement "�"
 
   # The largest reconnection time: the longest time of a timer of
   # Erlang/OTP, in milliseconds. It has 10 digits.
@@ -245,13 +245,6 @@ defmodule Web.Internal.EventStream do
   # not valid becomes U+FFFD. A value that is a part of a large chunk is
   # copied: the event must not keep the chunk in memory.
   defp text(bytes) do
-    bytes =
-      if :binary.referenced_byte_size(bytes) > byte_size(bytes),
-        do: :binary.copy(bytes),
-        else: bytes
-
-    if String.valid?(bytes, :fast_ascii),
-      do: bytes,
-      else: String.replace_invalid(bytes, @replacement)
+    bytes |> Bytes.own() |> Bytes.usv_string()
   end
 end

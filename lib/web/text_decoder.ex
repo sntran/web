@@ -123,6 +123,7 @@ defmodule Web.TextDecoder do
 
   alias Web.Encoding
   alias Web.Encoding.MultiByte
+  alias Web.Internal.Bytes
 
   alias Web.TextDecoder.State
 
@@ -310,8 +311,8 @@ defmodule Web.TextDecoder do
   # becomes U+FFFD. Valid UTF-8 is the text with no copy. `Web.Body` uses
   # this function, thus a body read starts no state process.
   @spec decode_utf8(binary()) :: String.t()
-  def decode_utf8(<<@bom, rest::binary>>), do: replace_invalid(rest)
-  def decode_utf8(bytes) when is_binary(bytes), do: replace_invalid(bytes)
+  def decode_utf8(<<@bom, rest::binary>>), do: Bytes.usv_string(rest)
+  def decode_utf8(bytes) when is_binary(bytes), do: Bytes.usv_string(bytes)
 
   # A multi-byte decoder keeps its state in the field `decoder`, and no
   # bytes: see `Web.Encoding.MultiByte`.
@@ -501,24 +502,14 @@ defmodule Web.TextDecoder do
   end
 
   defp decode_complete_bytes(binary, true) do
-    if String.valid?(binary) do
+    if Bytes.utf8?(binary) do
       {:ok, binary}
     else
       {:error, invalid_data("utf-8")}
     end
   end
 
-  defp decode_complete_bytes(binary, false), do: {:ok, replace_invalid(binary)}
-
-  # The check of valid UTF-8 is fast for ASCII text. Only text that is not
-  # valid needs the scan that replaces each invalid sequence.
-  defp replace_invalid(binary) do
-    if String.valid?(binary, :fast_ascii) do
-      binary
-    else
-      String.replace_invalid(binary, @replacement_char)
-    end
-  end
+  defp decode_complete_bytes(binary, false), do: {:ok, Bytes.usv_string(binary)}
 
   defp finish_decode(decoded), do: [decoded]
 

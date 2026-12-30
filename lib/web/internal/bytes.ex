@@ -6,6 +6,8 @@ defmodule Web.Internal.Bytes do
   # as the Web standards specify. A consumer of this library accepts more
   # forms, because a stream from the caller can give a binary: a binary, a
   # `Web.Uint8Array`, a `Web.ArrayBuffer`, or iodata.
+  #
+  # The module also has the conversion of the bytes of a string to UTF-8.
 
   alias Web.ArrayBuffer
   alias Web.Uint8Array
@@ -50,6 +52,24 @@ defmodule Web.Internal.Bytes do
   @spec chunk(term()) :: term()
   def chunk(binary) when is_binary(binary), do: Uint8Array.from(binary)
   def chunk(other), do: other
+
+  @doc """
+  Tells if the bytes are valid UTF-8. The function of the runtime reads them:
+  it is faster than `String.valid?/2`, most of all for a long text.
+  """
+  @spec utf8?(binary()) :: boolean()
+  def utf8?(bytes) when is_binary(bytes), do: is_binary(:unicode.characters_to_binary(bytes))
+
+  @doc """
+  The conversion of Web IDL to a `USVString`, and the steps "UTF-8 decode
+  without BOM" of the Encoding Standard: each sequence of bytes that is not
+  valid UTF-8 becomes U+FFFD. A string of JavaScript has a lone surrogate where
+  a string of the BEAM has such bytes. A valid string stays as it is, with no
+  copy: only the others need the slow scan.
+  """
+  @spec usv_string(binary()) :: String.t()
+  def usv_string(bytes),
+    do: if(utf8?(bytes), do: bytes, else: String.replace_invalid(bytes, "\uFFFD"))
 
   @doc """
   A term with no part of a larger binary: a copy replaces each binary that

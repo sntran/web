@@ -206,6 +206,22 @@ close stay in the readable side: give the promise of your loop to
 
 The stop of the server closes each connection with the code 1000.
 
+### The cost of a connection
+
+A connection has four processes: the process of the server for the connection,
+the process of the socket, and two processes for the event `fetch` of the
+handler. They need approximately 18 KB of memory while the connection waits, and
+approximately 50 KB while many messages come. The process of the socket gives the
+memory of its last messages back after one second with no message, and the
+process of the server when the client answers the next ping: with
+`web_socket_idle_timeout: :infinity`, there is no ping.
+
+A listener runs in the process of the socket, and not in the process of the
+server. Thus a message of the client goes through one process more than with a
+`WebSock` module of Plug: in our measurements, this adds 20 to 100 µs to an
+answer. For this cost, a listener that works for a long time does not stop the
+pings.
+
 ## The life of a socket
 
 A socket stays until its connection closed, or until its holder (the process

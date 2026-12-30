@@ -220,6 +220,7 @@ defmodule Web.WebSocket do
 
   use Web.EventTarget
 
+  alias Web.Internal.Bytes
   alias Web.Internal.EventTarget.Store
   alias Web.Internal.WebSocket, as: Engine
   alias Web.Internal.WebSocket.Accept
@@ -457,7 +458,7 @@ defmodule Web.WebSocket do
   end
 
   defp message!(data) when is_binary(data),
-    do: {Frame.opcode(:text), String.replace_invalid(data, "�")}
+    do: {Frame.opcode(:text), Bytes.usv_string(data)}
 
   # WebIDL refuses a resizable buffer, and a view of one: the argument has
   # no [AllowResizable].

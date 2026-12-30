@@ -18,6 +18,8 @@ if Code.ensure_loaded?(Plug.Conn) do
     alias Web.DOMException
     alias Web.Internal.Address
     alias Web.Internal.FetchEvent
+    alias Web.Internal.WebSocket.Accept
+    alias Web.Internal.WebSocket.Server
     alias Web.ReadableStream
     alias Web.TypeError
     alias Web.URL
@@ -33,6 +35,11 @@ if Code.ensure_loaded?(Plug.Conn) do
     @host_ends ["/", "?", "#", "@", "\\", " ", "\t", "\n", "\r"]
 
     @default_read_body [length: 65_536, read_length: 65_536]
+
+    # The adapters of the servers that call the callbacks of the behaviour
+    # `WebSock` after `Plug.Conn.upgrade_adapter/3`. Cowboy has different
+    # callbacks.
+    @web_sock_adapters [Bandit.Adapter, Plug.Adapters.Test.Conn]
 
     @read_before "A plug before the plug Web read the body of the request, for example " <>
                    "Plug.Parsers: the handler cannot read it. Put the plug Web before " <>
@@ -150,8 +157,9 @@ if Code.ensure_loaded?(Plug.Conn) do
     # The loop of C. C serves the reads of the body of the request in each
     # phase: the source of a stream body can read the body of the request.
     # Returns `{:return, s, abort?}` when the conn has its response,
-    # `{:next, s}` when the next plug gets the conn, or `{:raise, s, kind,
-    # reason, stacktrace}`.
+    # `{:next, s}` when the next plug gets the conn, `{:upgrade, s}` when the
+    # connection is a WebSocket after the return of the plug, or `{:raise, s,
+    # kind, reason, stacktrace}`.
     defp loop(%{event: %{exchange: exchange, h_monitor: h_monitor}} = s) do
       receive do
         {^exchange, :read, reply} ->
@@ -162,6 +170,9 @@ if Code.ensure_loaded?(Plug.Conn) do
 
         {^exchange, :next} ->
           take_next(s)
+
+        {^exchange, :upgrade, upgrade} ->
+          take_upgrade(s, upgrade)
 
         {^exchange, :failure, kind, reason, stacktrace} ->
           fail(s, kind, reason, stacktrace)
@@ -234,6 +245,41 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     defp take_next(s), do: {:next, s}
 
+    # The handler gave a WebSocket of the request. The server sends the
+    # response 101 after the return of the plug, and then C runs the
+    # callbacks of `Web.Internal.WebSocket.Server`: the exchange continues
+    # until the end of the connection. When the server cannot do the upgrade,
+    # C tells the engine of the socket: C can continue with the next request
+    # of the connection, thus its stop does not tell it.
+    defp take_upgrade(s, upgrade) do
+      state = Server.new(upgrade, s.event)
+
+      s.conn
+      |> web_sock!()
+      |> put_protocol(upgrade.protocol)
+      |> Conn.upgrade_adapter(:websocket, {Server, state, Server.options(state)})
+    catch
+      kind, reason ->
+        send(upgrade.engine, {upgrade.ref, :failed})
+        {:raise, s, kind, reason, __STACKTRACE__}
+    else
+      conn -> {:upgrade, %{s | conn: conn}}
+    end
+
+    defp web_sock!(%Conn{adapter: {adapter, _state}} = conn) when adapter in @web_sock_adapters,
+      do: conn
+
+    defp web_sock!(%Conn{adapter: {adapter, _state}}) do
+      raise TypeError,
+            "A handler can accept a WebSocket only with the server Bandit, " <>
+              "got the adapter: #{inspect(adapter)}."
+    end
+
+    defp put_protocol(conn, ""), do: conn
+
+    defp put_protocol(conn, protocol),
+      do: Conn.put_resp_header(conn, "sec-websocket-protocol", protocol)
+
     defp write_head(conn, status, {:bytes, bytes}),
       do: {:bytes, Conn.send_resp(conn, status, bytes || "")}
 
@@ -268,12 +314,29 @@ if Code.ensure_loaded?(Plug.Conn) do
     defp fail(%{gone: {kind, reason, stacktrace}} = s, _kind, _reason, _stacktrace),
       do: {:raise, s, kind, reason, stacktrace}
 
-    # The handler did not handle the error of a body that is too large: the
-    # client is at fault. The error of Plug gives the status 413.
+    # The handler did not handle the error of a request that is not a
+    # handshake of a WebSocket, or of a body that is too large: the client is
+    # at fault. The first one has its own response, with the fields of RFC
+    # 6455 and RFC 9110. The error of Plug gives the status 413.
     defp fail(%{limit: limit} = s, kind, reason, stacktrace) do
-      if limit != :infinity and reason == size_error(limit),
-        do: {:raise, s, :error, %RequestTooLargeError{message: reason.message}, stacktrace},
-        else: {:raise, s, kind, reason, stacktrace}
+      refusal = if s.phase == :head, do: Accept.refusal(reason)
+
+      cond do
+        refusal != nil ->
+          {:return, %{s | conn: send_refusal(s.conn, refusal)}, false}
+
+        limit != :infinity and reason == size_error(limit) ->
+          {:raise, s, :error, %RequestTooLargeError{message: reason.message}, stacktrace}
+
+        true ->
+          {:raise, s, kind, reason, stacktrace}
+      end
+    end
+
+    defp send_refusal(conn, {status, headers, text}) do
+      conn
+      |> put_headers([{"content-type", "text/plain; charset=utf-8"} | headers])
+      |> Conn.send_resp(status, text)
     end
 
     # A read of the conn for a pull of the body of the request. After the
@@ -387,6 +450,9 @@ if Code.ensure_loaded?(Plug.Conn) do
       Conn.halt(s.conn)
     end
 
+    # The exchange ends with the WebSocket.
+    defp finish({:upgrade, s}), do: Conn.halt(s.conn)
+
     defp finish({:next, s}) do
       end_exchange(s, false)
       s.conn
@@ -413,7 +479,8 @@ if Code.ensure_loaded?(Plug.Conn) do
         method: conn.method,
         url: url,
         headers: request_headers(conn.req_headers),
-        body?: body?
+        body?: body?,
+        http_version: Conn.get_http_protocol(conn)
       }
 
       {init, conn}
@@ -498,7 +565,12 @@ if Code.ensure_loaded?(Plug.Conn) do
       options = [method: init.method, headers: init.headers, signal: signal]
       options = if body, do: options ++ [body: body, duplex: "half"], else: options
       request = Web.Request.new(init.url, options)
-      %{request | headers: Web.Headers.__immutable__(request.headers)}
+
+      %{
+        request
+        | headers: Web.Headers.__immutable__(request.headers),
+          upgrade: {elem(keeper, 1), init.http_version, self()}
+      }
     end
 
     # The body of the request: a byte stream, as the Fetch Standard

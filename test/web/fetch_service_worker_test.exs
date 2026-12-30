@@ -407,7 +407,8 @@ defmodule Web.FetchServiceWorkerTest do
 
       for {fun, message} <- [
             {fn -> Response.error() end, "The handler gave a network error."},
-            {fn -> "text" end, "The handler must give a Web.Response or nil, got: "},
+            {fn -> "text" end,
+             "The handler must give a Web.Response, a WebSocket of the request, or nil, got: "},
             {used, "The body of the response is already used."}
           ] do
         put_worker(fn _request, _event -> fun.() end)

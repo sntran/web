@@ -3,9 +3,12 @@
 `Web.WebSocket` and `Web.WebSocketStream` are clients of the WebSocket protocol
 (RFC 6455), as the WHATWG WebSockets Standard specifies them. `Web.WebSocket`
 gives events. `Web.WebSocketStream` gives a `ReadableStream` and a
-`WritableStream` with backpressure. The examples need a WebSocket server at the
-URL. With a list of protocols, the server must select one of them, else the
-connection fails.
+`WritableStream` with backpressure. With the request of a handler in the place
+of the URL, they are the server side of the connection: see
+[The server side](#the-server-side).
+
+The examples need a WebSocket server at the URL. With a list of protocols, the
+server must select one of them, else the connection fails.
 
 ## Events
 
@@ -65,6 +68,135 @@ of the readable side or an abort of the writable side with a
 (a `Web.AbortSignal`) aborts the opening handshake. When the connection does not
 close cleanly, `closed` rejects with a `Web.WebSocketError`.
 
+## The server side
+
+The Standards have no interface for the server side of a WebSocket: each runtime
+has its own, such as `WebSocketPair` of Cloudflare and `Deno.upgradeWebSocket`.
+In this library, the constructor takes the `Request` of a handler, and the
+socket is the response of the handler. The interface of the socket does not
+change.
+
+```elixir
+defmodule MyApp do
+  use Web
+
+  @impl Web
+  def fetch(request, event) do
+    case URL.pathname(URL.new(Request.url(request))) do
+      "/chat" -> chat(request)
+      "/upper" -> upper(request, event)
+      _path -> Response.new("Not Found", status: 404)
+    end
+  end
+
+  # Each message goes to the sockets of all the users of the room.
+  defp chat(request) do
+    socket = WebSocket.new(request, ["chat.v1"])
+    room = BroadcastChannel.new("chat")
+    WebSocket.onmessage(socket, fn event -> BroadcastChannel.post_message(room, event.data) end)
+    BroadcastChannel.onmessage(room, fn event -> WebSocket.send(socket, event.data) end)
+    socket
+  end
+
+  # An answer with streams: a slow client slows the reads. The end of the
+  # connection rejects the promise of the pipe.
+  defp upper(request, event) do
+    stream = WebSocketStream.new(request)
+
+    work =
+      Promise.then(stream.opened, fn %{readable: readable, writable: writable} ->
+        upper =
+          TransformStream.new(%{
+            transform: fn text, controller ->
+              TransformStreamDefaultController.enqueue(controller, String.upcase(text))
+            end
+          })
+
+        readable |> ReadableStream.pipe_through(upper) |> ReadableStream.pipe_to(writable)
+      end)
+
+    ExtendableEvent.wait_until(event, Promise.catch(work, fn _end -> nil end))
+    stream
+  end
+end
+
+children = [{Bandit, plug: {Web, MyApp}, port: 4000}]
+```
+
+The server must be Bandit, with HTTP/1.1. For a different server, the plug
+raises an error.
+
+### The opening handshake
+
+The connection opens after the handler gave the socket: a listener that the
+handler adds gets each event. A handler that gives a different response closes
+the socket. The socket has the first subprotocol of the client that is in the
+list of the handler. With no such subprotocol, the response has none, and a
+browser fails the connection.
+
+The constructor throws for a request that cannot open a socket. When the handler
+does not catch the error, the client gets this response:
+
+| The request | The error | The response |
+| --- | --- | --- |
+| It does not ask for a WebSocket, or it asks for a different version. | `Web.TypeError` | 426, with `Upgrade: websocket` |
+| Its key or its list of subprotocols is not valid. | `Web.TypeError` | 400 |
+| It comes from a page of a different origin. | `Web.DOMException` with the name `"SecurityError"` | 403 |
+
+### The origin of the page
+
+A browser opens a WebSocket for a page of each site, and sends the cookies of
+your site with it. Thus a different site could use the session of your user. The
+constructor refuses a request whose field `Origin` does not have the host and
+the port of the request. A request with no `Origin` passes: a client that is not
+a browser sends none. Such a client can also send each value: the check is not a
+check of the user.
+
+Give the origins of your other sites in the setting `:web_socket_origins`:
+
+```elixir
+config :web, web_socket_origins: ["https://app.example.com"]
+```
+
+`:all` permits each origin. Use it only for a socket that does not use cookies.
+Behind a proxy that changes the field `Host`, give the public origin of your
+site in the setting. A page with `https:` can open a socket when the server gets
+`http:`: a proxy can end the TLS connection.
+
+### The messages and the limits
+
+The server reads the connection only while at most 64 KiB of messages wait for
+the handler: a slow handler slows the client. The server sends a ping two times
+in the idle time, and closes a connection that gives no bytes in the idle time.
+It also closes a connection, with the code 1008, when the messages that wait are
+more than two times the largest message, and the handler reads nothing in the
+idle time.
+
+A message that is larger than the setting `:web_socket_max_message_size` fails
+the connection: the client gets the code 1009, and the socket fires `error` and
+then `close` with the code 1006. The default is 64 MiB: set a smaller limit for
+clients that you do not trust. The connection has no compression.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `config :web, web_socket_origins: origins` | `[]` | The origins, other than the origin of the server, whose pages can open a WebSocket: a list such as `["https://example.com"]`, or `:all`. |
+| `config :web, web_socket_idle_timeout: ms` | 60000 ms | The time with no bytes from the client after which the server closes the connection. `:infinity` gives no limit and no pings. |
+
+### The close
+
+Bandit does not tell the status code and the reason of the close frame of the
+client: the event `close` has the code 1005 (no status code), and `was_clean` is
+`true`. After `WebSocket.close(socket, code)`, the event has your code.
+`WebSocket.close(socket)` with no code sends 1000.
+
+The process of the handler stays until the connection closed, and it is the
+holder of the socket. The signal of the request aborts when the connection
+closes with no close frame. With streams, the messages that came before the
+close stay in the readable side: give the promise of your loop to
+`ExtendableEvent.wait_until/2`, then the process of the handler waits for it.
+
+The stop of the server closes each connection with the code 1000.
+
 ## The life of a socket
 
 A socket stays until its connection closed, or until its holder (the process
@@ -74,9 +206,11 @@ handshake, and then stops. Close a socket when the work is complete, or use
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `config :web, web_socket_max_message_size: bytes` | 67108864 (64 MiB) | The largest message from the server, after the reassembly of its fragments and after the decompression (a text counts its UTF-8 bytes). A larger message fails the connection with the status code 1009, and the socket does not keep its bytes. `:infinity` gives no limit. The messages that the client sends have no limit. |
+| `config :web, web_socket_max_message_size: bytes` | 67108864 (64 MiB) | The largest message from the server, or from the client of a handler, after the reassembly of its fragments and after the decompression (a text counts its UTF-8 bytes). A larger message fails the connection with the status code 1009, and the socket does not keep its bytes. `:infinity` gives no limit. The messages that the client sends have no limit. |
 
 ## The connection
+
+This section and the next one are for the client side.
 
 The two interfaces offer the extension `permessage-deflate` (RFC 7692), and make
 the compression context (approximately 256 KiB of zlib) with the first message

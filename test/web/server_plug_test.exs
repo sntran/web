@@ -1029,7 +1029,11 @@ defmodule Web.ServerPlugTest do
         {fn -> raise "boom" end, %RuntimeError{message: "boom"}},
         {fn -> Promise.reject(RuntimeError.exception("no")) end, %RuntimeError{message: "no"}},
         {fn -> :not_a_response end,
-         %TypeError{message: "The handler must give a Web.Response or nil, got: :not_a_response."}},
+         %TypeError{
+           message:
+             "The handler must give a Web.Response, a WebSocket of the request, or nil, " <>
+               "got: :not_a_response."
+         }},
         {fn -> Response.error() end, %TypeError{message: "The handler gave a network error."}}
       ]
 

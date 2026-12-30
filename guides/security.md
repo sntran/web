@@ -32,7 +32,17 @@ Most limits have a safe default. These have none, or a large one:
 | The iterations of PBKDF2, and the length of its result | A check in your code. | [Cryptography](cryptography.md) |
 | The messages of a port or of a broadcast channel that wait | No limit: transfer a `ReadableStream` for backpressure. | [Messages](messages.md) |
 
+| A message of a WebSocket of a handler | `config :web, web_socket_max_message_size: bytes`. The default is 64 MiB. | [WebSockets](websockets.md) |
+
 A broadcast channel trusts each connected node: see [Messages](messages.md).
+
+## WebSockets of a handler
+
+A browser sends the cookies of your site with a WebSocket of a page of each
+site. The library refuses a page of a different origin: see the setting
+`:web_socket_origins` in [WebSockets](websockets.md). The check compares the
+field `Origin` with the field `Host` of the request. A server that a browser can
+reach with a name that is not yours (DNS rebinding) must also check the host.
 
 ## TLS
 

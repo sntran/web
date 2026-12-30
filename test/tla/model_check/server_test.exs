@@ -205,4 +205,65 @@ defmodule Web.TLA.ModelCheck.ServerTest do
       )
     end
   end
+
+  describe "WebSocketServer" do
+    @no_reads {"Reads = TRUE", "Reads = FALSE"}
+    @kill [{"Kill = FALSE", "Kill = TRUE"}, {"MaxMessages = 2", "MaxMessages = 1"}]
+
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("WebSocketServer"))
+    end
+
+    test "the design has all its properties with two writes" do
+      changes = [{"MaxWrites = 1", "MaxWrites = 2"}, {"MaxMessages = 2", "MaxMessages = 1"}]
+      assert_holds(SpecModel.check("WebSocketServer", changes))
+    end
+
+    test "the design has all its properties for a handler that reads nothing" do
+      assert_holds(SpecModel.check("WebSocketServer", @no_reads))
+    end
+
+    test "the design has all its properties when a different process stops the handler" do
+      assert_holds(SpecModel.check("WebSocketServer", @kill))
+    end
+
+    test "a queue that goes with the end of the connection is found" do
+      assert_violates(SpecModel.check("WebSocketServer", bug("drop_queue")), "NoLoss")
+    end
+
+    test "a handler process that stops before the engine is found" do
+      assert_violates(SpecModel.check("WebSocketServer", bug("holder_leaves")), "CloseEvent")
+    end
+
+    test "a queue with no limit is found" do
+      changes = [bug("no_wait"), @no_reads, {"MaxMessages = 2", "MaxMessages = 3"}]
+      assert_violates(SpecModel.check("WebSocketServer", changes), "QueueBound")
+    end
+
+    test "a wait that returns for each write is found: the queue has no limit" do
+      changes = [
+        bug("return_each_write"),
+        @no_reads,
+        {"MaxMessages = 2", "MaxMessages = 3"},
+        {"MaxWrites = 1", "MaxWrites = 2"}
+      ]
+
+      assert_violates(SpecModel.check("WebSocketServer", changes), "QueueBound")
+    end
+
+    test "a wait with no time is found: it does not see that the client is gone" do
+      changes = [bug("wait_has_no_time"), @no_reads]
+      assert_violates(SpecModel.check("WebSocketServer", changes), "ClientEnds")
+    end
+
+    test "a failure of the upgrade that the engine does not get is found" do
+      result = SpecModel.check("WebSocketServer", bug("no_failed"), deadlock: false)
+      assert_violates(result, "FailedEnds")
+    end
+
+    test "a connection that stays after the stop of the engine is found" do
+      changes = [bug("no_monitor"), {"MaxWrites = 1", "MaxWrites = 0"} | @kill]
+      assert_violates(SpecModel.check("WebSocketServer", changes), "EngineEnds")
+    end
+  end
 end

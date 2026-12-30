@@ -252,6 +252,59 @@ defmodule Web.Application do
   end
 
   @doc false
+  # The time with no bytes from the client that closes a WebSocket of a
+  # handler, in ms, from the setting `:web_socket_idle_timeout`: 60 s by
+  # default, or `:infinity`. See `Web.Internal.WebSocket.Server`. Raises
+  # `ArgumentError` for a value that is not a positive integer or
+  # `:infinity`.
+  @spec web_socket_idle_timeout() :: pos_integer() | :infinity
+  def web_socket_idle_timeout do
+    case Application.get_env(:web, :web_socket_idle_timeout, 60_000) do
+      time when (is_integer(time) and time > 0) or time == :infinity ->
+        time
+
+      time ->
+        raise ArgumentError,
+              "The setting :web_socket_idle_timeout of :web must be a positive integer or " <>
+                ":infinity, got: #{inspect(time)}"
+    end
+  end
+
+  @doc false
+  # The origins, other than the origin of the server, whose pages can open a
+  # WebSocket of a handler, from the setting `:web_socket_origins`: a list of
+  # serialized origins, or `:all`. See `Web.Internal.WebSocket.Accept`.
+  # Raises `ArgumentError` for a different value: an entry such as
+  # `"https://example.com/"` is not an origin, and permits nothing.
+  @spec web_socket_origins() :: [String.t()] | :all
+  def web_socket_origins do
+    case Application.get_env(:web, :web_socket_origins, []) do
+      :all ->
+        :all
+
+      origins ->
+        if is_list(origins) and Enum.all?(origins, &origin?/1) do
+          origins
+        else
+          raise ArgumentError,
+                "The setting :web_socket_origins of :web must be :all, or a list of origins " <>
+                  "such as \"https://example.com\", got: #{inspect(origins)}"
+        end
+    end
+  end
+
+  defp origin?("null"), do: true
+
+  defp origin?(origin) when is_binary(origin) do
+    case Web.URL.parse(origin) do
+      nil -> false
+      url -> Web.URL.origin(url) == origin
+    end
+  end
+
+  defp origin?(_origin), do: false
+
+  @doc false
   # The handler between `Web.fetch/2` and the network, from the setting
   # `:service_worker`: a module with the callback `c:Web.fetch/2`, a function
   # with the same arguments, or `nil` (the default). See

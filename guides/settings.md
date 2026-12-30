@@ -50,7 +50,9 @@ The library reads `:http_protocols` and `:user_agent` when the application
 | `:event_source_max_backoff` | 60000 ms | The longest wait before a new connection. | [Server-sent events](server-sent-events.md) |
 | `:event_source_max_event_size` | 67108864 (64 MiB) | The largest event. | [Server-sent events](server-sent-events.md) |
 | `:event_source_min_reconnection_time` | 500 ms | The shortest wait before a new connection. | [Server-sent events](server-sent-events.md) |
-| `:web_socket_max_message_size` | 67108864 (64 MiB) | The largest message from the server. | [WebSockets](websockets.md) |
+| `:web_socket_idle_timeout` | 60000 ms | The time with no bytes from the client that closes a WebSocket of a handler. | [WebSockets](websockets.md) |
+| `:web_socket_max_message_size` | 67108864 (64 MiB) | The largest message of a WebSocket. | [WebSockets](websockets.md) |
+| `:web_socket_origins` | `[]` | The other origins whose pages can open a WebSocket of a handler. | [WebSockets](websockets.md) |
 
 ## Data, promises, and handlers
 

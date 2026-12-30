@@ -158,9 +158,11 @@ defmodule Web.Internal.WebSocket do
   alias Web.Internal.EventTarget.Store
   alias Web.Internal.MessageTarget
   alias Web.Internal.Secret
+  alias Web.Internal.WebSocket.Accept
   alias Web.Internal.WebSocket.Connection
   alias Web.Internal.WebSocket.Deflate
   alias Web.Internal.WebSocket.Frame
+  alias Web.Internal.WebSocket.Upgraded
   alias Web.Promise
   alias Web.ReadableStream
   alias Web.WritableStream
@@ -215,11 +217,50 @@ defmodule Web.Internal.WebSocket do
     # caller, as for a fetch.
     _time = Web.Application.headers_timeout()
     _idle = Web.Application.pool_idle_timeout()
+    start_engine(mode, url, protocols, holder, promises, limit, nil)
+  end
+
+  @doc """
+  Starts the engine of a socket that a handler accepts: `handshake` is the
+  result of `Web.Internal.WebSocket.Accept.handshake!/2`. The connection
+  opens after `accept/4`. The holder is the process of the handler. The
+  other arguments are those of `start/5`.
+  """
+  @spec start_accepted(
+          :socket | :stream,
+          Web.URL.t(),
+          [String.t()],
+          Accept.handshake(),
+          map() | nil
+        ) :: {pid(), :atomics.atomics_ref()}
+  def start_accepted(mode, url, protocols, handshake, promises \\ nil) do
+    limit = max_message_size!()
+    conn = Upgraded.new(handshake, Web.Application.web_socket_idle_timeout())
+    start_engine(mode, url, protocols, handshake.holder, promises, limit, conn)
+  end
+
+  defp start_engine(mode, url, protocols, holder, promises, limit, conn) do
     cells = cells()
     loop = if mode == :socket, do: EventLoop.host()
-    argument = {mode, url, protocols, cells, holder, promises, limit, loop}
+    argument = {mode, url, protocols, cells, holder, promises, limit, loop, conn}
     pid = MessageTarget.start_server(__MODULE__, argument)
     {pid, cells}
+  end
+
+  @doc """
+  The handler gave the socket as its response to the request of `exchange`.
+  `pid` is the process of the connection of the server. Returns the values
+  for `Web.Internal.WebSocket.Server.new/2` and for the response, or `:error`
+  when the socket is not for this request, or when it is closed.
+  """
+  @spec accept(pid() | nil, :atomics.atomics_ref(), reference(), pid()) :: {:ok, map()} | :error
+  def accept(nil, _cells, _exchange, _pid), do: :error
+
+  def accept(engine, cells, exchange, pid) do
+    GenServer.call(engine, {:accept, cells, exchange, pid}, :infinity)
+  catch
+    # The socket is closed: the engine stopped.
+    :exit, _reason -> :error
   end
 
   @doc """
@@ -518,7 +559,7 @@ defmodule Web.Internal.WebSocket do
   def start_link(argument), do: GenServer.start_link(__MODULE__, argument)
 
   @impl true
-  def init({mode, url, protocols, cells, holder, promises, limit, loop}) do
+  def init({mode, url, protocols, cells, holder, promises, limit, loop, conn}) do
     Process.flag(:trap_exit, true)
     Process.flag(:message_queue_data, :off_heap)
     if mode == :socket, do: :ok = Store.start_local()
@@ -534,7 +575,7 @@ defmodule Web.Internal.WebSocket do
       holder: holder,
       holder_monitor: Process.monitor(holder),
       holder?: true,
-      conn: nil,
+      conn: conn,
       phase: :connecting,
       sent_close: false,
       close_written: false,
@@ -557,7 +598,7 @@ defmodule Web.Internal.WebSocket do
       loop: EventLoop.start(loop)
     }
 
-    {:ok, state, {:continue, :connect}}
+    if conn, do: {:ok, state}, else: {:ok, state, {:continue, :connect}}
   end
 
   @impl true
@@ -577,12 +618,34 @@ defmodule Web.Internal.WebSocket do
       when opcode in [@text, @binary] and is_binary(bytes) do
     if writable?(state) do
       {frame, state} = encode(state, opcode, bytes)
-      conn = Connection.write(state.conn, frame, {:reply, from})
+      conn = transport(state.conn).write(state.conn, frame, {:reply, from})
       {:noreply, %{state | conn: conn}}
     else
       {:reply, :ok, state}
     end
   end
+
+  # The handler gave the socket as its response: see `accept/4`.
+  def handle_call(
+        {:accept, cells, exchange, pid},
+        _from,
+        %{cells: cells, conn: %Upgraded{exchange: exchange, socket: nil} = conn} = state
+      ) do
+    conn = Upgraded.attach(conn, pid)
+
+    upgrade = %{
+      engine: self(),
+      ref: conn.ref,
+      protocol: conn.protocol,
+      limit: state.max_message_size,
+      idle_timeout: conn.idle_timeout
+    }
+
+    {:reply, {:ok, upgrade}, %{state | conn: conn}}
+  end
+
+  def handle_call({:accept, _cells, _exchange, _pid}, _from, state),
+    do: {:reply, :error, state}
 
   # A call that the engine does not know: see "The requests" above.
   def handle_call(_request, _from, state), do: {:noreply, state}
@@ -614,7 +677,7 @@ defmodule Web.Internal.WebSocket do
     if writable?(state) do
       done = {:sent, state.cells, @buffered, byte_size(bytes)}
       {frame, state} = encode(state, opcode, bytes)
-      conn = Connection.write(state.conn, frame, done)
+      conn = transport(state.conn).write(state.conn, frame, done)
       {:noreply, %{state | conn: conn}}
     else
       {:noreply, state}
@@ -686,46 +749,52 @@ defmodule Web.Internal.WebSocket do
   end
 
   def handle_info(message, %{conn: conn} = state) when conn != nil do
-    {event, conn} = Connection.event(conn, message)
-    state = %{state | conn: conn}
-
-    case event do
-      {:open, result} ->
-        finish(established(state, result))
-
-      {:data, bytes} ->
-        finish(data(%{state | active: false}, bytes))
-
-      :closed ->
-        finish(lost(state))
-
-      {:error, _reason} when state.phase == :connecting ->
-        finish(closed(state, false, 1006, "", true))
-
-      {:error, _reason} ->
-        finish(lost(state))
-
-      {:done, :flush} ->
-        finish(closed(state, false, 1006, "", true))
-
-      {:done, :pong} ->
-        finish(pong_sent(state))
-
-      {:done, :close} ->
-        finish(process(%{state | close_written: true}))
-
-      :unknown ->
-        {:noreply, state}
-    end
+    {event, conn} = transport(conn).event(conn, message)
+    connection_event(event, %{state | conn: conn})
   end
 
   # A message of the connection after the close, while the task of the
   # close waits for the event loop.
   def handle_info(_message, state), do: {:noreply, state}
 
+  # The events of `Web.Internal.WebSocket.Connection`, and of
+  # `Web.Internal.WebSocket.Upgraded`.
+  defp connection_event({:open, result}, state), do: finish(established(state, result))
+
+  defp connection_event({:data, bytes}, state),
+    do: finish(data(%{state | active: false}, bytes))
+
+  defp connection_event({:message, opcode, data}, state) do
+    message = %{opcode: opcode, data: data}
+    finish(%{state | active: false} |> deliver(message) |> process())
+  end
+
+  defp connection_event({:end, messages, cause}, state),
+    do: finish(ended(state, messages, cause))
+
+  defp connection_event({:closed, code}, state),
+    do: finish(closed(state, true, code, "", false))
+
+  defp connection_event(:closed, state), do: finish(lost(state))
+
+  defp connection_event({:error, _reason}, %{phase: :connecting} = state),
+    do: finish(closed(state, false, 1006, "", true))
+
+  defp connection_event({:error, _reason}, state), do: finish(lost(state))
+
+  defp connection_event({:done, :flush}, state),
+    do: finish(closed(state, false, 1006, "", true))
+
+  defp connection_event({:done, :pong}, state), do: finish(pong_sent(state))
+
+  defp connection_event({:done, :close}, state),
+    do: finish(process(%{state | close_written: true}))
+
+  defp connection_event(:unknown, state), do: {:noreply, state}
+
   @impl true
   def terminate(_reason, state) do
-    if state.conn, do: Connection.close(state.conn)
+    if state.conn, do: transport(state.conn).close(state.conn)
     Deflate.close(state.deflate)
   end
 
@@ -898,7 +967,7 @@ defmodule Web.Internal.WebSocket do
   # The connection is closed: the engine queues the task of the Standard
   # (see `run_task/2`).
   defp closed(state, clean?, code, reason, error?) do
-    if state.conn, do: Connection.close(state.conn)
+    if state.conn, do: transport(state.conn).close(state.conn)
     cancel_timer(state.timer)
     state = %{state | conn: nil, timer: nil, phase: :closed}
     queue_task(state, {:closed, clean?, code, reason, error?})
@@ -1025,6 +1094,11 @@ defmodule Web.Internal.WebSocket do
   defp process(%{received_close: nil, failed: false} = state), do: next_frame(state)
   defp process(state), do: read(state)
 
+  # The HTTP server does the frames of a socket that a handler accepted: the
+  # engine asks for a message, not for bytes.
+  defp next_frame(%{conn: %Upgraded{}} = state),
+    do: if(wants_frame?(state), do: read(state), else: state)
+
   defp next_frame(state) do
     if wants_frame?(state) do
       case Frame.next(state.decoder, state.max_message_size, message_size(state.message)) do
@@ -1052,7 +1126,7 @@ defmodule Web.Internal.WebSocket do
   defp read(%{received_close: {_code, _reason}, close_written: false} = state), do: state
 
   defp read(%{active: false, conn: %{socket: socket} = conn} = state) when socket != nil do
-    %{state | conn: Connection.read(conn), active: true}
+    %{state | conn: transport(conn).read(conn), active: true}
   end
 
   defp read(state), do: state
@@ -1218,8 +1292,43 @@ defmodule Web.Internal.WebSocket do
     state
     |> closing()
     |> send_close(payload)
-    |> start_timer(:closing, @closing_timeout)
+    |> start_timer(:closing, closing_timeout(state.conn))
   end
+
+  defp closing_timeout(%Upgraded{} = conn), do: Upgraded.closing_timeout(conn)
+  defp closing_timeout(_conn), do: @closing_timeout
+
+  # The end of the messages of a socket that a handler accepted: see
+  # `Web.Internal.WebSocket.Upgraded`. The engine delivers the messages that
+  # wait at once: the client sent them before its close frame. The readable
+  # stream of a `Web.WebSocketStream` keeps them in its queue, after its close
+  # also. Then the engine waits for the stop of the process of the server.
+  defp ended(state, messages, cause) do
+    state =
+      Enum.reduce(messages, state, fn {:message, opcode, data}, state ->
+        deliver(state, %{opcode: opcode, data: data})
+      end)
+
+    case cause do
+      # The server sends its close frame, when it did not send one.
+      :remote ->
+        %{closing(state) | received_close: {1005, ""}, sent_close: true}
+        |> start_timer(:linger, @linger)
+
+      {:local, _code} when not state.sent_close ->
+        %{closing(state) | sent_close: true}
+        |> start_timer(:closing, closing_timeout(state.conn))
+
+      :failed ->
+        %{state | failed: true}
+
+      _lost_or_closing ->
+        state
+    end
+  end
+
+  defp send_close(%{conn: %Upgraded{} = conn} = state, payload),
+    do: %{state | conn: Upgraded.shut(conn, payload), sent_close: true}
 
   defp send_close(state, payload) do
     frame = Frame.encode(Frame.opcode(:close), payload)
@@ -1257,6 +1366,10 @@ defmodule Web.Internal.WebSocket do
   # The writes
   # ---------------------------------------------------------------------------
 
+  # The module of the connection.
+  defp transport(%Upgraded{}), do: Upgraded
+  defp transport(_conn), do: Connection
+
   # "If the WebSocket connection is established and the WebSocket closing
   # handshake has not yet started".
   defp writable?(state),
@@ -1265,6 +1378,8 @@ defmodule Web.Internal.WebSocket do
   # One frame for each message, compressed when the extension is in use.
   # The first compressed message makes the deflate context: see
   # `Web.Internal.WebSocket.Deflate`.
+  defp encode(%{conn: %Upgraded{}} = state, opcode, bytes), do: {{opcode, bytes}, state}
+
   defp encode(state, opcode, bytes) do
     case state.deflate && Deflate.compress(state.deflate, bytes) do
       {:ok, compressed, deflate} ->

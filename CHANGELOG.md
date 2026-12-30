@@ -4,6 +4,24 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### Added
+
+- A handler can accept a WebSocket: `Web.WebSocket.new(request, protocols)` and
+  `Web.WebSocketStream.new(request, options)` take the request of `c:Web.fetch/2`
+  in the place of the URL, and the handler gives the object as its response. The
+  functions, the events, and the streams are those of the client. The server must
+  be Bandit, with HTTP/1.1; a different server gives a clear error. There is no
+  new dependency.
+  - The constructor checks the origin of the page: a page of a different origin
+    gets the status 403. The setting `:web_socket_origins` permits more origins.
+    A request that is not an opening handshake gets the status 426 or 400.
+  - The server reads the connection only while at most 64 KiB of messages wait
+    for the handler. The setting `:web_socket_max_message_size` is the limit of a
+    message of the client also.
+  - The setting `:web_socket_idle_timeout` closes a connection that gives no
+    bytes: 60 seconds by default. The server sends pings.
+  - `tla/WebSocketServer.tla` is the design, with a `Bug` value for each rule.
+
 ### Fixed
 
 - A `Web.WebSocket` answers the close frame of a server that closes its side of

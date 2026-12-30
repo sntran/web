@@ -24,6 +24,23 @@ defmodule Web.WebSocketStream do
   the handshake, the extension `permessage-deflate`, the proxy, the
   settings, and the closing handshake are the same: see `Web.WebSocket`.
 
+  A handler accepts a WebSocket with its request in the place of the URL,
+  and gives the object as its response: see "The server side" in
+  `Web.WebSocket`. `opened` fulfils after the response.
+
+      def fetch(request, event) do
+        stream = Web.WebSocketStream.new(request)
+
+        echo =
+          Web.Promise.then(stream.opened, fn %{readable: readable, writable: writable} ->
+            Web.ReadableStream.pipe_to(readable, writable)
+          end)
+
+        # The end of the connection rejects the promise of the pipe.
+        Web.ExtendableEvent.wait_until(event, Web.Promise.catch(echo, fn _end -> nil end))
+        stream
+      end
+
   ## The fields
 
     * `url` - the URL, as `Web.WebSocket.url/1` gives it;
@@ -91,6 +108,7 @@ defmodule Web.WebSocketStream do
   """
 
   alias Web.Internal.WebSocket, as: Engine
+  alias Web.Internal.WebSocket.Accept
   alias Web.Internal.WebSocket.Frame
   alias Web.Internal.WebSocket.Handshake
   alias Web.Promise
@@ -112,7 +130,8 @@ defmodule Web.WebSocketStream do
   constructor `new WebSocketStream(url, options)`.
 
   The URL is a string or a `Web.URL`, as for `Web.WebSocket.new/2`. The
-  process that calls this function is the holder of the socket.
+  process that calls this function is the holder of the socket. It can also be
+  the `Web.Request` of a handler: see "The server side" in `Web.WebSocket`.
 
   ## Options
 
@@ -140,12 +159,26 @@ defmodule Web.WebSocketStream do
       iex> match?(%Web.WebSocketError{}, rejection)
       true
   """
-  @spec new(String.t() | Web.URL.t(), keyword() | map()) :: t()
-  def new(url, options \\ []) do
-    url = Handshake.url!(url)
+  @spec new(String.t() | Web.URL.t() | Web.Request.t(), keyword() | map()) :: t()
+  def new(url, options \\ [])
+
+  def new(%Web.Request{} = request, options) do
     {protocols, signal} = options!(options)
     protocols = Handshake.protocols!(protocols)
+    handshake = Accept.handshake!(request, protocols)
+    url = Handshake.url!(request.url)
+    # The promises belong to the process of the handler, as the socket.
+    Promise.with_owner(handshake.holder, fn -> new(url, protocols, signal, handshake) end)
+  end
 
+  def new(url, options) do
+    url = Handshake.url!(url)
+    {protocols, signal} = options!(options)
+    new(url, Handshake.protocols!(protocols), signal, nil)
+  end
+
+  # `handshake` is the handshake of a request of a handler, or `nil`.
+  defp new(url, protocols, signal, handshake) do
     if Web.AbortSignal.aborted?(signal) do
       # The same checks as a socket that starts.
       _limit = Engine.max_message_size!()
@@ -156,11 +189,11 @@ defmodule Web.WebSocketStream do
       closed = Promise.reject(reason)
       handle(nil, url, opened, closed, Engine.aborted_cells())
     else
-      start(url, protocols, signal)
+      start(url, protocols, signal, handshake)
     end
   end
 
-  defp start(url, protocols, signal) do
+  defp start(url, protocols, signal, handshake) do
     # The constructor marks the opened promise and the closed promise as
     # handled: their rejection has no report. They have the linger time of
     # each promise: see "Lifetime".
@@ -174,7 +207,10 @@ defmodule Web.WebSocketStream do
       reject_closed: reject_closed
     }
 
-    {pid, cells} = Engine.start(:stream, url, protocols, self(), promises)
+    {pid, cells} =
+      if handshake,
+        do: Engine.start_accepted(:stream, url, protocols, handshake, promises),
+        else: Engine.start(:stream, url, protocols, self(), promises)
 
     # The abort steps of the signal. A signal that aborted after the check
     # runs them now. The algorithm belongs to the engine, and leaves the

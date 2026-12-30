@@ -210,8 +210,8 @@ details of its functions.
   of the WebSockets.
 * **[TCP and TLS sockets](guides/sockets.md)**: `connect/2` of the Sockets API
   of WinterTC (`start_tls/1` upgrades a socket).
-* **[WebSockets](guides/websockets.md)**: `WebSocket` and `WebSocketStream`,
-  with `permessage-deflate`.
+* **[WebSockets](guides/websockets.md)**: `WebSocket` and `WebSocketStream`, as
+  a client with `permessage-deflate`, and in a handler.
 * **[Server-sent events](guides/server-sent-events.md)**: `EventSource`.
 
 ### Servers

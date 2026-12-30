@@ -10,7 +10,7 @@ defmodule Web.FetchFormDataTest do
     @moduledoc false
     use Plug.Builder
 
-    plug(Plug.Parsers, parsers: [:multipart], length: 20_000_000)
+    plug(Plug.Parsers, parsers: [:multipart], length: 20_000_000, file_length: 20_000_000)
     plug(:respond)
 
     # A redirect that keeps the method and the body.

@@ -1,0 +1,48 @@
+name: Audit
+
+# This workflow looks for security advisories, and for retired versions,
+# in the packages of `mix.lock`. A new advisory needs no commit in this
+# repository, thus the workflow also runs each week. A pull request that
+# changes `mix.lock` runs it too. When a scheduled run fails, GitHub sends
+# a mail to the person who last changed the schedule.
+on:
+  schedule:
+    # Each Monday. The time is not on the hour: GitHub delays the runs of
+    # that time more.
+    - cron: "37 4 * * 1"
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - mix.lock
+      - .github/workflows/audit.yml
+
+# The job only reads the repository. For the pins of the actions, see
+# `ci.yml`.
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup BEAM
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          elixir-version: "1.20"
+          otp-version: "29"
+
+      # The audit reads the source of the dependencies, and compiles
+      # nothing. `--check-locked` fails when `mix.lock` is not complete.
+      - name: Install dependencies
+        run: mix deps.get --check-locked
+
+      - name: Look for security advisories and retired packages
+        run: mix hex.audit

@@ -46,10 +46,13 @@ defmodule Web.SubtleCrypto do
       the Modern Algorithms.
     * A format is `"raw"`, `"spki"`, `"pkcs8"`, or `"jwk"`, and the
       formats `"raw-public"`, `"raw-seed"`, and `"raw-secret"` of the
-      Modern Algorithms. A JSON Web Key is a map with the atom keys of the
+      Modern Algorithms. A JSON Web Key is a map with the keys of the
       dictionary `JsonWebKey`: `:kty`, `:use`, `:key_ops`, `:alg`, `:ext`,
       `:crv`, `:x`, `:y`, `:d`, `:n`, `:e`, `:p`, `:q`, `:dp`, `:dq`, `:qi`,
       `:oth`, and `:k`, and `:pub` and `:priv` of the key type `"AKP"`.
+      `import_key/5` also accepts the names as text keys, thus a key from
+      `Web.Response.json/1` needs no change. A member with the two forms is
+      a `Web.TypeError`, and `nil` is a member that is not present.
       A member with bytes is base64url text with no padding `=` (RFC 7515,
       section 2), as in Chrome and Firefox: a member with padding is a
       `DataError`.
@@ -351,7 +354,7 @@ defmodule Web.SubtleCrypto do
   `Web.CryptoKey`.
 
   `key_data` is a `BufferSource` for the formats of bytes, and a map (a
-  JSON Web Key) for the format `"jwk"`.
+  JSON Web Key) for the format `"jwk"`, with atom keys or with text keys.
 
   ## Examples
 
@@ -359,6 +362,12 @@ defmodule Web.SubtleCrypto do
       iex> key = Web.await(Web.SubtleCrypto.import_key("jwk", jwk, "AES-GCM", true, ["encrypt"]))
       iex> key.algorithm
       %{name: "AES-GCM", length: 128}
+
+      # A key from a JSON text, for example of `Web.Response.json/1`.
+      iex> json = JSON.decode!(~s({"kty": "oct", "k": "AAECAwQFBgcICQoLDA0ODw"}))
+      iex> key = Web.await(Web.SubtleCrypto.import_key("jwk", json, "AES-GCM", true, ["encrypt"]))
+      iex> key.type
+      "secret"
   """
   @spec import_key(key_format(), buffer_source() | map(), algorithm(), boolean(), [String.t()]) ::
           Promise.t()
@@ -726,9 +735,8 @@ defmodule Web.SubtleCrypto do
   # keeps the first member, thus each object here keeps the last one.
   defp parse_jwk!(bytes) do
     with {%{} = json, :ok, ""} <- JSON.decode(bytes, :ok, last_member_wins()),
-         jwk = to_jwk(json),
-         true <- Map.has_key?(jwk, :kty) do
-      Crypto.jwk!(jwk)
+         false <- is_nil(json["kty"]) do
+      Crypto.jwk!(json)
     else
       _error -> Crypto.error!("DataError", "The unwrapped key is not a JSON Web Key.")
     end
@@ -743,29 +751,6 @@ defmodule Web.SubtleCrypto do
       object_finish: fn object, parent -> {object, parent} end
     ]
   end
-
-  @jwk_members ~w(kty use key_ops alg ext crv x y d n e p q dp dq qi oth k pub priv)
-  @prime_members ~w(r d t)
-
-  defp to_jwk(json) do
-    for {name, value} <- json, name in @jwk_members, value != nil, into: %{} do
-      {String.to_existing_atom(name), if(name == "oth", do: other_primes(value), else: value)}
-    end
-  end
-
-  defp other_primes(list) when is_list(list) do
-    Enum.map(list, fn
-      %{} = info ->
-        for {name, value} <- info, name in @prime_members, into: %{} do
-          {String.to_existing_atom(name), value}
-        end
-
-      other ->
-        other
-    end)
-  end
-
-  defp other_primes(other), do: other
 
   # ---------------------------------------------------------------------------
   # Support

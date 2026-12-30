@@ -167,6 +167,40 @@ defmodule Web.SubtleCryptoPropertyTest do
       end
     end
 
+    # The model is the import of the same map with atom keys only.
+    property "each member of a JWK can have an atom key or a text key" do
+      hmac = %{name: "HMAC", hash: "SHA-256"}
+
+      result = fn jwk ->
+        try do
+          SubtleCrypto.import_key("jwk", jwk, hmac, true, ["sign"]).state
+        rescue
+          error in Web.TypeError -> error.message
+        end
+      end
+
+      members =
+        optional_map(%{
+          kty: member_of(["oct", "RSA", nil]),
+          k: member_of(["AAECAwQFBgcICQoLDA0ODw", "AA==", 5, false, nil]),
+          alg: member_of(["HS256", "HS512", nil]),
+          use: member_of(["sig", "enc", nil]),
+          ext: member_of([true, false, "true", nil]),
+          key_ops: member_of([["sign"], ["verify"], "sign", nil]),
+          oth: member_of([[], [%{r: "AQ"}], [%{r: 1}], [1], nil]),
+          kid: member_of(["1", 1, nil])
+        })
+
+      check all(jwk <- members, texts <- list_of(member_of(Map.keys(jwk) ++ [:none]))) do
+        mixed =
+          Map.new(jwk, fn {name, value} ->
+            if name in texts, do: {Atom.to_string(name), text_primes(value)}, else: {name, value}
+          end)
+
+        assert result.(mixed) == result.(jwk)
+      end
+    end
+
     # RFC 7515, section 2: no padding. RFC 4648, section 3.5: the unused
     # bits of the last character can be other than zero (audit L-21).
     property "a base64url member with padding is a DataError, and the unused bits do not count" do
@@ -416,6 +450,10 @@ defmodule Web.SubtleCryptoPropertyTest do
   end
 
   defp rsa_public("jwk", n, e), do: %{kty: "RSA", n: base64url(n), e: base64url(e)}
+
+  # The entries of the member `oth` with text keys.
+  defp text_primes([%{r: value}]), do: [%{"r" => value}]
+  defp text_primes(value), do: value
 
   defp base64url(integer),
     do: Base.url_encode64(:binary.encode_unsigned(integer), padding: false)

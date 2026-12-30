@@ -12,6 +12,16 @@ All notable changes to this project are documented in this file.
   the settings, and the new page "Security" has the limits that an application
   must set itself.
 
+### Fixed
+
+- `Web.SubtleCrypto.import_key/5` accepts a JSON Web Key with text keys, thus a
+  key from `Web.Response.json/1` needs no change. Before, the import failed with
+  the `DataError` "The JWK has no member k". A member with a text key and an atom
+  key is a `Web.TypeError`: the library does not select one of the two values.
+- A member of a JSON Web Key with the value `nil` is not present for
+  `Web.SubtleCrypto.import_key/5`, as for `unwrap_key/7`. A member with the value
+  `false` that must be a string is a `Web.TypeError`.
+
 ## [0.5.0] - 2026-12-27
 
 ### Added

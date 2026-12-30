@@ -1270,8 +1270,8 @@ defmodule Web do
   request. Its header `Location` must have a complete URL, as
   `Web.Response.redirect/2` gives it.
 
-  A test can name a handler that gives its responses, with no network: see
-  "Tests with no network" in the README.
+  A test can name a handler that gives its responses: see
+  [Tests with no network](testing.md).
 
   ## Result
 
@@ -1366,8 +1366,9 @@ defmodule Web do
   specifies for HTTP: a read of the body rejects with `Web.TypeError`.
 
   The setting `config :web, proxy: proxy` selects an HTTP proxy. The
-  default `:system` reads the environment variables of the proxy. See the
-  README for the other settings of the HTTP client.
+  default `:system` reads the environment variables of the proxy: see
+  [Proxy](proxy.md). The other settings of the HTTP client are in
+  [Settings](settings.md).
 
   The setting `config :web, service_worker: handler` puts a handler before the
   network: see "The service worker".

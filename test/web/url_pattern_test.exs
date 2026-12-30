@@ -405,10 +405,12 @@ defmodule Web.URLPatternTest do
           member_of(["https", "example.com", "80", "/a b", "x=1"])
         ])
 
-      check all(
-              init <- map_of(member_of(@components), text, max_length: 4),
-              max_runs: 500
-            ) do
+      # Pairs, not `map_of/3`: that generator fails when it gets a name that it
+      # has ten times in sequence. With eight names, this occurred in
+      # approximately one run of 175. Here, the last of two equal names stays.
+      init = map(list_of({member_of(@components), text}, max_length: 4), &Map.new/1)
+
+      check all(init <- init, max_runs: 500) do
         case URLPattern.exec(URLPattern.new(), init) do
           nil ->
             :ok

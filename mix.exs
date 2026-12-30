@@ -55,7 +55,14 @@ defmodule Web.MixProject do
     [
       main: "readme",
       source_ref: "v#{@version}",
-      extras: ["README.md", "CHANGELOG.md", "CONTRIBUTING.md", "BENCHMARKS.md"],
+      extras:
+        ["README.md"] ++
+          Enum.map(guides(), &"guides/#{&1}.md") ++
+          ["CHANGELOG.md", "CONTRIBUTING.md", "BENCHMARKS.md"],
+      groups_for_extras: [
+        Guides: ~r"^guides/",
+        Project: ["CHANGELOG.md", "CONTRIBUTING.md", "BENCHMARKS.md"]
+      ],
       # The history and the measurements name internal modules, and
       # functions that a later version removed.
       skip_undefined_reference_warnings_on: ["CHANGELOG.md", "BENCHMARKS.md"],
@@ -154,6 +161,15 @@ defmodule Web.MixProject do
         ]
       ]
     ]
+  end
+
+  # The guides in the sequence of the README.
+  defp guides do
+    ~w(fetch http-client caches proxy sockets websockets server-sent-events
+       handlers service-worker testing
+       streams urls files-and-forms binary-data cryptography
+       promises iterators events messages timers-and-locks performance
+       settings security web-platform-tests specifications)
   end
 
   def cli do

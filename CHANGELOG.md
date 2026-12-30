@@ -48,7 +48,7 @@ All notable changes to this project are documented in this file.
   8 sockets needs less than half of the time and of the processor.
 - A `Web.WebSocket` and a `Web.WebSocketStream` that wait give the memory of their
   last messages back. A connection of a handler that waits needs approximately
-  16 KB for its four processes, in place of 52 KB.
+  18 KB for its four processes, in place of 42 KB.
 - The documents: the topics of `README.md` are now guides, one page for each
   topic, in the directory `guides/` and on HexDocs. `README.md` has the first
   steps and the list of the guides. The new page "Settings" has the table of all

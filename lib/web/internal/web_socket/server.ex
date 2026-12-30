@@ -41,7 +41,9 @@ defmodule Web.Internal.WebSocket.Server do
   # Most connections of a server wait. A process that waits keeps the garbage
   # of its last messages, but its own state has only approximately 3 KB. A
   # callback cannot make the server hibernate C. Thus C collects its garbage
-  # at each ping, which is seldom.
+  # when the client answers a ping: this is seldom, and it is the last work of
+  # C before it waits again. A pong that answers no ping does not start a
+  # collection: a client can send many of them.
 
   alias Web.DOMException
   alias Web.Internal.FetchEvent
@@ -71,6 +73,8 @@ defmodule Web.Internal.WebSocket.Server do
     :monitor,
     # The code of the close frame that C sent with no request of the engine.
     :code,
+    # TRUE from a ping until its pong.
+    pinged?: false,
     # TRUE when the engine wants a message.
     wanted?: false,
     queue: :queue.new(),
@@ -145,6 +149,14 @@ defmodule Web.Internal.WebSocket.Server do
     |> wait()
   end
 
+  # The server answers a ping of the client before this call.
+  def handle_control({_bytes, opcode: :pong}, %{pinged?: true} = s) do
+    :erlang.garbage_collect()
+    {:ok, %{s | pinged?: false}}
+  end
+
+  def handle_control(_frame, s), do: {:ok, s}
+
   def handle_info({ref, message}, %{ref: ref} = s) do
     case message do
       :read ->
@@ -162,8 +174,7 @@ defmodule Web.Internal.WebSocket.Server do
         {:stop, :normal, detail, s}
 
       :ping ->
-        :erlang.garbage_collect()
-        {:push, {:ping, ""}, ping_later(s)}
+        {:push, {:ping, ""}, ping_later(%{s | pinged?: true})}
     end
   end
 

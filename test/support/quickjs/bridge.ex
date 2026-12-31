@@ -252,7 +252,7 @@ defmodule Web.Test.QuickJS.Bridge do
     "html/webappapis/system-state-and-capabilities/the-navigator-object/"
   ]
 
-  @cache_paths ["service-workers/cache-storage/"]
+  @cache_paths ["service-workers/cache-storage/", "local/request-tasks"]
 
   # `testharness.js` makes an `AbortController` for each test when the
   # global has one: two calls of the library for each test. Thus only the
@@ -266,7 +266,8 @@ defmodule Web.Test.QuickJS.Bridge do
       "fetch/api/response",
       "websockets/stream/",
       "web-locks/",
-      "service-workers/cache-storage/cache-abort"
+      "service-workers/cache-storage/cache-abort",
+      "local/request-tasks"
     ],
     "AbortSignal" => [
       "streams/",
@@ -276,7 +277,8 @@ defmodule Web.Test.QuickJS.Bridge do
       "fetch/api/response",
       "websockets/stream/",
       "web-locks/",
-      "service-workers/cache-storage/cache-abort"
+      "service-workers/cache-storage/cache-abort",
+      "local/request-tasks"
     ],
     # Server-sent events: the definitions come from `html.idl`, see
     # `extra_idls/1`. The local test of the event loop of the run uses an
@@ -323,7 +325,8 @@ defmodule Web.Test.QuickJS.Bridge do
     "performance-timeline/",
     "eventsource/",
     "websockets/",
-    "service-workers/"
+    "service-workers/",
+    "local/request-tasks"
   ]
 
   # The suites whose page loads its scripts with a fetch of the library,
@@ -828,6 +831,8 @@ defmodule Web.Test.QuickJS.Bridge do
 
   defp extra_idls("service-workers/cache-storage/" <> _rest),
     do: html_definitions() ++ cache_definitions()
+
+  defp extra_idls("local/request-tasks" <> _rest), do: html_definitions() ++ cache_definitions()
 
   defp extra_idls("html/webappapis/system-state-and-capabilities/the-navigator-object/" <> _rest),
     do: html_definitions() ++ navigator_definitions()

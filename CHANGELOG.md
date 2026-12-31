@@ -99,6 +99,10 @@ All notable changes to this project are documented in this file.
 - A `Web.AsyncContext.Variable` leaves no data in the process that made it. Before,
   each new variable used memory until the process stopped. The cost of a snapshot
   does not grow with the number of the variables.
+- For a host with an event loop, such as a runtime of JavaScript, the code in a
+  `Web.Promise` has the event loop of its caller. Before, `Web.Cache.add/2` and
+  `add_all/2` could fulfil before an abort that came directly after the call. In
+  plain Elixir, nothing changes.
 
 ## [0.5.0] - 2026-12-27
 

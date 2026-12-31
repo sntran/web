@@ -11,6 +11,7 @@ defmodule Web.WPT.QuickJS.LocalTest do
   @files [
     "local/event-loop-tasks.any.js",
     "local/message-tasks.any.js",
+    "local/request-tasks.https.any.js",
     "local/structured-data.any.js",
     "local/window-messages.window.js"
   ]

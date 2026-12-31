@@ -43,9 +43,9 @@ All notable changes to this project are documented in this file.
   - `tla/WebSocketServer.tla` is the design, with a `Bug` value for each rule.
 - The guide "Interactive pages", with the example
   `examples/interactive_page.exs`: a page that shows each change at once, with
-  forms, commands, a WebSocket of a handler, and the `<template for>` and the
-  Navigation API of the HTML Standard. The server sends only the places of the page
-  that are different.
+  forms, commands, and the `<template for>` and the Navigation API of the HTML
+  Standard. A WebSocket or server-sent events connect the page with its handler. The
+  server sends only the places of the page that are different.
 
 ### Changed
 

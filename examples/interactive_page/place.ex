@@ -23,6 +23,9 @@ defmodule Shop.Place do
   """
   def initial(value), do: {:initial, parts(value)}
 
+  @doc "The HTML that replaces one place, as iodata."
+  def patch({_kind, name, _content} = place), do: template(name, to_html(place))
+
   @doc "The HTML that changes the page from `old` to `new`, as iodata."
   def changes({:place, name, _old} = old, {:place, name, _new} = new), do: compare(old, new)
 
@@ -36,8 +39,8 @@ defmodule Shop.Place do
 
     cond do
       version == version(page) -> []
-      String.starts_with?(version, shape <> ".") -> content |> places() |> template()
-      true -> template([page])
+      String.starts_with?(version, shape <> ".") -> content |> places() |> Enum.map(&patch/1)
+      true -> patch(page)
     end
   end
 
@@ -47,7 +50,7 @@ defmodule Shop.Place do
   # The result is the HTML of the changes, or `:different` when a text that is not
   # in a smaller place is different: the place around it then changes.
   defp compare({:place, name, old}, {:place, name, new} = place) do
-    with :different <- compare(old, new), do: template([place])
+    with :different <- compare(old, new), do: patch(place)
   end
 
   # When the items that stay have a new sequence, or no item stays, the list
@@ -58,7 +61,7 @@ defmodule Shop.Place do
 
     if stay == names(new) -- (names(new) -- stay) and (stay != [] or old == []),
       do: [Enum.map(removed, &template(&1, "")), items(name, old, new)],
-      else: template([list])
+      else: patch(list)
   end
 
   defp compare({:initial, _old}, {:initial, _new}), do: []
@@ -101,10 +104,6 @@ defmodule Shop.Place do
   defp shape({:initial, _parts}), do: ""
   defp shape(parts) when is_list(parts), do: Enum.map(parts, &shape/1)
   defp shape(text), do: text
-
-  defp template(places) do
-    for {_kind, name, _content} = place <- places, do: template(name, to_html(place))
-  end
 
   defp template(name, html), do: [~s(<template for="#{name}">), html, "</template>"]
 

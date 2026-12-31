@@ -2,10 +2,10 @@
 
 A page can show each change at once, with no reload: a click of the user, and a
 change of a different user. This guide does it with a [handler](handlers.md), and
-with these parts of the HTML Standard and of the WebSockets Standard:
+with these parts of the Web Standards:
 
 * a usual `<form>`, `<a>`, or `<button command>` makes each event;
-* a WebSocket carries the events and the answers;
+* a WebSocket, or server-sent events, connects the page with the server;
 * a `<template for>` has the new HTML of one place of the page;
 * the event `navigate` of the Navigation API gives each link its URL, its entry in
   the history, and the button Back, with no reload.
@@ -14,21 +14,24 @@ You write a template, and a function that gives the new state for an event. The
 server makes the page again, compares it with the last one, and sends only the
 places that are different.
 
-The library has no function for this. The example has four small files that you
-can copy, and that you can change.
+The library has no function for this. The example has small files that you can copy,
+and that you can change.
 
 ```shell
 mix run examples/interactive_page.exs
 ```
 
-Open the page in two windows, and click in one of them.
+Open the page in two windows, and click in one of them. The command
+`mix run examples/interactive_page.exs 4000 events` starts the same page with
+server-sent events.
 
 | File in [`examples/interactive_page/`](https://github.com/sntran/web/tree/main/examples/interactive_page) | What it has |
 | --- | --- |
 | `place.ex` | The places of a page, and their comparison. Copy it. |
 | `html.ex` | An engine for EEx that escapes each value. Copy it. |
-| `live.ex` | The loop of a page on the server. Copy it. |
-| `live.js` | The script of the page. Copy it. |
+| `live.ex`, `live.js` | The page that a user sees, on the server and in the browser. Copy them. |
+| `live_socket.ex`, `live_socket.js` | The connection with a WebSocket. Copy this pair, or the next one. |
+| `live_events.ex`, `live_events.js` | The connection with server-sent events. |
 | `shop.ex` | The handler of the example, with its state and its events. |
 | `page.ex` | The templates of the example. |
 | `products.ex` | The data of the example. |
@@ -99,8 +102,8 @@ An event is a usual form. A button has the name of the action and its value:
 </form>
 ```
 
-The message of the socket is `more=3`, the same text as the body of a `POST`. One
-function gets each event and the state of the page, and gives the new state:
+The message to the server is `more=3`, the usual body of a `POST`. One function gets
+each event and the state of the page, and gives the new state:
 
 ```elixir
 # A change of the products, of each user: the page reads them again.
@@ -161,38 +164,84 @@ end
 
 A link is a usual `<a href="/products/3">`. The browser sends the event `navigate`
 before it loads a page, and `live.js` calls `event.intercept()` when the URL agrees
-with the pattern of the page. It then sends the URL through the socket, and the
-server sends the difference between the two pages. The browser does the other work:
-the URL, the history, the focus, and the scroll position.
+with the pattern of the page. It then asks the server for the page of this URL, and
+puts the difference in the page. The browser does the other work: the URL, the
+history, the focus, and the scroll position.
 
 A form with the method `GET` is a search. `live.js` sends it for each key, and the
 URL changes with no new entry in the history.
 
-## The loop of a page
+## A WebSocket or server sent events
 
-The page and its socket have the same URL:
-
-```elixir
-if socket?(request),
-  do: Live.open(request, event, live()),
-  else: html(state(url), 200)
-```
-
-`Live.open/3` accepts the socket, and runs a loop for each open page. The events of
-the loop come from two sources: the messages of the page, and the messages of a
-`BroadcastChannel`. The loop is an `Enum.reduce/3`, and its accumulator is the state
-of the page and its last HTML:
+The page and its connection have the same URL. The handler permits the two ways, and
+the page selects one with its script, `live_socket.js` or `live_events.js`:
 
 ```elixir
-state = options.change.(event, shown.state)
-page = options.page.(state)
-html = Place.changes(shown.page, page)
+cond do
+  Headers.get(request.headers, "upgrade") == "websocket" ->
+    LiveSocket.open(request, event, live())
+
+  Headers.get(request.headers, "accept") == "text/event-stream" ->
+    LiveEvents.open(request, live())
+
+  true ->
+    html(state(url), 200)
+end
 ```
+
+The templates, the state, the function `change/2`, and the comparison are the same.
+These are the differences:
+
+| | WebSocket | Server-sent events |
+| --- | --- | --- |
+| An event of the page | A message | A `POST` |
+| A link, and each key of a search | A message | A new stream of events |
+| The state of a page | In the loop of the page, and in the URL | Only in the URL |
+| The error of a form | A change of the page | The answer of the `POST` |
+| A lost connection | The script connects again | The browser connects again |
+| The server | A server of the guide [WebSockets](websockets.md) | Each server that Plug supports |
+| Open pages of one browser | No small limit | 6 for each site with HTTP/1.1 |
+| Processes and memory for each open page | 23, with 0.27 MB | 11, with 0.21 MB |
+| A click on this machine | 1.6 ms | 1.2 ms |
+
+Use the WebSocket for a page with many events, or with a state that is not in the
+URL. Use server-sent events when most changes come from the server, or when a proxy
+does not permit a WebSocket.
+
+A WebSocket has a loop for each open page. The loop is an `Enum.reduce/3` of the
+messages of the page and of a `BroadcastChannel`. Its accumulator is the state of the
+page and its last HTML:
+
+```elixir
+messages
+|> events(url, options.channel)
+|> Enum.reduce(nil, &handle(&1, &2, socket, options))
+```
+
+Server-sent events have only one direction: a page cannot send with them. The form is
+the other direction. `live_events.js` sends each form and each command as a usual
+`POST`, with the function `fetch`, and the change comes back in the stream of events.
+Two clicks are two requests, and a server can get the second one first. Thus the
+script sends each `POST` after the answer of the one before it. A socket keeps this
+sequence by itself.
+
+The stream is a `Web.Response` with text. Each event has the version of the page as
+its `id`:
+
+```text
+id: 2191152162.186450257
+data: {"html":"<template for=\"stock-1\">…</template>","version":"…"}
+```
+
+A server finds a page that went away only when it writes to it. Thus the stream has a
+comment each 15 seconds, as the HTML Standard recommends. A server that stops waits
+for its open streams: for Bandit, this is the option `:shutdown_timeout`, 15 seconds
+by default.
 
 ## The script of the page
 
-`live.js` sends the events and the URLs, and puts the HTML that comes back in the
-page. For this step, the method `streamAppendHTMLUnsafe` gives the HTML to the
+`live.js` gets the events and the URLs of the page, and puts the HTML that comes back
+in its places. For this step, the method `streamAppendHTMLUnsafe` gives the HTML to the
 parser of the browser, which knows `<template for>`. `innerHTML` cannot do this: it
 parses the HTML apart from the page, where the markers are not.
 
@@ -206,18 +255,18 @@ The example works in Chromium 158, Firefox 162, and WebKitGTK 2.52.
 
 ## With no script
 
-The page works with no script, and also before the socket is open: the browser then
+The page works with no script, and also before the connection is open: the browser then
 sends the form as a usual `POST`. The handler calls the same function `change/2`,
 and redirects to the page. A form with an error gives the full page with the status
-422. Only the commands with `--` need the script. With no socket, `live.js` sends
+422. Only the commands with `--` need the script. With no connection, `live.js` sends
 them as a `POST`, and loads the page again.
 
 ## A lost connection
 
-The state of a page must not be only in the loop: the loop stops with the
-connection. In the example, the product and the search are in the URL, and the
-products are in their own process. Thus a page that connects again continues, also
-after a new start of the server.
+The state of a page must not be only on the server: it stops with the connection. In
+the example, the product and the search are in the URL, and the products are in their
+own process. Thus a page that connects again continues, also after a new start of the
+server.
 
 A page can miss a change while it has no connection. Thus each message has the
 version of the page: a hash of its text. A page that connects again sends its URL
@@ -232,20 +281,23 @@ different, the server sends the places again, and the inputs keep their text.
   you put a URL in `href`, examine its scheme: `javascript:` starts a script.
 * **Examine each event.** A user can send each message, also one that no button of
   the page has. Examine the rights of the user for each event, and not only for the
-  page. The socket gets the cookies of the page in its request.
+  page. The socket gets the cookies only in its first request. A `POST` has them each
+  time.
 * **A fault closes the socket.** In the example, `more=text` raises an error in the
-  loop: the library reports it, the socket closes, and the page connects again.
+  loop: the library reports it, the socket closes, and the page connects again. With
+  server-sent events, only the `POST` fails, with the status 500.
 * **A different site cannot use the session.** The constructor of the socket
   examines the header field `Origin`: see
   [The origin of the page](websockets.md#the-origin-of-the-page). For a `POST`, the
-  example examines `Sec-Fetch-Site`.
+  example examines `Sec-Fetch-Site`. A page of a different site cannot read
+  server-sent events: the response has no field `Access-Control-Allow-Origin`.
 
 ## What the example does not have
 
 An input in a place that changes loses its text. Put the inputs outside such places,
 or in a small place that does not change.
 
-The loop makes the page again for each message of the channel. When many changes
+The server makes the page again for each message of the channel. When many changes
 come each second, send them to the channel together.
 
 The application selects its template engine: `html.ex` is short because it has only

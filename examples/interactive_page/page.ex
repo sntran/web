@@ -14,7 +14,7 @@ defmodule Shop.Page do
     <html lang="en">
       <meta charset="utf-8">
       <title><%= @title %></title>
-      <script type="module" src="/live.js"></script>
+      <script type="module" src="/<%= @script %>"></script>
       <main data-pages="<%= urls() %>" data-version="<%= version(@page) %>"><%= @page %></main>
     </html>
     """,
@@ -37,7 +37,7 @@ defmodule Shop.Page do
     <form method="post">
       <input name="name" aria-label="Name">
       <button name="action" value="add">Add</button>
-      <output><%= place "error", @error %></output>
+      <output><%= error(@error) %></output>
     </form>
     """,
     [:assigns],
@@ -88,10 +88,17 @@ defmodule Shop.Page do
 
   @doc "The full document for the first request."
   def html(state) do
-    document(title: title(state), page: page(state))
+    # The script is also the choice between the two files `live_socket.js` and
+    # `live_events.js`.
+    script = Application.get_env(:shop, :script, "live_socket.js")
+
+    document(script: script, title: title(state), page: page(state))
     |> Shop.HTML.to_html()
     |> IO.iodata_to_binary()
   end
+
+  @doc "The place for the error of a form."
+  def error(text), do: place("error", text)
 
   @doc "The page of a state."
   def page(state), do: place("page", content(state))

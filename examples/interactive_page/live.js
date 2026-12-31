@@ -1,26 +1,25 @@
-// The browser side of `live.ex`. It sends the forms, the commands, and the URLs of
-// the page through a WebSocket, and puts the HTML that comes back in the places of
-// the page.
+// The page in the browser: its forms, its commands, its URLs, and its places. The page
+// loads `live_socket.js` or `live_events.js`, the way to the server.
 
 const main = document.querySelector("main");
 const pages = window.navigation && new URLPattern({ pathname: main.dataset.pages });
 const waiting = [];
-let { version } = main.dataset, url = new URL(location);
-let socket, delay = 0, work = Promise.resolve();
+let { version } = main.dataset, url = new URL(location), work = Promise.resolve();
+let server;
 
-const connected = () => socket.readyState === WebSocket.OPEN;
-const show = () => socket.send(`${url.pathname}${url.search}#${version}`);
+// `server` has three functions: `connected()`, `send(body)` for a form or a command,
+// and `show(url, version)` for a URL.
+export const start = (way) => (server = way);
 
-function connect() {
-  socket = new WebSocket(url.pathname);
-  socket.onopen = () => (delay = 0, show());
-  socket.onmessage = ({ data }) => (work = work.then(() => receive(JSON.parse(data))));
-  socket.onclose = () => setTimeout(connect, (delay = Math.min(delay * 2 + 250, 10_000)));
-}
+// A message of the server. The messages change the page one after the other.
+export const receive = (message) => (work = work.then(() => change(message)));
 
-async function receive(message) {
+// Asks for the page of the URL, after the messages that came before.
+export const show = () => (work = work.then(() => server.show(url, version)));
+
+async function change(message) {
   await patch(message.html);
-  version = message.version;
+  version = message.version ?? version;
   document.title = main.querySelector("h1")?.textContent ?? document.title;
   if (message.url === url.pathname + url.search) waiting.splice(0).forEach((done) => done());
 }
@@ -28,9 +27,9 @@ async function receive(message) {
 // The fields of a form, with the button of the click. With no connection, the
 // browser sends the form as usual.
 document.addEventListener("submit", (event) => {
-  if (event.target.method !== "post" || !connected()) return;
+  if (event.target.method !== "post" || !server.connected()) return;
   event.preventDefault();
-  socket.send(new URLSearchParams(new FormData(event.target, event.submitter)));
+  server.send(new URLSearchParams(new FormData(event.target, event.submitter)));
 });
 
 // `<button command="--more" commandfor="stock" value="3">` sends the same message as
@@ -38,7 +37,7 @@ document.addEventListener("submit", (event) => {
 document.addEventListener("command", ({ command, source }) => {
   if (!command.startsWith("--")) return;
   const body = new URLSearchParams({ [command.slice(2)]: source.value });
-  if (connected()) socket.send(body);
+  if (server.connected()) server.send(body);
   else fetch(location, { method: "POST", body }).then(() => location.reload());
 }, true);
 
@@ -46,7 +45,7 @@ document.addEventListener("command", ({ command, source }) => {
 // and Forward. With no connection, or in a browser that does not have the event, the
 // browser loads the page as usual.
 window.navigation?.addEventListener("navigate", (event) => {
-  if (!connected() || !event.canIntercept || !pages.test(event.destination.url)) return;
+  if (!server.connected() || !event.canIntercept || !pages.test(event.destination.url)) return;
   if (event.navigationType === "reload" || event.hashChange) return;
   if (event.formData || event.downloadRequest !== null) return;
 
@@ -67,7 +66,7 @@ async function visit({ destination, signal }) {
 
 // A form with the method GET is a search: each key changes it, and the URL.
 document.addEventListener("input", ({ target: { form } }) => {
-  if (form?.method !== "get" || !connected()) return;
+  if (form?.method !== "get" || !server.connected()) return;
   const search = new URLSearchParams(new FormData(form));
   window.navigation?.navigate(`?${search}`, { history: "replace", info: "key" });
 });
@@ -124,5 +123,3 @@ function end(first) {
   }
   return first.parentNode.lastChild;
 }
-
-connect();

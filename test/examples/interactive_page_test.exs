@@ -7,7 +7,7 @@ defmodule Web.Examples.InteractivePageTest do
   alias Web.Test.BanditServer
   alias Web.Test.ReportForwarder
 
-  @files ~w(html place live products page shop)
+  @files ~w(html place live live_socket live_events products page shop)
   @directory Path.expand("../../examples/interactive_page", __DIR__)
 
   setup_all do
@@ -18,10 +18,15 @@ defmodule Web.Examples.InteractivePageTest do
   setup do
     start_supervised!({Module.concat(["Shop.Products"]), ["Green tea", "Black tea", "Coffee"]})
 
+    # An open stream of events holds the stop of the server for this time.
     server =
       start_supervised!(
         {BanditServer,
-         plug: {Web, Module.concat(["Shop"])}, ip: :loopback, port: 0, startup_log: false}
+         plug: {Web, Module.concat(["Shop"])},
+         ip: :loopback,
+         port: 0,
+         startup_log: false,
+         thousand_island_options: [shutdown_timeout: 100]}
       )
 
     {:ok, {_address, port}} = ThousandIsland.listener_info(server)
@@ -69,6 +74,30 @@ defmodule Web.Examples.InteractivePageTest do
     Web.WebSocket.send(socket, "#{path}##{version}")
     assert_receive {^tag, ^path, html}, 5000
     {socket, html}
+  end
+
+  # Opens the events of a page, as `live_events.js`. The messages come as in
+  # `connect/4`; the first one is the answer for the URL.
+  defp listen(url, tag, path, version) do
+    test = self()
+    mark = if path =~ "?", do: "&", else: "?"
+    source = Web.EventSource.new(Web.URL.new("#{path}#{mark}version=#{version}", url))
+
+    Web.EventSource.onmessage(source, fn event ->
+      message = JSON.decode!(event.data)
+      send(test, {tag, message["html"], {event.last_event_id, message["version"]}})
+    end)
+
+    assert_receive {^tag, html, {version, version}}, 5000
+    {source, html}
+  end
+
+  defp text(bytes), do: Web.TextDecoder.decode(Web.TextDecoder.new(), bytes)
+
+  defp version(url) do
+    {200, html} = get(url)
+    [_, version] = Regex.run(~r/data-version="([\d.]+)"/, html)
+    version
   end
 
   defp stock(name, count),
@@ -292,6 +321,98 @@ defmodule Web.Examples.InteractivePageTest do
     end
   end
 
+  test "with events, a click is a POST, and each page gets the change", %{url: url} do
+    {_source, ""} = listen(url, :events, "/products", version(url))
+    {_socket, ""} = open(url, :socket)
+    {_product, ""} = listen(url, :product, "/products/3", version(url <> "/3"))
+
+    json = %{"accept" => "application/json"}
+    assert {200, answer} = post(url, "more=3", json)
+    assert JSON.decode!(answer) == %{"html" => stock("error", "")}
+    changed = stock("stock-3", 6)
+    assert_receive {:events, ^changed, {version, version}}, 5000
+    assert version == version(url)
+    assert_receive {:socket, ^changed}, 5000
+    assert_receive {:product, html, _version}, 5000
+    assert html == stock("stock", 6)
+
+    # The error is only in the answer.
+    assert {200, answer} = post(url, "action=add&name=", json)
+    assert JSON.decode!(answer) == %{"html" => stock("error", "Write a name.")}
+    assert {200, _answer} = post(url, "less=3", json)
+    changed = stock("stock-3", 5)
+    assert_receive {:events, ^changed, _version}, 5000
+  end
+
+  test "with events, a page gets the places when its version is different", %{url: url} do
+    old = version(url)
+    {303, _body} = post(url, "more=1")
+    {_source, html} = listen(url, :old, "/products?q=green", old)
+    assert ~s(<template for="rows"><?start name="rows"><?start name="row-1">) <> _ = html
+    refute html =~ "Coffee"
+    assert {_source, "<template for=\"page\">" <> _} = listen(url, :other, "/products/1", old)
+
+    # The browser connects again with the first URL, and the `id` of the last event.
+    headers = %{"accept" => "text/event-stream", "last-event-id" => version(url)}
+    response = Web.await(Web.fetch(url <> "?version=" <> old, headers: headers))
+    assert Web.Headers.get(response.headers, "content-type") == "text/event-stream"
+    reader = Web.ReadableStream.get_reader(response.body)
+    %{value: event} = Web.await(Web.ReadableStreamDefaultReader.read(reader))
+    assert ["id: " <> id, "data: " <> data, "", ""] = String.split(text(event), "\n")
+    assert JSON.decode!(data) == %{"html" => "", "version" => id}
+  end
+
+  test "with events, a comment comes while nothing changes, until the page goes away" do
+    before = channels()
+    [events, page] = for name <- ["LiveEvents", "Page"], do: Module.concat(["Shop", name])
+    state = %{id: nil, q: "", error: ""}
+
+    options = %{
+      state: fn _url -> state end,
+      change: fn _message, state -> state end,
+      page: &page.page/1,
+      channel: "products",
+      ping: 5
+    }
+
+    response = events.open(Web.Request.new("http://localhost/products"), options)
+    reader = Web.ReadableStream.get_reader(response.body)
+    read = fn -> Web.await(Web.ReadableStreamDefaultReader.read(reader)).value end
+    assert "id: " <> _ = read.()
+    # A message with no change of the page gives no event.
+    Module.concat(["Shop.Products"]).delete(9)
+    for _ <- 1..3, do: assert(read.() == ": ping\n\n")
+
+    assert [channel] = channels() -- before
+    monitor = Process.monitor(channel)
+    Web.await(Web.ReadableStreamDefaultReader.cancel(reader))
+    assert_receive {:DOWN, ^monitor, :process, ^channel, _reason}, 2000
+  end
+
+  # The processes of the open channels.
+  defp channels do
+    for pid <- Process.list(),
+        {:dictionary, dictionary} <- [Process.info(pid, :dictionary)],
+        {Web.Internal.BroadcastChannel, _, _} <- [dictionary[:"$initial_call"]],
+        do: pid
+  end
+
+  test "the page has the script of the setting, and the handler has each script", %{url: url} do
+    on_exit(fn -> Application.delete_env(:shop, :script) end)
+
+    for name <- ["live_socket.js", "live_events.js"] do
+      Application.put_env(:shop, :script, name)
+      assert {200, html} = get(url)
+      assert html =~ ~s(<script type="module" src="/#{name}"></script>)
+      assert {200, script} = get(Web.URL.new("/" <> name, url))
+      assert script =~ ~s(from "./live.js";)
+    end
+
+    assert {200, script} = get(Web.URL.new("/live.js", url))
+    assert script =~ "export const receive"
+    assert {404, _} = get(Web.URL.new("/live.ex", url))
+  end
+
   @tag :capture_log
   test "a bad message closes the socket: the page can connect again", %{url: url} do
     id = ReportForwarder.attach(self())
@@ -303,5 +424,8 @@ defmodule Web.Examples.InteractivePageTest do
     assert_receive {:report, %{reason: %ArgumentError{}}, _metadata}, 5000
 
     {_two, ""} = open(url, :two)
+
+    # A bad form fails alone.
+    assert {500, _body} = post(url, "more=text")
   end
 end

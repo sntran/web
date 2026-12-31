@@ -1,12 +1,17 @@
 defmodule Shop do
-  @moduledoc "The handler: the pages, their forms, their WebSocket, and their script."
+  @moduledoc """
+  The handler: the pages, their forms, their WebSocket or their server-sent events,
+  and their scripts.
+  """
 
   use Web
 
-  alias Shop.{Live, Page, Products}
+  alias Shop.{LiveEvents, LiveSocket, Page, Place, Products}
 
-  @external_resource script = Path.join(__DIR__, "live.js")
-  @script Elixir.File.read!(script)
+  @scripts (for name <- ["live.js", "live_socket.js", "live_events.js"], into: %{} do
+              @external_resource path = Path.join(__DIR__, name)
+              {"/" <> name, Elixir.File.read!(path)}
+            end)
 
   # The page has the same pattern, for `live.js`.
   @pages URLPattern.new(%{pathname: Page.urls()})
@@ -16,13 +21,11 @@ defmodule Shop do
     url = URL.new(Request.url(request))
 
     case {request.method, URL.pathname(url), URLPattern.test(@pages, url)} do
-      {"GET", "/live.js", _page} ->
-        Response.new(@script, headers: %{"content-type" => "text/javascript"})
+      {"GET", script, _page} when is_map_key(@scripts, script) ->
+        Response.new(@scripts[script], headers: %{"content-type" => "text/javascript"})
 
       {"GET", _path, true} ->
-        if socket?(request),
-          do: Live.open(request, event, live()),
-          else: html(state(url), 200)
+        open(request, event, url)
 
       {"POST", _path, true} ->
         if same_site?(request),
@@ -31,6 +34,20 @@ defmodule Shop do
 
       _other ->
         Response.new("Not Found", status: 404)
+    end
+  end
+
+  # The page, its WebSocket, and its server-sent events have the same URL.
+  defp open(request, event, url) do
+    cond do
+      Headers.get(request.headers, "upgrade") == "websocket" ->
+        LiveSocket.open(request, event, live())
+
+      Headers.get(request.headers, "accept") == "text/event-stream" ->
+        LiveEvents.open(request, live())
+
+      true ->
+        html(state(url), 200)
     end
   end
 
@@ -59,11 +76,23 @@ defmodule Shop do
 
   defp id(text), do: String.to_integer(text)
 
-  # With no script, the browser sends the form as usual, and gets the full page.
+  # `live_events.js` sends the event of a page as a `POST`. The stream of the page
+  # has the changes of the products, and the answer has the error of the form. With
+  # no script, the browser sends the form as usual, and gets the full page.
   defp submit(request, state) do
-    case change(Live.form(await(Request.text(request))), state) do
-      %{error: ""} -> Response.redirect(Request.url(request), 303)
-      state -> html(state, 422)
+    form = Map.new(URLSearchParams.new(await(Request.text(request))))
+    state = change(form, state)
+
+    cond do
+      Headers.get(request.headers, "accept") == "application/json" ->
+        html = Place.patch(Page.error(state.error))
+        Response.json(%{html: IO.iodata_to_binary(html)})
+
+      state.error == "" ->
+        Response.redirect(Request.url(request), 303)
+
+      true ->
+        html(state, 422)
     end
   end
 
@@ -74,10 +103,9 @@ defmodule Shop do
     )
   end
 
-  defp socket?(request), do: Headers.get(request.headers, "upgrade") == "websocket"
-
   # A page of a different site cannot send a form with the cookies of the user.
-  # For the socket, `WebSocketStream.new/1` has its own check of the origin.
+  # `WebSocketStream.new/1` has its own check of the origin, and a page of a
+  # different site cannot read server-sent events.
   defp same_site?(request),
     do: Headers.get(request.headers, "sec-fetch-site") in [nil, "same-origin"]
 end

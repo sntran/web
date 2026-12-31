@@ -858,6 +858,9 @@ defmodule Web.Promise do
       # A detached executor can continue after the owner stops. Thus it owns
       # the promises that it makes.
       if not init.detached?, do: put_owner(init.owner)
+      # The executor acts for the global object of its caller: the response of a
+      # `Web.fetch/2` in it is a task of the same event loop.
+      if init.host, do: EventLoop.enter(init.host)
       resolve = settle_fun(cell_pid, token, :fulfilled)
       reject = settle_fun(cell_pid, token, :rejected)
 

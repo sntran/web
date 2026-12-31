@@ -575,6 +575,31 @@ defmodule Web.EventLoopTest do
       assert_receive {:event_stream_closed, ^conn}
     end
 
+    test "a fetch in a promise is a task of the same event loop", %{fetch_url: url} do
+      cache = Web.await(Web.CacheStorage.open("event loop"))
+      controller = Web.AbortController.new()
+      request = Web.Request.new(url, signal: controller.signal)
+
+      promise = Web.Cache.add(cache, request)
+      assert_receive {:event_stream_request, conn, _request}
+      :ok = EventStreamServer.reply(conn, 200, [], "data")
+      assert_receive {:web_task, fetch}
+      # The response came, and its task waits: an abort comes first.
+      :ok = Web.AbortController.abort(controller)
+      assert {:rejected, %Web.DOMException{name: "AbortError"}} = outcome(promise)
+      assert run(fetch) == 0
+      assert Web.await(Web.Cache.keys(cache)) == []
+
+      promise = Web.Cache.add(cache, url)
+      assert_receive {:event_stream_request, conn, _request}
+      :ok = EventStreamServer.reply(conn, 200, [], "data")
+      assert_receive {:web_task, fetch}
+      assert inspect(promise) == "#Web.Promise<pending>"
+      assert run(fetch) == 0
+      assert outcome(promise) == {:fulfilled, nil}
+      assert [%Web.Request{}] = Web.await(Web.Cache.keys(cache))
+    end
+
     test "the stop of the owner while the task waits stops the request", %{fetch_url: url} do
       {holder, promise, conn} = held_fetch(url)
       request = promise.pid

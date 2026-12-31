@@ -26,7 +26,8 @@ defmodule Web.Internal.EventLoop do
   # it with `host/0`: one look-up in the process dictionary. The engine
   # then acts for the same global object (an object that a listener makes
   # gets the same event loop), and gives each of its tasks to the event
-  # loop. A `Web.WebSocketStream` has promises and streams, not events: it
+  # loop. The executor of a `Web.Promise` acts for the global object of its
+  # caller: for example, `Web.Cache.add/2` does its fetch in an executor. A `Web.WebSocketStream` has promises and streams, not events: it
   # uses no event loop.
   #
   # ## The protocol

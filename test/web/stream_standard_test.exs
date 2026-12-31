@@ -8,6 +8,7 @@ defmodule Web.StreamStandardTest do
   import Web.Test.Dynamic, only: [dynamic: 1]
 
   alias Web.ReadableStreamDefaultReader, as: Reader
+  alias Web.Test.Poll
   alias Web.Test.ScriptedIterator
   alias Web.TransformStreamDefaultController
   alias Web.WritableStreamDefaultWriter, as: Writer
@@ -1002,18 +1003,27 @@ defmodule Web.StreamStandardTest do
       assert Web.TestBytes.join(stream) == "bytes"
     end
 
+    # With the high water mark 0, the pull starts only for a read. The read takes
+    # the chunk, thus the close is complete before the failure.
     test "keeps a closed stream closed when its pull fails after the close" do
-      stream =
-        ReadableStream.new(%{
-          pull: fn controller ->
-            ReadableStreamDefaultController.enqueue(controller, :chunk)
-            ReadableStreamDefaultController.close(controller)
-            ReadableStreamDefaultController.enqueue(controller, :late)
-          end
-        })
+      stream = ReadableStream.new(close_and_fail(), high_water_mark: 0)
 
       assert Enum.to_list(stream) == [:chunk]
       assert ReadableStream.__get_slots__(stream.controller_pid).state == :closed
+    end
+
+    # With no read, the chunk stays in the queue. The stream is then "readable" until
+    # a read takes the chunk, also after the close: the failure errors it.
+    test "errors a stream whose pull fails after the close, with a chunk in the queue" do
+      stream = ReadableStream.new(close_and_fail())
+
+      Poll.eventually(fn ->
+        ReadableStream.__get_slots__(stream.controller_pid).state == :errored
+      end)
+
+      assert_raise TypeError, "Cannot enqueue a chunk: the stream is closed.", fn ->
+        Enum.to_list(stream)
+      end
     end
 
     test "gives the desired size 0 after a close, and nil after an error" do
@@ -1025,6 +1035,17 @@ defmodule Web.StreamStandardTest do
       ReadableStream.error(errored.controller_pid, :failed)
       assert ReadableStream.get_desired_size(errored.controller_pid) == nil
     end
+  end
+
+  # A source that closes the stream in its pull, and then fails.
+  defp close_and_fail do
+    %{
+      pull: fn controller ->
+        ReadableStreamDefaultController.enqueue(controller, :chunk)
+        ReadableStreamDefaultController.close(controller)
+        ReadableStreamDefaultController.enqueue(controller, :late)
+      end
+    }
   end
 
   describe "an optional reason" do

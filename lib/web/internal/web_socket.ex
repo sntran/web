@@ -1304,6 +1304,8 @@ defmodule Web.Internal.WebSocket do
   # wait at once: the client sent them before its close frame. The readable
   # stream of a `Web.WebSocketStream` keeps them in its queue, after its close
   # also. Then the engine waits for the stop of the process of the server.
+  # The close frame of the client can also come after the close frame of the
+  # server.
   defp ended(state, messages, cause) do
     state =
       Enum.reduce(messages, state, fn {:message, opcode, data}, state ->
@@ -1312,8 +1314,8 @@ defmodule Web.Internal.WebSocket do
 
     case cause do
       # The server sends its close frame, when it did not send one.
-      :remote ->
-        %{closing(state) | received_close: {1005, ""}, sent_close: true}
+      {:remote, code, reason} ->
+        %{closing(state) | received_close: {code, reason}, sent_close: true}
         |> start_timer(:linger, @linger)
 
       {:local, _code} when not state.sent_close ->

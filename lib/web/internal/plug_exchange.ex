@@ -19,6 +19,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     alias Web.Internal.Address
     alias Web.Internal.FetchEvent
     alias Web.Internal.WebSocket.Accept
+    alias Web.Internal.WebSocket.Cowboy
     alias Web.Internal.WebSocket.Server
     alias Web.ReadableStream
     alias Web.TypeError
@@ -38,7 +39,7 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     # The adapters of the servers that call the callbacks of the behaviour
     # `WebSock` after `Plug.Conn.upgrade_adapter/3`. Cowboy has different
-    # callbacks.
+    # callbacks: see `Web.Internal.WebSocket.Cowboy`.
     @web_sock_adapters [Bandit.Adapter, Plug.Adapters.Test.Conn]
 
     @read_before "A plug before the plug Web read the body of the request, for example " <>
@@ -248,32 +249,43 @@ if Code.ensure_loaded?(Plug.Conn) do
     defp take_next(s), do: {:next, s}
 
     # The handler gave a WebSocket of the request. The server sends the
-    # response 101 after the return of the plug, and then C runs the
-    # callbacks of `Web.Internal.WebSocket.Server`: the exchange continues
-    # until the end of the connection. When the server cannot do the upgrade,
-    # C tells the engine of the socket: C can continue with the next request
-    # of the connection, thus its stop does not tell it.
+    # response 101 after the return of the plug, and then the process of the
+    # connection runs the callbacks of `Web.Internal.WebSocket.Server`: the
+    # exchange continues until the end of the connection. When the server
+    # cannot do the upgrade, C tells the engine of the socket: C can continue
+    # with the next request of the connection, thus its stop does not tell it.
+    # See `tla/WebSocketUpgrade.tla`.
     defp take_upgrade(s, upgrade) do
       state = Server.new(upgrade, s.event)
+      {pid, arguments} = callbacks!(s.conn.adapter, state)
 
-      s.conn
-      |> web_sock!()
-      |> put_protocol(upgrade.protocol)
-      |> Conn.upgrade_adapter(:websocket, {Server, state, Server.options(state)})
+      {pid,
+       s.conn
+       |> put_protocol(upgrade.protocol)
+       |> Conn.upgrade_adapter(:websocket, arguments)}
     catch
       kind, reason ->
         send(upgrade.engine, {upgrade.ref, :failed})
         {:raise, s, kind, reason, __STACKTRACE__}
     else
-      conn -> {:upgrade, %{s | conn: conn}}
+      {pid, conn} ->
+        FetchEvent.upgraded(s.event, upgrade.engine)
+        send(upgrade.engine, {upgrade.ref, {:upgrade, pid}})
+        {:upgrade, %{s | conn: conn}}
     end
 
-    defp web_sock!(%Conn{adapter: {adapter, _state}} = conn) when adapter in @web_sock_adapters,
-      do: conn
+    # The process of the connection, and the callbacks for the server.
+    defp callbacks!({adapter, _state}, state) when adapter in @web_sock_adapters,
+      do: {self(), {Server, state, Server.options(state)}}
 
-    defp web_sock!(%Conn{adapter: {adapter, _state}}) do
+    # Cowboy runs a plug in a process of the request. The field `:pid` is the
+    # process of the connection.
+    defp callbacks!({Plug.Cowboy.Conn, %{pid: pid}}, state),
+      do: {pid, {Cowboy, state, Cowboy.options(state)}}
+
+    defp callbacks!({adapter, _state}, _server) do
       raise TypeError,
-            "A handler can accept a WebSocket only with the server Bandit, " <>
+            "A handler can accept a WebSocket only with the servers Bandit and Cowboy, " <>
               "got the adapter: #{inspect(adapter)}."
     end
 
@@ -452,7 +464,7 @@ if Code.ensure_loaded?(Plug.Conn) do
       Conn.halt(s.conn)
     end
 
-    # The exchange ends with the WebSocket.
+    # The exchange ends with the WebSocket: see `take_upgrade/2`.
     defp finish({:upgrade, s}), do: Conn.halt(s.conn)
 
     defp finish({:next, s}) do

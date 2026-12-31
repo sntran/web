@@ -70,6 +70,28 @@ defmodule Web.Internal.WebSocket.Deflate do
   @spec offer() :: String.t()
   def offer, do: @offer
 
+  @doc """
+  TRUE when the value of the header `Sec-WebSocket-Extensions` of a request
+  is a list of extensions (RFC 6455, section 9.1).
+  """
+  @spec valid_offer?(String.t()) :: boolean()
+  def valid_offer?(value) do
+    case elements(value) do
+      [] -> false
+      elements -> Enum.all?(elements, &valid_extension?/1)
+    end
+  end
+
+  defp valid_extension?(element) do
+    [name | params] = element |> :binary.split(";", [:global]) |> Enum.map(&trim/1)
+    Ascii.token?(name) and Enum.all?(params, &valid_param?/1)
+  end
+
+  defp valid_param?(param) do
+    {name, value} = split_param(param)
+    Ascii.token?(name) and value != :bad
+  end
+
   # ---------------------------------------------------------------------------
   # The negotiation
   # ---------------------------------------------------------------------------
@@ -82,16 +104,19 @@ defmodule Web.Internal.WebSocket.Deflate do
   def negotiate(nil), do: {:ok, nil}
 
   def negotiate(value) do
-    elements =
-      for element <- :binary.split(value, ",", [:global]),
-          element = trim(element),
-          element != "",
-          do: element
-
-    case elements do
+    case elements(value) do
       [element] -> extension(element)
       _none_or_more -> :error
     end
+  end
+
+  # The elements of a list. A comma or a semicolon in a quoted string is not
+  # valid: its text has the form of a token.
+  defp elements(value) do
+    for element <- :binary.split(value, ",", [:global]),
+        element = trim(element),
+        element != "",
+        do: element
   end
 
   defp extension(element) do
@@ -123,6 +148,8 @@ defmodule Web.Internal.WebSocket.Deflate do
     end
   end
 
+  # White space is permitted at the "=": RFC 6455, section 9.1, uses the rule
+  # "implied *LWS" of RFC 2616.
   defp split_param(param) do
     case :binary.split(param, "=") do
       [name] -> {name, nil}

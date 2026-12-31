@@ -128,8 +128,13 @@ end
 children = [{Bandit, plug: {Web, MyApp}, port: 4000}]
 ```
 
-The server must be Bandit, with HTTP/1.1. For a different server, the plug
-raises an error.
+The server must be Bandit or Cowboy, with HTTP/1.1. For a different server, the
+plug raises an error. With Cowboy, add `plug_cowboy` to your dependencies, and
+start the server with this line:
+
+```elixir
+children = [{Plug.Cowboy, scheme: :http, plug: {Web, MyApp}, options: [port: 4000]}]
+```
 
 ### The opening handshake
 
@@ -149,7 +154,7 @@ does not catch the error, the client gets this response:
 | The request | The error | The response |
 | --- | --- | --- |
 | It does not ask for a WebSocket, or it asks for a different version. | `Web.TypeError` | 426, with `Upgrade: websocket` |
-| Its key or its list of subprotocols is not valid. | `Web.TypeError` | 400 |
+| Its key, its list of subprotocols, or its list of extensions is not valid. | `Web.TypeError` | 400 |
 | It comes from a page of a different origin. | `Web.DOMException` with the name `"SecurityError"` | 403 |
 
 ### The origin of the page
@@ -235,9 +240,14 @@ not take them.
 
 ### The close
 
-Bandit does not tell the status code and the reason of the close frame of the
-client: the event `close` has the code 1005 (no status code), and `was_clean` is
-`true`. After `WebSocket.close(socket, code)`, the event has your code.
+When the client closes the socket, the event `close` has `was_clean` with the
+value `true`. With Cowboy, it also has the status code and the reason of the
+client. Bandit does not tell them: the code is 1005 (no status code).
+
+After `WebSocket.close(socket, code)`, the server waits for the close frame of
+the client, and the event has the code of that frame: a client sends your code
+back. `was_clean` is `true` then, and the client got all your messages. With no
+answer, the code is 1006, and `was_clean` is `false`.
 `WebSocket.close(socket)` with no code sends 1000.
 
 The process of the handler stays until the connection closed, and it is the

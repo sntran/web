@@ -2,8 +2,8 @@ defmodule Web.WebSocketServerTest do
   # A WebSocket that a handler accepts: `Web.WebSocket.new/2` and
   # `Web.WebSocketStream.new/2` with the request of the handler. See
   # `tla/WebSocketServer.tla`. `Web.Test.WebSock` is the process of the
-  # connection: a test controls each step of it. The last tests use Bandit
-  # and the WebSocket client of the library.
+  # connection: a test controls each step of it. The tests with a true HTTP
+  # server are in `web_socket_http_server_test.exs`.
   #
   # The tests change settings of the application, thus they do not run at the
   # same time as other tests.
@@ -12,8 +12,8 @@ defmodule Web.WebSocketServerTest do
   use Web
 
   import ExUnit.CaptureLog
+  import Web.Test.SocketHandlers
 
-  alias Web.Internal.WebSocket.Frame
   alias Web.Internal.WebSocket.Server
   alias Web.ReadableStreamDefaultReader, as: Reader
   alias Web.Test.BanditServer
@@ -35,38 +35,6 @@ defmodule Web.WebSocketServerTest do
         :error -> Application.delete_env(:web, key)
       end
     end)
-  end
-
-  # Sends each event of the socket to the test, as `{:event, type, event}`.
-  defp listen(socket, test) do
-    for type <- ["open", "message", "error", "close"] do
-      WebSocket.add_event_listener(socket, type, &send(test, {:event, type, &1}))
-    end
-
-    socket
-  end
-
-  # A handler that accepts a socket with the listeners of `listen/2`, and
-  # sends the test the socket, the engine, and its own process.
-  defp accept(protocols \\ []) do
-    test = self()
-
-    fn request, _event ->
-      socket = request |> WebSocket.new(protocols) |> listen(test)
-      send(test, {:handler, self(), socket, request})
-      socket
-    end
-  end
-
-  # A handler that accepts a stream.
-  defp accept_stream(options \\ []) do
-    test = self()
-
-    fn request, _event ->
-      stream = WebSocketStream.new(request, options)
-      send(test, {:handler, self(), stream, request})
-      stream
-    end
   end
 
   # An open connection of `handler`.
@@ -507,7 +475,7 @@ defmodule Web.WebSocketServerTest do
       handler = fn request, _event -> request |> WebSocket.new() |> listen(test) end
 
       for {change, module, text} <- [
-            {&PlugAdapter.conn(&1, []), Web.TypeError, "only with the server Bandit"},
+            {&PlugAdapter.conn(&1, []), Web.TypeError, "only with the servers Bandit and Cowboy"},
             {&not_supported/1, ArgumentError, "not supported"}
           ] do
         sock = WebSock.start(handler, conn: change)
@@ -519,11 +487,35 @@ defmodule Web.WebSocketServerTest do
       end
     end
 
-    # Bandit with the option `websocket_options: [enabled: false]`.
+    # As the next test, with an adapter that raises.
     defp not_supported(conn) do
       Plug.Conn.register_before_send(conn, fn _conn ->
         raise ArgumentError, "upgrade to websocket not supported by Bandit.Adapter"
       end)
+    end
+
+    test "Bandit does the upgrade for white space at the = of an extension" do
+      {_id, port} = BanditServer.serve({Web, accept()})
+      socket = tcp(port)
+      fields = [{"sec-websocket-extensions", "a; b = c"}]
+      :ok = :gen_tcp.send(socket, handshake(port, fields))
+      assert {"HTTP/1.1 101 " <> _head, ""} = response(socket)
+      assert_receive {:event, "open", _event}
+    end
+
+    test "Bandit without the upgrade gives the status 500, and the socket closes" do
+      options = [websocket_options: [enabled: false]]
+      {_id, port} = BanditServer.serve({Web, accept()}, options)
+      socket = tcp(port)
+
+      log =
+        capture_log(fn ->
+          :ok = :gen_tcp.send(socket, handshake(port))
+          assert {"HTTP/1.1 500 " <> _head, ""} = response(socket)
+          assert_receive {:event, "close", %{code: 1006}}
+        end)
+
+      assert log =~ "upgrade to websocket not supported"
     end
   end
 
@@ -622,9 +614,10 @@ defmodule Web.WebSocketServerTest do
         Map.new(options)
       )
 
-    {:ok, state} = Server.init(Server.new(upgrade, nil))
-    ref = upgrade.ref
-    assert_receive {:engine, {^ref, :open}}
+    event = %{w: engine, h: engine, exchange: make_ref()}
+    {:ok, state} = Server.init(Server.new(upgrade, event))
+    {ref, exchange, test} = {upgrade.ref, event.exchange, self()}
+    assert_receive {:engine, {^ref, {:opened, ^test, {^engine, ^exchange}}}}
     state
   end
 
@@ -1157,272 +1150,5 @@ defmodule Web.WebSocketServerTest do
     end
 
     Processes.assert_stopped(tracked)
-  end
-
-  describe "with Bandit" do
-    defp serve(handler, options \\ []) do
-      server =
-        start_supervised!(
-          {BanditServer, [plug: {Web, handler}, port: 0, startup_log: false] ++ options}
-        )
-
-      {:ok, {_address, port}} = ThousandIsland.listener_info(server)
-      port
-    end
-
-    test "the client of the library and a handler exchange messages" do
-      port = serve(accept(["chat.v2"]))
-      test = self()
-
-      client = WebSocket.new("ws://localhost:#{port}/chat", ["chat.v1", "chat.v2"])
-
-      for type <- ["open", "message", "close"],
-          do: WebSocket.add_event_listener(client, type, &send(test, {:client, type, &1}))
-
-      assert_receive {:client, "open", _event}
-      assert_receive {:event, "open", _event}
-      assert_receive {:handler, h, socket, _request}
-      monitors = Enum.map([h, socket.address], &Process.monitor/1)
-      assert WebSocket.protocol(client) == "chat.v2"
-      assert WebSocket.extensions(client) == ""
-
-      WebSocket.send(client, "é")
-      assert_receive {:event, "message", %{data: "é"}}
-      WebSocket.send(socket, "answer")
-      assert_receive {:client, "message", %{data: "answer"}}
-
-      WebSocket.close(socket, 3000, "end")
-      assert_receive {:client, "close", %{code: 3000, reason: "end", was_clean: true}}
-      assert_receive {:event, "close", %{code: 3000, was_clean: true}}
-      for monitor <- monitors, do: assert_receive({:DOWN, ^monitor, :process, _pid, _reason})
-    end
-
-    test "the client closes" do
-      port = serve(accept())
-      client = WebSocket.new("ws://localhost:#{port}/")
-      # The event of the server can come first.
-      test = self()
-      WebSocket.add_event_listener(client, "open", &send(test, {:client, &1}))
-      assert_receive {:client, _event}
-      WebSocket.close(client, 3000, "end")
-      assert_receive {:event, "close", %{code: 1005, reason: "", was_clean: true}}
-    end
-
-    # The bytes of an opening handshake.
-    defp request(port, fields \\ []) do
-      fields = Map.merge(WebSock.headers(), Map.new(fields))
-      lines = for {name, value} <- fields, do: [name, ": ", value, "\r\n"]
-      ["GET /chat HTTP/1.1\r\nhost: localhost:#{port}\r\n", lines, "\r\n"]
-    end
-
-    defp tcp(port) do
-      {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false])
-      socket
-    end
-
-    # The head and the body of a response.
-    defp response(socket, bytes \\ "") do
-      case String.split(bytes, "\r\n\r\n", parts: 2) do
-        [head, rest] ->
-          length =
-            case Regex.run(~r/content-length: (\d+)/, head) do
-              [_all, digits] -> String.to_integer(digits)
-              nil -> 0
-            end
-
-          if byte_size(rest) >= length, do: {head, rest}, else: more(socket, bytes)
-
-        _short ->
-          more(socket, bytes)
-      end
-    end
-
-    defp more(socket, bytes) do
-      {:ok, data} = :gen_tcp.recv(socket, 0, 5_000)
-      response(socket, bytes <> data)
-    end
-
-    test "a request that is refused leaves the connection open for the next one" do
-      port = serve(accept())
-      socket = tcp(port)
-
-      :ok = :gen_tcp.send(socket, request(port, [{"origin", "https://evil.example"}]))
-
-      assert {"HTTP/1.1 403 " <> _head, "The origin of the page is not permitted."} =
-               response(socket)
-
-      :ok = :gen_tcp.send(socket, request(port, [{"sec-websocket-version", "8"}]))
-      assert {"HTTP/1.1 426 " <> head, _body} = response(socket)
-      assert head =~ "sec-websocket-version: 13\r\n"
-
-      :ok = :gen_tcp.send(socket, request(port, [{"origin", "http://localhost:#{port}"}]))
-      assert {"HTTP/1.1 101 " <> _head, ""} = response(socket)
-      assert_receive {:event, "open", _event}
-
-      :ok = :gen_tcp.send(socket, Frame.encode(1, "text"))
-      assert_receive {:event, "message", %{data: "text"}}
-      :gen_tcp.close(socket)
-      assert_receive {:event, "close", %{code: 1006, was_clean: false}}
-    end
-
-    test "a frame that is not valid gives the event error" do
-      port = serve(accept())
-      socket = tcp(port)
-      :ok = :gen_tcp.send(socket, request(port))
-      assert {"HTTP/1.1 101 " <> _head, ""} = response(socket)
-      assert_receive {:event, "open", _event}
-
-      log =
-        capture_log(fn ->
-          # A text frame with bytes that are not UTF-8.
-          :ok = :gen_tcp.send(socket, <<1::1, 0::3, 1::4, 1::1, 1::7, 0::32, 255>>)
-          assert_receive {:event, "error", _event}
-          assert_receive {:event, "close", %{code: 1006}}
-        end)
-
-      assert {:ok, <<0x88, 2, 1007::16>>} = :gen_tcp.recv(socket, 4, 5_000)
-      refute log =~ "FunctionClauseError"
-    end
-
-    test "a message that is too large fails the connection at its header" do
-      set_env(:web_socket_max_message_size, 1000)
-
-      # One frame, and a message of two fragments. The bytes do not come.
-      for frames <- [
-            <<0x82, 0xFE, 2000::16, 0::32>>,
-            [
-              <<0x02, 0xFE, 900::16, 0::32>>,
-              bytes(900),
-              <<0x80, 0xFE, 900::16, 0::32>>,
-              bytes(900)
-            ]
-          ] do
-        port = serve(accept())
-        socket = tcp(port)
-        :ok = :gen_tcp.send(socket, request(port))
-        assert {"HTTP/1.1 101 " <> _head, ""} = response(socket)
-        assert_receive {:event, "open", _event}
-
-        capture_log(fn ->
-          :ok = :gen_tcp.send(socket, frames)
-          assert_receive {:event, "error", _event}
-          assert_receive {:event, "close", %{code: 1006, was_clean: false}}
-        end)
-
-        assert {:ok, <<0x88, 2, 1009::16>>} = :gen_tcp.recv(socket, 4, 5_000)
-      end
-    end
-
-    test "a client that gives no bytes gets a ping, and then the end" do
-      set_env(:web_socket_idle_timeout, 200)
-      port = serve(accept())
-      socket = tcp(port)
-      :ok = :gen_tcp.send(socket, request(port))
-      assert {"HTTP/1.1 101 " <> _head, rest} = response(socket)
-      ping = rest <> if(rest == "", do: elem(:gen_tcp.recv(socket, 2, 5_000), 1), else: "")
-      assert <<0x89, 0, _more::binary>> = ping
-      assert_receive {:event, "close", %{code: 1006, was_clean: false}}
-    end
-
-    defp heap(pid), do: pid |> Process.info(:total_heap_size) |> elem(1)
-
-    test "the option of the idle time closes only the sockets of its handler" do
-      port = serve(handler: accept(), web_socket_idle_timeout: 200)
-      socket = tcp(port)
-      :ok = :gen_tcp.send(socket, request(port))
-      assert {"HTTP/1.1 101 " <> _head, _rest} = response(socket)
-      assert_receive {:event, "close", %{code: 1006, was_clean: false}}
-    end
-
-    # A process with a link to the process of the handler, such as a Task.
-    @tag :capture_log
-    test "a fault in a process of the handler gives the client the code 1011" do
-      test = self()
-
-      port =
-        serve(fn request, _event ->
-          socket = WebSocket.new(request)
-          game = spawn_link(fn -> receive do: (:fault -> raise("a fault of the game")) end)
-          WebSocket.onopen(socket, fn _event -> send(test, {:game, game}) end)
-        end)
-
-      client = WebSocket.new("ws://localhost:#{port}/")
-      WebSocket.add_event_listener(client, "close", &send(test, {:client, &1}))
-      assert_receive {:game, game}
-      send(game, :fault)
-      assert_receive {:client, %{code: 1011, reason: "", was_clean: true}}
-    end
-
-    # The size of the heap with no garbage.
-    defp live(pid) do
-      true = :erlang.garbage_collect(pid)
-      heap(pid)
-    end
-
-    # A connection waits most of the time. Each of its processes then keeps
-    # little more than its own data.
-    test "a connection that waits gives its garbage back" do
-      port = serve(accept())
-      socket = tcp(port)
-      :ok = :gen_tcp.send(socket, request(port))
-      assert {"HTTP/1.1 101 " <> _head, ""} = response(socket)
-      assert_receive {:event, "open", _event}
-      assert_receive {:handler, h, %{address: engine}, _request}
-
-      # The process of the handler waits until the end of the connection.
-      assert Poll.eventually(fn -> Process.info(h, :status) == {:status, :waiting} end)
-      assert heap(h) <= 2 * live(h)
-
-      # After some messages: the process of the connection when the client
-      # answers a ping, and the engine after a time with no message.
-      %{conn: %{socket: c, ref: ref}} = :sys.get_state(engine)
-      sizes = for pid <- [c, engine], do: {pid, live(pid)}
-
-      for number <- 1..50 do
-        text = "message #{number}"
-        :ok = :gen_tcp.send(socket, Frame.encode(1, text))
-        assert_receive {:event, "message", %{data: ^text}}
-      end
-
-      send(c, {ref, :ping})
-      assert {:ok, <<0x89, 0>>} = :gen_tcp.recv(socket, 2, 5_000)
-      :ok = :gen_tcp.send(socket, Frame.encode(10, ""))
-      for {pid, size} <- sizes, do: assert(Poll.eventually(fn -> heap(pid) <= 2 * size end))
-      :ok = :gen_tcp.send(socket, Frame.encode(1, "last"))
-      assert_receive {:event, "message", %{data: "last"}}
-    end
-
-    test "a server without the upgrade gives the status 500, and the socket closes" do
-      port = serve(accept(), websocket_options: [enabled: false])
-      socket = tcp(port)
-
-      log =
-        capture_log(fn ->
-          :ok = :gen_tcp.send(socket, request(port))
-          assert {"HTTP/1.1 500 " <> _head, ""} = response(socket)
-          assert_receive {:event, "close", %{code: 1006}}
-        end)
-
-      assert log =~ "upgrade to websocket not supported"
-    end
-
-    test "the stop of the server closes the socket" do
-      options = [plug: {Web, accept()}, port: 0, startup_log: false]
-      server = start_supervised!(Supervisor.child_spec({BanditServer, options}, id: :server))
-      {:ok, {_address, port}} = ThousandIsland.listener_info(server)
-      test = self()
-      client = WebSocket.new("ws://localhost:#{port}/")
-
-      for type <- ["open", "close"],
-          do: WebSocket.add_event_listener(client, type, &send(test, {:client, type, &1}))
-
-      assert_receive {:client, "open", _event}
-      assert_receive {:event, "open", _event}
-      :ok = stop_supervised(:server)
-      assert_receive {:event, "close", %{code: 1006, was_clean: false}}
-
-      # Bandit sends this code at its stop.
-      assert_receive {:client, "close", %{code: 1000, was_clean: true}}
-    end
   end
 end

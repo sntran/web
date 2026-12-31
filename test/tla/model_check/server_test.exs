@@ -206,6 +206,34 @@ defmodule Web.TLA.ModelCheck.ServerTest do
     end
   end
 
+  describe "WebSocketUpgrade" do
+    # With Bandit, the process of the connection runs the plug.
+    @one_process {"Moves = TRUE", "Moves = FALSE"}
+
+    test "the design has all its properties for each server" do
+      assert_holds(SpecModel.check("WebSocketUpgrade"))
+      assert_holds(SpecModel.check("WebSocketUpgrade", @one_process))
+    end
+
+    test "a socket that ends with the process of the plug is found" do
+      assert_violates(SpecModel.check("WebSocketUpgrade", bug("watch_plug")), "SocketLives")
+    end
+
+    test "an upgrade with no time limit is found: the server refuses it and tells nobody" do
+      assert_violates(SpecModel.check("WebSocketUpgrade", bug("no_time")), "ConnectionEnds")
+    end
+
+    test "a watcher that monitors the connection before the upgrade is found" do
+      result = SpecModel.check("WebSocketUpgrade", bug("watch_connection"), deadlock: false)
+      assert_violates(result, "ConnectionEnds")
+    end
+
+    test "a connection that tells the watcher itself is found: the notice can come late" do
+      result = SpecModel.check("WebSocketUpgrade", bug("server_tells_watcher"))
+      assert_violates(result, "CleanEnd")
+    end
+  end
+
   describe "WebSocketServer" do
     @no_reads {"Reads = TRUE", "Reads = FALSE"}
     @kill [{"Kill = FALSE", "Kill = TRUE"}, {"MaxMessages = 2", "MaxMessages = 1"}]

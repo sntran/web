@@ -137,16 +137,18 @@ defmodule Web.WebSocket do
 
     * The connection opens after the handler gave the socket. A handler that
       gives a different response closes the socket.
-    * The HTTP server must be Bandit, with HTTP/1.1.
+    * The HTTP server must be Bandit or Cowboy (with `Plug.Cowboy`), with
+      HTTP/1.1.
     * `protocol/1` is the first subprotocol of the client that is in
       `protocols`, or an empty string. There are no extensions.
     * `url/1` is the URL of the request, with `ws:` or `wss:`.
     * The holder of the socket is the process of the handler, which stays
       until the connection closed. When it stops before, the client gets the
       code 1011, or the code 1001 for a stop with the reason `:shutdown`.
-    * The server does not get the status code and the reason of the close
-      frame of the client: the event `close` has the code 1005. After
-      `close/3`, it has the code of `close/3`. `close/1` sends the code 1000.
+    * Bandit does not tell the status code and the reason of the close frame
+      of the client: the event `close` has the code 1005. After `close/3`, it
+      has the code of `close/3`. Cowboy tells them. `close/1` sends the code
+      1000.
     * The settings of a client have no effect, other than
       `web_socket_max_message_size`. The three settings with the prefix
       `web_socket_` are also options of the plug `Web`, for the sockets of

@@ -62,6 +62,19 @@ defmodule Web.Test.BanditServer do
     end
   end
 
+  @doc """
+  Starts a server under the supervisor of the test, and returns its id and its
+  port. The server listens on a free port. See `Web.Test.CowboyServer.serve/2`.
+  """
+  @spec serve({module(), term()}, keyword()) :: {term(), :inet.port_number()}
+  def serve(plug, options \\ []) do
+    id = {__MODULE__, make_ref()}
+    spec = child_spec([plug: plug, port: 0, startup_log: false] ++ options)
+    server = ExUnit.Callbacks.start_supervised!(%{spec | id: id})
+    {:ok, {_address, port}} = ThousandIsland.listener_info(server)
+    {id, port}
+  end
+
   @doc false
   # The handler of the telemetry event: it runs in the acceptor.
   def started(_event, _measurements, _metadata, tag), do: send(tag, {tag, self()})

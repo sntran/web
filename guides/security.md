@@ -31,7 +31,7 @@ Most limits have a safe default. These have none, or a large one:
 | A URL pattern of a person that you do not trust | `config :web, url_pattern_match_limit: steps` | [URLs and URL patterns](urls.md) |
 | The iterations of PBKDF2, and the length of its result | A check in your code. | [Cryptography](cryptography.md) |
 | The messages of a port or of a broadcast channel that wait | No limit: transfer a `ReadableStream` for backpressure. | [Messages](messages.md) |
-| A message of a WebSocket of a handler | `config :web, web_socket_max_message_size: bytes`. The default is 64 MiB. | [WebSockets](websockets.md) |
+| A message of a WebSocket of a handler | `config :web, web_socket_max_message_size: bytes`. The default is 64 MiB. The plug has an option with the same name, for one handler. | [WebSockets](websockets.md) |
 
 A broadcast channel trusts each connected node: see [Messages](messages.md).
 

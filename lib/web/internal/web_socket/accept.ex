@@ -34,7 +34,8 @@ defmodule Web.Internal.WebSocket.Accept do
   # not for each site to check the field `Origin` (section 10.2).
   #
   # The origin of the page must have the host and the port of the request,
-  # or be in the setting `:web_socket_origins`. A request with no `Origin`
+  # or be in the setting `:web_socket_origins`, or in the option of the plug
+  # with this name: see `Web.Application.web_socket/2`. A request with no `Origin`
   # does not come from a page: it passes. A proxy can end the TLS
   # connection: then the page has the scheme `https:`, and the server gets
   # `http:`. This passes. A page with the scheme `http:` and a request with
@@ -59,15 +60,21 @@ defmodule Web.Internal.WebSocket.Accept do
   @protocols "The field Sec-WebSocket-Protocol of the request is not valid."
 
   @origin "The page with the WebSocket has a different origin than the server. The setting " <>
-            ":web_socket_origins of :web permits an origin."
+            ":web_socket_origins of :web, or the option of the plug with this name, permits " <>
+            "an origin."
 
   @upgrade [{"connection", "Upgrade"}, {"upgrade", "websocket"}]
 
   @typedoc """
-  The exchange of the request, the process of the handler, and the
-  subprotocol, or an empty string.
+  The exchange of the request, the process of the handler, the options of the
+  plug for the WebSockets, and the subprotocol, or an empty string.
   """
-  @type handshake :: %{exchange: reference(), holder: pid(), protocol: String.t()}
+  @type handshake :: %{
+          exchange: reference(),
+          holder: pid(),
+          options: keyword(),
+          protocol: String.t()
+        }
 
   @doc """
   Checks the request, and selects the subprotocol: the first one of the
@@ -77,7 +84,7 @@ defmodule Web.Internal.WebSocket.Accept do
   @spec handshake!(Request.t(), [String.t()]) :: handshake()
   def handshake!(%Request{upgrade: nil}, _supported), do: raise(TypeError, @no_server)
 
-  def handshake!(%Request{upgrade: {exchange, version, holder}} = request, supported) do
+  def handshake!(%Request{upgrade: {exchange, version, holder, options}} = request, supported) do
     field = &Headers.get(request.headers, &1)
 
     unless version == :"HTTP/1.1" and request.method == "GET" and
@@ -87,9 +94,9 @@ defmodule Web.Internal.WebSocket.Accept do
     unless field.("sec-websocket-version") == "13", do: refuse!(:version, @version)
     unless key?(field.("sec-websocket-key")), do: refuse!(:key, @key)
     offered = protocols!(field.("sec-websocket-protocol"))
-    origin!(request.url, field.("origin"))
+    origin!(request.url, field.("origin"), options)
     protocol = Enum.find(offered, "", &(&1 in supported))
-    %{exchange: exchange, holder: holder, protocol: protocol}
+    %{exchange: exchange, holder: holder, options: options, protocol: protocol}
   end
 
   defp refuse!(reason, message),
@@ -130,8 +137,8 @@ defmodule Web.Internal.WebSocket.Accept do
     |> Ascii.trim_trailing(&(&1 in [?\s, ?\t]))
   end
 
-  defp origin!(url, origin) do
-    permitted = Web.Application.web_socket_origins()
+  defp origin!(url, origin, options) do
+    permitted = Web.Application.web_socket(:web_socket_origins, options)
 
     unless origin == nil or permitted == :all or origin in permitted or same_host?(origin, url),
       do: raise(DOMException, name: "SecurityError", message: @origin)

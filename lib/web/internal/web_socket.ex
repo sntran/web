@@ -125,7 +125,9 @@ defmodule Web.Internal.WebSocket do
   # engine fires no event and settles no promise. A connection that is not
   # established closes at once. An open connection starts the closing
   # handshake with no status code, as the section "Garbage collection"
-  # says, and the engine stops at the end of the handshake.
+  # says, and the engine stops at the end of the handshake. A socket that a
+  # handler accepted gives a status code: see
+  # `Web.Internal.WebSocket.Upgraded.stop_code/1`.
   #
   # ## The tasks
   #
@@ -191,9 +193,6 @@ defmodule Web.Internal.WebSocket do
   # and for the send of the close frame of a failure.
   @linger 2_000
 
-  # The largest size of a message from the server: 64 MiB.
-  @default_max_message_size 67_108_864
-
   # The time with no message after which the engine hibernates.
   @hibernate_after 1_000
 
@@ -238,8 +237,9 @@ defmodule Web.Internal.WebSocket do
           map() | nil
         ) :: {pid(), :atomics.atomics_ref()}
   def start_accepted(mode, url, protocols, handshake, promises \\ nil) do
-    limit = max_message_size!()
-    conn = Upgraded.new(handshake, Web.Application.web_socket_idle_timeout())
+    limit = Web.Application.web_socket(:web_socket_max_message_size, handshake.options)
+    idle = Web.Application.web_socket(:web_socket_idle_timeout, handshake.options)
+    conn = Upgraded.new(handshake, idle)
     start_engine(mode, url, protocols, handshake.holder, promises, limit, conn)
   end
 
@@ -272,17 +272,7 @@ defmodule Web.Internal.WebSocket do
   `:infinity`. Raises `ArgumentError` for a different value.
   """
   @spec max_message_size!() :: pos_integer() | :infinity
-  def max_message_size! do
-    case Application.get_env(:web, :web_socket_max_message_size, @default_max_message_size) do
-      size when (is_integer(size) and size > 0) or size == :infinity ->
-        size
-
-      size ->
-        raise ArgumentError,
-              "The setting :web_socket_max_message_size of :web must be a positive " <>
-                "integer or :infinity, got: #{inspect(size)}"
-    end
-  end
+  def max_message_size!, do: Web.Application.web_socket(:web_socket_max_message_size, [])
 
   @doc "The cells of a new socket."
   @spec cells() :: :atomics.atomics_ref()
@@ -745,14 +735,14 @@ defmodule Web.Internal.WebSocket do
   end
 
   # The holder stopped: see "The holder" above.
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{holder_monitor: ref} = state) do
-    holder_down(state)
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{holder_monitor: ref} = state) do
+    holder_down(state, reason)
   end
 
   # The event loop stopped: no task can run. The engine acts as for the
   # stop of the holder.
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{loop: %{monitor: ref}} = state) do
-    holder_down(state)
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{loop: %{monitor: ref}} = state) do
+    holder_down(state, reason)
   end
 
   def handle_info(message, %{conn: conn} = state) when conn != nil do
@@ -815,7 +805,7 @@ defmodule Web.Internal.WebSocket do
 
   # The engine fires no event after the stop of the holder: the tasks that
   # wait run at once, with no event. A task of the close stops the engine.
-  defp holder_down(state) do
+  defp holder_down(state, reason) do
     {tasks, loop} = EventLoop.drop(state.loop)
     state = Enum.reduce(tasks, %{state | holder?: false, loop: loop}, &run_task(&2, &1))
 
@@ -831,9 +821,13 @@ defmodule Web.Internal.WebSocket do
         {:noreply, state}
 
       true ->
-        finish(state |> start_closing("") |> process())
+        finish(state |> start_closing(stop_payload(state.conn, reason)) |> process())
     end
   end
+
+  # The payload of the close frame after the stop of the holder.
+  defp stop_payload(%Upgraded{}, reason), do: <<Upgraded.stop_code(reason)::16>>
+  defp stop_payload(_conn, _reason), do: ""
 
   # ---------------------------------------------------------------------------
   # The tasks

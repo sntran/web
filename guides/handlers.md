@@ -116,7 +116,9 @@ is a failure of the plug: the server sends the status 500, or the response of
 
 With no limit, `Request.json/1` and the other functions that read all the bytes
 keep a body of each size in memory. Give `:max_body_size` to the plug for a
-handler that uses them.
+handler that uses them. The other options of the plug are for the WebSockets of
+the handler: see [The settings of a
+handler](websockets.md#the-settings-of-a-handler).
 
 | Setting | Default | Use |
 |---|---|---|

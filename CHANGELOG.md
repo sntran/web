@@ -35,6 +35,11 @@ All notable changes to this project are documented in this file.
     message of the client also.
   - The setting `:web_socket_idle_timeout` closes a connection that gives no
     bytes: 60 seconds by default. The server sends pings.
+  - The settings `:web_socket_idle_timeout`, `:web_socket_max_message_size`, and
+    `:web_socket_origins` are also options of the plug `Web`, for the sockets of
+    one handler.
+  - When the process of the handler stops before the connection closed, the client
+    gets the code 1011, or 1001 for a stop with the reason `:shutdown`.
   - `tla/WebSocketServer.tla` is the design, with a `Bug` value for each rule.
 
 ### Changed
@@ -61,6 +66,11 @@ All notable changes to this project are documented in this file.
   the TCP connection directly after it, such as Bandit (RFC 6455, section 5.5.1).
   Before, the client read the end of the connection before its own close frame
   went, and the server got no close frame.
+- A request with `cache: "only-if-cached"` never goes to the network. Before, it
+  went to the server, because the library had no cache. With the setting
+  `:http_cache` off, each such request rejects with `Web.TypeError` and the cause
+  `:not_cached`, and so does a request with this mode that has a different method
+  than `GET` and `HEAD`, or the header field `Range`.
 - `Web.SubtleCrypto.import_key/5` accepts a JSON Web Key with text keys, thus a
   key from `Web.Response.json/1` needs no change. Before, the import failed with
   the `DataError` "The JWK has no member k". A member with a text key and an atom

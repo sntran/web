@@ -27,7 +27,8 @@ defmodule Web.Dispatcher.HTTP.Cache do
   #
   # The cache has only full responses of GET requests. A request with `Range`
   # goes to the network, and its response goes to the caller only. HTTP permits
-  # it: a cache is optional.
+  # it: a cache is optional. With the mode "only-if-cached", such a request has
+  # no stored response, and does not go to the network.
   #
   # ## The refresh
   #
@@ -83,18 +84,29 @@ defmodule Web.Dispatcher.HTTP.Cache do
   def select(%{url: %URL{}} = request, {_kind, _quota} = settings) do
     mode = mode(request)
 
-    if request.method in ["GET", "HEAD"] and mode != "no-store" and
-         not Headers.__has_lower__(request.headers, "range") do
-      directives = Rules.request_directives(request.headers)
-      plan = plan(request, settings, directives)
-      found = if reads?(plan, mode), do: find(plan)
-      found |> use(mode, directives) |> answer(found, plan)
-    else
-      network(if(request.method not in @safe_methods, do: {:unsafe, request.url}), nil)
+    cond do
+      request.method in ["GET", "HEAD"] and mode != "no-store" and
+          not Headers.__has_lower__(request.headers, "range") ->
+        directives = Rules.request_directives(request.headers)
+        plan = plan(request, settings, directives)
+        found = if reads?(plan, mode), do: find(plan)
+        found |> use(mode, directives) |> answer(found, plan)
+
+      mode == "only-if-cached" ->
+        {:error, :not_cached}
+
+      true ->
+        network(if(request.method not in @safe_methods, do: {:unsafe, request.url}), nil)
     end
   end
 
-  # With no cache. A request with no URL fails in the exchange.
+  # With no cache, there is no stored response: "If httpRequest's cache mode is
+  # "only-if-cached", then return a network error". The Standard changes the mode
+  # to "no-store" only for a request with no partition key, which is not the
+  # case here.
+  def select(%{cache: "only-if-cached"}, _settings), do: {:error, :not_cached}
+
+  # A request with no URL fails in the exchange.
   def select(_request, _settings), do: network(nil, nil)
 
   defp network(plan, headers) do

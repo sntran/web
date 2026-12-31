@@ -54,11 +54,13 @@ if Code.ensure_loaded?(Plug.Conn) do
     Returns the conn, halted, with its response sent. When the handler gives
     `nil`, returns the conn for the next plug.
 
-    `limit` is the largest number of bytes of the body of the request that
-    the handler can read, or `:infinity`. With the handler `nil`, the service
-    worker of the setting `:service_worker` gets the request.
+    `options` has `:max_body_size`, the largest number of bytes of the body of
+    the request that the handler can read, or `:infinity`, and `:web_socket`,
+    the options for the WebSockets: see `Web.Application.web_socket/2`. With the
+    handler `nil`, the service worker of the setting `:service_worker` gets the
+    request.
     """
-    def run(%Conn{} = conn, handler, limit) do
+    def run(%Conn{} = conn, handler, options) do
       handler = handler!(handler)
 
       if String.upcase(conn.method) in @forbidden_methods do
@@ -66,7 +68,7 @@ if Code.ensure_loaded?(Plug.Conn) do
       else
         case request_url(conn) do
           nil -> refuse(conn, 400)
-          url -> start(conn, handler, limit, url)
+          url -> start(conn, handler, options, url)
         end
       end
     end
@@ -126,13 +128,13 @@ if Code.ensure_loaded?(Plug.Conn) do
     # C
     # -------------------------------------------------------------------------
 
-    defp start(conn, {handler, context}, limit, url) do
+    defp start(conn, {handler, context}, options, url) do
       {init, conn} = request_init(conn, url)
 
       event =
         FetchEvent.start(%{
           handler: handler,
-          request: &request(init, &1, &2),
+          request: &request(init, options.web_socket, &1, &2),
           info: socket_info(conn),
           head: &{&1.status, Web.Headers.to_list(&1.headers)},
           context: context
@@ -148,7 +150,7 @@ if Code.ensure_loaded?(Plug.Conn) do
         # took, and the largest number. `:infinity` is larger than each
         # integer in the term order.
         size: 0,
-        limit: limit
+        limit: options.max_body_size
       }
       |> loop()
       |> finish()
@@ -560,7 +562,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     defp alpn(_conn), do: nil
 
     # The request for the handler, in H.
-    defp request(init, signal, keeper) do
+    defp request(init, web_socket, signal, keeper) do
       body = if init.body?, do: request_body(keeper)
       options = [method: init.method, headers: init.headers, signal: signal]
       options = if body, do: options ++ [body: body, duplex: "half"], else: options
@@ -569,7 +571,7 @@ if Code.ensure_loaded?(Plug.Conn) do
       %{
         request
         | headers: Web.Headers.__immutable__(request.headers),
-          upgrade: {elem(keeper, 1), init.http_version, self()}
+          upgrade: {elem(keeper, 1), init.http_version, self(), web_socket}
       }
     end
 

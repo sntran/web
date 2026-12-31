@@ -138,7 +138,11 @@ defmodule Web do
       `:service_worker`;
     * `:max_body_size` - the largest number of bytes of the body of a request
       that the handler can read. The default is `:infinity`. See "The size of
-      a body".
+      a body";
+    * `:web_socket_idle_timeout`, `:web_socket_max_message_size`, and
+      `:web_socket_origins` - the values for the WebSockets of this handler.
+      The default is the setting of `:web` with the same name: see
+      `Web.WebSocket`.
 
   For example:
 
@@ -494,14 +498,14 @@ defmodule Web do
 
     @doc """
     Returns the options of the plug, as `c:Plug.init/1`. The options are a
-    handler, or a keyword list with the options `:handler` and
-    `:max_body_size`. With no handler, the handler of the setting
-    `:service_worker` gets the requests. See "Handlers". Raises `ArgumentError`
-    for an option that is not valid.
+    handler, or a keyword list with the option `:handler` and the other options
+    in "Handlers". With no handler, the handler of the setting `:service_worker`
+    gets the requests. Raises `ArgumentError` for an option that is not valid.
     """
     @spec init(handler() | keyword()) :: handler() | keyword()
     def init(options) do
-      _checked = plug_options!(options)
+      {_handler, %{web_socket: web_socket}} = plug_options!(options)
+      for {key, _value} <- web_socket, do: Web.Application.web_socket(key, web_socket)
       options
     end
 
@@ -515,23 +519,33 @@ defmodule Web do
     """
     @spec call(Plug.Conn.t(), handler() | keyword()) :: Plug.Conn.t()
     def call(%Plug.Conn{} = conn, options) do
-      {handler, limit} = plug_options!(options)
-      PlugExchange.run(conn, handler, limit)
+      {handler, options} = plug_options!(options)
+      PlugExchange.run(conn, handler, options)
     end
 
-    # The handler, or `nil` when the options have none, and the largest size of
-    # the body of a request.
+    @web_socket_options [
+      :web_socket_idle_timeout,
+      :web_socket_max_message_size,
+      :web_socket_origins
+    ]
+
+    # The options with no list of options.
+    @plug_options %{max_body_size: :infinity, web_socket: []}
+
+    # The handler, or `nil` when the options have none, and the options of
+    # `Web.Internal.PlugExchange.run/3`.
     defp plug_options!(options) when is_list(options) do
-      options = Keyword.validate!(options, [:handler, max_body_size: :infinity])
+      known = [:handler, {:max_body_size, :infinity} | @web_socket_options]
+      options = Keyword.validate!(options, known)
       limit = options[:max_body_size]
 
-      {handler, :infinity} =
+      {handler, %{max_body_size: :infinity, web_socket: []}} =
         if Keyword.has_key?(options, :handler),
           do: plug_options!(options[:handler]),
-          else: {nil, :infinity}
+          else: {nil, @plug_options}
 
       if limit == :infinity or (is_integer(limit) and limit > 0) do
-        {handler, limit}
+        {handler, %{max_body_size: limit, web_socket: Keyword.take(options, @web_socket_options)}}
       else
         raise ArgumentError,
               "The option :max_body_size of the plug Web must be a positive integer or " <>
@@ -541,7 +555,7 @@ defmodule Web do
 
     defp plug_options!(handler)
          when (is_atom(handler) and handler not in [nil, true, false]) or is_function(handler, 2),
-         do: {handler, :infinity}
+         do: {handler, @plug_options}
 
     defp plug_options!(handler) do
       raise ArgumentError,

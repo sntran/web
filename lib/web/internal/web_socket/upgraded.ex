@@ -103,6 +103,17 @@ defmodule Web.Internal.WebSocket.Upgraded do
   defp detail(""), do: {1000, ""}
   defp detail(<<code::16, reason::binary>>), do: {code, reason}
 
+  @doc """
+  The status code for the client when the process of the handler, or the engine,
+  stopped before the end of the connection (RFC 6455, section 7.4.1). 1001 is
+  "going away", for a stop such as the end of the node. 1011 is an error of the
+  server: a page can then connect again.
+  """
+  @spec stop_code(term()) :: 1001 | 1011
+  def stop_code(reason) when reason in [:normal, :noproc, :shutdown], do: 1001
+  def stop_code({:shutdown, _reason}), do: 1001
+  def stop_code(_reason), do: 1011
+
   @doc "Asks for the next message."
   @spec read(t()) :: t()
   def read(conn) do

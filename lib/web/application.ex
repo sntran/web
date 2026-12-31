@@ -60,6 +60,14 @@ defmodule Web.Application do
   @default_cache_quota 67_108_864
   @default_http_cache_quota 67_108_864
   @default_http_protocols [:http1]
+
+  # The defaults of `web_socket/2`.
+  @web_socket_defaults %{
+    web_socket_idle_timeout: 60_000,
+    web_socket_max_message_size: 67_108_864,
+    web_socket_origins: []
+  }
+
   @http_protocols_key {__MODULE__, :http_protocols}
 
   @doc false
@@ -256,45 +264,52 @@ defmodule Web.Application do
   end
 
   @doc false
-  # The time with no bytes from the client that closes a WebSocket of a
-  # handler, in ms, from the setting `:web_socket_idle_timeout`: 60 s by
-  # default, or `:infinity`. See `Web.Internal.WebSocket.Server`. Raises
-  # `ArgumentError` for a value that is not a positive integer or
-  # `:infinity`.
-  @spec web_socket_idle_timeout() :: pos_integer() | :infinity
-  def web_socket_idle_timeout do
-    case Application.get_env(:web, :web_socket_idle_timeout, 60_000) do
-      time when (is_integer(time) and time > 0) or time == :infinity ->
-        time
+  # A setting of the WebSockets, for a socket with the options `options` of the
+  # plug `Web`: an option has the name of its setting, and has precedence. A
+  # socket of a client has no options.
+  #
+  #   * `:web_socket_idle_timeout`: the time with no bytes from the client that
+  #     closes a WebSocket of a handler, in ms, or `:infinity`. See
+  #     `Web.Internal.WebSocket.Server`;
+  #   * `:web_socket_max_message_size`: the largest message in bytes, or
+  #     `:infinity`. See `Web.Internal.WebSocket`;
+  #   * `:web_socket_origins`: the origins, other than the origin of the server,
+  #     whose pages can open a WebSocket of a handler: a list of serialized
+  #     origins, or `:all`. See `Web.Internal.WebSocket.Accept`.
+  #
+  # Raises `ArgumentError` for a different value. An entry such as
+  # `"https://example.com/"` is not an origin, and permits nothing.
+  @spec web_socket(atom(), keyword()) :: pos_integer() | :infinity | [String.t()] | :all
+  def web_socket(key, options) do
+    case Keyword.fetch(options, key) do
+      {:ok, value} ->
+        web_socket!(key, value, "option #{inspect(key)} of the plug Web")
 
-      time ->
-        raise ArgumentError,
-              "The setting :web_socket_idle_timeout of :web must be a positive integer or " <>
-                ":infinity, got: #{inspect(time)}"
+      :error ->
+        value = Application.get_env(:web, key, @web_socket_defaults[key])
+        web_socket!(key, value, "setting #{inspect(key)} of :web")
     end
   end
 
-  @doc false
-  # The origins, other than the origin of the server, whose pages can open a
-  # WebSocket of a handler, from the setting `:web_socket_origins`: a list of
-  # serialized origins, or `:all`. See `Web.Internal.WebSocket.Accept`.
-  # Raises `ArgumentError` for a different value: an entry such as
-  # `"https://example.com/"` is not an origin, and permits nothing.
-  @spec web_socket_origins() :: [String.t()] | :all
-  def web_socket_origins do
-    case Application.get_env(:web, :web_socket_origins, []) do
-      :all ->
-        :all
+  defp web_socket!(:web_socket_origins, :all, _place), do: :all
 
-      origins ->
-        if is_list(origins) and Enum.all?(origins, &origin?/1) do
-          origins
-        else
-          raise ArgumentError,
-                "The setting :web_socket_origins of :web must be :all, or a list of origins " <>
-                  "such as \"https://example.com\", got: #{inspect(origins)}"
-        end
+  defp web_socket!(:web_socket_origins, origins, place) do
+    if is_list(origins) and Enum.all?(origins, &origin?/1) do
+      origins
+    else
+      raise ArgumentError,
+            "The #{place} must be :all, or a list of origins such as " <>
+              "\"https://example.com\", got: #{inspect(origins)}"
     end
+  end
+
+  defp web_socket!(_key, value, _place)
+       when (is_integer(value) and value > 0) or value == :infinity,
+       do: value
+
+  defp web_socket!(_key, value, place) do
+    raise ArgumentError,
+          "The #{place} must be a positive integer or :infinity, got: #{inspect(value)}"
   end
 
   defp origin?("null"), do: true

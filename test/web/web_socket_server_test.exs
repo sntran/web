@@ -88,6 +88,10 @@ defmodule Web.WebSocketServerTest do
     }
   end
 
+  # Waits until the engine knows that the connection is open.
+  defp await_open(%{socket: %WebSocketStream{} = stream}), do: await(stream.opened)
+  defp await_open(_state), do: assert_receive({:event, "open", _event})
+
   # Each process of the connection stopped: C, H, and the engine.
   defp assert_ended(%{monitors: monitors}) do
     for monitor <- monitors, do: assert_receive({:DOWN, ^monitor, :process, _pid, _reason})
@@ -264,8 +268,9 @@ defmodule Web.WebSocketServerTest do
   # ---------------------------------------------------------------------------
 
   describe "the origin of the page" do
-    defp permitted?(url, origin) do
-      sock = WebSock.start(accept(), url: url, headers: [{"origin", origin}])
+    defp permitted?(url, origin, options \\ []) do
+      handler = [handler: accept()] ++ options
+      sock = WebSock.start(handler, url: url, headers: [{"origin", origin}])
       assert_receive {:sock, ^sock, {:conn, conn}}
 
       case conn do
@@ -348,6 +353,70 @@ defmodule Web.WebSocketServerTest do
       assert %DOMException{name: "SecurityError", message: message} = error
       assert message =~ ":web_socket_origins"
       refute message =~ "evil"
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # The options of the plug
+  # ---------------------------------------------------------------------------
+
+  describe "the options of the plug" do
+    # The options that the server gets for a socket of `handler`.
+    defp limits(handler) do
+      %{sock: sock} = state = open(handler)
+      assert_receive {:sock, ^sock, {:options, options}}
+      await_open(state)
+      WebSock.close(sock)
+      assert_ended(state)
+      {options[:timeout], options[:max_fragmented_message_size], options[:max_frame_size]}
+    end
+
+    test "each handler has its own idle time and largest message" do
+      set_env(:web_socket_idle_timeout, 50_000)
+
+      for accept <- [&accept/0, &accept_stream/0] do
+        assert limits(accept.()) == {50_000, 67_108_864, 67_108_878}
+        options = [web_socket_idle_timeout: 7_000, web_socket_max_message_size: 100]
+        assert limits([handler: accept.()] ++ options) == {7_000, 100, 114}
+        # An option has no effect on the other options.
+        assert limits(handler: accept.(), web_socket_max_message_size: :infinity) ==
+                 {50_000, 0, 0}
+      end
+    end
+
+    # A plug can give options that `Web.init/1` did not examine.
+    test "Web.call/2 takes the options of each request" do
+      test = self()
+
+      handler = fn request, _event ->
+        send(test, {:error, catch_error(WebSocket.new(request))})
+        Response.new("rescued")
+      end
+
+      for {key, value} <- [
+            web_socket_idle_timeout: 0,
+            web_socket_max_message_size: nil,
+            web_socket_origins: ["https://a.example/"]
+          ] do
+        conn = Plug.Test.conn(:get, "http://app.example/chat")
+        conn = Enum.reduce(WebSock.headers(), conn, &put_field/2)
+        assert Web.call(conn, [{:handler, handler}, {key, value}]).resp_body == "rescued"
+        assert_received {:error, %ArgumentError{message: message}}
+        assert message =~ "The option #{inspect(key)} of the plug Web must be"
+      end
+    end
+
+    defp put_field({name, value}, conn), do: Plug.Conn.put_req_header(conn, name, value)
+
+    test "the origins of the option have precedence over the setting" do
+      permitted? = &permitted?("http://app.example/", "https://other.example", &1)
+
+      refute permitted?.([])
+      assert permitted?.(web_socket_origins: ["https://other.example"])
+      assert permitted?.(web_socket_origins: :all)
+      set_env(:web_socket_origins, :all)
+      assert permitted?.([])
+      refute permitted?.(web_socket_origins: [])
     end
   end
 
@@ -952,14 +1021,22 @@ defmodule Web.WebSocketServerTest do
       assert_ended(state)
     end
 
-    test "the process of the handler stops: the client gets the code 1000" do
-      %{sock: sock, h: h} = state = open(accept())
-      assert_receive {:event, "open", _event}
-      Process.exit(h, :kill)
-      assert_receive {:sock, ^sock, {:close, {1000, ""}}}
-      WebSock.close(sock)
-      assert_ended(state)
-      refute_received {:event, "close", _event}
+    test "the process of the handler stops: the client gets the code of the reason" do
+      for {reason, code} <- [
+            {:kill, 1011},
+            {:a_fault, 1011},
+            {:shutdown, 1001},
+            {{:shutdown, :end_of_the_node}, 1001}
+          ],
+          handler <- [accept(), accept_stream()] do
+        %{sock: sock, h: h} = state = open(handler)
+        await_open(state)
+        Process.exit(h, reason)
+        assert_receive {:sock, ^sock, {:close, {^code, ""}}}
+        WebSock.close(sock)
+        assert_ended(state)
+        refute_received {:event, "close", _event}
+      end
     end
 
     test "the process of the connection stops: the event close comes" do
@@ -1248,6 +1325,33 @@ defmodule Web.WebSocketServerTest do
     end
 
     defp heap(pid), do: pid |> Process.info(:total_heap_size) |> elem(1)
+
+    test "the option of the idle time closes only the sockets of its handler" do
+      port = serve(handler: accept(), web_socket_idle_timeout: 200)
+      socket = tcp(port)
+      :ok = :gen_tcp.send(socket, request(port))
+      assert {"HTTP/1.1 101 " <> _head, _rest} = response(socket)
+      assert_receive {:event, "close", %{code: 1006, was_clean: false}}
+    end
+
+    # A process with a link to the process of the handler, such as a Task.
+    @tag :capture_log
+    test "a fault in a process of the handler gives the client the code 1011" do
+      test = self()
+
+      port =
+        serve(fn request, _event ->
+          socket = WebSocket.new(request)
+          game = spawn_link(fn -> receive do: (:fault -> raise("a fault of the game")) end)
+          WebSocket.onopen(socket, fn _event -> send(test, {:game, game}) end)
+        end)
+
+      client = WebSocket.new("ws://localhost:#{port}/")
+      WebSocket.add_event_listener(client, "close", &send(test, {:client, &1}))
+      assert_receive {:game, game}
+      send(game, :fault)
+      assert_receive {:client, %{code: 1011, reason: "", was_clean: true}}
+    end
 
     # The size of the heap with no garbage.
     defp live(pid) do

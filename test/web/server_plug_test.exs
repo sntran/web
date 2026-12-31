@@ -255,6 +255,12 @@ defmodule Web.ServerPlugTest do
             [handler: Handler],
             [handler: &Handler.fetch/2, max_body_size: 1],
             [handler: Handler, max_body_size: :infinity],
+            [
+              handler: Handler,
+              web_socket_idle_timeout: :infinity,
+              web_socket_max_message_size: 1000,
+              web_socket_origins: ["https://example.com"]
+            ],
             # The handler of the setting `:service_worker`.
             [],
             [max_body_size: 1]
@@ -278,6 +284,16 @@ defmodule Web.ServerPlugTest do
 
         assert_raise ArgumentError, ~r/:max_body_size .* must be a positive integer/, fn ->
           Web.init(max_body_size: size)
+        end
+      end
+
+      for {key, value} <- [
+            web_socket_idle_timeout: 0,
+            web_socket_max_message_size: "1MB",
+            web_socket_origins: "https://example.com"
+          ] do
+        assert_raise ArgumentError, ~r/The option #{inspect(key)} of the plug Web must be/, fn ->
+          Web.init([{:handler, Handler}, {key, value}])
         end
       end
 

@@ -190,6 +190,9 @@ connections of an origin, and the reads of a socket.
   `Web.Test.BanditServer` and `Web.TestCluster` set the loopback address.
 - A process that a test starts with a name must have a new name in each
   run: the operating system can give the same port to a later run.
+- A test does not add a handler of `:logger`: Erlang/OTP 28 can lose a handler
+  that one process adds while a different process removes one. Use
+  `Web.Test.LogTable`, which has one handler for all tests.
 - A test that measures the memory of the VM must not run at the same time
   as other tests: use `async: false`.
 - To stop the calling process at once, for example in a listener, use

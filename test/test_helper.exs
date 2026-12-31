@@ -133,9 +133,9 @@ Application.put_env(:web, :proxy, nil)
 # make them slow. A test of the minimum sets the setting itself.
 Application.put_env(:web, :event_source_min_reconnection_time, 0)
 
-# The handler of `:logger` that sends the reports of errors to the tests:
-# see `Web.Test.ReportForwarder`.
-:ok = Web.Test.ReportForwarder.start()
+# The handler of `:logger` that sends the reports and the messages to the
+# tests: see `Web.Test.LogTable`.
+:ok = Web.Test.LogTable.start()
 
 # A machine that is busy can be slow, thus a message has more time to
 # arrive than the default 100 ms: a test that uses much memory can stop a

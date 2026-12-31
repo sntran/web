@@ -5,7 +5,8 @@ change of a different user. This guide does it with a [handler](handlers.md), an
 with these parts of the Web Standards:
 
 * a usual `<form>`, `<a>`, or `<button command>` makes each event;
-* a WebSocket, or server-sent events, connects the page with the server;
+* server-sent events bring the changes to the page, and a `POST` brings each event to
+  the server. A WebSocket can also do the two;
 * a `<template for>` has the new HTML of one place of the page;
 * the event `navigate` of the Navigation API gives each link its URL, its entry in
   the history, and the button Back, with no reload.
@@ -22,16 +23,16 @@ mix run examples/interactive_page.exs
 ```
 
 Open the page in two windows, and click in one of them. The command
-`mix run examples/interactive_page.exs 4000 events` starts the same page with
-server-sent events.
+`mix run examples/interactive_page.exs 4000 socket` starts the same page with a
+WebSocket.
 
 | File in [`examples/interactive_page/`](https://github.com/sntran/web/tree/main/examples/interactive_page) | What it has |
 | --- | --- |
 | `place.ex` | The places of a page, and their comparison. Copy it. |
 | `html.ex` | An engine for EEx that escapes each value. Copy it. |
 | `live.ex`, `live.js` | The page that a user sees, on the server and in the browser. Copy them. |
-| `live_socket.ex`, `live_socket.js` | The connection with a WebSocket. Copy this pair, or the next one. |
-| `live_events.ex`, `live_events.js` | The connection with server-sent events. |
+| `live_events.ex`, `live_events.js` | The connection with server-sent events. Copy this pair, or the next one. |
+| `live_socket.ex`, `live_socket.js` | The connection with a WebSocket. |
 | `shop.ex` | The handler of the example, with its state and its events. |
 | `page.ex` | The templates of the example. |
 | `products.ex` | The data of the example. |
@@ -171,18 +172,18 @@ history, the focus, and the scroll position.
 A form with the method `GET` is a search. `live.js` sends it for each key, and the
 URL changes with no new entry in the history.
 
-## A WebSocket or server sent events
+## Server sent events or a WebSocket
 
 The page and its connection have the same URL. The handler permits the two ways, and
-the page selects one with its script, `live_socket.js` or `live_events.js`:
+the page selects one with its script, `live_events.js` or `live_socket.js`:
 
 ```elixir
 cond do
-  Headers.get(request.headers, "upgrade") == "websocket" ->
-    LiveSocket.open(request, event, live())
-
   Headers.get(request.headers, "accept") == "text/event-stream" ->
     LiveEvents.open(request, live())
+
+  Headers.get(request.headers, "upgrade") == "websocket" ->
+    LiveSocket.open(request, event, live())
 
   true ->
     html(state(url), 200)
@@ -192,38 +193,34 @@ end
 The templates, the state, the function `change/2`, and the comparison are the same.
 These are the differences:
 
-| | WebSocket | Server-sent events |
+| | Server-sent events | WebSocket |
 | --- | --- | --- |
-| An event of the page | A message | A `POST` |
-| A link, and each key of a search | A message | A new stream of events |
-| The state of a page | In the loop of the page, and in the URL | Only in the URL |
-| The error of a form | A change of the page | The answer of the `POST` |
-| A lost connection | The script connects again | The browser connects again |
-| The server | A server of the guide [WebSockets](websockets.md) | Each server that Plug supports |
-| Open pages of one browser | No small limit | 6 for each site with HTTP/1.1 |
-| Processes and memory for each open page | 23, with 0.27 MB | 11, with 0.21 MB |
-| A click on this machine | 1.6 ms | 1.2 ms |
+| An event of the page | A `POST` | A message |
+| A link, and each key of a search | A new stream of events | A message |
+| The state of a page | Only in the URL | In the loop of the page, and in the URL |
+| The error of a form | The answer of the `POST` | A change of the page |
+| A lost connection | The browser connects again | The script connects again |
+| The server | Each server that Plug supports | A server of the guide [WebSockets](websockets.md) |
+| Open pages of one browser | 6 for each site with HTTP/1.1 | No small limit |
+| Processes and memory for each open page | 11, with 0.21 MB | 23, with 0.27 MB |
+| A click on this machine | 1.2 ms | 1.6 ms |
 
-Use the WebSocket for a page with many events, or with a state that is not in the
-URL. Use server-sent events when most changes come from the server, or when a proxy
-does not permit a WebSocket.
+Server-sent events are the default of the example: each event is a usual form with a
+usual `POST`. Use the WebSocket for a page with many events in a short time, or with
+a state that is not in the URL.
 
-A WebSocket has a loop for each open page. The loop is an `Enum.reduce/3` of the
-messages of the page and of a `BroadcastChannel`. Its accumulator is the state of the
-page and its last HTML:
+With HTTP/1.1, a browser has at most 6 connections to a site, and each open page uses
+one of them. A seventh page then waits, and also its requests. With HTTP/2, the pages
+have one connection, and this limit does not apply. Browsers use HTTP/2 only with
+HTTPS.
 
-```elixir
-messages
-|> events(url, options.channel)
-|> Enum.reduce(nil, &handle(&1, &2, socket, options))
-```
+### Server sent events
 
 Server-sent events have only one direction: a page cannot send with them. The form is
 the other direction. `live_events.js` sends each form and each command as a usual
 `POST`, with the function `fetch`, and the change comes back in the stream of events.
 Two clicks are two requests, and a server can get the second one first. Thus the
-script sends each `POST` after the answer of the one before it. A socket keeps this
-sequence by itself.
+script sends each `POST` after the answer of the one before it.
 
 The stream is a `Web.Response` with text. Each event has the version of the page as
 its `id`:
@@ -247,6 +244,18 @@ bytes of the server count also:
  scheme: :http,
  plug: {Web, MyApp},
  options: [port: 4000, protocol_options: [reset_idle_timeout_on_send: true]]}
+```
+
+### A WebSocket
+
+A WebSocket has a loop for each open page. The loop is an `Enum.reduce/3` of the
+messages of the page and of a `BroadcastChannel`. Its accumulator is the state of the
+page and its last HTML. The socket keeps the sequence of the messages:
+
+```elixir
+messages
+|> events(url, options.channel)
+|> Enum.reduce(nil, &handle(&1, &2, socket, options))
 ```
 
 ## The script of the page

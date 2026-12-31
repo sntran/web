@@ -222,7 +222,7 @@ details of its functions.
   as the handlers of a WinterTC runtime. `Web` is a `Plug` for HTTP, and a TCP
   and TLS listener for `connect/2`.
 * **[Interactive pages](guides/interactive-pages.md)**: a page that shows each
-  change at once, with forms, a WebSocket or server-sent events, and
+  change at once, with forms, server-sent events or a WebSocket, and
   `<template for>`.
 * **[The service worker](guides/service-worker.md)**: a handler between
   `Web.fetch/2` and the network.

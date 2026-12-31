@@ -88,9 +88,9 @@ defmodule Shop.Page do
 
   @doc "The full document for the first request."
   def html(state) do
-    # The script is also the choice between the two files `live_socket.js` and
-    # `live_events.js`.
-    script = Application.get_env(:shop, :script, "live_socket.js")
+    # The script is also the choice between the two files `live_events.js` and
+    # `live_socket.js`.
+    script = Application.get_env(:shop, :script, "live_events.js")
 
     document(script: script, title: title(state), page: page(state))
     |> Shop.HTML.to_html()

@@ -40,11 +40,11 @@ defmodule Shop do
   # The page, its WebSocket, and its server-sent events have the same URL.
   defp open(request, event, url) do
     cond do
-      Headers.get(request.headers, "upgrade") == "websocket" ->
-        LiveSocket.open(request, event, live())
-
       Headers.get(request.headers, "accept") == "text/event-stream" ->
         LiveEvents.open(request, live())
+
+      Headers.get(request.headers, "upgrade") == "websocket" ->
+        LiveSocket.open(request, event, live())
 
       true ->
         html(state(url), 200)

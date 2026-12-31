@@ -48,7 +48,7 @@ All notable changes to this project are documented in this file.
 - The guide "Interactive pages", with the example
   `examples/interactive_page.exs`: a page that shows each change at once, with
   forms, commands, and the `<template for>` and the Navigation API of the HTML
-  Standard. A WebSocket or server-sent events connect the page with its handler. The
+  Standard. Server-sent events or a WebSocket connect the page with its handler. The
   server sends only the places of the page that are different.
 
 ### Changed

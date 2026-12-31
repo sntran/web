@@ -192,4 +192,4 @@ the origin, and the limits. The server must be Bandit or Cowboy: a browser
 uses HTTP/1.1 for a WebSocket when the server does not have it on HTTP/2.
 
 See [Interactive pages](interactive-pages.md) for a page that shows each change at
-once, with forms and a WebSocket or server-sent events of its handler.
+once, with forms and server-sent events or a WebSocket of its handler.

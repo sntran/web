@@ -5,6 +5,7 @@ defmodule Web.Examples.InteractivePageTest do
   use ExUnitProperties
 
   alias Web.Test.BanditServer
+  alias Web.Test.CowboyServer
   alias Web.Test.ReportForwarder
 
   @files ~w(html place live live_socket live_events products page shop)
@@ -341,6 +342,23 @@ defmodule Web.Examples.InteractivePageTest do
     assert JSON.decode!(answer) == %{"html" => stock("error", "Write a name.")}
     assert {200, _answer} = post(url, "less=3", json)
     changed = stock("stock-3", 5)
+    assert_receive {:events, ^changed, _version}, 5000
+  end
+
+  test "the server can also be Cowboy, with a socket and with events" do
+    {_id, port} = CowboyServer.serve({Web, Module.concat(["Shop"])})
+    url = "http://127.0.0.1:#{port}/products"
+    {socket, ""} = open(url, :socket)
+    {_source, ""} = listen(url, :events, "/products", version(url))
+
+    changed = stock("stock-3", 6)
+    assert {200, _answer} = post(url, "more=3", %{"accept" => "application/json"})
+    assert_receive {:socket, ^changed}, 5000
+    assert_receive {:events, ^changed, _version}, 5000
+
+    Web.WebSocket.send(socket, "less=3")
+    changed = stock("stock-3", 5)
+    assert_receive {:socket, ^changed}, 5000
     assert_receive {:events, ^changed, _version}, 5000
   end
 

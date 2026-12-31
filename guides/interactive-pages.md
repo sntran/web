@@ -238,6 +238,17 @@ comment each 15 seconds, as the HTML Standard recommends. A server that stops wa
 for its open streams: for Bandit, this is the option `:shutdown_timeout`, 15 seconds
 by default.
 
+Cowboy closes a connection after 60 seconds with no bytes of the client, and a stream
+of events has none: the browser then connects again. To keep the stream open, let the
+bytes of the server count also:
+
+```elixir
+{Plug.Cowboy,
+ scheme: :http,
+ plug: {Web, MyApp},
+ options: [port: 4000, protocol_options: [reset_idle_timeout_on_send: true]]}
+```
+
 ## The script of the page
 
 `live.js` gets the events and the URLs of the page, and puts the HTML that comes back

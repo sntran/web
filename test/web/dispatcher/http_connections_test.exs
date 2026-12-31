@@ -1498,11 +1498,11 @@ defmodule Web.Dispatcher.HTTPConnectionsTest do
 
     # The listener closes when the test process stops. The accept can see
     # the close before the exit signal of the link comes: then the server
-    # ends.
+    # ends. An accept that starts while the listener closes gives `:einval`.
     defp silent_server(listener) do
       case :gen_tcp.accept(listener) do
         {:ok, _socket} -> silent_server(listener)
-        {:error, :closed} -> :ok
+        {:error, reason} when reason in [:closed, :einval] -> :ok
       end
     end
 

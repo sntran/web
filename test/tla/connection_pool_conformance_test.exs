@@ -155,11 +155,12 @@ defmodule Web.TLA.ConnectionPoolConformanceTest do
 
   # The listener closes when the test kills the server at its end. The
   # acceptor can see that close before it gets the exit signal of its link:
-  # then it stops normally, with no crash report.
+  # then it stops normally, with no crash report. An accept that starts while the
+  # listener closes gives `:einval`.
   defp accept(listener, server) do
     case :gen_tcp.accept(listener) do
       {:ok, socket} -> give(listener, server, socket)
-      {:error, :closed} -> :ok
+      {:error, reason} when reason in [:closed, :einval] -> :ok
     end
   end
 

@@ -323,11 +323,11 @@ defmodule Web.WebSocketCowboyTest do
   end
 
   # The messages of the socket are in the mailbox before the call.
-  defp stop(state, messages) do
-    %{ref: ref} = state = %{state | code: 3000}
+  defp stop(state, code \\ 3000, messages) do
+    %{ref: ref} = state = %{state | code: code}
     Enum.each(messages, &send(self(), &1))
     :ok = Cowboy.terminate(:stop, %{}, state)
-    assert_received {^ref, {:end, [], {:local, 3000}}}
+    assert_received {^ref, {:end, [], {:local, ^code}}}
 
     receive do
       {^ref, {:end, [], {:remote, code, reason}}} -> {code, reason}
@@ -340,11 +340,18 @@ defmodule Web.WebSocketCowboyTest do
 
   describe "the wait for the close frame" do
     test "ends with the usual answer, with its code or with no code" do
-      assert stop(state(), [data(close_frame(3000, "a"))]) == {3000, "a"}
-      assert stop(state(), [data(Frame.encode(8, ""))]) == {1005, ""}
-      long = String.duplicate("a", 123)
       noise = :binary.copy(<<0>>, 1000)
-      assert stop(state(), [data([noise, close_frame(3000, long)])]) == {3000, long}
+      long = String.duplicate("a", 123)
+
+      for {bytes, close} <- [
+            {close_frame(3000, "a"), {3000, "a"}},
+            {Frame.encode(8, ""), {1005, ""}},
+            {[noise, close_frame(3000, long)], {3000, long}}
+          ] do
+        assert stop(state(), [data(bytes), data("later")]) == close
+        # The wait did not take the message after the answer.
+        assert_received {:tcp, :socket, "later"}
+      end
     end
 
     test "ends with the connection or after its time, and then takes a different code" do
@@ -372,6 +379,21 @@ defmodule Web.WebSocketCowboyTest do
       end
     end
 
+    # With this key, the last 9 bytes of the frame are also a close frame, with the
+    # code 3084.
+    test "takes the frame with the code of the server, else the longest one" do
+      {key, reason} = {<<0, 0, 234, 224>>, "aaaaaaaa\u{10FFFF}bcdefghij"}
+      payload = <<3000::16, reason::binary>>
+      frame = [<<0x88, 0x80 + byte_size(payload)>>, key, Frame.mask(payload, key)]
+      assert <<0x88, 0x83, _key::32, _payload::24>> = binary_slice(data(frame) |> elem(2), -9..-1)
+
+      assert stop(state(), [data(frame)]) == {3000, reason}
+      assert stop(state(), 1001, [data(frame), {:tcp_closed, :socket}]) == {3000, reason}
+      assert stop(state(), 3084, [data(frame)]) == {3084, "\f"}
+    end
+
+    # The bytes 0x88 and 0x80 before the last 4 bytes of a read are a close frame with
+    # no code: the wait then ends. The property is for the other bytes.
     property "finds the close frame after all bytes, in each division of the bytes" do
       check all(
               noise <- StreamData.binary(max_length: 300),
@@ -379,7 +401,10 @@ defmodule Web.WebSocketCowboyTest do
               cuts <- StreamData.list_of(StreamData.integer(1..60), max_length: 12)
             ) do
         bytes = noise <> IO.iodata_to_binary(close_frame(3000, reason))
-        assert {3000, ^reason} = stop(state(), Enum.map(divide(bytes, cuts), &data/1))
+
+        if :binary.match(bytes, <<0x88, 0x80>>) == :nomatch,
+          do: assert({3000, ^reason} = stop(state(), Enum.map(divide(bytes, cuts), &data/1)))
+
         flush()
       end
     end

@@ -41,6 +41,10 @@ defmodule Web.Internal.WebSocket.Cowboy do
   #
   # Random bytes look as the usual answer with a probability of approximately
   # 1 in 65,000 for each read.
+  #
+  # The end of a close frame can also look as a shorter close frame, mostly for a
+  # long reason. Thus the frame with the code of the server is the answer, else the
+  # longest one.
 
   alias Web.Internal.WebSocket.Frame
   alias Web.Internal.WebSocket.Server
@@ -116,7 +120,7 @@ defmodule Web.Internal.WebSocket.Cowboy do
       {kind, _socket, data} when kind in [:tcp, :ssl] ->
         bytes = last(bytes <> data)
 
-        case close_frame(bytes) do
+        case close_frame(bytes, code) do
           {:ok, answer, _reason} = close when answer in [code, 1005] -> close
           _different -> await_close(bytes, code, deadline)
         end
@@ -130,12 +134,12 @@ defmodule Web.Internal.WebSocket.Cowboy do
         await_close(bytes, code, deadline)
 
       {kind, _socket} when kind in [:tcp_closed, :ssl_closed] ->
-        close_frame(bytes)
+        close_frame(bytes, code)
 
       {kind, _socket, _reason} when kind in [:tcp_error, :ssl_error] ->
         :error
     after
-      max(deadline - now(), 0) -> close_frame(bytes)
+      max(deadline - now(), 0) -> close_frame(bytes, code)
     end
   end
 
@@ -144,17 +148,16 @@ defmodule Web.Internal.WebSocket.Cowboy do
   defp last(bytes) when byte_size(bytes) <= @max_close, do: bytes
   defp last(bytes), do: binary_part(bytes, byte_size(bytes), -@max_close)
 
-  # The close frame at the end of the bytes.
-  defp close_frame(bytes) do
-    Enum.find_value(0..@max_payload, :error, fn size ->
-      with true <- byte_size(bytes) >= size + 6,
-           <<0x88, 1::1, ^size::7, key::binary-4, payload::binary>> <-
-             binary_part(bytes, byte_size(bytes), -(size + 6)),
-           {:ok, _code, _reason} = close <- payload |> Frame.mask(key) |> Frame.parse_close() do
-        close
-      else
-        _different -> nil
-      end
-    end)
+  # The close frame at the end of the bytes, for a server that closed with `code`.
+  defp close_frame(bytes, code) do
+    closes =
+      for size <- @max_payload..0//-1,
+          byte_size(bytes) >= size + 6,
+          <<0x88, 1::1, ^size::7, key::binary-4, payload::binary>> <-
+            [binary_part(bytes, byte_size(bytes), -(size + 6))],
+          {:ok, _code, _reason} = close <- [payload |> Frame.mask(key) |> Frame.parse_close()],
+          do: close
+
+    Enum.find(closes, List.first(closes, :error), &(elem(&1, 1) == code))
   end
 end

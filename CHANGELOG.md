@@ -41,6 +41,9 @@ All notable changes to this project are documented in this file.
   - When the process of the handler stops before the connection closed, the client
     gets the code 1011, or 1001 for a stop with the reason `:shutdown`.
   - `tla/WebSocketServer.tla` is the design, with a `Bug` value for each rule.
+- The guide "Interactive pages", with the example
+  `examples/interactive_page.exs`: a page that shows each change at once, with
+  forms, a WebSocket of a handler, and the `<template for>` of the HTML Standard.
 
 ### Changed
 

@@ -33,6 +33,7 @@ means no network and no server outside the script.
 | Example | What it shows | Needs |
 | --- | --- | --- |
 | `handler.exs` | A handler of HTTP requests: `use Web` with `fetch/2`, routes with `URLPattern`, a stream body, a limit for the body of a request, `ExtendableEvent.wait_until/2`, and the next plug. | Nothing |
+| `interactive_page.exs` | A page that shows each change at once: forms, a WebSocket, and `<template for>`. The files are in `interactive_page/`, and the guide [Interactive pages](../guides/interactive-pages.md) explains them. | A browser |
 | `tcp_listener.exs` | A handler of TCP connections: `connect/2`, with the listener of `Web` in a supervision tree. | Nothing |
 
 The other examples that need an HTTP server also have a handler for it.

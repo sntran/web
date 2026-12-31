@@ -166,7 +166,7 @@ defmodule Web.MixProject do
   # The guides in the sequence of the README.
   defp guides do
     ~w(fetch http-client http-cache caches proxy sockets websockets server-sent-events
-       handlers service-worker testing
+       handlers interactive-pages service-worker testing
        streams urls files-and-forms binary-data cryptography
        promises iterators events messages timers-and-locks performance
        settings security web-platform-tests specifications)

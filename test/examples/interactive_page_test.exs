@@ -2,6 +2,7 @@ defmodule Web.Examples.InteractivePageTest do
   # The example of the guide "Interactive pages", with a true server. The
   # example has names for its processes: the tests run one after the other.
   use ExUnit.Case, async: false
+  use ExUnitProperties
 
   alias Web.Test.BanditServer
   alias Web.Test.ReportForwarder
@@ -39,32 +40,39 @@ defmodule Web.Examples.InteractivePageTest do
     {response.status, Web.await(Web.Response.text(response))}
   end
 
-  # Opens the socket of the page, as `live.js`. Its messages come to the test as
-  # `{tag, html}`.
-  defp open(url, tag, query \\ "") do
-    {200, html} = get(url <> "?" <> query)
-    [_, version] = Regex.run(~r/data-version="(\d+)"/, html)
-    connect("#{url}?version=#{version}&#{query}", tag)
+  # Opens the socket of a page, as `live.js`. Each message comes to the test as
+  # `{tag, html}`, and the answer for a URL as `{tag, url, html}`.
+  defp open(url, tag, path \\ "/products") do
+    {200, html} = get(Web.URL.new(path, url))
+    [_, version] = Regex.run(~r/data-version="([\d.]+)"/, html)
+    connect(url, tag, path, version)
   end
 
-  defp connect(url, tag) do
+  defp connect(url, tag, path, version) do
     test = self()
     socket = Web.WebSocket.new(url)
-    Web.WebSocket.onmessage(socket, fn event -> send(test, {tag, event.data}) end)
-    Web.WebSocket.onclose(socket, fn event -> send(test, {tag, :closed, event.code}) end)
     Web.WebSocket.onopen(socket, fn _event -> send(test, {tag, :open}) end)
-    assert_receive {^tag, :open}, 5000
-    # The loop of the page is ready when it answers.
-    Web.WebSocket.send(socket, "more=999")
-    assert_receive {^tag, first}, 5000
+    Web.WebSocket.onclose(socket, fn event -> send(test, {tag, :closed, event.code}) end)
 
-    if first =~ ~s(for="error"),
-      do: {socket, nil},
-      else: {socket, first}
+    Web.WebSocket.onmessage(socket, fn event ->
+      case JSON.decode!(event.data) do
+        %{"url" => url, "html" => html, "version" => _} -> send(test, {tag, url, html})
+        %{"html" => html, "version" => _} -> send(test, {tag, html})
+      end
+    end)
+
+    assert_receive {^tag, :open}, 5000
+    show(socket, tag, path, version)
   end
 
-  defp stock(id, count),
-    do: ~s(<template for="stock-#{id}"><?start name="stock-#{id}">#{count}<?end></template>)
+  defp show(socket, tag, path, version \\ "") do
+    Web.WebSocket.send(socket, "#{path}##{version}")
+    assert_receive {^tag, ^path, html}, 5000
+    {socket, html}
+  end
+
+  defp stock(name, count),
+    do: ~s(<template for="#{name}"><?start name="#{name}">#{count}<?end></template>)
 
   test "the page has a marker for each place", %{url: url} do
     assert {200, html} = get(url)
@@ -72,6 +80,15 @@ defmodule Web.Examples.InteractivePageTest do
     assert html =~ ~s(<?marker name="rows-last"><?end></tbody>)
     assert {200, html} = get(url <> "?q=TEA")
     assert html =~ "Black tea" and not (html =~ "Coffee")
+    assert html =~ ~s(<input name="q" value="TEA")
+  end
+
+  test "a product has its own page, and a different URL is not found", %{url: url} do
+    assert {200, html} = get(url <> "/3")
+    assert html =~ "<title>Coffee</title>" and html =~ "<h1>Coffee</h1>"
+    assert {200, html} = get(url <> "/9")
+    assert html =~ "<h1>Not found</h1>"
+    for path <- ["/1/2", "s", "/"], do: assert({404, "Not Found"} = get(url <> path))
   end
 
   test "with no script, a form changes the products and gives the page", %{url: url} do
@@ -112,57 +129,179 @@ defmodule Web.Examples.InteractivePageTest do
   end
 
   test "a click sends only the place that changed, to each page", %{url: url} do
-    {one, nil} = open(url, :one)
-    {_two, nil} = open(url, :two)
+    {one, ""} = open(url, :one)
+    {_two, ""} = open(url, :two)
+    {_product, ""} = open(url, :product, "/products/3")
+    {_other, ""} = open(url, :other, "/products/1")
 
     Web.WebSocket.send(one, "more=3")
-    changed = stock(3, 6)
-    # The error of the message in `connect/2` goes away.
-    assert_receive {:one, ~s(<template for="error"><?start name="error"><?end></template>)}, 5000
+    changed = stock("stock-3", 6)
     assert_receive {:one, ^changed}, 5000
     assert_receive {:two, ^changed}, 5000
+    changed = stock("stock", 6)
+    assert_receive {:product, ^changed}, 5000
+
+    # The next change is the first message of the page of a different product.
+    Web.WebSocket.send(one, "more=1")
+    assert_receive {:other, html}, 5000
+    assert html == stock("stock", 6)
+  end
+
+  test "an error is only in its page, and goes away", %{url: url} do
+    {one, ""} = open(url, :one)
+    {two, ""} = open(url, :two)
+    Web.WebSocket.send(one, "action=add&name=")
+    assert_receive {:one, html}, 5000
+    assert html == ~s(<template for="error"><?start name="error">Write a name.<?end></template>)
+
+    # The click of a different user does not remove the error.
+    Web.WebSocket.send(two, "more=2")
+    html = stock("stock-2", 6)
+    assert_receive {:one, ^html}, 5000
+    assert_receive {:two, ^html}, 5000
+
+    # One message has the two changes of a click.
+    Web.WebSocket.send(one, "less=1")
+    stock = stock("stock-1", 4)
+    html = stock <> ~s(<template for="error"><?start name="error"><?end></template>)
+    assert_receive {:one, ^html}, 5000
+    assert_receive {:two, ^stock}, 5000
   end
 
   test "a page gets the changes of the products that it shows", %{url: url} do
-    {_coffee, nil} = open(url, :coffee, "q=coffee")
-    {all, nil} = open(url, :all)
+    {_coffee, ""} = open(url, :coffee, "/products?q=coffee")
+    {all, ""} = open(url, :all)
 
     Web.WebSocket.send(all, "action=add&name=%3Cb%3E+tea")
     assert_receive {:all, ~s(<template for="rows-last"><?start name="row-4"><tr>) <> row}, 5000
-    assert row =~ "<td>&#60;b&#62; tea</td>"
+    assert row =~ ~s(<a href="/products/4">&#60;b&#62; tea</a>)
     assert row =~ ~s(</tr>\n<?end><?marker name="rows-last"></template>)
 
     # The page with the search gets the delete, and not the new product.
     Web.WebSocket.send(all, "delete=3")
     assert_receive {:coffee, html}, 5000
-    assert html == ~s(<template for="row-3"></template>)
+    # No row stays: the place of the list has no rows.
+    assert html ==
+             ~s(<template for="rows"><?start name="rows"><?marker name="rows-last"><?end></template>)
+
+    Web.WebSocket.send(all, "action=add&name=coffee")
+    assert_receive {:coffee, ~s(<template for="rows-last"><?start name="row-5">) <> _}, 5000
   end
 
-  test "a search gives the rows, and a page that is old gets them too", %{url: url} do
-    {one, nil} = open(url, :one)
-    Web.WebSocket.send(one, "q=black")
+  test "a search and a link send only the difference, with their URL", %{url: url} do
+    {one, ""} = open(url, :one)
+    {_, html} = show(one, :one, "/products?q=black")
+    assert html == ~s(<template for="row-1"></template><template for="row-3"></template>)
+    # The value of the input changes in the browser: it is no change of the page.
+    assert {_, ""} = show(one, :one, "/products?q=Black+tea")
 
-    assert_receive {:one,
-                    ~s(<template for="rows"><?start name="rows"><?start name="row-2">) <> html},
-                   5000
+    # The rows go back to their sequence, and "Black tea" stays between them.
+    {_, html} = show(one, :one, "/products")
+    assert ["", first, last] = String.split(html, "<template for=")
+    assert first =~ ~r/^"row-2"><\?start name="row-1">.*<\?start name="row-2">/s
 
-    refute html =~ "Green tea"
+    assert last =~
+             ~r/^"rows-last"><\?start name="row-3">.*<\?marker name="rows-last"><\/template>$/s
 
-    {_old, html} = connect(url <> "?version=1&q=green", :old)
-    assert html =~ ~s(<template for="rows"><?start name="rows"><?start name="row-1">)
-    refute html =~ "Black tea"
+    {_, html} = show(one, :one, "/products/2")
+    assert html =~ ~r/^<template for="page"><\?start name="page"><h1>Black tea<\/h1>/
+    # The button Back.
+    {_, html} = show(one, :one, "/products?q=black")
+    assert html =~ ~r/^<template for="page"><\?start name="page"><h1>Products<\/h1>/
+    assert html =~ ~s(<input name="q" value="black")
+  end
+
+  property "the changes make the new page from the old page" do
+    place = Module.concat(["Shop.Place"])
+
+    check all(old <- page(place), new <- page(place), max_runs: 300) do
+      assert patch(html(old), place.changes(old, new)) == html(new)
+      assert patch(html(old), place.changes_since(place.version(old), new)) == html(new)
+      assert IO.iodata_to_binary(place.changes(new, new)) == ""
+    end
+  end
+
+  test "a value in the name of a place cannot add a tag" do
+    place = Module.concat(["Shop.Place"])
+    [old, new] = for count <- 1..2, do: place.place(~s("><b>), count)
+    name = "&#34;&#62;&#60;b&#62;"
+    changes = IO.iodata_to_binary(place.changes(old, new))
+    assert changes == ~s(<template for="#{name}"><?start name="#{name}">2<?end></template>)
+  end
+
+  # A page with a list of rows, in each sequence, and a place in each row.
+  defp page(place) do
+    row =
+      gen(
+        all(
+          id <- integer(1..6),
+          text <- member_of(["a", "b"]),
+          count <- integer(1..2),
+          do: place.place("row-#{id}", {:safe, [text, place.place("stock-#{id}", count)]})
+        )
+      )
+
+    gen all(
+          rows <- list_of(row, max_length: 8),
+          title <- frequency([{9, constant("a")}, {1, constant("b")}]),
+          error <- member_of(["", "bad"])
+        ) do
+      rows = place.list("rows", Enum.uniq_by(rows, &elem(&1, 1)))
+      place.place("page", {:safe, [title, rows, [place.place("error", error)]]})
+    end
+  end
+
+  defp html(page), do: IO.iodata_to_binary(Module.concat(["Shop.HTML"]).to_html(page))
+
+  # The steps of the browser for each `<template for>`, on the text of the page.
+  defp patch(html, changes) do
+    ~r/<template for="(.*?)">(.*?)<\/template>/s
+    |> Regex.scan(IO.iodata_to_binary(changes))
+    |> Enum.reduce(html, fn [_all, name, new], html ->
+      [before, first, rest] =
+        Regex.split(~r/<\?(start|marker) name="#{name}">/, html, include_captures: true, parts: 2)
+
+      before <> new <> after_end(rest, if(first =~ "marker", do: 0, else: 1))
+    end)
+  end
+
+  defp after_end(html, 0), do: html
+
+  defp after_end(html, level) do
+    [_before, marker, rest] =
+      Regex.split(~r/<\?(start .*?|end)>/, html, include_captures: true, parts: 2)
+
+    after_end(rest, if(marker == "<?end>", do: level - 1, else: level + 1))
+  end
+
+  test "a page that connects again gets the places only when they are different", %{url: url} do
+    {200, html} = get(url)
+    [_, version] = Regex.run(~r/data-version="([\d.]+)"/, html)
+    assert {one, ""} = connect(url, :one, "/products", version)
+    Web.WebSocket.send(one, "more=1")
+    assert_receive {:one, _html}, 5000
+
+    {_two, html} = connect(url, :two, "/products", version)
+    assert [_, "rows" <> rows, "error" <> _] = String.split(html, ~s(<template for="))
+    assert rows =~ ~s(<?start name="stock-1">6<?end>)
+
+    # The page of a different URL, and a page of an older application.
+    for version <- [version, "1.2", ""], path = "/products/2" do
+      {_, html} = connect(url, :three, path, version)
+      assert "<template for=\"page\">" <> _ = html
+    end
   end
 
   @tag :capture_log
   test "a bad message closes the socket: the page can connect again", %{url: url} do
     id = ReportForwarder.attach(self())
     on_exit(fn -> ReportForwarder.detach(id) end)
-    {one, nil} = open(url, :one)
+    {one, ""} = open(url, :one)
 
     Web.WebSocket.send(one, "more=text")
     assert_receive {:one, :closed, 1000}, 5000
     assert_receive {:report, %{reason: %ArgumentError{}}, _metadata}, 5000
 
-    {_two, nil} = open(url, :two)
+    {_two, ""} = open(url, :two)
   end
 end

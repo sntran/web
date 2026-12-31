@@ -6,6 +6,7 @@ defmodule Web.BroadcastChannelTest do
 
   import ExUnit.CaptureLog
   import Web.Test.Dynamic, only: [dynamic: 1]
+  import Web.Test.Generators, only: [map_from: 3]
 
   doctest Web.BroadcastChannel
 
@@ -101,12 +102,7 @@ defmodule Web.BroadcastChannelTest do
 
   defp listener_pid(%BroadcastChannel{address: pid}), do: :sys.get_state(pid).target.listener
 
-  # Pairs with keys from a small set: a key that comes again replaces the
-  # earlier pair. `map_of/3` needs unique keys, and fails when it draws the
-  # same key too many times.
-  defp metadata_gen do
-    map(list_of(tuple({member_of([:a, :b, :c, :d]), integer()}), max_length: 3), &Map.new/1)
-  end
+  defp metadata_gen, do: map_from(member_of([:a, :b, :c, :d]), integer(), max_length: 3)
 
   defp logger_metadata do
     case :logger.get_process_metadata() do

@@ -6,6 +6,7 @@ defmodule Web.BodyJSONTextTest do
   use ExUnitProperties
 
   import Web, only: [await: 1]
+  import Web.Test.Generators, only: [map_from: 3]
 
   alias Web.Response
 
@@ -123,7 +124,7 @@ defmodule Web.BodyJSONTextTest do
     property "reads back the JSON of Response.json/2" do
       value =
         tree(one_of([integer(), float(), boolean(), string(:utf8), constant(nil)]), fn child ->
-          one_of([list_of(child, max_length: 4), map_of(string(:utf8), child, max_length: 4)])
+          one_of([list_of(child, max_length: 4), map_from(string(:utf8), child, max_length: 4)])
         end)
 
       check all(data <- value, max_runs: 100) do

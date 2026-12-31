@@ -3,6 +3,7 @@ defmodule Web.ResponseTest do
   use ExUnitProperties
   import Web, only: [await: 1]
   import Web.Test.Dynamic, only: [dynamic: 1]
+  import Web.Test.Generators, only: [map_from: 3]
 
   alias Web.Response
   alias Web.TypeError
@@ -273,7 +274,7 @@ defmodule Web.ResponseTest do
         tree(one_of([integer(), boolean(), string(:printable), constant(nil)]), fn child ->
           one_of([
             list_of(child, max_length: 4),
-            map_of(string(:alphanumeric), child, max_length: 4)
+            map_from(string(:alphanumeric), child, max_length: 4)
           ])
         end)
 

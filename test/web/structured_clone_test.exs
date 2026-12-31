@@ -9,6 +9,8 @@ defmodule Web.StructuredCloneTest do
     ],
     prefix: "structuredClone WPT subset"
 
+  import Web.Test.Generators, only: [map_from: 3]
+
   alias Web.ArrayBuffer
   alias Web.Blob
   alias Web.DOMException
@@ -670,7 +672,7 @@ defmodule Web.StructuredCloneTest do
       StreamData.one_of([
         StreamData.list_of(inner, max_length: 3),
         StreamData.map(StreamData.list_of(inner, max_length: 3), &List.to_tuple/1),
-        StreamData.map_of(inner, inner, max_length: 3),
+        map_from(inner, inner, max_length: 3),
         StreamData.map(StreamData.list_of(inner, max_length: 3), &MapSet.new/1),
         StreamData.map({inner, inner}, fn {x, y} -> %Point{x: x, y: y} end),
         StreamData.map({inner, inner}, fn {head, tail} -> [head | tail] end)
@@ -706,7 +708,7 @@ defmodule Web.StructuredCloneTest do
     StreamData.tree(cloneable_leaf(), fn inner ->
       StreamData.one_of([
         StreamData.list_of(inner, max_length: 3),
-        StreamData.map_of(cloneable_key(), inner, max_length: 3),
+        map_from(cloneable_key(), inner, max_length: 3),
         StreamData.map(StreamData.list_of(inner, max_length: 3), &MapSet.new/1)
       ])
     end)
@@ -838,7 +840,7 @@ defmodule Web.StructuredCloneTest do
     StreamData.tree(invalid_leaf(), fn inner ->
       StreamData.one_of([
         StreamData.list_of(inner, min_length: 1, max_length: 3),
-        StreamData.map_of(cloneable_key(), inner, min_length: 1, max_length: 3),
+        map_from(cloneable_key(), inner, min_length: 1, max_length: 3),
         StreamData.map(StreamData.list_of(inner, min_length: 1, max_length: 3), &MapSet.new/1)
       ])
     end)

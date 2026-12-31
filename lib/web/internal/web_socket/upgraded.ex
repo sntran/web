@@ -7,7 +7,8 @@ defmodule Web.Internal.WebSocket.Upgraded do
   # HTTP server has the connection, and does the frames, the pongs, and the
   # reply to a close frame. Its process C runs the callbacks of
   # `Web.Internal.WebSocket.Server`. Thus C and the engine send messages of
-  # the WebSocket, not frames. See `tla/WebSocketServer.tla`.
+  # the WebSocket, not frames. See `tla/WebSocketServer.tla`, and
+  # `tla/WebSocketUpgrade.tla` for the start.
   #
   # ## The messages
   #
@@ -21,17 +22,30 @@ defmodule Web.Internal.WebSocket.Upgraded do
   #
   # To the engine:
   #
-  #   * `{ref, :open}`: the server sent the response 101;
+  #   * `{ref, {:upgrade, pid}}`, from the process of the plug: the server does
+  #     the upgrade, and `pid` is C;
+  #   * `{ref, {:opened, pid, keeper}}`: the server sent the response 101. `pid`
+  #     is C, and `keeper` has the exchange of the handler;
   #   * `{ref, :failed}`: the server cannot do the upgrade;
   #   * `{ref, {:message, opcode, bytes}}`: a message, for one `:read`;
   #   * `{ref, {:end, messages, cause}}`: C gives no more messages. `messages`
-  #     are the messages that no `:read` took. `cause` is `:remote` (the
-  #     client sent its close frame), `{:local, code}` (the server sent its
-  #     close frame), `:lost` (no close frame), or `:failed` (an error of the
-  #     protocol, or no bytes for a long time).
+  #     are the messages that no `:read` took. `cause` is
+  #     `{:remote, code, reason}` (the client sent its close frame),
+  #     `{:local, code}` (the server sent its close frame), `:lost` (no close
+  #     frame), or `:failed` (an error of the protocol, or no bytes for a long
+  #     time). After `{:local, code}`, `{:remote, code, reason}` can come.
   #
   # The engine monitors C: the connection is closed when C stopped. C
   # monitors the engine.
+  #
+  # ## The process of the plug
+  #
+  # With Bandit, C also runs the plug. With Cowboy, the process of the plug is
+  # a different one, which stops after the return of the plug. Thus the engine
+  # first monitors the process of the plug, and then C. Cowboy can refuse the
+  # upgrade after the return of the plug: then no process tells it, and C
+  # continues with the next request. The time `closing_timeout/1` is thus the
+  # largest time for the upgrade.
   #
   # ## What Bandit does not tell
   #
@@ -42,13 +56,25 @@ defmodule Web.Internal.WebSocket.Upgraded do
   # then stops with the reason `{:shutdown, :local_closed}` after the close
   # frame of the client.
 
+  alias Web.Internal.FetchEvent
   alias Web.Internal.WebSocket.Accept
   alias Web.Internal.WebSocket.Frame
 
   # `socket` is C, or `nil` before the handler gave the WebSocket as its
-  # response. `code` is the code of the close frame of the server.
+  # response. `timer` is the timer of the upgrade. `code` is the code of the
+  # close frame of the server.
   @enforce_keys [:exchange, :protocol, :idle_timeout, :ref]
-  defstruct [:exchange, :protocol, :idle_timeout, :ref, :socket, :monitor, :code, open?: false]
+  defstruct [
+    :exchange,
+    :protocol,
+    :idle_timeout,
+    :ref,
+    :socket,
+    :monitor,
+    :timer,
+    :code,
+    open?: false
+  ]
 
   @type t :: %__MODULE__{}
 
@@ -66,14 +92,20 @@ defmodule Web.Internal.WebSocket.Upgraded do
     }
   end
 
-  @doc "The handler gave the WebSocket as its response: `pid` is C."
+  @doc """
+  The handler gave the WebSocket as its response: `pid` is the process of the
+  plug, and later C.
+  """
   @spec attach(t(), pid()) :: t()
-  def attach(conn, pid), do: %{conn | socket: pid, monitor: Process.monitor(pid)}
+  def attach(conn, pid) do
+    :ok = close(conn)
+    %{conn | socket: pid, monitor: Process.monitor(pid)}
+  end
 
   @doc """
-  The time for the close frame of the client. C has the idle time as its
-  limit: the time of the engine is shorter, thus a stop of C before it is
-  the close frame of the client.
+  The time for the upgrade, and the time for the close frame of the client. C
+  has the idle time as its limit: the time of the engine is shorter, thus a
+  stop of C before it is the close frame of the client.
   """
   @spec closing_timeout(t()) :: pos_integer()
   def closing_timeout(%{idle_timeout: :infinity}), do: @closing_timeout
@@ -125,11 +157,22 @@ defmodule Web.Internal.WebSocket.Upgraded do
   @spec event(t(), term()) :: {term(), t()}
   def event(%{ref: ref} = conn, {ref, message}) do
     case message do
-      :open ->
+      {:upgrade, pid} when not conn.open? ->
+        conn = attach(conn, pid)
+        timer = :erlang.send_after(closing_timeout(conn), self(), {ref, :failed})
+        {:unknown, %{conn | timer: timer}}
+
+      {:opened, pid, keeper} ->
+        :ok = FetchEvent.opened(keeper, pid)
+        conn = attach(conn, pid)
         {{:open, %{protocol: conn.protocol, extensions: nil, rest: ""}}, %{conn | open?: true}}
 
-      :failed ->
+      :failed when not conn.open? ->
         {{:error, :upgrade}, conn}
+
+      # The connection opened first.
+      late when late == :failed or elem(late, 0) == :upgrade ->
+        {:unknown, conn}
 
       {:end, _messages, {:local, code}} ->
         {message, %{conn | code: conn.code || code}}
@@ -151,10 +194,9 @@ defmodule Web.Internal.WebSocket.Upgraded do
 
   @doc "The engine does not need C any more."
   @spec close(t()) :: :ok
-  def close(%{monitor: nil}), do: :ok
-
-  def close(%{monitor: monitor}) do
-    Process.demonitor(monitor, [:flush])
+  def close(%{monitor: monitor, timer: timer}) do
+    if timer, do: :erlang.cancel_timer(timer)
+    if monitor, do: Process.demonitor(monitor, [:flush])
     :ok
   end
 end

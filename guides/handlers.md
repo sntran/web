@@ -188,7 +188,7 @@ end
 ```
 
 See [WebSockets](websockets.md) for the subprotocols, the streams, the check of
-the origin, and the limits. The server must be Bandit, with HTTP/1.1: a browser
+the origin, and the limits. The server must be Bandit or Cowboy: a browser
 uses HTTP/1.1 for a WebSocket when the server does not have it on HTTP/2.
 
 See [Interactive pages](interactive-pages.md) for a page that shows each change at

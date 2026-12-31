@@ -25,8 +25,8 @@ All notable changes to this project are documented in this file.
   `Web.WebSocketStream.new(request, options)` take the request of `c:Web.fetch/2`
   in the place of the URL, and the handler gives the object as its response. The
   functions, the events, and the streams are those of the client. The server must
-  be Bandit, with HTTP/1.1; a different server gives a clear error. There is no
-  new dependency.
+  be Bandit or Cowboy (`Plug.Cowboy`), with HTTP/1.1; a different server gives a
+  clear error. There is no new dependency.
   - The constructor checks the origin of the page: a page of a different origin
     gets the status 403. The setting `:web_socket_origins` permits more origins.
     A request that is not an opening handshake gets the status 426 or 400.
@@ -40,7 +40,11 @@ All notable changes to this project are documented in this file.
     one handler.
   - When the process of the handler stops before the connection closed, the client
     gets the code 1011, or 1001 for a stop with the reason `:shutdown`.
-  - `tla/WebSocketServer.tla` is the design, with a `Bug` value for each rule.
+  - With Cowboy, the library does the end of the closing handshake: it waits for
+    the close frame of the client before the connection closes. Cowboy alone does
+    not wait: the client can then lose the last messages.
+  - `tla/WebSocketServer.tla` and `tla/WebSocketUpgrade.tla` are the design, with
+    a `Bug` value for each rule.
 - The guide "Interactive pages", with the example
   `examples/interactive_page.exs`: a page that shows each change at once, with
   forms, commands, and the `<template for>` and the Navigation API of the HTML

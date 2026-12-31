@@ -350,8 +350,8 @@ defmodule Web do
         socket
       end
 
-  The server must be Bandit, with HTTP/1.1. A page of a different origin gets
-  the status 403: see "The server side" in `Web.WebSocket`.
+  The server must be Bandit or Cowboy, with HTTP/1.1. A page of a different
+  origin gets the status 403: see "The server side" in `Web.WebSocket`.
 
   ### TCP
 

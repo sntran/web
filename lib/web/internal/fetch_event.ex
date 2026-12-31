@@ -49,8 +49,8 @@ defmodule Web.Internal.FetchEvent do
   #   * `{exchange, :upgrade, upgrade}`: the handler gave a WebSocket of the
   #     request. `upgrade` is the result of `Web.Internal.WebSocket.accept/4`.
   #     Only a request with the field `upgrade` can give this message. The
-  #     exchange then ends with the connection of the WebSocket: see
-  #     `Web.Internal.WebSocket.Server`;
+  #     exchange then ends with the connection of the WebSocket: see "The
+  #     upgrade";
   #   * `{exchange, :failure, kind, reason, stacktrace}`: the handler failed;
   #   * `{exchange, :chunk, data}`: a chunk of the stream body, as iodata. H
   #     waits for `ack/1`;
@@ -61,6 +61,21 @@ defmodule Web.Internal.FetchEvent do
   #     the end of the stream body;
   #   * `{:DOWN, h_monitor, :process, pid, reason}`: H stopped. Its messages
   #     come before this message.
+  #
+  # ## The upgrade
+  #
+  # With a WebSocket, the exchange continues after the return of the plug, and
+  # the process of the connection has its other end: see
+  # `Web.Internal.WebSocket.Server`. This process can be a different one than C,
+  # and C can stop. Thus W does not monitor C any more:
+  #
+  #   * C calls `upgraded/2`: W monitors the engine of the socket, which always
+  #     stops when there is no upgrade;
+  #   * the server calls the first callback, and the engine calls `opened/2`: W
+  #     monitors the process of the connection;
+  #   * that process calls `ended/2` at the end of the connection.
+  #
+  # See `tla/WebSocketUpgrade.tla`.
 
   alias Web.AbortController
   alias Web.AbortSignal
@@ -169,9 +184,40 @@ defmodule Web.Internal.FetchEvent do
   request.
   """
   @spec stop(t(), {:abort, term()} | nil) :: :ok
-  def stop(%{exchange: exchange} = event, abort) do
+  def stop(event, abort) do
+    ended(event, abort)
+    release(event)
+  end
+
+  @doc """
+  The end of the exchange, as `stop/2`, in the process of the connection of a
+  WebSocket: see "The upgrade".
+  """
+  @spec ended(t(), {:abort, term()} | nil) :: :ok
+  def ended(%{exchange: exchange} = event, abort) do
     send(event.w, {exchange, :ended, abort})
     send(event.h, {exchange, :ended})
+    :ok
+  end
+
+  @doc """
+  The server does the upgrade to the WebSocket of `engine`. C gets no message
+  of the exchange any more, and it can stop.
+  """
+  @spec upgraded(t(), pid()) :: :ok
+  def upgraded(%{exchange: exchange} = event, engine) do
+    send(event.w, {exchange, :upgraded, engine})
+    release(event)
+  end
+
+  @doc "`pid` is the process of the connection of the WebSocket."
+  @spec opened(keeper(), pid()) :: :ok
+  def opened({w, exchange}, pid) do
+    send(w, {exchange, :opened, pid})
+    :ok
+  end
+
+  defp release(%{exchange: exchange} = event) do
     :erlang.unalias(exchange)
     Process.demonitor(event.h_monitor, [:flush])
     flush(exchange)
@@ -246,7 +292,10 @@ defmodule Web.Internal.FetchEvent do
       exchange: exchange,
       context: context,
       controller: controller,
+      # The process with the other end of the exchange: C, or the engine or
+      # the process of the connection of a WebSocket.
       c_monitor: Process.monitor(c),
+      upgrade: nil,
       h: h,
       h_monitor: Process.monitor(h),
       h_state: :running,
@@ -303,6 +352,9 @@ defmodule Web.Internal.FetchEvent do
 
         w |> ended() |> watch_loop()
 
+      {^exchange, upgrade, pid} when upgrade in [:upgraded, :opened] ->
+        w |> follow(upgrade, pid) |> watch_loop()
+
       {^exchange, :add, reply, promise} ->
         w |> add_promise(reply, promise) |> watch_loop()
 
@@ -337,6 +389,16 @@ defmodule Web.Internal.FetchEvent do
   defp ended(w) do
     if w.read, do: answer(w.read, {:error, :closed})
     %{w | ended: true, read: nil}
+  end
+
+  # See "The upgrade". The engine can tell `:opened` before C tells
+  # `:upgraded`: the messages of two processes have no sequence.
+  defp follow(%{ended: true} = w, _upgrade, _pid), do: w
+  defp follow(%{upgrade: :opened} = w, :upgraded, _pid), do: w
+
+  defp follow(w, upgrade, pid) do
+    Process.demonitor(w.c_monitor, [:flush])
+    %{w | c_monitor: Process.monitor(pid), upgrade: upgrade}
   end
 
   defp watch_read(%{ended: true} = w, reply) do
@@ -471,17 +533,19 @@ defmodule Web.Internal.FetchEvent do
 
   # A WebSocket of the request: C does the upgrade. H stays until the engine
   # of the socket stopped, because it is the holder of the socket: without
-  # this wait, the listeners would not get the last events.
+  # this wait, the listeners would not get the last events. C can stop: see
+  # "The upgrade". W knows the end of the exchange.
   defp respond({:fulfilled, %module{} = socket}, s) when module in @web_sockets do
     case WebSocket.accept(socket.address, socket.cells, s.exchange, s.c) do
       {:ok, upgrade} ->
         monitor = Process.monitor(socket.address)
+        Process.demonitor(s.c_monitor, [:flush])
         send(s.exchange, {s.exchange, :upgrade, upgrade})
         # The wait is as long as the connection: H gives its garbage back.
         :erlang.hibernate()
 
         receive do
-          {:DOWN, ^monitor, :process, _pid, _reason} -> wait_end(s)
+          {:DOWN, ^monitor, :process, _pid, _reason} -> :ok
         end
 
       :error ->

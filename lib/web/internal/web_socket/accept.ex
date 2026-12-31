@@ -16,6 +16,10 @@ defmodule Web.Internal.WebSocket.Accept do
   #     `Upgrade: websocket`, and `Connection: Upgrade`.
   #   * `Sec-WebSocket-Version` is 13, and `Sec-WebSocket-Key` has 16 bytes.
   #     The server makes `Sec-WebSocket-Accept` from the key.
+  #   * `Sec-WebSocket-Protocol` and `Sec-WebSocket-Extensions` have the
+  #     correct syntax. The library uses no extension, but RFC 6455 tells the
+  #     server to refuse a request with a field that is not valid (section
+  #     4.2.1).
   #   * The origin is permitted: see "The origin".
   #
   # The holder of the socket is the process of the handler, also when a
@@ -45,6 +49,7 @@ defmodule Web.Internal.WebSocket.Accept do
   alias Web.DOMException
   alias Web.Headers
   alias Web.Internal.Ascii
+  alias Web.Internal.WebSocket.Deflate
   alias Web.Request
   alias Web.TypeError
   alias Web.URL
@@ -58,6 +63,7 @@ defmodule Web.Internal.WebSocket.Accept do
   @version "The request asks for a version of the WebSocket protocol that is not 13."
   @key "The field Sec-WebSocket-Key of the request is not valid."
   @protocols "The field Sec-WebSocket-Protocol of the request is not valid."
+  @extensions "The field Sec-WebSocket-Extensions of the request is not valid."
 
   @origin "The page with the WebSocket has a different origin than the server. The setting " <>
             ":web_socket_origins of :web, or the option of the plug with this name, permits " <>
@@ -94,6 +100,7 @@ defmodule Web.Internal.WebSocket.Accept do
     unless field.("sec-websocket-version") == "13", do: refuse!(:version, @version)
     unless key?(field.("sec-websocket-key")), do: refuse!(:key, @key)
     offered = protocols!(field.("sec-websocket-protocol"))
+    extensions!(field.("sec-websocket-extensions"))
     origin!(request.url, field.("origin"), options)
     protocol = Enum.find(offered, "", &(&1 in supported))
     %{exchange: exchange, holder: holder, options: options, protocol: protocol}
@@ -129,6 +136,10 @@ defmodule Web.Internal.WebSocket.Accept do
       for name <- :binary.split(value, ",", [:global]), name = trim(name), name != "", do: name
 
     if Enum.all?(names, &Ascii.token?/1), do: names, else: refuse!(:protocols, @protocols)
+  end
+
+  defp extensions!(value) do
+    unless value == nil or Deflate.valid_offer?(value), do: refuse!(:extensions, @extensions)
   end
 
   defp trim(value) do

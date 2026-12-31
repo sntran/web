@@ -4,9 +4,9 @@ defmodule Web.Internal.WebSocket.Server do
   # The callbacks of a WebSocket that a handler accepted, in the process C
   # of the connection. The callbacks are the behaviour `WebSock`, which the
   # server Bandit calls after `Plug.Conn.upgrade_adapter/3`. The library
-  # does not depend on the package `websock`. See
-  # `Web.Internal.WebSocket.Upgraded` for the messages, and
-  # `tla/WebSocketServer.tla`.
+  # does not depend on the package `websock`. For the server Cowboy, see
+  # `Web.Internal.WebSocket.Cowboy`. See `Web.Internal.WebSocket.Upgraded` for
+  # the messages, `tla/WebSocketServer.tla`, and `tla/WebSocketUpgrade.tla`.
   #
   # ## The backpressure
   #
@@ -73,6 +73,7 @@ defmodule Web.Internal.WebSocket.Server do
     :idle_timeout,
     :monitor,
     # The code of the close frame that C sent with no request of the engine.
+    # With Cowboy, the code of each close frame of C.
     :code,
     # TRUE from a ping until its pong.
     pinged?: false,
@@ -132,7 +133,8 @@ defmodule Web.Internal.WebSocket.Server do
 
   def init(s) do
     monitor = Process.monitor(s.engine)
-    send(s.engine, {s.ref, :open})
+    %{w: w, exchange: exchange} = s.event
+    send(s.engine, {s.ref, {:opened, self(), {w, exchange}}})
     {:ok, ping_later(%{s | monitor: monitor})}
   end
 
@@ -189,7 +191,9 @@ defmodule Web.Internal.WebSocket.Server do
   def terminate(reason, s) do
     {cause, abort} =
       case reason do
-        :remote -> {:remote, nil}
+        # Bandit does not tell the code.
+        :remote -> {{:remote, 1005, ""}, nil}
+        {:remote, _code, _reason} -> {reason, nil}
         :normal when s.code == 1009 -> {:failed, {:abort, DOMException.abort_error()}}
         :normal -> {{:local, s.code}, nil}
         :shutdown -> {:lost, {:abort, DOMException.abort_error()}}
@@ -198,7 +202,7 @@ defmodule Web.Internal.WebSocket.Server do
       end
 
     send(s.engine, {s.ref, {:end, :queue.to_list(s.queue), cause}})
-    FetchEvent.stop(s.event, abort)
+    FetchEvent.ended(s.event, abort)
   end
 
   # ---------------------------------------------------------------------------

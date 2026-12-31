@@ -189,7 +189,8 @@ connections of an origin, and the reads of a socket.
   `ip: {127, 0, 0, 1}`, or `ip: {0, 0, 0, 0, 0, 0, 0, 1}` for IPv6. With no
   `ip`, a server listens on each address of the machine, and a different
   host on the network can connect to it while the tests run.
-  `Web.Test.BanditServer` and `Web.TestCluster` set the loopback address.
+  `Web.Test.BanditServer`, `Web.Test.CowboyServer`, and `Web.TestCluster` set
+  the loopback address.
 - A process that a test starts with a name must have a new name in each
   run: the operating system can give the same port to a later run.
 - A test does not add a handler of `:logger`: Erlang/OTP 28 can lose a handler

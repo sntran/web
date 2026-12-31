@@ -4,6 +4,7 @@ defmodule Web.MessagePortTest do
 
   import ExUnit.CaptureLog
   import Web.Test.Dynamic, only: [dynamic: 1]
+  import Web.Test.Generators, only: [map_from: 3]
 
   alias Web.ArrayBuffer
   alias Web.AsyncContext.Snapshot
@@ -214,13 +215,7 @@ defmodule Web.MessagePortTest do
   # Helpers
   # ---------------------------------------------------------------------------
 
-  # Makes a channel, and closes its ports at the end of the test.
-  # Pairs with keys from a small set: a key that comes again replaces the
-  # earlier pair. `map_of/3` needs unique keys, and fails when it draws the
-  # same key too many times.
-  defp metadata_gen do
-    map(list_of(tuple({member_of([:a, :b, :c, :d]), integer()}), max_length: 3), &Map.new/1)
-  end
+  defp metadata_gen, do: map_from(member_of([:a, :b, :c, :d]), integer(), max_length: 3)
 
   defp logger_metadata do
     case :logger.get_process_metadata() do
@@ -249,6 +244,7 @@ defmodule Web.MessagePortTest do
     end)
   end
 
+  # Makes a channel, and closes its ports at the end of the test.
   defp channel do
     %{port1: port1, port2: port2} = MessageChannel.new()
 
@@ -1360,7 +1356,7 @@ defmodule Web.MessagePortTest do
       binary(max_length: 8),
       atom(:alphanumeric),
       tuple({integer(), binary(max_length: 4)}),
-      map_of(atom(:alphanumeric), integer(), max_length: 3)
+      map_from(atom(:alphanumeric), integer(), max_length: 3)
     ])
   end
 end

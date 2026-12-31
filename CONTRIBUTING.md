@@ -168,6 +168,8 @@ connections of an origin, and the reads of a socket.
 
 - Use property tests (`ExUnitProperties`) for each rule that applies to
   many inputs, for example each split of a compressed body.
+- Do not use the generator `map_of/3`: with some seeds of ExUnit it always
+  fails. Use `Web.Test.Generators.map_from/3`.
 - A test must not depend on time. Do not use a sleep to wait for a step of
   a different process. Use a monitor, `:sys.get_state/1`,
   `:erlang.suspend_process/1`, `:erlang.trace_delivered/1`, or a helper

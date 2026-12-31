@@ -16,7 +16,11 @@ defmodule Web.AsyncContext do
   values of the caller. The listeners of a `Web.MessagePort` and of a
   `Web.BroadcastChannel` are different: they run in the empty context, as
   the proposal specifies for their events, with the metadata of `Logger`
-  of the receiver.
+  of the receiver. The plug `Web` gives its handler the values of the process
+  that calls it. The listeners of the signal of the request, of a
+  `Web.WebSocket`, and the handler of the setting `:service_worker` for a
+  `Web.fetch/2` run in the empty context: the code of the caller does not
+  cause their events directly.
 
   The library adds to a snapshot the parts of the context that Elixir and
   Erlang have: the metadata of `Logger`, the list `$callers`, and the

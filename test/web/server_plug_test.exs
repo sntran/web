@@ -1872,6 +1872,56 @@ defmodule Web.ServerPlugTest do
       Logger.reset_metadata()
     end
 
+    # A plug of the application gives a value, such as the user of the session.
+    test "the handler, its promises, and its streams have the variables of the plug",
+         %{tracked: tracked} do
+      user = AsyncContext.Variable.new(default_value: "a guest")
+
+      fun = fn _request, _event ->
+        name = await(Promise.new(fn resolve, _ -> resolve.(AsyncContext.Variable.get(user)) end))
+
+        Response.new(
+          ReadableStream.new(%{
+            pull: fn controller ->
+              text = "#{name}, #{AsyncContext.Variable.get(user)}"
+              ReadableStreamDefaultController.enqueue(controller, text)
+              ReadableStreamDefaultController.close(controller)
+            end
+          })
+        )
+      end
+
+      # One process has all the requests of a connection.
+      for name <- ["Ann", "Sam"] do
+        conn = AsyncContext.Variable.run(user, name, fn -> call(conn(:get, "/", fun)) end)
+        assert conn.resp_body == "#{name}, #{name}"
+      end
+
+      assert call(conn(:get, "/", fun)).resp_body == "a guest, a guest"
+      assert_end(tracked)
+    end
+
+    # The client causes the event, and not the code of the application.
+    test "a listener of the signal has no value of a variable of the plug", %{tracked: tracked} do
+      test = self()
+      user = AsyncContext.Variable.new(default_value: "a guest")
+
+      fun = fn request, _event ->
+        AbortSignal.add_event_listener(request.signal, "abort", fn _event ->
+          send(test, {:listener, AsyncContext.Variable.get(user)})
+        end)
+
+        raise "the user is #{AsyncContext.Variable.get(user)}"
+      end
+
+      assert_raise Plug.Conn.WrapperError, ~r/the user is Ann/, fn ->
+        AsyncContext.Variable.run(user, "Ann", fn -> call(conn(:get, "/", fun)) end)
+      end
+
+      assert_receive {:listener, "a guest"}
+      assert_end(tracked)
+    end
+
     test "a listener of the signal runs with the callers and the metadata " <>
            "of the logger of the conn process",
          %{tracked: tracked} do

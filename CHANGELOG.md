@@ -68,6 +68,18 @@ All notable changes to this project are documented in this file.
 - A member of a JSON Web Key with the value `nil` is not present for
   `Web.SubtleCrypto.import_key/5`, as for `unwrap_key/7`. A member with the value
   `false` that must be a string is a `Web.TypeError`.
+- A variable of `Web.AsyncContext` has its value in a snapshot of each process.
+  Before, a snapshot had only the variables that its own process made: the value
+  of a variable that an application made one time did not go to a promise, to a
+  stream, or to a timer of a different process.
+- The handler of the plug `Web` has the values of the variables of
+  `Web.AsyncContext` of the process that calls the plug, for example the user that
+  a plug of the application found.
+- An attribute of a module can have a `Web.AsyncContext.Variable`. Before, the
+  compiler refused the reference in it.
+- A `Web.AsyncContext.Variable` leaves no data in the process that made it. Before,
+  each new variable used memory until the process stopped. The cost of a snapshot
+  does not grow with the number of the variables.
 
 ## [0.5.0] - 2026-12-27
 

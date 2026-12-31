@@ -62,6 +62,48 @@ decodes a group.
 A handler can also be a function: in a controller of Phoenix,
 `Web.call(conn, fn request, event -> ... end)` sends a `Response`.
 
+### The user of the session
+
+A handler gets the request, and not the conn. To give it a value of the conn,
+such as the user that a plug of the application found, use a variable of
+`Web.AsyncContext`. The handler, its promises, and its streams have the value:
+
+```elixir
+defmodule MyApp.Context do
+  @user Web.AsyncContext.Variable.new(name: "user")
+
+  def run(user, fun), do: Web.AsyncContext.Variable.run(@user, user, fun)
+  def user, do: Web.AsyncContext.Variable.get(@user)
+end
+
+defmodule MyApp.Plug do
+  @behaviour Plug
+
+  def init(options), do: options
+
+  # A plug before this one put the user in the conn.
+  def call(conn, _options) do
+    MyApp.Context.run(conn.assigns[:current_user], fn -> Web.call(conn, MyApp) end)
+  end
+end
+
+defmodule MyApp do
+  use Web
+
+  @impl Web
+  def fetch(_request, _event) do
+    case MyApp.Context.user() do
+      nil -> Response.new("Unauthorized", status: 401)
+      user -> Response.json(%{user: user.name})
+    end
+  end
+end
+```
+
+A listener of the signal of the request, or of a WebSocket, runs in the empty
+context, because the client causes its event. Read the value before, or give the
+listener to `AsyncContext.Snapshot.wrap/1`.
+
 ## The request and the response
 
 The request has the full URL, the headers with the guard "immutable", and a body

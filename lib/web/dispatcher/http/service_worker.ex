@@ -87,7 +87,9 @@ defmodule Web.Dispatcher.HTTP.ServiceWorker do
         request: fn signal, _keeper -> worker_request(clone, signal) end,
         info: %{client_id: client(callers)},
         head: &%{&1 | body: nil},
-        context: FetchEvent.worker_context({callers, Logger.metadata()})
+        # A service worker has its own agent: it does not see the variables of
+        # `Web.AsyncContext` of its client.
+        context: FetchEvent.worker_context({callers, Logger.metadata(), %{}})
       })
 
     Process.put(@state, %{

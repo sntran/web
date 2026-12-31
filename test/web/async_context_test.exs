@@ -23,7 +23,7 @@ defmodule Web.AsyncContextTest do
     test "creates a named variable" do
       var = Variable.new(name: "test_var")
       assert var.name == "test_var"
-      assert is_tuple(var.key)
+      assert var.key != Variable.new(name: "test").key
     end
 
     test "supports a default value" do
@@ -109,6 +109,104 @@ defmodule Web.AsyncContextTest do
         assert Variable.get(var) == :safe
       end)
     end
+  end
+
+  describe "a variable of an application" do
+    # A variable that the process of the compiler made.
+    defmodule Context do
+      @user Variable.new(name: "user", default_value: "a guest")
+
+      def run(user, fun), do: Variable.run(@user, user, fun)
+      def user, do: Variable.get(@user)
+    end
+
+    test "an attribute of a module can have it, and each process can use it" do
+      assert Context.user() == "a guest"
+
+      assert Context.run("Ann", fn ->
+               Web.await(Web.Promise.new(fn resolve, _reject -> resolve.(Context.user()) end))
+             end) == "Ann"
+
+      snapshot = Context.run("Sam", &Snapshot.new/0)
+      assert Snapshot.run(snapshot, &Context.user/0) == "Sam"
+      assert Task.await(Task.async(fn -> Snapshot.run(snapshot, &Context.user/0) end)) == "Sam"
+      assert Context.user() == "a guest"
+    end
+
+    test "two variables with the same name are different" do
+      one = Variable.new(name: "same")
+      two = Variable.new(name: "same")
+      assert Variable.run(one, 1, fn -> {Variable.get(one), Variable.get(two)} end) == {1, nil}
+    end
+
+    test "a process has no data of a variable after the function" do
+      before = Process.get()
+      variable = Variable.new(name: "short", default_value: 0)
+      assert Process.get() == before
+      snapshot = Variable.run(variable, 1, &Snapshot.new/0)
+      assert Snapshot.run(snapshot, fn -> Variable.get(variable) end) == 1
+      assert catch_throw(Variable.run(variable, 1, fn -> throw(:a_fault) end)) == :a_fault
+      assert Process.get() == before
+    end
+
+    # The steps of a program, with the values that it must see. The model has the
+    # map of the values, as the proposal.
+    property "each step sees the values of its own context" do
+      # The process of the test makes the variables, and other processes use them.
+      variables = for n <- 0..2, do: Variable.new(default_value: {:default, n})
+
+      check all(steps <- steps_of(4), max_runs: 200) do
+        assert run_steps(steps, variables, nil) == expected(steps, %{}, %{})
+      end
+    end
+
+    defp steps_of(0), do: constant([])
+
+    defp steps_of(depth) do
+      nested = steps_of(depth - 1)
+
+      list_of(
+        one_of([
+          constant(:get),
+          tuple({constant(:run), integer(0..2), integer(0..9), nested}),
+          tuple({constant(:promise), nested}),
+          # The nested steps run in the snapshot of the start of the program.
+          tuple({constant(:snapshot), nested})
+        ]),
+        max_length: 3
+      )
+    end
+
+    defp run_steps(steps, variables, first) do
+      first = first || Snapshot.new()
+      Enum.map(steps, &run_step(&1, variables, first))
+    end
+
+    defp run_step(:get, variables, _first), do: Enum.map(variables, &Variable.get/1)
+
+    defp run_step({:run, n, value, steps}, variables, first) do
+      Variable.run(Enum.at(variables, n), value, fn -> run_steps(steps, variables, first) end)
+    end
+
+    defp run_step({:promise, steps}, variables, first) do
+      Web.await(
+        Web.Promise.new(fn resolve, _ -> resolve.(run_steps(steps, variables, first)) end)
+      )
+    end
+
+    defp run_step({:snapshot, steps}, variables, first),
+      do: Snapshot.run(first, fn -> run_steps(steps, variables, first) end)
+
+    defp expected(steps, values, first), do: Enum.map(steps, &expected_step(&1, values, first))
+
+    defp expected_step(:get, values, _first),
+      do: for(n <- 0..2, do: Map.get(values, n, {:default, n}))
+
+    defp expected_step({:run, n, value, steps}, values, first),
+      do: expected(steps, Map.put(values, n, value), first)
+
+    defp expected_step({:promise, steps}, values, first), do: expected(steps, values, first)
+    defp expected_step({:snapshot, steps}, _values, first), do: expected(steps, first, first)
   end
 
   # ===========================================================================
@@ -412,7 +510,7 @@ defmodule Web.AsyncContextTest do
       Web.AbortController.abort(inner)
     end
 
-    test "restore merges snapshot values into the current process" do
+    test "restore puts the values of the snapshot in the current process" do
       caller = :erlang.list_to_pid(~c"<0.1.0>")
       var = Variable.new(name: "restore_internal")
 
@@ -429,6 +527,7 @@ defmodule Web.AsyncContextTest do
       assert :logger.get_process_metadata()[:restore_meta] == true
       assert Process.get(:"$callers") == [caller]
     after
+      :ok = Variable.__swap__(%{})
       :logger.set_process_metadata(%{})
       Process.delete(:"$callers")
     end

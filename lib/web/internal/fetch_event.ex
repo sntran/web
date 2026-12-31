@@ -64,6 +64,7 @@ defmodule Web.Internal.FetchEvent do
 
   alias Web.AbortController
   alias Web.AbortSignal
+  alias Web.AsyncContext.Variable
   alias Web.DOMException
   alias Web.ExtendableEvent
   alias Web.Internal.Bytes
@@ -104,8 +105,11 @@ defmodule Web.Internal.FetchEvent do
           context: context()
         }
 
-  @typedoc "The list `$callers`, and the metadata of `Logger`."
-  @type context :: {[pid()], keyword()}
+  @typedoc """
+  The list `$callers`, the metadata of `Logger`, and the values of the variables
+  of `Web.AsyncContext`.
+  """
+  @type context :: {[pid()], keyword(), Variable.mapping()}
 
   @typedoc "The exchange, for the functions of C."
   @type t :: %{exchange: reference(), w: pid(), h: pid(), h_monitor: reference()}
@@ -126,7 +130,11 @@ defmodule Web.Internal.FetchEvent do
     signal = controller.signal
     h = spawn(fn -> handle(c, exchange, options, signal) end)
     h_monitor = Process.monitor(h)
-    w = spawn(fn -> watch(c, h, exchange, controller, options.context) end)
+    # "All these events should be dispatched in an empty AsyncContext": no code
+    # of the application causes the event `abort` (the web integration of the
+    # proposal "AsyncContext").
+    context = put_elem(options.context, 2, %{})
+    w = spawn(fn -> watch(c, h, exchange, controller, context) end)
     send(h, {exchange, :start, w})
     %{exchange: exchange, w: w, h: h, h_monitor: h_monitor}
   end
@@ -200,12 +208,12 @@ defmodule Web.Internal.FetchEvent do
 
   @doc """
   The context of a process that does work for the calling process: the list
-  `$callers`, as a `Task` makes it, and the metadata of `Logger`. A callback
-  of a promise runs in the process of the promise: the list also has the
-  owner of that promise.
+  `$callers`, as a `Task` makes it, the metadata of `Logger`, and the values of
+  the variables of `Web.AsyncContext`. A callback of a promise runs in the
+  process of the promise: the list also has the owner of that promise.
   """
   @spec context() :: context()
-  def context, do: {callers(), Logger.metadata()}
+  def context, do: {callers(), Logger.metadata(), Variable.__mapping__()}
 
   @doc "The list `$callers` of `context/0`."
   @spec callers() :: [pid()]
@@ -217,8 +225,8 @@ defmodule Web.Internal.FetchEvent do
   library: it tells `worker?/1` that this code makes a request.
   """
   @spec worker_context(context()) :: context()
-  def worker_context({callers, metadata}),
-    do: {callers ++ [Process.whereis(Web.Supervisor)], metadata}
+  def worker_context({callers, metadata, variables}),
+    do: {callers ++ [Process.whereis(Web.Supervisor)], metadata, variables}
 
   @doc "TRUE when the code of the service worker has these callers."
   @spec worker?([pid()]) :: boolean()
@@ -340,7 +348,8 @@ defmodule Web.Internal.FetchEvent do
 
   # The signal is aborted before W continues: thus the handler that finds
   # the end of the exchange reads the signal as aborted. The abort
-  # listeners run in a new process, with the context of C. The promises
+  # listeners run in a new process, with the context of C, but with no value of
+  # a variable of `Web.AsyncContext`: see `start/1`. The promises
   # that they make belong to H, as the promises of the handler: thus a
   # listener can give them to the event.
   defp abort(%{aborted: true} = w, _reason), do: w
@@ -364,9 +373,10 @@ defmodule Web.Internal.FetchEvent do
     w
   end
 
-  defp put_context({callers, metadata}) do
+  defp put_context({callers, metadata, variables}) do
     Process.put(:"$callers", callers)
     Logger.metadata(metadata)
+    Variable.__swap__(variables)
   end
 
   # ---------------------------------------------------------------------------

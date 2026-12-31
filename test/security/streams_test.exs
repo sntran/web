@@ -1160,8 +1160,8 @@ defmodule Web.Security.StreamsTest do
 
   describe "the setting :unawaited_promise_timeout (audit L-30)" do
     setup do
-      ReportForwarder.attach(self())
-      on_exit(fn -> ReportForwarder.detach(self()) end)
+      id = ReportForwarder.attach(self())
+      on_exit(fn -> ReportForwarder.detach(id) end)
     end
 
     test "the promises of fire-and-forget code in a long process stop after the time" do

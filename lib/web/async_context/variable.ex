@@ -24,14 +24,33 @@ defmodule Web.AsyncContext.Variable do
 
   `Web.AsyncContext.Snapshot.new/0` keeps the values of all the variables,
   and `Web.AsyncContext.Snapshot.run/3` uses them again.
+
+  ## A variable for an application
+
+  Make a variable one time, in an attribute of a module, and give it with a
+  function. All the processes can then use it:
+
+      defmodule MyApp.Context do
+        @user Web.AsyncContext.Variable.new(name: "user")
+
+        def run(user, fun), do: Web.AsyncContext.Variable.run(@user, user, fun)
+        def user, do: Web.AsyncContext.Variable.get(@user)
+      end
   """
 
-  @registry_key {__MODULE__, :__registry__}
+  # The `[[AsyncContextMapping]]` of the proposal: a map from the key of each
+  # variable that has a value to this value, in the process dictionary. An empty
+  # map has no entry. `run/4` and `Web.AsyncContext.Snapshot.run/3` swap the full
+  # map, thus a process has no data of a variable after the function.
+  @mapping {__MODULE__, :mapping}
 
   defstruct name: "", key: nil, default_value: nil
 
   @typedoc "A variable. The field `key` is private."
-  @type t :: %__MODULE__{name: String.t(), key: term(), default_value: term()}
+  @type t :: %__MODULE__{name: String.t(), key: binary(), default_value: term()}
+
+  @typedoc false
+  @type mapping :: %{optional(binary()) => term()}
 
   @doc """
   Makes a variable, as the constructor `new AsyncContext.Variable(options)`.
@@ -51,19 +70,12 @@ defmodule Web.AsyncContext.Variable do
   """
   @spec new(keyword()) :: t()
   def new(options \\ []) when is_list(options) do
-    name = options |> Keyword.get(:name, "") |> to_string()
-    default_value = Keyword.get(options, :default_value)
-    key = {__MODULE__, make_ref()}
-
-    var = %__MODULE__{name: name, key: key, default_value: default_value}
-
-    # Register the key (not the full struct) so Snapshot.new/0 knows which
-    # process-dictionary entries to capture. Storing only keys avoids redundant
-    # duplication of name/default metadata in every snapshot.
-    registry = Process.get(@registry_key, MapSet.new())
-    Process.put(@registry_key, MapSet.put(registry, key))
-
-    var
+    %__MODULE__{
+      name: options |> Keyword.get(:name, "") |> to_string(),
+      # Not a reference: an attribute of a module cannot have a reference.
+      key: :crypto.strong_rand_bytes(16),
+      default_value: Keyword.get(options, :default_value)
+    }
   end
 
   @doc """
@@ -78,10 +90,7 @@ defmodule Web.AsyncContext.Variable do
   """
   @spec get(t()) :: term()
   def get(%__MODULE__{key: key, default_value: default_value}) do
-    case Process.get(key, :__async_context_unset__) do
-      :__async_context_unset__ -> default_value
-      value -> value
-    end
+    Map.get(__mapping__(), key, default_value)
   end
 
   @doc """
@@ -105,20 +114,28 @@ defmodule Web.AsyncContext.Variable do
   @spec run(t(), term(), function(), list()) :: term()
   def run(%__MODULE__{key: key} = _var, value, fun, args \\ [])
       when is_function(fun, length(args)) do
-    previous = Process.get(key, :__async_context_unset__)
-    Process.put(key, value)
+    previous = __mapping__()
+    __swap__(Map.put(previous, key, value))
 
     try do
       apply(fun, args)
     after
-      case previous do
-        :__async_context_unset__ -> Process.delete(key)
-        prev -> Process.put(key, prev)
-      end
+      __swap__(previous)
     end
   end
 
   @doc false
-  @spec registry_key() :: term()
-  def registry_key, do: @registry_key
+  # The values of all the variables of the process, as `AsyncContextSnapshot` of
+  # the proposal.
+  @spec __mapping__() :: mapping()
+  def __mapping__, do: Process.get(@mapping, %{})
+
+  @doc false
+  # Sets the values of all the variables of the process, as `AsyncContextSwap` of
+  # the proposal.
+  @spec __swap__(mapping()) :: :ok
+  def __swap__(mapping) do
+    if mapping == %{}, do: Process.delete(@mapping), else: Process.put(@mapping, mapping)
+    :ok
+  end
 end

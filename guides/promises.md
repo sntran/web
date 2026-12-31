@@ -149,5 +149,20 @@ end)
 # => "req-42"
 ```
 
+A variable of an application is in an attribute of a module. Each process can use
+it:
+
+```elixir
+defmodule MyApp.Context do
+  @user Web.AsyncContext.Variable.new(name: "user")
+
+  def run(user, fun), do: Web.AsyncContext.Variable.run(@user, user, fun)
+  def user, do: Web.AsyncContext.Variable.get(@user)
+end
+```
+
+A handler gets the values of the plug that calls it: see "The user of the
+session" in [Handlers](handlers.md).
+
 `AsyncContext.Snapshot.wrap/1` takes the context now, and gives a function that
 runs in that context at a later time, also in a different process.

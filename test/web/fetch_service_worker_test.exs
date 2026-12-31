@@ -676,6 +676,17 @@ defmodule Web.FetchServiceWorkerTest do
     after
       :logger.unset_process_metadata()
     end
+
+    # A service worker has its own agent.
+    test "the handler has no value of a variable of the client" do
+      user = AsyncContext.Variable.new(default_value: "a guest")
+      put_worker(fn _request, _event -> Response.new(AsyncContext.Variable.get(user)) end)
+
+      AsyncContext.Variable.run(user, "Ann", fn ->
+        assert text(await(Web.fetch(@url))) == "a guest"
+        assert AsyncContext.Variable.get(user) == "Ann"
+      end)
+    end
   end
 
   # A service worker also gets the requests from outside. The plug `Web` with
@@ -750,6 +761,13 @@ defmodule Web.FetchServiceWorkerTest do
 
       conn = call(fn _request, _event -> Response.new(text(await(Web.fetch(@url)))) end)
       assert conn.resp_body == "worker true"
+    end
+
+    test "the handler of the setting has the variables of the plug" do
+      user = AsyncContext.Variable.new()
+      put_worker(fn _request, _event -> Response.new(AsyncContext.Variable.get(user)) end)
+      conn = AsyncContext.Variable.run(user, "Ann", fn -> call([]) end)
+      assert conn.resp_body == "Ann"
     end
 
     test "the option :max_body_size is for the handler of the setting" do

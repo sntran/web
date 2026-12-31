@@ -16,11 +16,6 @@ defmodule Web.AsyncContext.Snapshot do
   see `Web.AsyncContext`. A `Web.Promise` and a stream take a snapshot,
   and run their callbacks in it, in a different process.
 
-  A snapshot keeps the values of the variables that the calling process
-  made, and, in the callback of `run/3`, of the variables of that
-  snapshot. A variable that a different process made has no value in a
-  snapshot of the calling process.
-
   ## Examples
 
       iex> :logger.update_process_metadata(%{request_id: "abc"})
@@ -46,9 +41,9 @@ defmodule Web.AsyncContext.Snapshot do
 
   ## Cost
 
-  A snapshot reads only the variables of the process, not all the process
-  dictionary. Thus the cost of a snapshot grows with the number of the
-  variables, not with the size of the process dictionary.
+  A process has the values of its variables in one map, and a snapshot takes
+  this map. Thus the cost of a snapshot does not grow with the number of the
+  variables.
   """
 
   alias Web.AsyncContext
@@ -56,15 +51,13 @@ defmodule Web.AsyncContext.Snapshot do
   alias Web.Internal.Arity
 
   defstruct variables: %{},
-            variable_registry: MapSet.new(),
             logger_metadata: %{},
             callers: [],
             ambient_signal: nil
 
   @typedoc "A snapshot. The fields are private."
   @type t :: %__MODULE__{
-          variables: %{optional(term()) => term()},
-          variable_registry: MapSet.t(),
+          variables: %{optional(binary()) => term()},
           logger_metadata: map(),
           callers: [pid()],
           ambient_signal: Web.AbortSignal.t() | nil
@@ -86,12 +79,8 @@ defmodule Web.AsyncContext.Snapshot do
   """
   @spec new() :: t()
   def new do
-    registry_key = Variable.registry_key()
-    registry = Process.get(registry_key, MapSet.new())
-
     %__MODULE__{
-      variables: capture_variables(registry),
-      variable_registry: registry,
+      variables: Variable.__mapping__(),
       logger_metadata: capture_logger_metadata(),
       callers: capture_callers(),
       ambient_signal: Process.get(AsyncContext.ambient_signal_key())
@@ -122,9 +111,8 @@ defmodule Web.AsyncContext.Snapshot do
   """
   @spec run(t(), function(), list()) :: term()
   def run(%__MODULE__{} = snapshot, fun, args \\ []) when is_function(fun, length(args)) do
-    state = capture_run_state(snapshot)
-
-    install_snapshot_for_run(snapshot, state.managed_registry)
+    state = capture_run_state()
+    install_snapshot_for_run(snapshot)
 
     try do
       apply(fun, args)
@@ -161,37 +149,11 @@ defmodule Web.AsyncContext.Snapshot do
   @doc false
   @spec restore(t()) :: :ok
   def restore(%__MODULE__{} = snapshot) do
-    restore_variables(snapshot.variables)
-    restore_variable_registry(snapshot.variable_registry)
+    Variable.__swap__(snapshot.variables)
     restore_logger_metadata(snapshot.logger_metadata)
     restore_callers(snapshot.callers)
     restore_ambient_signal(snapshot.ambient_signal)
     :ok
-  end
-
-  # ---------------------------------------------------------------------------
-  # Variable capture/restore — O(k) where k = registered variable count
-  # ---------------------------------------------------------------------------
-
-  defp capture_variables(registry) do
-    Enum.reduce(registry, %{}, fn key, acc ->
-      case Process.get(key, :__async_context_unset__) do
-        :__async_context_unset__ -> acc
-        value -> Map.put(acc, key, value)
-      end
-    end)
-  end
-
-  defp restore_variables(variables) do
-    Enum.each(variables, fn {key, value} ->
-      Process.put(key, value)
-    end)
-  end
-
-  defp restore_variable_registry(registry) do
-    registry_key = Variable.registry_key()
-    existing = Process.get(registry_key, MapSet.new())
-    Process.put(registry_key, MapSet.union(existing, registry))
   end
 
   # ---------------------------------------------------------------------------
@@ -250,70 +212,27 @@ defmodule Web.AsyncContext.Snapshot do
   # Scoped run/3 helpers
   # ---------------------------------------------------------------------------
 
-  defp capture_run_state(%__MODULE__{} = snapshot) do
-    registry_key = Variable.registry_key()
-    previous_registry = Process.get(registry_key, MapSet.new())
-    managed_registry = MapSet.union(previous_registry, snapshot.variable_registry)
-
+  defp capture_run_state do
     %{
-      registry_key: registry_key,
-      previous_registry: previous_registry,
-      managed_registry: managed_registry,
-      previous_values: capture_variable_states(managed_registry),
+      previous_variables: Variable.__mapping__(),
       previous_logger_metadata: capture_raw_logger_metadata(),
       previous_callers: capture_process_value(:"$callers"),
       previous_ambient_signal: capture_process_value(AsyncContext.ambient_signal_key())
     }
   end
 
-  defp install_snapshot_for_run(%__MODULE__{} = snapshot, managed_registry) do
-    Process.put(Variable.registry_key(), managed_registry)
-    apply_variable_states(managed_registry, snapshot.variables)
+  defp install_snapshot_for_run(%__MODULE__{} = snapshot) do
+    Variable.__swap__(snapshot.variables)
     apply_logger_metadata(snapshot.logger_metadata)
     apply_callers(snapshot.callers)
     apply_process_value(AsyncContext.ambient_signal_key(), snapshot.ambient_signal)
   end
 
   defp restore_run_state(state) do
-    restore_variable_states(state.previous_values)
-
-    restore_registry_after_run(
-      state.registry_key,
-      state.previous_registry,
-      state.managed_registry
-    )
-
+    Variable.__swap__(state.previous_variables)
     restore_raw_logger_metadata(state.previous_logger_metadata)
     restore_process_value(:"$callers", state.previous_callers)
     restore_process_value(AsyncContext.ambient_signal_key(), state.previous_ambient_signal)
-  end
-
-  defp capture_variable_states(registry) do
-    Enum.into(registry, %{}, fn key ->
-      {key, Process.get(key, :__async_context_unset__)}
-    end)
-  end
-
-  defp apply_variable_states(registry, variables) do
-    Enum.each(registry, fn key ->
-      case Map.fetch(variables, key) do
-        {:ok, value} -> Process.put(key, value)
-        :error -> Process.delete(key)
-      end
-    end)
-  end
-
-  defp restore_variable_states(previous_values) do
-    Enum.each(previous_values, fn
-      {key, :__async_context_unset__} -> Process.delete(key)
-      {key, value} -> Process.put(key, value)
-    end)
-  end
-
-  defp restore_registry_after_run(registry_key, previous_registry, managed_registry) do
-    current_registry = Process.get(registry_key, MapSet.new())
-    new_keys = MapSet.difference(current_registry, managed_registry)
-    Process.put(registry_key, MapSet.union(previous_registry, new_keys))
   end
 
   defp capture_raw_logger_metadata do

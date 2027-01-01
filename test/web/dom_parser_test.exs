@@ -24,14 +24,10 @@ defmodule Web.DOMParserTest do
                "<html><head></head><body><p>a</p></body></html>"
     end
 
-    test "takes only HTML" do
+    test "takes HTML and XML" do
       for type <- ["text/xml", "application/xml", "application/xhtml+xml", "image/svg+xml"] do
-        error =
-          assert_raise DOMException, fn ->
-            DOMParser.parse_from_string(DOMParser.new(), "", type)
-          end
-
-        assert error.name == "NotSupportedError"
+        document = DOMParser.parse_from_string(DOMParser.new(), "<a/>", type)
+        assert Document.content_type(document) == type
       end
 
       assert_raise Web.TypeError, fn ->
@@ -536,6 +532,169 @@ defmodule Web.DOMParserTest do
           ] do
         assert body("<p>" <> html) =~ "<selectedcontent>x</selectedcontent>"
       end
+    end
+  end
+
+  describe "an XML document" do
+    defp xml(text, type \\ "application/xml"),
+      do: DOMParser.parse_from_string(DOMParser.new(), text, type)
+
+    test "text that is not correct gives a document with the error" do
+      document = xml("<a>\n<b></a>", "image/svg+xml")
+      error = Document.document_element(document)
+      assert Element.tag_name(error) == "parsererror"
+
+      assert Element.namespace_uri(error) ==
+               "http://www.mozilla.org/newlayout/xml/parsererror.xml"
+
+      assert DOMNode.text_content(error) == "Line 2, column 6: the end tag of <b> is missing."
+      assert Document.content_type(document) == "image/svg+xml"
+    end
+
+    test "the names have their case, and can have a prefix" do
+      document =
+        xml(
+          "<Feed xmlns='urn:a' xmlns:B='urn:b'><B:Item Id='1' B:id='2' xml:lang='de'/><item/></Feed>"
+        )
+
+      item = Document.query_selector(document, "Item")
+
+      assert Document.query_selector(document, "feed") == nil
+      assert Document.query_selector(document, "[id]") == nil
+      assert ids(Document.query_selector_all(document, "[Id], :lang(de)")) == [""]
+
+      assert {Element.tag_name(item), Element.local_name(item), Element.prefix(item)} ==
+               {"B:Item", "Item", "B"}
+
+      assert DOMNode.node_name(item) == "B:Item"
+      assert Element.prefix(Document.document_element(document)) == nil
+      assert Element.namespace_uri(item) == "urn:b"
+      assert {Element.get_attribute(item, "Id"), Element.get_attribute(item, "id")} == {"1", nil}
+      assert Element.get_attribute(item, "B:id") == "2"
+      assert Element.get_attribute_ns(item, "urn:b", "id") == "2"
+      assert Element.get_attribute_ns(item, nil, "Id") == "1"
+      assert Element.get_attribute_ns(item, "", "id") == nil
+      assert Element.has_attribute_ns(item, "http://www.w3.org/XML/1998/namespace", "lang")
+      refute Element.has_attribute_ns(item, "urn:a", "id")
+
+      assert Document.get_elements_by_tag_name(document, "Item") == []
+      assert Document.get_elements_by_tag_name(document, "B:Item") == [item]
+      assert Document.get_elements_by_tag_name_ns(document, "urn:b", "*") == [item]
+      assert Document.get_elements_by_tag_name_ns(document, "*", "Item") == [item]
+      assert Document.get_elements_by_tag_name_ns(document, "urn:a", "Item") == []
+
+      assert Element.get_elements_by_tag_name_ns(
+               Document.document_element(document),
+               "urn:a",
+               "item"
+             ) != []
+
+      assert xml("<a/>") |> Document.get_elements_by_tag_name_ns("", "a") |> length() == 1
+      assert inspect(item) == ~s(#Web.Element<<B:Item Id="1" B:id="2" xml:lang="de">>)
+    end
+
+    test "the namespaces of the prefixes" do
+      document = xml("<!DOCTYPE a><a xmlns='u' xmlns:p='v'><p:b xmlns='' xmlns:q='w'>x</p:b></a>")
+      a = Document.document_element(document)
+      b = Element.first_element_child(a)
+      text = DOMNode.first_child(b)
+
+      for node <- [b, text] do
+        assert DOMNode.lookup_namespace_uri(node, "p") == "v"
+        assert DOMNode.lookup_namespace_uri(node, "q") == "w"
+        assert DOMNode.lookup_namespace_uri(node, nil) == nil
+        assert DOMNode.lookup_namespace_uri(node, "xmlns") == "http://www.w3.org/2000/xmlns/"
+        assert DOMNode.is_default_namespace(node, "")
+        assert DOMNode.lookup_prefix(node, "v") == "p"
+        assert DOMNode.lookup_prefix(node, "w") == "q"
+      end
+
+      assert DOMNode.lookup_namespace_uri(document, "") == "u"
+      assert DOMNode.lookup_namespace_uri(a, "q") == nil
+      assert DOMNode.is_default_namespace(a, "u")
+
+      assert {DOMNode.lookup_prefix(a, "v"), DOMNode.lookup_prefix(a, "u"),
+              DOMNode.lookup_prefix(a, nil)} == {"p", nil, nil}
+
+      # A doctype has a document as its parent, and not an element.
+      assert DOMNode.lookup_namespace_uri(Document.doctype(document), "p") == nil
+      assert DOMNode.lookup_prefix(Document.doctype(document), "v") == nil
+
+      assert DOMNode.lookup_namespace_uri(parse("<svg xmlns:p=u>"), nil) ==
+               "http://www.w3.org/1999/xhtml"
+
+      fragment =
+        HTMLTemplateElement.content(Document.query_selector(parse("<template>"), "template"))
+
+      assert {DOMNode.lookup_namespace_uri(fragment, "p"), DOMNode.lookup_prefix(fragment, "u")} ==
+               {nil, nil}
+
+      # Only `xlink` is a prefix in an HTML document.
+      svg =
+        Document.query_selector(parse("<svg xmlns:xlink=x xmlns:p=u xmlns=v xml:space=a>"), "svg")
+
+      assert {DOMNode.lookup_namespace_uri(svg, "xlink"), DOMNode.lookup_namespace_uri(svg, "p")} ==
+               {"x", nil}
+
+      assert DOMNode.lookup_prefix(svg, "x") == "xlink"
+      assert Element.get_attribute_ns(svg, "http://www.w3.org/2000/xmlns/", "xmlns") == "v"
+      assert Element.get_attribute_ns(svg, "http://www.w3.org/XML/1998/namespace", "space") == "a"
+    end
+
+    test "the contents of a template have the prefixes of their place" do
+      document =
+        xml(
+          "<a xmlns:p='u'><template xmlns='http://www.w3.org/1999/xhtml'><b p:c='1'/></template></a>"
+        )
+
+      content = HTMLTemplateElement.content(Document.query_selector(document, "template"))
+      b = DocumentFragment.query_selector(content, "b")
+      assert Element.get_attribute_ns(b, "u", "c") == "1"
+      assert DOMNode.lookup_namespace_uri(b, "p") == nil
+
+      assert Element.outer_html(b) ==
+               ~s(<b xmlns="http://www.w3.org/1999/xhtml" xmlns:p="u" p:c="1"></b>)
+    end
+
+    test "a CDATA section" do
+      document = xml("<a><b/><![CDATA[<x>]]>y<c/></a>")
+      [b, cdata, _text, c] = document |> Document.document_element() |> DOMNode.child_nodes()
+      assert %CDATASection{} = cdata
+      assert CDATASection.data(cdata) == "<x>"
+
+      assert {DOMNode.node_type(cdata), DOMNode.node_name(cdata), DOMNode.node_value(cdata)} ==
+               {4, "#cdata-section", "<x>"}
+
+      assert {CDATASection.previous_element_sibling(cdata),
+              CDATASection.next_element_sibling(cdata)} == {b, c}
+
+      assert inspect(cdata) == "#Web.CDATASection<<![CDATA[<x>]]>>"
+      assert DOMNode.text_content(Document.document_element(document)) == "<x>y"
+    end
+
+    test "the title, the head, and the body" do
+      svg = xml("<svg xmlns='http://www.w3.org/2000/svg'><g/><title> a <b>c</b> d</title></svg>")
+      assert {Document.title(svg), Document.head(svg), Document.body(svg)} == {"a d", nil, nil}
+      assert Document.title(xml("<svg xmlns='http://www.w3.org/2000/svg'/>")) == ""
+
+      xhtml =
+        "<html xmlns='http://www.w3.org/1999/xhtml' lang='en'><head><title>a</title></head><body xml:lang='de'/></html>"
+
+      document = xml(xhtml, "application/xhtml+xml")
+      assert Document.title(document) == "a"
+      assert document |> Document.head() |> Element.tag_name() == "head"
+      assert document |> Document.query_selector(":lang(de)") == Document.body(document)
+      assert Document.query_selector(document, "BODY") == nil
+      assert Document.compat_mode(document) == "CSS1Compat"
+      assert Document.query_selector(xml("<a href='x'/>"), ":link") == nil
+    end
+
+    test "two elements with different prefixes are not equal" do
+      [a, b, c] =
+        Document.query_selector_all(xml("<r xmlns:p='u' xmlns:q='u'><p:a/><q:a/><p:a/></r>"), "a")
+
+      assert DOMNode.is_equal_node(a, c)
+      refute DOMNode.is_equal_node(a, b)
     end
   end
 end

@@ -25,23 +25,25 @@ defmodule Web.Element do
   @typedoc "An element. The fields are private."
   @type t :: %__MODULE__{}
 
-  @doc "The name of the tag. The name of an HTML element is in upper case: `\"DIV\"`."
+  @doc """
+  The name of the tag, with its prefix. In an HTML document, the name of an HTML
+  element is in upper case: `"DIV"`.
+  """
   @spec tag_name(t()) :: String.t()
-  def tag_name(%__MODULE__{} = element), do: element |> item() |> DOM.tag_name()
+  def tag_name(%__MODULE__{tree: tree, index: index}), do: DOM.tag_name(tree, index)
 
-  @doc "The name of the element, for example `\"div\"`."
+  @doc "The name of the element with no prefix, for example `\"div\"`."
   @spec local_name(t()) :: String.t()
   def local_name(%__MODULE__{} = element), do: element |> item() |> elem(3)
 
-  @doc "The namespace: the URL for HTML, SVG, or MathML."
-  @spec namespace_uri(t()) :: String.t()
-  def namespace_uri(%__MODULE__{} = element) do
-    case element |> item() |> elem(4) do
-      :html -> "http://www.w3.org/1999/xhtml"
-      :svg -> "http://www.w3.org/2000/svg"
-      :math -> "http://www.w3.org/1998/Math/MathML"
-    end
-  end
+  @doc "The prefix of the name, or `nil`. Only an element of an XML document can have one."
+  @spec prefix(t()) :: String.t() | nil
+  def prefix(%__MODULE__{tree: tree, index: index}), do: tree.prefixes[index]
+
+  @doc "The URL of the namespace, or `nil`."
+  @spec namespace_uri(t()) :: String.t() | nil
+  def namespace_uri(%__MODULE__{} = element),
+    do: element |> item() |> elem(4) |> DOM.namespace_uri()
 
   @doc "The value of the attribute `id`, or `\"\"`."
   @spec id(t()) :: String.t()
@@ -69,10 +71,23 @@ defmodule Web.Element do
 
   @doc "The value of an attribute, or `nil`."
   @spec get_attribute(t(), String.t()) :: String.t() | nil
-  def get_attribute(%__MODULE__{} = element, name) do
+  def get_attribute(%__MODULE__{tree: tree} = element, name) do
     item = item(element)
-    DOM.attribute(item, if(elem(item, 4) == :html, do: DOM.down(name), else: name))
+    DOM.attribute(item, if(DOM.html?(tree, item), do: DOM.down(name), else: name))
   end
+
+  @doc """
+  The value of the attribute with this namespace and this local name, or `nil`.
+  The namespace `nil` is for an attribute with no prefix.
+  """
+  @spec get_attribute_ns(t(), String.t() | nil, String.t()) :: String.t() | nil
+  def get_attribute_ns(%__MODULE__{tree: tree, index: index}, namespace, name),
+    do: DOM.attribute_ns(tree, index, namespace, name)
+
+  @doc "Tells if the element has the attribute with this namespace and this local name."
+  @spec has_attribute_ns(t(), String.t() | nil, String.t()) :: boolean()
+  def has_attribute_ns(%__MODULE__{} = element, namespace, name),
+    do: get_attribute_ns(element, namespace, name) != nil
 
   @doc "Tells if the element has the attribute."
   @spec has_attribute(t(), String.t()) :: boolean()
@@ -82,12 +97,12 @@ defmodule Web.Element do
   @spec has_attributes(t()) :: boolean()
   def has_attributes(%__MODULE__{} = element), do: attributes(element) != []
 
-  @doc "The HTML of the content of the element."
+  @doc "The HTML of the content of the element, or the XML in an XML document."
   @spec inner_html(t()) :: String.t()
   def inner_html(%__MODULE__{tree: tree, index: index}),
     do: tree |> DOM.inner_html(index) |> IO.iodata_to_binary()
 
-  @doc "The HTML of the element."
+  @doc "The HTML of the element, or the XML in an XML document."
   @spec outer_html(t()) :: String.t()
   def outer_html(%__MODULE__{tree: tree, index: index}),
     do: tree |> DOM.outer_html(index) |> IO.iodata_to_binary()
@@ -109,6 +124,14 @@ defmodule Web.Element do
   @spec get_elements_by_tag_name(t(), String.t()) :: [t()]
   def get_elements_by_tag_name(%__MODULE__{tree: tree, index: index}, name),
     do: DOM.nodes(tree, DOM.by_tag_name(tree, index, name))
+
+  @doc """
+  The elements below this element with this namespace and this local name. `"*"` is
+  for each namespace, or for each name.
+  """
+  @spec get_elements_by_tag_name_ns(t(), String.t() | nil, String.t()) :: [t()]
+  def get_elements_by_tag_name_ns(%__MODULE__{tree: tree, index: index}, namespace, name),
+    do: DOM.nodes(tree, DOM.by_tag_name_ns(tree, index, namespace, name))
 
   @doc "The elements below this element that have each class of a list with spaces."
   @spec get_elements_by_class_name(t(), String.t()) :: [t()]

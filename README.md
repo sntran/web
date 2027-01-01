@@ -238,8 +238,9 @@ details of its functions.
   `URLPattern`, `encode_uri_component/1`, and the other URI functions.
 * **[Files and forms](guides/files-and-forms.md)**: `Blob`, `File`, and
   `FormData`.
-* **[HTML](guides/html.md)**: `DOMParser` reads a page with CSS selectors, and
-  `HTMLRewriter` changes the HTML of a response while it goes through.
+* **[HTML and XML](guides/html.md)**: `DOMParser` reads a page or a feed with CSS
+  selectors, `XMLSerializer` writes XML, and `HTMLRewriter` changes the HTML of a
+  response while it goes through.
 * **[Binary data](guides/binary-data.md)**: `ArrayBuffer` with the resizable
   buffers of ECMAScript 2024, and `Uint8Array` with the base64 and hex of
   ECMAScript 2026.

@@ -110,13 +110,15 @@ defmodule Web.Internal.DOM.Query do
   # ---- A compound ----
 
   defp compound?(x, index, item, {tag, tests}),
-    do: type?(tag, item) and Enum.all?(tests, &test?(&1, x, index, item))
+    do: type?(x, tag, item) and Enum.all?(tests, &test?(&1, x, index, item))
 
-  defp type?(:any, _item), do: true
-  defp type?(:none, _item), do: false
-  defp type?({_, name}, {:element, _, _, name, :html, _, _, _}), do: true
-  defp type?({name, _}, {:element, _, _, name, namespace, _, _, _}), do: namespace != :html
-  defp type?(_tag, _item), do: false
+  defp type?(_x, :any, _item), do: true
+  defp type?(_x, :none, _item), do: false
+  defp type?(x, name, item), do: elem(item, 3) == written(x, name, item)
+
+  # The names of an HTML element in an HTML document are in lower case.
+  defp written(x, {name, lower}, item), do: if(DOM.html?(x.tree, item), do: lower, else: name)
+  defp value(x, item, name), do: DOM.attribute(item, written(x, name, item))
 
   defp test?({:id, id}, x, _index, item) do
     case DOM.attribute(item, "id") do
@@ -133,10 +135,10 @@ defmodule Web.Internal.DOM.Query do
     end
   end
 
-  defp test?({:has, name}, _x, _index, item), do: value(item, name) != nil
+  defp test?({:has, name}, x, _index, item), do: value(x, item, name) != nil
 
-  defp test?({:attribute, operator, name, expected, flag}, _x, _index, item) do
-    case value(item, name) do
+  defp test?({:attribute, operator, name, expected, flag}, x, _index, item) do
+    case value(x, item, name) do
       nil ->
         false
 
@@ -145,7 +147,7 @@ defmodule Web.Internal.DOM.Query do
           operator,
           value,
           expected,
-          flag == :ignore or (flag == :html and html?(item))
+          flag == :ignore or (flag == :html and DOM.html?(x.tree, item))
         )
     end
   end
@@ -194,11 +196,6 @@ defmodule Web.Internal.DOM.Query do
   defp test?({:pseudo, name}, x, index, item), do: pseudo?(name, x, index, item)
   defp test?(test, _x, _index, _item) when test in [:never, :pseudo_element], do: false
 
-  defp html?({:element, _, _, _, namespace, _, _, _}), do: namespace == :html
-
-  # The names of the attributes of an HTML element are in lower case.
-  defp value(item, {name, lower}), do: DOM.attribute(item, if(html?(item), do: lower, else: name))
-
   defp same_type?({:element, _, _, name, namespace, _, _, _}, item, _index),
     do: elem(item, 3) == name and elem(item, 4) == namespace
 
@@ -238,17 +235,14 @@ defmodule Web.Internal.DOM.Query do
 
   defp language(tree, index) do
     Enum.find_value(line(tree, index), fn index ->
-      case DOM.item(tree, index) do
-        {:element, _, _, _, :html, _, _, _} = item ->
-          DOM.attribute(item, "lang")
-
-        {:element, _, _, _, _, _, _, _} = item ->
-          DOM.attribute(item, "xml:lang") || DOM.attribute(item, "lang")
-
-        _ ->
-          nil
-      end
+      item = DOM.item(tree, index)
+      if elem(item, 0) == :element, do: own_language(tree, item)
     end)
+  end
+
+  defp own_language(tree, item) do
+    xml = if not DOM.html?(tree, item), do: DOM.attribute(item, "xml:lang")
+    xml || if(elem(item, 4) in [:html, :svg], do: DOM.attribute(item, "lang"))
   end
 
   # The extended filtering of RFC 4647, section 3.3.2.
@@ -300,7 +294,7 @@ defmodule Web.Internal.DOM.Query do
       :svg ->
         tag == "a" and (DOM.attribute(item, "href") || DOM.attribute(item, "xlink:href")) != nil
 
-      :math ->
+      _ ->
         false
     end
   end

@@ -11,6 +11,7 @@ defmodule Web.Internal.DOM do
   #     {:fragment, nil, last}
   #     {:element, parent, last, name, namespace, attributes, previous, position}
   #     {:text, parent, last, data}
+  #     {:cdata, parent, last, data}
   #     {:comment, parent, last, data}
   #     {:processing_instruction, parent, last, target, data}
   #     {:doctype, parent, last, name, public_id, system_id}
@@ -20,7 +21,13 @@ defmodule Web.Internal.DOM do
   # after the last descendant. `previous` is the element before an element, with
   # the same parent, or `nil`, and `position` is its place between them, from 1.
   #
-  # The contents of a `<template>` are a separate tree, in `contents`.
+  # The contents of a `<template>` are a separate tree, in `contents`. In an XML
+  # document, `scope` has the namespaces of the prefixes outside of this tree.
+  #
+  # The namespace is `:html`, `:svg`, `:math`, `nil`, or a URL. `name` has no
+  # prefix: only an element of an XML document can have one, and it is in
+  # `prefixes`. An attribute has its whole name, and `attribute_name/4` finds its
+  # namespace.
   #
   # A node for the user is a struct with `tree` and `index`. The user gets it
   # when a function returns it: the tree has no struct. `id` makes the trees of
@@ -28,9 +35,10 @@ defmodule Web.Internal.DOM do
 
   alias Web.Internal.HTML.TreeBuilder
   alias Web.Internal.HTMLContent
+  alias Web.Internal.XML.{Parser, Serializer}
 
-  @enforce_keys [:id, :nodes, :contents, :quirks]
-  defstruct [:id, :nodes, :contents, :quirks]
+  @enforce_keys [:id, :type, :nodes, :contents, :prefixes, :quirks]
+  defstruct [:id, :type, :nodes, :contents, :prefixes, :quirks, scope: %{}]
 
   @type t :: %__MODULE__{}
   @type index :: non_neg_integer()
@@ -46,17 +54,41 @@ defmodule Web.Internal.DOM do
   @spec parse(String.t()) :: t()
   def parse(html) do
     {nodes, quirks} = TreeBuilder.parse(html)
-    tree(:document, 0, nodes, quirks)
+    tree(:document, 0, nodes, %{type: "text/html", quirks: quirks})
   end
 
-  defp tree(kind, root, source, quirks) do
-    {last, items, contents} = children(root, 0, {0, [], %{}}, source, quirks)
+  @parser_error "http://www.mozilla.org/newlayout/xml/parsererror.xml"
+
+  @doc """
+  Parses an XML document of this type. Text that is not correct gives a document
+  with an element `<parsererror>`.
+  """
+  @spec parse(String.t(), String.t()) :: t()
+  def parse(xml, type) do
+    nodes =
+      case Parser.parse(xml) do
+        {:ok, nodes} ->
+          nodes
+
+        {:error, message} ->
+          %{
+            0 => {:document, nil, nil, [], nil, [1]},
+            1 => {:element, "parsererror", @parser_error, [], nil, [{:text, message}]}
+          }
+      end
+
+    tree(:document, 0, nodes, %{type: type, quirks: :no})
+  end
+
+  defp tree(kind, root, source, options) do
+    acc = {0, [], %{contents: %{}, prefixes: %{}}}
+    {last, items, maps} = children(root, 0, acc, source, options)
     nodes = :erlang.make_tuple(last + 1, nil, [{1, {kind, nil, last}} | items])
-    %__MODULE__{id: make_ref(), nodes: nodes, contents: contents, quirks: quirks}
+    struct!(__MODULE__, Map.merge(options, maps) |> Map.merge(%{id: make_ref(), nodes: nodes}))
   end
 
-  # The accumulator is {last index, items, contents}.
-  defp children(id, parent, acc, source, quirks) do
+  # The accumulator is {last index, items, contents and prefixes}.
+  defp children(id, parent, acc, source, options) do
     {_, _, _, _, _, children} = Map.fetch!(source, id)
 
     {acc, _, _} =
@@ -66,9 +98,9 @@ defmodule Web.Internal.DOM do
         index = elem(acc, 0) + 1
 
         case is_integer(child) && Map.fetch!(source, child) do
-          {:element, name, namespace, attributes, _, _} ->
-            acc = put_elem(acc, 0, index)
-            acc = content({name, namespace}, child, index, acc, source, quirks)
+          {:element, name, namespace, attributes, scope, _} ->
+            {name, acc} = name(name, index, put_elem(acc, 0, index))
+            acc = content({name, namespace}, child, index, acc, source, scope(options, scope))
             last = elem(acc, 0)
             item = {:element, parent, last, name, namespace, attributes, previous, position}
             {add(acc, last, index, item), index, position + 1}
@@ -86,14 +118,24 @@ defmodule Web.Internal.DOM do
   end
 
   # `:erlang.make_tuple/3` counts from 1.
-  defp add({_, items, contents}, last, index, item),
-    do: {last, [{index + 1, item} | items], contents}
+  defp add({_, items, maps}, last, index, item), do: {last, [{index + 1, item} | items], maps}
 
-  defp content({"template", :html}, id, index, {last, items, contents}, source, quirks),
-    do: {last, items, Map.put(contents, index, tree(:fragment, id, source, quirks))}
+  defp name({prefix, name}, index, acc), do: {name, put(acc, :prefixes, index, prefix)}
+  defp name(name, _index, acc), do: {name, acc}
 
-  defp content(_name, id, index, acc, source, quirks),
-    do: children(id, index, acc, source, quirks)
+  # Only an element of an XML document has a scope.
+  defp scope(options, nil), do: options
+  defp scope(options, parent) when is_integer(parent), do: options
+  defp scope(options, scope), do: Map.put(options, :scope, scope)
+
+  defp put({last, items, maps}, key, index, value),
+    do: {last, items, Map.update!(maps, key, &Map.put(&1, index, value))}
+
+  defp content({"template", :html}, id, index, acc, source, options),
+    do: put(acc, :contents, index, tree(:fragment, id, source, options))
+
+  defp content(_name, id, index, acc, source, options),
+    do: children(id, index, acc, source, options)
 
   defp item({kind, data}, parent, index), do: {kind, parent, index, data}
   defp item({kind, target, data}, parent, index), do: {kind, parent, index, target, data}
@@ -112,6 +154,7 @@ defmodule Web.Internal.DOM do
 
   defp module(:element), do: Web.Element
   defp module(:text), do: Web.Text
+  defp module(:cdata), do: Web.CDATASection
   defp module(:comment), do: Web.Comment
   defp module(:processing_instruction), do: Web.ProcessingInstruction
   defp module(:doctype), do: Web.DocumentType
@@ -215,10 +258,27 @@ defmodule Web.Internal.DOM do
     end
   end
 
-  @doc "The tag name of an element: an HTML element has it in upper case."
-  @spec tag_name(tuple()) :: String.t()
-  def tag_name({:element, _, _, name, :html, _, _, _}), do: String.upcase(name, :ascii)
-  def tag_name({:element, _, _, name, _, _, _, _}), do: name
+  @doc "Tells if it is an HTML element in an HTML document: the case of its names has no effect."
+  @spec html?(t(), tuple()) :: boolean()
+  def html?(tree, item), do: elem(item, 4) == :html and tree.type == "text/html"
+
+  @doc "The name of an element, with its prefix."
+  @spec qualified_name(t(), index()) :: String.t()
+  def qualified_name(tree, index) do
+    name = elem(item(tree, index), 3)
+
+    case tree.prefixes do
+      %{^index => prefix} -> prefix <> ":" <> name
+      _ -> name
+    end
+  end
+
+  @doc "The tag name of an element: an HTML element of an HTML document has it in upper case."
+  @spec tag_name(t(), index()) :: String.t()
+  def tag_name(tree, index) do
+    name = qualified_name(tree, index)
+    if html?(tree, item(tree, index)), do: String.upcase(name, :ascii), else: name
+  end
 
   @doc "The first element of the tree with this `id`, or `nil`."
   @spec by_id(t(), String.t()) :: index() | nil
@@ -232,9 +292,146 @@ defmodule Web.Internal.DOM do
   def by_tag_name(tree, index, name) do
     lower = down(name)
 
-    find_all(tree, index, fn {:element, _, _, tag, namespace, _, _, _}, _ ->
-      tag == if(namespace == :html, do: lower, else: name)
+    find_all(tree, index, fn item, at ->
+      qualified_name(tree, at) == if(html?(tree, item), do: lower, else: name)
     end)
+  end
+
+  @doc "The elements below a node with this namespace and this name. `\"*\"` is for each one."
+  @spec by_tag_name_ns(t(), index(), String.t() | nil, String.t()) :: [index()]
+  def by_tag_name_ns(tree, index, namespace, name) do
+    namespace = if namespace == "", do: nil, else: namespace
+
+    find_all(tree, index, fn item, _ ->
+      (name == "*" or elem(item, 3) == name) and
+        (namespace == "*" or namespace_uri(elem(item, 4)) == namespace)
+    end)
+  end
+
+  @xml "http://www.w3.org/XML/1998/namespace"
+  @xmlns "http://www.w3.org/2000/xmlns/"
+  @xlink "http://www.w3.org/1999/xlink"
+
+  @doc "The URL of a namespace, or `nil`."
+  @spec namespace_uri(atom() | String.t()) :: String.t() | nil
+  def namespace_uri(:html), do: "http://www.w3.org/1999/xhtml"
+  def namespace_uri(:svg), do: "http://www.w3.org/2000/svg"
+  def namespace_uri(:math), do: "http://www.w3.org/1998/Math/MathML"
+  def namespace_uri(namespace), do: namespace
+
+  @doc """
+  The parts of the name of an attribute of an element: `{namespace, prefix, local name}`.
+
+  In an HTML document, only some attributes of SVG and MathML have a namespace.
+  """
+  @spec attribute_name(t(), index(), String.t()) ::
+          {String.t() | nil, String.t() | nil, String.t()}
+  def attribute_name(%{type: "text/html"} = tree, index, name) do
+    case {elem(item(tree, index), 4), name} do
+      {:html, _} ->
+        {nil, nil, name}
+
+      {_, "xmlns"} ->
+        {@xmlns, nil, name}
+
+      {_, "xmlns:xlink"} ->
+        {@xmlns, "xmlns", "xlink"}
+
+      {_, "xml:" <> local} when local in ["lang", "space"] ->
+        {@xml, "xml", local}
+
+      {_, "xlink:" <> local} when local in ~w(actuate arcrole href role show title type) ->
+        {@xlink, "xlink", local}
+
+      _ ->
+        {nil, nil, name}
+    end
+  end
+
+  def attribute_name(_tree, _index, "xmlns"), do: {@xmlns, nil, "xmlns"}
+
+  def attribute_name(tree, index, name) do
+    case :binary.split(name, ":") do
+      [name] -> {nil, nil, name}
+      [prefix, local] -> {attribute_namespace(tree, index, prefix), prefix, local}
+    end
+  end
+
+  defp attribute_namespace(tree, index, prefix),
+    do: lookup_namespace(tree, index, prefix) || Map.fetch!(tree.scope, prefix)
+
+  @doc "The value of an attribute with this namespace and this local name, or `nil`."
+  @spec attribute_ns(t(), index(), String.t() | nil, String.t()) :: String.t() | nil
+  def attribute_ns(tree, index, namespace, local) do
+    namespace = if namespace == "", do: nil, else: namespace
+
+    tree
+    |> item(index)
+    |> elem(5)
+    |> Enum.find_value(fn {name, value} ->
+      String.ends_with?(name, local) and
+        match?({^namespace, _, ^local}, attribute_name(tree, index, name)) and {:ok, value}
+    end)
+    |> then(&(&1 && elem(&1, 1)))
+  end
+
+  @doc """
+  The namespace of a prefix at an element, or `nil`. The prefix `nil` is for the
+  default namespace.
+  """
+  @spec lookup_namespace(t(), index() | nil, String.t() | nil) :: String.t() | nil
+  def lookup_namespace(_tree, _index, "xml"), do: @xml
+  def lookup_namespace(_tree, _index, "xmlns"), do: @xmlns
+  def lookup_namespace(_tree, nil, _prefix), do: nil
+
+  def lookup_namespace(tree, index, prefix) do
+    case own_namespace(tree, index, item(tree, index), prefix) do
+      nil -> lookup_namespace(tree, parent(tree, index), prefix)
+      "" -> nil
+      namespace -> namespace
+    end
+  end
+
+  # The namespace that an element gives to a prefix, or `nil`. An empty text is
+  # for no namespace.
+  defp own_namespace(tree, index, {:element, _, _, _, namespace, _, _, _} = item, prefix) do
+    name = if prefix, do: "xmlns:" <> prefix, else: "xmlns"
+
+    cond do
+      namespace != nil and tree.prefixes[index] == prefix -> namespace_uri(namespace)
+      elem(attribute_name(tree, index, name), 0) == @xmlns -> attribute(item, name)
+      true -> nil
+    end
+  end
+
+  # A document and a fragment end the lookup.
+  defp own_namespace(_tree, _index, _item, _prefix), do: ""
+
+  @doc "A prefix of a namespace at an element, or `nil`."
+  @spec lookup_prefix(t(), index() | nil, String.t()) :: String.t() | nil
+  def lookup_prefix(_tree, nil, _namespace), do: nil
+
+  def lookup_prefix(tree, index, namespace) do
+    case item(tree, index) do
+      {:element, parent, _, _, own, attributes, _, _} ->
+        prefix = tree.prefixes[index]
+
+        declared =
+          Enum.find_value(attributes, fn {name, value} ->
+            value == namespace and
+              match?({@xmlns, "xmlns", _}, attribute_name(tree, index, name)) and
+              String.replace_prefix(name, "xmlns:", "")
+          end)
+
+        cond do
+          prefix != nil and namespace_uri(own) == namespace -> prefix
+          declared -> declared
+          true -> lookup_prefix(tree, parent, namespace)
+        end
+
+      _ ->
+        nil
+    end
   end
 
   @doc "The elements below a node that have each class."
@@ -260,7 +457,8 @@ defmodule Web.Internal.DOM do
     children = children(tree, index)
     others = children(other, at)
 
-    same(item(tree, index)) == same(item(other, at)) and length(children) == length(others) and
+    same(item(tree, index)) == same(item(other, at)) and
+      tree.prefixes[index] == other.prefixes[at] and length(children) == length(others) and
       children |> Enum.zip(others) |> Enum.all?(fn {a, b} -> equal?(tree, a, other, b) end) and
       equal_contents?(tree.contents[index], other.contents[at])
   end
@@ -288,7 +486,7 @@ defmodule Web.Internal.DOM do
 
   defp texts(tree, index, last) do
     case item(tree, index) do
-      {:text, _, _, data} -> [data | texts(tree, index + 1, last)]
+      {kind, _, _, data} when kind in [:text, :cdata] -> [data | texts(tree, index + 1, last)]
       _ -> texts(tree, index + 1, last)
     end
   end
@@ -298,14 +496,30 @@ defmodule Web.Internal.DOM do
   def words(nil), do: []
   def words(value), do: value |> String.split(~r/[ \n\t\f\r]+/, trim: true) |> Enum.uniq()
 
+  @doc "The data of the texts that are children of a node."
+  @spec child_text(t(), index()) :: String.t()
+  def child_text(tree, index) do
+    for child <- children(tree, index),
+        {kind, _, _, data} when kind in [:text, :cdata] <- [item(tree, child)],
+        into: "",
+        do: data
+  end
+
   @doc "A text with no space at its borders, and with one space between two words."
   @spec collapse(String.t()) :: String.t()
   def collapse(text), do: text |> String.split(~r/[ \n\t\f\r]+/, trim: true) |> Enum.join(" ")
 
   # ---- 13.3: the serialization ----
 
-  @doc "The HTML of the children of a node."
+  @doc "The HTML or the XML of the children of a node."
   @spec inner_html(t(), index()) :: iodata()
+  def inner_html(%{type: type} = tree, index) when type != "text/html" do
+    case tree.contents do
+      %{^index => content} -> Serializer.to_iodata(content, 0)
+      _ -> tree |> children(index) |> Enum.map(&Serializer.to_iodata(tree, &1))
+    end
+  end
+
   def inner_html(tree, index) do
     case {tree.contents, item(tree, index)} do
       {%{^index => content}, _} -> inner_html(content, 0)
@@ -314,8 +528,11 @@ defmodule Web.Internal.DOM do
     end
   end
 
-  @doc "The HTML of a node."
+  @doc "The HTML or the XML of a node."
   @spec outer_html(t(), index()) :: iodata()
+  def outer_html(%{type: type} = tree, index) when type != "text/html",
+    do: Serializer.to_iodata(tree, index)
+
   def outer_html(tree, index) do
     case item(tree, index) do
       {:element, _, _, name, :html, _, _, _} when name in @void ->
@@ -333,18 +550,18 @@ defmodule Web.Internal.DOM do
   @spec start_html(t(), index()) :: iodata()
   def start_html(tree, index) do
     case item(tree, index) do
-      {:element, _, _, name, _, attributes, _, _} ->
+      {:element, _, _, _, _, attributes, _, _} ->
         attributes =
           for {name, value} <- attributes,
               do: [" ", name, "=\"", HTMLContent.attribute(value), "\""]
 
-        ["<", name, attributes, ">"]
+        ["<", qualified_name(tree, index), attributes, ">"]
 
       {:text, parent, _, data} ->
-        case item(tree, parent) do
-          {:element, _, _, name, :html, _, _, _} when name in @raw -> data
-          _ -> HTMLContent.text(data)
-        end
+        if raw?(item(tree, parent)), do: data, else: HTMLContent.text(data)
+
+      {:cdata, _, _, data} ->
+        ["<![CDATA[", data, "]]>"]
 
       {:comment, _, _, data} ->
         ["<!--", data, "-->"]
@@ -356,10 +573,15 @@ defmodule Web.Internal.DOM do
         ["<!DOCTYPE ", name, ">"]
     end
   end
+
+  # Tells if the texts of a node have no character references.
+  defp raw?({:element, _, _, name, :html, _, _, _}), do: name in @raw
+  defp raw?(_item), do: false
 end
 
 defimpl Inspect,
   for: [
+    Web.CDATASection,
     Web.Comment,
     Web.Document,
     Web.DocumentFragment,

@@ -1,9 +1,11 @@
+# The name of a method is the name of the Standard, for example `isSameNode`.
+# credo:disable-for-this-file Credo.Check.Readability.PredicateFunctionNames
 defmodule Web.Node do
   @moduledoc """
   The functions for each node of a document, as `Node` of the DOM Standard.
 
-  A node is a `Web.Document`, a `Web.Element`, a `Web.Text`, a `Web.Comment`, a
-  `Web.ProcessingInstruction`, a `Web.DocumentType`, or a
+  A node is a `Web.Document`, a `Web.Element`, a `Web.Text`, a `Web.CDATASection`, a
+  `Web.Comment`, a `Web.ProcessingInstruction`, a `Web.DocumentType`, or a
   `Web.DocumentFragment`. See `Web.DOMParser`.
 
   `use Web` gives no alias for this module: the alias would hide the `Node` of
@@ -25,6 +27,7 @@ defmodule Web.Node do
           Web.Document.t()
           | Web.Element.t()
           | Web.Text.t()
+          | Web.CDATASection.t()
           | Web.Comment.t()
           | Web.ProcessingInstruction.t()
           | Web.DocumentType.t()
@@ -71,6 +74,7 @@ defmodule Web.Node do
     case item(node) do
       {:element, _, _, _, _, _, _, _} -> 1
       {:text, _, _, _} -> 3
+      {:cdata, _, _, _} -> 4
       {:processing_instruction, _, _, _, _} -> 7
       {:comment, _, _, _} -> 8
       {:document, _, _} -> 9
@@ -84,10 +88,11 @@ defmodule Web.Node do
   instruction, the name of a doctype, or for example `"#text"`.
   """
   @spec node_name(t()) :: String.t()
-  def node_name(node) do
+  def node_name(%{tree: tree, index: index} = node) do
     case item(node) do
-      {:element, _, _, _, _, _, _, _} = item -> DOM.tag_name(item)
+      {:element, _, _, _, _, _, _, _} -> DOM.tag_name(tree, index)
       {:text, _, _, _} -> "#text"
+      {:cdata, _, _, _} -> "#cdata-section"
       {:processing_instruction, _, _, target, _} -> target
       {:comment, _, _, _} -> "#comment"
       {:document, _, _} -> "#document"
@@ -100,7 +105,7 @@ defmodule Web.Node do
   @spec node_value(t()) :: String.t() | nil
   def node_value(node) do
     case item(node) do
-      {kind, _, _, data} when kind in [:text, :comment] -> data
+      {kind, _, _, data} when kind in [:text, :cdata, :comment] -> data
       {:processing_instruction, _, _, _, data} -> data
       _ -> nil
     end
@@ -181,9 +186,6 @@ defmodule Web.Node do
   def contains(%{tree: tree, index: index}, %{tree: other, index: at}),
     do: tree.id == other.id and at in index..DOM.last(tree, index)
 
-  # The name of a method is the name of the Standard.
-  # credo:disable-for-lines:20 Credo.Check.Readability.PredicateFunctionNames
-
   @doc "Tells if the two nodes are one node of one document."
   @spec is_same_node(t(), t() | nil) :: boolean()
   def is_same_node(_node, nil), do: false
@@ -216,6 +218,44 @@ defmodule Web.Node do
       contains(node, to) -> 16 ||| 4
       at < index -> 2
       true -> 4
+    end
+  end
+
+  @doc """
+  The namespace of a prefix at this node, or `nil`. The prefix `nil` is for the
+  default namespace.
+
+  ## Examples
+
+      iex> xml = ~s(<feed xmlns="urn:a" xmlns:b="urn:b"/>)
+      iex> document = Web.DOMParser.parse_from_string(Web.DOMParser.new(), xml, "text/xml")
+      iex> {Web.Node.lookup_namespace_uri(document, "b"), Web.Node.lookup_namespace_uri(document, nil)}
+      {"urn:b", "urn:a"}
+      iex> Web.Node.lookup_prefix(document, "urn:b")
+      "b"
+  """
+  @spec lookup_namespace_uri(t(), String.t() | nil) :: String.t() | nil
+  def lookup_namespace_uri(%{tree: tree} = node, prefix),
+    do: DOM.lookup_namespace(tree, element(node), if(prefix != "", do: prefix))
+
+  @doc "A prefix of this namespace at this node, or `nil`."
+  @spec lookup_prefix(t(), String.t() | nil) :: String.t() | nil
+  def lookup_prefix(_node, namespace) when namespace in [nil, ""], do: nil
+
+  def lookup_prefix(%{tree: tree} = node, namespace),
+    do: DOM.lookup_prefix(tree, element(node), namespace)
+
+  @doc "Tells if the namespace is the default one at this node. `nil` is for no namespace."
+  @spec is_default_namespace(t(), String.t() | nil) :: boolean()
+  def is_default_namespace(node, namespace),
+    do: lookup_namespace_uri(node, nil) == if(namespace != "", do: namespace)
+
+  # The element where a lookup starts.
+  defp element(%{tree: tree, index: index} = node) do
+    case elem(item(node), 0) do
+      :element -> index
+      :document -> tree |> DOM.elements(0) |> List.first()
+      _ -> DOM.parent(tree, index)
     end
   end
 

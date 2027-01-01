@@ -15,13 +15,16 @@ All notable changes to this project are documented in this file.
     Chromium.
   - The value of an attribute is as in the DOM. In Cloudflare Workers, `&amp;`
     stays `&amp;`, and a new value keeps its `&`.
-- `Web.DOMParser` makes a `Web.Document` from HTML, as in a browser: also from
-  HTML that is not correct. `Web.Node`, `Web.Element`, and the other modules have
+- `Web.DOMParser` makes a `Web.Document` from HTML or XML, as in a browser: also
+  from HTML that is not correct. `Web.Node`, `Web.Element`, and the other modules have
   the functions of the DOM to read it, for example
   `Web.Document.query_selector_all/2` and `Web.Element.closest/2`. See the new
   guide "HTML".
   - The parser passes the tests of web-platform-tests for the tree construction
     stage, also those for `<template for>` and `<selectedcontent>`.
+  - The parser of XML is for XML 1.0 with namespaces. It reads no external entity,
+    and it has a limit for the entities that expand. `Web.XMLSerializer` writes a
+    node as XML.
   - The selectors are those of Selectors Level 4, for example `:has()` and
     `:nth-child(2 of .a)`.
   - `use Web` gives an alias for each new module, for example `Document`,

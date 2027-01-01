@@ -74,6 +74,10 @@ defmodule Web.Internal.HTML.Characters do
     if plain?(part), do: part, else: text(part, references, null, kind == :attribute, "")
   end
 
+  @doc "The characters of a named character reference, for example `nbsp`, or `nil`."
+  @spec entity(String.t()) :: String.t() | nil
+  def entity(name), do: Map.get(@table, name <> ";")
+
   @doc "The name of a tag, of an attribute or of a DOCTYPE, in lower case."
   @spec name(binary()) :: String.t()
   def name(part),

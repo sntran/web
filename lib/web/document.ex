@@ -19,11 +19,11 @@ defmodule Web.Document do
   @typedoc "A document. The fields are private."
   @type t :: %__MODULE__{}
 
-  @doc "The element `<html>`."
+  @doc "The element at the top: `<html>` in an HTML document."
   @spec document_element(t()) :: Web.Element.t()
   def document_element(%__MODULE__{} = document), do: first_element_child(document)
 
-  @doc "The element `<head>`, or `nil` if a patch of the document removed it."
+  @doc "The element `<head>`, or `nil`."
   @spec head(t()) :: Web.Element.t() | nil
   def head(%__MODULE__{} = document), do: child(document, ["head"])
 
@@ -38,13 +38,26 @@ defmodule Web.Document do
     DOM.node(tree, index)
   end
 
-  @doc "The text of the first `<title>`, with one space between two words, or `\"\"`."
+  @doc """
+  The text of the first `<title>`, with one space between two words, or `""`. In
+  an SVG document, the title is a child of `<svg>`.
+  """
   @spec title(t()) :: String.t()
-  def title(%__MODULE__{tree: tree}) do
-    case DOM.find(tree, 0, fn item, _ -> html?(item, ["title"]) end) do
-      nil -> ""
-      title -> tree |> DOM.text(title) |> DOM.collapse()
-    end
+  def title(%__MODULE__{tree: tree} = document) do
+    %{index: top} = document_element(document)
+
+    title =
+      case DOM.item(tree, top) do
+        {:element, _, _, "svg", :svg, _, _, _} ->
+          tree
+          |> DOM.elements(top)
+          |> Enum.find(&match?({:element, _, _, "title", :svg, _, _, _}, DOM.item(tree, &1)))
+
+        _ ->
+          DOM.find(tree, 0, fn item, _ -> html?(item, ["title"]) end)
+      end
+
+    if title, do: tree |> DOM.child_text(title) |> DOM.collapse(), else: ""
   end
 
   @doc """
@@ -55,9 +68,9 @@ defmodule Web.Document do
   def compat_mode(%__MODULE__{tree: tree}),
     do: if(tree.quirks == :quirks, do: "BackCompat", else: "CSS1Compat")
 
-  @doc "The type of the document: `\"text/html\"`."
+  @doc "The type of the document, for example `\"text/html\"`."
   @spec content_type(t()) :: String.t()
-  def content_type(%__MODULE__{}), do: "text/html"
+  def content_type(%__MODULE__{tree: tree}), do: tree.type
 
   @doc "The name of the character encoding: `\"UTF-8\"`."
   @spec character_set(t()) :: String.t()
@@ -71,6 +84,14 @@ defmodule Web.Document do
   @spec get_elements_by_tag_name(t(), String.t()) :: [Web.Element.t()]
   def get_elements_by_tag_name(%__MODULE__{tree: tree, index: index}, name),
     do: DOM.nodes(tree, DOM.by_tag_name(tree, index, name))
+
+  @doc """
+  The elements with this namespace and this local name. `"*"` is for each
+  namespace, or for each name.
+  """
+  @spec get_elements_by_tag_name_ns(t(), String.t() | nil, String.t()) :: [Web.Element.t()]
+  def get_elements_by_tag_name_ns(%__MODULE__{tree: tree, index: index}, namespace, name),
+    do: DOM.nodes(tree, DOM.by_tag_name_ns(tree, index, namespace, name))
 
   @doc "The elements that have each class of a list with spaces."
   @spec get_elements_by_class_name(t(), String.t()) :: [Web.Element.t()]
@@ -105,10 +126,10 @@ defmodule Web.Document do
   defp html?({:element, _, _, name, namespace, _, _, _}, names),
     do: namespace == :html and name in names
 
-  # The parser always makes `<html>`, so it is there.
+  # A child of `<html>`. An XML document can have a different element at the top.
   defp child(%{tree: tree} = document, names) do
-    %{index: html} = document_element(document)
-    index = tree |> DOM.elements(html) |> Enum.find(&html?(DOM.item(tree, &1), names))
-    DOM.node(tree, index)
+    %{index: top} = document_element(document)
+    children = if html?(DOM.item(tree, top), ["html"]), do: DOM.elements(tree, top), else: []
+    DOM.node(tree, Enum.find(children, &html?(DOM.item(tree, &1), names)))
   end
 end

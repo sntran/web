@@ -56,6 +56,7 @@ defmodule Web.Internal.Names do
       Web.ByteLengthQueuingStrategy,
       Web.Cache,
       Web.CacheStorage,
+      Web.CDATASection,
       Web.CloseEvent,
       Web.Comment,
       Web.CompressionStream,
@@ -132,7 +133,8 @@ defmodule Web.Internal.Names do
       Web.WebSocketStream,
       Web.WritableStream,
       Web.WritableStreamDefaultController,
-      Web.WritableStreamDefaultWriter
+      Web.WritableStreamDefaultWriter,
+      Web.XMLSerializer
     ]
   end
 

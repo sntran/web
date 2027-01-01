@@ -16,8 +16,34 @@ defmodule Web.Examples.InteractivePageTest do
     :ok
   end
 
+  # The server stops before this process, and the products stop after it. Thus each
+  # open page has its products until its loop ends: a loop can handle a message of
+  # the channel after the end of its connection.
+  defmodule OpenPages do
+    use GenServer
+
+    alias Web.Test.Poll
+
+    def start_link(_options), do: GenServer.start_link(__MODULE__, nil)
+
+    @impl GenServer
+    def init(nil) do
+      Process.flag(:trap_exit, true)
+      {:ok, nil}
+    end
+
+    @impl GenServer
+    def terminate(_reason, _state) do
+      # The last member of the channel is the one of the products.
+      Poll.eventually(fn -> length(channels()) <= 1 end)
+    end
+
+    defp channels, do: :pg.get_members(Web.BroadcastChannel, "products")
+  end
+
   setup do
     start_supervised!({Module.concat(["Shop.Products"]), ["Green tea", "Black tea", "Coffee"]})
+    start_supervised!(OpenPages)
 
     # An open stream of events holds the stop of the server for this time.
     server =

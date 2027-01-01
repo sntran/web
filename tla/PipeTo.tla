@@ -16,6 +16,9 @@
 (* the options preventClose, preventAbort, and preventCancel permit), and   *)
 (* releases the two locks.                                                  *)
 (*                                                                          *)
+(* The sink can close its stream at each time, such as the sink of a socket *)
+(* when the peer closes the connection. The writes in the queue are lost.   *)
+(*                                                                          *)
 (* The constant Bug is "none" for the design. Each other value removes one  *)
 (* rule of the design. "lose_last_chunk" and "dest_closed_no_cancel" are    *)
 (* defects that version 0.5.0 corrected.                                    *)
@@ -48,7 +51,7 @@ VARIABLES
     reading,   \* TRUE while a read of the pipe is in progress
     reply,     \* the answer of the read: "none", "chunk", "done", or "error"
     sNote,     \* the notice of the source: "none", "closed", or "errored"
-    dNote,     \* the notice of the destination: "none" or "errored"
+    dNote,     \* the notice of the destination: "none", "closed", or "errored"
     locked,    \* TRUE while the pipe holds the two locks
     effects    \* the actions that the pipe did, and "lost" when its abort
                \* rejected a write of the pipe
@@ -128,6 +131,13 @@ DestError ==
     /\ UNCHANGED <<endless, sState, left, avail, dInit, written, signal,
                    pipe, action, chose, result, reading, reply, sNote, locked, effects>>
 
+\* The sink closes its stream.
+DestEnds ==
+    /\ pipe # "start" /\ dState = "writable"
+    /\ dState' = "closed" /\ dQueue' = 0 /\ dNote' = "closed"
+    /\ UNCHANGED <<endless, sState, left, avail, dInit, written, signal,
+                   pipe, action, chose, result, reading, reply, sNote, locked, effects>>
+
 SignalAborts ==
     /\ pipe # "start" /\ ~signal
     /\ signal' = TRUE
@@ -202,10 +212,22 @@ TakeSourceNote ==
     /\ UNCHANGED <<endless, sState, left, avail, dInit, dState, dQueue, written,
                    signal, reading, reply, dNote, locked, effects>>
 
+\* The pipe gets the notice of the destination. After a close, the pipe asks
+\* the source for its state: a source that gave all its chunks has the
+\* priority.
+SourceEnded == sState = "closed" /\ avail = 0 /\ reply # "chunk"
+
 TakeDestNote ==
     /\ pipe # "start" /\ dNote # "none"
     /\ dNote' = "none"
-    /\ IF pipe = "run" THEN DestErrors ELSE UNCHANGED <<pipe, action, chose, result>>
+    /\ CASE pipe # "run" \/ (dNote = "closed" /\ Bug = "ignore_dest_close") ->
+              UNCHANGED <<pipe, action, chose, result>>
+         [] dNote = "errored" ->
+              DestErrors
+         [] SourceEnded \/ Bug = "dest_close_ok" ->
+              SourceCloses
+         [] OTHER ->
+              DestCloses
     /\ UNCHANGED <<endless, sState, left, avail, dInit, dState, dQueue, written,
                    signal, reading, reply, sNote, locked, effects>>
 
@@ -263,7 +285,8 @@ Finish ==
 
 Next ==
     \/ Enqueue \/ SourceClose \/ SourceError \/ SourceAnswers
-    \/ SinkWrites \/ SinkCloses \/ FinishErroring \/ DestError \/ SignalAborts
+    \/ SinkWrites \/ SinkCloses \/ FinishErroring \/ DestError \/ DestEnds
+    \/ SignalAborts
     \/ Start \/ Read \/ TakeReply \/ TakeSourceNote \/ TakeDestNote \/ TakeSignal
     \/ WritesDone \/ Act \/ Finish
     \/ UNCHANGED vars
@@ -293,15 +316,23 @@ TypeOK ==
     /\ chose \in {"none", "close", "abort", "cancel", "abort_cancel"}
     /\ result \in {"none", "ok", "error", "aborted"}
     /\ reading \in BOOLEAN /\ reply \in {"none", "chunk", "done", "error"}
-    /\ sNote \in {"none", "closed", "errored"} /\ dNote \in {"none", "errored"}
+    /\ sNote \in {"none", "closed", "errored"}
+    /\ dNote \in {"none", "closed", "errored"}
     /\ locked \in BOOLEAN /\ effects \subseteq {"close", "abort", "cancel", "lost"}
 
 \* The flow control: the pipe writes only when the destination is ready.
 QueueBound == dQueue <= HWM
 
 \* A pipe that ends with the close of the source gave each chunk to the
-\* sink, unless the destination errored: the error rejects the writes.
-AllChunks == (pipe = "done" /\ result = "ok" /\ dState # "errored") => written = Chunks
+\* sink, unless the destination errored or its sink closed it: the writes
+\* then reject.
+AllChunks ==
+    (pipe = "done" /\ result = "ok" /\ "close" \in effects /\ dState # "errored")
+        => written = Chunks
+
+\* A pipe fulfils only when the source closed, and the pipe took all its
+\* chunks.
+OkAtEnd == (pipe = "done" /\ result = "ok") => (sState = "closed" /\ avail = 0)
 
 \* The shutdown waits for the writes: the abort of the pipe rejects no write
 \* of the pipe. With the high water mark 1, the only write is in flight, and

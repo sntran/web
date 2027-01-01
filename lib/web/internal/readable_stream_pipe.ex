@@ -239,9 +239,22 @@ defmodule Web.Internal.ReadableStreamPipe do
 
   defp handle_source_closed(state, {:error, {:errored, reason}}), do: source_error(state, reason)
 
-  # Only the pipe can close the destination, and it does that in its last
-  # step. Thus the promise `closed` of the writer can only reject here.
   defp handle_dest_closed(state, {:error, {:errored, reason}}), do: dest_error(state, reason)
+
+  # The sink closed its stream: the sink of a socket does that when the peer
+  # closes the connection. The close of the source has the priority: a pipe
+  # of the readable side to the writable side of this socket then fulfils.
+  defp handle_dest_closed(state, :ok) do
+    if source_state(state) == :closed and read_ended?(state),
+      do: source_close(state),
+      else: dest_close(state)
+  end
+
+  # A source that closed has answered the read in progress: this message is
+  # in the mailbox. A chunk in this answer is lost: the destination cannot
+  # get it.
+  defp read_ended?(%{read: nil}), do: true
+  defp read_ended?(%{read: read}), do: receive(do: ({^read, reply} -> reply == :done))
 
   # The shutdown waits until each write is complete.
   defp handle_write(state, tag, _reply) do

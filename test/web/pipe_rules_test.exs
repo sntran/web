@@ -902,6 +902,96 @@ defmodule Web.PipeRulesTest do
     end
   end
 
+  # The sink of a socket closes its stream when the peer closes the
+  # connection. The pipe is not the cause of this close.
+  describe "a destination that its sink closes" do
+    # The pipe is stopped while the two streams change: it gets the close of
+    # the destination first, and the source has its last state.
+    defp pipe_result(change) do
+      test = self()
+      {source, controller} = source(test)
+      {dest, _sink} = sink(test)
+
+      pipe =
+        spawn_link(fn ->
+          reader = ReadableStream.get_reader(source)
+          _writer = WritableStream.get_writer(dest, :pipe)
+          run = ReadableStreamPipe.run(reader, dest.controller_pid, [], fn -> :ok end)
+          send(test, {:result, run})
+        end)
+
+      # The read of the pipe is in progress.
+      Poll.eventually(fn -> not :queue.is_empty(slots(source).read_requests) end)
+      true = :erlang.suspend_process(pipe)
+      :ok = Web.Stream.close_after_write(dest.controller_pid)
+      messages = fn -> pipe |> Process.info(:message_queue_len) |> elem(1) end
+      Poll.eventually(fn -> messages.() == 1 end)
+      change.(controller)
+      true = :erlang.resume_process(pipe)
+      assert_receive {:result, result}, 5_000
+      refute ReadableStream.locked?(source)
+      result
+    end
+
+    test "gives an error, and the pipe cancels the source" do
+      assert {:error, %TypeError{message: "The destination stream closed" <> _} = error} =
+               pipe_result(fn _controller -> :ok end)
+
+      assert_received {:cancel, ^error}
+    end
+
+    test "gives no error when the source closed with no more chunks" do
+      assert pipe_result(&Source.close/1) == :ok
+      refute_received {:cancel, _reason}
+    end
+
+    # The sink can close its stream between the first requests of the pipe.
+    # The answer `ready` is then not there, and the pipe has no read in
+    # progress. The test is the destination: this sequence is thus certain.
+    test "gives no error when the source closed before the first read" do
+      test = self()
+      {source, controller} = source(test)
+      dest = spawn_link(fn -> destination(test, :writable) end)
+
+      pipe =
+        spawn_link(fn ->
+          run = ReadableStreamPipe.run(ReadableStream.get_reader(source), dest, [], fn -> :ok end)
+          send(test, {:result, run})
+        end)
+
+      assert_receive {:wait_closed, from}, 5_000
+      # The pipe waits in its loop.
+      Poll.eventually(fn -> Process.info(pipe, :status) == {:status, :waiting} end)
+      true = :erlang.suspend_process(pipe)
+      GenServer.reply(from, :ok)
+      :ok = Source.close(controller)
+      true = :erlang.resume_process(pipe)
+      assert_receive {:result, :ok}, 5_000
+      refute_received {:cancel, _reason}
+    end
+
+    defp destination(test, state) do
+      receive do
+        {:"$gen_call", from, {:pipe_state, :destination}} -> GenServer.reply(from, state)
+        {:"$gen_call", from, {:wait_closed, :writer, _pid}} -> send(test, {:wait_closed, from})
+        {:"$gen_call", _from, {:ready, _pid}} -> :ok
+        {:"$gen_call", from, _close_or_release} -> GenServer.reply(from, :ok)
+      end
+
+      destination(test, :closing)
+    end
+
+    test "gives an error when the last chunk of the source is lost" do
+      assert {:error, %TypeError{}} =
+               pipe_result(fn controller ->
+                 :ok = Source.enqueue(controller, "last")
+                 :ok = Source.close(controller)
+               end)
+
+      refute_received {:write, _worker, _chunk}
+    end
+  end
+
   describe "a transform stream as the destination" do
     test "with a cancelled readable side cancels the source with the reason" do
       test = self()

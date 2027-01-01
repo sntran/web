@@ -266,6 +266,10 @@ defmodule Web.Stream do
   # Public start
   # ---------------------------------------------------------------------------
 
+  # The time with no message after which the engine hibernates. The source of a
+  # stream can wait for a long time, for example for the next event.
+  @hibernate_after 1_000
+
   @doc """
   Starts a stream engine process for the given implementing module.
 
@@ -299,7 +303,12 @@ defmodule Web.Stream do
   def __start__(module, opts, internal) when is_atom(module) and is_list(internal) do
     snapshot = Snapshot.new()
     owner = Keyword.get_lazy(opts, :owner, &Web.Promise.owner/0)
-    :gen_statem.start(__MODULE__, {module, opts, internal, snapshot, owner}, [])
+
+    :gen_statem.start(
+      __MODULE__,
+      {module, opts, internal, snapshot, owner},
+      hibernate_after: @hibernate_after
+    )
   end
 
   @doc false

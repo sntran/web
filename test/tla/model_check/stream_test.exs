@@ -438,8 +438,10 @@ defmodule Web.TLA.ModelCheck.StreamTest do
       assert_holds(SpecModel.check("PipeTo", options))
     end
 
+    # The invariant `OkAtEnd` finds this fault before `AllChunks`.
     test "a last chunk that is lost when the source closes during a read is found" do
-      assert_violates(SpecModel.check("PipeTo", bug("lose_last_chunk")), "AllChunks")
+      changes = [{"    OkAtEnd\n", ""}, bug("lose_last_chunk")]
+      assert_violates(SpecModel.check("PipeTo", changes), "AllChunks")
     end
 
     test "a pipe to a closed destination that does not cancel the source is found" do
@@ -473,6 +475,14 @@ defmodule Web.TLA.ModelCheck.StreamTest do
         SpecModel.check("PipeTo", [close, bug("ignore_prevent_close")]),
         "PreventsActions"
       )
+    end
+
+    test "a pipe that ignores the close of its destination by the sink is found" do
+      assert_violates(SpecModel.check("PipeTo", bug("ignore_dest_close")), "Progress")
+    end
+
+    test "a pipe that fulfils when the sink closes the destination is found" do
+      assert_violates(SpecModel.check("PipeTo", bug("dest_close_ok")), "OkAtEnd")
     end
 
     test "a pipe that keeps its locks is found" do

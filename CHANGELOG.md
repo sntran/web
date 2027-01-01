@@ -68,9 +68,18 @@ All notable changes to this project are documented in this file.
   steps and the list of the guides. The new page "Settings" has the table of all
   the settings, and the new page "Security" has the limits that an application
   must set itself.
+- The processes of an idle stream hibernate after one second with no message:
+  the stream process, and the two processes that give the body of a response to
+  the server. A handler with server-sent events needs approximately 64 KB less
+  memory for each open connection that waits.
 
 ### Fixed
 
+- `Web.ReadableStream.pipe_to/3` ends as the Streams Standard specifies when the sink
+  closes its stream during the pipe, such as the sink of a socket whose peer closes
+  the connection. Before, the promise could reject with a `FunctionClauseError`, and
+  the source got no cancel. An echo, which pipes the readable side of a socket to its
+  writable side, now always fulfils when the peer closes.
 - A `Web.WebSocket` answers the close frame of a server that closes its side of
   the TCP connection directly after it, such as Bandit (RFC 6455, section 5.5.1).
   Before, the client read the end of the connection before its own close frame

@@ -13,6 +13,8 @@ defmodule Web.TLA.PipeToPropertyTest do
   #     the source.
   #   * PreventsActions: the options prevent their actions.
   #   * LocksReleased: the two streams are not locked after the pipe.
+  #   * OkAtEnd: a pipe whose destination is closed by its sink rejects, when
+  #     the source did not close.
   #   * Progress: the pipe settles after each end.
   use ExUnit.Case, async: true
   use ExUnitProperties
@@ -86,7 +88,7 @@ defmodule Web.TLA.PipeToPropertyTest do
           options <- list_of(member_of([:prevent_close, :prevent_abort, :prevent_cancel])),
           hwm <- member_of([1, 2]),
           chunks <- integer(0..3),
-          ending <- member_of([:source_close, :source_error, :dest_error, :signal]),
+          ending <- member_of([:source_close, :source_error, :dest_error, :dest_close, :signal]),
           started <- integer(0..chunks),
           late <- boolean()
         ) do
@@ -176,7 +178,7 @@ defmodule Web.TLA.PipeToPropertyTest do
       if case.late do
         {close_during_read(source, worker, length(chunks) + 1), chunks ++ [length(chunks) + 1]}
       else
-        reason = finish(case.ending, source_controller, sink_controller, signal)
+        reason = finish(case.ending, source_controller, {dest, sink_controller}, signal)
         if worker, do: send(worker, :go)
         {reason, chunks}
       end
@@ -227,7 +229,13 @@ defmodule Web.TLA.PipeToPropertyTest do
     :source_failed
   end
 
-  defp finish(:dest_error, _controller, sink, _signal) do
+  # As the sink of a socket, when the peer closes the connection.
+  defp finish(:dest_close, _controller, {dest, _sink}, _signal) do
+    :ok = Web.Stream.close_after_write(dest.controller_pid)
+    :closed
+  end
+
+  defp finish(:dest_error, _controller, {_dest, sink}, _signal) do
     :ok = Sink.error(sink, :dest_failed)
     :dest_failed
   end
@@ -257,6 +265,16 @@ defmodule Web.TLA.PipeToPropertyTest do
     # AllChunks.
     assert written == chunks
     if :prevent_close in case.options, do: refute_received(:close), else: assert_received(:close)
+  end
+
+  # The write in flight completes, and the other ones reject.
+  defp check_result(%{ending: :dest_close} = case, result, :closed, written, chunks, _read) do
+    assert %TypeError{message: "The destination stream closed before" <> _} = result
+    assert written == Enum.take(chunks, case.started)
+    check_action(case, :prevent_cancel, {:cancel, result})
+    refute_received {:abort, _reason}
+    # The sink ran its close, and the stream closed after it.
+    assert_received :close
   end
 
   defp check_result(%{ending: :dest_error} = case, result, reason, written, chunks, _read) do

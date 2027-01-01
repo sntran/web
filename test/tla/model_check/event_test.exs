@@ -77,6 +77,44 @@ defmodule Web.TLA.ModelCheck.EventTest do
     end
   end
 
+  describe "ListenerCopy" do
+    test "the design has all its properties" do
+      assert_holds(SpecModel.check("ListenerCopy"))
+    end
+
+    # Two listeners with two adds also have all the properties, but that check
+    # needs more than one minute.
+    test "the design has all its properties with three adds of a listener" do
+      one = [{"Listeners = {l1, l2}", "Listeners = {l1}"}, {"MaxAdds = 1", "MaxAdds = 3"}]
+      assert_holds(SpecModel.check("ListenerCopy", one))
+      assert_holds(SpecModel.check("ListenerCopy", [{"Once = {l2}", "Once = {l1}"} | one]))
+    end
+
+    test "a copy that the runner uses with no read of the counter is found" do
+      assert_violates(SpecModel.check("ListenerCopy", bug("no_count_check")), "AddedSeen")
+    end
+
+    test "a counter that the store increases after its reply is found" do
+      assert_violates(SpecModel.check("ListenerCopy", bug("count_after_reply")), "AddedSeen")
+    end
+
+    test "a counter that the runner reads only for the clone is found" do
+      assert_violates(SpecModel.check("ListenerCopy", bug("check_at_clone")), "RemovedNotCalled")
+    end
+
+    test "a number that the runner reads after it got the copy is found" do
+      assert_violates(SpecModel.check("ListenerCopy", bug("number_after_copy")), "CopyIsList")
+    end
+
+    test "a copy that the runner uses for a different store is found" do
+      assert_violates(SpecModel.check("ListenerCopy", bug("any_store")), "CopyIsList")
+    end
+
+    test "a listener with once that the runner begins from its copy is found" do
+      assert_violates(SpecModel.check("ListenerCopy", bug("once_from_copy")), "OnceOnce")
+    end
+  end
+
   describe "MessagePort" do
     test "the design has all its properties" do
       assert_holds(SpecModel.check("MessagePort"))

@@ -249,7 +249,7 @@ defmodule Web.WebSocketCowboyTest do
         Map.new(options)
       )
 
-    Server.new(upgrade, %{w: self(), h: self(), exchange: make_ref()})
+    Server.new(upgrade, %{w: self(), h: self(), exchange: make_ref(), body: :none})
   end
 
   describe "the callbacks" do
@@ -316,8 +316,9 @@ defmodule Web.WebSocketCowboyTest do
         %{ref: ref, event: %{exchange: exchange}} = state = state()
         assert :ok = Cowboy.terminate(reason, %{}, state)
         assert_received {^ref, {:end, [], ^cause}}
+        # For the watcher, and for the handler process.
         assert_received {^exchange, :ended, ^ended}
-        assert_received {^exchange, :ended}
+        assert_received {^exchange, :ended, %DOMException{name: "AbortError"}}
       end
     end
   end

@@ -32,6 +32,7 @@ to make and hard to find with an example test:
 | `AbortOrder.tla`     | The order of the aborts: a signal of `AbortSignal.any/1` gives the reason of the source that aborted first, also when it reads its sources while they abort. |
 | `LazySignal.tla`     | The process of a signal of a request: no process until a listener needs one, one process for all the copies, and the listener of each copy runs at the abort. |
 | `LazyAny.tla`        | The process of a signal of `AbortSignal.any/1` with two sources: the sources have a process only while it needs them, it takes the reason of the source that aborted first, and two aborts at the same time end. |
+| `ListenerCopy.tla`   | The copy of the listeners in the process that fires the events of a message port or a broadcast channel. |
 | `ListenerSignal.tla` | The abort algorithm of a listener with a signal: it stays only while the listener is on a live target, the abort removes the listener (also when the process that adds it stops in the add, for a signal on the node of the target), the process of a target never waits for a signal, and only the token of the algorithm removes the listener. |
 | `ResponseBody.tla`   | The body that a request holds: all its chunks, or an error, and no read of the body after the stop of the process of a read of all the bytes. |
 | `ConnectionPool.tla` | The connections of an origin, and the slots of a counting governor: the limit, the queue, the stops, the idle time, a request that comes after the stop of its pool, the time limit of a wait, and a pool that stops with a failure. |

@@ -170,6 +170,26 @@ defmodule Web.Internal.Ascii do
   defp has_upper?(<<_char, rest::binary>>), do: has_upper?(rest)
   defp has_upper?(<<>>), do: false
 
+  # A byte that cannot be in the value of a header field (RFC 9110,
+  # section 5.5).
+  defguardp end_byte?(char) when char in [0, ?\n, ?\r]
+
+  @doc """
+  Tells if `value` has a byte that ends a field in a message of HTTP: NUL, a
+  line feed, or a carriage return.
+  """
+  # The first clause examines 8 bytes: most values have no byte below 0x20,
+  # and a search with a list of patterns makes the same table for each call.
+  @spec field_end?(binary()) :: boolean()
+  def field_end?(<<a, b, c, d, e, f, g, h, rest::binary>>)
+      when a >= 0x20 and b >= 0x20 and c >= 0x20 and d >= 0x20 and
+             e >= 0x20 and f >= 0x20 and g >= 0x20 and h >= 0x20,
+      do: field_end?(rest)
+
+  def field_end?(<<char, _rest::binary>>) when end_byte?(char), do: true
+  def field_end?(<<_char, rest::binary>>), do: field_end?(rest)
+  def field_end?(<<>>), do: false
+
   @doc "Tells if each byte of `value` is below 0x80."
   @spec ascii?(binary()) :: boolean()
   def ascii?(<<char, rest::binary>>) when char < 0x80, do: ascii?(rest)

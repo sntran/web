@@ -144,11 +144,16 @@ defmodule Web.Headers do
               "got: #{Secret.shown(headers)}"
     end
 
-    Enum.reduce(headers, %__MODULE__{}, fn item, headers ->
-      {name, value} = pair!(item)
-      {lower_name, name} = names!(name)
-      add(headers, lower_name, name, normalize_value(lower_name, value))
-    end)
+    {data, names} =
+      Enum.reduce(headers, {%{}, %{}}, fn item, {data, names} ->
+        {name, value} = pair!(item)
+        {lower_name, name} = names!(name)
+        value = normalize_value(lower_name, value)
+        names = if is_map_key(data, lower_name), do: names, else: names(names, lower_name, name)
+        {prepend(data, lower_name, value), names}
+      end)
+
+    %__MODULE__{data: data, names: names}
   end
 
   @doc false
@@ -204,20 +209,14 @@ defmodule Web.Headers do
   end
 
   # The step "append" of a header list: the name of the first field stays.
-  defp add(%__MODULE__{data: data} = headers, lower_name, name, value) do
-    case data do
-      %{^lower_name => values} ->
-        %{headers | data: %{data | lower_name => [value | values]}}
-
-      %{} ->
-        put_name(%{headers | data: Map.put(data, lower_name, [value])}, lower_name, name)
-    end
+  defp add(%__MODULE__{data: data, names: names} = headers, lower_name, name, value) do
+    names = if is_map_key(data, lower_name), do: names, else: names(names, lower_name, name)
+    %{headers | data: prepend(data, lower_name, value), names: names}
   end
 
-  defp put_name(headers, name, name), do: headers
-
-  defp put_name(headers, lower_name, name),
-    do: %{headers | names: Map.put(headers.names, lower_name, name)}
+  # The names that are not in lower case, with the new one.
+  defp names(names, name, name), do: names
+  defp names(names, lower_name, name), do: Map.put(names, lower_name, name)
 
   # The values of a name in their sequence.
   defp in_sequence(values), do: :lists.reverse(values)
@@ -541,7 +540,7 @@ defmodule Web.Headers do
   defp normalize_value(name, value) when is_binary(value) do
     value = value |> trim_leading_whitespace() |> trim_trailing_whitespace()
 
-    if forbidden_value_byte?(value) do
+    if Ascii.field_end?(value) do
       raise Web.TypeError, "Invalid header value: #{Secret.field_value(name, value)}"
     else
       value
@@ -557,9 +556,6 @@ defmodule Web.Headers do
   defp normalize_value(name, value) do
     raise Web.TypeError, "Invalid header value: #{Secret.field_value(name, value)}"
   end
-
-  # One search of the binary, with no function call for each byte.
-  defp forbidden_value_byte?(value), do: :binary.match(value, [<<0>>, "\r", "\n"]) != :nomatch
 
   defp trim_leading_whitespace(<<byte, rest::binary>>) when byte in @http_whitespace,
     do: trim_leading_whitespace(rest)

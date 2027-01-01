@@ -11,6 +11,7 @@ defmodule Web.FetchServiceWorkerTest do
 
   import Web.Test.Poll, only: [eventually: 1]
 
+  alias Web.Dispatcher.HTTP.ServiceWorker
   alias Web.Test.BanditServer
   alias Web.Test.Processes
 
@@ -894,9 +895,57 @@ defmodule Web.FetchServiceWorkerTest do
     end
   end
 
+  describe "the stream body of the handler" do
+    test "a chunk with no bytes gives no chunk to the reader", %{tracked: tracked} do
+      chunks = :counters.new(1, [])
+
+      put_worker(fn _request, _event ->
+        pull = fn controller ->
+          :counters.add(chunks, 1, 1)
+
+          case :counters.get(chunks, 1) do
+            count when count < 3 -> ReadableStreamDefaultController.enqueue(controller, "")
+            3 -> ReadableStreamDefaultController.enqueue(controller, "b")
+            _last -> ReadableStreamDefaultController.close(controller)
+          end
+        end
+
+        Response.new(ReadableStream.new(%{pull: pull}, %{high_water_mark: 0}))
+      end)
+
+      reader = reader(await(Web.fetch(@url)))
+      assert read(reader) == "b"
+      assert read(reader) == :done
+      Processes.assert_stopped(tracked)
+    end
+
+    test "a stream that stops errors the body", %{tracked: tracked} do
+      test = self()
+
+      put_worker(fn _request, _event ->
+        pull = fn _controller ->
+          send(test, :pull)
+          Promise.new(fn _resolve, _reject -> :ok end)
+        end
+
+        stream = ReadableStream.new(%{pull: pull}, %{high_water_mark: 0})
+        send(test, {:stream, stream})
+        Response.new(stream)
+      end)
+
+      response = await(Web.fetch(@url))
+      assert_receive {:stream, stream}, 5_000
+      assert_receive :pull, 5_000
+      Process.exit(stream.controller_pid, :kill)
+      assert %TypeError{cause: {:service_worker, cause}} = catch_exit(text(response))
+      assert %TypeError{message: "The body of the response stopped: :killed"} = cause
+      Processes.assert_stopped(tracked)
+    end
+  end
+
   describe "the backpressure" do
-    # The process of the request keeps 64 KiB at most of the chunks that no
-    # reader took, and one message of the handler.
+    # The process of the request reads the next chunk of the handler only while
+    # it has fewer than 64 KiB that no reader took.
     test "the handler waits for a reader that does not read", %{tracked: tracked} do
       count = :counters.new(1, [])
       size = 10_000
@@ -920,13 +969,11 @@ defmodule Web.FetchServiceWorkerTest do
       end)
 
       response = await(Web.fetch(@url))
-      eventually(fn -> :counters.get(count, 1) >= 7 end)
 
-      # The handler process waits for the acknowledgement: its source does
-      # not run again.
-      handler = handler_process(tracked)
-      eventually(fn -> waits_for_ack?(handler) end)
-      assert :counters.get(count, 1) <= 9
+      # The process of the request takes 7 chunks, and does not read the next one:
+      # the source does not run again.
+      eventually(fn -> match?(%{inflight: 70_000, waiting?: true}, request_state(tracked)) end)
+      assert :counters.get(count, 1) == 7
 
       assert byte_size(text(response)) == 100 * size
       Processes.assert_stopped(tracked)
@@ -979,21 +1026,14 @@ defmodule Web.FetchServiceWorkerTest do
       promise
     end
 
-    defp handler_process(tracked) do
-      Enum.find(Processes.list(tracked), &in_function?(&1, :pump)) ||
-        Enum.find(Processes.list(tracked), &waits_for_ack?/1)
-    end
-
-    defp waits_for_ack?(pid), do: in_function?(pid, :wait_ack)
-
-    defp in_function?(pid, function) do
-      case Process.info(pid, :current_stacktrace) do
-        {:current_stacktrace, frames} ->
-          Enum.any?(frames, &match?({Web.Internal.FetchEvent, ^function, _, _}, &1))
-
-        nil ->
-          false
-      end
+    # The state of the process of the request.
+    defp request_state(tracked) do
+      Enum.find_value(Processes.list(tracked), fn pid ->
+        case Process.info(pid, {:dictionary, {ServiceWorker, :state}}) do
+          {_key, %{} = state} -> state
+          _other_process -> nil
+        end
+      end)
     end
   end
 

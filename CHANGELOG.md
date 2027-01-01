@@ -6,6 +6,15 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- `Web.HTMLRewriter` changes the HTML of a response while it goes through, as in
+  Cloudflare Workers and Bun. A handler gets each element, text, and comment that
+  a CSS selector finds, and it can return a promise. There is no new dependency:
+  the parser is in Elixir.
+  - The tokenizer follows the HTML Standard, and it passes the tests of
+    html5lib-tests. Documents with SVG and MathML give the same elements as in
+    Chromium.
+  - The value of an attribute is as in the DOM. In Cloudflare Workers, `&amp;`
+    stays `&amp;`, and a new value keeps its `&`.
 - An HTTP cache for `Web.fetch/2`, as the Fetch Standard and RFC 9111 specify.
   The setting `:http_cache` is `false` by default: `:private` is for a program
   with one user, and `:shared` is for a server that does requests for more than

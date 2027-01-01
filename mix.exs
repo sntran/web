@@ -107,6 +107,15 @@ defmodule Web.MixProject do
           Web.ArrayBuffer,
           Web.Uint8Array
         ],
+        HTML: [
+          Web.HTMLRewriter,
+          Web.HTMLRewriter.Element,
+          Web.HTMLRewriter.EndTag,
+          Web.HTMLRewriter.Text,
+          Web.HTMLRewriter.Comment,
+          Web.HTMLRewriter.Doctype,
+          Web.HTMLRewriter.DocumentEnd
+        ],
         "Events and abort signals": [
           Web.EventTarget,
           Web.Event,

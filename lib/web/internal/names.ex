@@ -76,6 +76,7 @@ defmodule Web.Internal.Names do
       Web.Governor,
       Web.GovernorToken,
       Web.Headers,
+      Web.HTMLRewriter,
       Web.Iterator,
       Web.Lock,
       Web.LockManager,

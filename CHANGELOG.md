@@ -68,6 +68,10 @@ All notable changes to this project are documented in this file.
   steps and the list of the guides. The new page "Settings" has the table of all
   the settings, and the new page "Security" has the limits that an application
   must set itself.
+- The processes of an idle stream hibernate after one second with no message:
+  the stream process, and the two processes that give the body of a response to
+  the server. A handler with server-sent events needs approximately 64 KB less
+  memory for each open connection that waits.
 
 ### Fixed
 

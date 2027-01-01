@@ -96,6 +96,9 @@ defmodule Web.Internal.FetchEvent do
   # number, and sends them to C in one message.
   @batch 64
 
+  # The time with no chunk after which the pump hibernates.
+  @idle 1_000
+
   # The objects of a WebSocket that a handler can give as its response.
   @web_sockets [Web.WebSocket, Web.WebSocketStream]
 
@@ -606,7 +609,9 @@ defmodule Web.Internal.FetchEvent do
     wait_read(read, reader, s)
   end
 
-  defp wait_read(read, reader, s) do
+  # A stream can wait for a chunk for a long time, such as a stream of
+  # server-sent events. H then hibernates: it keeps only its stack.
+  defp wait_read(read, reader, s, idle \\ @idle) do
     receive do
       {^read, reply} ->
         Process.demonitor(read, [:flush])
@@ -620,6 +625,10 @@ defmodule Web.Internal.FetchEvent do
 
       message ->
         pump_message(message, reader, s, fn -> wait_read(read, reader, s) end)
+    after
+      idle ->
+        :erlang.hibernate()
+        wait_read(read, reader, s, :infinity)
     end
   end
 

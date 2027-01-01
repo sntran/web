@@ -37,6 +37,9 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     @default_read_body [length: 65_536, read_length: 65_536]
 
+    # The time with no message after which C hibernates.
+    @idle 1_000
+
     # The adapters of the servers that call the callbacks of the behaviour
     # `WebSock` after `Plug.Conn.upgrade_adapter/3`. Cowboy has different
     # callbacks: see `Web.Internal.WebSocket.Cowboy`.
@@ -163,7 +166,10 @@ if Code.ensure_loaded?(Plug.Conn) do
     # `{:next, s}` when the next plug gets the conn, `{:upgrade, s}` when the
     # connection is a WebSocket after the return of the plug, or `{:raise, s,
     # kind, reason, stacktrace}`.
-    defp loop(%{event: %{exchange: exchange, h_monitor: h_monitor}} = s) do
+    #
+    # After a short time with no message, C hibernates: the stream of a
+    # response can wait for its next chunk for a long time.
+    defp loop(%{event: %{exchange: exchange, h_monitor: h_monitor}} = s, idle \\ @idle) do
       receive do
         {^exchange, :read, reply} ->
           s |> serve_read(reply) |> continue()
@@ -192,7 +198,26 @@ if Code.ensure_loaded?(Plug.Conn) do
         # H stopped. Its messages came before this message.
         {:DOWN, ^h_monitor, :process, _pid, reason} ->
           fail(s, :exit, reason, [])
+      after
+        idle ->
+          hibernate()
+          loop(s, :infinity)
       end
+    end
+
+    # Plug keeps the message `{:plug_conn, :sent}` in the mailbox of C after
+    # the head of the response. A process with a message does not hibernate:
+    # C takes the message for that time.
+    defp hibernate do
+      sent? =
+        receive do
+          {:plug_conn, :sent} -> true
+        after
+          0 -> false
+        end
+
+      :erlang.hibernate()
+      if sent?, do: send(self(), {:plug_conn, :sent})
     end
 
     defp continue(%{} = s), do: loop(s)

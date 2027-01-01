@@ -152,7 +152,7 @@ defmodule WebTest do
           documented?(module),
           do: module
 
-    assert Enum.sort(modules) == Enum.sort(documented -- [Web.SyntaxError])
+    assert Enum.sort(modules) == Enum.sort(documented -- [Web.SyntaxError, Web.Node])
 
     {:docs_v1, _, _, _, _, _, docs} = Code.fetch_docs(Web)
 

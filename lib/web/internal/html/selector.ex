@@ -1,9 +1,11 @@
 defmodule Web.Internal.HTML.Selector do
   @moduledoc false
-  # CSS selectors: a part of Selectors Level 4 that a stream can match, as in
-  # Cloudflare Workers. A start tag must be enough to know if an element
-  # matches. Thus there are no siblings (`+`, `~`), no `:last-child`, and no
-  # `:has()`.
+  # The selectors of CSS: Selectors Level 4.
+  #
+  # `parse/1` is for a stream, as in Cloudflare Workers. A start tag must be
+  # enough to know if an element matches. Thus it refuses siblings (`+`, `~`),
+  # `:last-child`, `:has()`, and the others. `parse_all/1` is for a tree, and
+  # `Web.Internal.DOM.Query` finds its elements.
   #
   # `parse/1` gives a list of the alternatives ("a, b"). An alternative is
   # `{compound, rest}`, where `rest` is a list of `{combinator, compound}` and
@@ -16,7 +18,19 @@ defmodule Web.Internal.HTML.Selector do
   #
   # The case of an attribute is `:exact`, `:ignore`, or `:html`: the HTML
   # Standard ignores the case of some attributes of HTML elements.
+  #
+  # In the result of `parse_all/1`, the last compound of an alternative is the
+  # first one, a name is `{name, name in lower case}`, and there are more
+  # combinators (`:next`, `:subsequent`) and tests:
+  #
+  #     {:nth_child, a, b, alternatives | nil}  {:nth_last_child, a, b, ...}
+  #     {:nth_last_of_type, a, b}  {:not, alternatives}  {:is, alternatives}
+  #     {:relative, alternatives}  {:lang, [range]}  {:pseudo, name}
+  #     :never  :pseudo_element
+  #
+  # In `:has()`, an alternative ends with `{combinator, :anchor}`.
 
+  alias Web.DOMException
   alias Web.TypeError
 
   @type compound :: {String.t() | :any | :none, [tuple()]}
@@ -41,19 +55,132 @@ defmodule Web.Internal.HTML.Selector do
   defguardp hex?(c) when c in ?0..?9 or c in ?a..?f or c in ?A..?F
   defguardp start?(c) when c in ?a..?z or c in ?A..?Z or c == ?_ or c >= 0x80
 
-  @doc "Reads a selector list. Raises `Web.TypeError` for a selector that is not supported."
+  # Pseudo-classes that need only the element and its tree.
+  @pseudo ~w(root scope empty only-child only-of-type link any-link checked disabled enabled
+    required optional open defined)
+  # Pseudo-classes of a state that no element of the library has.
+  @states ~w(hover active focus focus-visible focus-within visited target current past future
+    popover-open modal fullscreen picture-in-picture user-valid user-invalid autofill host)
+  @not_supported ~w(valid invalid in-range out-of-range default indeterminate placeholder-shown
+    read-only read-write playing paused seeking buffering stalled muted volume-locked dir)
+  @pseudo_elements ~w(before after first-line first-letter marker placeholder selection backdrop
+    file-selector-button details-content cue target-text search-text spelling-error grammar-error
+    view-transition picker-icon checkmark)
+
+  @doc """
+  Reads the selector list of a stream. Raises `Web.TypeError` for a selector
+  that is not correct, or that a stream cannot match.
+  """
   @spec parse(String.t()) :: [t()]
   def parse(selector) do
-    case list(selector, [], &complex/1) do
-      {selectors, ""} -> selectors
-      {_selectors, rest} -> error(rest)
-    end
+    selector |> read() |> Enum.map(&stream/1)
   catch
     {:selector, message} ->
       raise TypeError, "The selector #{inspect(selector)} is not correct: #{message}"
   end
 
-  # A list with commas.
+  @doc "Reads the selector list of a tree. Raises `Web.DOMException`."
+  @spec parse_all(String.t()) :: [tuple()]
+  def parse_all(selector) do
+    selector |> read() |> Enum.map(&from_right/1)
+  catch
+    {:selector, message} ->
+      raise DOMException,
+        name: "SyntaxError",
+        message: "The selector #{inspect(selector)} is not correct: #{message}"
+  end
+
+  defp read(selector) do
+    case list(selector, [], &complex/1) do
+      {selectors, ""} -> selectors
+      {_selectors, rest} -> error(rest)
+    end
+  end
+
+  # ---- The two results ----
+
+  # The parser gives the compounds from the left to the right.
+  defp from_right({first, parts}) do
+    first = tree(first)
+    parts = for {combinator, compound} <- parts, do: {combinator, tree(compound)}
+
+    {last, rest} =
+      Enum.reduce(parts, {first, []}, fn {combinator, compound}, {left, rest} ->
+        {compound, [{combinator, left} | rest]}
+      end)
+
+    {last, rest}
+  end
+
+  defp tree(:anchor), do: :anchor
+
+  defp tree({tag, tests}) do
+    tag = if is_atom(tag), do: tag, else: {tag, down(tag)}
+    {tag, Enum.map(tests, &tree_test/1)}
+  end
+
+  defp tree_test({:has, name}), do: {:has, {name, down(name)}}
+
+  defp tree_test({:attribute, operator, name, value, flag}),
+    do: {:attribute, operator, {name, down(name)}, value, flag}
+
+  defp tree_test({kind, alternatives}) when kind in [:not, :is, :relative],
+    do: {kind, Enum.map(alternatives, &from_right/1)}
+
+  defp tree_test({kind, a, b, [_ | _] = alternatives}),
+    do: {kind, a, b, Enum.map(alternatives, &from_right/1)}
+
+  defp tree_test(test), do: test
+
+  defp stream({first, parts}), do: {stream_compound(first), Enum.map(parts, &stream_part/1)}
+
+  defp stream_part({combinator, compound}) when combinator in [:child, :descendant],
+    do: {combinator, stream_compound(compound)}
+
+  defp stream_part({:next, _}), do: error("the combinator + is not supported", nil)
+  defp stream_part({:subsequent, _}), do: error("the combinator ~ is not supported", nil)
+
+  defp stream_compound({tag, tests}) do
+    tag = if is_atom(tag), do: tag, else: down(tag)
+    {tag, Enum.map(tests, &stream_test/1)}
+  end
+
+  defp stream_test({:has, name}), do: {:has, down(name)}
+
+  defp stream_test({:attribute, operator, name, value, flag}),
+    do: {:attribute, operator, down(name), value, flag}
+
+  defp stream_test({:nth_child, a, b, nil}), do: {:nth_child, a, b}
+
+  defp stream_test({:not, alternatives}) do
+    compounds =
+      for {compound, rest} <- alternatives do
+        if rest != [], do: error("a combinator in :not() is not supported", nil)
+        stream_compound(compound)
+      end
+
+    {:not, compounds}
+  end
+
+  defp stream_test({kind, _} = test) when kind in [:id, :class], do: test
+  defp stream_test({:nth_of_type, _, _} = test), do: test
+  defp stream_test(:pseudo_element), do: error("a pseudo-element is not supported", nil)
+  defp stream_test(:never), do: error("the state of an element is not supported", nil)
+  defp stream_test({:pseudo, name}), do: error(":#{name} is not supported", nil)
+
+  defp stream_test(test) do
+    name =
+      case elem(test, 0) do
+        :nth_child -> "nth-child(of)"
+        :relative -> "has"
+        kind -> kind |> Atom.to_string() |> String.replace("_", "-")
+      end
+
+    error(":#{name} is not supported", nil)
+  end
+
+  # ---- A list with commas ----
+
   defp list(text, items, item) do
     {value, rest} = text |> space() |> item.()
 
@@ -63,19 +190,41 @@ defmodule Web.Internal.HTML.Selector do
     end
   end
 
+  # The list of a pseudo-class, up to its ")". The end of the selector closes
+  # each part that is open.
+  defp arguments(text, item) do
+    case list(text, [], item) do
+      {items, ")" <> rest} -> {items, rest}
+      {items, ""} -> {items, ""}
+      {_items, rest} -> error(rest)
+    end
+  end
+
   defp complex(text) do
     {first, rest} = compound(text)
     complex(rest, first, [])
   end
 
+  # A selector of ":has()", which can start with a combinator.
+  defp relative(text) do
+    {combinator, rest} =
+      case text do
+        ">" <> rest -> {:child, space(rest)}
+        "+" <> rest -> {:next, space(rest)}
+        "~" <> rest -> {:subsequent, space(rest)}
+        rest -> {:descendant, rest}
+      end
+
+    {{first, parts}, rest} = complex(rest)
+    {{:anchor, [{combinator, first} | parts]}, rest}
+  end
+
   defp complex(text, first, parts) do
     case {text, space(text)} do
-      {_, ">" <> rest} ->
+      {_, <<c, rest::binary>>} when c in [?>, ?+, ?~] ->
         {part, rest} = rest |> space() |> compound()
-        complex(rest, first, [{:child, part} | parts])
-
-      {_, <<c, _::binary>>} when c in [?+, ?~] ->
-        error("the combinator #{<<c>>} is not supported", nil)
+        combinator = %{?> => :child, ?+ => :next, ?~ => :subsequent}[c]
+        complex(rest, first, [{combinator, part} | parts])
 
       {_, <<c, _::binary>> = rest} when c in [?,, ?)] ->
         {{first, Enum.reverse(parts)}, rest}
@@ -102,22 +251,17 @@ defmodule Web.Internal.HTML.Selector do
   end
 
   defp type("*|*" <> rest), do: {:any, rest}
-  defp type("*|" <> rest), do: name(rest)
+  defp type("*|" <> rest), do: ident!(rest)
   defp type("|*" <> rest), do: {:none, rest}
-  defp type("|" <> rest), do: {:none, rest |> name() |> elem(1)}
+  defp type("|" <> rest), do: {:none, rest |> ident!() |> elem(1)}
   defp type("*" <> rest), do: {:any, rest}
 
   defp type(text) do
     case ident(text) do
       nil -> {nil, text}
       {_name, "|" <> _rest} -> error("a namespace is not supported", nil)
-      {name, rest} -> {down(name), rest}
+      {name, rest} -> {name, rest}
     end
-  end
-
-  defp name(text) do
-    {name, rest} = ident!(text)
-    {down(name), rest}
   end
 
   defp tests("#" <> rest, tests) do
@@ -135,12 +279,27 @@ defmodule Web.Internal.HTML.Selector do
     tests(rest, [test | tests])
   end
 
-  defp tests("::" <> _rest, _tests), do: error("a pseudo-element is not supported", nil)
+  # No element of a tree is a pseudo-element. It is the end of its compound.
+  defp tests("::" <> rest, tests) do
+    {name, rest} = ident!(rest)
+    name = down(name)
+
+    if name in @pseudo_elements or String.starts_with?(name, "-webkit-"),
+      do: pseudo_element(rest, tests),
+      else: error("::#{name} is not known", nil)
+  end
 
   defp tests(":" <> rest, tests) do
     {name, rest} = ident!(rest)
-    {test, rest} = pseudo(down(name), rest)
-    tests(rest, [test | tests])
+
+    case down(name) do
+      name when name in ["before", "after", "first-line", "first-letter"] ->
+        pseudo_element(rest, tests)
+
+      name ->
+        {test, rest} = pseudo(name, rest)
+        tests(rest, [test | tests])
+    end
   end
 
   defp tests("/*" <> _ = text, tests) do
@@ -153,6 +312,13 @@ defmodule Web.Internal.HTML.Selector do
 
   defp tests(rest, tests), do: {Enum.reverse(tests), rest}
 
+  defp pseudo_element(rest, tests) do
+    case space(rest) do
+      <<c, _::binary>> when c not in [?,, ?)] -> error(rest)
+      _ -> {Enum.reverse([:pseudo_element | tests]), rest}
+    end
+  end
+
   # ---- An attribute: "[name operator value case]" ----
 
   defp attribute("*|" <> rest), do: attribute(rest)
@@ -160,10 +326,10 @@ defmodule Web.Internal.HTML.Selector do
 
   defp attribute(text) do
     {name, rest} = ident!(text)
-    name = down(name)
 
     case space(rest) do
       "]" <> rest -> {{:has, name}, rest}
+      "" -> {{:has, name}, ""}
       "=" <> rest -> value(:equal, name, rest)
       <<c, ?=, rest::binary>> when is_map_key(@operators, c) -> value(@operators[c], name, rest)
       "|" <> _rest -> error("a namespace is not supported", nil)
@@ -178,54 +344,205 @@ defmodule Web.Internal.HTML.Selector do
         rest -> ident!(rest)
       end
 
-    default = if name in @ignore_case, do: :html, else: :exact
-
-    {flag, rest} =
-      case space(rest) do
-        <<c, rest::binary>> when c in [?i, ?I] -> {:ignore, space(rest)}
-        <<c, rest::binary>> when c in [?s, ?S] -> {:exact, space(rest)}
-        rest -> {default, rest}
-      end
+    {flag, rest} = rest |> space() |> flag(name)
 
     case rest do
       "]" <> rest -> {{:attribute, operator, name, value, flag}, rest}
+      "" -> {{:attribute, operator, name, value, flag}, ""}
       rest -> error(rest)
     end
   end
 
+  defp flag(<<c, rest::binary>>, _name) when c in [?i, ?I], do: {:ignore, space(rest)}
+  defp flag(<<c, rest::binary>>, _name) when c in [?s, ?S], do: {:exact, space(rest)}
+  defp flag(rest, name), do: {if(down(name) in @ignore_case, do: :html, else: :exact), rest}
+
   # ---- A pseudo-class ----
 
-  defp pseudo("first-child", rest), do: {{:nth_child, 0, 1}, rest}
+  defp pseudo("first-child", rest), do: {{:nth_child, 0, 1, nil}, rest}
+  defp pseudo("last-child", rest), do: {{:nth_last_child, 0, 1, nil}, rest}
   defp pseudo("first-of-type", rest), do: {{:nth_of_type, 0, 1}, rest}
+  defp pseudo("last-of-type", rest), do: {{:nth_last_of_type, 0, 1}, rest}
+
   defp pseudo("nth-child", "(" <> rest), do: nth(:nth_child, rest)
-  defp pseudo("nth-of-type", "(" <> rest), do: nth(:nth_of_type, rest)
+  defp pseudo("nth-last-child", "(" <> rest), do: nth(:nth_last_child, rest)
+
+  defp pseudo("nth-of-type", "(" <> rest) do
+    {{a, b}, rest} = nth(rest)
+    {{:nth_of_type, a, b}, rest}
+  end
+
+  defp pseudo("nth-last-of-type", "(" <> rest) do
+    {{a, b}, rest} = nth(rest)
+    {{:nth_last_of_type, a, b}, rest}
+  end
 
   defp pseudo("not", "(" <> rest) do
-    case list(rest, [], &simple/1) do
-      {compounds, ")" <> rest} -> {{:not, compounds}, rest}
-      {_compounds, rest} -> error(rest)
+    {alternatives, rest} = arguments(rest, &complex/1)
+    {{:not, no_pseudo_element(alternatives)}, rest}
+  end
+
+  defp pseudo("has", "(" <> rest) do
+    {alternatives, rest} = arguments(rest, &relative/1)
+    {{:relative, alternatives |> no_pseudo_element() |> Enum.map(&no_relative/1)}, rest}
+  end
+
+  # A list that forgives: a selector that is not correct matches nothing.
+  defp pseudo(name, "(" <> rest) when name in ["is", "where"] do
+    {texts, rest} = split(rest, 0, "", [])
+
+    alternatives =
+      Enum.flat_map(texts, fn text ->
+        forgive(fn -> text |> read() |> Enum.reject(&pseudo_element?/1) end)
+      end)
+
+    {{:is, alternatives}, rest}
+  end
+
+  defp pseudo("lang", "(" <> rest) do
+    {ranges, rest} =
+      arguments(rest, fn
+        <<quote, rest::binary>> when quote in [?", ?'] -> string(rest, quote, "")
+        rest -> range(rest)
+      end)
+
+    {{:lang, ranges}, rest}
+  end
+
+  defp pseudo(name, "(" <> rest) when name in ["state", "host", "host-context"] do
+    {_texts, rest} = split(rest, 0, "", [])
+    {:never, rest}
+  end
+
+  defp pseudo(name, rest) when name in @pseudo,
+    do: {{:pseudo, name}, no_arguments(name, rest)}
+
+  defp pseudo(name, rest) when name in @states, do: {:never, no_arguments(name, rest)}
+
+  defp pseudo(name, _rest) when name in @not_supported,
+    do: error(":#{name} is not supported", nil)
+
+  defp pseudo(name, _rest), do: error(":#{name} is not known", nil)
+
+  defp no_arguments(name, "(" <> _), do: error(":#{name} has no argument", nil)
+  defp no_arguments(_name, rest), do: rest
+
+  defp no_pseudo_element(alternatives) do
+    if Enum.any?(alternatives, &pseudo_element?/1),
+      do: error("a pseudo-element is not possible here", nil),
+      else: alternatives
+  end
+
+  # A `:has()` in a `:has()` is an error, and `:is()` forgives it.
+  defp no_relative({first, parts}) do
+    parts = for {combinator, compound} <- parts, do: {combinator, no_relative_compound(compound)}
+    {no_relative_compound(first), parts}
+  end
+
+  defp no_relative_compound(:anchor), do: :anchor
+
+  defp no_relative_compound({tag, tests}) do
+    tests =
+      Enum.map(tests, fn
+        {:relative, _} ->
+          error(":has() in :has()", nil)
+
+        {:is, alternatives} ->
+          {:is, Enum.flat_map(alternatives, &forgive(fn -> [no_relative(&1)] end))}
+
+        {:not, alternatives} ->
+          {:not, Enum.map(alternatives, &no_relative/1)}
+
+        {kind, a, b, [_ | _] = alternatives} ->
+          {kind, a, b, Enum.map(alternatives, &no_relative/1)}
+
+        test ->
+          test
+      end)
+
+    {tag, tests}
+  end
+
+  defp forgive(read) do
+    read.()
+  catch
+    {:selector, _message} -> []
+  end
+
+  # The last compound has the pseudo-element, if there is one.
+  defp pseudo_element?({first, parts}) do
+    {_combinator, {_tag, tests}} = List.last(parts, {nil, first})
+    :pseudo_element in tests
+  end
+
+  # "*-CH" or "en" with no quotes.
+  defp range("*" <> rest) do
+    case ident(rest) do
+      nil -> {"*", rest}
+      {name, rest} -> {"*" <> name, rest}
     end
   end
 
-  defp pseudo(name, _rest), do: error(":#{name} is not supported", nil)
+  defp range(rest), do: ident!(rest)
 
-  # In ":not()", a selector has no combinator.
-  defp simple(text) do
-    case complex(text) do
-      {{compound, []}, rest} -> {compound, rest}
-      _ -> error("a combinator in :not() is not supported", nil)
+  # The parts of an argument between its commas, up to its ")".
+  defp split(text, depth, part, parts) do
+    case text do
+      "" ->
+        {[part | parts], ""}
+
+      ")" <> rest when depth == 0 ->
+        {[part | parts], rest}
+
+      "," <> rest when depth == 0 ->
+        split(rest, 0, "", [part | parts])
+
+      <<?\\, c, rest::binary>> ->
+        split(rest, depth, <<part::binary, ?\\, c>>, parts)
+
+      <<c, rest::binary>> when c in [?(, ?[] ->
+        split(rest, depth + 1, <<part::binary, c>>, parts)
+
+      <<c, rest::binary>> when c in [?), ?]] ->
+        split(rest, depth - 1, <<part::binary, c>>, parts)
+
+      <<quote, rest::binary>> when quote in [?", ?'] ->
+        split_string(rest, quote, depth, part, parts)
+
+      <<c, rest::binary>> ->
+        split(rest, depth, <<part::binary, c>>, parts)
     end
   end
 
+  defp split_string(text, quote, depth, part, parts) do
+    {_value, rest} = string(text, quote, "")
+    size = byte_size(text) - byte_size(rest)
+    split(rest, depth, <<part::binary, quote, binary_part(text, 0, size)::binary>>, parts)
+  end
+
+  # "An+B of S".
   defp nth(kind, text) do
-    case :binary.split(text, ")") do
-      [formula, rest] ->
+    case Regex.run(~r/\A([^()"']*?\s)of(?=[\s.#:*\[])/i, text) do
+      [all, formula] ->
         {a, b} = formula |> space() |> String.trim_trailing() |> down() |> formula()
-        {{kind, a, b}, rest}
+        rest = binary_part(text, byte_size(text), byte_size(all) - byte_size(text))
+        {alternatives, rest} = arguments(rest, &complex/1)
+        {{kind, a, b, alternatives}, rest}
 
-      [_] ->
-        error("a \")\" is missing", nil)
+      nil ->
+        {{a, b}, rest} = nth(text)
+        {{kind, a, b, nil}, rest}
     end
+  end
+
+  defp nth(text) do
+    {formula, rest} =
+      case :binary.split(text, ")") do
+        [formula, rest] -> {formula, rest}
+        [formula] -> {formula, ""}
+      end
+
+    {formula |> space() |> String.trim_trailing() |> down() |> formula(), rest}
   end
 
   # "An+B", "odd" or "even".
@@ -295,6 +612,7 @@ defmodule Web.Internal.HTML.Selector do
 
   defp ident(rest, acc), do: {acc, rest}
 
+  defp string("", _quote, acc), do: {acc, ""}
   defp string(<<quote, rest::binary>>, quote, acc), do: {acc, rest}
   defp string(<<"\\\n", rest::binary>>, quote, acc), do: string(rest, quote, acc)
 
@@ -376,29 +694,32 @@ defmodule Web.Internal.HTML.Selector do
     end)
   end
 
-  # Tells if there is an n >= 0 with a * n == distance.
-  defp nth?(distance, 0), do: distance == 0
-  defp nth?(distance, a), do: rem(distance, a) == 0 and div(distance, a) >= 0
+  @doc "Tells if there is an n >= 0 with a * n == distance."
+  @spec nth?(integer(), integer()) :: boolean()
+  def nth?(distance, 0), do: distance == 0
+  def nth?(distance, a), do: rem(distance, a) == 0 and div(distance, a) >= 0
 
-  defp compare(operator, actual, expected, true),
+  @doc "Compares the value of an attribute. The last argument tells to ignore the case."
+  @spec compare(atom(), String.t(), String.t(), boolean()) :: boolean()
+  def compare(operator, actual, expected, true),
     do: compare(operator, down(actual), down(expected), false)
 
-  defp compare(:equal, actual, expected, _), do: actual == expected
+  def compare(:equal, actual, expected, _), do: actual == expected
 
-  defp compare(:dash, actual, expected, _),
+  def compare(:dash, actual, expected, _),
     do: actual == expected or String.starts_with?(actual, expected <> "-")
 
   # An empty value matches nothing with the other operators.
-  defp compare(_operator, _actual, "", _), do: false
-  defp compare(:includes, actual, expected, _), do: word?(actual, expected)
-  defp compare(:prefix, actual, expected, _), do: String.starts_with?(actual, expected)
-  defp compare(:suffix, actual, expected, _), do: String.ends_with?(actual, expected)
-  defp compare(:substring, actual, expected, _), do: :binary.match(actual, expected) != :nomatch
+  def compare(_operator, _actual, "", _), do: false
+  def compare(:includes, actual, expected, _), do: word?(actual, expected)
+  def compare(:prefix, actual, expected, _), do: String.starts_with?(actual, expected)
+  def compare(:suffix, actual, expected, _), do: String.ends_with?(actual, expected)
+  def compare(:substring, actual, expected, _), do: :binary.match(actual, expected) != :nomatch
 
-  # Tells if a list of words with spaces has the word. A word with a space
-  # is not a word.
-  defp word?(nil, _word), do: false
-  defp word?(list, word), do: not spaced?(word) and word_at?(list, word, byte_size(word))
+  @doc "Tells if a list of words with spaces has the word. A word with a space is not a word."
+  @spec word?(String.t() | nil, String.t()) :: boolean()
+  def word?(nil, _word), do: false
+  def word?(list, word), do: not spaced?(word) and word_at?(list, word, byte_size(word))
 
   defp word_at?(list, word, size) do
     case list do

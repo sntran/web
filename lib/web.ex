@@ -23,10 +23,10 @@ defmodule Web do
 
   `use Web` imports the functions of this module, and adds an alias for
   each module of the API, for example `Request` for `Web.Request`.
-  `Web.SyntaxError` has no alias: the alias would hide the `SyntaxError` of
-  Elixir. In the body of a module, `use Web` also makes the module a
-  handler: see "Handlers". `use Web` also works in a function, in IEx, and
-  at the top of a script.
+  `Web.SyntaxError` and `Web.Node` have no alias: the aliases would hide the
+  `SyntaxError` and the `Node` of Elixir. In the body of a module, `use Web`
+  also makes the module a handler: see "Handlers". `use Web` also works in a
+  function, in IEx, and at the top of a script.
 
   The alias `File` hides the `File` of Elixir. The options `:only` and
   `:except` select the names, as those of `import/2`. Each item of the list

@@ -108,6 +108,16 @@ defmodule Web.MixProject do
           Web.Uint8Array
         ],
         HTML: [
+          Web.DOMParser,
+          Web.Node,
+          Web.Document,
+          Web.DocumentType,
+          Web.DocumentFragment,
+          Web.Element,
+          Web.HTMLTemplateElement,
+          Web.Text,
+          Web.Comment,
+          Web.ProcessingInstruction,
           Web.HTMLRewriter,
           Web.HTMLRewriter.Element,
           Web.HTMLRewriter.EndTag,
@@ -176,7 +186,7 @@ defmodule Web.MixProject do
   defp guides do
     ~w(fetch http-client http-cache caches proxy sockets websockets server-sent-events
        handlers interactive-pages service-worker testing
-       streams urls files-and-forms binary-data cryptography
+       streams urls files-and-forms html binary-data cryptography
        promises iterators events messages timers-and-locks performance
        settings security web-platform-tests specifications)
   end

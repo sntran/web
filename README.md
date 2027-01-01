@@ -79,8 +79,8 @@ struct is a value: a function that changes an object returns a new struct.
 `report_error/2`, `connect/2`, `atob/1`, `btoa/1`, the timers, and the URI
 functions, for example `encode_uri_component/1`. It also gives an alias to
 the modules of the interfaces, for example `URL` for `Web.URL`.
-`Web.SyntaxError` has no alias: the alias would hide the `SyntaxError` of
-Elixir.
+`Web.SyntaxError` and `Web.Node` have no alias: the aliases would hide the
+`SyntaxError` and the `Node` of Elixir.
 
 The alias `File` hides the `File` of Elixir. `use Web, except: [File]`
 keeps the module of Elixir, and `use Web, only: [Response, fetch: 1]` gives
@@ -238,6 +238,8 @@ details of its functions.
   `URLPattern`, `encode_uri_component/1`, and the other URI functions.
 * **[Files and forms](guides/files-and-forms.md)**: `Blob`, `File`, and
   `FormData`.
+* **[HTML](guides/html.md)**: `DOMParser` reads a page with CSS selectors, and
+  `HTMLRewriter` changes the HTML of a response while it goes through.
 * **[Binary data](guides/binary-data.md)**: `ArrayBuffer` with the resizable
   buffers of ECMAScript 2024, and `Uint8Array` with the base64 and hex of
   ECMAScript 2026.

@@ -40,8 +40,8 @@ defmodule Web.Internal.Names do
     }
   end
 
-  # The modules that get an alias. `Web.SyntaxError` is not here: its alias
-  # hides the `SyntaxError` of Elixir.
+  # The modules that get an alias. `Web.SyntaxError` and `Web.Node` are not here:
+  # their aliases hide the `SyntaxError` and the `Node` of Elixir.
   defp aliases do
     [
       Web.AbortableGovernor,
@@ -57,6 +57,7 @@ defmodule Web.Internal.Names do
       Web.Cache,
       Web.CacheStorage,
       Web.CloseEvent,
+      Web.Comment,
       Web.CompressionStream,
       Web.Console,
       Web.CountingGovernor,
@@ -65,7 +66,12 @@ defmodule Web.Internal.Names do
       Web.CryptoKey,
       Web.CustomEvent,
       Web.DecompressionStream,
+      Web.Document,
+      Web.DocumentFragment,
+      Web.DocumentType,
       Web.DOMException,
+      Web.DOMParser,
+      Web.Element,
       Web.ErrorEvent,
       Web.Event,
       Web.EventSource,
@@ -77,6 +83,7 @@ defmodule Web.Internal.Names do
       Web.GovernorToken,
       Web.Headers,
       Web.HTMLRewriter,
+      Web.HTMLTemplateElement,
       Web.Iterator,
       Web.Lock,
       Web.LockManager,
@@ -89,6 +96,7 @@ defmodule Web.Internal.Names do
       Web.PerformanceObserverEntryList,
       Web.PerformanceResourceTiming,
       Web.PerformanceServerTiming,
+      Web.ProcessingInstruction,
       Web.Promise,
       Web.PromiseRejectionEvent,
       Web.QuotaExceededError,
@@ -106,6 +114,7 @@ defmodule Web.Internal.Names do
       Web.SubtleCrypto,
       Web.SuppressedError,
       Web.Symbol,
+      Web.Text,
       Web.TextDecoder,
       Web.TextDecoderStream,
       Web.TextEncoder,

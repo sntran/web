@@ -149,19 +149,15 @@ b\0"])) == [{{:any, [{:attribute, :equal, "a", "\"b\u{FFFD}", :exact}]}, []}]
         "a:last-child",
         "svg|a",
         "[svg|a]",
-        "[a",
         "[a=",
-        "[a='b]",
         "[a=b c]",
         "[a!=b]",
         ".1",
         "a:not()",
         "a:not(b c)",
-        "a:not(b",
         "a:nth-child(x)",
         "a:nth-child(2n+)",
         "a:nth-child(2n 1)",
-        "a:nth-child(2",
         "a/* c",
         "\\",
         "a&",
@@ -177,6 +173,33 @@ b\0"])) == [{{:any, [{:attribute, :equal, "a", "\"b\u{FFFD}", :exact}]}, []}]
           HTMLRewriter.transform(rewriter, Web.Response.new("x"))
         end
       end
+    end
+  end
+
+  test "the end of the selector closes each open part" do
+    assert Selector.parse("a:not(b") == Selector.parse("a:not(b)")
+    assert Selector.parse("a:nth-child(2") == Selector.parse("a:nth-child(2)")
+    assert Selector.parse("[a='b") == Selector.parse("[a=b]")
+    assert Selector.parse("[a") == Selector.parse("[a]")
+  end
+
+  test "a selector that a stream cannot match tells why" do
+    for {selector, text} <- [
+          {"a::before", "a pseudo-element"},
+          {"a:hover", "the state of an element"},
+          {"a:root", ":root is not supported"},
+          {"a:has(b)", ":has is not supported"},
+          {"a:is(b)", ":is is not supported"},
+          {"a:lang(en)", ":lang is not supported"},
+          {"a:last-child", ":nth-last-child is not supported"},
+          {"a:last-of-type", ":nth-last-of-type is not supported"},
+          {"a:nth-child(2 of b)", ":nth-child(of) is not supported"},
+          {"a + b", "the combinator + "},
+          {"a ~ b", "the combinator ~ "},
+          {"a:not(b c)", "a combinator in :not()"}
+        ] do
+      error = assert_raise Web.TypeError, fn -> Selector.parse(selector) end
+      assert error.message =~ text
     end
   end
 end

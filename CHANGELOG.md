@@ -15,6 +15,18 @@ All notable changes to this project are documented in this file.
     Chromium.
   - The value of an attribute is as in the DOM. In Cloudflare Workers, `&amp;`
     stays `&amp;`, and a new value keeps its `&`.
+- `Web.DOMParser` makes a `Web.Document` from HTML, as in a browser: also from
+  HTML that is not correct. `Web.Node`, `Web.Element`, and the other modules have
+  the functions of the DOM to read it, for example
+  `Web.Document.query_selector_all/2` and `Web.Element.closest/2`. See the new
+  guide "HTML".
+  - The parser passes the tests of web-platform-tests for the tree construction
+    stage, also those for `<template for>` and `<selectedcontent>`.
+  - The selectors are those of Selectors Level 4, for example `:has()` and
+    `:nth-child(2 of .a)`.
+  - `use Web` gives an alias for each new module, for example `Document`,
+    `Element`, `Text`, and `Comment`, but not for `Web.Node`. If your application
+    has a module with such a name, use the option `:except`.
 - An HTTP cache for `Web.fetch/2`, as the Fetch Standard and RFC 9111 specify.
   The setting `:http_cache` is `false` by default: `:private` is for a program
   with one user, and `:shared` is for a server that does requests for more than

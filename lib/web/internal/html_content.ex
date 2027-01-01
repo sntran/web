@@ -60,6 +60,9 @@ defmodule Web.Internal.HTMLContent do
   defp safe?(<<_, rest::binary>>), do: safe?(rest)
   defp safe?(<<>>), do: true
 
+  @doc "The data of a text, as \"escaping a string\" of the HTML Standard."
+  def text(data), do: data |> escape() |> String.replace("\u00A0", "&nbsp;")
+
   # A text with no special character needs no copy.
   defp escape(text), do: if(plain?(text), do: text, else: escape(text, ""))
 

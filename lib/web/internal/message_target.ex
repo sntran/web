@@ -74,9 +74,9 @@ defmodule Web.Internal.MessageTarget do
   """
   @spec start(struct()) :: t()
   def start(handle) do
-    gate = :atomics.new(1, signed: false)
+    gate = :atomics.new(2, signed: false)
     {:ok, listener} = Runner.start_link(gate)
-    store = Store.start(listener, :with_owner)
+    store = Store.start(listener, {:with_owner, gate})
     %__MODULE__{listener: listener, gate: gate, store: store, handle: handle}
   end
 

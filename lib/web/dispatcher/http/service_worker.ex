@@ -16,7 +16,7 @@ defmodule Web.Dispatcher.HTTP.ServiceWorker do
   # `{:data, piece}`, `:done`, and `{:error, reason}`. When the handler gives
   # `nil`, the event is `:next`: the request goes to the network.
   #
-  # The process acknowledges a chunk of the body only while it has fewer than
+  # The process reads the next chunk of the body only while it has fewer than
   # 64 KiB that no reader took. This is the backpressure: see `credit/1`.
   #
   # ## The requests of the handler
@@ -101,7 +101,7 @@ defmodule Web.Dispatcher.HTTP.ServiceWorker do
       events: [],
       # The bytes of the body that did not leave the process.
       inflight: 0,
-      # TRUE when a chunk has no acknowledgement.
+      # TRUE when the process used a chunk, and did not read the next one.
       waiting?: false
     })
 
@@ -188,7 +188,7 @@ defmodule Web.Dispatcher.HTTP.ServiceWorker do
   @impl true
   def credit(bytes) do
     s = Process.get(@state)
-    acknowledge(%{s | inflight: s.inflight - bytes})
+    read_body(%{s | inflight: s.inflight - bytes})
   end
 
   @impl true
@@ -217,15 +217,14 @@ defmodule Web.Dispatcher.HTTP.ServiceWorker do
   # The messages of the handler
   # ---------------------------------------------------------------------------
 
-  defp take(message, %{exchange: exchange, h_monitor: h_monitor}, s) do
+  defp take(message, %{exchange: exchange, h_monitor: h_monitor, read: read} = event, s) do
     case message do
+      {[:alias | ^read], reply} -> event |> FetchEvent.chunk(reply) |> take_body(s)
       {^exchange, :head, response, body} -> take_head(s, response, body)
       {^exchange, :next} -> end_exchange(s, nil, [:next])
-      {^exchange, :chunk, data} -> take_chunk(s, IO.iodata_to_binary(data))
-      {^exchange, :end} -> end_exchange(s, nil, [:done])
       {^exchange, :failure, kind, reason, stack} -> fail(s, failure(kind, reason, stack))
-      {^exchange, :error, _kind, reason, _stack} -> fail(s, reason)
       {:DOWN, ^h_monitor, :process, _pid, reason} -> fail(s, reason)
+      {:DOWN, ^read, :process, _pid, reason} -> fail(s, FetchEvent.body_stopped(reason))
       _other -> :unknown
     end
   end
@@ -254,8 +253,16 @@ defmodule Web.Dispatcher.HTTP.ServiceWorker do
     :handled
   end
 
+  defp take_body(result, s) do
+    case result do
+      {:chunk, data, event} -> take_chunk(%{s | event: event}, IO.iodata_to_binary(data))
+      {:end, event} -> end_exchange(%{s | event: event}, nil, [:done])
+      {:error, reason, event} -> fail(%{s | event: event}, reason)
+    end
+  end
+
   defp take_chunk(s, piece) do
-    acknowledge(%{
+    read_body(%{
       s
       | events: s.events ++ [{:data, piece}],
         inflight: s.inflight + byte_size(piece),
@@ -263,15 +270,14 @@ defmodule Web.Dispatcher.HTTP.ServiceWorker do
     })
   end
 
-  # The handler reads the next chunk only when the process has room for it.
-  defp acknowledge(%{waiting?: true, event: %{} = event, inflight: inflight} = s)
+  # The next chunk, only when the process has room for it.
+  defp read_body(%{waiting?: true, event: %{} = event, inflight: inflight} = s)
        when inflight < @high_water_mark do
-    :ok = FetchEvent.ack(event)
-    Process.put(@state, %{s | waiting?: false})
+    Process.put(@state, %{s | event: FetchEvent.read_next(event), waiting?: false})
     :handled
   end
 
-  defp acknowledge(s) do
+  defp read_body(s) do
     Process.put(@state, s)
     :handled
   end
@@ -289,8 +295,8 @@ defmodule Web.Dispatcher.HTTP.ServiceWorker do
       {:redirected, _body} ->
         end_exchange(s, abort(), [{:error, :service_worker_redirected}])
 
-      {:body, :stream} ->
-        put_events(s, [head])
+      {:body, {:stream, reader}} ->
+        put_events(%{s | event: FetchEvent.read_body(s.event, reader)}, [head])
 
       {:body, {:bytes, bytes}} when bytes != "" ->
         end_exchange(s, nil, [head, {:data, bytes}, :done])

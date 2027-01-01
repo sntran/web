@@ -153,7 +153,10 @@ defmodule Web.ServerPlugTest do
           kind, reason -> {:caught, kind, reason}
         end
 
-      send(test, {:called, self(), result})
+      case exchange_messages() do
+        [] -> send(test, {:called, self(), result})
+        messages -> send(test, {:called, self(), {:messages, messages}})
+      end
     end)
   end
 
@@ -203,12 +206,13 @@ defmodule Web.ServerPlugTest do
 
   # The messages of an exchange that stay in the mailbox of the process of
   # the conn: each message of the exchange is a tuple with the alias of the
-  # exchange and an atom.
+  # exchange and an atom, or an answer of the stream body.
   defp exchange_messages do
     {:messages, messages} = Process.info(self(), :messages)
 
     Enum.filter(messages, fn
       {:DOWN, _ref, :process, _pid, _reason} -> true
+      {[:alias | _read], _reply} -> true
       message when is_tuple(message) and tuple_size(message) > 1 -> exchange_tag?(message)
       _message -> false
     end)
@@ -218,10 +222,12 @@ defmodule Web.ServerPlugTest do
     do: is_reference(elem(message, 0)) and is_atom(elem(message, 1))
 
   # The end of each exchange: the process of the conn has no message of the
-  # exchange, and the processes of the exchange stop.
+  # exchange, and the processes of the exchange stop. Their stop gives no
+  # message.
   defp assert_end(tracked) do
     assert exchange_messages() == []
     stopped(tracked)
+    assert exchange_messages() == []
   end
 
   defp stopped(tracked) do
@@ -235,6 +241,15 @@ defmodule Web.ServerPlugTest do
     Poll.eventually(fn ->
       {:messages, messages} = Process.info(pid, :messages)
       Enum.any?(messages, &(exchange_tag?(&1) and elem(&1, 1) == tag))
+    end)
+  end
+
+  # Waits until the mailbox of `pid` has an answer of the stream body to a read of
+  # the exchange.
+  defp await_answer(pid) do
+    Poll.eventually(fn ->
+      {:messages, messages} = Process.info(pid, :messages)
+      Enum.any?(messages, &match?({[:alias | _read], {:chunks, _chunks}}, &1))
     end)
   end
 
@@ -878,6 +893,22 @@ defmodule Web.ServerPlugTest do
       assert_end(tracked)
     end
 
+    test "that errors with a reason that is not an exception throws it", %{tracked: tracked} do
+      fun = fn _request, _info ->
+        Response.new(
+          ReadableStream.new(%{
+            start: fn controller -> ReadableStreamDefaultController.enqueue(controller, "a") end,
+            pull: fn controller -> ReadableStreamDefaultController.error(controller, :broken) end
+          })
+        )
+      end
+
+      # Plug raises a throw with no wrapper.
+      assert catch_throw(call(conn(:get, "/", fun))) == :broken
+      assert_received {PlugAdapter, :chunk, "a"}
+      assert_end(tracked)
+    end
+
     test "with a chunk that is not bytes gives a response with no end", %{tracked: tracked} do
       test = self()
 
@@ -1154,11 +1185,10 @@ defmodule Web.ServerPlugTest do
         %{readable: readable, writable: writable} = TransformStream.new()
         {promise, resolve, _reject} = Promise.with_resolvers()
 
-        # The pump can read a chunk before it sees the stop of the conn. Its
-        # cancel then closes the readable side first, and gives the error to
-        # the writable side after that. A write between these two steps gets
-        # the `TypeError` of an enqueue into a closed stream, as in the
-        # Streams Standard.
+        # The cancel of the late response closes the readable side first, and
+        # gives the error to the writable side after that. A write between these
+        # two steps gets the `TypeError` of an enqueue into a closed stream, as
+        # in the Streams Standard.
         written =
           Promise.new(fn _resolve, _reject ->
             writer = WritableStream.get_writer(writable)
@@ -1991,7 +2021,7 @@ defmodule Web.ServerPlugTest do
       await_message(c, :read)
       PlugAdapter.go(c)
       assert_receive {PlugAdapter, :paused, ^c}
-      await_message(c, :chunk)
+      await_answer(c)
       PlugAdapter.go(c)
 
       assert_receive {:called, ^c,
@@ -1999,6 +2029,35 @@ defmodule Web.ServerPlugTest do
 
       assert_receive {:read, %TypeError{}}
       stopped(tracked)
+    end
+  end
+
+  describe "a read of the stream body that waits at the end of the exchange" do
+    # The process of the conn is the test process: it continues after the
+    # exchange, as the process of a connection with keep-alive.
+    test "gives no message to the process of the conn", %{tracked: tracked} do
+      fun = fn request, _info ->
+        reader =
+          spawn(fn ->
+            receive do
+              :read -> catch_exit(await(Request.text(request)))
+            end
+          end)
+
+        # Only a read of the process of the conn starts the pull.
+        pull = fn _controller ->
+          send(reader, :read)
+          Promise.new(fn _resolve, _reject -> :ok end)
+        end
+
+        Response.new(ReadableStream.new(%{pull: pull}, %{high_water_mark: 0}))
+      end
+
+      assert_raise Plug.Conn.WrapperError, fn ->
+        call(conn(:post, "/", fun, body: "abc", reads: [{:error, :closed}]))
+      end
+
+      assert_end(tracked)
     end
   end
 

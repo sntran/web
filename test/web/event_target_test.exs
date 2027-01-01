@@ -29,9 +29,9 @@ defmodule Web.EventTargetTest do
   # A listener process with its store, as `Web.Internal.MessageTarget`
   # starts them.
   defp start_runner do
-    gate = :atomics.new(1, signed: false)
+    gate = :atomics.new(2, signed: false)
     {:ok, runner} = Runner.start_link(gate)
-    %{runner: runner, gate: gate, store: Store.start(runner, :with_owner)}
+    %{runner: runner, gate: gate, store: Store.start(runner, {:with_owner, gate})}
   end
 
   defp add(%{store: store}, type, callback, options \\ %{}),
@@ -40,6 +40,29 @@ defmodule Web.EventTargetTest do
   defp task(system, build, reply_to \\ nil) do
     task = %{build: build, snapshot: Snapshot.new(), target: %Target{}, store: system.store}
     if reply_to, do: Map.put(task, :reply_to, reply_to), else: task
+  end
+
+  defp add_note(system, note, options \\ %{}) do
+    test = self()
+    callback = fn _event -> send(test, note) end
+    add(system, "made", callback, options)
+    callback
+  end
+
+  # Fires an event, and gives the messages that its listeners sent.
+  defp notes(system) do
+    build = {__MODULE__, :build_event, ["made", 1]}
+    :ok = Runner.run_task(system.runner, system.gate, task(system, build, {self(), :notes}))
+    received([])
+  end
+
+  defp received(notes) do
+    receive do
+      {:event_done, :notes} -> Enum.reverse(notes)
+      note when is_atom(note) -> received([note | notes])
+    after
+      5_000 -> flunk("the event did not end")
+    end
   end
 
   describe "the listener process" do
@@ -138,6 +161,50 @@ defmodule Web.EventTargetTest do
 
       _state = :sys.get_state(system.runner)
       refute_received %Web.CustomEvent{}
+    end
+
+    # The process keeps a copy of its listeners after its first event: see
+    # `tla/ListenerCopy.tla`.
+    test "an event calls the listeners that the target has at that time" do
+      system = start_runner()
+      first = add_note(system, :first)
+      assert notes(system) == [:first]
+
+      _second = add_note(system, :second)
+      assert notes(system) == [:first, :second]
+
+      :ok = Web.EventTarget.__remove__(system.store, "made", first, false)
+      assert notes(system) == [:second]
+
+      _once = add_note(system, :once, %{once: true})
+      assert notes(system) == [:second, :once]
+      assert notes(system) == [:second]
+    end
+
+    test "an event needs no answer of the store when the listeners did not change" do
+      system = start_runner()
+      _first = add_note(system, :first)
+      assert notes(system) == [:first]
+
+      :ok = :sys.suspend(system.store)
+      assert notes(system) == [:first]
+      :ok = :sys.resume(system.store)
+    end
+
+    test "an event of a different target in a listener calls the listeners of that target" do
+      test = self()
+      system = start_runner()
+      other = Web.EventTarget.new()
+      Web.EventTarget.add_event_listener(other, "other", fn _event -> send(test, :other) end)
+
+      add(system, "made", fn _event ->
+        send(test, :first)
+        Web.EventTarget.dispatch_event(other, Web.Event.new("other"))
+      end)
+
+      _last = add_note(system, :last)
+      assert notes(system) == [:first, :other, :last]
+      assert notes(system) == [:first, :other, :last]
     end
 
     test "the process takes each other message, and stops after the event that it does" do

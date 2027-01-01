@@ -367,6 +367,22 @@ defmodule Web.Internal.EventTarget.Listeners do
   # A request that the list does not know changes nothing.
   def handle(list, _request, _client), do: {{:error, :unknown_request}, list}
 
+  @doc """
+  The answer of `handle/3` to a request of a dispatch that does not change the
+  list. Returns `:change` for the begin of a listener with `once`, which changes
+  the list.
+  """
+  @spec read(t(), {:clone, String.t()} | {:begin, term()}) :: {:ok, term()} | :change
+  def read(list, {:clone, type}), do: {:ok, clone(list, type)}
+
+  def read(list, {:begin, id}) do
+    case list.entries do
+      %{^id => %{once: true}} -> :change
+      %{^id => entry} -> {:ok, {:ok, callback(list, entry)}}
+      %{} -> {:ok, :removed}
+    end
+  end
+
   # ---------------------------------------------------------------------------
   # The read of the signal at the add
   #

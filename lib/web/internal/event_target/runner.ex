@@ -13,10 +13,12 @@ defmodule Web.Internal.EventTarget.Runner do
   #
   # ## The gate
   #
-  # The option `:gate` is an `:atomics` array with one slot. When the slot
+  # The option `:gate` is an `:atomics` array with two slots. When the slot 1
   # is not 0, the process drops each event that it did not start. The owner
   # of a target closes the gate to stop the events immediately, also when
-  # the mailbox of this process has events.
+  # the mailbox of this process has events. The slot 2 is the counter of the
+  # changes of the listeners: see "The copy of the owner" in
+  # `Web.Internal.EventTarget.Store`.
   #
   # The gate is also the key of the process: a task and a stop must have
   # it. Only the owner of the target has the gate, thus a different process
@@ -27,6 +29,7 @@ defmodule Web.Internal.EventTarget.Runner do
 
   alias Web.AsyncContext.Snapshot
   alias Web.Internal.EventTarget.Dispatch
+  alias Web.Internal.EventTarget.Store
   alias Web.Internal.Report
 
   @typedoc """
@@ -70,6 +73,7 @@ defmodule Web.Internal.EventTarget.Runner do
   @impl true
   def handle_cast({:task, gate, task}, gate) do
     if :atomics.get(gate, 1) == 0 do
+      if task.store, do: :ok = Store.keep_copy(task.store, gate)
       Snapshot.run(task.snapshot, fn -> fire(task) end)
       reply(task, :event_done)
     else

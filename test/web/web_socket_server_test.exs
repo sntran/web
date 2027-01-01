@@ -614,7 +614,7 @@ defmodule Web.WebSocketServerTest do
         Map.new(options)
       )
 
-    event = %{w: engine, h: engine, exchange: make_ref()}
+    event = %{w: engine, h: engine, exchange: make_ref(), body: :none}
     {:ok, state} = Server.init(Server.new(upgrade, event))
     {ref, exchange, test} = {upgrade.ref, event.exchange, self()}
     assert_receive {:engine, {^ref, {:opened, ^test, {^engine, ^exchange}}}}

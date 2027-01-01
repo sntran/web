@@ -72,6 +72,20 @@ All notable changes to this project are documented in this file.
   the stream process, and the two processes that give the body of a response to
   the server. A handler with server-sent events needs approximately 64 KB less
   memory for each open connection that waits.
+- A server needs less processor time for its handlers:
+  - The process of the connection reads a stream body from the stream itself. The
+    process of the handler does no work for a chunk.
+  - A message to a `Web.BroadcastChannel` or a `Web.MessagePort` needs no call to
+    the store of the listeners: a channel needs approximately 9 µs for each
+    message in place of 24 µs. `tla/ListenerCopy.tla` is the design.
+  - `Web.Headers.new/1` needs 4 µs in place of 17 µs for the headers of a request
+    of a browser.
+  - The process of a handler starts with a larger heap, thus a small request needs
+    fewer garbage collections.
+
+  For a program that sends a message through a channel to 200 open streams of
+  server-sent events, the full work for each stream is approximately 15 % less.
+  For 64 clients that send forms at the same time, it is approximately 20 % less.
 
 ### Fixed
 

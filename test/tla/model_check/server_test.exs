@@ -50,6 +50,14 @@ defmodule Web.TLA.ModelCheck.ServerTest do
       )
     end
 
+    test "a stream body that stays open after the end of the exchange is found" do
+      assert_violates(check_exchange(bug("keep_body")), "OutcomeTaken")
+    end
+
+    test "a read of the next chunk before the use of the last one is found" do
+      assert_violates(check_exchange(bug("ask_ahead")), "OneChunk")
+    end
+
     test "a read that waits after the stop of the handler is found" do
       assert_violates(check_exchange(bug("read_waits")), "ReadAnswered")
     end

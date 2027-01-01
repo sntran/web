@@ -421,6 +421,16 @@ defmodule Web.Stream do
   end
 
   @doc false
+  # As `send_request/2`, for a process that can end its wait: after a
+  # `Process.demonitor/2` of the monitor, no reply comes. The reply is the
+  # message `{[:alias | monitor], reply}`.
+  def send_alias_request(pid, message) when is_pid(pid) do
+    monitor = Process.monitor(pid, alias: :reply_demonitor)
+    send(pid, {:"$gen_call", {self(), [:alias | monitor]}, message})
+    monitor
+  end
+
+  @doc false
   # Sends a terminal event to the stream process and waits for the result.
   # A stream that stopped needs no terminal event.
   def terminate_and_wait(pid, type, reason) when is_pid(pid) do

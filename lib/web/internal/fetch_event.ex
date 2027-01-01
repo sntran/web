@@ -8,10 +8,11 @@ defmodule Web.Internal.FetchEvent do
   #   * C, the process that calls `start/1`. It has the other end of the
   #     request: `Web.Internal.PlugExchange` (the process of a conn of
   #     Plug), or `Web.Dispatcher.HTTP.ServiceWorker` (the process of a
-  #     request of `Web.fetch/2`, for the setting `:service_worker`). All the
-  #     messages of the exchange go to an alias of C. At the end, `stop/2`
-  #     removes the alias, and the messages that come after it have no
-  #     effect.
+  #     request of `Web.fetch/2`, for the setting `:service_worker`). It
+  #     reads the chunks of a stream body from the process of the stream. All
+  #     the other messages of the exchange go to an alias of C. At the end,
+  #     `stop/2` removes the alias, and the messages that come after it have
+  #     no effect.
   #   * W, the watcher. It has the controller of the signal of the
   #     request. When C stops before the end of the exchange, or when C
   #     tells it, W aborts the signal. The signal has a process only when
@@ -20,9 +21,8 @@ defmodule Web.Internal.FetchEvent do
   #     answers each message at once.
   #   * H, the handler process. It makes the request, and calls `fetch/2`.
   #     It owns the streams and the promises of the handler. It sends the
-  #     head of the response to C. For a stream body, it reads the chunks,
-  #     and sends each chunk to C. It waits for the acknowledgement of C
-  #     before the next chunk.
+  #     head of the response to C. For a stream body, it gives its reader to C
+  #     and waits: when the exchange ends, or C stops, H cancels the stream.
   #
   # W is also the keeper of the event of the handler: it has the promises
   # of `Web.ExtendableEvent.wait_until/2`. The promises stop with their
@@ -43,8 +43,8 @@ defmodule Web.Internal.FetchEvent do
   #
   #   * `{exchange, :head, head, body}`: the response. `head` is the result of
   #     the option `:head`. `body` is `{:bytes, bytes}`, `{:bytes, nil}` for
-  #     a response with no body, or `:stream`. After a body of bytes, H sends
-  #     nothing;
+  #     a response with no body, or `{:stream, reader}`: see "The stream
+  #     body". After this message, H sends nothing;
   #   * `{exchange, :next}`: the handler gave `nil`, thus no response;
   #   * `{exchange, :upgrade, upgrade}`: the handler gave a WebSocket of the
   #     request. `upgrade` is the result of `Web.Internal.WebSocket.accept/4`.
@@ -52,15 +52,31 @@ defmodule Web.Internal.FetchEvent do
   #     exchange then ends with the connection of the WebSocket: see "The
   #     upgrade";
   #   * `{exchange, :failure, kind, reason, stacktrace}`: the handler failed;
-  #   * `{exchange, :chunk, data}`: a chunk of the stream body, as iodata. H
-  #     waits for `ack/1`;
   #   * `{exchange, :read, reply}`: a read of the body of the request, from
   #     `read/1`. C answers it with `answer/2`, also while it takes the
   #     response: a response body can come from the body of the request;
-  #   * `{exchange, :end}`, or `{exchange, :error, kind, reason, stacktrace}`:
-  #     the end of the stream body;
+  #   * `{[:alias | read], reply}`: the answer of the stream body to the read
+  #     `read`, for `chunk/2`;
+  #   * `{:DOWN, read, :process, pid, reason}`: the process of the stream body
+  #     stopped with no answer: see `body_stopped/1`;
   #   * `{:DOWN, h_monitor, :process, pid, reason}`: H stopped. Its messages
   #     come before this message.
+  #
+  # ## The stream body
+  #
+  # C calls `read_body/2` with the reader of the head, and `read_next/1` after
+  # it used a chunk. Each of these sends one read to the process of the stream,
+  # with the lock of the reader of H. Thus:
+  #
+  #   * a chunk goes from the stream to C in one message. H does no work for
+  #     it, and stays in hibernation;
+  #   * C has one read at a time: a client that does not read stops the source
+  #     of the stream;
+  #   * C serves the reads of the body of the request while it waits for a
+  #     chunk.
+  #
+  # C must not wait for the end of the stream at the end of the exchange: it
+  # removes its read, and H does the cancel. H stays the holder of the lock.
   #
   # ## The upgrade
   #
@@ -92,12 +108,17 @@ defmodule Web.Internal.FetchEvent do
   alias Web.ReadableStreamDefaultReader
   alias Web.TypeError
 
-  # The pump takes the chunks of the stream body in its queue, up to this
-  # number, and sends them to C in one message.
+  # The largest number of chunks of the queue of the stream body that one read
+  # takes.
   @batch 64
 
-  # The time with no chunk after which the pump hibernates.
+  # The time after which H hibernates while C reads the stream body.
   @idle 1_000
+
+  # The first heap of H: 33 KB. With the usual first heap, the work of a small
+  # request needs several garbage collections, and they are approximately 10 % of
+  # its processor time.
+  @heap_words 4_185
 
   # The objects of a WebSocket that a handler can give as its response.
   @web_sockets [Web.WebSocket, Web.WebSocketStream]
@@ -129,8 +150,20 @@ defmodule Web.Internal.FetchEvent do
   """
   @type context :: {[pid()], keyword(), Variable.mapping()}
 
-  @typedoc "The exchange, for the functions of C."
-  @type t :: %{exchange: reference(), w: pid(), h: pid(), h_monitor: reference()}
+  @typedoc """
+  The exchange, for the functions of C. `body` is the reader of the stream body
+  while C reads it, or `{:cancel, reason}` with the reason for the cancel of H.
+  `read` is the monitor of the last read, or the monitor of H before the first
+  one.
+  """
+  @type t :: %{
+          exchange: reference(),
+          w: pid(),
+          h: pid(),
+          h_monitor: reference(),
+          body: :none | ReadableStreamDefaultReader.t() | {:cancel, term()},
+          read: reference()
+        }
 
   # ---------------------------------------------------------------------------
   # C
@@ -146,7 +179,12 @@ defmodule Web.Internal.FetchEvent do
     c = self()
     controller = AbortController.new()
     signal = controller.signal
-    h = spawn(fn -> handle(c, exchange, options, signal) end)
+
+    h =
+      :erlang.spawn_opt(fn -> handle(c, exchange, options, signal) end,
+        min_heap_size: @heap_words
+      )
+
     h_monitor = Process.monitor(h)
     # "All these events should be dispatched in an empty AsyncContext": no code
     # of the application causes the event `abort` (the web integration of the
@@ -154,15 +192,49 @@ defmodule Web.Internal.FetchEvent do
     context = put_elem(options.context, 2, %{})
     w = spawn(fn -> watch(c, h, exchange, controller, context) end)
     send(h, {exchange, :start, w})
-    %{exchange: exchange, w: w, h: h, h_monitor: h_monitor}
+    %{exchange: exchange, w: w, h: h, h_monitor: h_monitor, body: :none, read: h_monitor}
   end
 
-  @doc "C used the last chunk: H sends the next one."
-  @spec ack(t()) :: :ok
-  def ack(%{h: h, exchange: exchange}) do
-    send(h, {exchange, :ack})
-    :ok
+  @doc "C takes the stream body of the response, and reads its first chunk."
+  @spec read_body(t(), ReadableStreamDefaultReader.t()) :: t()
+  def read_body(event, reader), do: read_next(%{event | body: reader})
+
+  @doc """
+  C used the last chunk, and reads the next one. The answer is the message
+  `{[:alias | read], reply}`, or the stop of the stream
+  `{:DOWN, read, :process, pid, reason}`, with the field `:read` of the
+  result. `chunk/2` takes the reply.
+  """
+  @spec read_next(t()) :: t()
+  def read_next(%{body: %{controller_pid: pid, lock: lock}} = event),
+    do: %{event | read: Web.Stream.send_alias_request(pid, {:read_batch, lock, @batch})}
+
+  @doc """
+  The reply to a read of the stream body: `{:chunk, data, event}` with the
+  bytes as iodata, `{:end, event}`, or `{:error, reason, event}`. A chunk can
+  have no bytes.
+  """
+  @spec chunk(t(), term()) :: {:chunk, iodata(), t()} | {:end, t()} | {:error, term(), t()}
+  def chunk(event, reply) do
+    case ReadableStreamDefaultReader.batch_result(reply) do
+      {:ok, chunks} ->
+        case chunk_data(chunks) do
+          {:ok, data} -> {:chunk, data, event}
+          {:error, error} -> {:error, error, %{event | body: {:cancel, error}}}
+        end
+
+      :done ->
+        {:end, %{event | body: :none}}
+
+      {:error, reason} ->
+        {:error, reason, %{event | body: :none}}
+    end
   end
+
+  @doc "The error of a stream body whose process stopped."
+  @spec body_stopped(term()) :: Exception.t()
+  def body_stopped(reason),
+    do: %TypeError{message: "The body of the response stopped: #{inspect(reason)}"}
 
   @doc "C answers a read of `read/1`."
   # A message to an alias does not have the alias: the answer has it, thus
@@ -199,9 +271,12 @@ defmodule Web.Internal.FetchEvent do
   @spec ended(t(), {:abort, term()} | nil) :: :ok
   def ended(%{exchange: exchange} = event, abort) do
     send(event.w, {exchange, :ended, abort})
-    send(event.h, {exchange, :ended})
+    send(event.h, {exchange, :ended, cancel_reason(event.body)})
     :ok
   end
+
+  defp cancel_reason({:cancel, reason}), do: reason
+  defp cancel_reason(_body), do: DOMException.abort_error()
 
   @doc """
   The server does the upgrade to the WebSocket of `engine`. C gets no message
@@ -223,13 +298,17 @@ defmodule Web.Internal.FetchEvent do
   defp release(%{exchange: exchange} = event) do
     :erlang.unalias(exchange)
     Process.demonitor(event.h_monitor, [:flush])
-    flush(exchange)
+    Process.demonitor(event.read, [:flush])
+    flush(exchange, event.read)
   end
 
-  defp flush(exchange) do
+  defp flush(exchange, read) do
     receive do
       message when is_tuple(message) and elem(message, 0) == exchange ->
-        flush(exchange)
+        flush(exchange, read)
+
+      {[:alias | ^read], _reply} ->
+        flush(exchange, read)
     after
       0 -> :ok
     end
@@ -486,7 +565,7 @@ defmodule Web.Internal.FetchEvent do
   # The outcome of the handler. A promise gives its outcome. The promise is
   # a lifetime promise of the event, as the promise of `respondWith()` in
   # the Service Workers Standard: H also waits for it after the stop of C,
-  # and then cancels the body of the late response (see `pump/2`).
+  # and then cancels the body of the late response (see `wait_body/3`).
   defp settle({:fulfilled, %Promise{state: {status, _value} = outcome}})
        when status in [:fulfilled, :rejected],
        do: outcome
@@ -526,8 +605,8 @@ defmodule Web.Internal.FetchEvent do
         wait_end(s)
 
       {:reader, reader} ->
-        send_head(response, :stream, s)
-        pump(reader, s)
+        send_head(response, {:stream, reader}, s)
+        wait_body(reader, s)
 
       {:error, message} ->
         respond_error(message, s)
@@ -601,77 +680,35 @@ defmodule Web.Internal.FetchEvent do
     end
   end
 
-  # The pump reads the chunks of the stream body, and sends them to C. It
-  # waits for the acknowledgement of C before the next read. When the
-  # exchange ends first, or C stops, the pump cancels the stream.
-  defp pump(reader, s) do
-    read = Web.Stream.send_request(reader.controller_pid, {:read_batch, reader.lock, @batch})
-    wait_read(read, reader, s)
-  end
-
-  # A stream can wait for a chunk for a long time, such as a stream of
-  # server-sent events. H then hibernates: it keeps only its stack.
-  defp wait_read(read, reader, s, idle \\ @idle) do
+  # C reads the stream body: see "The stream body". The cancel of a stream that
+  # ended has no effect. A stream can wait for a chunk for a long time, such as
+  # a stream of server-sent events: H then hibernates, and keeps only its stack.
+  defp wait_body(reader, %{exchange: exchange, c_monitor: c_monitor} = s, idle \\ @idle) do
     receive do
-      {^read, reply} ->
-        Process.demonitor(read, [:flush])
-        reply |> ReadableStreamDefaultReader.batch_result() |> pumped(reader, s)
+      {^exchange, :ended, reason} ->
+        cancel(reader, reason)
 
-      {:DOWN, ^read, :process, _pid, reason} ->
-        stream_error(
-          %TypeError{message: "The body of the response stopped: #{inspect(reason)}"},
-          s
-        )
-
-      message ->
-        pump_message(message, reader, s, fn -> wait_read(read, reader, s) end)
+      {:DOWN, ^c_monitor, :process, _pid, _reason} ->
+        cancel(reader, DOMException.abort_error())
     after
       idle ->
         :erlang.hibernate()
-        wait_read(read, reader, s, :infinity)
+        wait_body(reader, s, :infinity)
     end
   end
 
-  defp pumped({:ok, chunks}, reader, s) do
-    case chunk_data(chunks) do
-      {:ok, []} ->
-        pump(reader, s)
+  # H does not need the outcome: a rejection has no report.
+  defp cancel(reader, reason),
+    do: reader |> ReadableStreamDefaultReader.cancel(reason) |> Promise.__forget__()
 
-      {:ok, data} ->
-        send(s.exchange, {s.exchange, :chunk, data})
-        wait_ack(reader, s)
-
-      {:error, error} ->
-        cancel(reader, error)
-        stream_error(error, s)
-    end
-  end
-
-  defp pumped(:done, _reader, s) do
-    send(s.exchange, {s.exchange, :end})
-    wait_end(s)
-  end
-
-  defp pumped({:error, reason}, _reader, s), do: stream_error(reason, s)
-
-  defp stream_error(reason, s) do
-    send(s.exchange, {s.exchange, :error, kind(reason), reason, []})
-    wait_end(s)
-  end
-
-  # The chunks as iodata, with no chunk of no bytes.
+  # The chunks as iodata.
   defp chunk_data(chunks) do
     Enum.reduce_while(chunks, {:ok, []}, fn chunk, {:ok, data} ->
       case Bytes.to_binary(chunk) do
-        {:ok, ""} -> {:cont, {:ok, data}}
         {:ok, bytes} -> {:cont, {:ok, [data | bytes]}}
         :error -> {:halt, {:error, chunk_error(chunk)}}
       end
     end)
-    |> case do
-      {:ok, data} -> {:ok, if(IO.iodata_length(data) == 0, do: [], else: data)}
-      error -> error
-    end
   end
 
   defp chunk_error(chunk) do
@@ -682,35 +719,11 @@ defmodule Web.Internal.FetchEvent do
     }
   end
 
-  defp wait_ack(reader, %{exchange: exchange} = s) do
-    receive do
-      {^exchange, :ack} -> pump(reader, s)
-      message -> pump_message(message, reader, s, fn -> wait_ack(reader, s) end)
-    end
-  end
-
-  # A message of the exchange while the pump reads, or waits: the end of
-  # the exchange, or the stop of C, stops the pump. H ignores the other
-  # messages.
-  defp pump_message(message, reader, %{exchange: exchange, c_monitor: c_monitor}, again) do
-    case message do
-      {^exchange, :ended} -> cancel(reader)
-      {:DOWN, ^c_monitor, :process, _pid, _reason} -> cancel(reader)
-      _other -> again.()
-    end
-  end
-
-  defp cancel(reader), do: cancel(reader, DOMException.abort_error())
-
-  # The pump does not need the outcome: a rejection has no report.
-  defp cancel(reader, reason),
-    do: reader |> ReadableStreamDefaultReader.cancel(reason) |> Promise.__forget__()
-
   # H waits for the end of the exchange. Its objects stay until C sent the
   # response.
   defp wait_end(%{exchange: exchange, c_monitor: c_monitor}) do
     receive do
-      {^exchange, :ended} -> :ok
+      {^exchange, :ended, _reason} -> :ok
       {:DOWN, ^c_monitor, :process, _pid, _reason} -> :ok
     end
   end

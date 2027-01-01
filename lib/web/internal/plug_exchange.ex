@@ -169,8 +169,14 @@ if Code.ensure_loaded?(Plug.Conn) do
     #
     # After a short time with no message, C hibernates: the stream of a
     # response can wait for its next chunk for a long time.
-    defp loop(%{event: %{exchange: exchange, h_monitor: h_monitor}} = s, idle \\ @idle) do
+    defp loop(%{event: event} = s, idle \\ @idle) do
+      %{exchange: exchange, h_monitor: h_monitor, read: read} = event
+
       receive do
+        # The stream body of the response.
+        {[:alias | ^read], reply} ->
+          take_body(s, reply)
+
         {^exchange, :read, reply} ->
           s |> serve_read(reply) |> continue()
 
@@ -186,18 +192,12 @@ if Code.ensure_loaded?(Plug.Conn) do
         {^exchange, :failure, kind, reason, stacktrace} ->
           fail(s, kind, reason, stacktrace)
 
-        {^exchange, :chunk, data} ->
-          s |> take_chunk(data) |> continue()
-
-        {^exchange, :end} ->
-          {:return, s, false}
-
-        {^exchange, :error, kind, reason, stacktrace} ->
-          fail(s, kind, reason, stacktrace)
-
         # H stopped. Its messages came before this message.
         {:DOWN, ^h_monitor, :process, _pid, reason} ->
           fail(s, :exit, reason, [])
+
+        {:DOWN, ^read, :process, _pid, reason} ->
+          fail_body(s, FetchEvent.body_stopped(reason))
       after
         idle ->
           hibernate()
@@ -237,8 +237,11 @@ if Code.ensure_loaded?(Plug.Conn) do
     catch
       kind, reason -> {:raise, s, kind, reason, __STACKTRACE__}
     else
-      {:bytes, conn} -> {:return, %{s | conn: conn}, false}
-      {:stream, conn} -> loop(%{s | conn: conn, phase: :body})
+      {:bytes, conn} ->
+        {:return, %{s | conn: conn}, false}
+
+      {:stream, reader, conn} ->
+        loop(%{s | conn: conn, phase: :body, event: FetchEvent.read_body(s.event, reader)})
     end
 
     # A `Web.Response` can have each status from 200 to 599, and Plug knows
@@ -322,7 +325,8 @@ if Code.ensure_loaded?(Plug.Conn) do
     defp write_head(conn, status, {:bytes, bytes}),
       do: {:bytes, Conn.send_resp(conn, status, bytes || "")}
 
-    defp write_head(conn, status, :stream), do: {:stream, Conn.send_chunked(conn, status)}
+    defp write_head(conn, status, {:stream, reader}),
+      do: {:stream, reader, Conn.send_chunked(conn, status)}
 
     # The headers of the response take the place of the headers of the conn
     # with the same names. The other headers of the conn stay, for example
@@ -333,11 +337,22 @@ if Code.ensure_loaded?(Plug.Conn) do
       %{conn | resp_headers: kept ++ headers}
     end
 
+    defp take_body(s, reply) do
+      case FetchEvent.chunk(s.event, reply) do
+        {:chunk, data, event} -> %{s | event: event} |> take_chunk(data) |> continue()
+        {:end, event} -> {:return, %{s | event: event}, false}
+        {:error, reason, event} -> fail_body(%{s | event: event}, reason)
+      end
+    end
+
+    # The stream body errored.
+    defp fail_body(s, reason) when is_exception(reason), do: fail(s, :error, reason, [])
+    defp fail_body(s, reason), do: fail(s, :throw, reason, [])
+
     defp take_chunk(s, data) do
       case Conn.chunk(s.conn, data) do
         {:ok, conn} ->
-          :ok = FetchEvent.ack(s.event)
-          %{s | conn: conn}
+          %{s | conn: conn, event: FetchEvent.read_next(s.event)}
 
         # The client is gone.
         {:error, _reason} ->

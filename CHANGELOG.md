@@ -84,7 +84,7 @@ All notable changes to this project are documented in this file.
     fewer garbage collections.
 
   For a program that sends a message through a channel to 200 open streams of
-  server-sent events, the full work for each stream is approximately 30 % less.
+  server-sent events, the full work for each stream is approximately 15 % less.
   For 64 clients that send forms at the same time, it is approximately 20 % less.
 
 ### Fixed

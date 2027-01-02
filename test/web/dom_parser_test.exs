@@ -194,8 +194,8 @@ defmodule Web.DOMParserTest do
                {"DIV", "div", "a"}
 
       assert Element.class_name(div) == " x y x "
-      assert Element.class_list(div) == ["x", "y"]
-      assert Element.class_list(svg) == []
+      assert Enum.to_list(Element.class_list(div)) == ["x", "y"]
+      assert Enum.empty?(Element.class_list(svg))
       assert {Element.id(svg), Element.class_name(svg)} == {"", ""}
 
       assert Element.attributes(div) == [
@@ -390,7 +390,7 @@ defmodule Web.DOMParserTest do
              ]) == [35, 37]
     end
 
-    test "the contents of a template are equal too" do
+    test "the contents of a template are not below it, also for is_equal_node/2" do
       [a, b, c] =
         Document.query_selector_all(
           parse("<template>x</template><template>x</template><template>y</template>"),
@@ -398,7 +398,13 @@ defmodule Web.DOMParserTest do
         )
 
       assert DOMNode.is_equal_node(a, b)
-      refute DOMNode.is_equal_node(a, c)
+      assert DOMNode.is_equal_node(a, c)
+
+      refute DOMNode.is_equal_node(
+               HTMLTemplateElement.content(a),
+               HTMLTemplateElement.content(c)
+             )
+
       assert DOMNode.text_content(a) == ""
       assert Element.outer_html(a) == "<template>x</template>"
     end

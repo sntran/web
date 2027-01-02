@@ -25,6 +25,10 @@ All notable changes to this project are documented in this file.
   - The parser of XML is for XML 1.0 with namespaces. It reads no external entity,
     and it has a limit for the entities that expand. `Web.XMLSerializer` writes a
     node as XML.
+  - A document is live, as in a browser. The functions of the DOM change it, for
+    example `Web.Document.create_element/2`, `Web.Element.append/2`,
+    `Web.Element.inner_html/2`, and `Web.Node.insert_before/3`, and each node sees the
+    change. A document has a process only after its first change.
   - The selectors are those of Selectors Level 4, for example `:has()` and
     `:nth-child(2 of .a)`.
   - `use Web` gives an alias for each new module, for example `Document`,

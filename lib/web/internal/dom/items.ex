@@ -15,8 +15,10 @@ defmodule Web.Internal.DOM.Items do
   #     {:doctype, name, public_id, system_id}
   #
   # A `:template` is a `<template>` of HTML, and its children are its template
-  # contents. `scope` has the namespaces of the prefixes in an XML document. The
-  # name of an element with a prefix is `{prefix, name}`.
+  # contents. Only a program can add children to the element itself: the copy of
+  # such a template has `{contents, children}` in the place of the children. `scope`
+  # has the namespaces of the prefixes in an XML document. The name of an element
+  # with a prefix is `{prefix, name}`.
   #
   # `size` is the number of the nodes of an element with its descendants, and a
   # template has the size 1, because its contents are a separate tree. It
@@ -41,20 +43,35 @@ defmodule Web.Internal.DOM.Items do
   def template(name, scope, attributes, children),
     do: {:template, name, scope, attributes, 1, children}
 
-  defp size([{:element, _, _, _, size, _} | rest], sum), do: size(rest, sum + size)
+  @doc "Makes a `<template>` of HTML that also has children."
+  @spec template(term(), map(), [tuple()], [tuple()], [tuple()]) :: tuple()
+  def template(name, scope, attributes, contents, []),
+    do: template(name, scope, attributes, contents)
+
+  def template(name, scope, attributes, contents, children),
+    do: {:template, name, scope, attributes, size(children, 1), {contents, children}}
+
+  # Each tuple with six items is an element.
+  defp size([{_, _, _, _, size, _} | rest], sum), do: size(rest, sum + size)
   defp size([child | rest], sum) when is_tuple(child), do: size(rest, sum + 1)
   defp size([], sum), do: sum
 
   @doc """
-  The items of a tree with this root and these children, the prefixes by index,
-  and the templates: `{index, scope, children}`.
+  The items of a tree, the prefixes by index, and the templates:
+  `{index, scope, children}`. The root is `{:document | :fragment, children}`, or a
+  node.
   """
-  @spec items(:document | :fragment, [tuple()]) ::
+  @spec items(tuple()) ::
           {items :: tuple(), prefixes :: map(), templates :: [{non_neg_integer(), map(), list()}]}
-  def items(kind, children) do
+  def items({kind, children}) when kind in [:document, :fragment] do
     last = size(children, 0)
     {items, prefixes, templates} = items(children, 0, last, count(children, 0), {[], [], []})
     {List.to_tuple([{kind, nil, last} | items]), Map.new(prefixes), templates}
+  end
+
+  def items(node) do
+    {items, prefixes, templates} = items([node], nil, size([node], 0) - 1, 1, {[], [], []})
+    {List.to_tuple(items), Map.new(prefixes), templates}
   end
 
   # `last` is the index of the last node of the list, and `position` is the
@@ -82,6 +99,24 @@ defmodule Web.Internal.DOM.Items do
   end
 
   defp items(
+         [{:template, name, scope, attributes, size, {contents, children}} | older],
+         parent,
+         last,
+         position,
+         {items, prefixes, templates}
+       ) do
+    acc = {items, prefixes, [{last - size + 1, scope, contents} | templates]}
+
+    items(
+      [{:element, name, :html, attributes, size, children} | older],
+      parent,
+      last,
+      position,
+      acc
+    )
+  end
+
+  defp items(
          [{:template, name, scope, attributes, _, children} | older],
          parent,
          index,
@@ -106,8 +141,7 @@ defmodule Web.Internal.DOM.Items do
   end
 
   # The index of the first element of a list, or `nil`.
-  defp previous([{:element, _, _, _, size, _} | _], last), do: last - size + 1
-  defp previous([{:template, _, _, _, _, _} | _], last), do: last
+  defp previous([{_, _, _, _, size, _} | _], last), do: last - size + 1
   defp previous([_ | older], last), do: previous(older, last - 1)
   defp previous([], _last), do: nil
 

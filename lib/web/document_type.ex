@@ -3,6 +3,8 @@ defmodule Web.DocumentType do
   The doctype of a document, as `DocumentType` of the DOM Standard. `Web.Node`
   has the functions for each node.
   """
+  use Web.Internal.DOM.ChildNode
+
   alias Web.Internal.DOM
 
   @enforce_keys [:tree, :index]
@@ -23,5 +25,5 @@ defmodule Web.DocumentType do
   @spec system_id(t()) :: String.t()
   def system_id(%__MODULE__{} = doctype), do: doctype |> item() |> elem(5)
 
-  defp item(%{tree: tree, index: index}), do: DOM.item(tree, index)
+  defp item(doctype), do: Handle.value(doctype, &DOM.item/2)
 end

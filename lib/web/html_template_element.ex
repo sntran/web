@@ -3,7 +3,7 @@ defmodule Web.HTMLTemplateElement do
   The function of an element `<template>`, as `HTMLTemplateElement` of the HTML
   Standard. The element is a `Web.Element`.
   """
-  alias Web.Internal.DOM
+  alias Web.Internal.DOM.Handle
 
   @doc """
   The contents of the template. They are not children of the element: a selector
@@ -20,10 +20,6 @@ defmodule Web.HTMLTemplateElement do
       "<td>a</td>"
   """
   @spec content(Web.Element.t()) :: Web.DocumentFragment.t()
-  def content(%Web.Element{tree: tree, index: index} = element) do
-    case tree.contents do
-      %{^index => content} -> DOM.node(content, 0)
-      _ -> raise Web.TypeError, "#{inspect(element)} is not a template."
-    end
-  end
+  def content(%Web.Element{} = element),
+    do: Handle.content(element) || raise(Web.TypeError, "#{inspect(element)} is not a template.")
 end

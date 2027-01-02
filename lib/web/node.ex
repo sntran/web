@@ -22,6 +22,7 @@ defmodule Web.Node do
   import Bitwise
 
   alias Web.Internal.DOM
+  alias Web.Internal.DOM.Handle
 
   @type t ::
           Web.Document.t()
@@ -88,9 +89,9 @@ defmodule Web.Node do
   instruction, the name of a doctype, or for example `"#text"`.
   """
   @spec node_name(t()) :: String.t()
-  def node_name(%{tree: tree, index: index} = node) do
+  def node_name(node) do
     case item(node) do
-      {:element, _, _, _, _, _, _, _} -> DOM.tag_name(tree, index)
+      {:element, _, _, _, _, _, _, _} -> Handle.value(node, &DOM.tag_name/2)
       {:text, _, _, _} -> "#text"
       {:cdata, _, _, _} -> "#cdata-section"
       {:processing_instruction, _, _, target, _} -> target
@@ -112,93 +113,104 @@ defmodule Web.Node do
   end
 
   @doc """
+  Sets the data of a text, a comment, or a processing instruction, and returns the
+  node. A different node stays as it is.
+  """
+  @spec node_value(t(), String.t() | nil) :: t()
+  def node_value(%{} = node, value), do: Handle.update(node, :set_value, [to_string(value)])
+
+  @doc """
   The text of the node and of each node below it. A document and a doctype have
   no text: the result is `nil`. The text of the contents of a `<template>` is not
   in the result.
   """
   @spec text_content(t()) :: String.t() | nil
-  def text_content(%{tree: tree, index: index} = node) do
-    case elem(item(node), 0) do
-      kind when kind in [:element, :fragment] -> DOM.text(tree, index)
+  def text_content(node) do
+    case Handle.value(node, &DOM.kind/2) do
+      kind when kind in [:element, :fragment] -> Handle.value(node, &DOM.text/2)
       _ -> node_value(node)
     end
   end
 
+  @doc """
+  Replaces all children with one text, and returns the node. For a text, a comment, or
+  a processing instruction, it sets the data. A document and a doctype stay as they
+  are.
+
+      iex> document = Web.DOMParser.parse_from_string(Web.DOMParser.new(), "<p>a<b>c</b></p>", "text/html")
+      iex> p = Web.Document.query_selector(document, "p")
+      iex> Web.Node.text_content(p, "1 < 2")
+      iex> Web.Element.outer_html(p)
+      "<p>1 &lt; 2</p>"
+  """
+  @spec text_content(t(), String.t() | nil) :: t()
+  def text_content(%{} = node, text), do: Handle.update(node, :set_text, [to_string(text)])
+
   @doc "The document of the node, or `nil` for a document and for a node of a `<template>`."
   @spec owner_document(t()) :: Web.Document.t() | nil
-  def owner_document(%{tree: tree, index: index}) do
-    case elem(DOM.item(tree, 0), 0) do
-      :document when index != 0 -> DOM.node(tree, 0)
-      _ -> nil
-    end
-  end
+  def owner_document(%{} = node), do: Handle.document(node)
 
   @doc "The parent, or `nil`."
   @spec parent_node(t()) :: t() | nil
-  def parent_node(%{tree: tree, index: index}), do: DOM.node(tree, DOM.parent(tree, index))
+  def parent_node(%{} = node), do: Handle.one(node, &DOM.parent/2)
 
   @doc "The parent if it is an element, else `nil`."
   @spec parent_element(t()) :: Web.Element.t() | nil
-  def parent_element(%{tree: tree, index: index}) do
-    parent = DOM.parent(tree, index)
-    if DOM.element?(tree, parent), do: DOM.node(tree, parent)
-  end
+  def parent_element(%{} = node), do: Handle.one(node, &DOM.parent_element/2)
 
   @doc "The first node of the tree: a document, or the contents of a `<template>`."
   @spec get_root_node(t()) :: t()
-  def get_root_node(%{tree: tree}), do: DOM.node(tree, 0)
+  def get_root_node(%{} = node), do: Handle.one(node, &DOM.root/2)
 
   @doc "Tells if the node is in a document, and not in the contents of a `<template>`."
   @spec connected?(t()) :: boolean()
-  def connected?(%{tree: tree}), do: elem(DOM.item(tree, 0), 0) == :document
+  def connected?(%{} = node), do: Handle.value(node, &DOM.connected?/2)
 
   @doc "The children."
   @spec child_nodes(t()) :: [t()]
-  def child_nodes(%{tree: tree, index: index}), do: DOM.nodes(tree, DOM.children(tree, index))
+  def child_nodes(%{} = node), do: Handle.many(node, &DOM.children/2)
 
   @doc "Tells if the node has a child."
   @spec has_child_nodes(t()) :: boolean()
-  def has_child_nodes(%{tree: tree, index: index}), do: DOM.last(tree, index) > index
+  def has_child_nodes(%{} = node), do: Handle.value(node, &DOM.first_child/2) != nil
 
   @doc "The first child, or `nil`."
   @spec first_child(t()) :: t() | nil
-  def first_child(%{tree: tree, index: index} = node),
-    do: if(has_child_nodes(node), do: DOM.node(tree, index + 1))
+  def first_child(%{} = node), do: Handle.one(node, &DOM.first_child/2)
 
   @doc "The last child, or `nil`."
   @spec last_child(t()) :: t() | nil
-  def last_child(%{tree: tree, index: index}),
-    do: DOM.node(tree, DOM.last_child(tree, index))
+  def last_child(%{} = node), do: Handle.one(node, &DOM.last_child/2)
 
   @doc "The node before this node, with the same parent, or `nil`."
   @spec previous_sibling(t()) :: t() | nil
-  def previous_sibling(%{tree: tree, index: index}),
-    do: DOM.node(tree, DOM.previous(tree, index))
+  def previous_sibling(%{} = node), do: Handle.one(node, &DOM.previous/2)
 
   @doc "The node after this node, with the same parent, or `nil`."
   @spec next_sibling(t()) :: t() | nil
-  def next_sibling(%{tree: tree, index: index}), do: DOM.node(tree, DOM.next(tree, index))
+  def next_sibling(%{} = node), do: Handle.one(node, &DOM.next/2)
 
   @doc "Tells if the other node is this node, or a node below it."
   @spec contains(t(), t() | nil) :: boolean()
   def contains(_node, nil), do: false
 
-  def contains(%{tree: tree, index: index}, %{tree: other, index: at}),
-    do: tree.id == other.id and at in index..DOM.last(tree, index)
+  def contains(%{} = node, %{} = other) do
+    {tree, _} = Handle.place(node)
+    {other_tree, at} = Handle.place(other)
+    tree == other_tree and Handle.value(node, &DOM.contains?/3, [at])
+  end
 
   @doc "Tells if the two nodes are one node of one document."
   @spec is_same_node(t(), t() | nil) :: boolean()
   def is_same_node(_node, nil), do: false
 
-  def is_same_node(%{tree: tree, index: index}, %{tree: other, index: at}),
-    do: tree.id == other.id and index == at
+  def is_same_node(%{} = node, %{} = other), do: Handle.place(node) == Handle.place(other)
 
   @doc "Tells if the two nodes, and the nodes below them, have the same content."
   @spec is_equal_node(t(), t() | nil) :: boolean()
   def is_equal_node(_node, nil), do: false
 
-  def is_equal_node(%{tree: tree, index: index}, %{tree: other, index: at}),
-    do: DOM.equal?(tree, index, other, at)
+  def is_equal_node(%{} = node, %{} = other), do: Handle.equal?(node, other)
 
   @doc """
   The position of the other node, as a sum of the constants
@@ -206,18 +218,17 @@ defmodule Web.Node do
   `document_position_following/0` when the other node comes after this node.
   """
   @spec compare_document_position(t(), t()) :: non_neg_integer()
-  def compare_document_position(
-        %{tree: tree, index: index} = node,
-        %{tree: other, index: at} = to
-      ) do
-    cond do
-      # The Standard asks for an order of two trees that stays the same.
-      tree.id != other.id -> 1 ||| 32 ||| if(tree.id > other.id, do: 2, else: 4)
-      index == at -> 0
-      contains(to, node) -> 8 ||| 2
-      contains(node, to) -> 16 ||| 4
-      at < index -> 2
-      true -> 4
+  def compare_document_position(%{} = node, %{} = other) do
+    {tree, _} = place = Handle.place(node)
+    {other_tree, at} = other_place = Handle.place(other)
+
+    case tree == other_tree && Handle.value(node, &DOM.position/3, [at]) do
+      :same -> 0
+      :above -> 8 ||| 2
+      :below -> 16 ||| 4
+      :before -> 2
+      :after -> 4
+      _ -> 1 ||| 32 ||| if(place > other_place, do: 2, else: 4)
     end
   end
 
@@ -235,15 +246,15 @@ defmodule Web.Node do
       "b"
   """
   @spec lookup_namespace_uri(t(), String.t() | nil) :: String.t() | nil
-  def lookup_namespace_uri(%{tree: tree} = node, prefix),
-    do: DOM.lookup_namespace(tree, element(node), if(prefix != "", do: prefix))
+  def lookup_namespace_uri(%{} = node, prefix),
+    do: Handle.value(node, &DOM.namespace_at/3, [if(prefix != "", do: prefix)])
 
   @doc "A prefix of this namespace at this node, or `nil`."
   @spec lookup_prefix(t(), String.t() | nil) :: String.t() | nil
   def lookup_prefix(_node, namespace) when namespace in [nil, ""], do: nil
 
-  def lookup_prefix(%{tree: tree} = node, namespace),
-    do: DOM.lookup_prefix(tree, element(node), namespace)
+  def lookup_prefix(%{} = node, namespace),
+    do: Handle.value(node, &DOM.prefix_at/3, [namespace])
 
   @doc "Tells if the namespace is the default one at this node. `nil` is for no namespace."
   @spec is_default_namespace(t(), String.t() | nil) :: boolean()
@@ -251,13 +262,52 @@ defmodule Web.Node do
     do: lookup_namespace_uri(node, nil) == if(namespace != "", do: namespace)
 
   # The element where a lookup starts.
-  defp element(%{tree: tree, index: index} = node) do
-    case elem(item(node), 0) do
-      :element -> index
-      :document -> tree |> DOM.elements(0) |> List.first()
-      _ -> DOM.parent(tree, index)
-    end
-  end
+  # ---- Changes ----
 
-  defp item(%{tree: tree, index: index}), do: DOM.item(tree, index)
+  @doc """
+  Adds a node after the last child, and returns the node that was added. A node that
+  has a parent leaves it. A `Web.DocumentFragment` gives its children.
+
+  A node that is not possible at this place raises a `Web.DOMException` with the name
+  `"HierarchyRequestError"`, for example an element as a child of its own child.
+  """
+  @spec append_child(t(), node) :: node when node: t()
+  def append_child(%{} = node, %{} = child), do: Handle.change(node, :insert_before, [child])
+
+  @doc """
+  Adds a node before a child, or after the last child for `nil`, as `append_child/2`. A
+  `child` with a different parent raises a `Web.DOMException` with the name
+  `"NotFoundError"`.
+  """
+  @spec insert_before(t(), node, t() | nil) :: node when node: t()
+  def insert_before(%{} = node, %{} = new, child),
+    do: Handle.change(node, :insert_before, [new, child])
+
+  @doc "Puts a node in the place of a child, and returns the child. See `insert_before/3`."
+  @spec replace_child(t(), t(), node) :: node when node: t()
+  def replace_child(%{} = node, %{} = new, %{} = child),
+    do: Handle.change(node, :replace_child, [new, child])
+
+  @doc "Removes a child, and returns it. See `insert_before/3`."
+  @spec remove_child(t(), node) :: node when node: t()
+  def remove_child(%{} = node, %{} = child), do: Handle.change(node, :remove_child, [child])
+
+  @doc """
+  Joins each text below the node with the texts next to it, and removes the empty
+  ones. Returns the node.
+  """
+  @spec normalize(t()) :: t()
+  def normalize(%{} = node), do: Handle.update(node, :normalize)
+
+  @doc """
+  A copy of the node with no parent. `deep` tells to copy also the nodes below it.
+
+  A copy of a document has no connection to the document: also a different process, or
+  a different node of Erlang, can change it.
+  """
+  @spec clone_node(node, boolean()) :: node when node: t()
+  def clone_node(%{} = node, deep \\ false),
+    do: Handle.copy(node, deep, if(not is_struct(node, Web.Document), do: owner_document(node)))
+
+  defp item(node), do: Handle.value(node, &DOM.item/2)
 end

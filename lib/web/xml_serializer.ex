@@ -9,6 +9,7 @@ defmodule Web.XMLSerializer do
 
   `Web.Element.outer_html/1` gives the HTML of an element of an HTML document.
   """
+  alias Web.Internal.DOM.Handle
   alias Web.Internal.XML.Serializer
 
   defstruct []
@@ -21,6 +22,6 @@ defmodule Web.XMLSerializer do
 
   @doc "The XML of a node, and of the nodes below it."
   @spec serialize_to_string(t(), Web.Node.t()) :: String.t()
-  def serialize_to_string(%__MODULE__{}, %{tree: tree, index: index}),
-    do: tree |> Serializer.to_iodata(index) |> IO.iodata_to_binary()
+  def serialize_to_string(%__MODULE__{}, node),
+    do: node |> Handle.value(&Serializer.to_iodata/2) |> IO.iodata_to_binary()
 end

@@ -84,6 +84,7 @@ defmodule Web.Internal.HTML.TreeBuilder do
               form: nil,
               quirks: :no,
               original: nil,
+              context: nil,
               templates: [],
               markers: [],
               patches: %{},
@@ -252,6 +253,50 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   # Changes a node with a number.
   defp put_node(s, id, node), do: put(s, :nodes, Map.put(s.rare.nodes, id, node))
+
+  @doc """
+  Parses the HTML for the content of an element: "the HTML fragment parsing
+  algorithm". `context` has the name, the namespace, and the attributes of the
+  element, and the quirks mode of its document. `form` tells if the element is a
+  `<form>` or is in one. Returns the nodes as `parse/1`.
+  """
+  @spec parse_fragment(String.t(), map()) :: [tuple()]
+  def parse_fragment(html, %{name: name, namespace: namespace} = context) do
+    key = if namespace == :html, do: name |> key() |> elem(0), else: nil
+    lower = if namespace == :html, do: name, else: Characters.name(name)
+    point = point(namespace, lower, context.attributes)
+
+    # The root has the namespace of the context: the rules for foreign content ask
+    # for it.
+    s = %__MODULE__{next: 2, stack: [{1, :html, namespace, point, false, 1}]}
+    root = {:element, "html", :html, [], 0, []}
+    nodes = %{0 => {:document, nil, nil, [], nil, [1]}, 1 => root}
+    s = %{s | rare: %{s.rare | nodes: nodes, html: 1, quirks: context.quirks, context: {key}}}
+    s = if key == :template, do: put(s, :templates, [:in_template]), else: s
+
+    # No element of the stack has the number 0.
+    s = if context.form, do: put(s, :form, 0), else: s
+
+    s =
+      __MODULE__
+      |> Tokenizer.new(reset(s), first_mode(key, namespace))
+      |> Tokenizer.write(html)
+      |> Tokenizer.finish()
+
+    s = sync(eof(s.mode, flush(s)))
+    s = s.rare.selectedcontents |> Enum.reverse() |> Enum.reduce(s, &selectedcontent/2)
+    s |> children(1) |> close(s)
+  end
+
+  # No end tag can end the text of the context, and no byte of UTF-8 is 0xFF.
+  defp first_mode(key, _namespace) when key in [:title, :textarea], do: {:rcdata, <<0xFF>>}
+
+  defp first_mode(key, _namespace)
+       when key in [:style, :xmp, :iframe, :noembed, :noframes, :script, :plaintext],
+       do: :plaintext
+
+  defp first_mode(_key, :html), do: :html
+  defp first_mode(_key, _namespace), do: :foreign
 
   defp children(s, id), do: elem(Map.fetch!(s.rare.nodes, id), 5)
 
@@ -627,9 +672,13 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   defp appropriate(%{foster: true} = s, {_, key, _, _, _, _})
        when key in [:table, :tbody, :tfoot, :thead, :tr] do
-    # A table always has a parent: only a script can remove it.
-    {id, key, _, _, _, _} = entry = Enum.find(s.stack, &(elem(&1, 1) in [:table, :template]))
-    if key == :template, do: appropriate(s, entry), else: {parent(sync(s), id), id}
+    # A table always has a parent: only a script can remove it. A fragment can have
+    # no table: the root is then the place.
+    case Enum.find(s.stack, &(elem(&1, 1) in [:table, :template])) do
+      {_, :template, _, _, _, _} = entry -> appropriate(s, entry)
+      {id, _, _, _, _, _} -> {parent(sync(s), id), id}
+      nil -> {1, nil}
+    end
   end
 
   defp appropriate(s, {id, :template, _, _, _, _}) do
@@ -921,10 +970,10 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   # ---- 13.2.6: the dispatcher ----
 
-  defp start_tag({key, _, _, _} = tag, %{stack: [{_, name, namespace, point, _, _} | _]} = s)
+  defp start_tag({key, _, _, _} = tag, %{stack: [{_, _, namespace, point, _, _} | _]} = s)
        when namespace != :html and point != :html and
               not (point == :text and key not in [:mglyph, :malignmark]) and
-              not (name == "annotation-xml" and key == :svg),
+              not (point == :annotation and key == :svg),
        do: foreign_start(key, tag, s)
 
   defp start_tag({key, _, _, _} = tag, s), do: start(s.mode, key, tag, s)
@@ -1003,9 +1052,11 @@ defmodule Web.Internal.HTML.TreeBuilder do
   defp start(:in_body, key, tag, s), do: body_start(key, tag, s)
   defp start(:in_table, key, tag, s), do: table_start(key, tag, s)
 
-  # Only a fragment can have no caption in scope here.
-  defp start(:in_caption, key, tag, s) when key in @table_parts,
-    do: start(:in_table, key, tag, close_caption(s))
+  defp start(:in_caption, key, tag, s) when key in @table_parts do
+    if table_scope?(s.stack, [:caption]),
+      do: start(:in_table, key, tag, close_caption(s)),
+      else: s
+  end
 
   defp start(:in_caption, key, tag, s), do: body_start(key, tag, s)
 
@@ -1193,6 +1244,10 @@ defmodule Web.Internal.HTML.TreeBuilder do
   defp body_start(key, tag, s) when key in @void_in_body,
     do: %{(s |> reconstruct() |> void(tag)) | frameset_ok: false}
 
+  # These two end a `<select>`, and the element of a fragment cannot end.
+  defp body_start(key, _tag, %{rare: %{context: {:select}}} = s) when key in [:input, :select],
+    do: s
+
   defp body_start(:input, tag, s) do
     s = if scope?(s.stack, [:select]), do: pop_until(s, [:select]), else: s
     s = s |> reconstruct() |> void(tag)
@@ -1375,8 +1430,13 @@ defmodule Web.Internal.HTML.TreeBuilder do
   defp finish(:in_body, key, name, s), do: body_end(key, name, s)
   defp finish(:in_table, key, name, s), do: table_end(key, name, s)
 
-  defp finish(:in_caption, :caption, _name, s), do: close_caption(s)
-  defp finish(:in_caption, :table, name, s), do: table_end(:table, name, close_caption(s))
+  defp finish(:in_caption, key, name, s) when key in [:caption, :table] do
+    cond do
+      not table_scope?(s.stack, [:caption]) -> s
+      key == :caption -> close_caption(s)
+      true -> table_end(:table, name, close_caption(s))
+    end
+  end
 
   defp finish(:in_caption, key, _name, s) when key in @table_parts or key in [:body, :html], do: s
   defp finish(:in_caption, key, name, s), do: body_end(key, name, s)
@@ -1425,14 +1485,18 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   defp finish(:in_cell, key, name, s), do: body_end(key, name, s)
 
-  defp finish(:after_body, :html, _name, s), do: %{s | mode: :after_after_body}
+  defp finish(:after_body, :html, _name, s),
+    do: if(s.rare.context, do: s, else: %{s | mode: :after_after_body})
 
   defp finish(mode, key, name, s) when mode in [:after_body, :after_after_body],
     do: body_end(key, name, %{s | mode: :in_body})
 
   defp finish(:in_frameset, :frameset, _name, %{stack: [_, _ | _]} = s) do
     s = pop(s)
-    if current?(s, [:frameset]), do: s, else: %{s | mode: :after_frameset}
+
+    if current?(s, [:frameset]) or s.rare.context != nil,
+      do: s,
+      else: %{s | mode: :after_frameset}
   end
 
   defp finish(:after_frameset, :html, _name, s), do: %{s | mode: :after_after_frameset}
@@ -1454,9 +1518,13 @@ defmodule Web.Internal.HTML.TreeBuilder do
     %{s | mode: :in_row}
   end
 
-  defp end_template(%{rare: %{templates: []}} = s), do: s
+  defp end_template(s), do: if(template?(s), do: close_template(s), else: s)
 
-  defp end_template(s) do
+  # The element of a fragment can be a template, and it is not in the stack.
+  defp template?(s),
+    do: s.rare.templates != [] and List.keymember?(s.stack, :template, 1)
+
+  defp close_template(s) do
     s = imply_thoroughly(s)
     {id, _, _, _, _, _} = List.keyfind(s.stack, :template, 1)
 
@@ -1484,7 +1552,11 @@ defmodule Web.Internal.HTML.TreeBuilder do
     do: if(scope?(s.stack, [:body]), do: %{s | mode: :after_body}, else: s)
 
   defp body_end(:html, _name, s),
-    do: if(scope?(s.stack, [:body]), do: %{s | mode: :after_after_body}, else: s)
+    do:
+      if(scope?(s.stack, [:body]),
+        do: %{s | mode: if(s.rare.context, do: :after_body, else: :after_after_body)},
+        else: s
+      )
 
   defp body_end(key, _name, s) when key in @block_ends,
     do: if(scope?(s.stack, [key]), do: s |> imply(nil) |> pop_until([key]), else: s)
@@ -1545,6 +1617,16 @@ defmodule Web.Internal.HTML.TreeBuilder do
   # `<head>` here.
   defp reset(s), do: %{s | mode: reset(s.stack, s)}
 
+  defp reset([_root], %{rare: %{context: {key}}} = s) do
+    cond do
+      key == :template -> hd(s.rare.templates)
+      key == :html -> if s.rare.head, do: :after_head, else: :before_head
+      key == :frameset -> :in_frameset
+      key in [:head, :td, :th] -> :in_body
+      true -> Map.get(@modes, key, :in_body)
+    end
+  end
+
   defp reset([{_, :template, _, _, _, _} | _], s), do: hd(s.rare.templates)
 
   defp reset([{_, key, _, _, _, _} | _], _s) when is_map_key(@modes, key),
@@ -1572,7 +1654,8 @@ defmodule Web.Internal.HTML.TreeBuilder do
               mode == :after_after_frameset or s.rare.templates == [],
        do: s
 
-  defp eof(_mode, s), do: s |> pop_template() |> then(&eof(&1.mode, &1))
+  defp eof(_mode, s),
+    do: if(template?(s), do: s |> pop_template() |> then(&eof(&1.mode, &1)), else: s)
 
   # ---- 13.2.6.5: foreign content ----
 
@@ -1594,6 +1677,8 @@ defmodule Web.Internal.HTML.TreeBuilder do
   defp foreign_end([{_, :template, _, _, _, _} | _], key, _name, s),
     do: if(key == :template, do: end_template(s), else: s)
 
+  # The root of a fragment.
+  defp foreign_end([{_, :html, _, _, _, _}], _key, _name, s), do: s
   defp foreign_end([{_, _, :html, _, _, _} | _], key, name, s), do: finish(s.mode, key, name, s)
   defp foreign_end([{id, name, _, _, _, _} | _], _key, name, s), do: pop_through(s, id)
   defp foreign_end([_ | stack], key, name, s), do: foreign_end(stack, key, name, s)
@@ -1603,7 +1688,7 @@ defmodule Web.Internal.HTML.TreeBuilder do
   defp break_out(s, rules) do
     {id, key, namespace, _, _, _} =
       Enum.find(s.stack, fn {_, key, namespace, point, _, _} ->
-        namespace == :html or key == :template or point in [:html, :text]
+        namespace == :html or key in [:html, :template] or point in [:html, :text]
       end)
 
     if key == :template and namespace != :html, do: s, else: s |> pop_to(id) |> rules.()
@@ -1627,7 +1712,7 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   defp adjust(:svg, name), do: Map.get(@svg_attributes, name, name)
   defp adjust(:math, "definitionurl"), do: "definitionURL"
-  defp adjust(:math, name), do: name
+  defp adjust(_namespace, name), do: name
 
   defp point(:svg, name, _) when name in ["foreignobject", "desc", "title"], do: :html
   defp point(:math, name, _) when name in ["mi", "mo", "mn", "ms", "mtext"], do: :text

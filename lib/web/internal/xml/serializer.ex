@@ -52,8 +52,21 @@ defmodule Web.Internal.XML.Serializer do
       {:doctype, _, _, name, public, system} ->
         {doctype(name, public, system), index}
 
-      {_root, _, last} ->
-        nodes(tree, at + 1, last, inherited, prefixes, index)
+      {_root, _, _} ->
+        below(tree, at, inherited, prefixes, index)
+    end
+  end
+
+  # The nodes below a node.
+  defp below(tree, at, inherited, prefixes, index) do
+    case DOM.range(tree, at) do
+      {first, last} ->
+        nodes(%{tree | changes: nil}, first, last, inherited, prefixes, index)
+
+      nil ->
+        tree
+        |> DOM.children(at)
+        |> Enum.map_reduce(index, &node(tree, &1, inherited, prefixes, &2))
     end
   end
 
@@ -80,14 +93,15 @@ defmodule Web.Internal.XML.Serializer do
   defp element(
          tree,
          at,
-         {:element, _, last, name, uri, [], _, _} = item,
+         {:element, _, _, name, uri, [], _, _} = item,
          inherited,
          prefixes,
          index
        )
-       when last > at and not is_map_key(tree.prefixes, at) do
-    if DOM.namespace_uri(uri) == inherited do
-      {content, index} = nodes(tree, at + 1, last, inherited, prefixes, index)
+       when not is_map_key(tree.prefixes, at) do
+    if DOM.namespace_uri(uri) == inherited and DOM.first_child(tree, at) != nil and
+         DOM.content(tree, at) == nil do
+      {content, index} = below(tree, at, inherited, prefixes, index)
       {["<", name, ">", content, "</", name, ">"], index}
     else
       each_element(tree, at, item, inherited, prefixes, index)
@@ -100,13 +114,17 @@ defmodule Web.Internal.XML.Serializer do
   defp each_element(
          tree,
          at,
-         {:element, _, last, name, namespace, attributes, _, _},
+         {:element, _, _, name, namespace, attributes, _, _},
          inherited,
          prefixes,
          index
        ) do
     namespace = DOM.namespace_uri(namespace)
-    attributes = for {name, value} <- attributes, do: {DOM.attribute_name(tree, at, name), value}
+
+    attributes =
+      for attribute <- attributes,
+          do: {DOM.attribute_name(tree, at, attribute), elem(attribute, 1)}
+
     {default, prefixes, local} = record(attributes, prefixes)
 
     names = %{
@@ -124,14 +142,14 @@ defmodule Web.Internal.XML.Serializer do
     start = ["<", qualified, declaration, attributes]
 
     {content, index} =
-      case tree.contents do
-        %{^at => content} -> node(content, 0, inherited, prefixes, index)
-        _ -> nodes(tree, at + 1, last, inherited, prefixes, index)
+      case DOM.content(tree, at) do
+        %{} = content -> node(content, 0, inherited, prefixes, index)
+        nil -> below(tree, at, inherited, prefixes, index)
       end
 
     # A `<template>` has no child, and its contents are not its children.
     html = namespace == DOM.namespace_uri(:html)
-    empty = last == at
+    empty = DOM.first_child(tree, at) == nil
     {[start | close(qualified, content, html, empty and name in @void, empty)], index}
   end
 
@@ -183,9 +201,10 @@ defmodule Web.Internal.XML.Serializer do
   defp inherited(%{default: ""}), do: nil
   defp inherited(%{default: default}), do: default
 
-  # The prefix, or a new one when the element gives it a different namespace.
+  # The prefix, or a new one when there is none, or when the element gives it a
+  # different namespace.
   defp free(prefix, namespace, prefixes, local, index) do
-    if is_map_key(local, prefix),
+    if prefix == nil or is_map_key(local, prefix),
       do: generate(namespace, prefixes, index),
       else: {prefix, add(prefixes, namespace, prefix), index}
   end
@@ -266,7 +285,7 @@ defmodule Web.Internal.XML.Serializer do
   defp attribute({{namespace, prefix, name}, value}, {prefixes, local, index} = acc, _skip) do
     case preferred(prefixes, namespace, prefix) do
       nil ->
-        {prefix, prefixes, index} = free(prefix, namespace, prefixes, local, index)
+        {prefix, prefixes, index} = unused(prefix, namespace, prefixes, index)
         local = Map.put(local, prefix, namespace)
         declaration = written("xmlns:" <> prefix, namespace)
         {[declaration, written(prefix <> ":" <> name, value)], {prefixes, local, index}}
@@ -274,6 +293,14 @@ defmodule Web.Internal.XML.Serializer do
       prefix ->
         {written(prefix <> ":" <> name, value), acc}
     end
+  end
+
+  # The prefix, or a new one when there is none, or when it has a different
+  # namespace here.
+  defp unused(prefix, namespace, prefixes, index) do
+    if prefix == nil or is_map_key(prefixes, {:prefix, prefix}),
+      do: generate(namespace, prefixes, index),
+      else: {prefix, add(prefixes, namespace, prefix), index}
   end
 
   defp written(name, value), do: [" ", name, "=\"", value(value), "\""]

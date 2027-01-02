@@ -72,6 +72,7 @@ defmodule Web.Internal.Names do
       Web.DocumentType,
       Web.DOMException,
       Web.DOMParser,
+      Web.DOMTokenList,
       Web.Element,
       Web.ErrorEvent,
       Web.Event,

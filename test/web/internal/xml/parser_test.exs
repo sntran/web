@@ -217,12 +217,13 @@ defmodule Web.Internal.XML.ParserTest do
 
   # The nodes with the namespaces, but with no prefix and no declaration.
   defp names(tree),
-    do: for(index <- 1..DOM.last(tree, 0), do: names(tree, index, DOM.item(tree, index)))
+    do:
+      for(index <- 1..(tuple_size(tree.nodes) - 1), do: names(tree, index, DOM.item(tree, index)))
 
   defp names(tree, index, {:element, parent, _, name, namespace, attributes, _, _}) do
     attributes =
-      for {name, value} <- attributes,
-          {namespace, _, name} = DOM.attribute_name(tree, index, name),
+      for {_, value} = attribute <- attributes,
+          {namespace, _, name} = DOM.attribute_name(tree, index, attribute),
           namespace != "http://www.w3.org/2000/xmlns/",
           do: {namespace, name, value}
 

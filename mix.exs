@@ -115,6 +115,7 @@ defmodule Web.MixProject do
           Web.DocumentFragment,
           Web.Element,
           Web.HTMLTemplateElement,
+          Web.DOMTokenList,
           Web.Text,
           Web.Comment,
           Web.CDATASection,

@@ -27,7 +27,13 @@ defmodule Web.Internal.DOM.Query do
   @spec all(DOM.t(), DOM.index(), String.t()) :: [DOM.index()]
   def all(tree, index, selector) do
     {x, selectors} = context(tree, index, selector)
-    with_memo(fn -> all(tree.nodes, index + 1, DOM.last(tree, index), x, selectors) end)
+
+    with_memo(fn ->
+      case DOM.range(tree, index) do
+        {first, last} -> all(tree.nodes, first, last, x, selectors)
+        nil -> DOM.find_all(tree, index, &any?(x, &2, &1, selectors))
+      end
+    end)
   end
 
   defp all(_nodes, index, last, _x, _selectors) when index > last, do: []
@@ -71,8 +77,8 @@ defmodule Web.Internal.DOM.Query do
     selectors = Selector.parse_all(selector)
 
     scope =
-      if elem(DOM.item(tree, index), 0) == :document,
-        do: tree |> DOM.elements(index) |> List.first(),
+      if DOM.kind(tree, index) == :document,
+        do: DOM.first_element(tree, index),
         else: index
 
     {%__MODULE__{tree: tree, scope: scope}, selectors}
@@ -137,17 +143,15 @@ defmodule Web.Internal.DOM.Query do
 
   # The first sibling that matches is the same for all siblings.
   defp line?(x, index, [{:subsequent, compound} | rest] = all) do
-    parent = DOM.parent(x.tree, index)
-
     first =
-      memo({:before, parent, all}, fn ->
+      memo({:before, level(x, index), all}, fn ->
         Enum.find(
-          DOM.elements(x.tree, parent),
+          DOM.same_level(x.tree, index),
           &(node?(x, &1, compound) and line?(x, &1, rest) == true)
         )
       end)
 
-    first != nil and first < index
+    first != nil and place(x, first) < place(x, index)
   end
 
   defp above?(_x, nil, _compound, _rest), do: :never
@@ -220,20 +224,17 @@ defmodule Web.Internal.DOM.Query do
     end
   end
 
-  defp test?({:nth_child, a, b, nil}, _x, _index, item), do: Selector.nth?(elem(item, 7) - b, a)
+  defp test?({:nth_child, a, b, nil}, x, index, _item), do: Selector.nth?(place(x, index) - b, a)
 
-  defp test?({:nth_last_child, a, b, nil}, x, index, item) do
-    parent = DOM.parent(x.tree, index)
-    count = memo({:elements, parent}, fn -> DOM.element_count(x.tree, parent) end)
-    Selector.nth?(count + 1 - elem(item, 7) - b, a)
+  defp test?({:nth_last_child, a, b, nil}, x, index, _item) do
+    count = memo({:elements, level(x, index)}, fn -> length(DOM.same_level(x.tree, index)) end)
+    Selector.nth?(count + 1 - place(x, index) - b, a)
   end
 
   defp test?({kind, a, b, selectors}, x, index, _item) do
-    parent = DOM.parent(x.tree, index)
-
     {places, counts} =
-      memo({:places, parent, selectors}, fn ->
-        places(x.tree, parent, &any?(x, &1, &2, selectors))
+      memo({:places, level(x, index), selectors}, fn ->
+        places(x.tree, index, &any?(x, &1, &2, selectors))
       end)
 
     case {places, kind} do
@@ -271,20 +272,38 @@ defmodule Web.Internal.DOM.Query do
 
   # ---- The places between the siblings ----
 
+  # The key for all siblings of an element. An element with no parent has none.
+  defp level(x, index), do: DOM.parent(x.tree, index) || {:root, index}
+
+  # The place of an element between its siblings, from 1.
+  defp place(x, index) do
+    case DOM.link(x.tree, index) do
+      nil ->
+        elem(DOM.item(x.tree, index), 7)
+
+      _ ->
+        {places, _} = memo({:order, level(x, index)}, fn -> places(x.tree, index, &any/2) end)
+        Map.fetch!(places, index)
+    end
+  end
+
+  defp any(_index, _item), do: true
+
   # The places of an element between its siblings with the same type.
   defp types(x, index) do
-    parent = DOM.parent(x.tree, index)
-    memo({:types, parent}, fn -> places(x.tree, parent, fn _index, item -> type(item) end) end)
+    memo({:types, level(x, index)}, fn ->
+      places(x.tree, index, fn _index, item -> type(item) end)
+    end)
   end
 
   defp type({:element, _, _, name, namespace, _, _, _}), do: {name, namespace}
 
-  # Divides the elements with this parent into groups, and gives the place of each
+  # Divides an element and its siblings into groups, and gives the place of each
   # element in its group, and the number of the elements of each group. The group
   # `false` has no places.
-  defp places(tree, parent, group) do
+  defp places(tree, index, group) do
     tree
-    |> DOM.elements(parent)
+    |> DOM.same_level(index)
     |> Enum.reduce({%{}, %{}}, fn index, {places, counts} ->
       case group.(index, DOM.item(tree, index)) do
         false ->
@@ -309,20 +328,19 @@ defmodule Web.Internal.DOM.Query do
 
   # The last sibling that matches is the same for all siblings.
   defp has?(x, index, [{:subsequent, compound} | rest] = steps) do
-    parent = DOM.parent(x.tree, index)
-
     last =
-      memo({:after, parent, steps}, fn ->
-        last_step(x, DOM.last_element(x.tree, parent), compound, rest)
+      memo({:after, level(x, index), steps}, fn ->
+        last_step(x, List.last(DOM.same_level(x.tree, index)), compound, rest)
       end)
 
-    last != nil and last > index
+    last != nil and place(x, last) > place(x, index)
   end
 
   defp has?(x, index, steps) do
-    if DOM.last(x.tree, index) - index > @small,
-      do: memo({:below, index, steps}, fn -> below?(x, index, steps) end),
-      else: below?(x, index, steps)
+    case DOM.range(x.tree, index) do
+      {first, last} when last - first < @small -> below?(x, index, steps)
+      _ -> memo({:below, index, steps}, fn -> below?(x, index, steps) end)
+    end
   end
 
   defp below?(x, index, [{:child, compound} | steps]),
@@ -375,15 +393,17 @@ defmodule Web.Internal.DOM.Query do
 
   # ---- The other pseudo-classes ----
 
-  defp pseudo?("root", x, index, _item),
-    do: x.tree |> DOM.item(DOM.parent(x.tree, index)) |> elem(0) == :document
+  defp pseudo?("root", x, index, _item) do
+    parent = DOM.parent(x.tree, index)
+    parent != nil and DOM.kind(x.tree, parent) == :document
+  end
 
   defp pseudo?("scope", x, index, _item), do: index == x.scope
 
-  defp pseudo?("empty", x, index, item), do: empty?(x.tree, index + 1, elem(item, 2))
+  defp pseudo?("empty", x, index, _item), do: empty?(x.tree, DOM.first_child(x.tree, index))
 
-  defp pseudo?("only-child", x, index, item),
-    do: elem(item, 7) == 1 and DOM.next_element(x.tree, index) == nil
+  defp pseudo?("only-child", x, index, _item),
+    do: DOM.previous_element(x.tree, index) == nil and DOM.next_element(x.tree, index) == nil
 
   defp pseudo?("only-of-type", x, index, item) do
     {_places, counts} = types(x, index)
@@ -445,13 +465,14 @@ defmodule Web.Internal.DOM.Query do
 
   defp html_pseudo?("checked", _tag, _x, _index, _item), do: false
 
-  # Only comments and processing instructions, which have no child.
-  defp empty?(_tree, index, last) when index > last, do: true
+  # Only comments, processing instructions, and texts with no character.
+  defp empty?(_tree, nil), do: true
 
-  defp empty?(tree, index, last),
-    do:
-      elem(DOM.item(tree, index), 0) in [:comment, :processing_instruction] and
-        empty?(tree, index + 1, last)
+  defp empty?(tree, index),
+    do: nothing?(DOM.item(tree, index)) and empty?(tree, DOM.next(tree, index))
+
+  defp nothing?({kind, _, _, data}) when kind in [:text, :cdata], do: data == ""
+  defp nothing?(item), do: elem(item, 0) in [:comment, :processing_instruction]
 
   @reserved ~w(annotation-xml color-profile font-face font-face-src font-face-uri font-face-format
     font-face-name missing-glyph)
@@ -473,7 +494,7 @@ defmodule Web.Internal.DOM.Query do
 
   defp disabled?("option", tree, index, item) do
     DOM.attribute(item, "disabled") != nil or
-      tree |> DOM.parent(index) |> then(&disabled_group?(tree, &1, DOM.item(tree, &1)))
+      disabled_group?(tree, DOM.parent(tree, index))
   end
 
   defp disabled?("optgroup", _tree, _index, item), do: DOM.attribute(item, "disabled") != nil
@@ -496,17 +517,18 @@ defmodule Web.Internal.DOM.Query do
   end
 
   # Tells if the first `<optgroup>` above an option is disabled.
-  defp disabled_group?(_tree, _index, {:element, _, _, "optgroup", :html, _, _, _} = item),
-    do: DOM.attribute(item, "disabled") != nil
+  defp disabled_group?(_tree, nil), do: false
 
-  defp disabled_group?(_tree, _index, {:element, _, _, name, :html, _, _, _})
-       when name in ~w(select hr datalist option),
-       do: false
+  defp disabled_group?(tree, index) do
+    case DOM.item(tree, index) do
+      {:element, _, _, "optgroup", :html, _, _, _} = item ->
+        DOM.attribute(item, "disabled") != nil
 
-  defp disabled_group?(tree, index, _item) do
-    case DOM.parent(tree, index) do
-      nil -> false
-      parent -> disabled_group?(tree, parent, DOM.item(tree, parent))
+      {:element, _, _, name, :html, _, _, _} when name in ~w(select hr datalist option) ->
+        false
+
+      _ ->
+        disabled_group?(tree, DOM.parent(tree, index))
     end
   end
 
@@ -518,30 +540,34 @@ defmodule Web.Internal.DOM.Query do
         |> Enum.find(&match?({:element, _, _, "legend", :html, _, _, _}, DOM.item(tree, &1)))
       end)
 
-    legend != nil and index in legend..DOM.last(tree, legend)
+    legend != nil and DOM.contains?(tree, legend, index)
   end
 
   # The last button of a group that is checked when the document comes is the
   # one that stays checked.
   defp last_of_group?(tree, index, item) do
     name = DOM.attribute(item, "name")
-    name in [nil, ""] or Map.fetch!(radios(tree), {form(tree, index, item), name}) == index
+    name in [nil, ""] or Map.fetch!(radios(tree, index), {form(tree, index, item), name}) == index
   end
 
   # The last radio button of each group that is checked.
-  defp radios(tree) do
-    memo(:radios, fn ->
-      tree
-      |> DOM.find_all(0, fn item, _index ->
-        match?({:element, _, _, "input", :html, _, _, _}, item) and
-          input_type(item) == "radio" and DOM.attribute(item, "checked") != nil
-      end)
+  defp radios(tree, index) do
+    root = DOM.root(tree, index)
+
+    memo({:radios, root}, fn ->
+      [root | DOM.find_all(tree, root, fn _item, _index -> true end)]
+      |> Enum.filter(&checked_radio?(DOM.item(tree, &1)))
       |> Map.new(fn index ->
         item = DOM.item(tree, index)
         {{form(tree, index, item), DOM.attribute(item, "name")}, index}
       end)
     end)
   end
+
+  defp checked_radio?({:element, _, _, "input", :html, _, _, _} = item),
+    do: input_type(item) == "radio" and DOM.attribute(item, "checked") != nil
+
+  defp checked_radio?(_item), do: false
 
   defp form(tree, index, item) do
     form? = &match?({:element, _, _, "form", :html, _, _, _}, &1)
@@ -551,13 +577,15 @@ defmodule Web.Internal.DOM.Query do
         tree |> ancestors(index) |> Enum.find(&form?.(DOM.item(tree, &1)))
 
       id ->
-        found = memo({:id, id}, fn -> DOM.by_id(tree, id) end)
+        found = memo({:id, id}, fn -> DOM.by_id(tree, DOM.root(tree, index), id) end)
         if found && form?.(DOM.item(tree, found)), do: found
     end
   end
 
   # "The nearest ancestor select" of an option.
   defp select(tree, index), do: select(tree, DOM.parent(tree, index), false)
+
+  defp select(_tree, nil, _group), do: nil
 
   defp select(tree, index, group) do
     case DOM.item(tree, index) do
@@ -574,11 +602,8 @@ defmodule Web.Internal.DOM.Query do
       when name in ~w(datalist hr option selectedcontent) ->
         nil
 
-      {kind, _, _} when kind in [:document, :fragment] ->
-        nil
-
-      item ->
-        select(tree, elem(item, 1), group)
+      _ ->
+        select(tree, DOM.parent(tree, index), group)
     end
   end
 

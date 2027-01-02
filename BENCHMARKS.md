@@ -307,6 +307,26 @@ in a row. What is the same for all siblings, such as the number of the elements
 of a type, is computed one time in a search. Thus the time of a selector with
 `~`, `:has()` or `:nth-last-of-type()` stays linear with the number of siblings.
 
+The first change moves a document to a process. Each later step is a message to
+that process. Each cell is the mean of 2,000 operations of one run on the links of
+the document, or the median of 7 searches:
+
+| | A page with 2,000 links, 250 KB | The HTML Standard, 15.7 MB |
+| --- | --- | --- |
+| `Web.Node.next_sibling/1`, no change before | 0.1 µs | 0.1 µs |
+| The first change | 12 ms | 0.33 s |
+| `Web.Node.next_sibling/1` | 6 µs | 4 µs |
+| `Web.Element.set_attribute/3` | 12 µs | 33 µs |
+| `Web.Node.text_content/2` | 10 µs | 15 µs |
+| `Web.Element.append/2` of a new element | 25 µs | 21 µs |
+| `query_selector_all/2` of `a[href]`, no change before | 0.5 ms | 29 ms |
+| The same after one change | 1.7 ms | 72 ms |
+| The same after 12,000 changes | 10 ms | 84 ms |
+
+A change keeps the tuple of the parser, and marks the elements above it. A search
+follows the links between the nodes only in the marked elements, and reads the rest
+of the tuple in a row.
+
 ## Garbage collection of a stream process
 
 ```shell

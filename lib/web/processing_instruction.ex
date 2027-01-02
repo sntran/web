@@ -4,7 +4,8 @@ defmodule Web.ProcessingInstruction do
   `ProcessingInstruction` of the DOM Standard. `Web.Node` has the functions for
   each node.
   """
-  alias Web.Internal.DOM
+  use Web.Internal.DOM.CharacterData
+
   alias Web.Internal.HTML.TreeBuilder
 
   @enforce_keys [:tree, :index]
@@ -16,10 +17,6 @@ defmodule Web.ProcessingInstruction do
   @doc "The target: the word after `<?`."
   @spec target(t()) :: String.t()
   def target(%__MODULE__{} = node), do: Web.Node.node_name(node)
-
-  @doc "The data: the text after the target."
-  @spec data(t()) :: String.t()
-  def data(%__MODULE__{} = node), do: Web.Node.node_value(node)
 
   @doc "The names of the attributes. Data that has no correct attributes has no name."
   @spec get_attribute_names(t()) :: [String.t()]
@@ -42,14 +39,4 @@ defmodule Web.ProcessingInstruction do
   def has_attributes(%__MODULE__{} = node), do: attributes(node) != []
 
   defp attributes(node), do: node |> data() |> TreeBuilder.pseudo_attributes()
-
-  @doc "The element before this node, with the same parent, or `nil`."
-  @spec previous_element_sibling(t()) :: Web.Element.t() | nil
-  def previous_element_sibling(%__MODULE__{tree: tree, index: index}),
-    do: DOM.node(tree, DOM.previous_element(tree, index))
-
-  @doc "The element after this node, with the same parent, or `nil`."
-  @spec next_element_sibling(t()) :: Web.Element.t() | nil
-  def next_element_sibling(%__MODULE__{tree: tree, index: index}),
-    do: DOM.node(tree, DOM.next_element(tree, index))
 end

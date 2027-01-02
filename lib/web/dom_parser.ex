@@ -26,12 +26,45 @@ defmodule Web.DOMParser do
     * `Web.Text`, `Web.CDATASection`, `Web.Comment`, `Web.ProcessingInstruction`,
       and `Web.DocumentType` are the other nodes.
 
-  A tree does not change, and there is no function to change it. Thus a list of
-  nodes, such as the result of `Web.Node.child_nodes/1`, is a list of Elixir.
-  To change the HTML of a response, use `Web.HTMLRewriter`.
+  A list of nodes, such as the result of `Web.Node.child_nodes/1`, is a list of
+  Elixir: it does not change with the document.
 
-  Each node has its whole document. A message with one node thus copies the
-  document to the other process.
+  ## Changes
+
+  A document is live, as in a browser. A node is a reference to its place in the
+  document, and not a copy. Thus each process that has a node sees a change:
+
+      document = DOMParser.parse_from_string(DOMParser.new(), "<ul><li>a</ul>", "text/html")
+      list = Document.query_selector(document, "ul")
+
+      item = Document.create_element(document, "li")
+      Web.Node.text_content(item, "b")
+      Element.append(list, item)
+
+      Element.inner_html(list)
+      # "<li>a</li><li>b</li>"
+
+  A function that gives nothing in the Standard returns its node here, so a pipe is
+  possible. `Web.Node.clone_node/2` makes a copy, which has its own changes.
+
+  The parser gives a value with no process. Each node has its whole document, so a
+  message with one node copies the document to the other process. The first change
+  moves the document to a process, and from then on, a node is small, and each
+  function sends a message to that process:
+
+    * The process belongs to the process that parsed the document, and it stops with
+      it. An operation on the document then raises a `Web.DOMException` with the name
+      `"InvalidStateError"`. When the owner stopped before the first change, the
+      process belongs to the process that does the first change.
+    * One function is one step: a different process sees all of a change, or nothing.
+    * A node can go from one document to another when the two documents have the same
+      owner, or when one of them did not change. Else the function raises a
+      `Web.DOMException` with the name `"WrongDocumentError"`. Use
+      `Web.Document.import_node/3` to make a copy for the other document.
+
+  There are no events and no `MutationObserver`, and a script or a style in the
+  document has no effect. To change the HTML of a response while it goes through,
+  use `Web.HTMLRewriter`.
 
   ## The selectors
 
@@ -68,6 +101,7 @@ defmodule Web.DOMParser do
   the document in its own process with the flag `:max_heap_size`.
   """
   alias Web.Internal.{Bytes, DOM}
+  alias Web.Internal.DOM.Handle
 
   defstruct []
 
@@ -98,10 +132,10 @@ defmodule Web.DOMParser do
   """
   @spec parse_from_string(t(), String.t(), String.t()) :: Web.Document.t()
   def parse_from_string(%__MODULE__{}, string, "text/html"),
-    do: string |> text() |> DOM.parse() |> DOM.node(0)
+    do: string |> text() |> DOM.parse() |> Handle.node(0)
 
   def parse_from_string(%__MODULE__{}, string, type) when type in @xml,
-    do: string |> text() |> DOM.parse(type) |> DOM.node(0)
+    do: string |> text() |> DOM.parse(type) |> Handle.node(0)
 
   def parse_from_string(%__MODULE__{}, _string, type),
     do: raise(Web.TypeError, "#{inspect(type)} is not a type of DOMParser.")

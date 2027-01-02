@@ -102,6 +102,27 @@ defmodule Web.Internal.XML.Parser do
     end
   end
 
+  @doc """
+  Parses the content of an element. `scope` has the namespaces of the prefixes
+  around it, and of `nil` for the default namespace.
+  """
+  @spec parse_fragment(String.t(), map()) :: {:ok, [tuple()]} | {:error, String.t()}
+  def parse_fragment(text, scope) do
+    text = lines(text)
+    limit = max(1_048_576, 10 * byte_size(text))
+
+    try do
+      characters(text)
+
+      case content(text, [], scope, 0, %__MODULE__{budget: limit}) do
+        {:end, children, _s} -> {:ok, children}
+        {:close, rest, _children, _s} -> error("the end tag has no start tag.", rest)
+      end
+    catch
+      {:xml, message, rest} -> {:error, place(text, rest) <> message}
+    end
+  end
+
   defp error(message, rest), do: throw({:xml, message, rest})
 
   # The text of an entity, and the value of an attribute, have no place.

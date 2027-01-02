@@ -73,7 +73,8 @@ has an index of all the examples.
 The functions have the names of the Web APIs, in Elixir form: the names are
 in snake_case, and the object is the first argument. For example,
 `params.set("q", query)` is `URLSearchParams.set(params, "q", query)`. A
-struct is a value: a function that changes an object returns a new struct.
+struct is a value: a function that changes an object returns a new struct. Only a
+document of `DOMParser` is live, as in a browser: each of its nodes sees a change.
 
 `use Web` imports `fetch/2`, `await/1`, `using/2`, `structured_clone/2`,
 `report_error/2`, `connect/2`, `atob/1`, `btoa/1`, the timers, and the URI
@@ -238,9 +239,9 @@ details of its functions.
   `URLPattern`, `encode_uri_component/1`, and the other URI functions.
 * **[Files and forms](guides/files-and-forms.md)**: `Blob`, `File`, and
   `FormData`.
-* **[HTML and XML](guides/html.md)**: `DOMParser` reads a page or a feed with CSS
-  selectors, `XMLSerializer` writes XML, and `HTMLRewriter` changes the HTML of a
-  response while it goes through.
+* **[HTML and XML](guides/html.md)**: `DOMParser` reads and changes a page or XML,
+  with CSS selectors, `XMLSerializer` writes XML, and `HTMLRewriter` changes the
+  HTML of a response while it goes through.
 * **[Binary data](guides/binary-data.md)**: `ArrayBuffer` with the resizable
   buffers of ECMAScript 2024, and `Uint8Array` with the base64 and hex of
   ECMAScript 2026.

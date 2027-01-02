@@ -25,7 +25,39 @@ defmodule Web.Internal.HTML.TreeBuilderTest do
     end
   end
 
-  defp cases(name) do
+  # The element of a fragment, in the format of the tests: `svg path`.
+  for name <- @files ++ ~w(foreign-fragment math svg tests_innerHTML_1 tests4) do
+    test "the fragments of #{name}.dat" do
+      for %{"data" => html, "document-fragment" => context, "document" => tree} <-
+            all(unquote(name)) do
+        {namespace, element} =
+          case String.split(context, " ") do
+            ["svg", name] -> {:svg, name}
+            ["math", name] -> {:math, name}
+            [name] -> {:html, name}
+          end
+
+        context = %{
+          name: element,
+          namespace: namespace,
+          attributes: [],
+          quirks: :no,
+          form: false,
+          type: "text/html",
+          scope: nil
+        }
+
+        {:ok, children} = DOM.parse_content(html, context)
+        fragment = DOM.make({:fragment, children}, context)
+        assert {html, context, dump(fragment, 0, "| ")} == {html, context, tree}
+      end
+    end
+  end
+
+  defp cases(name),
+    do: name |> all() |> Enum.reject(&is_map_key(&1, "document-fragment"))
+
+  defp all(name) do
     "html/syntax/parsing/resources/#{name}.dat"
     |> PlatformTest.tree_file!()
     |> File.read!()
@@ -33,7 +65,7 @@ defmodule Web.Internal.HTML.TreeBuilderTest do
     |> String.split("\n#data\n")
     |> tl()
     |> Enum.map(&sections/1)
-    |> Enum.reject(&(is_map_key(&1, "document-fragment") or is_map_key(&1, "script-on")))
+    |> Enum.reject(&is_map_key(&1, "script-on"))
   end
 
   defp sections(text) do

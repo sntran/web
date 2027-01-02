@@ -3,10 +3,8 @@ defmodule Web.Internal.XML.Parser do
   # A parser of XML 1.0 (fifth edition) with Namespaces in XML 1.0, for
   # `Web.DOMParser`. It does not validate.
   #
-  # `parse/1` gives the nodes in the form of `Web.Internal.HTML.TreeBuilder`. The
-  # name of an element with a prefix is `{prefix, name}`, and there is the node
-  # `{:cdata, data}`. An element has the namespaces of its prefixes in the place
-  # of its parent.
+  # `parse/1` gives the children of the document in the form of
+  # `Web.Internal.DOM.Items`.
   #
   # ## The safety
   #
@@ -24,9 +22,10 @@ defmodule Web.Internal.XML.Parser do
   # ## The functions
   #
   # Each function gets the text from its position, and returns the rest. A part
-  # that is not correct throws `{:xml, message, rest}`. The state has the nodes
-  # and the declarations.
+  # that is not correct throws `{:xml, message, rest}`. The state has the
+  # declarations.
 
+  alias Web.Internal.DOM.Items
   alias Web.Internal.HTML.Characters
 
   @xml "http://www.w3.org/XML/1998/namespace"
@@ -64,9 +63,7 @@ defmodule Web.Internal.XML.Parser do
   # xhtml       tells if the document has the entities of HTML
   # unread      tells if the parser did not read an external parameter entity
   # budget      the number of bytes that the entities can still give
-  defstruct nodes: %{},
-            next: 1,
-            entities: %{},
+  defstruct entities: %{},
             parameters: %{},
             defaults: %{},
             opened: [],
@@ -90,7 +87,7 @@ defmodule Web.Internal.XML.Parser do
   @depth 5_000
 
   @doc "Parses a document. The message of an error has its line and its column."
-  @spec parse(String.t()) :: {:ok, map()} | {:error, String.t()}
+  @spec parse(String.t()) :: {:ok, [tuple()]} | {:error, String.t()}
   def parse("\uFEFF" <> text), do: parse(text)
 
   def parse(text) do
@@ -99,8 +96,7 @@ defmodule Web.Internal.XML.Parser do
 
     try do
       characters(text)
-      {children, s} = text |> declaration() |> prolog([], :doctype, %__MODULE__{budget: limit})
-      {:ok, Map.put(s.nodes, 0, {:document, nil, nil, [], nil, children})}
+      {:ok, text |> declaration() |> prolog([], :doctype, %__MODULE__{budget: limit})}
     catch
       {:xml, message, rest} -> {:error, place(text, rest) <> message}
     end
@@ -127,7 +123,12 @@ defmodule Web.Internal.XML.Parser do
       else: text
   end
 
-  # Only some characters can be in a document.
+  # Only some characters can be in a document. Most documents have long parts
+  # with ASCII characters only.
+  defp characters(<<a, b, c, d, rest::binary>>)
+       when a in 0x20..0x7F and b in 0x20..0x7F and c in 0x20..0x7F and d in 0x20..0x7F,
+       do: characters(rest)
+
   defp characters(<<c, rest::binary>>) when c >= 0x20 and c != 0xEF, do: characters(rest)
   defp characters(<<c, rest::binary>>) when space?(c), do: characters(rest)
 
@@ -163,35 +164,68 @@ defmodule Web.Internal.XML.Parser do
 
   # ---- Names ----
 
-  defp name(<<c::utf8, rest::binary>> = text) when start?(c) do
-    size = byte_size(text) - byte_size(name_rest(rest))
-    <<name::binary-size(^size), rest::binary>> = text
-    {name, rest}
+  defp name(text) do
+    case name_size(text) do
+      0 ->
+        error("a name is missing.", text)
+
+      size ->
+        <<name::binary-size(^size), rest::binary>> = text
+        {name, rest}
+    end
   end
 
-  defp name(text), do: error("a name is missing.", text)
+  # The number of the bytes of a name at the start of a text, or 0.
+  defp name_size(<<c, rest::binary>>) when c in ?a..?z or c in ?A..?Z, do: name_size(rest, 1)
 
-  defp name_rest(<<c::utf8, rest::binary>>) when name?(c), do: name_rest(rest)
-  defp name_rest(rest), do: rest
+  defp name_size(<<c::utf8, rest::binary>>) when start?(c),
+    do: name_size(rest, byte_size(<<c::utf8>>))
+
+  defp name_size(_text), do: 0
+
+  defp name_size(<<c, rest::binary>>, size)
+       when c in ?a..?z or c in ?A..?Z or c in ?0..?9 or c in [?:, ?-, ?_, ?.],
+       do: name_size(rest, size + 1)
+
+  defp name_size(<<c::utf8, rest::binary>>, size) when c > 0x7F and name?(c),
+    do: name_size(rest, size + byte_size(<<c::utf8>>))
+
+  defp name_size(_rest, size), do: size
+
+  defp colon?(<<?:, _::binary>>), do: true
+  defp colon?(<<_, rest::binary>>), do: colon?(rest)
+  defp colon?(<<>>), do: false
 
   # A name with no prefix.
   defp plain_name(text) do
     {name, rest} = name(text)
-    if String.contains?(name, ":"), do: error("the name has a colon.", text), else: {name, rest}
+    if colon?(name), do: error("the name has a colon.", text), else: {name, rest}
   end
 
   # A name with or without a prefix: `{prefix | nil, name}`.
-  defp qualified(name, text) do
+  defp qualified(name, text), do: if(colon?(name), do: prefixed(name, text), else: {nil, name})
+
+  defp prefixed(name, text) do
     case :binary.split(name, ":", [:global]) do
-      [name] -> {nil, name}
       [prefix, <<c::utf8, _::binary>> = name] when prefix != "" and start?(c) -> {prefix, name}
       _ -> error("the name has a colon at a wrong place.", text)
     end
   end
 
   # A text between two quotation marks.
-  defp quoted(<<quote, rest::binary>>) when quote in [?", ?'], do: up_to(rest, <<quote>>)
+  defp quoted(<<quote, rest::binary>>) when quote in [?", ?'] do
+    size = quoted(rest, quote, 0)
+
+    case rest do
+      <<value::binary-size(^size), _, rest::binary>> -> {value, rest}
+      _ -> error("\"#{<<quote>>}\" is missing.", rest)
+    end
+  end
+
   defp quoted(text), do: error("a quotation mark is missing.", text)
+
+  defp quoted(<<c, rest::binary>>, quote, size) when c != quote, do: quoted(rest, quote, size + 1)
+  defp quoted(_rest, _quote, size), do: size
 
   # ---- The prolog, and the end of the document ----
 
@@ -228,11 +262,11 @@ defmodule Web.Internal.XML.Parser do
     prolog(space(rest), [node | children], :element, s)
   end
 
-  defp prolog("", children, :end, s), do: {children, s}
+  defp prolog("", children, :end, _s), do: children
 
   defp prolog("<" <> rest, children, step, s) when step != :end do
-    {id, rest, s} = element(rest, %{:depth => 0, "xml" => @xml}, s)
-    prolog(space(rest), [id | children], :end, s)
+    {node, rest, s} = element(rest, %{"xml" => @xml}, 0, s)
+    prolog(space(rest), [node | children], :end, s)
   end
 
   defp prolog("", _children, _step, _s), do: error("the document has no element.", "")
@@ -262,15 +296,15 @@ defmodule Web.Internal.XML.Parser do
   # ---- Elements ----
 
   # `text` starts after the "<". `scope` has the namespaces of the prefixes, and
-  # of `nil` for the default namespace, and the number of the open elements.
-  defp element(text, %{depth: depth}, _s) when depth >= @depth,
+  # of `nil` for the default namespace. `depth` is the number of open elements.
+  defp element(text, _scope, depth, _s) when depth >= @depth,
     do: error("more than #{@depth} elements are open.", text)
 
-  defp element(text, scope, s) do
+  defp element(text, scope, depth, s) do
     {name, rest} = name(text)
     {attributes, rest, s} = attributes(rest, [], s)
     {attributes, s} = defaults(attributes, name, text, s)
-    scope = Enum.reduce(attributes, %{scope | depth: scope.depth + 1}, &declare(&1, &2, text))
+    scope = Enum.reduce(attributes, scope, &declare(&1, &2, text))
 
     {prefix, local} = qualified(name, text)
     namespace = namespace(prefix, scope, text)
@@ -279,18 +313,27 @@ defmodule Web.Internal.XML.Parser do
     {children, rest, s} =
       case rest do
         "/>" <> rest -> {[], rest, s}
-        ">" <> rest -> element_content(rest, name, scope, s)
+        ">" <> rest -> element_content(rest, name, scope, depth + 1, s)
       end
 
-    id = s.next
-    namespace = Map.get(@namespaces, namespace, namespace)
     name = if prefix, do: {prefix, local}, else: local
-    node = {:element, name, namespace, attributes, scope, children}
-    {id, rest, %{s | next: id + 1, nodes: Map.put(s.nodes, id, node)}}
+
+    case Map.get(@namespaces, namespace, namespace) do
+      :html when local == "template" ->
+        {Items.template(name, scope, attributes, children), rest, s}
+
+      namespace ->
+        {Items.element(name, namespace, attributes, children), rest, s}
+    end
   end
 
-  defp element_content(text, name, scope, s) do
-    case content(text, [], scope, s) do
+  defp element_content(text, name, scope, depth, s) do
+    size = byte_size(name)
+
+    case content(text, [], scope, depth, s) do
+      {:close, <<^name::binary-size(^size), ?>, rest::binary>>, children, s} ->
+        {children, rest, s}
+
       {:close, rest, children, s} ->
         {close, after_name} = name(rest)
         if close != name, do: error("the end tag of <#{name}> is missing.", rest)
@@ -303,6 +346,8 @@ defmodule Web.Internal.XML.Parser do
 
   # Returns the attributes in the sequence of the tag, the rest from the end of
   # the tag, and the state.
+  defp attributes(<<?>, _::binary>> = text, [], s), do: {[], text, s}
+
   defp attributes(text, attributes, s) do
     case {text, space(text)} do
       {_, <<c, _::binary>> = rest} when c in [?>, ?/] ->
@@ -367,6 +412,8 @@ defmodule Web.Internal.XML.Parser do
   end
 
   # Two attributes with two prefixes can have the same namespace.
+  defp unique([], _scope, _text), do: :ok
+
   defp unique(attributes, scope, text) do
     names =
       for {name, value} <- attributes, {prefix, local} = qualified(name, text), prefix != nil do
@@ -386,63 +433,63 @@ defmodule Web.Internal.XML.Parser do
 
   # Returns `{:close, rest, children, s}` after "</", or `{:end, children, s}`
   # at the end of the text.
-  defp content("", children, _scope, s), do: {:end, children, s}
+  defp content("", children, _scope, _depth, s), do: {:end, children, s}
 
-  defp content("</" <> rest, children, _scope, s), do: {:close, rest, children, s}
+  defp content("</" <> rest, children, _scope, _depth, s), do: {:close, rest, children, s}
 
-  defp content("<!--" <> rest, children, scope, s) do
+  defp content("<!--" <> rest, children, scope, depth, s) do
     {data, rest} = comment(rest)
-    content(rest, [{:comment, data} | children], scope, s)
+    content(rest, [{:comment, data} | children], scope, depth, s)
   end
 
-  defp content("<![CDATA[" <> rest, children, scope, s) do
+  defp content("<![CDATA[" <> rest, children, scope, depth, s) do
     {data, rest} = up_to(rest, "]]>")
-    content(rest, [{:cdata, data} | children], scope, s)
+    content(rest, [{:cdata, data} | children], scope, depth, s)
   end
 
-  defp content("<?" <> rest, children, scope, s) do
+  defp content("<?" <> rest, children, scope, depth, s) do
     {node, rest} = instruction(rest)
-    content(rest, [node | children], scope, s)
+    content(rest, [node | children], scope, depth, s)
   end
 
-  defp content("<" <> rest, children, scope, s) do
-    {id, rest, s} = element(rest, scope, s)
-    content(rest, [id | children], scope, s)
+  defp content("<" <> rest, children, scope, depth, s) do
+    {node, rest, s} = element(rest, scope, depth, s)
+    content(rest, [node | children], scope, depth, s)
   end
 
-  defp content("&#" <> rest, children, scope, s) do
+  defp content("&#" <> rest, children, scope, depth, s) do
     {character, rest} = character(rest)
-    content(rest, join(children, character), scope, s)
+    content(rest, join(children, character), scope, depth, s)
   end
 
-  defp content("&" <> rest = text, children, scope, s) do
+  defp content("&" <> rest = text, children, scope, depth, s) do
     {name, rest} = reference(rest)
 
     case entity(name, text, s) do
       {:text, characters} ->
-        content(rest, join(children, characters), scope, s)
+        content(rest, join(children, characters), scope, depth, s)
 
       {:internal, value, inner} ->
-        case content(value, children, scope, inner) do
+        case content(value, children, scope, depth, inner) do
           {:end, children, inner} ->
-            content(rest, children, scope, %{inner | opened: s.opened})
+            content(rest, children, scope, depth, %{inner | opened: s.opened})
 
           {:close, _, _, _} ->
             error("the entity #{name} has an end tag of a tag before it.", text)
         end
 
       :nothing ->
-        content(rest, children, scope, s)
+        content(rest, children, scope, depth, s)
 
       :unparsed ->
         error("the entity #{name} is not a text.", text)
     end
   end
 
-  defp content(text, children, scope, s) do
+  defp content(text, children, scope, depth, s) do
     size = run(text, 0)
     <<data::binary-size(^size), rest::binary>> = text
-    content(rest, join(children, data), scope, s)
+    content(rest, join(children, data), scope, depth, s)
   end
 
   defp run(<<c, rest::binary>>, size) when c not in [?<, ?&, ?]], do: run(rest, size + 1)
@@ -509,9 +556,14 @@ defmodule Web.Internal.XML.Parser do
 
   # ---- The value of an attribute ----
 
+  # Most values have no reference and no space to change.
   defp value(text, s) do
-    {value, s} = value(text, [], s)
-    {IO.iodata_to_binary(value), s}
+    if value_run(text, 0) == byte_size(text) do
+      {text, s}
+    else
+      {value, s} = value(text, [], s)
+      {IO.iodata_to_binary(value), s}
+    end
   end
 
   defp value(text, acc, s) do
@@ -802,9 +854,9 @@ defmodule Web.Internal.XML.Parser do
   end
 
   defp name_token(text) do
-    case name_rest(text) do
-      ^text -> error("a name is missing.", text)
-      rest -> {nil, rest}
+    case name_size(text, 0) do
+      0 -> error("a name is missing.", text)
+      size -> {nil, binary_part(text, size, byte_size(text) - size)}
     end
   end
 

@@ -71,7 +71,9 @@ defmodule Web.Internal.HTML.Characters do
     references = kind in [:data, :rcdata, :attribute]
     null = if kind in [:data, :cdata], do: <<0>>, else: @replacement
 
-    if plain?(part), do: part, else: text(part, references, null, kind == :attribute, "")
+    if plain?(part),
+      do: part,
+      else: part |> text(references, null, kind == :attribute, []) |> IO.iodata_to_binary()
   end
 
   @doc "The characters of a named character reference, for example `nbsp`, or `nil`."
@@ -83,6 +85,11 @@ defmodule Web.Internal.HTML.Characters do
   def name(part),
     do: if(lower?(part), do: part, else: part |> String.downcase(:ascii) |> text(:rawtext))
 
+  defguardp plain(c) when c not in [?&, ?\r, 0]
+
+  defp plain?(<<a, b, c, d, rest::binary>>) when plain(a) and plain(b) and plain(c) and plain(d),
+    do: plain?(rest)
+
   defp plain?(<<c, _::binary>>) when c in [?&, ?\r, 0], do: false
   defp plain?(<<_, rest::binary>>), do: plain?(rest)
   defp plain?(<<>>), do: true
@@ -91,17 +98,37 @@ defmodule Web.Internal.HTML.Characters do
   defp lower?(<<_, rest::binary>>), do: lower?(rest)
   defp lower?(<<>>), do: true
 
-  defp text(<<"\r\n", rest::binary>>, r, null, a, acc), do: text(rest, r, null, a, acc <> "\n")
-  defp text(<<?\r, rest::binary>>, r, null, a, acc), do: text(rest, r, null, a, acc <> "\n")
-  defp text(<<0, rest::binary>>, r, null, a, acc), do: text(rest, r, null, a, acc <> null)
+  # `r` tells if the part has character references, and `a` if it is the value of
+  # an attribute.
+  defp text(part, r, null, a, acc) do
+    size = run(part, r, 0)
+    <<same::binary-size(^size), rest::binary>> = part
+    acc = [acc | same]
 
-  defp text(<<?&, rest::binary>>, true, null, a, acc) do
-    {characters, rest} = reference(rest, a)
-    text(rest, true, null, a, acc <> characters)
+    case rest do
+      <<>> ->
+        acc
+
+      <<"\r\n", rest::binary>> ->
+        text(rest, r, null, a, [acc | "\n"])
+
+      <<?\r, rest::binary>> ->
+        text(rest, r, null, a, [acc | "\n"])
+
+      <<0, rest::binary>> ->
+        text(rest, r, null, a, [acc | null])
+
+      <<?&, rest::binary>> ->
+        {characters, rest} = reference(rest, a)
+        text(rest, r, null, a, [acc | characters])
+    end
   end
 
-  defp text(<<c, rest::binary>>, r, null, a, acc), do: text(rest, r, null, a, <<acc::binary, c>>)
-  defp text(<<>>, _r, _null, _a, acc), do: acc
+  # The number of the bytes that do not change.
+  defp run(<<c, rest::binary>>, r, size) when plain(c) or (c == ?& and not r),
+    do: run(rest, r, size + 1)
+
+  defp run(_rest, _r, size), do: size
 
   # ---- 13.2.5.77 Character reference state ----
   #

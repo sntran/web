@@ -54,9 +54,33 @@ defmodule Web.DOMParserTest do
       deep = Stream.iterate(Document.body(document), &Element.last_element_child/1)
       assert deep |> Enum.take_while(& &1) |> length() == 512
 
-      for html <- ["<b>", "<svg>", "<a>", "<li>", "<b id=1><i>"] do
+      for html <- ["<b>", "<svg>", "<a>", "<li>", "<b id=1><i>", "<selectedcontent>"] do
         document = parse(String.duplicate("<div>", 600) <> html <> "x<p>y")
         assert DOMNode.text_content(Document.body(document)) == "xy"
+      end
+    end
+
+    test "the first attribute with a name has an effect" do
+      assert body("<p a=1 b=2 A=3>x") == ~s(<p a="1" b="2">x</p>)
+      many = Enum.map_join(1..9, " ", &"a#{&1}=x")
+      assert body("<p #{many} a9=y>") == body("<p #{many}>")
+    end
+
+    test "does not change the flags of the process" do
+      html = "<!DOCTYPE html>" <> String.duplicate("<p>a", 10_000)
+      xml = "<a>" <> String.duplicate("<b/>", 10_000) <> "</a>"
+      flags = [:min_heap_size, :max_heap_size]
+
+      for limit <- [0, 50_000_000] do
+        Task.async(fn ->
+          Process.flag(:max_heap_size, limit)
+          before = Process.info(self(), flags)
+          assert html |> parse() |> Document.query_selector_all("p") |> length() == 10_000
+          document = DOMParser.parse_from_string(DOMParser.new(), xml, "text/xml")
+          assert document |> Document.query_selector_all("b") |> length() == 10_000
+          assert Process.info(self(), flags) == before
+        end)
+        |> Task.await()
       end
     end
 
@@ -511,12 +535,26 @@ defmodule Web.DOMParserTest do
       assert selected("size=3", "<option>a") == ""
       assert selected("size=x", "<option>a") == "a"
       assert selected("", "") == ""
+      assert selected("", " <template><option>c</template>x<option>a") == "a"
+
+      assert selected(
+               "",
+               "<option>a<iframe></iframe><template><i>b</i><object></object></template>"
+             ) ==
+               "a<template><i>b</i></template>"
+
       assert selected("", "<option><svg><script>1</script><g></g></svg>") == "<svg><g></g></svg>"
       assert selected("", "<hr><option disabled>a") == ""
       assert selected("", "<svg><path/></svg><option>a") == "a"
 
       assert selected("", "<optgroup><svg><desc><optgroup><option>b</svg></optgroup><option>a") ==
                "a"
+    end
+
+    test "can come after the options" do
+      assert "<select><option>a<template>b</template></option><selectedcontent></select>"
+             |> body()
+             |> content("selectedcontent") == "a<template>b</template>"
     end
 
     test "has each option of a select with many" do

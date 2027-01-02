@@ -33,6 +33,7 @@ defmodule Web.Internal.DOM do
   # when a function returns it: the tree has no struct. `id` makes the trees of
   # two equal documents different.
 
+  alias Web.Internal.DOM.Items
   alias Web.Internal.HTML.TreeBuilder
   alias Web.Internal.HTMLContent
   alias Web.Internal.XML.{Parser, Serializer}
@@ -53,8 +54,37 @@ defmodule Web.Internal.DOM do
   @doc "Parses an HTML document."
   @spec parse(String.t()) :: t()
   def parse(html) do
-    {nodes, quirks} = TreeBuilder.parse(html)
-    tree(:document, 0, nodes, %{type: "text/html", quirks: quirks})
+    with_room(html, fn ->
+      {children, quirks} = TreeBuilder.parse(html)
+      tree(:document, children, "text/html", quirks, %{})
+    end)
+  end
+
+  # A parser makes data, and most of it stays. A process starts with a small
+  # heap, and each time the heap grows, the garbage collector copies the tree that
+  # is there. For a large document, this is more than half of the time. Thus the
+  # process gets a large heap for the time of the work: one word for each byte of
+  # the document, which is near the size of most trees.
+  #
+  # A process with a limit for its heap keeps its flags: the limit must be larger
+  # than the first size.
+  defp with_room(text, fun) do
+    words = byte_size(text)
+
+    [min_heap_size: min, max_heap_size: max] =
+      Process.info(self(), [:min_heap_size, :max_heap_size])
+
+    if words > min and max.size == 0 do
+      Process.flag(:min_heap_size, words)
+
+      try do
+        fun.()
+      after
+        Process.flag(:min_heap_size, min)
+      end
+    else
+      fun.()
+    end
   end
 
   @parser_error "http://www.mozilla.org/newlayout/xml/parsererror.xml"
@@ -65,83 +95,35 @@ defmodule Web.Internal.DOM do
   """
   @spec parse(String.t(), String.t()) :: t()
   def parse(xml, type) do
-    nodes =
-      case Parser.parse(xml) do
-        {:ok, nodes} ->
-          nodes
-
-        {:error, message} ->
-          %{
-            0 => {:document, nil, nil, [], nil, [1]},
-            1 => {:element, "parsererror", @parser_error, [], nil, [{:text, message}]}
-          }
-      end
-
-    tree(:document, 0, nodes, %{type: type, quirks: :no})
-  end
-
-  defp tree(kind, root, source, options) do
-    acc = {0, [], %{contents: %{}, prefixes: %{}}}
-    {last, items, maps} = children(root, 0, acc, source, options)
-    nodes = :erlang.make_tuple(last + 1, nil, [{1, {kind, nil, last}} | items])
-    struct!(__MODULE__, Map.merge(options, maps) |> Map.merge(%{id: make_ref(), nodes: nodes}))
-  end
-
-  # The accumulator is {last index, items, contents and prefixes}.
-  defp children(id, parent, acc, source, options) do
-    {_, _, _, _, _, children} = Map.fetch!(source, id)
-
-    {acc, _, _} =
-      children
-      |> Enum.reverse()
-      |> Enum.reduce({acc, nil, 1}, fn child, {acc, previous, position} ->
-        index = elem(acc, 0) + 1
-
-        case is_integer(child) && Map.fetch!(source, child) do
-          {:element, name, namespace, attributes, scope, _} ->
-            {name, acc} = name(name, index, put_elem(acc, 0, index))
-            acc = content({name, namespace}, child, index, acc, source, scope(options, scope))
-            last = elem(acc, 0)
-            item = {:element, parent, last, name, namespace, attributes, previous, position}
-            {add(acc, last, index, item), index, position + 1}
-
-          {:processing_instruction, target, _, data, _, _} ->
-            item = {:processing_instruction, parent, index, target, data}
-            {add(acc, index, index, item), previous, position}
-
-          false ->
-            {add(acc, index, index, item(child, parent, index)), previous, position}
+    with_room(xml, fn ->
+      children =
+        case Parser.parse(xml) do
+          {:ok, children} -> children
+          {:error, text} -> [Items.element("parsererror", @parser_error, [], [{:text, text}])]
         end
+
+      tree(:document, children, type, :no, %{})
+    end)
+  end
+
+  defp tree(kind, children, type, quirks, scope) do
+    {nodes, prefixes, templates} = Items.items(kind, children)
+
+    contents =
+      Map.new(templates, fn {index, scope, children} ->
+        {index, tree(:fragment, children, type, quirks, scope)}
       end)
 
-    acc
+    %__MODULE__{
+      id: make_ref(),
+      type: type,
+      nodes: nodes,
+      contents: contents,
+      prefixes: prefixes,
+      quirks: quirks,
+      scope: scope
+    }
   end
-
-  # `:erlang.make_tuple/3` counts from 1.
-  defp add({_, items, maps}, last, index, item), do: {last, [{index + 1, item} | items], maps}
-
-  defp name({prefix, name}, index, acc), do: {name, put(acc, :prefixes, index, prefix)}
-  defp name(name, _index, acc), do: {name, acc}
-
-  # Only an element of an XML document has a scope.
-  defp scope(options, nil), do: options
-  defp scope(options, parent) when is_integer(parent), do: options
-  defp scope(options, scope), do: Map.put(options, :scope, scope)
-
-  defp put({last, items, maps}, key, index, value),
-    do: {last, items, Map.update!(maps, key, &Map.put(&1, index, value))}
-
-  defp content({"template", :html}, id, index, acc, source, options),
-    do: put(acc, :contents, index, tree(:fragment, id, source, options))
-
-  defp content(_name, id, index, acc, source, options),
-    do: children(id, index, acc, source, options)
-
-  defp item({kind, data}, parent, index), do: {kind, parent, index, data}
-  defp item({kind, target, data}, parent, index), do: {kind, parent, index, target, data}
-
-  defp item({:doctype, name, public, system}, parent, index),
-    do: {:doctype, parent, index, name, public, system}
 
   # ---- The structs ----
 

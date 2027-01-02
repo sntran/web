@@ -254,6 +254,41 @@ gives. An application that needs more selects `config :web, brotli:
 :native` or `:not_requested`: see
 [The HTTP client](guides/http-client.md).
 
+## HTML and XML
+
+```shell
+mix run bench/dom_parser.exs
+```
+
+The script gives the speed of `Web.DOMParser` with documents that it makes.
+The table below compares it with other parsers, in a separate Mix project on
+the same machine: LazyHTML 0.1.17, Floki 0.38.5 with its default parser, Saxy
+1.7.1, and `:xmerl_scan` of Erlang/OTP. The parsers ran in turns, in 3 to 7
+rounds, and each parse was in a new process. The cells have the median and the
+range of the rounds.
+
+| Document | `Web.DOMParser` | LazyHTML, as a tree | Floki |
+| --- | --- | --- | --- |
+| A page with 2,000 links, 250 KB | 19 ms (17–21) | 6 ms (5–7) | 21 ms (20–24) |
+| The chapter "Parsing" of the HTML Standard, 862 KB | 40 ms (37–43) | 15 ms (12–17) | 174 ms (171–178) |
+| The HTML Standard on one page, 15.7 MB | 0.98 s (0.98–1.06) | 0.35 s (0.34–0.39) | 5.8 s (5.5–5.9) |
+
+| Document | `Web.DOMParser` | `Saxy.SimpleForm` | `:xmerl_scan` |
+| --- | --- | --- | --- |
+| A feed, 483 KB | 25 ms (23–27) | 27 ms (23–28) | 76 ms (73–83) |
+| A feed, 11.5 MB | 0.76 s (0.73–0.87) | 0.97 s (0.91–1.01) | 4.1 s (4.0–4.2) |
+
+LazyHTML is a parser in C. Without the step to a tree of Elixir, it takes
+approximately half of the time in the table.
+
+For a large document, most of the time of a parser on the BEAM is the garbage
+collection: each time the heap grows, the collector copies the tree that is
+there. `Web.DOMParser` thus puts each element in its parent when the element
+closes, and has no map of all nodes. It also gives the process a large heap for
+the time of the parse: one word for each byte of the document. Without this heap,
+the HTML Standard took 2.7 s in place of 1.1–1.3 s. A process with the flag
+`:max_heap_size` keeps its heap as it is.
+
 ## Garbage collection of a stream process
 
 ```shell

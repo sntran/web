@@ -4,18 +4,27 @@ defmodule Web.Internal.HTML.TreeBuilder do
   # January 2027: a handler of `Web.Internal.HTML.Tokenizer`. Scripting is
   # disabled, as for a `DOMParser`.
   #
-  # `parse/1` returns `{nodes, quirks}`. `nodes` is a map from a number to a
-  # node, and the document is 0:
+  # `parse/1` returns the children of the document, in the form of
+  # `Web.Internal.DOM.Items`, and the quirks mode.
+  #
+  # A rule can change an element that is open. Such an element has a number, and
+  # the document is 0:
   #
   #     {kind, name, namespace, attributes, parent, children}
   #
-  # The last child is the first item of `children`. An item is the number of an
-  # element, or a node that nothing refers to: `{:text, data}`,
-  # `{:comment, data}`, `{:processing_instruction, target, data}`, or
-  # `{:doctype, name, public_id, system_id}`. The markers of a patch
-  # (`<?start name="x">`) have a number, and the kind `:processing_instruction`
-  # with the data in the place of the attributes. The children of a `<template>`
-  # are its template contents.
+  # The last child is the first item of `children`, and an element there is its
+  # number. When the element closes, it takes the place of its number in the
+  # children of its parent, in the form of `Web.Internal.DOM.Items`. The parser
+  # then has no large map of nodes, and the garbage collector does not copy it.
+  #
+  # An element that closes keeps its number in these cases:
+  #
+  #   * It is not the last child of the element below it in the stack.
+  #   * It is the `<head>`: a tag after the `</head>` opens it again.
+  #   * `keep` is true: the document has a marker of a patch
+  #     (`<?start name="x">`) or a `<selectedcontent>`, and their rules look for
+  #     elements. A marker has a number, and the kind `:processing_instruction`
+  #     with the data in the place of the attributes.
   #
   # ## The stack of open elements
   #
@@ -33,11 +42,14 @@ defmodule Web.Internal.HTML.TreeBuilder do
   #   * `p?` tells if the stack has a `<p>` in button scope here. Each start tag
   #     of a block asks for it.
   #
-  # `open` has the nodes of the current node and of elements above it, in the
-  # sequence of the stack. Such a node goes to `nodes` when its element closes:
-  # to add a child to an open element then needs no change of a large map. A
-  # rule that changes another part of the tree calls `sync/1` first, and `open`
-  # is then empty.
+  # `open` has the nodes of the current node and of elements below it, in the
+  # sequence of the stack. The other nodes with a number are in the map `nodes`.
+  # A rule that changes another part of the tree calls `sync/1` first: `open` is
+  # then empty.
+  #
+  # Thus only the last node of `open` can have a child with a number that is not
+  # open, and that node goes to `nodes` when it closes. An element in the form of
+  # `Web.Internal.DOM.Items` has no number in it.
   #
   # An element deeper than 512 has no children: its content comes after it.
   # Browsers also have such a limit. Without it, a small document with many open
@@ -45,31 +57,38 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   @behaviour Web.Internal.HTML.Tokenizer
 
+  alias Web.Internal.DOM.Items
   alias Web.Internal.HTML.{Characters, Tokenizer}
 
   @limit 512
 
-  defstruct nodes: %{0 => {:document, nil, nil, [], nil, []}},
-            next: 1,
+  # Each tag changes the state, and a change copies it. Thus the fields that
+  # change seldom are in `rare`.
+  #
+  # `pending` is the text in a table, as iodata, or `:newline` when a newline at
+  # the start of the next text has no effect.
+  defstruct next: 1,
             stack: [],
             open: [],
+            keep: false,
             formatting: [],
             mode: :initial,
-            original: nil,
-            templates: [],
-            html: nil,
-            head: nil,
-            body: nil,
-            form: nil,
-            quirks: :no,
             frameset_ok: true,
             foster: false,
             pending: nil,
-            skip_newline: false,
-            raw: nil,
-            markers: [],
-            patches: %{},
-            selectedcontents: []
+            rare: %{
+              nodes: %{0 => {:document, nil, nil, [], nil, []}},
+              html: nil,
+              head: nil,
+              body: nil,
+              form: nil,
+              quirks: :no,
+              original: nil,
+              templates: [],
+              markers: [],
+              patches: %{},
+              selectedcontents: []
+            }
 
   @formatting ~w(a b big code em font i nobr s small strike strong tt u)a
   @headings ~w(h1 h2 h3 h4 h5 h6)a
@@ -220,13 +239,35 @@ defmodule Web.Internal.HTML.TreeBuilder do
   defguardp border?(key, point) when key in @scope or point != nil
 
   @doc "Parses a document."
-  @spec parse(String.t()) :: {nodes :: map(), quirks :: :no | :limited | :quirks}
+  @spec parse(String.t()) :: {children :: [tuple()], quirks :: :no | :limited | :quirks}
   def parse(html) do
     s = __MODULE__ |> Tokenizer.new(%__MODULE__{}) |> Tokenizer.write(html) |> Tokenizer.finish()
     s = sync(eof(s.mode, flush(s)))
-    s = s.selectedcontents |> Enum.reverse() |> Enum.reduce(s, &selectedcontent/2)
-    {s.nodes, s.quirks}
+    s = s.rare.selectedcontents |> Enum.reverse() |> Enum.reduce(s, &selectedcontent/2)
+    {s |> children(0) |> close(s), s.rare.quirks}
   end
+
+  # Changes a field of `rare`.
+  defp put(s, key, value), do: %{s | rare: %{s.rare | key => value}}
+
+  # Changes a node with a number.
+  defp put_node(s, id, node), do: put(s, :nodes, Map.put(s.rare.nodes, id, node))
+
+  defp children(s, id), do: elem(Map.fetch!(s.rare.nodes, id), 5)
+
+  # Puts each element in the place of its number.
+  defp close(children, s) do
+    Enum.map(children, fn
+      id when is_integer(id) -> close_node(Map.fetch!(s.rare.nodes, id), s)
+      node -> node
+    end)
+  end
+
+  defp close_node({:processing_instruction, target, _, data, _, _}, _s),
+    do: {:processing_instruction, target, data}
+
+  defp close_node({:element, name, namespace, attributes, _, children}, s),
+    do: Items.element(name, namespace, attributes, close(children, s))
 
   # ---- The tokens ----
 
@@ -238,7 +279,7 @@ defmodule Web.Internal.HTML.TreeBuilder do
     text = source |> Tokenizer.slice(start, stop - start) |> Characters.text(kind)
 
     case s do
-      %{skip_newline: true} -> text |> newline() |> characters(%{s | skip_newline: false})
+      %{pending: :newline} -> text |> newline() |> characters(%{s | pending: nil})
       _ -> characters(text, s)
     end
   end
@@ -266,7 +307,8 @@ defmodule Web.Internal.HTML.TreeBuilder do
       system = system && Characters.text(text.(system), :rawtext)
       quirks = if force_quirks, do: :quirks, else: quirks(name, public, system)
 
-      %{s | mode: :before_html, quirks: quirks}
+      %{s | mode: :before_html}
+      |> put(:quirks, quirks)
       |> add({0, nil}, {:doctype, name, public || "", system || ""})
     else
       s
@@ -277,29 +319,38 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   @impl true
   def tag({:start_tag, start, _, length, attributes, closing}, source, s) do
-    {key, name} = source |> Tokenizer.slice(start + 1, length) |> Characters.name() |> key()
+    {key, name} = source |> Tokenizer.slice(start + 1, length) |> key()
     tag = {key, name, attributes(attributes, source), closing}
 
-    case start_tag(tag, ready(s)) do
-      %{raw: nil} = s -> {mode(s.stack), s}
-      %{raw: raw} = s -> {raw, %{s | raw: nil}}
-    end
+    s = start_tag(tag, ready(s))
+    {mode(s.stack, s.mode), s}
   end
 
   def tag({:end_tag, start, _, length}, source, s) do
-    {key, name} = source |> Tokenizer.slice(start + 2, length) |> Characters.name() |> key()
+    {key, name} = source |> Tokenizer.slice(start + 2, length) |> key()
     s = end_tag(key, name, ready(s))
-    {mode(s.stack), s}
+    {mode(s.stack, s.mode), s}
   end
 
-  # The mode of the tokenizer: only foreign content has CDATA sections.
-  defp mode([{_, _, namespace, _, _, _} | _]) when namespace != :html, do: :foreign
-  defp mode(_stack), do: :html
+  # The mode of the tokenizer. Only foreign content has CDATA sections.
+  defp mode([{_, _, namespace, _, _, _} | _], _mode) when namespace != :html, do: :foreign
 
-  defp key(name) do
+  defp mode([{_, key, _, _, _, _} | _], :text) do
+    case key do
+      :script -> {:script, "script"}
+      key when key in [:textarea, :title] -> {:rcdata, Atom.to_string(key)}
+      key -> {:rawtext, Atom.to_string(key)}
+    end
+  end
+
+  defp mode([{_, :plaintext, _, _, _, _} | _], _mode), do: :plaintext
+  defp mode(_stack, _mode), do: :html
+
+  # Most tags have their name in lower case.
+  defp key(part) do
     case @keys do
-      %{^name => key} -> key
-      _ -> {name, name}
+      %{^part => key} -> key
+      _ -> part |> Characters.name() |> then(&Map.get(@keys, &1, {&1, &1}))
     end
   end
 
@@ -307,8 +358,21 @@ defmodule Web.Internal.HTML.TreeBuilder do
   defp attributes([], _source), do: []
   defp attributes([attribute], source), do: [attribute(attribute, source)]
 
-  defp attributes(attributes, source),
+  defp attributes([_, _, _, _, _, _, _, _ | _] = attributes, source),
     do: attributes |> Enum.map(&attribute(&1, source)) |> Enum.uniq_by(&elem(&1, 0))
+
+  defp attributes(attributes, source), do: unique(attributes, source, [])
+
+  # For some attributes, a search in a list is faster than a map.
+  defp unique([attribute | rest], source, attributes) do
+    {name, _} = attribute = attribute(attribute, source)
+
+    if :lists.keymember(name, 1, attributes),
+      do: unique(rest, source, attributes),
+      else: unique(rest, source, [attribute | attributes])
+  end
+
+  defp unique([], _source, attributes), do: :lists.reverse(attributes)
 
   defp attribute({name, length, value, size}, source) do
     value = if value, do: source |> Tokenizer.slice(value, size) |> Characters.text(:attribute)
@@ -316,10 +380,10 @@ defmodule Web.Internal.HTML.TreeBuilder do
   end
 
   # Each token that is not a text ends the text in a table.
-  defp ready(%{pending: nil, skip_newline: false} = s), do: s
-  defp ready(s), do: flush(%{s | skip_newline: false})
+  defp ready(%{pending: nil} = s), do: s
+  defp ready(s), do: flush(s)
 
-  defp flush(%{pending: nil} = s), do: s
+  defp flush(%{pending: pending} = s) when pending in [nil, :newline], do: %{s | pending: nil}
 
   defp flush(%{pending: pending} = s) do
     text = IO.iodata_to_binary(pending)
@@ -329,13 +393,13 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   # The place of a comment and of a processing instruction.
   defp place(%{stack: [{id, _, namespace, _, _, _} = top | _]} = s) when namespace != :html,
-    do: if(is_map_key(s.patches, id), do: appropriate(s, top), else: :current)
+    do: if(is_map_key(s.rare.patches, id), do: appropriate(s, top), else: :current)
 
   defp place(%{mode: mode})
        when mode in [:initial, :before_html, :after_after_body, :after_after_frameset],
        do: {0, nil}
 
-  defp place(%{mode: :after_body} = s), do: {s.html, nil}
+  defp place(%{mode: :after_body} = s), do: {s.rare.html, nil}
   defp place(s), do: appropriate(s)
 
   # ---- Texts ----
@@ -405,11 +469,15 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   # Most texts have no U+0000.
   defp drop_null(text) do
-    case :binary.match(text, "\0") do
-      :nomatch -> text
-      _ -> String.replace(text, "\0", "")
-    end
+    if null?(text), do: String.replace(text, "\0", ""), else: text
   end
+
+  defp null?(<<a, b, c, d, rest::binary>>) when a != 0 and b != 0 and c != 0 and d != 0,
+    do: null?(rest)
+
+  defp null?(<<0, _::binary>>), do: true
+  defp null?(<<_, rest::binary>>), do: null?(rest)
+  defp null?(<<>>), do: false
 
   defp insert_text("", s), do: s
 
@@ -421,10 +489,10 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
       {parent, before} ->
         s = sync(s)
-        {a, b, c, d, e, children} = Map.fetch!(s.nodes, parent)
+        {a, b, c, d, e, children} = Map.fetch!(s.rare.nodes, parent)
         {newer, children} = split_children(children, before)
         children = newer ++ join(children, text)
-        %{s | nodes: Map.put(s.nodes, parent, {a, b, c, d, e, children})}
+        put_node(s, parent, {a, b, c, d, e, children})
     end
   end
 
@@ -469,9 +537,9 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   defp add(s, {parent, before}, child) do
     s = sync(s)
-    {a, b, c, d, e, children} = Map.fetch!(s.nodes, parent)
+    {a, b, c, d, e, children} = Map.fetch!(s.rare.nodes, parent)
     {newer, older} = split_children(children, before)
-    %{s | nodes: Map.put(s.nodes, parent, {a, b, c, d, e, newer ++ [child | older]})}
+    put_node(s, parent, {a, b, c, d, e, newer ++ [child | older]})
   end
 
   # Puts the nodes of the open elements in `nodes`.
@@ -481,16 +549,18 @@ defmodule Web.Internal.HTML.TreeBuilder do
     nodes =
       s.stack
       |> Enum.zip(s.open)
-      |> Enum.reduce(s.nodes, fn {entry, node}, nodes -> Map.put(nodes, elem(entry, 0), node) end)
+      |> Enum.reduce(s.rare.nodes, fn {entry, node}, nodes ->
+        Map.put(nodes, elem(entry, 0), node)
+      end)
 
-    %{s | nodes: nodes, open: []}
+    put(%{s | open: []}, :nodes, nodes)
   end
 
   # Gets the current node in `open`.
   defp load(%{open: [_ | _]} = s), do: s
 
   defp load(%{stack: [{id, _, _, _, _, _} | _]} = s),
-    do: %{s | open: [Map.fetch!(s.nodes, id)]}
+    do: %{s | open: [Map.fetch!(s.rare.nodes, id)]}
 
   # The number of the parent at a place.
   defp parent_at(:current, %{stack: [{id, _, _, _, _, _} | _]}), do: id
@@ -500,7 +570,7 @@ defmodule Web.Internal.HTML.TreeBuilder do
   defp create(s, place, name, namespace, attributes) do
     id = s.next
     element = {:element, name, namespace, attributes, parent_at(place, s), []}
-    {id, add(%{s | next: id + 1, nodes: Map.put(s.nodes, id, element)}, place, id)}
+    {id, %{s | next: id + 1} |> put_node(id, element) |> add(place, id)}
   end
 
   # Makes an element at the appropriate place, and makes it the current node.
@@ -508,23 +578,30 @@ defmodule Web.Internal.HTML.TreeBuilder do
     id = s.next
     place = appropriate(s)
     element = {:element, name, namespace, attributes, parent_at(place, s), []}
-    s = add(%{s | next: id + 1}, place, id)
     entry = entry({id, key, parser_namespace, point}, s.stack)
 
-    # With no open node, the other nodes of the stack are in `nodes`.
-    %{s | stack: [entry | s.stack], open: [element | s.open]}
+    case {place, s.open} do
+      {:current, [{a, b, c, d, e, children} | open]} ->
+        open = [element, {a, b, c, d, e, [id | children]} | open]
+        %{s | next: id + 1, stack: [entry | s.stack], open: open}
+
+      _ ->
+        # With no open node, the other nodes of the stack are in `nodes`.
+        s = add(%{s | next: id + 1}, place, id)
+        %{s | stack: [entry | s.stack], open: [element | s.open]}
+    end
   end
 
   # An element with no parent.
   defp create(s, name, namespace, attributes) do
     element = {:element, name, namespace, attributes, nil, []}
-    {s.next, %{s | next: s.next + 1, nodes: Map.put(s.nodes, s.next, element)}}
+    {s.next, put_node(%{s | next: s.next + 1}, s.next, element)}
   end
 
-  defp parent(s, id), do: elem(Map.fetch!(s.nodes, id), 4)
+  defp parent(s, id), do: elem(Map.fetch!(s.rare.nodes, id), 4)
 
   defp parent(s, id, parent),
-    do: %{s | nodes: Map.update!(s.nodes, id, &put_elem(&1, 4, parent))}
+    do: put_node(s, id, put_elem(Map.fetch!(s.rare.nodes, id), 4, parent))
 
   defp remove(s, id) do
     case parent(s, id) do
@@ -532,8 +609,8 @@ defmodule Web.Internal.HTML.TreeBuilder do
         s
 
       parent ->
-        nodes = Map.update!(s.nodes, parent, &put_elem(&1, 5, List.delete(elem(&1, 5), id)))
-        parent(%{s | nodes: nodes}, id, nil)
+        nodes = Map.update!(s.rare.nodes, parent, &put_elem(&1, 5, List.delete(elem(&1, 5), id)))
+        s |> put(:nodes, nodes) |> parent(id, nil)
     end
   end
 
@@ -542,7 +619,11 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   # "The appropriate place for inserting a node."
   defp appropriate(%{stack: [{id, _, _, _, _, _} = top | _]} = s),
-    do: if(s.foster or is_map_key(s.patches, id), do: appropriate(s, top), else: :current)
+    do:
+      if(s.foster or (s.keep and is_map_key(s.rare.patches, id)),
+        do: appropriate(s, top),
+        else: :current
+      )
 
   defp appropriate(%{foster: true} = s, {_, key, _, _, _, _})
        when key in [:table, :tbody, :tfoot, :thead, :tr] do
@@ -552,7 +633,7 @@ defmodule Web.Internal.HTML.TreeBuilder do
   end
 
   defp appropriate(s, {id, :template, _, _, _, _}) do
-    case s.patches do
+    case s.rare.patches do
       %{^id => {parent, _start, stop}} ->
         {parent, if(stop && parent(sync(s), stop) == parent, do: stop)}
 
@@ -578,10 +659,8 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   defp deep?(%{stack: [{_, _, _, _, _, depth} | _]}), do: depth >= @limit
 
-  defp void(s, {_, name, attributes, _}) do
-    {_id, s} = create(s, appropriate(s), name, :html, attributes)
-    s
-  end
+  defp void(s, {_, name, attributes, _}),
+    do: add(s, appropriate(s), Items.element(name, :html, attributes, []))
 
   # Pushes an element whose node is in `nodes`.
   defp push(s, entry) do
@@ -604,8 +683,18 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   defp pop(%{stack: [_ | stack], open: []} = s), do: %{s | stack: stack}
 
-  defp pop(%{stack: [{id, _, _, _, _, _} | stack], open: [node | open]} = s),
-    do: %{s | stack: stack, open: open, nodes: Map.put(s.nodes, id, node)}
+  defp pop(%{stack: [{id, key, _, _, _, _} | stack], open: [node | open]} = s) do
+    {_, name, namespace, attributes, _, children} = node
+
+    case open do
+      [{a, b, c, d, e, [^id | siblings]} | open] when key != :head and not s.keep ->
+        element = Items.element(name, namespace, attributes, children)
+        %{s | stack: stack, open: [{a, b, c, d, e, [element | siblings]} | open]}
+
+      _ ->
+        put_node(%{s | stack: stack, open: open}, id, node)
+    end
+  end
 
   # Pops the elements up to the first one with a key of the list.
   defp pop_until(%{stack: [{_, key, _, _, _, _} | _]} = s, keys),
@@ -690,6 +779,9 @@ defmodule Web.Internal.HTML.TreeBuilder do
     end
   end
 
+  defp reconstruct(%{formatting: [{id, _, _, _} | _], stack: [{id, _, _, _, _, _} | _]} = s),
+    do: s
+
   defp reconstruct(%{formatting: [{id, _, _, _} | _], stack: stack} = s) do
     if List.keymember?(stack, id, 0) or deep?(s), do: s, else: reopen(s)
   end
@@ -718,6 +810,14 @@ defmodule Web.Internal.HTML.TreeBuilder do
   end
 
   # ---- The adoption agency algorithm ----
+
+  # Most end tags close the current node, and it is the last item of the list.
+  defp adopt(
+         %{stack: [{id, key, _, _, _, _} | _], formatting: [{id, _, _, _} | rest]} = s,
+         key,
+         _
+       ),
+       do: pop(%{s | formatting: rest})
 
   defp adopt(%{stack: [{id, key, _, _, _, _} | _]} = s, key, name) do
     if List.keymember?(s.formatting, id, 0), do: adopt(s, key, name, 8), else: pop(s)
@@ -806,14 +906,14 @@ defmodule Web.Internal.HTML.TreeBuilder do
   # block.
   defp adopt_children(s, block, {_, _, name, attributes}) do
     {new, s} = create(s, name, :html, attributes)
-    {a, b, c, d, e, children} = Map.fetch!(s.nodes, block)
-    nodes = Map.put(s.nodes, block, {a, b, c, d, e, [new]})
+    {a, b, c, d, e, children} = Map.fetch!(s.rare.nodes, block)
+    nodes = Map.put(s.rare.nodes, block, {a, b, c, d, e, [new]})
     nodes = Map.put(nodes, new, {:element, name, :html, attributes, block, children})
 
     {new,
      children
      |> Enum.filter(&is_integer/1)
-     |> Enum.reduce(%{s | nodes: nodes}, &parent(&2, &1, new))}
+     |> Enum.reduce(put(s, :nodes, nodes), &parent(&2, &1, new))}
   end
 
   defp insert_before([{id, _, _, _} | _] = items, id, item), do: [item | items]
@@ -836,7 +936,7 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   # What "anything else" does in the modes before the body: it makes the
   # element that the document does not have.
-  defp leave(%{mode: :initial} = s), do: %{s | mode: :before_html, quirks: :quirks}
+  defp leave(%{mode: :initial} = s), do: put(%{s | mode: :before_html}, :quirks, :quirks)
   defp leave(%{mode: :before_html} = s), do: open_html(s, [])
 
   defp leave(%{mode: :before_head} = s), do: open_head(s, {:head, "head", [], false})
@@ -848,17 +948,17 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   defp open_html(s, attributes) do
     {id, s} = create(s, {0, nil}, "html", :html, attributes)
-    push(%{s | html: id, mode: :before_head}, {id, :html, :html, nil})
+    push(put(%{s | mode: :before_head}, :html, id), {id, :html, :html, nil})
   end
 
   defp open_head(s, tag) do
     %{stack: [{id, _, _, _, _, _} | _]} = s = open(s, tag)
-    %{s | head: id, mode: :in_head}
+    put(%{s | mode: :in_head}, :head, id)
   end
 
   defp open_body(s, tag) do
     %{stack: [{id, _, _, _, _, _} | _]} = s = open(s, tag)
-    %{s | body: id, mode: :in_body}
+    put(%{s | mode: :in_body}, :body, id)
   end
 
   # ---- Start tags ----
@@ -894,7 +994,7 @@ defmodule Web.Internal.HTML.TreeBuilder do
   defp start(:after_head, :frameset, tag, s), do: %{open(s, tag) | mode: :in_frameset}
 
   defp start(:after_head, key, tag, s) when key in @in_head do
-    key |> head_start(tag, push(s, {s.head, :head, :html, nil})) |> drop(s.head)
+    key |> head_start(tag, push(s, {s.rare.head, :head, :html, nil})) |> drop(s.rare.head)
   end
 
   defp start(mode, key, tag, s) when mode in [:in_head, :in_head_noscript, :after_head],
@@ -959,7 +1059,7 @@ defmodule Web.Internal.HTML.TreeBuilder do
         true -> :in_body
       end
 
-    start(mode, key, tag, %{s | mode: mode, templates: [mode | tl(s.templates)]})
+    start(mode, key, tag, put(%{s | mode: mode}, :templates, [mode | tl(s.rare.templates)]))
   end
 
   defp start(:in_frameset, :frameset, tag, s), do: open(s, tag)
@@ -975,8 +1075,8 @@ defmodule Web.Internal.HTML.TreeBuilder do
   # ---- 13.2.6.4.4: start tags "in head" ----
 
   defp head_start(key, tag, s) when key in @void_in_head, do: void(s, tag)
-  defp head_start(:title, tag, s), do: raw(s, tag, {:rcdata, "title"})
-  defp head_start(:script, tag, s), do: raw(s, tag, {:script, "script"})
+  defp head_start(:title, tag, s), do: raw(s, tag)
+  defp head_start(:script, tag, s), do: raw(s, tag)
 
   defp head_start(:template, {_, name, attributes, _}, s) do
     place = appropriate(s)
@@ -984,43 +1084,44 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
     case patch(s, place, List.keyfind(attributes, "for", 0)) do
       nil ->
-        {id, s} = create(s, place, name, :html, attributes)
-        template(s, id, :html)
+        s = create_open(s, name, :html, attributes, {:template, :html, nil})
+        put(%{s | mode: :in_template}, :templates, [:in_template | s.rare.templates])
 
       {namespace, patch, s} ->
         {id, s} = create(s, name, :html, attributes)
-        template(%{s | patches: Map.put(s.patches, id, patch)}, id, namespace)
+        s |> put(:patches, Map.put(s.rare.patches, id, patch)) |> template(id, namespace)
     end
   end
 
   # `<style>` and `<noframes>`.
-  defp head_start(_key, {_, name, _, _} = tag, s), do: raw(s, tag, {:rawtext, name})
+  defp head_start(_key, tag, s), do: raw(s, tag)
 
-  # An element with text only. `mode` is the mode of the tokenizer.
-  defp raw(s, tag, mode), do: %{open(s, tag) | raw: mode, original: s.mode, mode: :text}
+  # An element with text only.
+  defp raw(s, tag), do: put(%{open(s, tag) | mode: :text}, :original, s.mode)
 
   defp template(s, id, namespace) do
     mode = if namespace == :html, do: :in_template, else: :in_body
-    push(%{s | mode: mode, templates: [mode | s.templates]}, {id, :template, namespace, nil})
+    s = put(%{s | mode: mode}, :templates, [mode | s.rare.templates])
+    push(s, {id, :template, namespace, nil})
   end
 
   # ---- 13.2.6.4.7: start tags "in body" ----
 
   defp body_start(:html, {_, _, attributes, _}, s),
-    do: if(s.templates == [], do: merge(s, s.html, attributes), else: s)
+    do: if(s.rare.templates == [], do: merge(s, s.rare.html, attributes), else: s)
 
   defp body_start(key, tag, s) when key in @in_head, do: head_start(key, tag, s)
 
   defp body_start(:body, {_, _, attributes, _}, s) do
-    if s.body && s.templates == [],
-      do: merge(%{s | frameset_ok: false}, s.body, attributes),
+    if s.rare.body && s.rare.templates == [],
+      do: merge(%{s | frameset_ok: false}, s.rare.body, attributes),
       else: s
   end
 
   defp body_start(:frameset, tag, s) do
-    if s.body && s.frameset_ok do
-      s = s |> sync() |> remove(s.body) |> clear_to([:html])
-      %{open(s, tag) | body: nil, mode: :in_frameset}
+    if s.rare.body && s.frameset_ok do
+      s = s |> sync() |> remove(s.rare.body) |> clear_to([:html])
+      put(%{open(s, tag) | mode: :in_frameset}, :body, nil)
     else
       s
     end
@@ -1035,13 +1136,13 @@ defmodule Web.Internal.HTML.TreeBuilder do
   end
 
   defp body_start(key, tag, s) when key in [:pre, :listing],
-    do: %{(s |> close_p() |> nest(tag)) | skip_newline: true, frameset_ok: false}
+    do: %{(s |> close_p() |> nest(tag)) | pending: :newline, frameset_ok: false}
 
   defp body_start(:form, tag, s) do
     cond do
-      s.templates != [] -> s |> close_p() |> nest(tag)
-      s.form -> s
-      true -> s |> close_p() |> open(tag) |> then(&%{&1 | form: &1.stack |> hd() |> elem(0)})
+      s.rare.templates != [] -> s |> close_p() |> nest(tag)
+      s.rare.form -> s
+      true -> s |> close_p() |> open(tag) |> then(&put(&1, :form, &1.stack |> hd() |> elem(0)))
     end
   end
 
@@ -1051,7 +1152,7 @@ defmodule Web.Internal.HTML.TreeBuilder do
   defp body_start(key, tag, s) when key in [:dd, :dt],
     do: %{s | frameset_ok: false} |> close_item(s.stack, [:dd, :dt]) |> close_p() |> nest(tag)
 
-  defp body_start(:plaintext, tag, s), do: %{(s |> close_p() |> open(tag)) | raw: :plaintext}
+  defp body_start(:plaintext, tag, s), do: s |> close_p() |> open(tag)
 
   defp body_start(:button, tag, s) do
     s = if scope?(s.stack, [:button]), do: s |> imply(nil) |> pop_until([:button]), else: s
@@ -1085,7 +1186,7 @@ defmodule Web.Internal.HTML.TreeBuilder do
     do: marker(%{(s |> reconstruct() |> open(tag)) | frameset_ok: false})
 
   defp body_start(:table, tag, s) do
-    s = if s.quirks == :quirks, do: s, else: close_p(s)
+    s = if s.rare.quirks == :quirks, do: s, else: close_p(s)
     %{open(s, tag) | frameset_ok: false, mode: :in_table}
   end
 
@@ -1110,15 +1211,15 @@ defmodule Web.Internal.HTML.TreeBuilder do
     do: body_start(:img, {:img, "img", attributes, closing}, s)
 
   defp body_start(:textarea, tag, s),
-    do: %{raw(s, tag, {:rcdata, "textarea"}) | skip_newline: true, frameset_ok: false}
+    do: %{raw(s, tag) | pending: :newline, frameset_ok: false}
 
   defp body_start(:xmp, tag, s),
-    do: %{(s |> close_p() |> reconstruct() |> raw(tag, {:rawtext, "xmp"})) | frameset_ok: false}
+    do: %{(s |> close_p() |> reconstruct() |> raw(tag)) | frameset_ok: false}
 
   defp body_start(:iframe, tag, s),
-    do: %{raw(s, tag, {:rawtext, "iframe"}) | frameset_ok: false}
+    do: %{raw(s, tag) | frameset_ok: false}
 
-  defp body_start(:noembed, tag, s), do: raw(s, tag, {:rawtext, "noembed"})
+  defp body_start(:noembed, tag, s), do: raw(s, tag)
 
   defp body_start(:select, tag, s) do
     if scope?(s.stack, [:select]),
@@ -1148,7 +1249,13 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   defp body_start(:selectedcontent, tag, s) do
     s = reconstruct(s)
-    nest(%{s | selectedcontents: [s.next | s.selectedcontents]}, tag)
+
+    if deep?(s),
+      do: void(s, tag),
+      else:
+        %{s | keep: true}
+        |> put(:selectedcontents, [s.next | s.rare.selectedcontents])
+        |> open(tag)
   end
 
   defp body_start(key, _tag, s) when key in @table_parts or key in [:frame, :head], do: s
@@ -1159,12 +1266,12 @@ defmodule Web.Internal.HTML.TreeBuilder do
     s = sync(s)
 
     nodes =
-      Map.update!(s.nodes, id, fn {a, b, c, old, e, f} ->
+      Map.update!(s.rare.nodes, id, fn {a, b, c, old, e, f} ->
         new = Enum.reject(attributes, &List.keymember?(old, elem(&1, 0), 0))
         {a, b, c, old ++ new, e, f}
       end)
 
-    %{s | nodes: nodes}
+    put(s, :nodes, nodes)
   end
 
   # Closes the item of a list that is open: the loop of `<li>`, `<dd>` and `<dt>`.
@@ -1223,9 +1330,10 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   defp table_start(:form, tag, s) do
     cond do
-      s.templates != [] -> void(s, tag)
-      s.form -> s
-      true -> %{void(s, tag) | form: s.next}
+      s.rare.templates != [] -> void(s, tag)
+      s.rare.form -> s
+      # No element of the stack has the number 0.
+      true -> s |> void(tag) |> put(:form, 0)
     end
   end
 
@@ -1245,7 +1353,7 @@ defmodule Web.Internal.HTML.TreeBuilder do
   defp finish(:initial, _key, _name, s), do: leave(s)
   defp finish(mode, _key, _name, s) when mode in [:before_html, :before_head], do: s
 
-  defp finish(:text, _key, _name, s), do: %{pop(s) | mode: s.original}
+  defp finish(:text, _key, _name, s), do: %{pop(s) | mode: s.rare.original}
 
   defp finish(:in_head, :head, _name, s), do: leave(s)
   defp finish(:in_head_noscript, :noscript, _name, s), do: leave(s)
@@ -1346,17 +1454,17 @@ defmodule Web.Internal.HTML.TreeBuilder do
     %{s | mode: :in_row}
   end
 
-  defp end_template(%{templates: []} = s), do: s
+  defp end_template(%{rare: %{templates: []}} = s), do: s
 
   defp end_template(s) do
     s = imply_thoroughly(s)
     {id, _, _, _, _, _} = List.keyfind(s.stack, :template, 1)
 
-    case s.patches do
+    case s.rare.patches do
       %{^id => {_parent, start, stop}} ->
         s = s |> sync() |> remove(start)
         s = if stop, do: remove(s, stop), else: s
-        pop_template(%{s | patches: Map.delete(s.patches, id)})
+        s |> put(:patches, Map.delete(s.rare.patches, id)) |> pop_template()
 
       _ ->
         pop_template(s)
@@ -1365,7 +1473,7 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   defp pop_template(s) do
     s = s |> pop_until([:template]) |> clear_formatting()
-    reset(%{s | templates: tl(s.templates)})
+    s |> put(:templates, tl(s.rare.templates)) |> reset()
   end
 
   # ---- 13.2.6.4.7: end tags "in body" ----
@@ -1381,9 +1489,9 @@ defmodule Web.Internal.HTML.TreeBuilder do
   defp body_end(key, _name, s) when key in @block_ends,
     do: if(scope?(s.stack, [key]), do: s |> imply(nil) |> pop_until([key]), else: s)
 
-  defp body_end(:form, _name, %{templates: []} = s) do
-    form = s.form
-    s = %{s | form: nil}
+  defp body_end(:form, _name, %{rare: %{templates: []}} = s) do
+    form = s.rare.form
+    s = put(s, :form, nil)
 
     if form && id_scope?(s.stack, form), do: s |> imply(nil) |> drop(form), else: s
   end
@@ -1437,7 +1545,7 @@ defmodule Web.Internal.HTML.TreeBuilder do
   # `<head>` here.
   defp reset(s), do: %{s | mode: reset(s.stack, s)}
 
-  defp reset([{_, :template, _, _, _, _} | _], s), do: hd(s.templates)
+  defp reset([{_, :template, _, _, _, _} | _], s), do: hd(s.rare.templates)
 
   defp reset([{_, key, _, _, _, _} | _], _s) when is_map_key(@modes, key),
     do: Map.fetch!(@modes, key)
@@ -1446,7 +1554,7 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   # ---- The end of the document ----
 
-  defp eof(:text, s), do: %{pop(s) | mode: s.original} |> then(&eof(&1.mode, &1))
+  defp eof(:text, s), do: %{pop(s) | mode: s.rare.original} |> then(&eof(&1.mode, &1))
 
   defp eof(mode, s)
        when mode in [
@@ -1461,7 +1569,7 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   defp eof(mode, s)
        when mode in [:after_body, :after_after_body, :in_frameset, :after_frameset] or
-              mode == :after_after_frameset or s.templates == [],
+              mode == :after_after_frameset or s.rare.templates == [],
        do: s
 
   defp eof(_mode, s), do: s |> pop_template() |> then(&eof(&1.mode, &1))
@@ -1510,8 +1618,7 @@ defmodule Web.Internal.HTML.TreeBuilder do
     attributes = for {name, value} <- attributes, do: {adjust(namespace, name), value}
 
     if closing or deep?(s) do
-      {_id, s} = create(s, appropriate(s), shown, namespace, attributes)
-      s
+      add(s, appropriate(s), Items.element(shown, namespace, attributes, []))
     else
       entry = {name, namespace, point(namespace, name, attributes)}
       create_open(s, shown, namespace, attributes, entry)
@@ -1544,8 +1651,7 @@ defmodule Web.Internal.HTML.TreeBuilder do
   defp selectedcontent(id, s) do
     with {select, multiple} <- select(s, parent(s, id), nil),
          [_ | _] = copies <- copies(s, select, multiple) do
-      {copies, s} = Enum.map_reduce(copies, s, &copy(&1, id, &2))
-      %{s | nodes: Map.update!(s.nodes, id, &put_elem(&1, 5, Enum.reverse(copies)))}
+      put_node(s, id, put_elem(Map.fetch!(s.rare.nodes, id), 5, copies))
     else
       _ -> s
     end
@@ -1556,7 +1662,7 @@ defmodule Web.Internal.HTML.TreeBuilder do
   defp select(_s, nil, _found), do: nil
 
   defp select(s, id, found) do
-    case Map.fetch!(s.nodes, id) do
+    case Map.fetch!(s.rare.nodes, id) do
       {_, name, :html, _, _, _} when name in ["option", "selectedcontent", "template"] ->
         nil
 
@@ -1568,37 +1674,34 @@ defmodule Web.Internal.HTML.TreeBuilder do
     end
   end
 
-  # The nodes to copy, in tree order.
+  # The copies. The last one is the first item.
   defp copies(s, select, multiple) do
-    {_, _, _, attributes, _, _} = node = Map.fetch!(s.nodes, select)
+    {_, _, _, attributes, _, _} = node = Map.fetch!(s.rare.nodes, select)
     options = options(s, node, nil)
 
     cond do
-      multiple ->
-        for {id, _, _} <- options, do: id
-
-      option = selected(options, attributes) ->
-        option |> option_content(s) |> Enum.filter(&copied?(s, &1)) |> Enum.reverse()
-
-      true ->
-        []
+      multiple -> options |> Enum.map(&elem(&1, 0)) |> Enum.reverse() |> copy(s)
+      option = selected(options, attributes) -> option |> elem(5) |> copy(s)
+      true -> []
     end
   end
 
-  defp option_content(id, s), do: s.nodes |> Map.fetch!(id) |> elem(5)
+  # An element of a list of children, or `nil`.
+  defp element(s, id) when is_integer(id), do: element(s, Map.fetch!(s.rare.nodes, id))
+  defp element(_s, {kind, _, _, _, _, _} = node) when kind != :processing_instruction, do: node
+  defp element(_s, _node), do: nil
 
-  # The list of options: `{id, selected?, disabled?}`. An `<optgroup>` in an
+  # The list of options: `{node, selected?, disabled?}`. An `<optgroup>` in an
   # `<optgroup>` has no option of the list. `group` is `nil`, or tells if the
   # `<optgroup>` is disabled.
   defp options(s, {_, _, _, _, _, children}, group) do
     children
     |> Enum.reverse()
-    |> Enum.filter(&is_integer/1)
-    |> Enum.flat_map(fn id ->
-      case Map.fetch!(s.nodes, id) do
-        {_, "option", :html, attributes, _, _} ->
+    |> Enum.flat_map(fn child ->
+      case element(s, child) do
+        {:element, "option", :html, attributes, _, _} = node ->
           disabled = group == true or List.keymember?(attributes, "disabled", 0)
-          [{id, List.keymember?(attributes, "selected", 0), disabled}]
+          [{node, List.keymember?(attributes, "selected", 0), disabled}]
 
         {_, "optgroup", :html, _, _, _} when group != nil ->
           []
@@ -1606,8 +1709,12 @@ defmodule Web.Internal.HTML.TreeBuilder do
         {_, "optgroup", :html, attributes, _, _} = node ->
           options(s, node, List.keymember?(attributes, "disabled", 0))
 
-        {_, name, :html, _, _, _}
+        {:element, name, :html, _, _, _}
         when name in ["select", "hr", "datalist", "selectedcontent", "template"] ->
+          []
+
+        # A text, or a `<template>` that is closed.
+        node when node == nil or elem(node, 0) == :template ->
           []
 
         node ->
@@ -1636,46 +1743,44 @@ defmodule Web.Internal.HTML.TreeBuilder do
     end
   end
 
-  # Copies a node, and returns an item for a list of children.
-  defp copy(id, parent, s) when is_integer(id) do
-    {kind, name, namespace, attributes, _, children} = Map.fetch!(s.nodes, id)
-    copy = s.next
-    s = %{s | next: copy + 1}
+  # Copies nodes, without the elements that do something when a script puts them
+  # in a document.
+  defp copy(children, s),
+    do: Enum.flat_map(children, &(s |> element(&1) |> copy_element(&1, s)))
 
-    {children, s} =
-      children |> Enum.filter(&copied?(s, &1)) |> Enum.map_reduce(s, &copy(&1, copy, &2))
+  defp copy_element(nil, child, s), do: close([child], s)
+  defp copy_element({_, "script", _, _, _, _}, _child, _s), do: []
 
-    node = {kind, name, namespace, attributes, parent, children}
-    {copy, %{s | nodes: Map.put(s.nodes, copy, node)}}
-  end
+  defp copy_element({_, name, :html, _, _, _}, _child, _s)
+       when name in ~w(frame iframe embed object),
+       do: []
 
-  defp copy(item, _parent, s), do: {item, s}
+  defp copy_element({:template, name, _, attributes, _, children}, _child, s),
+    do: [Items.element(name, :html, attributes, copy(children, s))]
 
-  defp copied?(s, id) when is_integer(id) do
-    case Map.fetch!(s.nodes, id) do
-      {_, name, :html, _, _, _} -> name not in ~w(script frame iframe embed object)
-      {_, name, _, _, _, _} -> name != "script"
-    end
-  end
-
-  defp copied?(_s, _item), do: true
+  defp copy_element({_, name, namespace, attributes, _, children}, _child, s),
+    do: [Items.element(name, namespace, attributes, copy(children, s))]
 
   # ---- Content patching: `<template for="name">` ----
 
   defp processing_instruction(target, data, place, s)
        when target in ["marker", "start", "end"] do
-    id = s.next
-    node = {:processing_instruction, target, nil, data, parent_at(place, s), []}
-    s = add(%{s | next: id + 1, nodes: Map.put(s.nodes, id, node)}, place, id)
+    name = List.keyfind(pseudo_attributes(data), "name", 0)
+    s = if name != nil and target != "end", do: marker(elem(name, 1), s), else: s
 
-    case List.keyfind(pseudo_attributes(data), "name", 0) do
-      {_, name} when target != "end" -> %{s | markers: [name | s.markers]}
-      _ -> s
+    if s.keep do
+      id = s.next
+      node = {:processing_instruction, target, nil, data, parent_at(place, s), []}
+      %{s | next: id + 1} |> put_node(id, node) |> add(place, id)
+    else
+      add(s, place, {:processing_instruction, target, data})
     end
   end
 
   defp processing_instruction(target, data, place, s),
     do: add(s, place, {:processing_instruction, target, data})
+
+  defp marker(name, s), do: put(%{s | keep: true}, :markers, [name | s.rare.markers])
 
   # "Prepare content patching". Returns `{namespace, patch, s}`, or `nil` when
   # the template is a template as each other.
@@ -1684,13 +1789,13 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   defp patch(s, place, {_, name}) do
     scope = parent_at(place, s)
-    scope = if scope == s.body, do: s.html, else: scope
-    s = if name in s.markers, do: sync(s), else: s
+    scope = if scope == s.rare.body, do: s.rare.html, else: scope
+    s = if name in s.rare.markers, do: sync(s), else: s
 
-    with true <- name in s.markers,
+    with true <- name in s.rare.markers,
          {start, stop} <- find_markers(s, scope, name),
          parent = parent(s, start),
-         namespace when namespace != nil <- content_namespace(Map.fetch!(s.nodes, parent)) do
+         namespace when namespace != nil <- content_namespace(Map.fetch!(s.rare.nodes, parent)) do
       s = if stop == start, do: s, else: empty(s, parent, start, stop)
       {namespace, {parent, start, stop}, s}
     else
@@ -1710,12 +1815,12 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   # "Find markers", in tree order.
   defp find_markers(s, parent, name) do
-    children = s.nodes |> Map.fetch!(parent) |> elem(5) |> Enum.reverse()
+    children = s.rare.nodes |> Map.fetch!(parent) |> elem(5) |> Enum.reverse()
     markers(children, s, name)
   end
 
   defp markers([id | rest], s, name) when is_integer(id) do
-    case Map.fetch!(s.nodes, id) do
+    case Map.fetch!(s.rare.nodes, id) do
       {:processing_instruction, target, _, data, _, _} ->
         named = List.keyfind(pseudo_attributes(data), "name", 0) == {"name", name}
 
@@ -1738,7 +1843,7 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   # The `<?end>` of a `<?start>`, or `nil`.
   defp end_marker([id | rest], s, level) when is_integer(id) do
-    case Map.fetch!(s.nodes, id) do
+    case Map.fetch!(s.rare.nodes, id) do
       {:processing_instruction, "end", _, _, _, _} when level == 0 -> id
       {:processing_instruction, "end", _, _, _, _} -> end_marker(rest, s, level - 1)
       {:processing_instruction, "start", _, _, _, _} -> end_marker(rest, s, level + 1)
@@ -1751,7 +1856,7 @@ defmodule Web.Internal.HTML.TreeBuilder do
 
   # Removes the nodes between the two markers.
   defp empty(s, parent, start, stop) do
-    {a, b, c, d, e, children} = Map.fetch!(s.nodes, parent)
+    {a, b, c, d, e, children} = Map.fetch!(s.rare.nodes, parent)
 
     {newer, children} =
       if stop, do: Enum.split_while(children, &(&1 != stop)), else: {[], children}
@@ -1759,7 +1864,7 @@ defmodule Web.Internal.HTML.TreeBuilder do
     {removed, children} = Enum.split_while(children, &(&1 != start))
     removed = if stop, do: tl(removed), else: removed
     children = newer ++ if(stop, do: [stop | children], else: children)
-    s = %{s | nodes: Map.put(s.nodes, parent, {a, b, c, d, e, children})}
+    s = put_node(s, parent, {a, b, c, d, e, children})
     removed |> Enum.filter(&is_integer/1) |> Enum.reduce(s, &parent(&2, &1, nil))
   end
 

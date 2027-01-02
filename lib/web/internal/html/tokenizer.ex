@@ -518,6 +518,10 @@ defmodule Web.Internal.HTML.Tokenizer do
   #
   # `v` is the start of the value.
 
+  defp attribute_value_double_quoted(<<c1, c2, c3, c4, rest::binary>>, pos, v, a, g, as, x)
+       when c1 != ?" and c2 != ?" and c3 != ?" and c4 != ?",
+       do: attribute_value_double_quoted(rest, pos + 4, v, a, g, as, x)
+
   defp attribute_value_double_quoted(<<?", rest::binary>>, pos, v, a, g, as, x),
     do: after_attribute_value_quoted(rest, pos + 1, g, [valued(a, v, pos) | as], x)
 

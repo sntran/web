@@ -34,7 +34,7 @@ defmodule Web.Internal.DOM do
   # two equal documents different.
 
   alias Web.Internal.DOM.Items
-  alias Web.Internal.HTML.TreeBuilder
+  alias Web.Internal.HTML.{Selector, TreeBuilder}
   alias Web.Internal.HTMLContent
   alias Web.Internal.XML.{Parser, Serializer}
 
@@ -131,8 +131,10 @@ defmodule Web.Internal.DOM do
   @spec node(t(), index() | nil) :: struct() | nil
   def node(_tree, nil), do: nil
 
+  # Each module has the same two fields. `struct!/2` would take most of the time
+  # of a search with many results.
   def node(tree, index),
-    do: struct!(module(elem(item(tree, index), 0)), tree: tree, index: index)
+    do: %{__struct__: module(elem(item(tree, index), 0)), tree: tree, index: index}
 
   defp module(:element), do: Web.Element
   defp module(:text), do: Web.Text
@@ -177,15 +179,70 @@ defmodule Web.Internal.DOM do
     if parent && next <= last(tree, parent), do: next
   end
 
+  # The node before a node in the tree is its previous sibling, or the last
+  # descendant of that sibling.
   @spec previous(t(), index()) :: index() | nil
   def previous(tree, index) do
-    if parent = parent(tree, index),
-      do: tree |> children(parent) |> Enum.take_while(&(&1 < index)) |> List.last()
+    case parent(tree, index) do
+      nil -> nil
+      parent when parent == index - 1 -> nil
+      parent -> child(tree, index - 1, parent)
+    end
+  end
+
+  @doc "The last child of a node, or `nil`."
+  @spec last_child(t(), index()) :: index() | nil
+  def last_child(tree, index) do
+    last = last(tree, index)
+    if last > index, do: child(tree, last, index)
+  end
+
+  # The child of `parent` that is this node, or that has it below it.
+  defp child(tree, index, parent) do
+    case parent(tree, index) do
+      ^parent -> index
+      above -> child(tree, above, parent)
+    end
   end
 
   @doc "The children that are elements."
   @spec elements(t(), index()) :: [index()]
-  def elements(tree, index), do: tree |> children(index) |> Enum.filter(&element?(tree, &1))
+  def elements(tree, index), do: elements(tree.nodes, index + 1, last(tree, index))
+
+  defp elements(_nodes, index, last) when index > last, do: []
+
+  defp elements(nodes, index, last) do
+    case elem(nodes, index) do
+      {:element, _, end_of, _, _, _, _, _} -> [index | elements(nodes, end_of + 1, last)]
+      _ -> elements(nodes, index + 1, last)
+    end
+  end
+
+  @doc "The first child that is an element, or `nil`."
+  @spec first_element(t(), index()) :: index() | nil
+  def first_element(tree, index) do
+    cond do
+      last(tree, index) == index -> nil
+      element?(tree, index + 1) -> index + 1
+      true -> next_element(tree, index + 1)
+    end
+  end
+
+  @doc "The last child that is an element, or `nil`."
+  @spec last_element(t(), index()) :: index() | nil
+  def last_element(tree, index) do
+    last = last_child(tree, index)
+    if last == nil or element?(tree, last), do: last, else: previous_element(tree, last)
+  end
+
+  @doc "The number of the children that are elements."
+  @spec element_count(t(), index()) :: non_neg_integer()
+  def element_count(tree, index) do
+    case last_element(tree, index) do
+      nil -> 0
+      last -> elem(item(tree, last), 7)
+    end
+  end
 
   @doc "The next sibling that is an element."
   @spec next_element(t(), index()) :: index() | nil
@@ -235,8 +292,15 @@ defmodule Web.Internal.DOM do
   @spec previous_element(t(), index()) :: index() | nil
   def previous_element(tree, index) do
     case item(tree, index) do
-      {:element, _, _, _, _, _, previous, _} -> previous
-      item -> tree |> elements(elem(item, 1)) |> Enum.take_while(&(&1 < index)) |> List.last()
+      {:element, _, _, _, _, _, previous, _} ->
+        previous
+
+      _ ->
+        previous = previous(tree, index)
+
+        if previous == nil or element?(tree, previous),
+          do: previous,
+          else: previous_element(tree, previous)
     end
   end
 
@@ -271,12 +335,17 @@ defmodule Web.Internal.DOM do
   @spec by_tag_name(t(), index(), String.t()) :: [index()]
   def by_tag_name(tree, index, "*"), do: find_all(tree, index, fn _, _ -> true end)
 
-  def by_tag_name(tree, index, name) do
+  # Only a document from XML has prefixes.
+  def by_tag_name(%{type: "text/html"} = tree, index, name) do
     lower = down(name)
 
-    find_all(tree, index, fn item, at ->
-      qualified_name(tree, at) == if(html?(tree, item), do: lower, else: name)
+    find_all(tree, index, fn item, _ ->
+      elem(item, 3) == if(elem(item, 4) == :html, do: lower, else: name)
     end)
+  end
+
+  def by_tag_name(tree, index, name) do
+    find_all(tree, index, fn _, at -> qualified_name(tree, at) == name end)
   end
 
   @doc "The elements below a node with this namespace and this name. `\"*\"` is for each one."
@@ -422,16 +491,17 @@ defmodule Web.Internal.DOM do
     form = if tree.quirks == :quirks, do: &down/1, else: & &1
 
     case names |> form.() |> words() do
-      [] ->
-        []
-
-      names ->
-        find_all(tree, index, fn item, _ ->
-          value = attribute(item, "class")
-          value != nil and names -- (value |> form.() |> words()) == []
-        end)
+      [] -> []
+      names -> find_all(tree, index, fn item, _ -> classes?(item, names, form) end)
     end
   end
+
+  defp classes?(item, names, form) do
+    value = attribute(item, "class")
+    value != nil and words?(form.(value), names)
+  end
+
+  defp words?(value, names), do: Enum.all?(names, &Selector.word?(value, &1))
 
   @doc "Tells if two nodes, and the nodes below them, have the same content."
   @spec equal?(t(), index(), t(), index()) :: boolean()
@@ -473,10 +543,12 @@ defmodule Web.Internal.DOM do
     end
   end
 
+  @spaces [" ", "\n", "\t", "\f", "\r"]
+
   @doc "The words of a list with spaces, each one time."
   @spec words(String.t() | nil) :: [String.t()]
   def words(nil), do: []
-  def words(value), do: value |> String.split(~r/[ \n\t\f\r]+/, trim: true) |> Enum.uniq()
+  def words(value), do: value |> String.split(@spaces, trim: true) |> Enum.uniq()
 
   @doc "The data of the texts that are children of a node."
   @spec child_text(t(), index()) :: String.t()
@@ -489,7 +561,7 @@ defmodule Web.Internal.DOM do
 
   @doc "A text with no space at its borders, and with one space between two words."
   @spec collapse(String.t()) :: String.t()
-  def collapse(text), do: text |> String.split(~r/[ \n\t\f\r]+/, trim: true) |> Enum.join(" ")
+  def collapse(text), do: text |> String.split(@spaces, trim: true) |> Enum.join(" ")
 
   # ---- 13.3: the serialization ----
 
@@ -505,8 +577,7 @@ defmodule Web.Internal.DOM do
   def inner_html(tree, index) do
     case {tree.contents, item(tree, index)} do
       {%{^index => content}, _} -> inner_html(content, 0)
-      {_, {:element, _, _, name, :html, _, _, _}} when name in @void -> []
-      _ -> tree |> children(index) |> Enum.map(&outer_html(tree, &1))
+      {_, item} -> markup(tree, index + 1, elem(item, 2), raw?(item))
     end
   end
 
@@ -515,46 +586,67 @@ defmodule Web.Internal.DOM do
   def outer_html(%{type: type} = tree, index) when type != "text/html",
     do: Serializer.to_iodata(tree, index)
 
-  def outer_html(tree, index) do
+  def outer_html(tree, index),
+    do: markup(tree, index, index, raw?(item(tree, parent(tree, index))))
+
+  # The nodes up to `last`. `raw` tells if their texts have no character
+  # references.
+  defp markup(_tree, index, last, _raw) when index > last, do: []
+
+  defp markup(tree, index, last, raw) do
     case item(tree, index) do
-      {:element, _, _, name, :html, _, _, _} when name in @void ->
-        start_html(tree, index)
+      {:element, _, ^index, name, namespace, attributes, _, _} ->
+        rest = markup(tree, index + 1, last, raw)
+        end_tag = empty(tree, index, name, namespace, rest)
+        ["<", name, attributes(attributes), ">" | end_tag]
 
-      {:element, _, _, name, _, _, _, _} ->
-        [start_html(tree, index), inner_html(tree, index), "</", name, ">"]
+      {:element, _, stop, name, _, attributes, _, _} = item ->
+        rest = markup(tree, stop + 1, last, raw)
+        content = markup(tree, index + 1, stop, raw?(item))
+        ["<", name, attributes(attributes), ">", content, "</", name, ">" | rest]
 
-      _ ->
-        start_html(tree, index)
+      {:text, _, _, data} ->
+        rest = markup(tree, index + 1, last, raw)
+        [if(raw, do: data, else: HTMLContent.text(data)) | rest]
+
+      item ->
+        [leaf(item) | markup(tree, index + 1, last, raw)]
     end
   end
+
+  # What comes after the start tag of an element with no child. Only such an
+  # element can be void, or have the contents of a template.
+  defp empty(_tree, _index, name, :html, rest) when name in @void, do: rest
+
+  defp empty(tree, index, "template", :html, rest),
+    do: [inner_html(Map.fetch!(tree.contents, index), 0), "</template>" | rest]
+
+  defp empty(_tree, _index, name, _namespace, rest), do: ["</", name, ">" | rest]
 
   @doc "The start tag of an element, or the HTML of a node with no child."
   @spec start_html(t(), index()) :: iodata()
   def start_html(tree, index) do
     case item(tree, index) do
       {:element, _, _, _, _, attributes, _, _} ->
-        attributes =
-          for {name, value} <- attributes,
-              do: [" ", name, "=\"", HTMLContent.attribute(value), "\""]
-
-        ["<", qualified_name(tree, index), attributes, ">"]
+        ["<", qualified_name(tree, index), attributes(attributes), ">"]
 
       {:text, parent, _, data} ->
         if raw?(item(tree, parent)), do: data, else: HTMLContent.text(data)
 
-      {:cdata, _, _, data} ->
-        ["<![CDATA[", data, "]]>"]
-
-      {:comment, _, _, data} ->
-        ["<!--", data, "-->"]
-
-      {:processing_instruction, _, _, target, data} ->
-        ["<?", target, " ", data, "?>"]
-
-      {:doctype, _, _, name, _, _} ->
-        ["<!DOCTYPE ", name, ">"]
+      item ->
+        leaf(item)
     end
   end
+
+  defp attributes([]), do: []
+
+  defp attributes([{name, value} | rest]),
+    do: [" ", name, "=\"", HTMLContent.attribute(value), "\"" | attributes(rest)]
+
+  defp leaf({:cdata, _, _, data}), do: ["<![CDATA[", data, "]]>"]
+  defp leaf({:comment, _, _, data}), do: ["<!--", data, "-->"]
+  defp leaf({:processing_instruction, _, _, target, data}), do: ["<?", target, " ", data, "?>"]
+  defp leaf({:doctype, _, _, name, _, _}), do: ["<!DOCTYPE ", name, ">"]
 
   # Tells if the texts of a node have no character references.
   defp raw?({:element, _, _, name, :html, _, _, _}), do: name in @raw

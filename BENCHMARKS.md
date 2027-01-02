@@ -289,6 +289,24 @@ the time of the parse: one word for each byte of the document. Without this heap
 the HTML Standard took 2.7 s in place of 1.1–1.3 s. A process with the flag
 `:max_heap_size` keeps its heap as it is.
 
+The searches in the HTML Standard on one page, which has 343,000 elements. Each
+cell is the smallest time of three searches in one run.
+
+| Selector | Results | `query_selector_all/2` | `LazyHTML.query/2` |
+| --- | --- | --- | --- |
+| `a[href]` | 69,623 | 27 ms | 54 ms |
+| `div > p` | 6,639 | 18 ms | 35 ms |
+| `.note` | 1,446 | 29 ms | 31 ms |
+| `h2 ~ p` | 4,287 | 32 ms | 131 ms |
+| `p:nth-child(3)` | 922 | 13 ms | 1,197 ms |
+| `#id` | 1 | 22 ms | 29 ms |
+| `dl dt dfn[id]` | 801 | 20 ms | 35 ms |
+
+A document is one tuple in the sequence of the tree, so a search reads its items
+in a row. What is the same for all siblings, such as the number of the elements
+of a type, is computed one time in a search. Thus the time of a selector with
+`~`, `:has()` or `:nth-last-of-type()` stays linear with the number of siblings.
+
 ## Garbage collection of a stream process
 
 ```shell

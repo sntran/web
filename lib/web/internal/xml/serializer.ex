@@ -17,6 +17,7 @@ defmodule Web.Internal.XML.Serializer do
   # the algorithm makes (`ns1`, `ns2`, ...), so each function returns it.
 
   alias Web.Internal.DOM
+  alias Web.Internal.HTMLContent
 
   @xml "http://www.w3.org/XML/1998/namespace"
   @xmlns "http://www.w3.org/2000/xmlns/"
@@ -28,13 +29,16 @@ defmodule Web.Internal.XML.Serializer do
   @spec to_iodata(DOM.t(), DOM.index()) :: iodata()
   def to_iodata(tree, at), do: tree |> node(at, nil, add(%{}, @xml, "xml"), 1) |> elem(0)
 
-  defp node(tree, at, inherited, prefixes, index) do
-    case DOM.item(tree, at) do
+  defp node(tree, at, inherited, prefixes, index),
+    do: node(tree, at, DOM.item(tree, at), inherited, prefixes, index)
+
+  defp node(tree, at, item, inherited, prefixes, index) do
+    case item do
       {:element, _, _, _, _, _, _, _} = item ->
         element(tree, at, item, inherited, prefixes, index)
 
       {:text, _, _, data} ->
-        {text(data), index}
+        {HTMLContent.xml(data), index}
 
       {:cdata, _, _, data} ->
         {["<![CDATA[", data, "]]>"], index}
@@ -48,23 +52,19 @@ defmodule Web.Internal.XML.Serializer do
       {:doctype, _, _, name, public, system} ->
         {doctype(name, public, system), index}
 
-      {_root, _, _} ->
-        nodes(tree, DOM.children(tree, at), inherited, prefixes, index)
+      {_root, _, last} ->
+        nodes(tree, at + 1, last, inherited, prefixes, index)
     end
   end
 
-  defp nodes(tree, children, inherited, prefixes, index),
-    do: Enum.map_reduce(children, index, &node(tree, &1, inherited, prefixes, &2))
+  # The nodes from `at` to `last`, and the nodes below them.
+  defp nodes(_tree, at, last, _inherited, _prefixes, index) when at > last, do: {[], index}
 
-  defp text(data) do
-    if String.contains?(data, ["&", "<", ">"]) do
-      data
-      |> String.replace("&", "&amp;")
-      |> String.replace("<", "&lt;")
-      |> String.replace(">", "&gt;")
-    else
-      data
-    end
+  defp nodes(tree, at, last, inherited, prefixes, index) do
+    item = DOM.item(tree, at)
+    {node, index} = node(tree, at, item, inherited, prefixes, index)
+    {rest, index} = nodes(tree, elem(item, 2) + 1, last, inherited, prefixes, index)
+    {[node | rest], index}
   end
 
   defp doctype(name, "", ""), do: ["<!DOCTYPE ", name, ">"]
@@ -76,10 +76,31 @@ defmodule Web.Internal.XML.Serializer do
 
   # ---- 5.2.1.1: an element ----
 
+  # Most elements have the namespace of their parent, no prefix, and no attribute.
   defp element(
          tree,
          at,
-         {:element, _, _, name, namespace, attributes, _, _},
+         {:element, _, last, name, uri, [], _, _} = item,
+         inherited,
+         prefixes,
+         index
+       )
+       when last > at and not is_map_key(tree.prefixes, at) do
+    if DOM.namespace_uri(uri) == inherited do
+      {content, index} = nodes(tree, at + 1, last, inherited, prefixes, index)
+      {["<", name, ">", content, "</", name, ">"], index}
+    else
+      each_element(tree, at, item, inherited, prefixes, index)
+    end
+  end
+
+  defp element(tree, at, item, inherited, prefixes, index),
+    do: each_element(tree, at, item, inherited, prefixes, index)
+
+  defp each_element(
+         tree,
+         at,
+         {:element, _, last, name, namespace, attributes, _, _},
          inherited,
          prefixes,
          index
@@ -105,12 +126,12 @@ defmodule Web.Internal.XML.Serializer do
     {content, index} =
       case tree.contents do
         %{^at => content} -> node(content, 0, inherited, prefixes, index)
-        _ -> nodes(tree, DOM.children(tree, at), inherited, prefixes, index)
+        _ -> nodes(tree, at + 1, last, inherited, prefixes, index)
       end
 
     # A `<template>` has no child, and its contents are not its children.
     html = namespace == DOM.namespace_uri(:html)
-    empty = DOM.last(tree, at) == at
+    empty = last == at
     {[start | close(qualified, content, html, empty and name in @void, empty)], index}
   end
 
@@ -260,10 +281,12 @@ defmodule Web.Internal.XML.Serializer do
   @special ["&", "\"", "<", ">", "\t", "\n", "\r"]
 
   defp value(value) do
-    if String.contains?(value, @special),
-      do: String.replace(value, @special, &escape/1),
-      else: value
+    if special?(value), do: String.replace(value, @special, &escape/1), else: value
   end
+
+  defp special?(<<c, _::binary>>) when c in [?&, ?", ?<, ?>, ?\t, ?\n, ?\r], do: true
+  defp special?(<<_, rest::binary>>), do: special?(rest)
+  defp special?(<<>>), do: false
 
   defp escape("&"), do: "&amp;"
   defp escape("\""), do: "&quot;"

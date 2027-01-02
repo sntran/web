@@ -540,7 +540,12 @@ defmodule Web.Internal.HTML.Tokenizer do
   defp attribute_value_single_quoted(<<>>, pos, v, a, g, as, x),
     do: more(:attribute_value_single_quoted, [v, a, g, as], pos, elem(g, 1), x)
 
-  # A "/" is a part of the value.
+  # A "/" is a part of the value. Each space is less than "!".
+  defp attribute_value_unquoted(<<c1, c2, c3, c4, rest::binary>>, pos, v, a, g, as, x)
+       when c1 > ?\s and c2 > ?\s and c3 > ?\s and c4 > ?\s and
+              c1 != ?> and c2 != ?> and c3 != ?> and c4 != ?>,
+       do: attribute_value_unquoted(rest, pos + 4, v, a, g, as, x)
+
   defp attribute_value_unquoted(<<c, rest::binary>>, pos, v, a, g, as, x) when space?(c),
     do: before_attribute_name(rest, pos + 1, g, [valued(a, v, pos) | as], x)
 

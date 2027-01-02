@@ -30,12 +30,12 @@ defmodule Web.Internal.HTMLContent do
       %Web.Response{body: nil} -> ""
       %Web.Response{body: stream} -> {:stream, stream, html?}
       content when html? -> to_string(content)
-      content -> content |> to_string() |> escape()
+      content -> content |> to_string() |> escape(:content)
     end
   end
 
   def chunk(chunk, true), do: Bytes.to_binary!(chunk, "HTMLRewriter")
-  def chunk(chunk, false), do: chunk |> Bytes.to_binary!("HTMLRewriter") |> escape()
+  def chunk(chunk, false), do: chunk |> Bytes.to_binary!("HTMLRewriter") |> escape(:content)
 
   defp html?(%{} = options), do: Map.get(options, :html, false) == true
   defp html?(options) when is_list(options), do: Keyword.get(options, :html, false) == true
@@ -44,35 +44,57 @@ defmodule Web.Internal.HTMLContent do
   The value of an attribute between two characters `"`, as "escaping a string"
   in the attribute mode of the HTML Standard.
   """
-  def attribute(value), do: if(safe?(value), do: value, else: attribute(value, ""))
-
-  defp attribute(<<?&, rest::binary>>, acc), do: attribute(rest, acc <> "&amp;")
-  defp attribute(<<"\u00A0", rest::binary>>, acc), do: attribute(rest, acc <> "&nbsp;")
-  defp attribute(<<?<, rest::binary>>, acc), do: attribute(rest, acc <> "&lt;")
-  defp attribute(<<?>, rest::binary>>, acc), do: attribute(rest, acc <> "&gt;")
-  defp attribute(<<?", rest::binary>>, acc), do: attribute(rest, acc <> "&quot;")
-  defp attribute(<<byte, rest::binary>>, acc), do: attribute(rest, <<acc::binary, byte>>)
-  defp attribute(<<>>, acc), do: acc
-
-  # A value with no special character needs no copy. 0xC2 is the first byte of
-  # U+00A0.
-  defp safe?(<<byte, _::binary>>) when byte in [?&, ?<, ?>, ?", 0xC2], do: false
-  defp safe?(<<_, rest::binary>>), do: safe?(rest)
-  defp safe?(<<>>), do: true
+  def attribute(value), do: escape(value, :attribute)
 
   @doc "The data of a text, as \"escaping a string\" of the HTML Standard."
-  def text(data), do: data |> escape() |> String.replace("\u00A0", "&nbsp;")
+  def text(data), do: escape(data, :text)
+
+  @doc "The data of a text in XML."
+  def xml(data), do: escape(data, :content)
 
   # A text with no special character needs no copy.
-  defp escape(text), do: if(plain?(text), do: text, else: escape(text, ""))
+  defp escape(text, kind) do
+    case plain(text, kind, 0) do
+      size when size == byte_size(text) -> text
+      size -> text |> escape(size, kind, []) |> IO.iodata_to_binary()
+    end
+  end
 
-  defp escape(<<?<, rest::binary>>, acc), do: escape(rest, acc <> "&lt;")
-  defp escape(<<?>, rest::binary>>, acc), do: escape(rest, acc <> "&gt;")
-  defp escape(<<?&, rest::binary>>, acc), do: escape(rest, acc <> "&amp;")
-  defp escape(<<byte, rest::binary>>, acc), do: escape(rest, <<acc::binary, byte>>)
-  defp escape(<<>>, acc), do: acc
+  defp escape(text, size, kind, acc) do
+    <<plain::binary-size(^size), rest::binary>> = text
 
-  defp plain?(<<byte, _::binary>>) when byte in ~c"<>&", do: false
-  defp plain?(<<_, rest::binary>>), do: plain?(rest)
-  defp plain?(<<>>), do: true
+    case rest do
+      <<?&, rest::binary>> ->
+        escape(rest, plain(rest, kind, 0), kind, [acc, plain | "&amp;"])
+
+      <<?<, rest::binary>> ->
+        escape(rest, plain(rest, kind, 0), kind, [acc, plain | "&lt;"])
+
+      <<?>, rest::binary>> ->
+        escape(rest, plain(rest, kind, 0), kind, [acc, plain | "&gt;"])
+
+      <<?", rest::binary>> ->
+        escape(rest, plain(rest, kind, 0), kind, [acc, plain | "&quot;"])
+
+      <<"\u00A0", rest::binary>> ->
+        escape(rest, plain(rest, kind, 0), kind, [acc, plain | "&nbsp;"])
+
+      <<>> ->
+        [acc | plain]
+    end
+  end
+
+  # 0xC2 is the first byte of U+00A0.
+  defguardp always_plain(c) when c not in [?&, ?<, ?>, ?", 0xC2]
+
+  # The number of the bytes before the next character to escape.
+  defp plain(<<a, b, c, d, rest::binary>>, kind, size)
+       when always_plain(a) and always_plain(b) and always_plain(c) and always_plain(d),
+       do: plain(rest, kind, size + 4)
+
+  defp plain(<<c, _::binary>>, _kind, size) when c in [?&, ?<, ?>], do: size
+  defp plain(<<?", _::binary>>, :attribute, size), do: size
+  defp plain(<<"\u00A0", _::binary>>, kind, size) when kind != :content, do: size
+  defp plain(<<_, rest::binary>>, kind, size), do: plain(rest, kind, size + 1)
+  defp plain(<<>>, _kind, size), do: size
 end

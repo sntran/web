@@ -20,15 +20,17 @@ defmodule Web.Internal.HTML.Selector do
   # Standard ignores the case of some attributes of HTML elements.
   #
   # In the result of `parse_all/1`, the last compound of an alternative is the
-  # first one, a name is `{name, name in lower case}`, and there are more
+  # first one, a name with an upper case letter is
+  # `{name, name in lower case}`, and there are more
   # combinators (`:next`, `:subsequent`) and tests:
   #
   #     {:nth_child, a, b, alternatives | nil}  {:nth_last_child, a, b, ...}
   #     {:nth_last_of_type, a, b}  {:not, alternatives}  {:is, alternatives}
-  #     {:relative, alternatives}  {:lang, [range]}  {:pseudo, name}
+  #     {:relative, [[{combinator, compound}]]}  {:lang, [range]}
+  #     {:pseudo, name}
   #     :never  :pseudo_element
   #
-  # In `:has()`, an alternative ends with `{combinator, :anchor}`.
+  # An alternative of `:has()` is a list of steps from the left to the right.
 
   alias Web.DOMException
   alias Web.TypeError
@@ -112,25 +114,36 @@ defmodule Web.Internal.HTML.Selector do
     {last, rest}
   end
 
-  defp tree(:anchor), do: :anchor
-
   defp tree({tag, tests}) do
-    tag = if is_atom(tag), do: tag, else: {tag, down(tag)}
+    tag = if is_atom(tag), do: tag, else: tree_name(tag)
     {tag, Enum.map(tests, &tree_test/1)}
   end
 
-  defp tree_test({:has, name}), do: {:has, {name, down(name)}}
+  defp tree_test({:has, name}), do: {:has, tree_name(name)}
 
   defp tree_test({:attribute, operator, name, value, flag}),
-    do: {:attribute, operator, {name, down(name)}, value, flag}
+    do: {:attribute, operator, tree_name(name), value, flag}
 
-  defp tree_test({kind, alternatives}) when kind in [:not, :is, :relative],
+  defp tree_test({:relative, alternatives}) do
+    steps = fn {:anchor, parts} ->
+      for {combinator, compound} <- parts, do: {combinator, tree(compound)}
+    end
+
+    {:relative, Enum.map(alternatives, steps)}
+  end
+
+  defp tree_test({kind, alternatives}) when kind in [:not, :is],
     do: {kind, Enum.map(alternatives, &from_right/1)}
 
   defp tree_test({kind, a, b, [_ | _] = alternatives}),
     do: {kind, a, b, Enum.map(alternatives, &from_right/1)}
 
   defp tree_test(test), do: test
+
+  defp tree_name(name) do
+    lower = down(name)
+    if lower == name, do: name, else: {name, lower}
+  end
 
   defp stream({first, parts}), do: {stream_compound(first), Enum.map(parts, &stream_part/1)}
 

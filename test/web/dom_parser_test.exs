@@ -451,6 +451,28 @@ defmodule Web.DOMParserTest do
   defp content(html, selector \\ "template"),
     do: html |> parse() |> Document.query_selector(selector) |> Element.inner_html()
 
+  test "the steps between many siblings are not quadratic" do
+    document = parse("<ul>" <> String.duplicate("<li>a<b>c</b></li>x", 20_000) <> "</ul>")
+    list = Document.query_selector(document, "ul")
+    steps = fn first, next -> first |> Stream.iterate(next) |> Enum.take_while(& &1) end
+
+    assert length(steps.(DOMNode.last_child(list), &DOMNode.previous_sibling/1)) == 40_000
+    assert length(steps.(DOMNode.first_child(list), &DOMNode.next_sibling/1)) == 40_000
+    assert Element.child_element_count(list) == 20_000
+
+    texts = list |> DOMNode.child_nodes() |> Enum.filter(&is_struct(&1, Text))
+    assert texts |> List.last() |> Text.previous_element_sibling() |> Element.local_name() == "li"
+  end
+
+  test "an element with no element as a child" do
+    for html <- ["<p></p>", "<p>a</p>", "<p><!--a-->b</p>"] do
+      paragraph = html |> parse() |> Document.query_selector("p")
+      assert Element.child_element_count(paragraph) == 0
+      assert Element.first_element_child(paragraph) == nil
+      assert Element.last_element_child(paragraph) == nil
+    end
+  end
+
   describe "a patch of the content" do
     test "a template gives its content to the place with its name" do
       assert body(

@@ -168,7 +168,7 @@ defmodule Web.Node do
   @doc "The last child, or `nil`."
   @spec last_child(t()) :: t() | nil
   def last_child(%{tree: tree, index: index}),
-    do: DOM.node(tree, tree |> DOM.children(index) |> List.last())
+    do: DOM.node(tree, DOM.last_child(tree, index))
 
   @doc "The node before this node, with the same parent, or `nil`."
   @spec previous_sibling(t()) :: t() | nil

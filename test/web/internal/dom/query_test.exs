@@ -143,6 +143,59 @@ defmodule Web.Internal.DOM.QueryTest do
     assert Fragment.child_element_count(fragment) == 1
   end
 
+  test "the contents of a template can be :scope" do
+    tree = DOM.parse("<template><b><i>").contents[3]
+    assert Query.all(tree, 0, ":scope > b") == [1]
+    assert Query.all(tree, 0, ":scope i") == [2]
+    assert Query.all(tree, 0, "p > :scope > b, p :scope > b") == []
+  end
+
+  test ":empty ignores comments" do
+    assert find("<!DOCTYPE html><i id=a><!--a--><?b?></i><i id=b><!--a--> </i>", "i:empty") == [
+             :a
+           ]
+  end
+
+  # Without the memo, each of these searches does more than 100,000,000 steps.
+  test "a search between many siblings is not quadratic" do
+    items = for i <- 1..20_000, into: "", do: "<li id=#{i}><b></b>"
+    tree = DOM.parse("<!DOCTYPE html><ul>#{items}</ul>")
+
+    for {selector, count} <- [
+          {"li:nth-last-child(2)", 1},
+          {"li:nth-last-child(2 of li)", 1},
+          {"li:nth-child(even of li)", 10_000},
+          {"li:nth-of-type(even)", 10_000},
+          {"li:nth-last-of-type(odd)", 10_000},
+          {"li:only-of-type", 0},
+          {"li:first-child ~ li", 19_999},
+          {"i ~ li", 0},
+          {"li:has(~ i)", 0},
+          {"li:has(~ li:last-child b)", 19_999},
+          {"li:has(+ i)", 0},
+          {"ul:has(i) b", 0},
+          {"ul:has(> li) b", 20_000}
+        ] do
+      assert {selector, length(Query.all(tree, 0, selector))} == {selector, count}
+    end
+  end
+
+  test "a search between many controls is not quadratic" do
+    inputs = for i <- 1..10_000, into: "", do: "<input type=radio name=n#{i} checked form=f>"
+    tree = DOM.parse("<!DOCTYPE html><fieldset disabled>#{inputs}</fieldset>")
+    assert length(Query.all(tree, 0, "input:disabled:checked")) == 10_000
+
+    options = String.duplicate("<option>", 10_000)
+    tree = DOM.parse("<!DOCTYPE html><select>#{options}</select>")
+    assert length(Query.all(tree, 0, "option:checked")) == 1
+  end
+
+  test "a search with many ancestors stops when no ancestor can match" do
+    tree = DOM.parse("<!DOCTYPE html>" <> String.duplicate("<div>", 500) <> "<i>")
+    assert Query.all(tree, 0, "b div div div div div i") == []
+    assert length(Query.all(tree, 0, "div div > div div div i")) == 1
+  end
+
   test "the case of a class and of an id has no effect in quirks mode" do
     assert find("<i id=a class=X><i id=B>", ".x, #b") == [:a, :B]
     assert find("<!DOCTYPE html><i id=a class=X><i id=B>", ".x, #b") == []

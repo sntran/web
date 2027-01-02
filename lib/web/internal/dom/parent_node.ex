@@ -15,16 +15,18 @@ defmodule Web.Internal.DOM.ParentNode do
 
       @doc "The first child that is an element, or `nil`."
       @spec first_element_child(t()) :: Web.Element.t() | nil
-      def first_element_child(%__MODULE__{} = node), do: node |> children() |> List.first()
+      def first_element_child(%__MODULE__{tree: tree, index: index}),
+        do: DOM.node(tree, DOM.first_element(tree, index))
 
       @doc "The last child that is an element, or `nil`."
       @spec last_element_child(t()) :: Web.Element.t() | nil
-      def last_element_child(%__MODULE__{} = node), do: node |> children() |> List.last()
+      def last_element_child(%__MODULE__{tree: tree, index: index}),
+        do: DOM.node(tree, DOM.last_element(tree, index))
 
       @doc "The number of children that are elements."
       @spec child_element_count(t()) :: non_neg_integer()
       def child_element_count(%__MODULE__{tree: tree, index: index}),
-        do: tree |> DOM.elements(index) |> length()
+        do: DOM.element_count(tree, index)
 
       @doc """
       The first element below this node that the CSS selector finds, or `nil`.
